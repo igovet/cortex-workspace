@@ -946,64 +946,27 @@ fn preset_associates_the_sonnet_window_with_both_exact_sonnet_routes() {
         routing["quota_windows"][claude][1],
         json!({"window":"seven_day_sonnet","models":["sonnet","claude-sonnet-5"]})
     );
-    for (engine, model) in [(claude, "haiku"), ("codex-acp", "gpt-6-luna")] {
-        assert_eq!(
-            models[engine]["policy"][model]["preferred_for"],
-            json!(["investigation"])
-        );
-        assert!(models[engine]["policy"][model]["also_standard_for"].is_null());
-        assert_eq!(
-            models[engine]["policy"][model]["tier_efforts"],
-            json!({"light":{"min":"high","max":"xhigh"}})
-        );
-    }
-    // The owner's worker tiers and per-tier worker effort ranges.
-    for (engine, model, tiers, efforts) in [
-        (
-            claude,
-            "opus",
-            json!(["flagship", "deep"]),
-            json!({"deep":{"min":"medium","max":"xhigh"},"flagship":{"min":"high","max":"xhigh"}}),
-        ),
-        (
-            claude,
-            "sonnet",
-            json!(["deep", "standard"]),
-            json!({"deep":{"min":"high","max":"xhigh"},"standard":{"min":"medium","max":"xhigh"}}),
-        ),
-        (
-            "codex-acp",
-            "gpt-6.2-astra",
-            json!(["flagship", "deep"]),
-            json!({"deep":{"min":"medium","max":"xhigh"},"flagship":{"min":"high","max":"xhigh"}}),
-        ),
-        (
-            "codex-acp",
-            "gpt-6.2-sol",
-            json!(["deep", "standard"]),
-            json!({"deep":{"min":"high","max":"xhigh"},"standard":{"min":"medium","max":"xhigh"}}),
-        ),
-    ] {
-        assert_eq!(models[engine]["tiers"][model], tiers, "{model}");
-        assert_eq!(
-            models[engine]["policy"][model]["tier_efforts"], efforts,
-            "{model}"
-        );
-        assert!(models[engine]["policy"][model]["preferred_for"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("review")));
-    }
-    // The owner's coordinator models, apart from the worker tiers.
-    let tiers = json!({"flagship":{"min":"high","max":"xhigh"},"deep":{"min":"medium","max":"high"},
-        "standard":{"min":"medium","max":"medium"},"light":{"min":"low","max":"low"}});
+    assert_eq!(preset["language"], "ru");
+    let auxiliary = json!({"engine":"codex-acp","model":"gpt-6-luna","effort":"low"});
+    assert_eq!(preset["auxiliary_models"], json!({
+        "title":auxiliary,"sprint_title":auxiliary,"commit":auxiliary,"squash":auxiliary,"push":auxiliary
+    }));
+    // This digest covers the complete portable asset, including priority
+    // order within arrays and the disabled example tools.
+    use sha2::{Digest, Sha256};
     assert_eq!(
-        routing["coordinator_models"],
-        json!([
-            {"engine":claude,"model":"opus","tiers":tiers},
-            {"engine":"codex-acp","model":"gpt-6.2-astra","tiers":tiers},
-        ])
+        format!("{:x}", Sha256::digest(serde_json::to_vec(&preset).unwrap())),
+        "ca326d0f314f09cb75356e4c697a2a33d7805d1f1ae68b5e83dec3c0b1d1c48e"
     );
+    let flagship = json!({"flagship":{"min":"low","max":"xhigh"}});
+    let other = json!({"deep":{"min":"high","max":"xhigh"},
+        "standard":{"min":"medium","max":"high"},"light":{"min":"medium","max":"medium"}});
+    assert_eq!(routing["coordinator_models"], json!([
+        {"engine":claude,"model":"opus","tiers":flagship},
+        {"engine":"codex-acp","model":"gpt-6.2-astra","tiers":flagship},
+        {"engine":"codex-acp","model":"gpt-6.2-sol","tiers":other},
+        {"engine":claude,"model":"sonnet","tiers":other},
+    ]));
     assert_eq!(
         preset["coordinator"],
         json!({"engine":claude,"model":"opus","parameters":{"thought_level":"medium"}})
@@ -1024,9 +987,7 @@ fn preset_associates_the_sonnet_window_with_both_exact_sonnet_routes() {
         frontend_design,
         [
             (claude, "opus"),
-            (claude, "sonnet"),
-            ("codex-acp", "gpt-6.2-astra"),
-            ("codex-acp", "gpt-6.2-sol")
+            ("codex-acp", "gpt-6.2-astra")
         ]
     );
 }
@@ -1061,19 +1022,26 @@ fn preset_routing_preferences_and_role_tiers_follow_complexity() {
         ],
     );
     f.write("config/cortex/routing.json", &preset["routing"]);
+    f.write(
+        "config/cortex/defaults.json",
+        &json!({"defaults":{"coordinator":preset["coordinator"],"language":preset["language"]}}),
+    );
     let resolver = f.load().unwrap();
     let evidence = Default::default();
-    assert_eq!(preset["coordinator"]["model"], "opus");
+    let coordinator = resolver.coordinator().unwrap();
+    assert_eq!(coordinator.model(), "opus");
+    assert_eq!(coordinator.parameters["thought_level"], "medium");
     let menu = resolver.menu(&evidence).unwrap();
     for tier in ["light", "standard"] {
         let models = menu["tiers"][tier].as_array().unwrap();
+        assert!(models.iter().any(|route| route["model"] == "gpt-6-luna"));
         assert_eq!(
             models.iter().any(|route| route["model"] == "sonnet"),
             tier == "standard"
         );
         assert_eq!(
             models.iter().any(|route| route["model"] == "gpt-6.1-terra"),
-            tier == "light"
+            tier == "standard"
         );
         assert!(models
             .iter()
@@ -1137,48 +1105,12 @@ fn preset_routing_preferences_and_role_tiers_follow_complexity() {
                 .unwrap();
             let decision = &selected.decision;
             assert_eq!(decision["role_tier"], tier);
-            // With no eligible preferred light writer, low-complexity writing
-            // uses standard; low-complexity testing can still use light Terra.
-            let actual_tier = if (tier, role) == ("light", "worker-technical-writer") {
-                "standard"
-            } else {
-                tier
-            };
-            assert_eq!(decision["tier"], actual_tier);
-            assert_eq!(decision["purpose"]["status"], "honoured");
-            let expected = if actual_tier == "light" {
-                vec!["codex-acp/gpt-6.1-terra"]
-            } else {
-                vec!["claude-agent-acp/sonnet", "codex-acp/gpt-6.2-sol"]
-            };
-            let preferred = decision["purpose"]["preferred"].as_array().unwrap();
-            assert_eq!(
-                preferred
-                    .iter()
-                    .map(|v| v.as_str().unwrap())
-                    .collect::<BTreeSet<_>>(),
-                expected.iter().copied().collect::<BTreeSet<_>>(),
-                "{role}/{tier}"
-            );
-            let candidates = decision["candidates"].as_array().unwrap();
-            assert!(candidates
-                .iter()
-                .take(expected.len())
-                .all(|c| { expected.contains(&c["route"].as_str().unwrap()) }));
-            assert!(candidates
-                .iter()
-                .all(|c| c["route"] != "claude-agent-acp/claude-sonnet-5"));
-            // The owner worker ranges move the tier target into each tier's range
-            // (deep high..xhigh, standard medium..xhigh, and the light model's range).
-            let effort = match (selected.model(), actual_tier) {
-                ("gpt-6.1-terra", _) => "medium",
-                (_, "deep") | ("haiku" | "gpt-6-luna", "light") => "high",
-                _ => "medium",
-            };
-            assert_eq!(
-                selected.parameters["thought_level"], effort,
-                "{role}/{tier}"
-            );
+            // The light pool's explicit testing preference applies to Luna.
+            if role == "worker-qa-engineer" && tier == "light" {
+                assert_eq!(selected.model(), "gpt-6-luna");
+                assert_eq!(selected.parameters["thought_level"], "high");
+            }
+            assert_ne!(selected.model(), "claude-sonnet-5");
         }
     }
 }

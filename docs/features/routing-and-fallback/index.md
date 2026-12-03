@@ -489,12 +489,12 @@ availability and quota rules remain controlling. Preferences cannot promote
 a model into a different tier. See [configuration](../../configuration.md#user-routing-profiles).
 
 The install snapshot uses the portable `claude-agent-acp/opus` coordinator at
-medium effort and explicitly denies `opencode/*`. Sonnet (`sonnet`) and Sol
-are standard and deep candidates; Terra is light only; Opus and Astra are deep
-and flagship. Haiku and Luna are light-only and preferred for investigation,
-with no standard-testing stretch. The `seven_day_sonnet` window maps to
+medium effort and explicitly denies `opencode/*`. Sonnet is standard and deep,
+Sol is deep, Terra is standard, and Opus and Astra are deep and flagship.
+Haiku is light and prefers investigation. Luna is light and standard and
+also lists implementation, testing and debugging. The `seven_day_sonnet` window maps to
 both Sonnet IDs, including the optional standard/light candidate `claude-sonnet-5`. Codex selection and Settings compare the account read with native and private rollouts and use the newest observation per window.
-Opus and Astra list frontend design implementation and review, without a
+Opus and Astra list frontend design implementation without a
 written condition. Frontend-design routing uses the structured preference on
 the affinity engine. Standard-tier plain design or
 frontend work cannot select Opus or Astra at that tier, even with an exact hint.
@@ -550,32 +550,26 @@ retain soft affinity and ordinary conditional-hint/retry rules.
 
 ## Current preset
 
-The installation preset copies the owner's production `default` profile
-routing (models, tiers, effort floors and maximums, worker tier ranges,
-preferences and quota windows) and adds the owner's coordinator models
-(`coordinator_models`):
+The installation preset copies the production routing settings, including
+preferences, quota windows and the coordinator model list.
 
 | Coordinator model | Categories and effort ranges |
 | --- | --- |
-| Claude `opus` (Opus 5.5) | Flagship high → xhigh; Deep medium → high; Standard medium; Light low |
-| Codex `gpt-6.2-astra` (Astra 6.2) | Flagship high → xhigh; Deep medium → high; Standard medium; Light low |
+| Claude `opus` | Flagship low to xhigh |
+| Codex `gpt-6.2-astra` | Flagship low to xhigh |
+| Codex `gpt-6.2-sol` | Deep high to xhigh, Standard medium to high, Light medium |
+| Claude `sonnet` | Deep high to xhigh, Standard medium to high, Light medium |
 
-Worker ranges are separate: Sonnet and Sol use high–xhigh for deep and
-medium–xhigh for standard; Opus and Astra use high–xhigh for flagship and
-medium–xhigh for deep. Haiku and Luna use high–xhigh for light, Terra uses
-medium–xhigh for light, and disabled Fable has no per-tier range.
-The coordinator default is `claude-agent-acp/opus` at medium effort. The full table is in
+The coordinator default is `claude-agent-acp/opus` at medium effort. The worker tiers and ranges are in
 [configuration](../../configuration.md#fresh-install-owner-default-snapshot).
 Existing installations keep their own files; **Reset to default preset**
 adopts the preset explicitly, with private backups.
 
 ### Haiku 5.5 and Luna
 
-The installation preset enables `claude-agent-acp/haiku` with the same worker
-policy as `codex-acp/gpt-6-luna`: light tier only, no `also_standard_for`,
-and investigation as their only preferred work kind. Both keep the
-high/xhigh/max ladder and global max ceiling, while their light range is
-high–xhigh. Haiku's exact quota label is `seven_day_haiku`.
+The preset puts Haiku at light with a high to max range and an investigation
+preference. Luna has light (high to xhigh) and standard (xhigh to max) ranges.
+Both keep the high/xhigh/max ladder. Haiku's exact quota label is `seven_day_haiku`.
 This alias is observed as Haiku 5.5 only in the independently inspected
 SDK 0.3.293 refresh; upstream adapter 0.87.0's SDK 0.3.287 resolves it to
 Haiku 4.5. See [catalog/effort evidence](../claude-engine/index.md#haiku-55-catalog-and-effort-evidence).
@@ -876,9 +870,9 @@ place one model in several tiers (`models.<engine>.tiers` as a list), which
 makes it a candidate of each and runs it at the effort of the tier it was
 chosen for. An unavailable
 role tier searches the nearest tier permitted by policy; flagship is never a
-starting tier except for a node the user explicitly asked to run on it. The bundled preset puts Haiku in automatic selection at the light tier and
-denies only its exact Haiku 4.5 identity, `claude-agent-acp/claude-haiku-4-5-20251001`;
-`deny` and `providers` still apply. A bare `haiku` token in `deny` would deny
+starting tier except for a node the user explicitly asked to run on it. The
+bundled preset enables the bare Haiku alias at light. The versioned Haiku 4.5
+identity is outside its enabled set. A bare `haiku` token in `deny` would deny
 every Haiku id and alias everywhere (see [configuration](../../configuration.md#routing-rules)).
 OpenCode routes stay out of automatic selection unless `auto_allow` lists the
 exact `opencode/<provider>/<model>` route. A pin is
@@ -897,9 +891,8 @@ runs on a stronger tier than its own because another engine lacks a model in
 that tier. The preset's light tier holds two models, Haiku (Claude) and Luna
 (Codex), so light work (including low-complexity planning, general work and
 technical writing, and low- or normal-complexity exploration) can run on either
-engine; the rank chooses between them by quota, usage and preference. Light
-models serve standard work only through `also_standard_for`, which is empty for
-both. The rank falls back to
+engine, subject to quota, usage and preference. The preset also places Luna
+directly in standard. The rank falls back to
 another tier only when **no** engine has a usable model in the task's tier
 (`_FALLBACK_ORDER`). Rank version 3 briefly added a stronger model from the
 other engine as a `cross_tier` candidate; that was removed in rank version 4,

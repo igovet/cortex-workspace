@@ -86,54 +86,52 @@
               "xhigh",
               "max"
             ],
-            "preferred_for": [
-              "investigation"
-            ],
             "tier_efforts": {
               "light": {
-                "max": "xhigh",
+                "max": "max",
                 "min": "high"
               }
-            }
+            },
+            "preferred_for": [
+              "investigation"
+            ]
           },
           "opus": {
-            "effort_floor": "medium",
+            "effort_floor": "low",
             "max_effort": "xhigh",
-            "preferred_for": [
-              "design",
-              "planning",
-              "implementation_frontend_design",
-              "review",
-              "implementation_backend",
-              "implementation_frontend",
-              "consultation"
-            ],
-            "request_names": [
-              "opus",
-              "опус"
-            ],
             "tier_efforts": {
               "deep": {
-                "max": "xhigh",
-                "min": "medium"
+                "max": "high",
+                "min": "low"
               },
               "flagship": {
                 "max": "xhigh",
                 "min": "high"
               }
-            }
+            },
+            "preferred_for": [
+              "design",
+              "planning",
+              "implementation_frontend_design",
+              "consultation",
+              "writing"
+            ],
+            "request_names": [
+              "opus",
+              "опус"
+            ]
           },
           "sonnet": {
             "effort_floor": "medium",
             "max_effort": "xhigh",
             "tier_efforts": {
               "deep": {
-                "min": "high",
-                "max": "xhigh"
+                "max": "xhigh",
+                "min": "high"
               },
               "standard": {
-                "min": "medium",
-                "max": "xhigh"
+                "max": "high",
+                "min": "medium"
               }
             },
             "preferred_for": [
@@ -145,9 +143,9 @@
               "analysis",
               "review",
               "testing",
-              "writing",
-              "implementation_frontend_design"
-            ]
+              "writing"
+            ],
+            "preferred_when": "Use this model normally for all selected work types except implementation. For implementation work, use this model only if the Codex engine is unavailable or has already attempted the task and failed to complete it successfully."
           }
         }
       },
@@ -159,16 +157,16 @@
           "gpt-6.1-terra"
         ],
         "tiers": {
-          "gpt-6-luna": "light",
-          "gpt-6.1-terra": "light",
+          "gpt-6-luna": [
+            "standard",
+            "light"
+          ],
+          "gpt-6.1-terra": "standard",
           "gpt-6.2-astra": [
             "flagship",
             "deep"
           ],
-          "gpt-6.2-sol": [
-            "deep",
-            "standard"
-          ]
+          "gpt-6.2-sol": "deep"
         },
         "policy": {
           "gpt-6-luna": {
@@ -179,19 +177,33 @@
               "xhigh",
               "max"
             ],
-            "preferred_for": [
-              "investigation"
-            ],
             "tier_efforts": {
               "light": {
                 "max": "xhigh",
                 "min": "high"
+              },
+              "standard": {
+                "max": "max",
+                "min": "xhigh"
               }
-            }
+            },
+            "preferred_for": [
+              "investigation",
+              "implementation_backend",
+              "implementation_frontend",
+              "testing",
+              "debugging"
+            ]
           },
           "gpt-6.1-terra": {
-            "effort_floor": "medium",
-            "max_effort": "high",
+            "effort_floor": "high",
+            "max_effort": "max",
+            "tier_efforts": {
+              "standard": {
+                "max": "max",
+                "min": "high"
+              }
+            },
             "preferred_for": [
               "testing",
               "debugging",
@@ -202,52 +214,40 @@
               "design",
               "planning",
               "analysis"
-            ],
-            "tier_efforts": {
-              "light": {
-                "max": "xhigh",
-                "min": "medium"
-              }
-            }
+            ]
           },
           "gpt-6.2-astra": {
             "effort_floor": "low",
             "max_effort": "high",
-            "preferred_for": [
-              "design",
-              "planning",
-              "review",
-              "implementation_frontend_design",
-              "implementation_backend",
-              "implementation_frontend",
-              "consultation"
-            ],
-            "request_names": [
-              "astra",
-              "астр"
-            ],
             "tier_efforts": {
               "deep": {
-                "max": "xhigh",
-                "min": "medium"
+                "max": "high",
+                "min": "low"
               },
               "flagship": {
                 "max": "xhigh",
                 "min": "high"
               }
-            }
+            },
+            "preferred_for": [
+              "design",
+              "planning",
+              "implementation_frontend_design",
+              "consultation",
+              "writing"
+            ],
+            "request_names": [
+              "astra",
+              "астр"
+            ]
           },
           "gpt-6.2-sol": {
             "effort_floor": "medium",
             "max_effort": "xhigh",
             "tier_efforts": {
               "deep": {
-                "min": "high",
-                "max": "xhigh"
-              },
-              "standard": {
-                "min": "medium",
-                "max": "xhigh"
+                "max": "xhigh",
+                "min": "medium"
               }
             },
             "preferred_for": [
@@ -259,8 +259,7 @@
               "analysis",
               "writing",
               "debugging",
-              "testing",
-              "implementation_frontend_design"
+              "testing"
             ]
           }
         }
@@ -301,20 +300,8 @@
         "model": "opus",
         "tiers": {
           "flagship": {
-            "min": "high",
-            "max": "xhigh"
-          },
-          "deep": {
-            "min": "medium",
-            "max": "high"
-          },
-          "standard": {
-            "min": "medium",
-            "max": "medium"
-          },
-          "light": {
             "min": "low",
-            "max": "low"
+            "max": "xhigh"
           }
         }
       },
@@ -323,20 +310,44 @@
         "model": "gpt-6.2-astra",
         "tiers": {
           "flagship": {
+            "min": "low",
+            "max": "xhigh"
+          }
+        }
+      },
+      {
+        "engine": "codex-acp",
+        "model": "gpt-6.2-sol",
+        "tiers": {
+          "deep": {
             "min": "high",
             "max": "xhigh"
           },
-          "deep": {
+          "standard": {
             "min": "medium",
             "max": "high"
           },
-          "standard": {
+          "light": {
             "min": "medium",
             "max": "medium"
+          }
+        }
+      },
+      {
+        "engine": "claude-agent-acp",
+        "model": "sonnet",
+        "tiers": {
+          "deep": {
+            "min": "high",
+            "max": "xhigh"
+          },
+          "standard": {
+            "min": "medium",
+            "max": "high"
           },
           "light": {
-            "min": "low",
-            "max": "low"
+            "min": "medium",
+            "max": "medium"
           }
         }
       }
@@ -349,7 +360,7 @@
       "thought_level": "medium"
     }
   },
-  "language": null,
+  "language": "ru",
   "mcp_servers": {
     "codebase-memory-mcp": {
       "command": "/path/to/codebase-memory-mcp",
@@ -506,6 +517,33 @@
       ],
       "network": true,
       "runtime_dir_env": []
+    }
+  },
+  "auxiliary_models": {
+    "commit": {
+      "effort": "low",
+      "engine": "codex-acp",
+      "model": "gpt-6-luna"
+    },
+    "push": {
+      "effort": "low",
+      "engine": "codex-acp",
+      "model": "gpt-6-luna"
+    },
+    "sprint_title": {
+      "effort": "low",
+      "engine": "codex-acp",
+      "model": "gpt-6-luna"
+    },
+    "squash": {
+      "effort": "low",
+      "engine": "codex-acp",
+      "model": "gpt-6-luna"
+    },
+    "title": {
+      "effort": "low",
+      "engine": "codex-acp",
+      "model": "gpt-6-luna"
     }
   }
 }

@@ -1,4 +1,4 @@
-//! Machine-owned auxiliary model choices, separate from presets and routing profiles.
+//! Machine-owned auxiliary model choices, separate from routing profile capture.
 use super::*;
 use crate::native_routes::{
     read_bytes,
@@ -23,6 +23,11 @@ pub(in crate::machine) fn project(environment: &RouteEnvironment, view: &mut Val
         });
         return;
     };
+    if revision == "absent" {
+        if let Some(missing) = view["config"]["files"]["missing"].as_array_mut() {
+            missing.push(json!(FILE));
+        }
+    }
     let resolver = RouteResolver::load_machine(environment.clone()).ok();
     let automatic = resolver
         .as_ref()

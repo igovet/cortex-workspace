@@ -246,6 +246,17 @@ fn apply_inner(
         before[3] = Some(body.clone());
         plans.push((3, body));
     }
+    let auxiliary_path = folder.join(crate::native_routes::short_text::FILE);
+    let auxiliary = match auxiliary_path.symlink_metadata() {
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Some(super::bundled_auxiliary_defaults()?)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    settings["auxiliary_models"] = json!({"path":auxiliary_path,
+        "status":if auxiliary.is_some() {"created"} else {"existing"},
+        "changed":auxiliary.is_some()});
     // Budget before publishing any setting; no post-effect delegation.
     for i in 0..4 {
         reply["files"][names[i]] = json!({"revision":write::token(before[i].as_deref()),
@@ -253,15 +264,19 @@ fn apply_inner(
     }
     reply["revision"] = json!(preset::combined_revision(&before));
     reply["settings"] = settings;
-    reply["changed"] = json!(!plans.is_empty());
+    reply["changed"] = json!(!plans.is_empty() || auxiliary.is_some());
     if serde_json::to_vec(&reply).unwrap().len() > FRAME_BUDGET {
         return Err(refuse(
             "machine_reply_too_large",
             "Settings exceed the native write limit.",
         ));
     }
-    for (published, (index, body)) in plans.into_iter().enumerate() {
-        let created = publish(&folder.join(files[index]), &body).map_err(|error| {
+    let publications = plans
+        .into_iter()
+        .map(|(index, body)| (folder.join(files[index]), body))
+        .chain(auxiliary.into_iter().map(|body| (auxiliary_path.clone(), body)));
+    for (published, (path, body)) in publications.enumerate() {
+        let created = publish(&path, &body).map_err(|error| {
             if published > 0 { refuse("machine_outcome_unknown",
                 "Some preset files were created before publication failed. Inspect settings before retrying.") } else { error }
         })?;

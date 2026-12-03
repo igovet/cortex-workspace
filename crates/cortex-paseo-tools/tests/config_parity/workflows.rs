@@ -86,50 +86,6 @@ fn normalize(text: &str, timestamped: bool) -> String {
     }
 }
 
-/// The shipped preset's reply language is Automatic (`null`) in the current
-/// contract. The frozen Python oracle predates that deliberate preset change.
-/// Keep the parity comparison strict everywhere else, and adjust only these
-/// two preset workflows plus revisions derived from their defaults document.
-fn current_preset_contract(value: &mut Value) {
-    fn language(v: &mut Value) {
-        match v {
-            Value::Object(map) => {
-                if map.get("language").and_then(Value::as_str) == Some("ru") {
-                    map.insert("language".into(), Value::Null);
-                }
-                for child in map.values_mut() {
-                    language(child);
-                }
-            }
-            Value::Array(items) => {
-                for child in items {
-                    language(child);
-                }
-            }
-            _ => {}
-        }
-    }
-    language(value);
-    // Profile views omit an Automatic language rather than serializing a
-    // null field inside the nested user-defaults payload.
-    if let Some(profiles) = value
-        .get_mut("result")
-        .and_then(|v| v.get_mut("profiles"))
-        .and_then(Value::as_array_mut)
-    {
-        for profile in profiles {
-            if profile.pointer("/settings/user_defaults/defaults/language") == Some(&Value::Null) {
-                if let Some(defaults) = profile
-                    .pointer_mut("/settings/user_defaults/defaults")
-                    .and_then(Value::as_object_mut)
-                {
-                    defaults.remove("language");
-                }
-            }
-        }
-    }
-}
-
 fn normalize_preset_revisions(value: &mut Value) {
     match value {
         Value::String(text)
@@ -153,25 +109,13 @@ fn normalize_preset_revisions(value: &mut Value) {
     }
 }
 
-fn current_preset_tree(expected: &str) -> String {
-    let lines: Vec<String> = expected
-        .lines()
-        .map(|line| line.replace("\"language\": \"ru\"", "\"language\": null"))
-        .collect();
-    lines.join("\n")
-}
-
-fn without_preset_review(text: &str) -> String {
+fn without_auxiliary_preset(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let Some(start) = lines
         .iter()
-        .position(|line| line.contains("/preset-review.json f"))
+        .position(|line| line.contains("/auxiliary-models.json f"))
     else {
-        return lines
-            .into_iter()
-            .filter(|line| !line.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
+        return text.to_owned();
     };
     let end = lines
         .iter()
@@ -184,7 +128,6 @@ fn without_preset_review(text: &str) -> String {
         .iter()
         .chain(lines[end..].iter())
         .copied()
-        .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -301,6 +244,10 @@ fn play(fixture: &mut Fixture, case: &Case) -> (Vec<(Vec<u8>, Option<i32>)>, Str
 }
 
 pub fn run(fixture: &mut Fixture, report: &mut Report, route: &str) {
+    let bundled: Value = serde_json::from_str(include_str!(
+        "../../../../policy/model-settings-default.json"
+    )).unwrap();
+
     for case in cases(route) {
         let recorded = fixture.oracle(&format!("workflow/{}", case.name));
         let python: Vec<(Vec<u8>, Option<i32>)> = recorded["answers"]
@@ -322,10 +269,26 @@ pub fn run(fixture: &mut Fixture, report: &mut Report, route: &str) {
                 ));
             }
             let label = format!("{}/{index}", case.name);
-            if matches!(case.name, "preset-fresh" | "preset-reset") {
+            if case.name.starts_with("preset-") {
                 let parse = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).ok();
                 if let (Some(mut expected), Some(actual)) = (parse(&p.0), parse(&r.0)) {
-                    current_preset_contract(&mut expected);
+                    if let Some(settings) = expected.pointer_mut("/result/settings") {
+                        if let Some(path) = settings["routing"]["path"].as_str() {
+                            let path = path.replace("/routing.json", "/auxiliary-models.json");
+                            let created = case.name != "preset-fresh" || index == 1;
+                            settings["auxiliary_models"] = serde_json::json!({"path":path,
+                                "status":if created {"created"} else {"existing"},"changed":created});
+                            if created {
+                                expected["result"]["changed"] = Value::Bool(true);
+                            }
+                        }
+                    }
+                    if let Some(routing) =
+                        expected.pointer_mut("/result/profiles/0/settings/routing")
+                    {
+                        *routing = bundled["routing"].clone();
+                    }
+
                     normalize_preset_revisions(&mut expected);
                     let mut actual = actual;
                     normalize_preset_revisions(&mut actual);
@@ -353,23 +316,27 @@ pub fn run(fixture: &mut Fixture, report: &mut Report, route: &str) {
         }
         report.cases += 1;
         let preset_contract = matches!(case.name, "preset-fresh" | "preset-reset");
-        let raw_rust_tree = rust_tree.clone();
-        let (python_tree, rust_tree) = if preset_contract {
-            (
-                current_preset_tree(&without_preset_review(&python_tree)),
-                without_preset_review(&rust_tree),
-            )
-        } else {
-            (python_tree.clone(), rust_tree.clone())
-        };
-        if preset_contract {
-            if !raw_rust_tree.contains("\"language\": null")
-                || !has_current_preset_review(fixture, &raw_rust_tree)
+        let creates_auxiliary = case.name == "preset-fresh" || case.name.starts_with("preset-apply-");
+        if creates_auxiliary {
+            let path = fixture.at("config/cortex/auxiliary-models.json");
+            if fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                != Some(bundled["auxiliary_models"].clone())
+                || fs::metadata(&path).is_ok_and(|m| m.permissions().mode() & 0o777 != 0o600)
             {
-                report.failures.push(format!(
-                    "{}: current preset contract markers missing",
-                    case.name
-                ));
+                report.failures.push(format!("{}: auxiliary settings differ from the preset", case.name));
+            }
+        }
+        let rust_tree = if creates_auxiliary { without_auxiliary_preset(&rust_tree) } else { rust_tree };
+        if preset_contract {
+            let content = |file| fs::read(fixture.at(file)).ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            if content("config/cortex/routing.json") != Some(bundled["routing"].clone())
+                || content("config/cortex/defaults.json") != Some(serde_json::json!({
+                    "defaults":{"coordinator":bundled["coordinator"],"language":bundled["language"]}
+                }))
+                || !has_current_preset_review(fixture, &rust_tree)
+            {
+                report.failures.push(format!("{}: current preset contract markers missing", case.name));
             }
         } else if python_tree != rust_tree {
             let diff: Vec<_> = python_tree

@@ -47,10 +47,25 @@ fn apply_the_recorded_oracle_complete_replies_files_and_modes() {
         "../../tests/fixtures/config-apply-python.json"
     ))
     .unwrap();
+    use preset::oracle_delta as delta;
+    let stock = c["cases"][0]["files"]["routing.json"]["content"].as_str().unwrap();
+    let stock_value: Value = serde_json::from_str(stock).unwrap();
+    let bundled = delta::bundled_routing();
+    let indent = |body: &str| body.trim_end().replace('\n', "\n        ");
     for case in c["cases"].as_array().unwrap() {
         let f = Fixture::new();
         crate::local::private_tree(&f.folder()).unwrap();
-        for (n, b) in case["initial"].as_object().unwrap() {
+        let mut initial = case["initial"].clone();
+        if let Some(body) = initial["routing.json"].as_str() {
+            if serde_json::from_str::<Value>(body).ok() == Some(stock_value.clone()) {
+                initial["routing.json"] = json!(if body == stock {
+                    bundled.clone()
+                } else {
+                    format!(" \n{bundled}\n")
+                });
+            }
+        }
+        for (n, b) in initial.as_object().unwrap() {
             let p = f.folder().join(n);
             fs::write(&p, b.as_str().unwrap()).unwrap();
             fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
@@ -67,55 +82,37 @@ fn apply_the_recorded_oracle_complete_replies_files_and_modes() {
             )
             .unwrap()
         };
-        // Keep the historical corpus intact. Overlay only the two intentional
-        // contract changes: Automatic for newly written defaults, and a private
-        // baseline for a freshly created pair. Still compare every byte and mode.
-        use preset::oracle_delta as delta;
+        // Keep historical reply, backup and mode expectations. Substitute the
+        // new public routing asset wherever the old fixture used the stock one.
         let mut expected_reply = expand(&case["reply"]);
         let mut expected_files = expand(&case["files"]);
-        let had_defaults = case["initial"]["defaults.json"].is_string();
-        let had_routing = case["initial"]["routing.json"].is_string();
-        let old_defaults_revision =
-            expected_reply["result"]["files"]["defaults"]["revision"].clone();
-        if !had_defaults {
-            delta::defaults_changed(&mut expected_reply, &mut expected_files);
-        }
+        let routing = initial["routing.json"].as_str().unwrap_or(&bundled);
+        delta::update_routing(&mut expected_reply, &mut expected_files, routing);
         let result = &mut expected_reply["result"];
         if result["settings"]["routing_profiles"]["status"] == "created" {
-            if had_defaults {
-                // The existing Russian default is now a customization. Do not
-                // seed an applied default profile from it.
-                expected_files
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("routing-profiles.json");
-                result["files"]["routing_profiles"] =
-                    json!({"revision":"absent","status":"absent"});
-                result["settings"]["routing_profiles"]["status"] = json!("custom_settings");
-                result["settings"]["routing_profiles"]["changed"] = json!(false);
-                result["changed"] = json!(result["settings"]
-                    .as_object()
-                    .unwrap()
-                    .values()
-                    .any(|file| file["changed"] == true));
-            } else {
-                // The profile capture omits the Automatic language preference.
-                let old = expected_files["routing-profiles.json"]["content"]
-                    .as_str()
-                    .unwrap();
-                let language = ",\n            \"language\": \"ru\"";
-                assert_eq!(old.matches(language).count(), 1);
-                let profile = old.replace(language, "").replace(
-                    old_defaults_revision.as_str().unwrap(),
-                    result["files"]["defaults"]["revision"].as_str().unwrap(),
-                );
-                result["files"]["routing_profiles"]["revision"] = json!(delta::token(&profile));
-                expected_files["routing-profiles.json"]["content"] = json!(profile);
-            }
+            let old = expected_files["routing-profiles.json"]["content"].as_str().unwrap();
+            let old_routing_token = case["reply"]["result"]["files"]["routing"]["revision"]
+                .as_str().unwrap();
+            let old_body = indent(stock);
+            assert_eq!(old.matches(&old_body).count(), 1);
+            let profile = old.replace(&old_body, &indent(&bundled)).replace(
+                old_routing_token,
+                result["files"]["routing"]["revision"].as_str().unwrap(),
+            );
+            result["files"]["routing_profiles"]["revision"] = json!(delta::token(&profile));
+            expected_files["routing-profiles.json"]["content"] = json!(profile);
         }
-        if !had_defaults && !had_routing {
+        if initial["routing.json"].is_null() && initial["defaults.json"].is_null() {
             delta::baseline(&mut expected_files);
         }
+        result["settings"]["auxiliary_models"] = json!({
+            "path":f.folder().join("auxiliary-models.json"),"status":"created","changed":true
+        });
+        result["changed"] = json!(true);
+        let auxiliary = super::super::bundled_auxiliary_defaults().unwrap();
+        expected_files["auxiliary-models.json"] = json!({
+            "content":String::from_utf8(auxiliary).unwrap(),"mode":0o600
+        });
         assert_eq!(actual, expected_reply, "{}", case["name"]);
         let mut files = json!({});
         for e in fs::read_dir(f.folder()).unwrap() {
@@ -130,6 +127,19 @@ fn apply_the_recorded_oracle_complete_replies_files_and_modes() {
         );
     }
 }
+#[test]
+fn applying_the_preset_preserves_existing_auxiliary_choices() {
+    let f = Fixture::new();
+    crate::local::private_tree(&f.folder()).unwrap();
+    let file = f.folder().join("auxiliary-models.json");
+    let original = b"{}\n";
+    fs::write(&file, original).unwrap();
+    let reply = apply_with(&f.config, "clock", create).unwrap();
+    assert_eq!(reply["settings"]["auxiliary_models"]["status"], "existing");
+    assert_eq!(reply["settings"]["auxiliary_models"]["changed"], false);
+    assert_eq!(fs::read(file).unwrap(), original);
+}
+
 #[test]
 fn publication_never_replaces_a_racing_owner_file_or_replays_uncertainty() {
     let f = Fixture::new();

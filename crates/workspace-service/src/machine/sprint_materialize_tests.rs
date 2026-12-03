@@ -1100,3 +1100,210 @@ fn task_rename_publication_keeps_commit_and_rolls_back_failed_write() {
     super::resolve_publication_with(&mut failed, |_| Ok(None)).unwrap();
     assert_eq!(failed, previous);
 }
+
+#[test]
+fn bundled_coordinators_bind_sprint_members_at_materialization_and_dispatch() {
+    use crate::native_routes::{catalog_route_id, ConfiguredRoutes, RouteEnvironment};
+    use crate::native_runtime::NativeRoutes;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+
+    for (codex, claude, omit_flagship, pin, expected) in [
+        (
+            Some(None),
+            Some(None),
+            false,
+            None,
+            ["opus", "gpt-6.2-sol", "gpt-6.2-sol"],
+        ),
+        (
+            Some(Some(20)),
+            Some(Some(95)),
+            false,
+            None,
+            ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-sol"],
+        ),
+        (
+            Some(Some(100)),
+            Some(Some(10)),
+            false,
+            None,
+            ["opus", "sonnet", "sonnet"],
+        ),
+        (
+            Some(None),
+            None,
+            false,
+            None,
+            ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-sol"],
+        ),
+        (None, Some(None), false, None, ["opus", "sonnet", "sonnet"]),
+        (Some(None), Some(None), true, None, ["gpt-6.2-sol"; 3]),
+        (
+            Some(None),
+            Some(None),
+            false,
+            Some(("gpt-6.2-astra", "low")),
+            ["gpt-6.2-astra"; 3],
+        ),
+    ] {
+        let env = env("bundled-routing", 0);
+        let private = env.base.join("routes");
+        let routes = ConfiguredRoutes {
+            environment: RouteEnvironment {
+                home: private.clone(),
+                config: private.join("config"),
+                state: private.join("state"),
+                routing_override: None,
+            },
+            relay: "/bin/true".into(),
+        };
+        let write = |path: PathBuf, value: &Value| {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(path.parent().unwrap())
+                .unwrap();
+            settings::write_json(&path, value).unwrap();
+        };
+        let preset: Value = serde_json::from_str(include_str!(
+            "../../../../policy/model-settings-default.json"
+        ))
+        .unwrap();
+        for (file, value) in [
+            ("routing", preset["routing"].clone()),
+            (
+                "defaults",
+                json!({"defaults":{"coordinator":preset["coordinator"]}}),
+            ),
+        ] {
+            write(
+                routes
+                    .environment
+                    .config
+                    .join(format!("cortex/{file}.json")),
+                &value,
+            );
+        }
+        let mut registry = json!({"schema_version":1,"connections":{}});
+        let mut ids = BTreeMap::new();
+        for (connection, engine, models, quota) in [
+            (
+                "cn_codex",
+                "codex-acp",
+                ["gpt-6.2-astra", "gpt-6.2-sol"],
+                codex,
+            ),
+            ("cn_claude", "claude-agent-acp", ["opus", "sonnet"], claude),
+        ] {
+            let Some(quota) = quota else { continue };
+            let mut record = json!({"engine":engine,"provider":engine,"endpoint":null,"launch_command":["/bin/true"]});
+            let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&record).unwrap()));
+            record["approved_fingerprint"] = json!(fingerprint);
+            record["id"] = json!(connection);
+            record["auth_mode"] = json!("native_account");
+            record["qualified"] = json!(true);
+            record["state"] = json!("configured");
+            record["credential_ref"] =
+                json!({"kind":"engine_native_dir","path":private,"owned":false});
+            registry["connections"][connection] = record;
+            let entries: Vec<_> = models.into_iter().skip(usize::from(omit_flagship)).map(|model| {
+                let pairs: Vec<_> = ["low", "medium", "high", "xhigh"].iter()
+                    .map(|&effort| ("thought_level".to_owned(), effort.to_owned()))
+                    .collect();
+                let id = catalog_route_id(&json!(engine), &json!(connection), &json!(model), pairs.clone());
+                ids.insert(model, id.clone());
+                json!({"connection_id":connection,"catalog_snapshot_id":"cs_fixture",
+                    "route":{"id":id,"engine":engine,"model":model,"connection_id":connection,"supported_parameters":pairs},
+                    "evidence":{"catalog_obtained":{"source":"discovery"}}})
+            }).collect();
+            write(
+                routes
+                    .environment
+                    .state
+                    .join(format!("cortex/catalog/{connection}/cs_fixture.json")),
+                &json!({"snapshot_id":"cs_fixture","entries":entries}),
+            );
+            if let Some(used) = quota {
+                write(
+                    routes
+                        .environment
+                        .state
+                        .join(format!("cortex/quota/{connection}.json")),
+                    &json!({ "primary":{"used":used,"observed_at":1,"source":"cli"},
+                        "seven_day":{"used":used,"observed_at":1,"source":"cli"}}),
+                );
+            }
+        }
+        write(
+            routes.environment.config.join("cortex/connections.json"),
+            &registry,
+        );
+
+        let settings = pin.map_or_else(
+            || json!({"mode":"guarded","language":"en","model":ids[expected[0]],"effort":"medium"}),
+            |(model, effort)| json!({"mode":"guarded","language":"en","model":ids[model],"effort":effort}),
+        );
+        let root = Some(env.root.as_path());
+        let created = super::super::product::sprint(&env.state, "p", &json!({
+            "action":"create","description":"Verify the three complexities","runMode":"hybrid",
+            "checkout":{"kind":"main"},"taskRoute":if pin.is_some() {"sprint"} else {"automatic"},
+            "settings":settings
+        }), root).unwrap();
+        let sprint_id = &created["sprintId"];
+        let plan = json!({"version":1,"items":[
+            {"key":"t1","title":"High","description":"Verify high complexity","dependsOn":[],"complexity":"high"},
+            {"key":"t2","title":"Medium","description":"Verify normal complexity","dependsOn":["t1"],"complexity":"normal"},
+            {"key":"t3","title":"Low","description":"Verify low complexity","dependsOn":["t2"],"complexity":"low"}
+        ]});
+        super::super::product::sprint(&env.state, "p", &json!({
+            "action":"patch","sprintId":sprint_id,"patch":{"plan":plan,"history":[plan],"planning":"ready"}
+        }), root).unwrap();
+        let materialized = materialize_routed(
+            &env.root,
+            "p",
+            &env.state,
+            &json!({
+                "action":"materialize","sprintId":sprint_id,"planVersion":1
+            }),
+            &|complexity| routes.sprint_route(&env.root, complexity).unwrap(),
+        )
+        .unwrap();
+        let drafts = env.drafts();
+        let product = env.saved();
+        let high_tier = if omit_flagship { "deep" } else { "flagship" };
+        for ((key, tier, effort), model) in [
+            ("t1", high_tier, "high"),
+            ("t2", "standard", "medium"),
+            ("t3", "light", "medium"),
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            let effort = pin.map_or(effort, |(_, effort)| effort);
+            let task = task_id("p", sprint_id.as_str().unwrap(), 1, key);
+            assert!(materialized["taskIds"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(task)));
+            let (_, _, options) = drafts.iter().find(|draft| draft.0 == task).unwrap();
+            let settings = &options["settings"];
+            assert_eq!(settings["model"], ids[model], "{key} expected {model}");
+            assert_eq!(settings["effort"], effort, "{key} expected {model}");
+            let recommended = &product["tasks"][&task]["sprintRoute"];
+            if pin.is_none() {
+                assert_eq!(recommended["tier"], tier, "{key}");
+                assert_eq!(recommended["model"], model, "{key}");
+            } else {
+                assert!(recommended.is_null());
+            }
+            let saved = routes
+                .coordinator_pin(&env.root, settings)
+                .unwrap()
+                .unwrap();
+            let dispatched = routes.pinned_route(&env.root, &saved, None).unwrap();
+            assert_eq!(dispatched.model, model);
+            assert_eq!(dispatched.parameters["thought_level"], effort);
+        }
+    }
+}

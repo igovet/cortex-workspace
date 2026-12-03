@@ -98,6 +98,16 @@ fn defaults_are_private_absent_only_and_stable_on_restart() {
     let profile_path = base.join("cortex/routing-profiles.json");
     let preset: Value =
         serde_json::from_str(include_str!("../../../policy/model-settings-default.json")).unwrap();
+    let defaults: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(defaults["defaults"]["language"], "ru");
+    assert_eq!(defaults["defaults"]["coordinator"], preset["coordinator"]);
+    let auxiliary_path = base.join("cortex/auxiliary-models.json");
+    let auxiliary: Value = serde_json::from_slice(&fs::read(&auxiliary_path).unwrap()).unwrap();
+    assert_eq!(auxiliary, preset["auxiliary_models"]);
+    assert_eq!(
+        fs::metadata(&auxiliary_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let mut routing: Value = serde_json::from_slice(&fs::read(&routing_path).unwrap()).unwrap();
     assert_eq!(routing, preset["routing"]);
     let profile: Value = serde_json::from_slice(&fs::read(&profile_path).unwrap()).unwrap();
@@ -107,6 +117,8 @@ fn defaults_are_private_absent_only_and_stable_on_restart() {
         profile["profiles"]["default"]["settings"]["routing"],
         routing
     );
+    assert_eq!(routing["coordinator_models"].as_array().unwrap().len(), 4);
+    fs::write(&auxiliary_path, b"{}\n").unwrap();
 
     // A missing registry must not label otherwise valid customized routing as default.
     fs::remove_file(&profile_path).unwrap();
@@ -117,6 +129,7 @@ fn defaults_are_private_absent_only_and_stable_on_restart() {
     assert!(f.run(false).status.success());
     assert!(!profile_path.exists());
     assert_eq!(fs::read(&routing_path).unwrap(), custom);
+    assert_eq!(fs::read(&auxiliary_path).unwrap(), b"{}\n");
 
     fs::write(&path, b"owner-invalid-json\n").unwrap();
     assert!(f.run(false).status.success());

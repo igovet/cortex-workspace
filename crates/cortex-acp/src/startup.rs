@@ -239,6 +239,13 @@ pub fn seed_defaults(environment: &RouteEnvironment) -> CoreResult<()> {
     if let Some(language) = template.get("language") {
         defaults["language"] = language.clone();
     }
+    if ["routing.json", "defaults.json", "routing-profiles.json"]
+        .iter()
+        .all(|name| matches!(folder.join(name).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+    {
+        let auxiliary = workspace_service::native_runtime::bundled_auxiliary_defaults()?;
+        create_absent(&folder.join("auxiliary-models.json"), &auxiliary)?;
+    }
     let mut created_pair = [false; 2];
     for (index, (name, payload)) in [
         ("routing.json", template["routing"].clone()),

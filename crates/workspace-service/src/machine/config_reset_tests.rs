@@ -76,10 +76,11 @@ fn reset_matches_the_recorded_oracle_replies_all_bytes_and_modes() {
         let f = Fixture::new();
         let mut initial = case["initial"].clone();
         let unchanged = case["name"] == "no-change-still-backs-up";
+        let [bundled_routing, bundled_defaults] =
+            payloads().unwrap().map(|bytes| String::from_utf8(bytes).unwrap());
         if unchanged {
-            initial["defaults.json"] = json!(oracle_delta::automatic(
-                initial["defaults.json"].as_str().unwrap()
-            ));
+            initial["routing.json"] = json!(bundled_routing);
+            initial["defaults.json"] = json!(bundled_defaults);
         }
         f.install(&initial);
         let actual = super::super::super::native::envelope(reset_with(
@@ -96,14 +97,15 @@ fn reset_matches_the_recorded_oracle_replies_all_bytes_and_modes() {
         .unwrap();
         let mut files = case["files"].clone();
         if expected["ok"] == true {
-            oracle_delta::defaults_changed(&mut expected, &mut files);
+            files["defaults.json"]["content"] = json!(bundled_defaults);
+            oracle_delta::update_routing(&mut expected, &mut files, &bundled_routing);
             oracle_delta::baseline(&mut files);
             if unchanged {
-                let backup = format!(
-                    "defaults.json.cortex-backup-{}",
-                    c["stamp"].as_str().unwrap()
-                );
-                files[backup]["content"] = initial["defaults.json"].clone();
+                for file in ["routing.json", "defaults.json"] {
+                    let backup =
+                        format!("{file}.cortex-backup-{}", c["stamp"].as_str().unwrap());
+                    files[backup]["content"] = initial[file].clone();
+                }
             }
         }
         assert_eq!(actual, expected, "{}", case["name"]);

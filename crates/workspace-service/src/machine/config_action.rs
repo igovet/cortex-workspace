@@ -46,6 +46,17 @@ pub fn bundled_preset_baseline() -> std::io::Result<Vec<u8>> {
     Ok(preset_review::baseline_body([&routing, &defaults]))
 }
 
+/// Validated public auxiliary defaults, with no machine-specific account binding.
+pub fn bundled_auxiliary_defaults() -> std::io::Result<Vec<u8>> {
+    let template: Value = serde_json::from_str(preset::TEMPLATE)?;
+    let body = serde_json::to_vec_pretty(&template["auxiliary_models"])?;
+    crate::native_routes::short_text::auxiliary_document(Some(&body))
+        .map_err(std::io::Error::other)?;
+    let mut body = body;
+    body.push(b'\n');
+    Ok(body)
+}
+
 fn unavailable(message: &'static str) -> Refused {
     refuse("config_action_unavailable", message)
 }

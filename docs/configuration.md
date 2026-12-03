@@ -55,7 +55,7 @@ release path. Existing configuration is not copied or migrated across channels.
 |---|---|---|
 | Connection registry | `$XDG_CONFIG_HOME/cortex/connections.json` or `~/.config/cortex/connections.json` | User-wide. Managed by `scripts/cortex-paseo-tools.sh` setup commands (`add-connection`, `add-opencode-connection`, `install-engine`), by Settings > Connections (native-account connections only) and by the startup sync for an engine that has no connection; it has no project override. |
 | Connection secrets | `$XDG_CONFIG_HOME/cortex/secrets/<connection-id>` | User-wide private files, written by setup. Native-account credentials can instead be referenced from the existing user engine directory. |
-| Auxiliary models | `$XDG_CONFIG_HOME/cortex/auxiliary-models.json` | Machine-wide native engine, model and effort by job; separate from presets and profiles. |
+| Auxiliary models | `$XDG_CONFIG_HOME/cortex/auxiliary-models.json` | Machine-wide native engine, model and effort by job. The install preset supplies initial choices independently of saved routing profiles. |
 | User defaults and policy ceiling | `$XDG_CONFIG_HOME/cortex/defaults.json` | User-wide base configuration. |
 | Routing rules | `<project>/.cortex/routing.json`, then `$CORTEX_ROUTING`, then `$XDG_CONFIG_HOME/cortex/routing.json` (or `~/.config/cortex/routing.json`) | First existing file wins; files are not merged. The bundled default preset is written only when the file is absent: by setup, at each agent start and by Settings' Apply action. Existing owner files are never overwritten. See [Default preset](#default-preset). |
 | User routing profiles | `$XDG_CONFIG_HOME/cortex/routing-profiles.json` | Saved owner settings: routing, defaults/ceiling, MCP usage policy and connection limits. Activation materializes these user files; project settings are not captured. |
@@ -852,10 +852,10 @@ Accepted adapter versions: Codex exactly `1.12.0`, `1.13.0`, `2.0.1`, `2.1.1`, `
 
 ## Default preset
 
-`policy/model-settings-default.json` is the bundled preset. It supplies the starting `routing.json` (engines, enabled models, tiers, per-model policy and quota windows), `defaults.json` (coordinator default and Automatic reply language, stored as `null`), and `mcp-servers.json` (disabled examples). A fresh install creates exactly one named profile, `default`, in `routing-profiles.json`, with `active: "default"` and an applied snapshot of all four user sections. Settings selects **Current profile: default** and shows **Applied** (`in_sync`). Cortex writes each file only when it is absent:
+`policy/model-settings-default.json` supplies routing, the coordinator default, Russian reply language, disabled MCP examples and five auxiliary model choices. A fresh install creates the `default` routing profile and marks it applied. Cortex writes each file only when absent.
 
 - `init-storage` seeds the preset files. `install-paseo-plugin` runs it, and so does the Git-install bootstrap (`bootstrap-paseo-git-install`).
-- Every Cortex agent process start repeats the absent-only seeding, so a file that goes missing is restored by the next session. A seeding failure never blocks startup.
+- Every Cortex agent process start repeats the absent-only seeding for routing, defaults and MCP examples. Startup seeds auxiliary choices only for a fresh installation. An established installation can use Apply preset to create its missing auxiliary file.
 - The **Default preset** card in Settings' User defaults section shows whether each file exists. **Apply default preset** appears only while a file is missing and never replaces one.
 
 An existing file is left unchanged even when it is malformed or from an older schema; Cortex does not repair it, merge MCP entries into it, or rename/overwrite saved profiles. If the profile registry is absent, `default` is captured only when routing, defaults and MCP usage policy still match the bundled preset; customized settings are never relabeled as an applied default. This also lets an interrupted first install finish on retry. Preset seeding never adds an engine connection.
@@ -866,7 +866,7 @@ A package update can ship a different bundled preset, but existing `routing.json
 
 - `config.read` carries `config.presetReview`: `state` (`none` for no comparison, `review` for differences with a known change of shipped revision, `comparison` for differences without a known update, or `reviewed` after dismissal), the exact differences (`id`, file, path, `changed` or `added`, your value and the preset value as text), `shippedRevision` and the two owner-file revisions.
 - Values are shown in full. If the complete comparison exceeds the settings reply budget, Defaults explains why it cannot show the differences and offers no selective apply. Nothing is changed.
-- A difference is a field of the shipped preset that the owner's file lacks or sets differently. Arrays count as one field. Fields only the owner has are never listed. The shipped `language: null` (Automatic) therefore appears as an ordinary difference for an owner who stored another language.
+- A difference is a field of the shipped preset that the owner's file lacks or sets differently. Arrays count as one field. Fields only the owner has are never listed. The shipped `language: ru` (Russian) appears as a difference if the owner chose another language or Automatic.
 - Settings → Defaults → **Default preset** shows a banner while the state is `review`, and a quieter row afterwards. **Review changes** lists each difference with its two values; nothing is pre-selected. Changing machines or refreshing either side of the comparison closes it and clears selections. **Take selected** sends `config.action` `apply_preset_differences` with the chosen ids; **Dismiss the rest** sends `dismiss_preset_review` and changes no setting. Both carry the exact shipped and file revisions that were shown.
 - Both actions recheck the shipped and owner-file revisions under the owner lock (`revision_conflict` if any changed). A take recomputes the differences, skips ids that no longer differ, keeps the owner's key order and unrelated fields, keeps a private `<name>.json.cortex-backup-<time>` copy of every changed file and rolls back if the second file cannot be written. It refuses (`preset_difference_invalid`, nothing written) when the result would be a file the loaders reject and the original was not already in that state.
 - Cortex records the shipped baseline in `preset-review.json` beside the settings files when automatic startup creates both files, or when Settings applies a fresh pair or resets. Startup never replaces an existing record or infers a baseline while filling in just one missing file. It also records a reviewed baseline when the owner dismisses or takes every difference. Same-release customization and existing settings without a recorded baseline are shown as comparisons, not package updates.
@@ -1311,9 +1311,8 @@ Reads never rewrite the source file or profile; the policy version remains 2. Th
 
 ### Fresh-install owner default snapshot
 
-The schema-version-1 install snapshot copies the model, tier, effort and
-routing settings of the owner's production `default` profile and adds the
-owner's coordinator models (`coordinator_models`). It ships
+The schema-version-1 install snapshot copies the production model, tier, effort
+and routing settings, including the coordinator model list. It ships
 `claude-agent-acp/opus` at `thought_level: medium` as the coordinator default and
 `language: ru`, without a mode override. The unrestricted user ceiling needs
 no explicit override. Route/connection bindings, account limits and
@@ -1321,24 +1320,26 @@ machine-specific executable paths, environment values and grants are not
 copied. The disabled MCP examples do not opt out of containment. Existing
 registrations and saved profiles are not replaced by seeding.
 
-| Engine / model ID | Automatic tiers | Worker effort range per tier (`tier_efforts`) | Effort floor → maximum (other tiers) | Preference |
-| --- | --- | --- | --- | --- |
-| Claude `opus` (Opus 5.5) | flagship, deep | Flagship high → xhigh; Deep medium → xhigh | medium → xhigh | Design, planning, frontend design implementation, review, backend and frontend implementation, senior consultation |
-| Claude `fable` | flagship | none | low → high | Design (enabled list off) |
-| Claude `haiku` | light | Light high → xhigh | high → max | Investigation only |
-| Claude `sonnet` (Sonnet 5.5) | deep, standard | Deep high → xhigh; Standard medium → xhigh | medium → xhigh | Backend and frontend implementation, operations, debugging, planning, analysis, review, testing, writing and frontend design implementation |
-| Claude `claude-sonnet-5` (disabled) | standard, light | Global range | medium → xhigh | Frontend and backend implementation, investigation, review, analysis, operations, writing, debugging, testing, design and planning |
-| Codex `gpt-6.2-sol` (Sol 6.2) | deep, standard | Deep high → xhigh; Standard medium → xhigh | medium → xhigh | Backend and frontend implementation, planning, review, operations, analysis, writing, debugging, testing and frontend design implementation |
-| Codex `gpt-6.2-astra` (Astra 6.2) | flagship, deep | Flagship high → xhigh; Deep medium → xhigh | low → high | Design, planning, review, frontend design implementation, backend and frontend implementation, senior consultation |
-| Codex `gpt-6-luna` | light | Light high → xhigh | high → max | Investigation only |
-| Codex `gpt-6.1-terra` | light | Light medium → xhigh | medium → high | Testing, debugging, backend and frontend implementation, operations, review, design, planning and analysis |
+| Engine / model ID | Worker tiers | Per-tier worker efforts |
+| --- | --- | --- |
+| Claude `opus` | flagship, deep | Flagship high to xhigh, Deep low to high |
+| Claude `fable` (disabled) | flagship | Global range |
+| Claude `haiku` | light | Light high to max |
+| Claude `sonnet` | deep, standard | Deep high to xhigh, Standard medium to high |
+| Claude `claude-sonnet-5` (disabled) | standard, light | Global range |
+| Codex `gpt-6.2-sol` | deep | Deep medium to xhigh |
+| Codex `gpt-6.2-astra` | flagship, deep | Flagship high to xhigh, Deep low to high |
+| Codex `gpt-6-luna` | standard, light | Standard xhigh to max, Light high to xhigh |
+| Codex `gpt-6.1-terra` | standard | Standard high to max |
 
 The coordinator models, apart from those worker tiers:
 
 | Coordinator model | Categories and effort ranges |
 | --- | --- |
-| Claude `opus` (Opus 5.5) | Flagship high → xhigh; Deep medium → high; Standard medium; Light low |
-| Codex `gpt-6.2-astra` (Astra 6.2) | Flagship high → xhigh; Deep medium → high; Standard medium; Light low |
+| Claude `opus` | Flagship low to xhigh |
+| Codex `gpt-6.2-astra` | Flagship low to xhigh |
+| Codex `gpt-6.2-sol` | Deep high to xhigh, Standard medium to high, Light medium |
+| Claude `sonnet` | Deep high to xhigh, Standard medium to high, Light medium |
 
 Claude and Codex are the configured providers. Claude enables `opus`,
 `haiku` and `sonnet`; `fable` stays in its automatic list but is off, as in
@@ -1346,17 +1347,16 @@ production. `opencode/*` is the only deny entry and OpenCode has no enabled
 models. `claude-sonnet-5` appears in the automatic candidate list and has
 standard and light policies. It becomes eligible only if the owner enables
 that exact ID. The `seven_day_sonnet` window maps to both `sonnet` and `claude-sonnet-5`. Shared account windows apply automatically. Routing shows reported windows and their model scope. Expand **Advanced quota mappings** to edit exceptions.
-Haiku and Luna retain their high/xhigh/max ladders, with automatic light effort
-bounded to high–xhigh and no stretch into standard testing. Sol and Terra no
-longer list investigation as a preference; that does not prohibit their use
-when otherwise eligible. Opus and Astra carry no conditional
-`preferred_when` text, so flagship work reaches them by escalation, an
-explicit request, a `high`-complexity sprint task or a pin.
+Opus and Astra prefer design, planning, frontend design implementation,
+consultation and writing. Sonnet prefers backend and frontend implementation
+only if Codex is unavailable or already tried and failed. Its other preferences
+apply normally. The auxiliary jobs for task and sprint titles, commit, squash
+and push default to `codex-acp/gpt-6-luna` at low effort. An explicit auxiliary
+choice requires an eligible native account with observed model and effort support.
 
 Planner, general, technical-writer and explorer roles request light, standard
 and deep tiers for low, normal and high complexity before escalation. These are requested tiers, not guaranteed selections.
-Opus, Sonnet, Sol and Astra list frontend design implementation; Claude
-affinity still comes first. See
+Opus and Astra list frontend design implementation. Claude affinity comes first. See
 [affinity-bound frontend design](features/routing-and-fallback/index.md#affinity-bound-frontend-design).
 Only the listed coordinator models may coordinate, and the coordinator's
 effort stays inside the union of that model's listed ranges; sprint planning
@@ -1378,11 +1378,10 @@ A Cortex runtime older than that build-name ordering repoints the connection
 to the upstream install at every start; see
 [catalog refresh lifetime and deployed runtimes](features/claude-engine/index.md#catalog-refresh-lifetime-and-deployed-runtimes).
 
-Both `haiku` and `codex-acp/gpt-6-luna` are light-tier only, with no
-`also_standard_for` testing override. Both prefer investigation only and have
-effort floor high, ladder high/xhigh/max and maximum max. Neither configures
-request labels. `seven_day_haiku` associates only the exact `haiku` ID; the
-older versioned Haiku model is not enabled by this preset.
+Haiku prefers investigation at light. Luna lists investigation, backend and
+frontend implementation, testing and debugging across its configured light
+and standard tiers. Both retain the high/xhigh/max effort ladder. The
+`seven_day_haiku` quota window applies to the exact `haiku` ID.
 
 The owner's production routing and selected `default` profile were
 deliberately updated together after private backups; unrelated profile

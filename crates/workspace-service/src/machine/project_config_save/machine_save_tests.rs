@@ -77,10 +77,14 @@ impl Drop for Fixture {
 fn auxiliary_model_settings_save_each_job_and_reject_stale_or_unavailable_choices() {
     let f = Fixture::new();
     let path = f.folder().join("auxiliary-models.json");
-    let mut view = json!({});
+    let mut view = json!({"config":{"files":{"missing":[]}}});
     auxiliary_models::project(&f.environment, &mut view);
     assert_eq!(view["tokens"]["auxiliary_models"], "absent");
     assert_eq!(view["config"]["auxiliaryModels"]["automatic"], Value::Null);
+    assert_eq!(
+        view["config"]["files"]["missing"],
+        json!(["auxiliary-models.json"])
+    );
     let choice = json!({"engine":"codex-acp","model":"gpt-6-luna","effort":"low"});
     let save = |value: Value, revision: Value| {
         json!({
@@ -100,7 +104,9 @@ fn auxiliary_model_settings_save_each_job_and_reject_stale_or_unavailable_choice
     let saved = auxiliary_models::save_with(&f.config, &initial, |_, c| c == &choice).unwrap();
     assert_eq!(saved["changed"], true);
     assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let mut view = json!({"config":{"files":{"missing":[]}}});
     auxiliary_models::project(&f.environment, &mut view);
+    assert_eq!(view["config"]["files"]["missing"], json!([]));
     assert_eq!(
         view["config"]["surfaces"]["auxiliary_models"],
         initial["value"]

@@ -18,27 +18,20 @@ pub(super) mod oracle_delta {
         format!("sha256:{:x}", Sha256::digest(body.as_bytes()))
     }
 
-    pub fn automatic(body: &str) -> String {
-        let russian = body.matches("\"language\": \"ru\"").count();
-        let unset = body.matches("\"language\": null").count();
-        assert_eq!(russian + unset, 1);
-        if russian == 1 {
-            body.replace("\"language\": \"ru\"", "\"language\": null")
-        } else {
-            body.to_owned()
-        }
+    pub fn bundled_routing() -> String {
+        String::from_utf8(super::payloads().unwrap()[0].clone()).unwrap()
     }
 
-    pub fn defaults_changed(reply: &mut Value, files: &mut Value) {
-        let defaults = automatic(files["defaults.json"]["content"].as_str().unwrap());
-        let defaults_token = token(&defaults);
-        files["defaults.json"]["content"] = json!(defaults);
+    pub fn update_routing(reply: &mut Value, files: &mut Value, routing: &str) {
+        let routing_token = token(routing);
+        files["routing.json"]["content"] = json!(routing);
         let result = &mut reply["result"];
-        let routing = result["files"]["routing"]["revision"].as_str().unwrap();
+        let defaults_token = token(files["defaults.json"]["content"].as_str().unwrap());
         let pair = format!(
-            "{{\n  \"routing\": \"{routing}\",\n  \"defaults\": \"{defaults_token}\"\n}}\n"
+            "{{\n  \"routing\": \"{routing_token}\",\n  \"defaults\": \"{defaults_token}\"\n}}\n"
         );
         result["revision"] = json!(token(&pair));
+        result["files"]["routing"]["revision"] = json!(routing_token);
         result["files"]["defaults"]["revision"] = json!(defaults_token);
     }
 

@@ -115,7 +115,7 @@ fn startup_baseline_marks_a_later_preset_as_an_update_without_writing_settings()
     assert_ne!(view["shippedRevision"], original["shippedRevision"]);
     assert_eq!(view["state"], "review");
     assert_eq!(ids(&view), vec!["defaults:/defaults/language"]);
-    assert_eq!(view["entries"][0]["yours"], "null");
+    assert_eq!(view["entries"][0]["yours"], "\"ru\"");
     assert_eq!(view["entries"][0]["shipped"], "\"en\"");
     for (file, expected) in [
         ("routing.json", routing),
@@ -178,7 +178,7 @@ fn language_and_missing_fields_are_listed_as_exact_differences() {
     let f = Fixture::new();
     f.install(|routing, defaults| {
         routing["enabled"]["claude-agent-acp"] = json!(["opus"]);
-        defaults["defaults"]["language"] = json!("ru");
+        defaults["defaults"]["language"] = json!("en");
         defaults["defaults"]
             .as_object_mut()
             .unwrap()
@@ -208,8 +208,8 @@ fn language_and_missing_fields_are_listed_as_exact_differences() {
             .clone()
     };
     assert_eq!(by("defaults:/defaults/language")["kind"], "changed");
-    assert_eq!(by("defaults:/defaults/language")["yours"], "\"ru\"");
-    assert_eq!(by("defaults:/defaults/language")["shipped"], "null");
+    assert_eq!(by("defaults:/defaults/language")["yours"], "\"en\"");
+    assert_eq!(by("defaults:/defaults/language")["shipped"], "\"ru\"");
     assert_eq!(by("defaults:/defaults/coordinator")["kind"], "added");
     assert!(by("defaults:/defaults/coordinator")["yours"].is_null());
     assert_eq!(
@@ -223,7 +223,7 @@ fn taking_one_difference_changes_only_that_field_and_keeps_a_backup() {
     let f = Fixture::new();
     f.install(|routing, defaults| {
         routing["enabled"]["claude-agent-acp"] = json!(["opus"]);
-        defaults["defaults"]["language"] = json!("ru");
+        defaults["defaults"]["language"] = json!("en");
         defaults["defaults"]["extra"] = json!(true);
     });
     let view = f.review();
@@ -232,14 +232,14 @@ fn taking_one_difference_changes_only_that_field_and_keeps_a_backup() {
     assert_eq!(reply["applied"], 1);
     assert_eq!(reply["remaining"], 1);
     let defaults = f.json("defaults.json");
-    assert!(defaults["defaults"]["language"].is_null());
+    assert_eq!(defaults["defaults"]["language"], "ru");
     assert_eq!(defaults["defaults"]["extra"], true);
     assert_eq!(f.json("routing.json"), before_routing);
     let backup = f.folder().join("defaults.json.cortex-backup-T");
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(backup).unwrap()).unwrap()["defaults"]
             ["language"],
-        "ru"
+        "en"
     );
     assert!(!f.folder().join("routing.json.cortex-backup-T").exists());
     // One difference remains and the shipped preset is not yet reviewed.
@@ -251,7 +251,7 @@ fn taking_one_difference_changes_only_that_field_and_keeps_a_backup() {
 #[test]
 fn dismissing_hides_the_prompt_until_the_shipped_preset_changes() {
     let f = Fixture::new();
-    f.install(|_, defaults| defaults["defaults"]["language"] = json!("ru"));
+    f.install(|_, defaults| defaults["defaults"]["language"] = json!("en"));
     let before = f.review();
     assert_eq!(before["state"], "comparison");
     dismiss(&f.config, &before).unwrap();
@@ -259,7 +259,7 @@ fn dismissing_hides_the_prompt_until_the_shipped_preset_changes() {
     assert_eq!(view["state"], "reviewed");
     assert_eq!(view["total"], 1);
     // Dismissal never touches the settings.
-    assert_eq!(f.json("defaults.json")["defaults"]["language"], "ru");
+    assert_eq!(f.json("defaults.json")["defaults"]["language"], "en");
     // A different shipped revision asks again.
     f.put(RECORD, br#"{"reviewed":"sha256:older"}"#);
     assert_eq!(f.review()["state"], "review");
@@ -270,7 +270,7 @@ fn taking_every_difference_counts_as_reviewed() {
     let f = Fixture::new();
     f.install(|routing, defaults| {
         routing["enabled"]["claude-agent-acp"] = json!(["opus"]);
-        defaults["defaults"]["language"] = json!("ru");
+        defaults["defaults"]["language"] = json!("en");
     });
     let view = f.review();
     let all = ids(&view);
@@ -294,7 +294,7 @@ fn taking_every_difference_counts_as_reviewed() {
 #[test]
 fn stale_revisions_unknown_ids_and_empty_selections_change_nothing() {
     let f = Fixture::new();
-    f.install(|_, defaults| defaults["defaults"]["language"] = json!("ru"));
+    f.install(|_, defaults| defaults["defaults"]["language"] = json!("en"));
     let view = f.review();
     let bytes = fs::read(f.folder().join("defaults.json")).unwrap();
     // Edited elsewhere after the read.
@@ -308,7 +308,7 @@ fn stale_revisions_unknown_ids_and_empty_selections_change_nothing() {
     let reply = f.take(&["routing:/enabled/missing"], &fresh).unwrap();
     assert_eq!(reply["applied"], 0);
     assert_eq!(reply["skipped"], json!(["routing:/enabled/missing"]));
-    assert_eq!(f.json("defaults.json")["defaults"]["language"], "ru");
+    assert_eq!(f.json("defaults.json")["defaults"]["language"], "en");
 }
 
 #[test]
@@ -316,20 +316,20 @@ fn apply_and_reset_record_the_shipped_baseline_without_claiming_an_update() {
     let f = Fixture::new();
     super::super::apply::apply(&f.config).unwrap();
     assert_eq!(f.json(RECORD)["baseline"], f.review()["shippedRevision"]);
-    f.install(|_, defaults| defaults["defaults"]["language"] = json!("ru"));
+    f.install(|_, defaults| defaults["defaults"]["language"] = json!("en"));
     assert_eq!(f.review()["state"], "comparison");
     f.put(RECORD, br#"{"baseline":"sha256:older"}"#);
     assert_eq!(f.review()["state"], "review");
     preset::reset(&f.config, &json!({"confirm":true})).unwrap();
     assert_eq!(f.json(RECORD)["baseline"], f.review()["shippedRevision"]);
-    f.install(|_, defaults| defaults["defaults"]["language"] = json!("ru"));
+    f.install(|_, defaults| defaults["defaults"]["language"] = json!("en"));
     assert_eq!(f.review()["state"], "comparison");
 }
 
 #[test]
 fn stale_shipped_and_owner_revisions_refuse_before_taking_or_dismissing() {
     let f = Fixture::new();
-    f.install(|_, defaults| defaults["defaults"]["language"] = json!("ru"));
+    f.install(|_, defaults| defaults["defaults"]["language"] = json!("en"));
     let mut view = f.review();
     view["shippedRevision"] = json!("sha256:older");
     assert_eq!(
@@ -343,14 +343,14 @@ fn stale_shipped_and_owner_revisions_refuse_before_taking_or_dismissing() {
         "revision_conflict"
     );
     let view = f.review();
-    f.install(|_, defaults| defaults["defaults"]["language"] = json!("en"));
+    f.install(|_, defaults| defaults["defaults"]["language"] = Value::Null);
     assert_eq!(
         dismiss(&f.config, &view).unwrap_err().code,
         "revision_conflict"
     );
     assert!(!f.folder().join(RECORD).exists());
     assert!(!f.folder().join("defaults.json.cortex-backup-T").exists());
-    assert_eq!(f.json("defaults.json")["defaults"]["language"], "en");
+    assert!(f.json("defaults.json")["defaults"]["language"].is_null());
 }
 
 #[test]
