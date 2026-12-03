@@ -334,7 +334,8 @@ impl RouteResolver {
                         && !sentence.trim_end().ends_with('?')
                         && {
                             let before = &sentence[..m.start];
-                            let words: Vec<_> = g::words(before).into_iter().rev().take(3).collect();
+                            let words: Vec<_> =
+                                g::words(before).into_iter().rev().take(3).collect();
                             let mut work = sentence.to_string();
                             work.replace_range(m.start..m.end, " ");
                             words.iter().any(|w| {
@@ -342,18 +343,19 @@ impl RouteResolver {
                                     .is_match(w)
                             }) && !g::names_work(&work)
                         };
-                    let asks = task_wide || if selected {
-                        g::selected(
-                            &text,
-                            &absolute,
-                            &names,
-                            input.question.as_deref().unwrap_or(""),
-                        )
-                    } else {
-                        g::requested(&text, &absolute, &names, true)
-                            || !g::alternatives(sentence, m, &local)
-                                && g::assignment(sentence, m).is_some()
-                    };
+                    let asks = task_wide
+                        || if selected {
+                            g::selected(
+                                &text,
+                                &absolute,
+                                &names,
+                                input.question.as_deref().unwrap_or(""),
+                            )
+                        } else {
+                            g::requested(&text, &absolute, &names, true)
+                                || !g::alternatives(sentence, m, &local)
+                                    && g::assignment(sentence, m).is_some()
+                        };
                     if !asks {
                         continue;
                     }

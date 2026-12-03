@@ -185,12 +185,23 @@ fn command_why(request: &Value, command: Option<&str>, ru: bool) -> Option<Strin
         return None;
     }
     let commands = match argv.as_slice() {
-        [shell, flag, script, ..] if matches!(shell.rsplit('/').next(), Some("sh" | "bash" | "dash" | "zsh")) && flag == "-c" =>
-            crate::native_commands::shell_commands(script),
+        [shell, flag, script, ..]
+            if matches!(
+                shell.rsplit('/').next(),
+                Some("sh" | "bash" | "dash" | "zsh")
+            ) && flag == "-c" =>
+        {
+            crate::native_commands::shell_commands(script)
+        }
         _ => vec![argv],
     };
-    let targets: Vec<String> = commands.iter()
-        .filter(|words| words.first().is_some_and(|w| w.rsplit('/').next() == Some("rm")))
+    let targets: Vec<String> = commands
+        .iter()
+        .filter(|words| {
+            words
+                .first()
+                .is_some_and(|w| w.rsplit('/').next() == Some("rm"))
+        })
         .flat_map(|words| words.iter().skip(1))
         .filter(|w| !w.starts_with('-'))
         .take(5)
@@ -233,8 +244,10 @@ mod tests {
     fn deletion_reason_names_the_log_from_a_shell_command() {
         let request = json!({"toolCall":{"rawInput":{"argv":["bash", "-c",
             "test -f Cargo.toml > /var/tmp/ui-rerun-$$.log; rm -f /var/tmp/ui-rerun-$$.log; echo done"]}}});
-        assert_eq!(super::command_why(&request, Some("bash -c"), true).as_deref(),
-            Some("Удаляет файлы: /var/tmp/ui-rerun-$$.log"));
+        assert_eq!(
+            super::command_why(&request, Some("bash -c"), true).as_deref(),
+            Some("Удаляет файлы: /var/tmp/ui-rerun-$$.log")
+        );
     }
 
     /// A pending permission decision raises the notifier's `question`

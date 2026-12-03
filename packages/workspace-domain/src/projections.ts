@@ -1,4 +1,4 @@
-import type { EngineUsageInput, EngineWeeklyUsage, WorkspaceState, Task } from "./types";
+import type { EngineUsageInput, EngineWeeklyUsage, WorkspaceState, Task, Machine } from "./types";
 import { entity, machineFor } from "./core";
 
 export function targetBranch(state: WorkspaceState, task: Task): string {
@@ -7,9 +7,12 @@ export function targetBranch(state: WorkspaceState, task: Task): string {
 }
 export function boardPhase(state: WorkspaceState, taskId: string) {
   const task = entity(state.tasks, taskId);
+  return boardPhaseForTask(task, machineFor(state, task).connection);
+}
+export function boardPhaseForTask(task: Task, connection: Machine["connection"]) {
   if (task.archive) return "archive";
   if (task.closedAs === "unconfirmed") return "closed_unverified";
-  if (machineFor(state, task).connection !== "connected" || task.process === "unknown") return "unknown";
+  if (connection !== "connected" || task.process === "unknown") return "unknown";
   // While Cortex works on a conflict nothing waits for the owner, so the task sits in Working.
   if (task.conflict === "conflict" || task.conflict === "failed") return "needs_you";
   return task.status;

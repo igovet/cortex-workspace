@@ -601,7 +601,10 @@ fn pipeline_editions_keep_exact_bytes_digest_and_pages_across_cached_reads() {
     let (pages_a, sha_a, total_a) = pipeline_pages(&api, &id);
     let (pages_b, sha_b, total_b) = pipeline_pages(&api, &id);
     assert_eq!(pages_a.concat(), text);
-    assert_eq!((pages_a, sha_a.as_str(), total_a), (pages_b, sha_b.as_str(), total_b));
+    assert_eq!(
+        (pages_a, sha_a.as_str(), total_a),
+        (pages_b, sha_b.as_str(), total_b)
+    );
     assert_eq!(sha_a, sha);
     assert_eq!(total_a, text.chars().count());
     // Newest edition first, older ones below, exactly one separator between them.
@@ -636,7 +639,9 @@ fn an_install_interrupted_after_its_backup_link_leaves_the_previous_file_intact(
     std::fs::hard_link(dir.join("pipeline.md"), backup).unwrap();
     Publisher::new(&s).reconcile("t").unwrap();
     assert_eq!(std::fs::read(dir.join("pipeline.md")).unwrap(), old);
-    assert!(std::fs::read_dir(&dir)
+    assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e
         .unwrap()
-        .all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".backup_")));
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".backup_")));
 }

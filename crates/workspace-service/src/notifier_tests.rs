@@ -392,28 +392,61 @@ fn the_app_is_started_through_the_user_manager_with_the_token() {
 }
 
 #[test]
-fn only_project_changes_wake_the_notifier() {
+fn runtime_changes_are_scoped_and_resync_reconciles_the_project() {
+    let event = |hint: Value| {
+        json!({"type":"native_delta","projectId":"p",
+        "batch":{"changes":[{"kind":"task","id":"a"},{"kind":"task","id":"b"}]},
+        "taskChanges":hint})
+    };
     assert_eq!(
-        changed_project(&json!({"type":"native_delta","projectId":"p","batch":{}})),
-        Some("p")
+        changed_scope(&event(Value::Null)),
+        Some(("p", Scope::Tasks(BTreeSet::from(["a".into(), "b".into()]))))
     );
     assert_eq!(
-        changed_project(&json!({"type":"invalidation","projectId":"p"})),
-        Some("p")
+        changed_scope(&event(
+            json!([{"taskId":"a","history":true,"card":false,"decisions":false,"result":false}])
+        )),
+        Some(("p", Scope::Tasks(BTreeSet::from(["b".into()]))))
     );
-    assert_eq!(changed_project(&json!({"type":"remote_state"})), None);
+    for kind in ["invalidation", "native_resync", "project_state"] {
+        assert_eq!(
+            changed_scope(&json!({"type":kind,"projectId":"p"})),
+            Some(("p", Scope::Project))
+        );
+    }
+    assert_eq!(changed_scope(&json!({"type":"remote_state"})), None);
     assert_eq!(
-        changed_project(&json!({"type":"notification_open","projectId":"p"})),
+        changed_scope(&json!({"type":"notification_open","projectId":"p"})),
         None
     );
 }
 
-/// A private `dbus-daemon` (never the owner's session bus), a stand-in notification server
-/// that answers `Notify` with 41 and reports a click unicast to the sender as GNOME Shell does,
-/// and the service's own bus client and book on the other side.
 #[test]
-#[ignore = "needs dbus-daemon; starts a private bus in a temporary directory"]
-fn the_service_raises_and_receives_the_click_on_a_private_bus() {
+fn progress_moves_only_its_tasks_deadline() {
+    const H: i64 = 3_600_000;
+    let (a, b) = (place("a"), place("b"));
+    let mut due = Deadlines::default();
+    due.set(a.clone(), Some(next_deadline(H, H, 3)));
+    due.set(b.clone(), Some(next_deadline(H, H, 3)));
+    due.set(a.clone(), Some(next_deadline(2 * H, 2 * H, 3)));
+    assert_eq!(due.take_due(4 * H), vec![b]);
+    assert!(due.take_due(5 * H - 1).is_empty());
+    assert_eq!(due.take_due(5 * H), vec![a.clone()]);
+    assert_eq!(next_deadline(2 * H, 5 * H, 3), 8 * H);
+    due.set(a, Some(8 * H));
+    due.clear_project("p");
+    assert!(due.take_due(8 * H).is_empty());
+}
+
+struct Daemon(std::process::Child, PathBuf);
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+        let _ = std::fs::remove_dir_all(&self.1);
+    }
+}
+fn private_bus() -> (Daemon, PathBuf) {
     use std::os::unix::fs::DirBuilderExt;
 
     // Keep the private socket leaf short within the caller’s writable scratch.
@@ -428,16 +461,7 @@ fn the_service_raises_and_receives_the_click_on_a_private_bus() {
     std::fs::write(&config, format!("<busconfig><type>session</type><listen>unix:path={}</listen><auth>EXTERNAL</auth>\
         <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"false\"/><allow eavesdrop=\"false\"/><allow own=\"*\"/></policy></busconfig>",
         socket.display())).unwrap();
-    /// The private daemon ends with the test, whatever its outcome.
-    struct Daemon(std::process::Child, PathBuf);
-    impl Drop for Daemon {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-            let _ = std::fs::remove_dir_all(&self.1);
-        }
-    }
-    let _daemon = Daemon(
+    let daemon = Daemon(
         std::process::Command::new("dbus-daemon")
             .arg(format!("--config-file={}", config.display()))
             .arg("--nofork")
@@ -452,6 +476,16 @@ fn the_service_raises_and_receives_the_click_on_a_private_bus() {
     while !socket.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
+    (daemon, socket)
+}
+
+/// A private `dbus-daemon` (never the owner's session bus), a stand-in notification server
+/// that answers `Notify` with 41 and reports a click unicast to the sender as GNOME Shell does,
+/// and the service's own bus client and book on the other side.
+#[test]
+#[ignore = "needs dbus-daemon; starts a private bus in a temporary directory"]
+fn the_service_raises_and_receives_the_click_on_a_private_bus() {
+    let (_daemon, socket) = private_bus();
     // The stand-in server.
     let (calls, observed) = std::sync::mpsc::channel::<session_bus::Message>();
     let server = Bus::connect(&socket, move |m| {
@@ -589,6 +623,50 @@ fn notification_details_never_show_internal_codes() {
         plain_detail("Resolve the task conflict first."),
         "Resolve the task conflict first."
     );
+}
+
+#[test]
+fn desktop_notification_requests_one_native_calm_sound() {
+    let item = Item {
+        kind: Kind::Question,
+        place: place("sound"),
+        decision: Some("wd_sound".into()),
+        label: "A question".into(),
+        detail: None,
+        state: "q:wd_sound".into(),
+    };
+    let body = notify_body(&item, 0);
+    // The hint is part of the one freedesktop Notify request.  The server remains
+    // responsible for honoring permissions and quiet/do-not-disturb mode.
+    assert!(body
+        .windows(b"sound-name".len())
+        .any(|w| w == b"sound-name"));
+    assert!(body
+        .windows(b"message-new-instant".len())
+        .any(|w| w == b"message-new-instant"));
+}
+
+#[test]
+fn undelivered_desktop_notification_can_be_retried() {
+    let item = Item {
+        kind: Kind::Question,
+        place: place("retry"),
+        decision: Some("wd_retry".into()),
+        label: "Retry me".into(),
+        detail: None,
+        state: "q:wd_retry".into(),
+    };
+    let enabled = Kind::ALL.into_iter().collect();
+    let mut book = Book::default();
+    assert!(matches!(
+        book.plan("p", vec![item.clone()], None, &enabled, false)[..],
+        [Action::Raise { .. }]
+    ));
+    book.unsee(&item.fingerprint());
+    assert!(matches!(
+        book.plan("p", vec![item], None, &enabled, false)[..],
+        [Action::Raise { .. }]
+    ));
 }
 
 /// L4: a Hybrid queue notifies only when the owner acts next, and never for the
@@ -831,7 +909,11 @@ fn a_window_report_names_the_no_progress_threshold_only_from_the_offered_hours()
 /// a question's text, a stop's headline or a pause reason.
 #[test]
 fn a_phone_moment_carries_kind_fingerprint_title_and_target_only() {
-    let tasks = [task("q", "waiting"), task("stop", "waiting"), task("r", "result")];
+    let tasks = [
+        task("q", "waiting"),
+        task("stop", "waiting"),
+        task("r", "result"),
+    ];
     let product = json!({"tasks":{"q":{"title":format!("Ask\u{7}{}", "x".repeat(300))},"r":{"title":"Review me"}}});
     let decisions = HashMap::from([
         ("q".to_owned(), vec![question("wd_1", false)]),
@@ -859,7 +941,10 @@ fn a_phone_moment_carries_kind_fingerprint_title_and_target_only() {
     assert_eq!(stop["kind"], "stop");
     assert!(!stop.to_string().contains("independent review"), "{stop}");
     assert!(!q.to_string().contains("Never shown"), "{q}");
-    assert_eq!(of("r")["target"], json!({"kind":"result","project":"p","task":"r"}));
+    assert_eq!(
+        of("r")["target"],
+        json!({"kind":"result","project":"p","task":"r"})
+    );
     // A newer state of the same place is a new fingerprint; the same state is the same one.
     let mut later = found.iter().find(|i| i.place.id == "r").unwrap().clone();
     assert_eq!(moment(&later)["fingerprint"], of("r")["fingerprint"]);
@@ -874,14 +959,281 @@ fn the_phone_snapshot_changes_only_with_the_moments() {
     let notifier = Notifier::default();
     let mut watch = notifier.moments();
     let mut inner = Inner::default();
-    let a = json!({"kind":"result","fingerprint":"a","title":"A","target":{"kind":"result","project":"p","task":"a"}});
-    notifier.publish_moments(&mut inner, "p", vec![a.clone()]);
+    let a = Item {
+        kind: Kind::Result,
+        place: place("a"),
+        decision: None,
+        label: "A".into(),
+        detail: None,
+        state: "r:a".into(),
+    };
+    notifier.publish_moments(&mut inner, "p", None, std::slice::from_ref(&a));
     assert!(watch.has_changed().unwrap());
-    assert_eq!(*watch.borrow_and_update(), json!({"moments":[a.clone()]}));
-    notifier.publish_moments(&mut inner, "p", vec![a.clone()]);
+    assert_eq!(*watch.borrow_and_update(), json!({"moments":[moment(&a)]}));
+    let places = BTreeSet::from([a.place.clone()]);
+    notifier.publish_moments(&mut inner, "p", Some(&places), std::slice::from_ref(&a));
     assert!(!watch.has_changed().unwrap());
-    notifier.publish_moments(&mut inner, "q", vec![]);
+    notifier.publish_moments(&mut inner, "q", None, &[]);
     assert!(!watch.has_changed().unwrap());
-    notifier.publish_moments(&mut inner, "p", vec![]);
+    notifier.publish_moments(&mut inner, "p", Some(&places), &[]);
     assert_eq!(*watch.borrow_and_update(), json!({"moments":[]}));
+}
+
+#[tokio::test]
+#[ignore = "needs dbus-daemon; starts a private bus in a temporary directory"]
+async fn live_notifier_reads_only_the_changed_task_and_persists_only_new_state() {
+    use std::{os::unix::fs::MetadataExt, sync::atomic::Ordering};
+    let (daemon, socket) = private_bus();
+    let (sent, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let server = Bus::connect(&socket, move |message| {
+        if message.kind == 1 {
+            let _ = sent.send(message);
+        }
+    })
+    .unwrap();
+    let mut name = Body::default();
+    name.str(NAME).u32(0);
+    server
+        .call(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "RequestName",
+            "su",
+            &name.bytes,
+        )
+        .unwrap();
+    let root = daemon.1.join("project");
+    std::fs::create_dir(&root).unwrap();
+    let service = crate::Service::bind_native(
+        crate::Config {
+            runtime_dir: daemon.1.join("run"),
+            state_dir: daemon.1.join("state"),
+            allowed_root: daemon.1.clone(),
+            launch: crate::LaunchSpec::bare(),
+            request_timeout: Duration::from_secs(5),
+            shutdown_timeout: Duration::from_secs(2),
+            event_capacity: 32,
+        },
+        Arc::new(crate::native_runtime::UnqualifiedRoutes),
+    )
+    .await
+    .unwrap();
+    let registration = service.register(&root, "Notification test").await.unwrap();
+    let project = registration["projectId"].as_str().unwrap().to_owned();
+    service.activate(&project).await.unwrap();
+    let runtime = service.state.lock().await.native[&project].clone();
+    let owner = crate::actor();
+    runtime
+        .host
+        .executor
+        .publication(move |store| {
+            let machine = cortex_core::lifecycle::TaskMachine::new(store);
+            let owner = machine.create("runtime-a", "Run A", &owner)?;
+            let other = machine.create("runtime-b", "Run B", &owner.owner)?;
+            let now = cortex_core::now();
+            let root = store.key().checkout_root().to_string_lossy();
+            store.write(|db| {
+                let project: String = db.query_row(
+                    "SELECT project_id FROM workspace_projects WHERE project_root=?",
+                    [&*root],
+                    |row| row.get(0),
+                )?;
+                for (id, execution, runtime, session, state, epoch) in [
+                    ("task-a", "exec-a", "runtime-a", "session-a", "EXECUTING", owner.epoch),
+                    ("task-b", "exec-b", "runtime-b", "session-b", "FAILED", other.epoch),
+                ] {
+                    db.execute("INSERT INTO workspace_tasks(task_id,project_id,description,created_at,execution_id)
+                                VALUES (?,?,?,?,?)", (id, &project, id, &now, execution))?;
+                    db.execute("INSERT INTO acp_host_sessions VALUES (?,?,?,'{}','{}','[]',?,NULL)",
+                        (session, &*root, runtime, &now))?;
+                    db.execute("INSERT INTO workspace_executions(execution_id,task_id,runtime_task_id,acp_session_id,owner_epoch,bound_at)
+                                VALUES (?,?,?,?,?,?)", (execution, id, runtime, session, epoch, &now))?;
+                    db.execute("UPDATE runtime_tasks SET state=? WHERE task_id=?", (state, runtime))?;
+                    cortex_core::lifecycle::event_tx(db, runtime, "TASK_STATE_CHANGED", json!({
+                        "previous":"CREATED","state":state,
+                    }))?;
+                }
+                for n in 0..248 {
+                    db.execute(
+                        "INSERT INTO workspace_tasks(task_id,project_id,description,created_at) VALUES (?,?,'Draft',?)",
+                        (format!("draft-{n}"), &project, &now),
+                    )?;
+                }
+                Ok(())
+            })
+        })
+        .unwrap().await.unwrap().unwrap();
+    let state_file = service.config.state_dir.join("notifications.json");
+    let file_status = || {
+        let metadata = std::fs::metadata(&state_file).unwrap();
+        (
+            metadata.ino(),
+            metadata.modified().unwrap(),
+            std::fs::read(&state_file).unwrap(),
+        )
+    };
+    let counts = || {
+        let inner = service.notifier.inner.lock().unwrap();
+        (
+            service.notifier.reads.boards.load(Ordering::Relaxed),
+            inner.writes,
+        )
+    };
+    let deadline = |id: &str| {
+        service
+            .notifier
+            .inner
+            .lock()
+            .unwrap()
+            .deadlines
+            .by_task
+            .get(&Place {
+                project: project.clone(),
+                sprint: false,
+                id: id.into(),
+            })
+            .copied()
+    };
+    let read_tasks = || service.notifier.reads.tasks.lock().unwrap().clone();
+    let receiver = service.notifier.moments();
+    let snapshot = || {
+        receiver
+            .borrow()
+            .get("moments")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    service.start_notifications_on(Some(socket)).await;
+    assert!(service.notifier.raising());
+    eventually(|| counts() == (1, 1) && snapshot().len() == 1).await;
+    assert_eq!(snapshot()[0]["target"]["task"], "task-b");
+    assert!(
+        observed.try_recv().is_err(),
+        "startup must prime existing notifications"
+    );
+    let initial = file_status();
+    let initial_deadline = deadline("task-a").unwrap();
+    service.notifier.reads.tasks.lock().unwrap().clear();
+
+    // Commit a burst of ordinary messages, then a confirmed progress marker. The
+    // clock move acknowledges a real scoped pass after the history was committed.
+    runtime.host.executor.write(|db| {
+        let now = cortex_core::now();
+        for seq in 1..=64 {
+            db.execute("INSERT INTO host_updates VALUES ('session-a',?,?,?)",
+                (seq, json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}).to_string(), &now))?;
+        }
+        db.execute(
+            "INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+             VALUES ('runtime-a','TASK_PROGRESS','runtime','{}',datetime('now','+1 minute'))",
+            [],
+        )?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    eventually(|| deadline("task-a").is_some_and(|at| at > initial_deadline)).await;
+    assert_eq!(counts(), (1, 1));
+    assert_eq!(file_status(), initial);
+    assert!(!read_tasks().is_empty());
+    assert!(read_tasks().iter().all(|task| task == "task-a"));
+    assert!(observed.try_recv().is_err());
+
+    // A real question opens a system notification, updates the phone snapshot
+    // and changes the saved file, all through the same task-scoped path.
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='WAITING_USER' WHERE task_id='runtime-a'",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO pending_questions(id,task_id,dedup_key,text,created_at)
+                    VALUES ('fixture-question','runtime-a','fixture','Choose one',?)",
+                [cortex_core::now()],
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    let raised = tokio::time::timeout(Duration::from_secs(8), observed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(raised.member, "Notify");
+    assert_eq!(raised.body[3], Arg::Str("Question waiting".into()));
+    let mut response = Body::default();
+    response.u32(41);
+    server
+        .reply(&raised.sender, raised.serial, "u", &response.bytes)
+        .unwrap();
+    eventually(|| counts() == (1, 2) && snapshot().len() == 2).await;
+    assert!(deadline("task-a").is_none());
+    assert!(snapshot()
+        .iter()
+        .any(|moment| moment["target"]["decision"] == "wd_fixture-question"));
+    assert_ne!(file_status(), initial);
+    let with_question = file_status();
+    assert!(read_tasks().iter().all(|task| task == "task-a"));
+
+    // A broadcast gap has no guaranteed task IDs. Reconciliation reads both
+    // executions and yields the same snapshot with zero duplicate writes.
+    let before_gap = snapshot();
+    {
+        let stats = &service.notifier.reads;
+        stats.tasks.lock().unwrap().clear();
+        for _ in 0..256 {
+            service.events.send(json!({"type":"remote_state"})).unwrap();
+        }
+    }
+    eventually(|| counts().0 > 1 && read_tasks().iter().any(|id| id == "task-b")).await;
+    assert_eq!(snapshot(), before_gap);
+    assert_eq!(counts().1, 2);
+    assert_eq!(file_status(), with_question);
+
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            db.execute(
+                "UPDATE pending_questions SET status='answered' WHERE id='fixture-question'",
+                [],
+            )?;
+            db.execute(
+                "UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='runtime-a'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    let withdrawn = tokio::time::timeout(Duration::from_secs(8), observed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (withdrawn.member.as_str(), withdrawn.body),
+        ("CloseNotification", vec![Arg::U32(41)])
+    );
+    eventually(|| snapshot().len() == 1).await;
+    assert_eq!(snapshot()[0]["target"]["task"], "task-b");
+    assert_eq!(counts().1, 2);
+    assert_eq!(file_status(), with_question);
+    service.stop().await.unwrap();
+}
+
+async fn eventually(mut ready: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 }

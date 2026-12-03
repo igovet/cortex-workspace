@@ -7,6 +7,7 @@ import { emptyWorkspace, LOCAL_MACHINE_ID, type PlanItem, type Project, type Spr
 import { Workspace } from "../src";
 import { conversationOf, type FeedRow } from "../src/port/history";
 import { createRealPort } from "../src/port/real";
+import { createDesktopTransport } from "../../../apps/cortex-workspace-desktop/src/transport";
 import { hrefOf, parseRoute } from "../src/router";
 import { capabilitiesWire, draftTask, flush, projection, scriptedPort, scriptedTransport, snapshot, wireDecision, wireTask } from "./support";
 
@@ -213,13 +214,45 @@ const questions = [
   wireDecision({ decisionId: "d3", questionId: "q3", batchId: "b", executionId: "e", prompt: "Which style?", options: [{ optionId: "o4", label: "Warm" }] }),
 ];
 
+it("enables Create tasks on the open Plan tab after a raw service invalidation", async () => {
+  const scripted = planning({decisions:[]});
+  scripted.answers["service.capabilities"] = () => ({methods:["native.query","native.board","native.board.snapshot","machine.call"],
+    machine:true,nativeTaskDeltas:true});
+  scripted.answers["capabilities.get"] = () => capabilitiesWire(["capabilities.get","project.snapshot","history.page","decisions.list"]);
+  let saved = sprint({runMode:"automatic",planning:"planning",materializedVersion:null});
+  scripted.answers["native.board.snapshot"] = () => ({
+    projection:{protocol:{major:2,mapping:2},projectId:"p",generation:"g",version:"1",highWatermark:"1",
+      data:{type:"board",value:{items:[],nextCursor:null,highWatermark:"1"}}},
+    boardProduct:{tasks:{},sprints:[structuredClone(saved)]},
+  });
+  let event!: (e: unknown) => void;
+  const native = createDesktopTransport({
+    invoke:({operation,message}) => scripted.transport.request(operation,message),
+    listen:async listener => {event=listener;return () => {};},
+  });
+  try {
+    await mount(createRealPort({transport:native.transport, actorId:"owner", registry:true}), `/m/${LOCAL_MACHINE_ID}/p/p/s/sp/plan`);
+    await vi.waitFor(() => expect(button("Create tasks")).toMatchObject({dataset:expect.objectContaining({why:"No plan yet"})}));
+    const path = location.pathname;
+    saved = {...saved, planning:"ready",plan:{version:1,items:[{key:"one",title:"Draft the coffee guide",description:"Start with a short introduction.",dependsOn:[]}]}};
+    // This is the service's saved-product frame before Rust bridge translation.
+    event({type:"invalidation",projectId:"p"});
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Draft the coffee guide");
+      expect(button("Create").getAttribute("aria-disabled")).toBeNull();
+      expect(button("Create").textContent).toContain("from Plan v1");
+    });
+    expect(location.pathname).toBe(path);
+  } finally { native.dispose(); }
+});
+
 describe("question language from the runtime", () => {
   it.each([
     // The coordinator's language is only the question's content language: the chrome around it stays English.
-    { language: "ru", browser: "en-US", heading: "Question", from: "Asked by coordinator", send: "Send answer",
-      choose: "Choose or write an answer first", recommendation: "Recommended", label: "Your answer" },
-    { language: "en", browser: "ru-RU", heading: "Question", from: "Asked by coordinator", send: "Send answer",
-      choose: "Choose or write an answer first", recommendation: "Recommended", label: "Your answer" },
+    { language: "ru", browser: "en-US", from: "Question from the coordinator", send: "Send answer",
+      choose: "Choose an option or write an answer first.", recommendation: "suggested", label: "Your answer" },
+    { language: "en", browser: "ru-RU", from: "Question from the coordinator", send: "Send answer",
+      choose: "Choose an option or write an answer first.", recommendation: "suggested", label: "Your answer" },
   ])("shows one $language question with a $browser browser", async data => {
     vi.spyOn(navigator, "language", "get").mockReturnValue(data.browser);
     const d = { ...questions[0], language: data.language, askedBy: "coordinator",
@@ -230,7 +263,6 @@ describe("question language from the runtime", () => {
     s.answers["machine.call"] = message => (message as { op: string }).op === "product.read" ? { ok: true, result: { tasks: {}, sprints: [], messages: [] } } : machine(message);
     await mount(s.port, `/m/${LOCAL_MACHINE_ID}/t/task-1`);
     expect($(".dc")?.getAttribute("lang")).toBe(data.language);
-    expect($(".dc-h")?.firstChild?.nextSibling?.textContent).toBe(data.heading);
     expect($(".ws-dc-from")?.textContent).toBe(data.from);
     expect($(".ws-dc-rec")?.textContent).toBe(data.recommendation);
     expect($(".dc textarea")?.getAttribute("aria-label")).toBe(data.label);
@@ -242,14 +274,16 @@ describe("question language from the runtime", () => {
   });
 
   it.each([
-    { language: "ru", browser: "en-US", askedBy: "runtime", from: "Asked automatically" },
-    { language: "en", browser: "ru-RU", askedBy: "runtime", from: "Asked automatically" },
-    { language: "ru", browser: "en-US", askedBy: "devops-engineer", from: "Asked by Devops engineer" },
-    { language: "en", browser: "en-US", askedBy: "worker-code-reviewer", from: "Asked by Code reviewer" },
-    { language: "ru", browser: "ru-RU", askedBy: "coordinator", from: "Asked by coordinator" },
+    { language: "ru", browser: "en-US", askedBy: "runtime", from: "System question" },
+    { language: "en", browser: "ru-RU", askedBy: "runtime", from: "System question" },
+    { language: "ru", browser: "en-US", askedBy: "devops-engineer", from: "Question from Devops engineer" },
+    { language: "en", browser: "en-US", askedBy: "worker-code-reviewer", from: "Question from Code reviewer" },
+    { language: "ru", browser: "ru-RU", askedBy: "coordinator", from: "Question from the coordinator" },
+    { language: "en", browser: "en-US", askedBy: undefined, from: "Question · author unavailable" },
+    { language: "ru", browser: "ru-RU", askedBy: "unknown", from: "Question · author unavailable" },
   ])("labels $askedBy in a $language task with a $browser browser", async data => {
     vi.spyOn(navigator, "language", "get").mockReturnValue(data.browser);
-    const d = { ...questions[0], batchId: null, language: data.language, askedBy: data.askedBy };
+    const d = { ...questions[0], batchId: null, language: data.language, ...(data.askedBy && { askedBy: data.askedBy }) };
     const s = planning({ decisions: [d] });
     s.answers["project.snapshot"] = () => snapshot("4", [wireTask({ executionId: "e", phase: "execution", runtimeState: "EXECUTING", executionState: "running" })]);
     const machine = s.answers["machine.call"]!;
@@ -265,11 +299,12 @@ describe("question language from the runtime", () => {
       send: "Send answers", progress: "1 of 2 answered", incomplete: "Answer every question first: 1 of 2 answered" },
   ])("shows a $language batch with a $browser browser", async data => {
     vi.spyOn(navigator, "language", "get").mockReturnValue(data.browser);
-    const s = planning({ decisions: questions.slice(0, 2).map(d => ({ ...d, language: data.language })) });
+    const s = planning({ decisions: questions.slice(0, 2).map((d, i) => ({ ...d, language: data.language, askedBy: i ? "worker-code-reviewer" : "coordinator" })) });
     await mount(s.port, SPRINT);
     expect($(".dc")?.getAttribute("aria-label")).toBe(data.heading);
     expect(all(".dc-panel").map(p => p.getAttribute("aria-label"))).toEqual(data.positions);
     expect(all(".dc-panel > .dc-n").map(p => p.textContent)).toEqual(data.positions);
+    expect(all(".dc-panel > .ws-dc-from").map(p => p.textContent)).toEqual(["Question from the coordinator", "Question from Code reviewer"]);
     choose("Home buyers");
     await settled();
     expect($(".dc-send")?.textContent).toContain(data.progress);
@@ -315,7 +350,7 @@ describe("several questions at once", () => {
     choose("Home buyers");
     await settled();
     expect(all(".opt").find(o => o.textContent?.includes("Home buyers"))?.getAttribute("aria-checked")).toBe("true");
-    expect(all(".dc-panel .mc-effect")[0]?.textContent).toBe("Answer: Home buyers");
+    expect(all(".dc-panel .dc-selection > [aria-live]")[0]?.textContent).toBe("Answer: Home buyers");
     // The owner may choose an option and add their own words: both stay, as one answer.
     write($<HTMLTextAreaElement>('[aria-label="Your answer to question 1"]')!, "Both, really"); await settled();
     expect(all(".opt").find(o => o.textContent?.includes("Home buyers"))?.getAttribute("aria-checked")).toBe("true");
@@ -343,7 +378,7 @@ describe("several questions at once", () => {
     expect(all(".dc .qa-a").map(a => a.textContent)).toEqual(["Home buyers", "Only look", "Warm"]);
     expect(button("Send answers")).toBeUndefined();
     expect(all(".dc .opt")).toEqual([]);
-    expect($('.dc [role="status"]')?.textContent).toBe("Answers sent; work continues with them.");
+    expect($('.dc [role="status"]')?.textContent).toBe("Answer sent");
     s.send({ type: "invalidated", projectId: "p" }); await settled();
     expect(all(".dc .opt")).toEqual([]);
     expect(answered(s)).toHaveLength(1);
@@ -397,7 +432,7 @@ describe("several questions at once", () => {
     $<HTMLElement>('.dc [aria-label="Send answer"]')!.click(); await settled();
     expect($('.dc [aria-label="Send answer"]')).toBeNull();
     expect(all(".dc .qa-a").map(a => a.textContent)).toEqual(["Home buyers"]);
-    expect($('.dc [role="status"]')?.textContent).toBe("Answer sent; work continues with it.");
+    expect($('.dc [role="status"]')?.textContent).toBe("Answer sent");
   });
 
   it("names how many questions wait in the Inbox", async () => {
@@ -492,7 +527,7 @@ describe("the runtime's feed as a conversation", () => {
 
   it("joins streamed chunks back into the message they were", () => {
     const out = entries([row(1, "assistant", "Заново проверяю "), row(2, "system", "Display update: usage_update"), row(3, "assistant", "готовые "), row(4, "assistant", "документы.")]);
-    expect(out).toEqual([{ id: "history:h1:1", kind: "cortex", text: "Заново проверяю готовые документы." }]);
+    expect(out).toEqual([{ id: "history:h1:1", kind: "cortex", text: "Заново проверяю готовые документы.", at: Date.parse("2026-11-05T10:00:01Z") }]);
   });
 
   it("never shows a display update or a machine identifier", () => {
@@ -517,10 +552,10 @@ describe("the runtime's feed as a conversation", () => {
       row(10, "assistant", "\n\nDone."),
     ]);
     expect(out).toEqual([
-      { id: "history:h1:1", kind: "cortex", text: "Looking." },
+      { id: "history:h1:1", kind: "cortex", text: "Looking.", at: Date.parse("2026-11-05T10:00:01Z") },
       // A worker launch reads in the Workers card, so the fold does not repeat it.
       { id: "history:h2:1", kind: "fold", text: "Worked 3s, read 2 files, 1 tool call needs attention", steps: ["Read ×2"] },
-      { id: "history:h10:1", kind: "cortex", text: "Done." },
+      { id: "history:h10:1", kind: "cortex", text: "Done.", at: Date.parse("2026-11-05T10:00:10Z") },
     ]);
   });
 
@@ -799,22 +834,26 @@ describe("stamps and rows that said nothing", () => {
     await settled();
     s.emit({ kind: "connection", connection: { state: "disconnected", reason: null, at: Date.now() } });
     await settled();
-    expect($(".taskbar")?.textContent).toMatch(/Last confirmed .* old/);
+    expect($(".l-task .l-page-status")?.textContent).toMatch(/Last confirmed .* old/);
   });
 });
 
-describe("checks in the Inspector", () => {
+describe("checks in Work details", () => {
   it("names each check that did not pass and says what that means", async () => {
     const s = everything();
     await mount(s.port, `/m/${LOCAL_MACHINE_ID}/t/r`);
     const checks = [{ name: "Unit tests", outcome: "passed", detail: "" }, { name: "Visual review", outcome: "unverified", detail: "ev_1", source: "runtime" }, { name: "Link check", outcome: "not_run", detail: "", technicalReason: "No browser on this machine" }] as Task["result"] extends infer R ? R extends { checks: infer C } ? C : never : never;
     s.emit(projection("1", world([task("r", { status: "review", result: { version: 1, digest: "d", checks, summary: "" }, workspaceDigest: "d" })])));
     await settled();
-    expect(all(".inspector .chk .trunc").map(c => c.textContent)).toEqual(["Visual review", "Link check"]);
-    const why = all(".inspector .ws-chk-why").map(c => c.textContent);
-    expect(why[0]).toMatch(/could not be confirmed/);
-    expect(why[0]).not.toContain("ev_1");
-    expect(why[1]).toBe("No browser on this machine");
+    $<HTMLButtonElement>('.titlebar button[aria-label="Work panel"]')!.click(); await settled();
+    const checksFold = all<HTMLDetailsElement>(".work-dock:not([hidden]) details").find(fold => fold.querySelector("summary")?.textContent?.includes("Checks · v1"))!;
+    checksFold.querySelector("summary")!.click(); await settled();
+    expect(checksFold.open).toBe(true);
+    const rows = [...checksFold.querySelectorAll('[aria-label="Not passed"] .l-row')];
+    expect(rows.map(row => row.querySelector(".l-row-t")?.textContent)).toEqual(["Visual review", "Link check"]);
+    expect(rows[0].textContent).toContain("Unverified, recorded by runtime");
+    expect(rows[1].textContent).toContain("No browser on this machine");
+    expect(rows[1].textContent).toContain("Not run");
   });
 
   it("keeps a check row a row and a checkbox a square, though the mockups name both .chk", () => {
@@ -834,37 +873,37 @@ describe("the workers list", () => {
 
   it("keeps a worker's card in place while the machine refreshes, so a click on it is never lost", async () => {
     const s = everything();
-    await mount(s.port, `/m/${LOCAL_MACHINE_ID}/t/w/workers/${"cortex"}`);
+    await mount(s.port, `/m/${LOCAL_MACHINE_ID}/t/w/workers/b`);
     s.emit(projection("1", live([worker("a"), worker("b", { status: "working" })])));
     await settled();
-    const finished = card("Goal a")!, running = card("Goal b")!, coordinator = card("Coordinator")!;
-    expect(finished && running && coordinator).toBeTruthy();
+    document.querySelector<HTMLButtonElement>(".dock-worker-back")!.click(); await settled();
+    const finished = card("Goal a")!, running = card("Goal b")!;
+    expect(finished && running).toBeTruthy();
     // The task itself moves on while its workers do not, as it does on every turn of a running task.
     s.emit(projection("2", live([worker("a"), worker("b", { status: "working" })], "Task w, later")));
     await settled();
-    expect(coordinator.isConnected).toBe(true);
     expect(finished.isConnected).toBe(true);
     expect(running.isConnected).toBe(true);
     finished.click();
     await settled();
-    expect(finished.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(document.querySelector(".dock-worker-back"));
     expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/w/workers/a`);
   });
 
   it("lets the owner inspect worker tabs by keyboard before opening one and distinguishes same-role attempts in the picker", async () => {
     const s = everything();
-    await mount(s.port, `/m/${LOCAL_MACHINE_ID}/t/w/workers/cortex`);
+    await mount(s.port, `/m/${LOCAL_MACHINE_ID}/t/w/workers/b`);
     s.emit(projection("1", live([worker("a"), worker("b", { status: "working" })])));
     await settled();
-    const coordinator = card("Coordinator")!;
-    coordinator.focus();
-    coordinator.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
-    expect(document.activeElement).toBe(card("Goal b"));
-    expect(coordinator.getAttribute("aria-selected")).toBe("true");
+    document.querySelector<HTMLButtonElement>(".dock-worker-back")!.click(); await settled();
+    const current = card("Goal b")!;
+    current.focus();
+    current.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    expect(document.activeElement).toBe(card("Goal a"));
+    expect(current.getAttribute("aria-selected")).toBe("true");
     expect(document.querySelector(".ws-worker-picker select")).toBeNull();
-    const rows = [...document.querySelectorAll(".ws-worker-pop .wp-open")].map(r => r.getAttribute("aria-label"));
-    expect(rows).toEqual(expect.arrayContaining(["Frontend dev, Working. Open its activity", "Frontend dev, Finished. Open its activity"]));
-    expect(document.querySelector(".ws-worker-pop")!.textContent).toContain("Goal b");
+    expect(card("Goal b")?.textContent).toContain("Working");
+    expect(card("Goal a")?.textContent).toContain("Finished");
   });
 
   it("still moves a worker that finishes into Finished", async () => {
@@ -872,10 +911,11 @@ describe("the workers list", () => {
     await mount(s.port, `/m/${LOCAL_MACHINE_ID}/t/w/workers/b`);
     s.emit(projection("1", live([worker("b", { status: "working" })])));
     await settled();
-    expect(all(".wlist .wg").map(g => g.textContent)).toEqual(["Coordinator", "Execution1", "Verification"]);
+    document.querySelector<HTMLButtonElement>(".dock-worker-back")!.click(); await settled();
+    expect(all(".wlist .wg").map(g => g.textContent)).toEqual(["Execution1"]);
     s.emit(projection("2", live([worker("b")])));
     await settled();
-    expect(all(".wlist .wg").map(g => g.textContent)).toEqual(["Coordinator", "Verification", "Finished1"]);
+    expect(all(".wlist .wg").map(g => g.textContent)).toEqual(["Finished1"]);
     expect(card("Goal b")?.getAttribute("aria-selected")).toBe("true");
   });
 });

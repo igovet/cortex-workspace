@@ -72,9 +72,11 @@ pub(super) async fn run_archive(
     // Start, Resume and automatic continuation normally serialize here. If a
     // long control owns the lane, still shelve the task without claiming it stopped.
     let lane = match runtime {
-        Some(runtime) => tokio::time::timeout(
-            std::time::Duration::from_secs(2), runtime.controls.lock(),
-        ).await.ok(),
+        Some(runtime) => {
+            tokio::time::timeout(std::time::Duration::from_secs(2), runtime.controls.lock())
+                .await
+                .ok()
+        }
         None => None,
     };
     let _lock = Lock::new(state, "machine.lock")?;
@@ -93,12 +95,21 @@ pub(super) async fn run_archive(
     match context::open(root, OpenMode::LiveReadOnly) {
         Ok(Some(store)) => {
             if let Ok((fact, stopped)) = store.read(|db| {
-                let fact = cortex_core::projections::task_records(db, project, &root.to_string_lossy(), task)?;
+                let fact = cortex_core::projections::task_records(
+                    db,
+                    project,
+                    &root.to_string_lossy(),
+                    task,
+                )?;
                 let stopped = match runtime_of(db, project, task)? {
-                    Some(runtime) => cortex_core::lifecycle::automatic::require_processes_gone(db, &runtime).is_ok(),
+                    Some(runtime) => {
+                        cortex_core::lifecycle::automatic::require_processes_gone(db, &runtime)
+                            .is_ok()
+                    }
                     None => !db.query_row(
                         "SELECT EXISTS(SELECT 1 FROM workspace_starts WHERE task_id=?)",
-                        [task], |row| row.get::<_, bool>(0),
+                        [task],
+                        |row| row.get::<_, bool>(0),
                     )?,
                 };
                 Ok((serde_json::to_value(fact)?, stopped))
@@ -119,8 +130,11 @@ pub(super) async fn run_archive(
         return Err(refuse("invalid_task", "Unknown task."));
     }
 
-    let warned = |tag: &str| observed["warnings"].as_array()
-        .is_some_and(|items| items.iter().any(|item| item == tag));
+    let warned = |tag: &str| {
+        observed["warnings"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item == tag))
+    };
     let owner_closed = &owner_closed["tasks"][task];
     let status = if warned("owner_closed_unconfirmed") {
         "closed_unverified"
@@ -143,8 +157,10 @@ pub(super) async fn run_archive(
             _ => "unknown",
         }
     };
-    let idle_phase = matches!(observed["phase"].as_str(),
-        Some("not_started" | "paused" | "failed" | "stopped" | "result"));
+    let idle_phase = matches!(
+        observed["phase"].as_str(),
+        Some("not_started" | "paused" | "failed" | "stopped" | "result")
+    );
     let stop_unconfirmed = if quiet && (status == "done" || idle_phase) {
         false
     } else if let (Some(runtime), Some(_), Some(execution)) =
@@ -212,7 +228,10 @@ pub async fn run(
             "integration_in_progress",
             super::integration::REPO_BUSY,
         )?)
-    } else if matches!(p["action"].as_str(), Some("close_remove_worktree" | "purge" | "clear_old")) {
+    } else if matches!(
+        p["action"].as_str(),
+        Some("close_remove_worktree" | "purge" | "clear_old")
+    ) {
         Some(Lock::new(state, &super::git::repo_lock(root))?)
     } else {
         None
@@ -326,7 +345,8 @@ pub async fn run(
     } else {
         context::product(root, state, project, git).await?
     };
-    let tasks = product["tasks"].as_object_mut()
+    let tasks = product["tasks"]
+        .as_object_mut()
         .ok_or_else(|| refuse("state_unreadable", "Saved tasks are unreadable."))?;
     let saved_task = tasks.contains_key(task);
     let mut record = tasks.entry(task).or_insert_with(|| json!({})).clone();
@@ -360,23 +380,30 @@ pub async fn run(
         close_as_is && record["acceptance"]["automatic"] == true && result_is_stale;
     let automatic_acceptance_close = stale_automatic_acceptance
         || close_as_is
-            && matches!(review_hold, Some("automatic_acceptance_blocked" | "workspace_unobservable"));
+            && matches!(
+                review_hold,
+                Some("automatic_acceptance_blocked" | "workspace_unobservable")
+            );
     // The scheduler handed this task to the owner because the runtime cannot settle
     // an effect whose outcome is unknown (see `settling_hold` in the native driver).
-    let owner_unsettled = product["sprints"]
+    let unsettled_hold = product["sprints"]
         .as_array()
         .into_iter()
         .flatten()
-        .any(|sprint| {
+        .find(|sprint| {
             sprint["id"] == record["sprintId"]
                 && sprint["automaticQueue"]["taskId"] == task
-                && sprint["automaticQueue"]["settling"]["owner"] == true
-        });
+                && sprint["automaticQueue"]["settling"].is_object()
+        })
+        .map(|sprint| &sprint["automaticQueue"]["settling"]);
+    let owner_unsettled = unsettled_hold.is_some_and(|hold| hold["owner"] == true);
+    let acknowledgement_close = close_as_is && owner_unsettled;
+    let settlement_close = automatic_acceptance_close || close_as_is && unsettled_hold.is_some();
     if action == "close" && p["preflight"] == true {
         // The owner's close is checked before the runtime records its resolution, so
         // a refusal never leaves the run closed and the task open. Nothing is written.
         super::task_lifecycle::close_precondition(&record, p)?;
-        if automatic_acceptance_close {
+        if settlement_close {
             if let Some(store) = context::open(root, OpenMode::LiveReadOnly)? {
                 store
                     .read(|db| match runtime_of(db, project, task)? {
@@ -443,6 +470,14 @@ pub async fn run(
                 .ok_or_else(contract)?
                 .remove("title");
             workspace_protocol::validate("CreatePayload", &choices).map_err(|_| contract())?;
+            if choices["checkout"]["kind"] == "worktree"
+                && choices["checkout"].get("existingBranch").is_some()
+            {
+                return Err(refuse(
+                    "invalid_workspace_request",
+                    "Choose an existing working branch when creating a standalone task.",
+                ));
+            }
             if choices["description"]
                 .as_str()
                 .unwrap_or("")
@@ -528,8 +563,10 @@ pub async fn run(
         }
         "reopen" => {
             // This private disposition cleanup is not authority to reopen Done.
-            if matches!(record["status"].as_str(), Some("done" | "closed_unverified"))
-                || truth(&record["archive"])
+            if matches!(
+                record["status"].as_str(),
+                Some("done" | "closed_unverified")
+            ) || truth(&record["archive"])
             {
                 if let Some(store) = context::open(root, OpenMode::LiveReadOnly)? {
                     let exists = store.read(|db| Ok(db.query_row(
@@ -537,7 +574,10 @@ pub async fn run(
                         (project, task), |r| r.get::<_, bool>(0),
                     )?)).map_err(context::core)?;
                     if exists {
-                        return Err(refuse("task_not_resumable", "Use Return for rework to reopen a closed task."));
+                        return Err(refuse(
+                            "task_not_resumable",
+                            "Use Return for rework to reopen a closed task.",
+                        ));
                     }
                 }
             }
@@ -577,12 +617,19 @@ pub async fn run(
                         ids.retain(|id| id != task);
                     }
                 }
-                if detached && (record.get("produces").is_some() || record.get("consumes").is_some()) {
+                if detached
+                    && (record.get("produces").is_some() || record.get("consumes").is_some())
+                {
                     // Remove the execution contract before publishing the detached
                     // overlay. If the projection save fails, the old archive still
                     // fences launch and a retry can finish the detachment.
-                    let store = context::open(root, OpenMode::RuntimeValidate)?
-                        .ok_or_else(|| refuse("project_store_unavailable", "Restore requires the saved project store."))?;
+                    let store =
+                        context::open(root, OpenMode::RuntimeValidate)?.ok_or_else(|| {
+                            refuse(
+                                "project_store_unavailable",
+                                "Restore requires the saved project store.",
+                            )
+                        })?;
                     store.write(|db| {
                         db.execute("UPDATE workspace_task_options SET options_json=json_remove(options_json,'$.sprintDeliverables')
                              WHERE task_id IN (SELECT task_id FROM workspace_tasks WHERE project_id=? AND task_id=?)",
@@ -691,11 +738,13 @@ pub async fn run(
             if let Some(store) = context::open(root, OpenMode::RuntimeValidate)? {
                 store
                     .write(|db| {
-                        let (execution, user_title): (Option<String>, Option<String>) = db.query_row(
-                            "SELECT t.execution_id, json_extract(o.options_json, '$.draftTitle')
+                        let (execution, user_title, selected_branch): (Option<String>, Option<String>, bool) = db.query_row(
+                            "SELECT t.execution_id, json_extract(o.options_json, '$.draftTitle'),
+                             (json_extract(o.options_json, '$.checkout.kind') IS 'worktree'
+                              AND json_type(o.options_json, '$.checkout.existingBranch') IS 'text')
                              FROM workspace_tasks t LEFT JOIN workspace_task_options o USING(task_id)
                              WHERE t.project_id=? AND t.task_id=?",
-                            (project, task), |r| Ok((r.get(0)?, r.get(1)?)),
+                            (project, task), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         ).optional()?.ok_or(cortex_core::CoreError::Refused("not_editable"))?;
                         // Exact membership is safe to acknowledge after Start.
                         // Never reapply the change to a live task.
@@ -704,6 +753,9 @@ pub async fn run(
                         }
                         if execution.is_some() {
                             return Err(cortex_core::CoreError::Refused("not_editable"));
+                        }
+                        if selected_branch {
+                            return Err(cortex_core::CoreError::Refused("worktree_branch_sprint_conflict"));
                         }
                         if let Some(title) = user_title {
                             product["tasks"][task]["title"] = json!(title);
@@ -718,6 +770,9 @@ pub async fn run(
                         Ok(())
                     })
                     .map_err(|e| {
+                        if e.code() == "worktree_branch_sprint_conflict" {
+                            return refuse(e.code(), "A task on a selected local branch cannot join a sprint. Change its checkout first.");
+                        }
                         if e.code() == "not_editable" {
                             refuse(
                                 "not_editable",
@@ -738,7 +793,10 @@ pub async fn run(
             return Ok(json!({"done":true}));
         }
         "resolve_block" | "finish_merge" | "abort_merge" if record["merge"]["pull"] == true => {
-            return Err(refuse("project_pull_conflict", "Manage this pull from the project's Git tab."));
+            return Err(refuse(
+                "project_pull_conflict",
+                "Manage this pull from the project's Git tab.",
+            ));
         }
         "resolve_block" => {
             return super::task_resolution::resolve_block(
@@ -769,7 +827,16 @@ pub async fn run(
                 .await;
         }
         "close_remove_worktree" => {
-            return super::task_lifecycle::close_with_cleanup(root, project, state, task, &mut product, p, git).await;
+            return super::task_lifecycle::close_with_cleanup(
+                root,
+                project,
+                state,
+                task,
+                &mut product,
+                p,
+                git,
+            )
+            .await;
         }
         "clear_old" | "purge" => {
             let at = now_ms();
@@ -796,7 +863,8 @@ pub async fn run(
             // deletion intent and teardown. Never fall back after this boundary.
             super::retention::purge_owner(root, project, state, &mut product, task, git).await?;
             settings::write_json(&product_path(state, project)?, &product)?;
-            let mut result = json!({"done":true,"reclamation":product["tasks"][task]["reclamation"]});
+            let mut result =
+                json!({"done":true,"reclamation":product["tasks"][task]["reclamation"]});
             if let Some(cleanup) = product["tasks"][task].get("worktreeCleanup") {
                 result["worktreeCleanup"] = cleanup.clone();
             }
@@ -804,9 +872,10 @@ pub async fn run(
         }
         action if super::task_lifecycle::supported(action) => {
             super::task_lifecycle::apply(root, project, task, &mut record, p, git).await?;
-            if automatic_acceptance_close
-                && action == "close"
-                && record["acceptance"]["automatic"] == true
+            if acknowledgement_close
+                || automatic_acceptance_close
+                    && action == "close"
+                    && record["acceptance"]["automatic"] == true
             {
                 // The saved product record may be intentionally compact and omit
                 // the hydrated result/workspace digests. Preserve the stale
@@ -822,7 +891,7 @@ pub async fn run(
         }
     }
     product["tasks"][task] = record;
-    if super::task_lifecycle::external(p) || automatic_acceptance_close {
+    if super::task_lifecycle::external(p) || settlement_close {
         if let Some(store) = context::open(root, OpenMode::RuntimeValidate)? {
             // Recheck under Start arbitration and retain it through the private save.
             store
@@ -832,7 +901,7 @@ pub async fn run(
                     } else {
                         super::task_lifecycle::settled(db, root, project, task)?;
                     }
-                    if automatic_acceptance_close {
+                    if settlement_close {
                         let runtime: String = db.query_row(
                             "SELECT e.runtime_task_id FROM workspace_tasks w JOIN workspace_executions e
                              ON e.execution_id=w.execution_id AND e.task_id=w.task_id WHERE w.project_id=? AND w.task_id=?",
@@ -849,7 +918,7 @@ pub async fn run(
                     Ok(())
                 })
                 .map_err(super::task_lifecycle::settle_error)?;
-        } else if automatic_acceptance_close {
+        } else if settlement_close {
             return Err(super::task_lifecycle::unsettled());
         } else {
             settings::write_json(&product_path(state, project)?, &product)?;
@@ -896,6 +965,9 @@ fn close_settled(
 ) -> cortex_core::CoreResult<()> {
     match cortex_core::lifecycle::automatic::require_settled_execution(db, runtime) {
         Err(e) if acknowledge && e.code() == "native_outside_outcome_unknown" => {
+            if crate::native_command_handles::unsettled_commands(db, runtime)?.0 {
+                return Err(e);
+            }
             if write {
                 let count = db.execute(
                     "UPDATE runtime_requests SET result_json=json_set(CASE WHEN json_valid(result_json) THEN result_json ELSE '{}' END,

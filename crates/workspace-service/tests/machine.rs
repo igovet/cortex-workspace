@@ -133,7 +133,9 @@ impl Fixture {
         reply["result"].clone()
     }
     async fn lease(&self, file: &str) -> Value {
-        self.ok("repo.file.lease.acquire", json!({"file":file})).await["leaseToken"].clone()
+        self.ok("repo.file.lease.acquire", json!({"file":file}))
+            .await["leaseToken"]
+            .clone()
     }
     async fn action(&self, p: Value) -> Value {
         self.ok("git", p).await
@@ -161,9 +163,14 @@ async fn project_paste_requires_confirmation_and_a_matching_upload_scope() {
     let f = Fixture::new().await;
     let checkout = format!("{}:main", f.id);
     let upload = "84db9e4f-181f-4d4a-9fa5-6d10f4249aa1";
-    let chunk = f.ok("project.paste_file", json!({
-        "action":"stage","uploadId":upload,"checkoutId":checkout,"chunk":"aGVsbG8K"
-    })).await;
+    let chunk = f
+        .ok(
+            "project.paste_file",
+            json!({
+                "action":"stage","uploadId":upload,"checkoutId":checkout,"chunk":"aGVsbG8K"
+            }),
+        )
+        .await;
     let save = |checkout_id: &str, task: Option<&str>, confirm: bool| {
         let mut p = json!({
             "action":"save","uploadId":upload,"checkoutId":checkout_id,
@@ -174,19 +181,34 @@ async fn project_paste_requires_confirmation_and_a_matching_upload_scope() {
         }
         p
     };
-    let refused = f.call("project.paste_file", save(&checkout, None, false)).await;
+    let refused = f
+        .call("project.paste_file", save(&checkout, None, false))
+        .await;
     assert_eq!(refused["code"], "confirmation_required", "{refused}");
-    let refused = f.call("project.paste_file", save("another:main", None, true)).await;
+    let refused = f
+        .call("project.paste_file", save("another:main", None, true))
+        .await;
     assert_eq!(refused["code"], "worktree_binding_invalid", "{refused}");
     let _store = f.store();
-    let refused = f.call("project.paste_file", save(&checkout, Some("unknown"), true)).await;
+    let refused = f
+        .call("project.paste_file", save(&checkout, Some("unknown"), true))
+        .await;
     assert_eq!(refused["code"], "unknown_task", "{refused}");
     assert!(!f.repo.join("cortex-pasted-text").exists());
-    let result = f.ok("project.paste_file", save(&checkout, None, true)).await;
-    assert_eq!(fs::read(f.repo.join(result["path"].as_str().unwrap())).unwrap(), b"hello\n");
-    f.ok("project.paste_file", json!({
-        "action":"cancel","uploadId":upload,"checkoutId":checkout
-    })).await;
+    let result = f
+        .ok("project.paste_file", save(&checkout, None, true))
+        .await;
+    assert_eq!(
+        fs::read(f.repo.join(result["path"].as_str().unwrap())).unwrap(),
+        b"hello\n"
+    );
+    f.ok(
+        "project.paste_file",
+        json!({
+            "action":"cancel","uploadId":upload,"checkoutId":checkout
+        }),
+    )
+    .await;
     f.service.stop().await.unwrap();
 }
 
@@ -194,13 +216,23 @@ async fn project_paste_requires_confirmation_and_a_matching_upload_scope() {
 async fn code_lsp_without_a_bundle_leaves_code_readable() {
     let fixture = Fixture::plain().await;
     fixture.write("lib.rs", b"fn on_disk() {}");
-    let result = fixture.call("repo.lsp.open",
-        json!({"file":"lib.rs","text":"fn unsaved() {}","version":1})).await;
+    let result = fixture
+        .call(
+            "repo.lsp.open",
+            json!({"file":"lib.rs","text":"fn unsaved() {}","version":1}),
+        )
+        .await;
     assert_eq!(result["ok"], false);
     assert_eq!(result["code"], "lsp_unavailable");
     assert_eq!(result["reason"], "server_not_installed");
-    assert_eq!(fixture.ok("repo.file", json!({"file":"lib.rs"})).await["text"], "fn on_disk() {}");
-    assert_eq!(fs::read(fixture.repo.join("lib.rs")).unwrap(), b"fn on_disk() {}");
+    assert_eq!(
+        fixture.ok("repo.file", json!({"file":"lib.rs"})).await["text"],
+        "fn on_disk() {}"
+    );
+    assert_eq!(
+        fs::read(fixture.repo.join("lib.rs")).unwrap(),
+        b"fn on_disk() {}"
+    );
     fixture.stop().await;
 }
 
@@ -247,10 +279,7 @@ async fn explicit_workflows_and_maintenance_reads_need_no_activation() {
     ] {
         let scope = "я".repeat(size);
         let bounded = f
-            .ok(
-                "workflow.describe",
-                json!({"action":action,"scope":scope}),
-            )
+            .ok("workflow.describe", json!({"action":action,"scope":scope}))
             .await;
         assert!(bounded["description"].as_str().unwrap().contains(&scope));
     }
@@ -411,7 +440,10 @@ async fn cleanup_and_sprint_deletion_use_native_temp_store_with_start_fences() {
     while let Ok(event) = events.try_recv() {
         announced |= event["type"] == "invalidation" && event["projectId"] == f.id.as_str();
     }
-    assert!(announced, "a finished deletion pass invalidates the project");
+    assert!(
+        announced,
+        "a finished deletion pass invalidates the project"
+    );
     assert_eq!(answers(), json!({"other":answer_ref("o.png")}));
     assert_eq!(
         f.ok(
@@ -893,7 +925,11 @@ async fn project_skills_are_named_for_the_composer_without_their_bodies() {
     let none = f.ok("repo.skills", json!({})).await;
     assert_eq!(none["skills"], json!([]));
     assert_eq!(none["omitted"], 0);
-    assert!(none["cortex"].as_array().unwrap().iter().any(|s| s["id"] == "design-workflow"));
+    assert!(none["cortex"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["id"] == "design-workflow"));
     fs::create_dir_all(f.repo.join(".agents/skills/demo-data")).unwrap();
     fs::write(
         f.repo.join(".agents/skills/demo-data/SKILL.md"),
@@ -1138,40 +1174,99 @@ async fn code_lease_gates_save_and_heartbeat_without_persisting_the_token() {
     let f = Fixture::plain().await;
     f.write("a.txt", b"original");
     let rev = f.ok("repo.file", json!({"file":"a.txt"})).await["revision"].clone();
-    assert_eq!(f.ok("repo.file.lease.status", json!({"file":"a.txt"})).await["status"], "available");
+    assert_eq!(
+        f.ok("repo.file.lease.status", json!({"file":"a.txt"}))
+            .await["status"],
+        "available"
+    );
     let save = json!({"file":"a.txt","text":"new","revision":rev});
-    assert_eq!(f.call("repo.file.save", save.clone()).await["code"], "edit_lease_lost");
-    let lease = f.ok("repo.file.lease.acquire", json!({"file":"a.txt"})).await;
+    assert_eq!(
+        f.call("repo.file.save", save.clone()).await["code"],
+        "edit_lease_lost"
+    );
+    let lease = f
+        .ok("repo.file.lease.acquire", json!({"file":"a.txt"}))
+        .await;
     assert_eq!(lease["expiresInMs"], 60000);
     assert_eq!(lease["renewAfterMs"], 20000);
     let token = &lease["leaseToken"];
     let store = f.store();
-    let hash: String = store.read(|db| Ok(db.query_row(
-        "SELECT token_hash FROM code_owner_file_leases", [], |r| r.get(0),
-    )?)).unwrap();
+    let hash: String = store
+        .read(|db| {
+            Ok(
+                db.query_row("SELECT token_hash FROM code_owner_file_leases", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap();
     use sha2::{Digest, Sha256};
-    assert!(token.as_str().is_some_and(|t| hash == format!("{:x}", Sha256::digest(t.as_bytes())) && hash != t));
-    assert_eq!(f.ok("repo.file.lease.status", json!({"file":"a.txt"})).await["status"], "held");
-    assert_eq!(f.call("repo.file.lease.acquire", json!({"file":"a.txt"})).await["code"], "owner_file_lease_held");
+    assert!(token
+        .as_str()
+        .is_some_and(|t| hash == format!("{:x}", Sha256::digest(t.as_bytes())) && hash != t));
+    assert_eq!(
+        f.ok("repo.file.lease.status", json!({"file":"a.txt"}))
+            .await["status"],
+        "held"
+    );
+    assert_eq!(
+        f.call("repo.file.lease.acquire", json!({"file":"a.txt"}))
+            .await["code"],
+        "owner_file_lease_held"
+    );
     let held = json!({"file":"a.txt","leaseToken":token});
-    assert_eq!(f.ok("repo.file.lease.status", held.clone()).await["status"], "yours");
-    assert_eq!(f.ok("repo.file.lease.renew", held.clone()).await["expiresInMs"], 60000);
+    assert_eq!(
+        f.ok("repo.file.lease.status", held.clone()).await["status"],
+        "yours"
+    );
+    assert_eq!(
+        f.ok("repo.file.lease.renew", held.clone()).await["expiresInMs"],
+        60000
+    );
     let mut fenced = save;
     fenced["leaseToken"] = token.clone();
-    assert_eq!(f.call("repo.file.save", json!({"file":"other.txt","leaseToken":token,
-        "revision":null,"text":"wrong file"})).await["code"], "edit_lease_lost");
-    store.write(|db| {
-        db.execute("UPDATE code_owner_file_leases SET expires_at=0", [])?;
-        Ok(())
-    }).unwrap();
-    assert_eq!(f.call("repo.file.lease.renew", held).await["code"], "edit_lease_lost");
-    assert_eq!(f.call("repo.file.save", fenced.clone()).await["code"], "edit_lease_lost");
+    assert_eq!(
+        f.call(
+            "repo.file.save",
+            json!({"file":"other.txt","leaseToken":token,
+        "revision":null,"text":"wrong file"})
+        )
+        .await["code"],
+        "edit_lease_lost"
+    );
+    store
+        .write(|db| {
+            db.execute("UPDATE code_owner_file_leases SET expires_at=0", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        f.call("repo.file.lease.renew", held).await["code"],
+        "edit_lease_lost"
+    );
+    assert_eq!(
+        f.call("repo.file.save", fenced.clone()).await["code"],
+        "edit_lease_lost"
+    );
     assert_eq!(fs::read(f.repo.join("a.txt")).unwrap(), b"original");
     let new_token = f.lease("a.txt").await;
     fenced["leaseToken"] = new_token.clone();
-    assert_eq!(f.ok("repo.file.save", fenced.clone()).await["outcome"], "saved");
-    assert_eq!(f.ok("repo.file.lease.release", json!({"file":"a.txt","leaseToken":new_token})).await["released"], true);
-    assert_eq!(f.call("repo.file.save", fenced).await["code"], "edit_lease_lost");
+    assert_eq!(
+        f.ok("repo.file.save", fenced.clone()).await["outcome"],
+        "saved"
+    );
+    assert_eq!(
+        f.ok(
+            "repo.file.lease.release",
+            json!({"file":"a.txt","leaseToken":new_token})
+        )
+        .await["released"],
+        true
+    );
+    assert_eq!(
+        f.call("repo.file.save", fenced).await["code"],
+        "edit_lease_lost"
+    );
     assert_eq!(fs::read(f.repo.join("a.txt")).unwrap(), b"new");
     drop(store);
     f.stop().await;
@@ -1182,26 +1277,36 @@ async fn code_edit_installs_an_absent_lease_group_but_refuses_partial_storage() 
     let f = Fixture::plain().await;
     f.write("a.txt", b"original");
     let store = f.store();
-    store.write(|db| {
-        db.execute_batch("DROP TABLE code_writer_reservations")?;
-        Ok(())
-    }).unwrap();
-    let refused = f.call("repo.file.lease.acquire", json!({"file":"a.txt"})).await;
+    store
+        .write(|db| {
+            db.execute_batch("DROP TABLE code_writer_reservations")?;
+            Ok(())
+        })
+        .unwrap();
+    let refused = f
+        .call("repo.file.lease.acquire", json!({"file":"a.txt"}))
+        .await;
     assert_eq!(refused["code"], "partial_storage_schema", "{refused}");
 
     // Model an older format-12 store without any of the additive lease tables.
-    store.write(|db| {
-        db.execute_batch("DROP TABLE code_owner_file_leases; DROP TABLE code_editor_epoch")?;
-        Ok(())
-    }).unwrap();
+    store
+        .write(|db| {
+            db.execute_batch("DROP TABLE code_owner_file_leases; DROP TABLE code_editor_epoch")?;
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(
-        f.ok("repo.file.lease.status", json!({"file":"a.txt"})).await["status"],
+        f.ok("repo.file.lease.status", json!({"file":"a.txt"}))
+            .await["status"],
         "available"
     );
     let token = f.lease("a.txt").await;
     assert!(token.is_string());
     let released = f
-        .ok("repo.file.lease.release", json!({"file":"a.txt","leaseToken":token}))
+        .ok(
+            "repo.file.lease.release",
+            json!({"file":"a.txt","leaseToken":token}),
+        )
         .await;
     assert_eq!(released["released"], true);
     drop(store);
@@ -1271,7 +1376,8 @@ async fn code_save_does_not_block_unrelated_start() {
     assert!(fd >= 0, "{}", std::io::Error::last_os_error());
     let watch = unsafe { OwnedFd::from_raw_fd(fd) };
     let path = CString::new(lock_path.as_os_str().as_encoded_bytes()).unwrap();
-    let watch_id = unsafe { libc::inotify_add_watch(watch.as_raw_fd(), path.as_ptr(), libc::IN_OPEN) };
+    let watch_id =
+        unsafe { libc::inotify_add_watch(watch.as_raw_fd(), path.as_ptr(), libc::IN_OPEN) };
     assert!(watch_id >= 0, "{}", std::io::Error::last_os_error());
 
     let save = {
@@ -1309,7 +1415,10 @@ async fn code_save_does_not_block_unrelated_start() {
     assert_eq!(saved["outcome"], "saved");
     assert_eq!(fs::read(f.repo.join("a.txt")).unwrap(), b"new");
     let status = f
-        .ok("repo.file.lease.status", json!({"file":"a.txt","leaseToken":token}))
+        .ok(
+            "repo.file.lease.status",
+            json!({"file":"a.txt","leaseToken":token}),
+        )
         .await;
     assert_eq!(status["status"], "yours");
     drop(store);
@@ -1343,11 +1452,8 @@ async fn files_refuse_escapes_symlinks_binary_oversize_and_missing_base() {
     symlink("a.txt", f.repo.join("inner-link")).unwrap();
     for name in ["dir-link/new", "inner-link"] {
         assert_eq!(
-            f.call(
-                "repo.file.lease.acquire",
-                json!({"file":name})
-            )
-            .await["code"],
+            f.call("repo.file.lease.acquire", json!({"file":name}))
+                .await["code"],
             "unsafe_edit_path"
         );
     }
@@ -1360,8 +1466,11 @@ async fn files_refuse_escapes_symlinks_binary_oversize_and_missing_base() {
     );
     let token = f.lease("a.txt").await;
     assert_eq!(
-        f.call("repo.file.save", json!({"file":"a.txt","text":"x","leaseToken":token}))
-            .await["code"],
+        f.call(
+            "repo.file.save",
+            json!({"file":"a.txt","text":"x","leaseToken":token})
+        )
+        .await["code"],
         "invalid_request"
     );
     assert_eq!(
@@ -1546,12 +1655,19 @@ async fn concurrent_git_reads_need_no_helper_launch() {
 #[tokio::test]
 async fn sprint_close_guards_and_archives_members_atomically() {
     let f = Fixture::new().await;
-    let sprint = f.ok("product.sprint", json!({"action":"create","description":"Sprint"})).await["sprintId"].clone();
+    let sprint = f
+        .ok(
+            "product.sprint",
+            json!({"action":"create","description":"Sprint"}),
+        )
+        .await["sprintId"]
+        .clone();
     let path = f.state.join("product").join(format!("{}.json", f.id));
     let read = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
     let write = |product: &Value| fs::write(&path, serde_json::to_vec(product).unwrap()).unwrap();
     let mut product = read();
-    product["sprints"][0]["taskIds"] = json!(["working", "waiting", "review", "failed", "draft", "finished", "old"]);
+    product["sprints"][0]["taskIds"] =
+        json!(["working", "waiting", "review", "failed", "draft", "finished", "old"]);
     product["sprints"][0]["queueState"] = json!("running");
     let store = f.store();
     store.write(|db| {
@@ -1579,10 +1695,22 @@ async fn sprint_close_guards_and_archives_members_atomically() {
     let close = json!({"action":"close","sprintId":sprint,"confirmed":true});
     let refusal = f.call("product.sprint", close.clone()).await;
     assert_eq!(refusal["code"], "sprint_close_blocked", "{refusal}");
-    for name in ["Running member (working)", "Waiting member (waiting)", "Review member (review)", "Failed member (failed)"] {
-        assert!(refusal["message"].as_str().unwrap().contains(name), "{refusal}");
+    for name in [
+        "Running member (working)",
+        "Waiting member (waiting)",
+        "Review member (review)",
+        "Failed member (failed)",
+    ] {
+        assert!(
+            refusal["message"].as_str().unwrap().contains(name),
+            "{refusal}"
+        );
     }
-    assert_eq!(read(), product, "a refusal must leave every record unchanged");
+    assert_eq!(
+        read(),
+        product,
+        "a refusal must leave every record unchanged"
+    );
     for task in ["working", "waiting", "review", "failed"] {
         product["tasks"][task]["status"] = json!("done");
     }
@@ -1590,7 +1718,10 @@ async fn sprint_close_guards_and_archives_members_atomically() {
     write(&product);
     let refusal = f.call("product.sprint", close.clone()).await;
     assert_eq!(refusal["code"], "sprint_close_blocked", "{refusal}");
-    assert!(refusal["message"].as_str().unwrap().contains("Review member (review): task records disagree"));
+    assert!(refusal["message"]
+        .as_str()
+        .unwrap()
+        .contains("Review member (review): task records disagree"));
     assert_eq!(read(), product);
     let at = 4 * day;
     for task in ["working", "waiting", "review", "failed"] {
@@ -1601,42 +1732,78 @@ async fn sprint_close_guards_and_archives_members_atomically() {
     write(&product);
     let refusal = f.call("product.sprint", close.clone()).await;
     assert_eq!(refusal["code"], "sprint_close_blocked", "{refusal}");
-    assert!(refusal["message"].as_str().unwrap().contains("merge or pull request has an unresolved outcome"));
+    assert!(refusal["message"]
+        .as_str()
+        .unwrap()
+        .contains("merge or pull request has an unresolved outcome"));
     assert_eq!(read(), product);
-    product["tasks"]["review"].as_object_mut().unwrap().remove("prAttempt");
+    product["tasks"]["review"]
+        .as_object_mut()
+        .unwrap()
+        .remove("prAttempt");
     write(&product);
     f.ok("product.sprint", close.clone()).await;
     let closed = read();
     let at = closed["sprints"][0]["archivedAt"].as_u64().unwrap();
     assert_eq!(closed["sprints"][0]["queueState"], "paused");
     assert_eq!(closed["tasks"]["old"], product["tasks"]["old"]);
-    assert!(closed["sprints"][0]["taskIds"].as_array().unwrap().contains(&json!("reverse")));
+    assert!(closed["sprints"][0]["taskIds"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("reverse")));
     for draft in ["draft", "reverse"] {
         assert_eq!(closed["tasks"][draft]["status"], "draft");
-        assert_eq!(closed["tasks"][draft]["archive"], json!({"at":at,"previousStatus":"draft"}));
+        assert_eq!(
+            closed["tasks"][draft]["archive"],
+            json!({"at":at,"previousStatus":"draft"})
+        );
         assert!(closed["tasks"][draft]["doneAt"].is_null());
-        assert!(!cortex_core::store::expired_closed_archive(&closed["tasks"][draft], at + 100 * day, 30));
+        assert!(!cortex_core::store::expired_closed_archive(
+            &closed["tasks"][draft],
+            at + 100 * day,
+            30
+        ));
     }
     let finished = &closed["tasks"]["finished"];
     assert_eq!(finished["doneAt"], done);
-    assert_eq!(finished["archive"], json!({"at":at,"previousStatus":"done","retentionAt":done + 7 * day}));
+    assert_eq!(
+        finished["archive"],
+        json!({"at":at,"previousStatus":"done","retentionAt":done + 7 * day})
+    );
     let expired = cortex_core::store::expired_closed_archive;
     assert!(!expired(finished, done + 37 * day - 1, 30));
     assert!(expired(finished, done + 37 * day, 30));
-    assert!(!expired(&closed["tasks"]["working"], 4 * day + 37 * day - 1, 30));
+    assert!(!expired(
+        &closed["tasks"]["working"],
+        4 * day + 37 * day - 1,
+        30
+    ));
     let head = f.git(&["rev-parse", "HEAD"]);
-    let purge = f.call("product.task", json!({"action":"purge","taskId":"draft","confirmed":true})).await;
+    let purge = f
+        .call(
+            "product.task",
+            json!({"action":"purge","taskId":"draft","confirmed":true}),
+        )
+        .await;
     assert_eq!(purge["code"], "unmerged_work", "{purge}");
     assert_eq!(read(), closed);
     assert_eq!(f.git(&["rev-parse", "HEAD"]), head);
-    f.ok("product.task", json!({"action":"restore","taskId":"draft"})).await;
+    f.ok("product.task", json!({"action":"restore","taskId":"draft"}))
+        .await;
     let restored = read();
     assert_eq!(restored["tasks"]["draft"]["status"], "draft");
     assert!(restored["tasks"]["draft"]["archive"].is_null());
     assert!(restored["tasks"]["draft"]["sprintId"].is_null());
-    assert!(!restored["sprints"][0]["taskIds"].as_array().unwrap().contains(&json!("draft")));
+    assert!(!restored["sprints"][0]["taskIds"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("draft")));
     f.ok("product.sprint", close).await;
-    assert_eq!(read(), restored, "repeating Close must not rearchive any restored task");
+    assert_eq!(
+        read(),
+        restored,
+        "repeating Close must not rearchive any restored task"
+    );
     f.stop().await;
 }
 
@@ -1932,27 +2099,41 @@ async fn core_context_editor_and_attachments_work() {
     );
     let base = f.ok("repo.file", json!({"file":"a.txt"})).await["revision"].clone();
     cortex_core::lifecycle::TaskMachine::new(&store)
-        .create("runtime-holder", "Scoped holder", "owner").unwrap();
+        .create("runtime-holder", "Scoped holder", "owner")
+        .unwrap();
     store.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='runtime-holder'",[])?;
         db.execute("INSERT INTO runtime_nodes VALUES ('runtime-holder',1,'write','worker-backend-dev','Write','[]','[\"a.txt\"]','execution','running','active-assignment',NULL)",[])?;
         Ok(())
     }).unwrap();
-    let busy = f.call("repo.file.lease.acquire", json!({"file":"a.txt"})).await;
+    let busy = f
+        .call("repo.file.lease.acquire", json!({"file":"a.txt"}))
+        .await;
     assert_eq!(busy["code"], "task_file_lease_held");
     assert_eq!(busy["holderTaskId"], "runtime-holder");
-    assert_eq!(f.ok("repo.file", json!({"file":"a.txt"})).await["text"], "one\ntwo\n");
+    assert_eq!(
+        f.ok("repo.file", json!({"file":"a.txt"})).await["text"],
+        "one\ntwo\n"
+    );
     // An unrelated file can be edited without stopping the task.
     assert!(f.lease("other.txt").await.is_string());
     assert_eq!(fs::read(f.repo.join("a.txt")).unwrap(), b"one\ntwo\n");
-    store.write(|db| {
-        db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='runtime-holder'", [])?;
-        Ok(())
-    }).unwrap();
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_nodes SET status='completed' WHERE task_id='runtime-holder'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let token = f.lease("a.txt").await;
     assert_eq!(
-        f.ok("repo.file.save", json!({"file":"a.txt","text":"saved","revision":base,"leaseToken":token}))
-            .await["outcome"],
+        f.ok(
+            "repo.file.save",
+            json!({"file":"a.txt","text":"saved","revision":base,"leaseToken":token})
+        )
+        .await["outcome"],
         "saved"
     );
     drop(store);

@@ -304,7 +304,7 @@ Workers already receive a bounded goal through their brief.
 
 ### Answered questions
 
-Every `list_sources` page also returns `answered_questions` (with
+Each source-revision page from `list_sources` also returns `answered_questions` (with
 `answered_questions_total` and `answered_questions_complete`, bounded to
 200 entries): each question of the task that a real user answer resolved
 -- by elicitation card, a typed reply, or `/cortex-answer` -- with its
@@ -313,8 +313,12 @@ text and options, the user's verbatim answer (`trust_label='user_direct'`),
 `answer_source`, `asked_at`/`answered_at` and the answering session
 (`session_id`, `origin` as `acp:<session>`, `session_binding`). Question and
 answer texts over 1000 characters are previewed there with a
-`*_truncated` flag. `read_source(<question_id>:answer)` returns the whole
-record, with `chunk`/`offset`/`next_offset` paging over the answer text.
+`*_truncated` flag. For the complete index, start at `answered_after: 0` and
+follow `next_answered_after` until null. Each row gives the exact answer
+and question refs. Pass either ref to `read_source` to read its text in byte
+pages, with provenance and a hash for the full body. Decode each `chunk`
+using its `encoding` and concatenate the bytes in offset order to reproduce
+the recorded SHA-256. A page that splits a UTF-8 character uses base64.
 
 The view is derived from `pending_questions` (`acp.questions_store.
 answered_questions`): only the runtime marks a question answered, on a real

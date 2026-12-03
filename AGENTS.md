@@ -35,6 +35,14 @@ channel-verified MCP tools/call; runtime-owned state transitions and events comm
 transactionally. Release readiness is decided only by the checks listed in
 `docs/project/verification.md`; do not treat a checkout as releasable without them.
 
+New start and resume paths bind their own input to its task, attempt and turn,
+then use the existing scheduling, continuation and completion decisions. Add a
+separate decision only when the runtime must choose a different outcome. Before
+repeating work, record which input or requirement changed and which prior result
+that invalidated. Retain independent completed work and applicable review and
+verification evidence. When command delivery is uncertain, reconcile its
+recorded outcome before issuing another command.
+
 Throughout design, implementation, qualification, and live work, use only
 capabilities that are actually supported and observable in the currently installed
 host and engine version. Before relying on a capability, verify that it exists in

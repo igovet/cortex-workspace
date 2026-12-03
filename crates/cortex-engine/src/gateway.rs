@@ -104,23 +104,60 @@ pub struct Gateway {
 }
 impl Gateway {
     pub fn new(core: Arc<dyn GatewayCore>, credentials: Credentials) -> Self {
-        Self { core, credentials: Arc::new(credentials), lane: broker::request_lane() }
+        Self {
+            core,
+            credentials: Arc::new(credentials),
+            lane: broker::request_lane(),
+        }
     }
     pub(crate) fn independent_read(&self, request: &Value) -> bool {
         request["params"]["name"].as_str().is_some_and(|name| {
-            self.core.supports(name) && self.core.independent_read(name, &request["params"]["arguments"])
+            self.core.supports(name)
+                && self
+                    .core
+                    .independent_read(name, &request["params"]["arguments"])
         })
     }
     pub(crate) async fn authorize_read_reply(&self, request: &Value) -> Result<()> {
         let channel = self.core.authenticate(&self.credentials).await?;
         let name = request["params"]["name"].as_str().ok_or(Error::Invalid)?;
         if !self.core.supports_channel(&channel, name)
-            || !schema::catalogue(&channel.role, channel.profile.as_deref(), channel.stage.as_deref())?
-                .iter().any(|tool| tool["name"] == name)
+            || !schema::catalogue(
+                &channel.role,
+                channel.profile.as_deref(),
+                channel.stage.as_deref(),
+            )?
+            .iter()
+            .any(|tool| tool["name"] == name)
         {
             return Err(Error::Forbidden);
         }
         Ok(())
+    }
+    async fn offered_tools(&self) -> Result<Vec<Value>> {
+        let channel = self.core.authenticate(&self.credentials).await?;
+        self.offered_for_channel(&channel)
+    }
+    fn offered_for_channel(&self, channel: &Channel) -> Result<Vec<Value>> {
+        let mut tools = schema::catalogue(
+            &channel.role,
+            channel.profile.as_deref(),
+            channel.stage.as_deref(),
+        )?;
+        tools.retain(|tool| {
+            tool["name"].as_str().is_some_and(|name| {
+                self.core.supports(name) && self.core.supports_channel(channel, name)
+            })
+        });
+        Ok(tools)
+    }
+    pub(crate) async fn expected_tools(&self) -> Result<Vec<String>> {
+        Ok(self
+            .offered_tools()
+            .await?
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .collect())
     }
     pub async fn handle(&self, request: Value) -> Option<Value> {
         let id = request.get("id").cloned();
@@ -192,16 +229,7 @@ impl Gateway {
             return Err(Error::Protocol);
         }
         let channel = self.core.authenticate(&self.credentials).await?;
-        let mut tools = schema::catalogue(
-            &channel.role,
-            channel.profile.as_deref(),
-            channel.stage.as_deref(),
-        )?;
-        tools.retain(|tool| {
-            tool["name"].as_str().is_some_and(|name| {
-                self.core.supports(name) && self.core.supports_channel(&channel, name)
-            })
-        });
+        let tools = self.offered_for_channel(&channel)?;
         if method == "tools/list" {
             return Ok(json!({"tools":tools}));
         }
@@ -231,6 +259,14 @@ impl Gateway {
         R: tokio::io::AsyncRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
-        broker::serve_requests(read, write, Arc::new(self.clone()), self.lane.clone(), || Ok(()), |_| {}).await
+        broker::serve_requests(
+            read,
+            write,
+            Arc::new(self.clone()),
+            self.lane.clone(),
+            || Ok(()),
+            |_, _| {},
+        )
+        .await
     }
 }

@@ -37,9 +37,9 @@ export function OverviewShown(props: { children: JSX.Element; inline?: boolean }
  * never for a kept-alive tab in the background or a hidden inspector, so nothing reads it merely because the app started,
  * and nothing keeps rereading it once that screen is gone.
  */
-export function useWantOverview(visible: () => unknown = () => true) {
+export function useWantOverview(visible: () => unknown = () => true, fresh = false) {
   const ws = useWs(), shown = useContext(ScreenActive);
-  createEffect(() => { if (!shown() || !visible()) return; const release = ws.store.wantOverview(); if (release) onCleanup(release); });
+  createEffect(() => { if (!shown() || !visible()) return; const release = ws.store.wantOverview(fresh); if (release) onCleanup(release); });
 }
 /** The words for machine details still on their way, or null once they are in. For a description that cannot hold a component. */
 export function useOverviewWait() {
@@ -133,7 +133,7 @@ export function placeFocus(el: HTMLElement | null | undefined, options?: FocusOp
  * Native popover: light dismiss and Escape come from the platform. A popover role carries its label: a menu when it holds menu
  * items, otherwise a non-modal dialog, unless `role` says otherwise.
  */
-export function Pop(props: { id: string; class?: string; align?: Align; label?: string; role?: "menu" | "dialog"; style?: JSX.CSSProperties; children: JSX.Element; ref?: (el: HTMLDivElement) => void; onKeyDown?: JSX.EventHandler<HTMLDivElement, KeyboardEvent> }) {
+export function Pop(props: { id: string; manual?: boolean; class?: string; align?: Align; label?: string; role?: "menu" | "dialog"; style?: JSX.CSSProperties; children: JSX.Element; ref?: (el: HTMLDivElement) => void; onKeyDown?: JSX.EventHandler<HTMLDivElement, KeyboardEvent> }) {
   let el!: HTMLDivElement;
   const name = () => { if (!props.role) el.setAttribute("role", el.querySelector("[role='menuitem']") ? "menu" : "dialog"); };
   const onBefore = (e: Event) => {
@@ -145,16 +145,27 @@ export function Pop(props: { id: string; class?: string; align?: Align; label?: 
   };
   const onToggle = (e: Event) => { if ((e as ToggleEvent).newState === "open") keepInside(el); };
   onMount(() => { name(); el.addEventListener("beforetoggle", onBefore); el.addEventListener("toggle", onToggle); });
-  return <div ref={r => { el = r; props.ref?.(r); }} popover="auto" id={props.id} class={props.class} style={props.style} role={props.role} aria-label={props.label} on:keydown={props.onKeyDown}>{props.children}</div>;
+  return <div ref={r => { el = r; props.ref?.(r); }} popover={props.manual ? "manual" : "auto"} id={props.id} class={props.class} style={props.style} role={props.role} aria-label={props.label} on:keydown={props.onKeyDown}>{props.children}</div>;
+}
+/** Moves keyboard focus among an open menu's items, including an unavailable item with an explanation. */
+export function navigateMenu(e: KeyboardEvent & { currentTarget: HTMLElement }) {
+  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+  const items = [...e.currentTarget.querySelectorAll<HTMLElement>("[role=menuitem]")];
+  if (!items.length) return;
+  const index = items.indexOf(document.activeElement as HTMLElement);
+  e.preventDefault();
+  const next = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1
+    : e.key === "ArrowDown" ? (index + 1) % items.length : (index <= 0 ? items.length : index) - 1;
+  items[next].focus();
 }
 /** A disabled item names its reason in one short line; the whole sentence stays in `data-why` for the tooltip, so a long reason never widens the menu. */
 export const REASON_HINT_MAX = 72;
 export const briefReason = (why: string, max = REASON_HINT_MAX) => { const one = why.replace(/\s+/g, " ").trim(); return one.length > max ? `${one.slice(0, max - 1).trimEnd()}…` : one; };
-export function MenuItem(props: { actionId?: string; icon?: string; label: JSX.Element; sub?: string; keys?: string; count?: string; check?: boolean; danger?: boolean; disabled?: string; needs?: WorkspaceCommand["type"]; onSelect?: () => void }) {
+export function MenuItem(props: { autofocus?: boolean; actionId?: string; icon?: string; label: JSX.Element; sub?: string; keys?: string; count?: string; check?: boolean; danger?: boolean; disabled?: string; needs?: WorkspaceCommand["type"]; onSelect?: () => void }) {
   const ws = useWs();
   // Read through a memo: a conditional prop read in a click handler would otherwise build a computation with no owner.
   const disabled = createMemo(() => props.disabled ?? (props.needs ? ws.gate(props.needs) : undefined));
-  return <button class={`mi${props.danger ? " mi-danger" : ""}`} role="menuitem" data-task-action={props.actionId} aria-disabled={disabled() ? "true" : undefined} data-why={disabled()}
+  return <button class={`mi${props.danger ? " mi-danger" : ""}`} role="menuitem" autofocus={props.autofocus} data-task-action={props.actionId} aria-disabled={disabled() ? "true" : undefined} data-why={disabled()}
     onClick={e => { const at = e.currentTarget; if (disabled()) return; closePop(at); props.onSelect?.(); }}>
     <Show when={props.icon}><I n={props.icon!} /></Show>
     <span class="grow">{props.label}<Show when={props.sub}><span class="sub">{props.sub}</span></Show><Show when={disabled()}>{why => <span class="sub mi-why">{briefReason(why())}</span>}</Show></span>

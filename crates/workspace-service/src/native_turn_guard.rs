@@ -75,6 +75,7 @@ pub(crate) enum Outcome<'a> {
 
 struct State {
     generation: u64,
+    question_published: bool,
     calls: usize,
     in_flight: usize,
     last_activity: Instant,
@@ -89,6 +90,7 @@ impl State {
     fn fresh(generation: u64) -> Self {
         Self {
             generation,
+            question_published: false,
             calls: 0,
             in_flight: 0,
             last_activity: Instant::now(),
@@ -126,8 +128,7 @@ pub(crate) fn call_key(name: &str, arguments: &Value) -> u64 {
 /// Whether a `command_status` result reports a live command (running or settling).
 fn still_running(value: &Value) -> bool {
     let state = value.get("structuredContent").unwrap_or(value);
-    state["settled"] != true
-        && matches!(state["state"].as_str(), Some("running" | "settling"))
+    state["settled"] != true && matches!(state["state"].as_str(), Some("running" | "settling"))
 }
 
 /// Marks a call in flight until dropped, also when the call's future is cancelled.
@@ -137,7 +138,8 @@ pub(crate) struct InFlight<'a> {
 }
 impl InFlight<'_> {
     pub(crate) fn finish(&self, name: &str, key: u64, outcome: Outcome<'_>) {
-        self.guard.finish_at(Some(self.generation), name, key, outcome);
+        self.guard
+            .finish_at(Some(self.generation), name, key, outcome);
     }
 }
 impl Drop for InFlight<'_> {
@@ -152,13 +154,22 @@ impl Drop for InFlight<'_> {
 
 impl TurnGuard {
     pub(crate) fn new(limits: TurnLimits, worker: bool) -> Self {
-        Self { limits, worker, state: Mutex::new(State::fresh(0)), tripped: Notify::new() }
+        Self {
+            limits,
+            worker,
+            state: Mutex::new(State::fresh(0)),
+            tripped: Notify::new(),
+        }
     }
 
     /// A new prompt of the session starts a new turn: every count starts again.
     pub(crate) fn begin_turn(&self) {
         let mut state = self.state.lock().unwrap();
         *state = State::fresh(state.generation.wrapping_add(1));
+    }
+
+    pub(crate) fn question_published(&self) -> bool {
+        self.state.lock().unwrap().question_published
     }
 
     /// An engine update arrived: the turn is not silent.
@@ -188,7 +199,11 @@ impl TurnGuard {
             return Err(REFUSED);
         }
         state.calls += 1;
-        let ceiling = if self.worker { self.limits.worker_calls } else { self.limits.coordinator_calls };
+        let ceiling = if self.worker {
+            self.limits.worker_calls
+        } else {
+            self.limits.coordinator_calls
+        };
         if state.calls > ceiling {
             let calls = state.calls;
             self.trip(&mut state, "tool_calls", name, calls);
@@ -196,7 +211,10 @@ impl TurnGuard {
         }
         state.in_flight += 1;
         state.last_activity = Instant::now();
-        Ok(InFlight { guard: self, generation: state.generation })
+        Ok(InFlight {
+            guard: self,
+            generation: state.generation,
+        })
     }
 
     /// Record how a call ended; trips the turn on a repeated refusal or result.
@@ -227,6 +245,13 @@ impl TurnGuard {
                 }
             }
             Outcome::Result(value) => {
+                if name == "user_question_request"
+                    && value["structuredContent"]["question_id"].is_string()
+                    && (value["structuredContent"]["state"] == "WAITING_USER"
+                        || value["structuredContent"]["node_question"] == true)
+                {
+                    state.question_published = true;
+                }
                 // Polling a command that is still running (or settling) is waiting, not a
                 // loop: it is neither counted nor treated as progress. A finished command
                 // re-polled with the same settled result still counts.
@@ -239,7 +264,10 @@ impl TurnGuard {
                     state.results.clear();
                 }
                 let count = {
-                    let n = state.results.entry((key, hash(&value.to_string()))).or_default();
+                    let n = state
+                        .results
+                        .entry((key, hash(&value.to_string())))
+                        .or_default();
                     *n += 1;
                     *n
                 };
@@ -317,10 +345,22 @@ mod tests {
         let g = guard(false);
         for n in 0..REPEATED_REFUSAL_LIMIT {
             assert!(g.take_trip().is_none(), "{n}");
-            refuse(&g, "plan_submit", &json!({"plan":{"a":1},"request_key":format!("k{n}")}), "plan_outcome_uncovered");
+            refuse(
+                &g,
+                "plan_submit",
+                &json!({"plan":{"a":1},"request_key":format!("k{n}")}),
+                "plan_outcome_uncovered",
+            );
         }
         let trip = g.take_trip().expect("tripped");
-        assert_eq!((trip.rule, trip.tool.as_deref(), trip.count), ("tool_loop", Some("plan_submit"), Some(REPEATED_REFUSAL_LIMIT)));
+        assert_eq!(
+            (trip.rule, trip.tool.as_deref(), trip.count),
+            (
+                "tool_loop",
+                Some("plan_submit"),
+                Some(REPEATED_REFUSAL_LIMIT)
+            )
+        );
         assert!(g.take_trip().is_none(), "reported once");
         assert_eq!(g.enter("read_batch").err(), Some(REFUSED));
     }
@@ -329,7 +369,12 @@ mod tests {
     fn a_corrected_call_or_another_code_does_not_count_as_a_repeat() {
         let g = guard(false);
         for n in 0..10 {
-            refuse(&g, "plan_submit", &json!({"plan":{"a":n}}), "plan_outcome_uncovered");
+            refuse(
+                &g,
+                "plan_submit",
+                &json!({"plan":{"a":n}}),
+                "plan_outcome_uncovered",
+            );
         }
         for code in ["a", "b", "c", "d", "e"] {
             refuse(&g, "plan_submit", &json!({"plan":"same"}), code);
@@ -353,8 +398,14 @@ mod tests {
         let g = guard(false);
         let same = json!({"state":"PLANNING"});
         let read = |g: &TurnGuard, args: Value| {
-            let Ok(_call) = g.enter("task_get_context") else { return };
-            g.finish("task_get_context", call_key("task_get_context", &args), Outcome::Result(&same));
+            let Ok(_call) = g.enter("task_get_context") else {
+                return;
+            };
+            g.finish(
+                "task_get_context",
+                call_key("task_get_context", &args),
+                Outcome::Result(&same),
+            );
         };
         for n in 0..REPEATED_RESULT_LIMIT - 1 {
             read(&g, json!({}));
@@ -372,8 +423,14 @@ mod tests {
 
     fn status(g: &TurnGuard, value: &Value) {
         let args = json!({"tool_call_ref":"native-command:x"});
-        let Ok(_call) = g.enter("command_status") else { return };
-        g.finish("command_status", call_key("command_status", &args), Outcome::Result(value));
+        let Ok(_call) = g.enter("command_status") else {
+            return;
+        };
+        g.finish(
+            "command_status",
+            call_key("command_status", &args),
+            Outcome::Result(value),
+        );
     }
 
     #[test]
@@ -436,6 +493,8 @@ mod tests {
         for _ in 0..REPEATED_REFUSAL_LIMIT {
             refuse(&g, "t", &json!({}), "x");
         }
-        tokio::time::timeout(Duration::from_secs(1), g.tripped()).await.expect("woken");
+        tokio::time::timeout(Duration::from_secs(1), g.tripped())
+            .await
+            .expect("woken");
     }
 }

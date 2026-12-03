@@ -930,9 +930,18 @@ fn preset_associates_the_sonnet_window_with_both_exact_sonnet_routes() {
         models[claude]["auto"],
         json!(["opus", "fable", "claude-sonnet-5", "haiku", "sonnet"])
     );
-    assert_eq!(models[claude]["tiers"]["claude-sonnet-5"], json!(["standard", "light"]));
-    assert_eq!(models[claude]["policy"]["claude-sonnet-5"]["effort_floor"], "medium");
-    assert_eq!(models[claude]["policy"]["claude-sonnet-5"]["max_effort"], "xhigh");
+    assert_eq!(
+        models[claude]["tiers"]["claude-sonnet-5"],
+        json!(["standard", "light"])
+    );
+    assert_eq!(
+        models[claude]["policy"]["claude-sonnet-5"]["effort_floor"],
+        "medium"
+    );
+    assert_eq!(
+        models[claude]["policy"]["claude-sonnet-5"]["max_effort"],
+        "xhigh"
+    );
     assert_eq!(
         routing["quota_windows"][claude][1],
         json!({"window":"seven_day_sonnet","models":["sonnet","claude-sonnet-5"]})
@@ -943,20 +952,31 @@ fn preset_associates_the_sonnet_window_with_both_exact_sonnet_routes() {
             json!(["investigation"])
         );
         assert!(models[engine]["policy"][model]["also_standard_for"].is_null());
-        assert_eq!(models[engine]["policy"][model]["tier_efforts"], json!({"light":{"min":"high","max":"xhigh"}}));
+        assert_eq!(
+            models[engine]["policy"][model]["tier_efforts"],
+            json!({"light":{"min":"high","max":"xhigh"}})
+        );
     }
     // The owner's worker tiers and per-tier worker effort ranges.
     for (engine, model, tiers, efforts) in [
-        (claude, "opus", json!(["flagship", "deep"]),
-            json!({"deep":{"min":"medium","max":"xhigh"},"flagship":{"min":"high","max":"xhigh"}})),
+        (
+            claude,
+            "opus",
+            json!(["flagship", "deep"]),
+            json!({"deep":{"min":"medium","max":"xhigh"},"flagship":{"min":"high","max":"xhigh"}}),
+        ),
         (
             claude,
             "sonnet",
             json!(["deep", "standard"]),
             json!({"deep":{"min":"high","max":"xhigh"},"standard":{"min":"medium","max":"xhigh"}}),
         ),
-        ("codex-acp", "gpt-6.2-astra", json!(["flagship", "deep"]),
-            json!({"deep":{"min":"medium","max":"xhigh"},"flagship":{"min":"high","max":"xhigh"}})),
+        (
+            "codex-acp",
+            "gpt-6.2-astra",
+            json!(["flagship", "deep"]),
+            json!({"deep":{"min":"medium","max":"xhigh"},"flagship":{"min":"high","max":"xhigh"}}),
+        ),
         (
             "codex-acp",
             "gpt-6.2-sol",
@@ -1047,9 +1067,17 @@ fn preset_routing_preferences_and_role_tiers_follow_complexity() {
     let menu = resolver.menu(&evidence).unwrap();
     for tier in ["light", "standard"] {
         let models = menu["tiers"][tier].as_array().unwrap();
-        assert_eq!(models.iter().any(|route| route["model"] == "sonnet"), tier == "standard");
-        assert_eq!(models.iter().any(|route| route["model"] == "gpt-6.1-terra"), tier == "light");
-        assert!(models.iter().all(|route| route["model"] != "claude-sonnet-5"));
+        assert_eq!(
+            models.iter().any(|route| route["model"] == "sonnet"),
+            tier == "standard"
+        );
+        assert_eq!(
+            models.iter().any(|route| route["model"] == "gpt-6.1-terra"),
+            tier == "light"
+        );
+        assert!(models
+            .iter()
+            .all(|route| route["model"] != "claude-sonnet-5"));
     }
     assert_eq!(
         menu["quota_window_policy"]["rules"]["claude-agent-acp"][1],
@@ -1065,8 +1093,12 @@ fn preset_routing_preferences_and_role_tiers_follow_complexity() {
     for (complexity, tier) in [("low", "light"), ("normal", "standard"), ("high", "deep")] {
         let node = json!({"id":"inspect","role":"explorer","complexity":complexity,
             "competencies":["database"], "model":"auto"});
-        let preview = resolver.previews(&json!({"tasks":[node.clone()]}), &evidence).unwrap();
-        let dispatch = resolver.choose("worker-explorer", &node, &evidence, false, None).unwrap();
+        let preview = resolver
+            .previews(&json!({"tasks":[node.clone()]}), &evidence)
+            .unwrap();
+        let dispatch = resolver
+            .choose("worker-explorer", &node, &evidence, false, None)
+            .unwrap();
         assert_eq!(preview[0]["tier_now"], tier);
         assert_eq!(dispatch.decision["role_tier"], tier);
     }
@@ -1157,14 +1189,24 @@ fn codex_route_uses_newer_account_window_with_an_older_rollout() {
     let rules = f.parity();
     f.write("config/cortex/routing.json", &rules);
     f.used("cn_fixture", 15.0);
-    std::fs::DirBuilder::new().mode(0o700).recursive(true)
-        .create(f.base.join("state/cortex/quota")).unwrap();
-    f.write("state/cortex/quota/cn_fixture.json", &json!({
-        "primary":{"source":"cli","observed_at":1800000000,"used":96.0,"resets_at":4102444800.0}
-    }));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(f.base.join("state/cortex/quota"))
+        .unwrap();
+    f.write(
+        "state/cortex/quota/cn_fixture.json",
+        &json!({
+            "primary":{"source":"cli","observed_at":1800000000,"used":96.0,"resets_at":4102444800.0}
+        }),
+    );
     let menu = f.load().unwrap().menu(&Default::default()).unwrap();
-    let sol = menu["tiers"]["standard"].as_array().unwrap().iter()
-        .find(|entry| entry["model"] == "sol").unwrap();
+    let sol = menu["tiers"]["standard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["model"] == "sol")
+        .unwrap();
     assert_eq!(sol["quota"]["used_percent"], 96.0);
 }
 
@@ -2306,14 +2348,18 @@ fn quota_events_block_unless_credits_were_observed_after_them() {
             .unwrap()
             .choose("worker-code-reviewer", &json!({}), &evidence, false, None)
     };
-    let event = |reason: &str, at: i64| {
-        json!({"connection_id":"cn_fixture","reason":reason,"observed_at_ms":at})
-    };
+    let event = |reason: &str, at: i64| json!({"connection_id":"cn_fixture","reason":reason,"observed_at_ms":at});
     f.used_with_credits(40.0, Some(credits.clone()));
     let baseline = f
         .load()
         .unwrap()
-        .choose("worker-code-reviewer", &json!({}), &Default::default(), false, None)
+        .choose(
+            "worker-code-reviewer",
+            &json!({}),
+            &Default::default(),
+            false,
+            None,
+        )
         .unwrap();
     assert_eq!(baseline.engine(), "codex-acp");
     // A quota-limit event older than the credits observation does not block.
@@ -2428,15 +2474,18 @@ fn credits_supersede_only_quota_holds_and_menu_agrees_with_automatic_routing() {
             .as_str()
             .unwrap()
             .to_owned();
-        let chosen = f
-            .load()
-            .unwrap()
-            .choose("worker-code-reviewer", &json!({}), &evidence, false, None);
+        let chosen =
+            f.load()
+                .unwrap()
+                .choose("worker-code-reviewer", &json!({}), &evidence, false, None);
         let automatic = chosen.as_ref().is_ok_and(|s| s.engine() == "codex-acp");
         if usable {
             assert_eq!(state, "available", "menu: {name}");
         } else {
-            assert!(state.starts_with("unavailable_until:"), "menu: {name}: {state}");
+            assert!(
+                state.starts_with("unavailable_until:"),
+                "menu: {name}: {state}"
+            );
         }
         assert_eq!(automatic, usable, "automatic routing: {name}");
     }
@@ -2470,11 +2519,15 @@ fn full_usage_without_hold_events_follows_credits_in_menu_and_automatic_routing(
             .as_str()
             .unwrap()
             .to_owned();
-        assert_eq!(state, if usable { "available" } else { "exhausted" }, "menu: {name}");
-        let chosen = f
-            .load()
-            .unwrap()
-            .choose("worker-code-reviewer", &json!({}), &evidence, false, None);
+        assert_eq!(
+            state,
+            if usable { "available" } else { "exhausted" },
+            "menu: {name}"
+        );
+        let chosen =
+            f.load()
+                .unwrap()
+                .choose("worker-code-reviewer", &json!({}), &evidence, false, None);
         let automatic = chosen.as_ref().is_ok_and(|s| s.engine() == "codex-acp");
         assert_eq!(automatic, usable, "automatic routing: {name}");
     }
@@ -2534,9 +2587,21 @@ fn mandatory_review_uses_an_available_configured_engine_after_an_outage() {
     rules["models"]["claude-agent-acp"]["policy"]["sonnet"]["preferred_for"] = json!(["review"]);
     f.write("config/cortex/routing.json", &rules);
     let resolver = f.load().unwrap();
-    let sonnet = resolver.choose("worker-code-reviewer", &json!({}), &Default::default(), false, None).unwrap();
+    let sonnet = resolver
+        .choose(
+            "worker-code-reviewer",
+            &json!({}),
+            &Default::default(),
+            false,
+            None,
+        )
+        .unwrap();
     assert_eq!(sonnet.model(), "sonnet");
-    for reason in ["engine_authentication_required", "provider_outage", "quality_failure"] {
+    for reason in [
+        "engine_authentication_required",
+        "provider_outage",
+        "quality_failure",
+    ] {
         let evidence = cortex_core::routing::Evidence {
             unavailable: vec![json!({"connection_id":sonnet.connection(),"reason":reason})],
             ..Default::default()
@@ -2547,29 +2612,45 @@ fn mandatory_review_uses_an_available_configured_engine_after_an_outage() {
         } else {
             let selected = selected.unwrap();
             assert_eq!(selected.engine(), "codex-acp");
-            assert_eq!(selected.decision["work_kind_policy"]["mode"], "availability_failover");
+            assert_eq!(
+                selected.decision["work_kind_policy"]["mode"],
+                "availability_failover"
+            );
             assert_eq!(selected.decision["review_route"]["rule"], "no_authors");
-            let independent = resolver.choose("worker-code-reviewer",
-                &json!({"avoid_routes":[{"engine":"codex-acp","model":"sol","changes":1}]}),
-                &evidence, false, None).unwrap();
+            let independent = resolver
+                .choose(
+                    "worker-code-reviewer",
+                    &json!({"avoid_routes":[{"engine":"codex-acp","model":"sol","changes":1}]}),
+                    &evidence,
+                    false,
+                    None,
+                )
+                .unwrap();
             assert_eq!(independent.model(), "luna");
-            assert_eq!(independent.decision["review_route"]["rule"], "different_from_all_authors");
+            assert_eq!(
+                independent.decision["review_route"]["rule"],
+                "different_from_all_authors"
+            );
         }
     }
     let registry = f.base.join("config/cortex/connections.json");
-    let mut connections: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+    let mut connections: Value =
+        serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
     connections["connections"]["cn_claude"]["auth_observed_at_ms"] = json!(5000);
     f.write("config/cortex/connections.json", &connections);
     let refreshed = f.load().unwrap();
     for (failed_at, expected) in [(4999, "claude-agent-acp"), (5001, "codex-acp")] {
         let evidence = cortex_core::routing::Evidence {
-            unavailable: vec![json!({"connection_id":"cn_claude","reason":"engine_authentication_required","observed_at_ms":failed_at})],
+            unavailable: vec![
+                json!({"connection_id":"cn_claude","reason":"engine_authentication_required","observed_at_ms":failed_at}),
+            ],
             ..Default::default()
         };
-        let selected = refreshed.choose("worker-code-reviewer", &json!({}), &evidence, false, None).unwrap();
+        let selected = refreshed
+            .choose("worker-code-reviewer", &json!({}), &evidence, false, None)
+            .unwrap();
         assert_eq!(selected.engine(), expected);
     }
-
 }
 
 #[test]
@@ -3240,7 +3321,11 @@ fn consultant_uses_consultation_list_and_falls_back_to_design() {
     let f = Fixture::new();
     let mut rules = f.parity();
     for engine in ["codex-acp", "claude-agent-acp"] {
-        for p in rules["models"][engine]["policy"].as_object_mut().unwrap().values_mut() {
+        for p in rules["models"][engine]["policy"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
             p["preferred_for"] = json!(["testing"]);
         }
     }
@@ -3250,7 +3335,13 @@ fn consultant_uses_consultation_list_and_falls_back_to_design() {
     let fallback = f
         .load()
         .unwrap()
-        .choose("worker-senior-consultant", &json!({}), &Default::default(), false, None)
+        .choose(
+            "worker-senior-consultant",
+            &json!({}),
+            &Default::default(),
+            false,
+            None,
+        )
         .unwrap();
     assert_eq!(fallback.model(), "sol");
     assert_eq!(fallback.decision["work_kind_policy"]["work_kind"], "design");
@@ -3262,10 +3353,19 @@ fn consultant_uses_consultation_list_and_falls_back_to_design() {
     let listed = f
         .load()
         .unwrap()
-        .choose("worker-senior-consultant", &json!({}), &Default::default(), false, None)
+        .choose(
+            "worker-senior-consultant",
+            &json!({}),
+            &Default::default(),
+            false,
+            None,
+        )
         .unwrap();
     assert_eq!(listed.model(), "sonnet");
-    assert_eq!(listed.decision["work_kind_policy"]["work_kind"], "consultation");
+    assert_eq!(
+        listed.decision["work_kind_policy"]["work_kind"],
+        "consultation"
+    );
     assert_eq!(listed.decision["work_kind_policy"]["mode"], "listed_only");
 
     // A consultation model placed only at the flagship tier still qualifies: the
@@ -3281,16 +3381,34 @@ fn consultant_uses_consultation_list_and_falls_back_to_design() {
     let frontier = f
         .load()
         .unwrap()
-        .choose("worker-senior-consultant", &json!({}), &Default::default(), false, None)
+        .choose(
+            "worker-senior-consultant",
+            &json!({}),
+            &Default::default(),
+            false,
+            None,
+        )
         .unwrap();
     assert_eq!(frontier.model(), flagship);
-    assert_eq!(frontier.decision["work_kind_policy"]["work_kind"], "consultation");
+    assert_eq!(
+        frontier.decision["work_kind_policy"]["work_kind"],
+        "consultation"
+    );
 
     // An architect keeps the design list.
     let architect = f
         .load()
         .unwrap()
-        .choose("worker-architect", &json!({}), &Default::default(), false, None)
+        .choose(
+            "worker-architect",
+            &json!({}),
+            &Default::default(),
+            false,
+            None,
+        )
         .unwrap();
-    assert_eq!(architect.decision["work_kind_policy"]["work_kind"], "design");
+    assert_eq!(
+        architect.decision["work_kind_policy"]["work_kind"],
+        "design"
+    );
 }

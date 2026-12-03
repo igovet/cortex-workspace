@@ -82,7 +82,10 @@ describe("task mapping", () => {
     const native = mapTask(wireTask({phase:"result", runtimeState:"COMPLETED", executionState:"finished"}), ctx, wireResult({observedWorkspaceDigest:"digest"}));
     const acceptance = { automatic:true, version:47, digest:"digest" };
     const accepted = overlayTask(native, {status:"ready_to_merge", acceptance}, "dev");
-    expect(accepted).toMatchObject({status:"ready_to_merge", acceptance:{automatic:true,version:2}});
+    expect(accepted).toMatchObject({status:"ready_to_merge", acceptance:{automatic:true,version:47,displayVersion:2,digest:"digest"}});
+    expect(accepted.result).toMatchObject({sourceVersion:"47",version:2,digest:"digest"});
+    expect(overlayTask(native, {status:"ready_to_merge", acceptance:{...acceptance,digest:"other"}}, "dev").acceptance).not.toHaveProperty("displayVersion");
+    expect(overlayTask(native, {status:"ready_to_merge", acceptance:{...acceptance,version:48}}, "dev").acceptance).not.toHaveProperty("displayVersion");
     expect(dependencyReady(accepted, "automatic")).toBe(false);
     expect(dependencyReady(accepted, "hybrid")).toBe(true);
     const integration = { method:"commit" as const, targetBranch:"dev", digest:"digest", automatic:true, committed:false };
@@ -114,7 +117,10 @@ describe("task mapping", () => {
     expect(task).toMatchObject({status:"closed_unverified",closedAs:"unconfirmed",process:"unknown",notVerifiedByCortex:true,acceptance:null});
     expect(dependencyReady(task, "automatic")).toBe(false);
     expect(dependencyReady(task, "hybrid")).toBe(false);
-    expect(boardPhase({...emptyWorkspace(), tasks:[task]}, task.id)).toBe("closed_unverified");
+    const state = emptyWorkspace();
+    state.projects.push({ id: "p", machineId: LOCAL_MACHINE_ID, name: "P", repository: "/p", openBranch: "", defaultBranch: "" });
+    state.tasks.push(task);
+    expect(boardPhase(state, task.id)).toBe("closed_unverified");
   });
   it("carries the observed coordinator route separately from editable settings", () => {
     const route = { model: "Observed Model", effort: "High" };
@@ -227,10 +233,16 @@ describe("result mapping", () => {
     expect(readableCheckReason(raw)).not.toMatch(/git_configuration_protected|command_run|completeness/);
   });
   it("keeps its identity and text, and labels the check source as the runtime", () => {
-    const result = mapResult(wireResult({ checks: [{ name: "unit", outcome: "passed", evidenceRef: "e1" }] }));
+    const result = mapResult(wireResult({ checks: [{ name: "unit", outcome: "passed", evidenceRef: "e1", blocking: false }] }));
+    expect(result.checks[0].blocking).toBe(false);
     expect(result.version).toBe(2);
     expect(result.summary).toBe("Done the work");
     expect(result.checks).toEqual([expect.objectContaining({ name: "unit", outcome: "passed", source: "runtime" })]);
+  });
+  it("decodes blocking flags without turning unknown outcomes into passes", () => {
+    const checks = JSON.parse('[{"name":"advisory","outcome":"not_run","evidenceRef":null,"blocking":false},{"name":"required","outcome":"unknown","evidenceRef":null,"blocking":true},{"name":"failed","outcome":"failed","evidenceRef":null}]');
+    const mapped = mapResult(wireResult({ checks })).checks;
+    expect(mapped.map(c => [c.outcome, c.blocking])).toEqual([["not_run", false], ["unverified", true], ["failed", undefined]]);
   });
 
   it.each([["not_run", "not_run"], ["unverified", "unverified"], ["failed", "failed"], ["unknown", "unverified"], ["not_applicable", "not_run"], ["something_else", "unverified"]])("reads check outcome %s as %s, never a pass", (wire, view) => {

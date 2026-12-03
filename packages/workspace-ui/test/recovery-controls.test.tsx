@@ -42,8 +42,9 @@ function world(shape: Shape): WorkspaceState {
 }
 const state = (s: WorkspaceState) => resumeState(buildIndex(s, 0).byId.get("t")!);
 
-async function mount(s: WorkspaceState, path = `/m/${LOCAL_MACHINE_ID}/t/t`) {
+async function mount(s: WorkspaceState, path = `/m/${LOCAL_MACHINE_ID}/t/t`, configure?: (port: ReturnType<typeof scriptedPort>["port"]) => void) {
   const p = scriptedPort({ capabilities: { everything: true, operations: [] } });
+  configure?.(p.port);
   history.replaceState(null, "", path);
   const root = document.createElement("div"); document.body.append(root);
   dispose = render(() => <Workspace port={p.port} />, root);
@@ -102,7 +103,7 @@ describe("the file-wait display", () => {
   const releaseTarget = "src/lib.rs, test/a.js and 2 more";
   const message = "Waiting for the task “Old description” to release " + releaseTarget;
   const waiting = () => mapTask(wireTask({ ...running, taskId: "t", title: "Work", waitReason: message,
-    filesWait: { holderTaskId: "holder", releaseTarget }, warnings: ["waiting_for_files"] }), { projectId: "p" });
+    filesWait: { holderTaskId: "holder", releaseTarget, paths: ["src/lib.rs", "test/a.js", "c.rs", "d.rs"] }, warnings: ["waiting_for_files"] }), { projectId: "p" });
   const holder = () => mapTask(wireTask({ ...running, executionId: "h", taskId: "holder",
     description: "old description. More prose." }), { projectId: "p" });
 
@@ -161,16 +162,104 @@ describe("the file-wait display", () => {
     const title = "Название владельца";
     s.tasks = [waiting(), overlayTask(holder(), { title, titleState: "user" }, "")];
     const port = await mount(s);
-    const notice = () => [...document.querySelectorAll(".l-task .l-strip")].find(el => el.textContent?.includes("to release"));
-    expect(notice()?.textContent).toBe(`Waiting for the task “${title}” to release ${releaseTarget}`);
-    expect(notice()?.classList.contains("l-strip-readable")).toBe(true);
+    const notice = () => document.querySelector(".timeline .ws-waiting");
+    expect(notice()?.textContent).toContain(`The task “${title}” is using these paths. Work resumes automatically when they’re free.`);
+    expect(notice()?.querySelector("summary")?.textContent).toBe("Show 3 more paths");
+    expect(notice()?.querySelector("details")?.open).toBe(false);
+    expect(notice()?.querySelector(".ws-file-wait-path")?.textContent).toBe("src/lib.rs");
+    expect(notice()?.querySelectorAll("li")).toHaveLength(0);
+    const details = notice()?.querySelector("details")!;
+    details.open = true;
+    details.dispatchEvent(new Event("toggle"));
+    expect([...notice()!.querySelectorAll("li")].map(row => row.textContent)).toEqual(["test/a.js", "c.rs", "d.rs"]);
+    expect(document.querySelector(".l-task .l-strip")?.textContent ?? "").not.toContain("to release");
     const link = notice()?.querySelector("a");
     expect(link?.textContent).toBe(title);
     expect(link?.getAttribute("href")).toContain("/t/holder");
 
     const resumed = { ...s, tasks: [world("running").tasks[0], s.tasks[1]] };
     port.emit(projection("2", resumed)); await settle();
-    expect(notice()).toBeUndefined();
+    expect(notice()).toBeNull();
+  });
+
+  it("shows a verified single file without disclosure and opens it in the waiting worktree", async () => {
+    const s = world("running");
+    const task = waiting();
+    task.filesWait!.holder!.paths = ["src/lib.rs"];
+    task.checkout = { kind: "worktree", id: "p:waiting", path: "/worktrees/waiting", branch: "waiting" };
+    s.tasks = [task, holder()];
+    s.repos = [{ projectId: "p", remote: "", tree: [], sources: {}, commits: [], branches: [], fetchedAt: null, checkouts: [
+      { id: "p:waiting", projectId: "p", kind: "worktree", path: "/worktrees/waiting", branch: "waiting", taskId: "t", label: null,
+        base: "main", ahead: 0, behind: 0, behindOf: {}, files: [], draft: "", sources: {}, updateConflict: null },
+    ] }];
+    const lookups: string[] = [];
+    await mount(s, undefined, port => {
+      port.listFolders = async (checkout, request) => {
+        lookups.push(checkout);
+        return { overview: null, folders: request.dirs.map(dir => ({ dir, more: 0, exact: true,
+          entries: dir === "src" ? [{ name: "lib.rs", dir: false, ignored: false }] : [] })) };
+      };
+      port.readFile = async () => ({ text: "pub fn fixture() {}", revision: "r" });
+    });
+    const notice = $(".timeline .ws-waiting")!;
+    expect(notice.querySelector("details")).toBeNull();
+    const file = notice.querySelector<HTMLAnchorElement>("a.ws-file-wait-link")!;
+    expect(file.textContent).toBe("src/lib.rs");
+    expect(notice.querySelector("a:not(.ws-file-wait-link)")?.getAttribute("href")).toContain("/t/holder");
+    file.click();
+    await settle();
+    expect([...new Set(lookups)]).toEqual(["p:waiting"]);
+    expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/t/code`);
+    expect(new URLSearchParams(location.search).get("file")).toBe("src/lib.rs");
+  });
+
+  it.each(["/p", ""])("names the project-folder scope %j without a file link", async path => {
+    const s = world("running");
+    const task = waiting();
+    task.filesWait!.holder!.paths = [path];
+    s.tasks = [task, holder()];
+    await mount(s);
+    const notice = $(".timeline .ws-waiting")!;
+    expect(notice.querySelector(".ws-file-wait-path")?.textContent).toBe("Project folder: /p");
+    expect(notice.querySelector("a.ws-file-wait-link")).toBeNull();
+    expect(notice.querySelector("details")).toBeNull();
+  });
+
+  it("displays wildcard scopes as text", async () => {
+    const s = world("running");
+    const task = waiting();
+    task.filesWait!.holder!.paths = ["src/**"];
+    s.tasks = [task, holder()];
+    await mount(s);
+    const notice = $(".timeline .ws-waiting")!;
+    expect(notice.querySelector(".ws-file-wait-path")?.textContent).toBe("src/**");
+    expect(notice.querySelector("a.ws-file-wait-link")).toBeNull();
+    expect(notice.querySelector("details")).toBeNull();
+  });
+
+  it("links the holder in a legacy file wait without structured paths", async () => {
+    const s = world("running");
+    const legacy = waiting();
+    legacy.filesWait!.holder!.paths = undefined;
+    s.tasks = [legacy, holder()];
+    await mount(s);
+    const notice = document.querySelector(".timeline .ws-waiting");
+    expect(notice?.textContent).toBe(`Waiting for the task “Old description” to release ${releaseTarget}`);
+    expect(notice?.querySelector("a")?.getAttribute("href")).toContain("/t/holder");
+    expect(notice?.querySelector("details")).toBeNull();
+  });
+
+  it("keeps the file list when the holder cannot be linked", async () => {
+    const s = world("running");
+    s.tasks = [waiting(), { ...holder(), planningSprintId: "s" }];
+    const port = await mount(s);
+    const notice = () => document.querySelector(".timeline .ws-waiting");
+    expect(notice()?.textContent).toContain("The task “Old description” is using these paths");
+    expect(notice()?.querySelector("a")).toBeNull();
+    expect(notice()?.querySelector("summary")?.textContent).toBe("Show 3 more paths");
+    port.emit(projection("2", { ...s, tasks: [waiting()] })); await settle();
+    expect(notice()?.textContent).toContain("Another task is using these paths");
+    expect(notice()?.querySelector("summary")?.textContent).toBe("Show 3 more paths");
   });
 
   it("shows a Code edit wait as plain text without a task link", async () => {
@@ -179,7 +268,7 @@ describe("the file-wait display", () => {
     s.tasks = [mapTask(wireTask({ ...running, taskId: "t", waitReason: reason,
       warnings: ["waiting_for_files"] }), { projectId: "p" })];
     await mount(s);
-    const line = [...document.querySelectorAll(".l-task .l-strip")].find(el => el.textContent === reason);
+    const line = [...document.querySelectorAll(".timeline .ws-waiting")].find(el => el.textContent === reason);
     expect(line).toBeDefined();
     expect(line?.querySelector("a")).toBeNull();
   });
@@ -209,6 +298,7 @@ describe("the task page", () => {
   it("a held interruption waits for you: Continue at the end of the conversation and in the menu, the strip names it, no Resume", async () => {
     const p = await mount(world("interrupted"));
     expect(strip()).toContain("waits for you");
+    expect(document.querySelector(".timeline .ws-working")).toBeNull();
     expect(strip()).toContain("or use Continue");
     expect(buttons($(".conversation-actions")!).some(b => b.textContent?.trim() === "Continue")).toBe(true);
     expect(composerAction().getAttribute("aria-label")).not.toBe("Resume");
@@ -216,7 +306,8 @@ describe("the task page", () => {
     expect(menuItem(items, "Continue")!.getAttribute("aria-disabled")).toBeNull();
     expect(menuItem(items, "Resume")?.getAttribute("aria-disabled")).toBe("true");
     expect(menuItem(items, "Resume")?.dataset.why).toBeTruthy();
-    // The inspector names the same action the band offers.
+    // Work details names the same action.
+    $('.titlebar button[aria-label="Work panel"]')!.click(); await settle();
     expect(inspectorState()).toContain("Continue lets the coordinator decide the next step");
     buttons($(".conversation-actions")!).find(b => b.textContent?.trim() === "Continue")!.click(); await settle();
     expect(p.commands.map(c => c.payload.type)).toEqual(["retry_task"]);
@@ -228,6 +319,7 @@ describe("the task page", () => {
       expect(sessionModel(buildIndex(world(shape), 0), "t")!.mode).toBe("live");
       const p = await mount(world(shape));
       expect(strip()).toContain(why);
+      $('.titlebar button[aria-label="Work panel"]')!.click(); await settle();
       expect(inspectorState()).toContain(why);
       // No text anywhere tells the owner the turn waits for them or to use an action that is not offered.
       expect(guidance()).not.toMatch(/waits for you|Waiting for you|Send a message to continue|use Continue|Continue lets/);
@@ -315,9 +407,10 @@ describe("returning a closed task for rework", () => {
     }]);
   });
 
-  it("opens Chat from the title band, requires text, and lets the next result come from the projection", async () => {
+  it("keeps the task composer available beside Changes and lets the next result come from the projection", async () => {
     const p = await mount(closed(), `/m/${LOCAL_MACHINE_ID}/t/t/changes`);
-    titleAction()!.click(); await settle();
+    expect($('.work-dock:not([hidden])')).toBeTruthy();
+    field().focus();
     expect(document.activeElement).toBe(field());
     expect($('[aria-label="Task composer"]')?.textContent).toContain("Sending reopens this task for rework");
     expect(composerAction().getAttribute("aria-label")).toBe("Send and reopen");

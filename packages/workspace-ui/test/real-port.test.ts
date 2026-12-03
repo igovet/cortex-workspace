@@ -465,6 +465,30 @@ describe("real port", () => {
       return { s, p, asked, ready: async () => { await p.query("capabilities.get", {}); await p.query("project.snapshot", {}); await p.query("project.facts", {}); await p.query("machine.facts", {}); } };
     };
 
+    it("evicts inactive worker details after the real TTL and rereads them on reopen", async () => {
+      vi.useFakeTimers({ now: 0 });
+      try {
+        const s = scriptedTransport({
+          "capabilities.get": () => capabilitiesWire(["capabilities.get", "project.snapshot", "history.page"]),
+          "project.snapshot": () => snapshot("4", [wireTask({ executionId: "e", phase: "working", executionState: "executing", runtimeState: "EXECUTING" })]),
+          "history.page": () => ({ items: [{ historyId: "h", sequence: "1", revision: "1", kind: "assistant", text: "retained", toolStatus: null, recordedAt: "2026-11-05T00:00:00Z", availability: "available" }], nextCursor: null, highWatermark: "4" }),
+        });
+        const p = port(s as ReturnType<typeof service>);
+        const stop = p.subscribe(() => undefined);
+        await p.query("capabilities.get", {});
+        const open = p.interest!("p", "facts", "task-1", true);
+        await p.query("project.snapshot", {});
+        const before = s.calls.filter(call => call.operation === "history.page").length;
+        open();
+        await vi.advanceTimersByTimeAsync(60_000);
+        const reopened = p.interest!("p", "facts", "task-1", true);
+        await p.query("project.snapshot", {});
+        reopened(); stop();
+        const after = s.calls.filter(call => call.operation === "history.page").length;
+        expect(after).toBeGreaterThan(before);
+      } finally { vi.useRealTimers(); }
+    });
+
     it("retains additive role labels and plan competencies on the machine facts transport", async () => {
       const node = { id: "ui", title: "Build UI", workerId: "w", who: "general",
         roleLabel: "Frontend / UX developer", competencies: ["frontend", "ux"] };

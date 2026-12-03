@@ -19,10 +19,28 @@ receipt, pending question, resume phase and `WAITING_USER` transition before
 contacting the ACP client. Supported clients receive the existing elicitation
 form; other clients receive the question and options as ordinary chat text.
 A declined, cancelled or timed-out elicitation leaves the question open.
+Each question includes the context the owner needs to decide, with
+choice-specific consequences shown alongside the options. Each member of a
+batch carries its own explanation. Cortex stores this text with the question,
+so it is available when the form opens and when a pending question is restored.
 In Workspace, resuming a task paused on a question restores the same wait;
 it does not start another engine turn. Decision history is paged by both card
 count and encoded bytes so long answers do not hide the next question. The
 cursor stays tied to one decision revision, and each card is returned whole.
+The optional Markdown description appears below each question heading, including
+each member of a batch. It carries the circumstances, evidence and consequences
+that help the owner choose. When a choice depends on inspecting files, the
+description names each verified variant and its path in backticks and says what to compare. Option details
+state what each answer does. Russian worker-question translation preserves
+these paths in the saved card. Workspace opens available checkout files via
+its existing link handling and offers the path when a file cannot be opened.
+Reopening uses the stored heading and description. Older questions continue
+to display their original text. ACP clients with a single question text field
+receive the heading and description together.
+Workspace attributes a question to its recorded coordinator, worker role, or
+runtime source, including after an answer or reopen. An existing answer reused
+by a batch keeps the attribution of its original question. Older questions
+without source evidence have no author label.
 For a normal coordinator or worker question, the asker supplies one recommended
 option by its 1-based position, independently for each member of a batch.
 Cortex refuses a missing or out-of-list recommendation before opening the
@@ -74,9 +92,8 @@ A successful answer mapping is not proof of a plan, and the historical Desktop
 scenario remains partial until a new requested live run reaches its remaining
 acceptance cases.
 
-The coordinator writes the details (the proposed plan, the evidence, what each
-choice leads to) once, as its chat message before the question call. The
-question itself is one short line with short answer options. The receipt tells
+The coordinator writes the applicable details once in the question description
+and puts each choice's consequence in its option detail. The receipt tells
 the model to end the turn without writing anything more, and the runtime
 withholds coordinator text received after the committed question in that turn,
 even if the question's first lifecycle callback is delayed. This conservative
@@ -109,7 +126,20 @@ shows its own evidence list, and derives an approve, decline or unclear decision
 from the exact answer. Persisted unsafe labels fail closed after restart; see
 [project skill management](../skill-management/index.md#proposed-skills-from-repeated-work).
 
+A question batch can reuse an earlier owner answer when the question text,
+topic, and ordered option labels and details are identical. The form shows only
+the fresh questions. The task or worker resumes once all fresh questions are
+answered, with the retained and new answers available together in request order.
+
 Ordinary single and batch questions (coordinator and worker) take each option as a plain string label or as an object `{label, detail}`. The optional `detail` is a short explanation (1–1000 characters, like the label); unknown object fields are refused. Plain-string options stay accepted. Workspace shows the detail under the option; selecting the option returns only its label, so answer matching, routing and replay are unchanged. Skill-proposal approve/decline pairs require plain strings, and runtime stop questions keep their own options. Question text should write file paths in backticks so Workspace can make them clickable. A worker's `ask_question` is one short question line: the details, evidence and consequences go once into the worker's message before the call. This is prompt guidance, not runtime enforcement of Markdown or of one line.
+
+When Workspace asks about an unavailable word-for-word check for a private
+handoff, the question shows the recording and transcript paths. Choose
+**Continue the private handoff without the word-for-word check** to omit that
+comparison for the displayed snapshot. **Keep the word-for-word check
+required** leaves it on the review list. A free-text reply leaves the comparison
+required. If the materials change, the new review uses its own snapshot and can
+ask again. The result keeps the comparison visible as not run after an exclusion.
 
 In Workspace, an owner who wants to answer later can enter `/cortex-defer`
 as free text on an ordinary question. The owner can also say “I'll let you
@@ -250,13 +280,12 @@ hands it to the next coordinator turn (`STEERING_HANDED`):
 
 That turn runs on the task's coordinator route; its prompt lists the messages
 with their attachment names, and the engine prompt carries the attached files.
-The message is delivered (`STEERING_DELIVERED`) once the engine's reply to that
-turn's prompt is observed (`NATIVE_TURN_SETTLED` of the coordinator channel). If
-the service dies, or the turn ends, before that reply, the next coordinator turn is
-handed the message again, marked `(repeated)` in its prompt. The guarantee is: every
-message reaches at least one coordinator prompt the engine answered, and it is
-recorded delivered exactly once; it can reach the engine twice only when the engine
-received a prompt whose reply the service never saw. The coordinator changes
+The runtime records delivery (`STEERING_DELIVERED`) when it observes an
+`end_turn` reply linked to the exact prompt and coordinator channel that carried
+the message. Cancellation, refusal, provider limits and unknown outcomes leave
+the message pending. The next ordinary coordinator prompt carries it again,
+marked `(repeated)` when the runtime recorded an earlier handoff. Older handoffs
+without a prompt identity also count as earlier attempts. The coordinator changes
 running work only through its own channel-verified tools (a new plan or replan
 request), never because the runtime cancelled it. A result never completes past a
 message that is pending or not yet delivered (`completion_pending_input`). Stopping
@@ -269,8 +298,10 @@ takes the task's queued messages in queue order (each becomes `sending`), record
 each as a boundary message under its own id and settles it in the queue. Until it
 is taken a queued message can be edited, moved or removed; once `sending` it
 refuses `message_taken`. A take interrupted by a restart is finished by the next
-one (the message id makes it idempotent). Send now on a queued row records it at
-once for the earliest boundary.
+one (the message id makes it idempotent). On desktop and phone, each queued row
+shows a single-line text preview with an ellipsis when it overflows. Its More
+menu offers Edit, Send now and Remove. Edit restores the full message in the
+composer. Send now records it at once for the earliest boundary.
 
 A message to a task whose coordinator waits for the owner (its question is open),
 is held in recovery, is paused (ACP resumes it) or has finished (it reopens) keeps
@@ -329,6 +360,9 @@ earlier one. A failed turn does not strand later input outside its handoff page.
 Unconfirmed input stays pending for the safe boundary. A visible reply confirms
 that the live coordinator received the message. An accepted plan amendment or
 queued worker instruction identifies the corresponding action for that message.
+An accepted amendment to a pending step is stored with the execution plan.
+When the runtime recovers the execution after a service restart, it can dispatch
+the step with its amended objective without another owner message.
 When the live turn replies only in chat, the ordinary coordinator receives
 the owner's original words before completion. It can act on the instruction
 or finish after addressing an informational message.

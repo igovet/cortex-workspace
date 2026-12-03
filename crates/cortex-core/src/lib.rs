@@ -2,7 +2,6 @@
 //! Blocking Store methods must run on a dedicated executor, never a Tokio reactor.
 pub mod access;
 pub mod assignment_brief;
-pub mod required_reports;
 pub mod channels;
 pub mod deliverables;
 pub mod error;
@@ -17,7 +16,9 @@ pub mod permission_decisions;
 pub mod pipeline;
 pub mod ports;
 pub mod projections;
+pub mod question_narration;
 pub mod recovery_context;
+pub mod required_reports;
 pub mod routing;
 pub mod scheduler;
 pub mod store;

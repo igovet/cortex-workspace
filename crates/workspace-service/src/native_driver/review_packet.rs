@@ -1,0 +1,289 @@
+//! Prepare a review outside the project writer lane. The assignment reserves
+//! the checkout while its packet is built, but other tasks can commit events.
+use super::{lifecycle, native_effects, ownership, recv, review, review_reading, NativeHost};
+use crate::{native_change_set, native_project};
+use cortex_core::{lifecycle::completion, ownership::OwnerEpoch, scheduler, CoreError, CoreResult};
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
+
+type Manifest = BTreeMap<String, String>;
+
+struct Observation {
+    root: PathBuf,
+    evidence: completion::EvidenceSnapshot,
+    manifest: Option<Manifest>,
+    hashes: Manifest,
+}
+
+impl Observation {
+    fn draft(&self, db: &Connection, task: &str, node: &str) -> CoreResult<Value> {
+        let mut packet = lifecycle::reconciliation::review_packet_tx(
+            db,
+            task,
+            node,
+            self.manifest.as_ref(),
+            self.evidence.ignored_digest.as_deref(),
+            &self.hashes,
+        )?;
+        if let Some(check) = review::private_handoff::packet_check(
+            db,
+            task,
+            self.manifest.is_some(),
+            &self.hashes,
+            self.evidence.project_digest.as_deref(),
+        )? {
+            // The owner decision binds the entire observed handoff to the review.
+            packet.as_object_mut().unwrap().remove("review_binding");
+            packet["private_handoff_review"] = check;
+        }
+        review_reading(db, task, node, &mut packet)?;
+        Ok(packet)
+    }
+}
+
+struct Prepared {
+    packet: Value,
+    scope: Manifest,
+    required_bytes: Option<usize>,
+}
+
+fn prepare(
+    observation: &mut Observation,
+    draft: &Value,
+    base: Option<&str>,
+    #[cfg(test)] barrier: Option<crate::native_sessions::ReviewPacketBarrier>,
+) -> Option<Prepared> {
+    let bound_paths: BTreeSet<String> = draft["review_binding"]["paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let paths: BTreeSet<String> = draft["changed_files"]["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|file| file["path"].as_str())
+        .map(str::to_owned)
+        .chain(bound_paths.iter().cloned())
+        .chain(["audio", "transcript"].into_iter().filter_map(|field| {
+            draft["private_handoff_review"][field]
+                .as_str()
+                .map(str::to_owned)
+        }))
+        .collect();
+    let scope = paths
+        .into_iter()
+        .map(|path| {
+            let version = native_change_set::metadata(&observation.root, &path);
+            (path, version)
+        })
+        .collect();
+    let mut packet = draft.clone();
+    let required_bytes =
+        native_project::prepare_review_lines(&observation.root, base, &mut packet).ok()?;
+    #[cfg(test)]
+    if let Some((prepared, proceed)) = barrier {
+        let _ = prepared.send(());
+        let _ = proceed.blocking_recv();
+    }
+    observation.evidence.task_files = native_change_set::identify(&observation.root, bound_paths);
+    Some(Prepared {
+        packet,
+        scope,
+        required_bytes,
+    })
+}
+
+fn active(
+    db: &Connection,
+    task: &str,
+    owner: &OwnerEpoch,
+    revision: i64,
+    node: &str,
+    assignment: &str,
+) -> CoreResult<bool> {
+    ownership::check_tx(db, task, owner)?;
+    let running: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+         WHERE n.task_id=? AND t.revision=? AND n.revision=t.revision AND n.node_id=?
+           AND n.assignment_ref=? AND n.stage='review' AND n.status='running' AND t.state='REVIEWING'
+           AND NOT EXISTS(SELECT 1 FROM delegation_provisioning p
+               WHERE p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref))",
+        (task, revision, node, assignment),
+        |row| row.get(0),
+    )?;
+    Ok(running
+        && !lifecycle::automatic::held(db, task)?
+        && scheduler::policy::review_writer_tx(db, task)?.is_none())
+}
+
+fn recorded(db: &Connection, task: &str, assignment: &str) -> CoreResult<Option<Value>> {
+    let raw: Option<String> = db.query_row(
+        "SELECT payload_json FROM runtime_events
+         WHERE task_id=? AND type='REVIEW_PACKET' AND json_extract(payload_json,'$.assignment_ref')=?
+         ORDER BY id DESC LIMIT 1",
+        (task, assignment),
+        |row| row.get(0),
+    ).optional()?;
+    raw.map(|raw| {
+        let mut event: Value = serde_json::from_str(&raw)?;
+        Ok(event["packet"].take())
+    })
+    .transpose()
+}
+
+impl NativeHost {
+    pub(super) async fn prepare_review_packet(
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
+        revision: i64,
+        node: &str,
+        assignment: &str,
+    ) -> CoreResult<Option<Value>> {
+        let (t, o, n, a) = (
+            task.to_owned(),
+            owner.clone(),
+            node.to_owned(),
+            assignment.to_owned(),
+        );
+        let Some(existing) = recv(self.executor.read(move |db| {
+            if !active(db, &t, &o, revision, &n, &a)? {
+                return Ok(None);
+            }
+            Ok(Some(recorded(db, &t, &a)?))
+        })?)
+        .await?
+        else {
+            return Ok(None);
+        };
+        if existing.is_some() {
+            return Ok(existing);
+        }
+
+        let checkout = self.execution_checkout(task, owner).await?;
+        let root = checkout.path().to_owned();
+        let (mut evidence, manifest, hashes) =
+            match native_effects::observe_review_manifest(root.clone()).await {
+                Err(error) if error.code() == "project_unobservable_changed_while_reading" => {
+                    return Ok(None)
+                }
+                observation => observation?,
+            };
+        evidence.checkout_evidence = checkout.evidence(owner.epoch);
+        let observation = Observation {
+            root,
+            evidence,
+            manifest,
+            hashes,
+        };
+        // Build the logical packet from one read snapshot. The final transaction
+        // compares this draft to current records before publishing its enrichment.
+        let (t, o, n, a) = (
+            task.to_owned(),
+            owner.clone(),
+            node.to_owned(),
+            assignment.to_owned(),
+        );
+        let Some((observation, draft, base)) = recv(self.executor.read(move |db| {
+            if !active(db, &t, &o, revision, &n, &a)? {
+                return Ok(None);
+            }
+            let draft = observation.draft(db, &t, &n)?;
+            let base = native_project::review_base(db, &t, &draft)?;
+            Ok(Some((observation, draft, base)))
+        })?)
+        .await?
+        else {
+            return Ok(None);
+        };
+
+        #[cfg(test)]
+        let barrier = self.review_packet_barrier.lock().unwrap().take();
+        let (observation, draft, prepared) = tokio::task::spawn_blocking(move || {
+            let mut observation = observation;
+            let prepared = prepare(
+                &mut observation,
+                &draft,
+                base.as_deref(),
+                #[cfg(test)]
+                barrier,
+            );
+            (observation, draft, prepared)
+        })
+        .await
+        .map_err(|_| CoreError::Refused("native_effect_unavailable"))?;
+        let Some(Prepared {
+            mut packet,
+            scope,
+            required_bytes,
+        }) = prepared
+        else {
+            return Ok(None);
+        };
+
+        let (t, o, n, a) = (
+            task.to_owned(),
+            owner.clone(),
+            node.to_owned(),
+            assignment.to_owned(),
+        );
+        recv(self.executor.publication(move |store| {
+            store.write(|db| {
+                if !active(db, &t, &o, revision, &n, &a)? {
+                    return Ok(None);
+                }
+                if let Some(existing) = recorded(db, &t, &a)? {
+                    return Ok(Some(existing));
+                }
+                if !cortex_core::workspace::worktrees::receipt_matches(
+                    db,
+                    &t,
+                    observation
+                        .evidence
+                        .checkout_evidence
+                        .as_ref()
+                        .unwrap_or(&Value::Null),
+                    true,
+                )? || observation.draft(db, &t, &n)? != draft
+                {
+                    return Ok(None);
+                }
+
+                let binding = packet
+                    .as_object_mut()
+                    .and_then(|packet| packet.remove("review_binding"))
+                    .unwrap_or(Value::Null);
+                let risk =
+                    cortex_core::strategy::review_strategy(db, &t, &mut packet, required_bytes)?;
+                completion::mark_reviewed_before(db, &t, &a, &mut packet)?;
+                // Read only inode metadata here. Any changed path invalidates the
+                // draft, and the next advance iteration samples current content.
+                if !scope.iter().all(|(path, version)| {
+                    native_change_set::metadata(&observation.root, path) == *version
+                }) {
+                    return Ok(None);
+                }
+
+                lifecycle::event_tx(
+                    db,
+                    &t,
+                    "REVIEW_PACKET",
+                    json!({
+                        "assignment_ref":a,"node":n,"packet":packet,"binding":binding
+                    }),
+                )?;
+                review::escalate_for_observed_risk_tx(db, &t, risk)?;
+                completion::start_review_tx(db, &t, &a, &observation.evidence)?;
+                Ok(Some(packet))
+            })
+        })?)
+        .await
+    }
+}

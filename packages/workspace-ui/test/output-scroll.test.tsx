@@ -51,6 +51,9 @@ it("scrolls a worker step's long output, tail and diff sideways inside a focusab
   await openAll();
   const boxes = [...document.querySelectorAll<HTMLElement>(".ws-out")];
   expect(boxes.map(b => b.getAttribute("aria-label")).sort()).toEqual(["Command output", "Command output", "Diff"]);
+  const historical = boxes.find(box => box.getAttribute("aria-label") === "Diff")!;
+  expect(historical.textContent).toContain("@@ -1 +1 @@");
+  expect(historical.closest(".step")!.querySelector("[data-link-actions]")).toBeNull();
   for (const box of boxes) expectScrollable(box, box.getAttribute("aria-label")!);
   const output = boxes.filter(b => b.getAttribute("aria-label") === "Command output");
   for (const box of output) {

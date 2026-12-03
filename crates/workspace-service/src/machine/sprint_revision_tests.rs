@@ -23,7 +23,11 @@ impl Drop for Env {
 /// with its coordinator bound, and a second sprint holding `other`.
 fn env(name: &str, mode: &str) -> Env {
     let base = std::env::temp_dir().join(format!("cw-revision-{name}-{}", settings::unique()));
-    std::fs::DirBuilder::new().mode(0o700).recursive(true).create(&base).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&base)
+        .unwrap();
     let base = base.canonicalize().unwrap();
     let (root, state) = (base.join("repo"), base.join("state"));
     for dir in [&root, &state] {
@@ -33,7 +37,10 @@ fn env(name: &str, mode: &str) -> Env {
     let bound = store.key().root().to_string_lossy().into_owned();
     store
         .write(move |db| {
-            db.execute("INSERT INTO workspace_projects VALUES ('p',?,?,'now',1)", (&bound, crate::actor()))?;
+            db.execute(
+                "INSERT INTO workspace_projects VALUES ('p',?,?,'now',1)",
+                (&bound, crate::actor()),
+            )?;
             Ok(())
         })
         .unwrap();
@@ -50,14 +57,21 @@ fn env(name: &str, mode: &str) -> Env {
         {"id":"sp2","projectId":"p","description":"Other","title":"Other","runMode":"manual","planning":"created",
          "materializedVersion":1,"taskIds":["other"],"queueState":"idle"}]});
     settings::write_json(&product_path(&state, "p").unwrap(), &product).unwrap();
-    let reply = super::super::sprint_materialize::materialize(&root, "p", &state,
-        &json!({"action":"materialize","sprintId":"sp","planVersion":1})).unwrap();
+    let reply = super::super::sprint_materialize::materialize(
+        &root,
+        "p",
+        &state,
+        &json!({"action":"materialize","sprintId":"sp","planVersion":1}),
+    )
+    .unwrap();
     let ids: Vec<String> = ["t1", "t2", "t3"]
         .iter()
         .map(|k| super::super::sprint_materialize::task_id("p", "sp", 1, k))
         .collect();
     assert_eq!(reply["created"], 3);
-    TaskMachine::new(&store).create("rt", "One", "owner").unwrap();
+    TaskMachine::new(&store)
+        .create("rt", "One", "owner")
+        .unwrap();
     let first = ids[0].clone();
     let project_root = store.key().root().to_owned();
     store
@@ -71,7 +85,13 @@ fn env(name: &str, mode: &str) -> Env {
             Ok(())
         })
         .unwrap();
-    Env { base, root, state, ids, store }
+    Env {
+        base,
+        root,
+        state,
+        ids,
+        store,
+    }
 }
 
 impl Env {
@@ -100,7 +120,8 @@ impl Env {
         let base = self.pending()["graphRevision"].clone();
         let args = json!({"request_key":key,"trigger":trigger,"verdict":"revise","reason":"Owner changed scope",
             "base_graph_revision":base,"changes":changes});
-        submit(&self.store, &self.state, "rt", "coord", &args, None).unwrap()["structuredContent"].clone()
+        submit(&self.store, &self.state, "rt", "coord", &args, None).unwrap()["structuredContent"]
+            .clone()
     }
     fn review(&self, verdict: &str) {
         self.store
@@ -114,7 +135,13 @@ impl Env {
     fn description(&self, id: &str) -> String {
         let id = id.to_owned();
         self.store
-            .read(move |db| Ok(db.query_row("SELECT description FROM workspace_tasks WHERE task_id=?", [id], |r| r.get(0))?))
+            .read(move |db| {
+                Ok(db.query_row(
+                    "SELECT description FROM workspace_tasks WHERE task_id=?",
+                    [id],
+                    |r| r.get(0),
+                )?)
+            })
             .unwrap()
     }
     fn saved(&self) -> Value {
@@ -137,19 +164,43 @@ fn refusals_name_the_rule_and_record_nothing() {
     let (one, two, three) = (&env.ids[0], &env.ids[1], &env.ids[2]);
     let v2 = env.version(two);
     let cases = [
-        (json!([{"op":"update","member_id":one,"expected_version":"1","description":"x"}]), "sprint_member_read_only"),
-        (json!([{"op":"update","member_id":two,"expected_version":"99","description":"x"}]), "stale_version"),
-        (json!([{"op":"update","member_id":two,"expected_version":v2,"dependsOn":[two]}]), "dependency_self"),
-        (json!([{"op":"update","member_id":two,"expected_version":v2,"dependsOn":["other"]}]), "dependency_cross_sprint"),
-        (json!([{"op":"update","member_id":two,"expected_version":v2,"dependsOn":[three]},
-                {"op":"update","member_id":three,"expected_version":env.version(three),"dependsOn":[two]}]), "dependency_cycle"),
-        (json!([{"op":"add","key":"n1","title":"N","description":"New","dependsOn":["n2"]},
-                {"op":"add","key":"n2","title":"M","description":"New","dependsOn":["n1"]}]), "dependency_cycle"),
-        (json!([{"op":"update","member_id":two,"expected_version":v2}]), "invalid_change"),
+        (
+            json!([{"op":"update","member_id":one,"expected_version":"1","description":"x"}]),
+            "sprint_member_read_only",
+        ),
+        (
+            json!([{"op":"update","member_id":two,"expected_version":"99","description":"x"}]),
+            "stale_version",
+        ),
+        (
+            json!([{"op":"update","member_id":two,"expected_version":v2,"dependsOn":[two]}]),
+            "dependency_self",
+        ),
+        (
+            json!([{"op":"update","member_id":two,"expected_version":v2,"dependsOn":["other"]}]),
+            "dependency_cross_sprint",
+        ),
+        (
+            json!([{"op":"update","member_id":two,"expected_version":v2,"dependsOn":[three]},
+                {"op":"update","member_id":three,"expected_version":env.version(three),"dependsOn":[two]}]),
+            "dependency_cycle",
+        ),
+        (
+            json!([{"op":"add","key":"n1","title":"N","description":"New","dependsOn":["n2"]},
+                {"op":"add","key":"n2","title":"M","description":"New","dependsOn":["n1"]}]),
+            "dependency_cycle",
+        ),
+        (
+            json!([{"op":"update","member_id":two,"expected_version":v2}]),
+            "invalid_change",
+        ),
     ];
     for (changes, code) in cases {
         let reply = env.submit("k", t, changes);
-        assert_eq!((reply["recorded"].as_bool(), reply["code"].as_str()), (Some(false), Some(code)));
+        assert_eq!(
+            (reply["recorded"].as_bool(), reply["code"].as_str()),
+            (Some(false), Some(code))
+        );
     }
     // A stale base graph revision is refused too.
     let args = json!({"request_key":"s","trigger":t,"verdict":"revise","reason":"r","base_graph_revision":"stale",
@@ -158,22 +209,40 @@ fn refusals_name_the_rule_and_record_nothing() {
     assert_eq!(reply["structuredContent"]["code"], "stale_graph_revision");
     assert!(env.statuses().is_empty());
     // Outside a sprint the tool is refused.
-    TaskMachine::new(&env.store).create("lone", "x", "owner").unwrap();
-    let outside = submit(&env.store, &env.state, "lone", "coord",
-        &json!({"request_key":"o","trigger":1,"verdict":"unchanged","reason":"r"}), None);
+    TaskMachine::new(&env.store)
+        .create("lone", "x", "owner")
+        .unwrap();
+    let outside = submit(
+        &env.store,
+        &env.state,
+        "lone",
+        "coord",
+        &json!({"request_key":"o","trigger":1,"verdict":"unchanged","reason":"r"}),
+        None,
+    );
     assert_eq!(outside.unwrap_err().code(), "sprint_membership_required");
 }
 
 #[test]
 fn the_tool_is_a_coordinator_tool_only() {
     let coordinator = cortex_engine::schema::catalogue("coordinator", None, None).unwrap();
-    let tool = coordinator.iter().find(|t| t["name"] == "sprint_revision_submit").expect("advertised");
+    let tool = coordinator
+        .iter()
+        .find(|t| t["name"] == "sprint_revision_submit")
+        .expect("advertised");
     assert_eq!(tool["inputSchema"]["properties"]["changes"]["maxItems"], 50);
-    let graph = coordinator.iter().find(|t| t["name"] == "sprint_graph").unwrap();
-    assert_eq!(graph["inputSchema"]["properties"]["include"]["enum"], json!(["pending_descriptions"]));
+    let graph = coordinator
+        .iter()
+        .find(|t| t["name"] == "sprint_graph")
+        .unwrap();
+    assert_eq!(
+        graph["inputSchema"]["properties"]["include"]["enum"],
+        json!(["pending_descriptions"])
+    );
     for profile in ["worker-backend-dev", "worker-code-reviewer"] {
         for stage in ["execution", "review"] {
-            let worker = cortex_engine::schema::catalogue("worker", Some(profile), Some(stage)).unwrap();
+            let worker =
+                cortex_engine::schema::catalogue("worker", Some(profile), Some(stage)).unwrap();
             assert!(!worker.iter().any(|t| t["name"] == "sprint_revision_submit"));
         }
     }
@@ -192,7 +261,11 @@ fn automatic_applies_only_after_review_approval() {
     // Under review: nothing is applied, and the changed draft is held back.
     assert_eq!(settle(&env.store, &env.state, "rt", &|_| None).unwrap(), "");
     assert_eq!(env.description(&two), "Do two");
-    assert!(env.pending()["tasks"].as_array().unwrap().iter().any(|t| t["member_id"] == two && t["held"] == true));
+    assert!(env.pending()["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["member_id"] == two && t["held"] == true));
     env.review("APPROVE");
     let before = env.saved()["sprints"][0].clone();
     let note = settle(&env.store, &env.state, "rt", &|_| None).unwrap();
@@ -210,10 +283,18 @@ fn automatic_applies_only_after_review_approval() {
     }
     assert_eq!(env.description(added), "Migrate the data");
     assert_eq!(env.statuses(), ["applied"]);
-    let applied = &env.store.read(|db| sprint_impact::revisions(db, "rt")).unwrap()[0];
+    let applied = &env
+        .store
+        .read(|db| sprint_impact::revisions(db, "rt"))
+        .unwrap()[0];
     assert_eq!(applied["previous"][0]["description"], "Do two");
     assert_ne!(applied["before_digest"], applied["after_digest"]);
-    assert_eq!(env.store.read(|db| sprint_impact::pending(db, "rt")).unwrap(), None);
+    assert_eq!(
+        env.store
+            .read(|db| sprint_impact::pending(db, "rt"))
+            .unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -222,31 +303,67 @@ fn hybrid_waits_for_the_owner_and_propose_cancel_is_never_applied() {
     let t = env.trigger();
     let (two, three) = (env.ids[1].clone(), env.ids[2].clone());
     let v2 = env.version(&two);
-    env.submit("h", t, json!([
+    env.submit(
+        "h",
+        t,
+        json!([
         {"op":"update","member_id":two,"expected_version":v2,"title":"Two again"},
-        {"op":"propose_cancel","member_id":three,"reason":"No longer needed"}]));
+        {"op":"propose_cancel","member_id":three,"reason":"No longer needed"}]),
+    );
     env.review("APPROVE");
     settle(&env.store, &env.state, "rt", &|_| None).unwrap();
     assert_eq!(env.statuses(), ["awaiting_owner"]);
     assert_eq!(env.saved()["tasks"][&two]["title"], "Two");
     // The impact check is resolved; the owner decides on the card.
-    assert_eq!(env.store.read(|db| sprint_impact::pending(db, "rt")).unwrap(), None);
-    let live = super::super::sprint_live::owner_action(&env.root, &env.state, "p",
-        &json!({"action":"live_graph","sprintId":"sp"}), &|_| None).unwrap();
+    assert_eq!(
+        env.store
+            .read(|db| sprint_impact::pending(db, "rt"))
+            .unwrap(),
+        None
+    );
+    let live = super::super::sprint_live::owner_action(
+        &env.root,
+        &env.state,
+        "p",
+        &json!({"action":"live_graph","sprintId":"sp"}),
+        &|_| None,
+    )
+    .unwrap();
     let card = &live["revisions"][0];
-    assert_eq!((card["status"].as_str(), card["taskId"].as_str()), (Some("awaiting_owner"), Some(env.ids[0].as_str())));
-    let applied = super::super::sprint_live::owner_action(&env.root, &env.state, "p",
+    assert_eq!(
+        (card["status"].as_str(), card["taskId"].as_str()),
+        (Some("awaiting_owner"), Some(env.ids[0].as_str()))
+    );
+    let applied = super::super::sprint_live::owner_action(
+        &env.root,
+        &env.state,
+        "p",
         &json!({"action":"apply_revision","sprintId":"sp","revisionId":card["revisionId"],
-            "expectedGraphRevision":live["graphRevision"]}), &|_| None).unwrap();
+            "expectedGraphRevision":live["graphRevision"]}),
+        &|_| None,
+    )
+    .unwrap();
     assert_eq!(applied["changed"], true);
     let saved = env.saved();
     assert_eq!(saved["tasks"][&two]["title"], "Two again");
     // The proposed cancellation is still only a proposal: the task is an untouched draft.
     assert!(saved["tasks"][&three]["closedAs"].is_null());
-    let all = env.store.read(|db| sprint_impact::revisions(db, "rt")).unwrap();
-    assert_eq!((all[0]["status"].as_str(), all[0]["held"].clone()), (Some("awaiting_owner"), json!([three])));
-    super::super::sprint_live::owner_action(&env.root, &env.state, "p",
-        &json!({"action":"reject_revision","sprintId":"sp","revisionId":card["revisionId"]}), &|_| None).unwrap();
+    let all = env
+        .store
+        .read(|db| sprint_impact::revisions(db, "rt"))
+        .unwrap();
+    assert_eq!(
+        (all[0]["status"].as_str(), all[0]["held"].clone()),
+        (Some("awaiting_owner"), json!([three]))
+    );
+    super::super::sprint_live::owner_action(
+        &env.root,
+        &env.state,
+        "p",
+        &json!({"action":"reject_revision","sprintId":"sp","revisionId":card["revisionId"]}),
+        &|_| None,
+    )
+    .unwrap();
     assert_eq!(env.statuses(), ["rejected"]);
 }
 
@@ -275,7 +392,9 @@ fn a_newly_applied_revision_releases_an_unapplicable_owner_cards_holds() {
     ]));
     assert_eq!(newer["review"], "scheduled");
     env.review("APPROVE");
-    assert!(settle(&env.store, &env.state, "rt", &|_| None).unwrap().contains("applied"));
+    assert!(settle(&env.store, &env.state, "rt", &|_| None)
+        .unwrap()
+        .contains("applied"));
 
     // Model the proposing task's normal settlement; its old card must not
     // strand either draft once the proposing execution no longer blocks starts.
@@ -290,13 +409,24 @@ fn a_newly_applied_revision_releases_an_unapplicable_owner_cards_holds() {
     assert_eq!(env.description(three), "Do three");
     assert!(after.records[two]["revisionPending"].is_null());
     assert!(after.records[three]["revisionPending"].is_null());
-    assert_eq!(crate::native_driver::sprints::selected_now(&after), Some(two.as_str()));
+    assert_eq!(
+        crate::native_driver::sprints::selected_now(&after),
+        Some(two.as_str())
+    );
     let order = crate::native_driver::sprints::live_execution_order(&after);
-    assert!(order["notStarted"].as_array().unwrap().iter()
+    assert!(order["notStarted"]
+        .as_array()
+        .unwrap()
+        .iter()
         .any(|row| row["taskId"] == *three && row["rank"].is_number()));
-    let rejected = sprint_live::owner_action(&env.root, &env.state, "p",
+    let rejected = sprint_live::owner_action(
+        &env.root,
+        &env.state,
+        "p",
         &json!({"action":"apply_revision","sprintId":"sp","revisionId":older["revision_id"],
-            "expectedGraphRevision":after.graph_revision}), &|_| None);
+            "expectedGraphRevision":after.graph_revision}),
+        &|_| None,
+    );
     assert_eq!(rejected.unwrap_err().code, "revision_not_pending");
 }
 
@@ -310,10 +440,21 @@ fn the_start_fence_holds_only_the_affected_draft() {
     assert_eq!(snapshot.records[&three]["revisionPending"], true);
     assert!(snapshot.records[&two]["revisionPending"].is_null());
     let order = crate::native_driver::sprints::live_execution_order(&snapshot);
-    let row = |id: &str| order["notStarted"].as_array().unwrap().iter().find(|r| r["taskId"] == id).unwrap().clone();
+    let row = |id: &str| {
+        order["notStarted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["taskId"] == id)
+            .unwrap()
+            .clone()
+    };
     assert_eq!(row(&three)["reason"], "sprint_revision_pending");
     assert!(row(&two)["reason"] != "sprint_revision_pending");
-    assert_ne!(crate::native_driver::sprints::selected_now(&snapshot), Some(three.as_str()));
+    assert_ne!(
+        crate::native_driver::sprints::selected_now(&snapshot),
+        Some(three.as_str())
+    );
 }
 
 #[test]
@@ -331,22 +472,47 @@ fn added_tasks_get_the_route_of_their_own_complexity() {
     assert_eq!(reply["review"], "scheduled", "{reply}");
     env.review("APPROVE");
     let routes = |c: &str| match c {
-        "low" => Some(json!({"routeId":"light-route","engine":"e","model":"light","tier":"light","effort":"low","usedPercent":null})),
-        "high" => Some(json!({"routeId":"flagship-route","engine":"e","model":"big","tier":"flagship","effort":"high","usedPercent":null})),
+        "low" => Some(
+            json!({"routeId":"light-route","engine":"e","model":"light","tier":"light","effort":"low","usedPercent":null}),
+        ),
+        "high" => Some(
+            json!({"routeId":"flagship-route","engine":"e","model":"big","tier":"flagship","effort":"high","usedPercent":null}),
+        ),
         _ => None,
     };
     let note = settle(&env.store, &env.state, "rt", &routes).unwrap();
     assert!(note.contains("applied"), "{note}");
     let saved = env.saved();
     let roster = saved["sprints"][0]["taskIds"].as_array().unwrap();
-    let by_title = |title: &str| roster.iter().map(|i| &saved["tasks"][i.as_str().unwrap()]).find(|t| t["title"] == title).unwrap().clone();
-    assert_eq!((by_title("Quick")["sprintRoute"]["routeId"].as_str(), by_title("Quick")["sprintRoute"]["complexity"].as_str()),
-        (Some("light-route"), Some("low")));
-    assert_eq!((by_title("Hard")["sprintRoute"]["routeId"].as_str(), by_title("Hard")["sprintRoute"]["effort"].as_str()),
-        (Some("flagship-route"), Some("high")));
+    let by_title = |title: &str| {
+        roster
+            .iter()
+            .map(|i| &saved["tasks"][i.as_str().unwrap()])
+            .find(|t| t["title"] == title)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        (
+            by_title("Quick")["sprintRoute"]["routeId"].as_str(),
+            by_title("Quick")["sprintRoute"]["complexity"].as_str()
+        ),
+        (Some("light-route"), Some("low"))
+    );
+    assert_eq!(
+        (
+            by_title("Hard")["sprintRoute"]["routeId"].as_str(),
+            by_title("Hard")["sprintRoute"]["effort"].as_str()
+        ),
+        (Some("flagship-route"), Some("high"))
+    );
     // No route for a complexity: the owner's default coordinator, as before.
     assert!(by_title("Plain")["sprintRoute"].is_null());
-    for id in roster.iter().filter_map(Value::as_str).filter(|id| !env.ids.iter().any(|old| old == id)) {
+    for id in roster
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|id| !env.ids.iter().any(|old| old == id))
+    {
         let language: String = env.store.read(|db| Ok(db.query_row(
             "SELECT json_extract(options_json,'$.sprintChatLanguage') FROM workspace_task_options WHERE task_id=?",
             [id], |row| row.get(0))?)).unwrap();
@@ -366,7 +532,9 @@ fn an_unknown_complexity_is_refused_with_the_change_named() {
 
 fn running_typed_dependency(env: &Env) -> Value {
     let (b, c) = (&env.ids[1], &env.ids[2]);
-    TaskMachine::new(&env.store).create("runtime-b", "Two", "owner").unwrap();
+    TaskMachine::new(&env.store)
+        .create("runtime-b", "Two", "owner")
+        .unwrap();
     let artifact = json!({"name":"design","version":"1","kind":"markdown"});
     let input = json!([{"from":b,"name":"design","version":"1","kind":"markdown"}]);
     env.store.write(|db| {
@@ -395,16 +563,27 @@ async fn authenticated_coordinator_corrects_running_member_and_redirects_draft()
     let (a, b, c) = (&env.ids[0], &env.ids[1], &env.ids[2]);
     let artifact = running_typed_dependency(&env);
     let saved = env.saved();
-    let credential = env.store.write(|db| {
-        let owner = ownership::OwnerEpoch { owner: "owner".into(), epoch: 1 };
-        let credential = channels::issue_tx(db, "rt", &owner, Principal::Coordinator)?;
-        channels::bind_session_tx(db, &credential, "fake-coordinator")?;
-        Ok(credential)
-    }).unwrap();
+    let credential = env
+        .store
+        .write(|db| {
+            let owner = ownership::OwnerEpoch {
+                owner: "owner".into(),
+                epoch: 1,
+            };
+            let credential = channels::issue_tx(db, "rt", &owner, Principal::Coordinator)?;
+            channels::bind_session_tx(db, &credential, "fake-coordinator")?;
+            Ok(credential)
+        })
+        .unwrap();
     let executor = Arc::new(StoreExecutor::open(env.store.key().clone()).unwrap());
-    let submit = |args| crate::native_sprint_revision::execute(
-        executor.clone(), credential.clone(), Some(env.state.clone()), args,
-    );
+    let submit = |args| {
+        crate::native_sprint_revision::execute(
+            executor.clone(),
+            credential.clone(),
+            Some(env.state.clone()),
+            args,
+        )
+    };
     let mut args = json!({"request_key":"fix","verdict":"revise","reason":"B uses an obsolete interface",
         "base_graph_revision":env.pending()["graphRevision"],"changes":[
             {"op":"add","key":"fix-b","title":"Correct B","description":"Publish the corrected design",
@@ -412,15 +591,31 @@ async fn authenticated_coordinator_corrects_running_member_and_redirects_draft()
             {"op":"update","member_id":c,"expected_version":env.version(c),"dependsOn":["fix-b"]}]});
     let mut invalid = args.clone();
     invalid["changes"][1]["dependsOn"] = json!(["other"]);
-    assert_eq!(submit(invalid).await.unwrap()["structuredContent"]["code"], "dependency_cross_sprint");
+    assert_eq!(
+        submit(invalid).await.unwrap()["structuredContent"]["code"],
+        "dependency_cross_sprint"
+    );
     assert!(env.statuses().is_empty());
-    assert_eq!(env.store.read(|db| sprint_impact::pending(db, "rt")).unwrap(), None);
+    assert_eq!(
+        env.store
+            .read(|db| sprint_impact::pending(db, "rt"))
+            .unwrap(),
+        None
+    );
     let valid = args.clone();
     args["changes"].as_array_mut().unwrap().pop();
-    assert_eq!(submit(args).await.unwrap()["structuredContent"]["code"], "correction_consumer_required");
+    assert_eq!(
+        submit(args).await.unwrap()["structuredContent"]["code"],
+        "correction_consumer_required"
+    );
     let recorded = submit(valid.clone()).await.unwrap()["structuredContent"].clone();
     assert_eq!(recorded["review"], "scheduled");
-    let canonical_id = new_task_id("p", "sp", recorded["revision_id"].as_str().unwrap(), "fix-b");
+    let canonical_id = new_task_id(
+        "p",
+        "sp",
+        recorded["revision_id"].as_str().unwrap(),
+        "fix-b",
+    );
     let (objective, expected_projection) = env.store.read(|db| {
         let objective: String = db.query_row(
             "SELECT objective FROM runtime_nodes WHERE task_id='rt' AND node_id='_sprint_revision_review_1'",
@@ -437,7 +632,9 @@ async fn authenticated_coordinator_corrects_running_member_and_redirects_draft()
     assert_eq!(reviewer_contracts[0]["produces"], json!([artifact]));
     assert_eq!(reviewer_contracts[1]["member_id"], *c);
     assert_eq!(reviewer_contracts[1]["consumes"][0]["from"], canonical_id);
-    let (_, current_section) = objective.split_once("Current saved state of the changed tasks (JSON data):\n").unwrap();
+    let (_, current_section) = objective
+        .split_once("Current saved state of the changed tasks (JSON data):\n")
+        .unwrap();
     let (current_contracts, _) = current_section.split_once("\nDownstream tasks").unwrap();
     let current_contracts: Value = serde_json::from_str(current_contracts).unwrap();
     assert_eq!(current_contracts[0]["consumes"][0]["from"], *b);
@@ -454,20 +651,40 @@ async fn authenticated_coordinator_corrects_running_member_and_redirects_draft()
     assert_eq!(final_product["tasks"][added]["dependencies"], json!([b]));
     assert_eq!(final_product["tasks"][c]["dependencies"], json!([added]));
     assert_eq!(canonical_id, added);
-    assert_eq!(final_product["tasks"][c]["consumes"], reviewer_contracts[1]["consumes"]);
+    assert_eq!(
+        final_product["tasks"][c]["consumes"],
+        reviewer_contracts[1]["consumes"]
+    );
     assert_eq!(final_product["tasks"][a], saved["tasks"][a]);
     assert_eq!(final_product["tasks"][b], saved["tasks"][b]);
     assert_eq!(env.description(b), "Do two");
-    let persisted = env.store.read(|db| {
-        let options = |id: &str| -> CoreResult<Value> {
-            let raw: String = db.query_row("SELECT options_json FROM workspace_task_options WHERE task_id=?", [id], |r| r.get(0))?;
-            Ok(serde_json::from_str(&raw)?)
-        };
-        assert_eq!(options(added)?["sprintDeliverables"]["produces"], reviewer_contracts[0]["produces"]);
-        assert_eq!(options(c)?["sprintDeliverables"]["consumes"], reviewer_contracts[1]["consumes"]);
-        let execution: String = db.query_row("SELECT execution_id FROM workspace_tasks WHERE task_id=?", [b], |r| r.get(0))?;
-        Ok(execution)
-    }).unwrap();
+    let persisted = env
+        .store
+        .read(|db| {
+            let options = |id: &str| -> CoreResult<Value> {
+                let raw: String = db.query_row(
+                    "SELECT options_json FROM workspace_task_options WHERE task_id=?",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                Ok(serde_json::from_str(&raw)?)
+            };
+            assert_eq!(
+                options(added)?["sprintDeliverables"]["produces"],
+                reviewer_contracts[0]["produces"]
+            );
+            assert_eq!(
+                options(c)?["sprintDeliverables"]["consumes"],
+                reviewer_contracts[1]["consumes"]
+            );
+            let execution: String = db.query_row(
+                "SELECT execution_id FROM workspace_tasks WHERE task_id=?",
+                [b],
+                |r| r.get(0),
+            )?;
+            Ok(execution)
+        })
+        .unwrap();
     assert_eq!(persisted, "ex-b");
 }
 
@@ -475,35 +692,58 @@ async fn authenticated_coordinator_corrects_running_member_and_redirects_draft()
 fn owner_chat_request_reaches_the_impact_turn_and_resumes_after_review() {
     use cortex_core::{channels::Principal, lifecycle::steering, ownership, workspace::control};
     let env = env("owner-chat", "automatic");
-    env.store.write(|db| {
-        lifecycle::event_tx(db, "rt", "NATIVE_TASK_ADOPTED", json!({"execution_host":"rust"}))?;
-        Ok(())
-    }).unwrap();
+    env.store
+        .write(|db| {
+            lifecycle::event_tx(
+                db,
+                "rt",
+                "NATIVE_TASK_ADOPTED",
+                json!({"execution_host":"rust"}),
+            )?;
+            Ok(())
+        })
+        .unwrap();
     coordinator_turn(&env.store, &env.state, "rt", &|_| None).unwrap();
     let request = json!({"action":"prompt","requestId":"owner-replan","executionId":"ex1",
         "text":"Please revise the remaining sprint work to cover the new format."});
     control::admit_input(&env.store, "p", &crate::actor(), &request, None).unwrap();
     control::finish(&env.store, "p", &crate::actor(), &request, false).unwrap();
     let trigger = env.store.write(|db| {
-        let messages = steering::deliver_tx(db, "rt")?;
-        assert_eq!(messages[0]["text"], request["text"]);
+        steering::apply_pending_tx(db, "rt")?;
         let owner = ownership::OwnerEpoch { owner: "owner".into(), epoch: 1 };
         let credential = channels::issue_tx(db, "rt", &owner, Principal::Coordinator)?;
         channels::bind_session_tx(db, &credential, "owner-replan-coordinator")?;
-        lifecycle::event_tx(db, "rt", "NATIVE_TURN_SETTLED", json!({"channel_id":credential.channel_id}))?;
-        assert_eq!(steering::confirm_tx(db, "rt")?, 1);
+        let (handoff, messages) = steering::hand_ordinary_tx(db, "rt", &credential.channel_id)?;
+        assert_eq!(messages[0]["text"], request["text"]);
+        let reply = lifecycle::event_tx(db, "rt", "NATIVE_TURN_SETTLED",
+            json!({"channel_id":credential.channel_id,"ordinary_handoff":handoff,"stop_reason":"end_turn"}))?;
+        assert_eq!(steering::confirm_ordinary_tx(db, "rt", reply)?, 1);
         Ok(sprint_impact::pending(db, "rt")?.unwrap())
     }).unwrap();
-    assert!(coordinator_turn(&env.store, &env.state, "rt", &|_| None).unwrap().contains(&format!("trigger {trigger}")));
+    assert!(coordinator_turn(&env.store, &env.state, "rt", &|_| None)
+        .unwrap()
+        .contains(&format!("trigger {trigger}")));
     let c = &env.ids[2];
     let verdict = env.submit("owner-turn", trigger, json!([
         {"op":"update","member_id":c,"expected_version":env.version(c),"description":"Verify the new format"}]));
     assert_eq!(verdict["review"], "scheduled");
     env.review("APPROVE");
-    assert!(settle(&env.store, &env.state, "rt", &|_| None).unwrap().contains("applied"));
+    assert!(settle(&env.store, &env.state, "rt", &|_| None)
+        .unwrap()
+        .contains("applied"));
     assert_eq!(env.description(c), "Verify the new format");
-    assert_eq!(env.store.read(|db| sprint_impact::pending(db, "rt")).unwrap(), None);
-    assert_eq!(env.store.read(|db| Ok(lifecycle::domain::task_tx(db, "rt")?.0)).unwrap(), cortex_core::TaskState::Planning);
+    assert_eq!(
+        env.store
+            .read(|db| sprint_impact::pending(db, "rt"))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        env.store
+            .read(|db| Ok(lifecycle::domain::task_tx(db, "rt")?.0))
+            .unwrap(),
+        cortex_core::TaskState::Planning
+    );
 }
 
 #[test]
@@ -528,7 +768,12 @@ fn stale_draft_in_review_rolls_back_the_entire_revision() {
     assert_eq!(env.saved(), saved);
     assert_eq!(env.description(b), "Do two");
     assert_eq!(env.description(c), "Owner edit");
-    assert_eq!(env.store.read(|db| sprint_impact::pending(db, "rt")).unwrap(), Some(t));
+    assert_eq!(
+        env.store
+            .read(|db| sprint_impact::pending(db, "rt"))
+            .unwrap(),
+        Some(t)
+    );
 }
 
 #[test]
@@ -537,9 +782,16 @@ fn revision_crash_child() {
         return;
     };
     let base = PathBuf::from(base);
-    let checkpoint = std::env::var("CORTEX_TEST_REVISION_CRASH_POINT").unwrap().parse().unwrap();
+    let checkpoint = std::env::var("CORTEX_TEST_REVISION_CRASH_POINT")
+        .unwrap()
+        .parse()
+        .unwrap();
     CRASH_AFTER.with(|point| point.set(checkpoint));
-    let store = Store::open(context::key(&base.join("repo")).unwrap(), OpenMode::Initialize).unwrap();
+    let store = Store::open(
+        context::key(&base.join("repo")).unwrap(),
+        OpenMode::Initialize,
+    )
+    .unwrap();
     let result = settle(&store, &base.join("state"), "rt", &|_| None);
     panic!("expected termination while applying revision: {result:?}");
 }
@@ -562,7 +814,10 @@ fn revision_recovers_sigkill_on_either_side_of_commit() {
         assert_eq!(reply["review"], "scheduled");
         env.review("APPROVE");
         let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "machine::sprint_revision::tests::revision_crash_child"])
+            .args([
+                "--exact",
+                "machine::sprint_revision::tests::revision_crash_child",
+            ])
             .env("CORTEX_TEST_REVISION_CRASH_DIR", &env.base)
             .env("CORTEX_TEST_REVISION_CRASH_POINT", checkpoint.to_string())
             .output()
@@ -570,15 +825,28 @@ fn revision_recovers_sigkill_on_either_side_of_commit() {
         assert_eq!(child.status.signal(), Some(libc::SIGKILL), "{child:?}");
         let raw = settings::read_json(&product_path(&env.state, "p").unwrap(), json!({})).unwrap();
         assert_ne!(raw["sprintMaterializationInFlight"], Value::Null);
-        let count = || env.store.read(|db| {
-            Ok(db.query_row("SELECT count(*) FROM workspace_tasks WHERE task_id=?", [&new], |r| r.get::<_, i64>(0))?)
-        }).unwrap();
-        let input_source = || env.store.read(|db| {
-            let source = db.query_row(
+        let count = || {
+            env.store
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM workspace_tasks WHERE task_id=?",
+                        [&new],
+                        |r| r.get::<_, i64>(0),
+                    )?)
+                })
+                .unwrap()
+        };
+        let input_source =
+            || {
+                env.store
+                    .read(|db| {
+                        let source = db.query_row(
                 "SELECT json_extract(options_json,'$.sprintDeliverables.consumes[0].from')
                  FROM workspace_task_options WHERE task_id=?", [c], |r| r.get::<_, String>(0))?;
-            Ok(source)
-        }).unwrap();
+                        Ok(source)
+                    })
+                    .unwrap()
+            };
         if committed {
             assert_eq!(input_source(), new);
             assert_eq!(env.saved()["tasks"][c]["dependencies"], json!([new]));
@@ -606,16 +874,24 @@ fn revision_recovers_sigkill_on_either_side_of_commit() {
 
 #[test]
 fn stale_or_legacy_typed_review_requires_a_fresh_proposal() {
-    for (legacy, code) in [(true, "sprint_review_projection_required"), (false, "sprint_review_projection_changed")] {
+    for (legacy, code) in [
+        (true, "sprint_review_projection_required"),
+        (false, "sprint_review_projection_changed"),
+    ] {
         let env = env("old-review-projection", "automatic");
         running_typed_dependency(&env);
         let t = env.trigger();
         let (b, c) = (&env.ids[1], &env.ids[2]);
-        let changes = || json!([
+        let changes = || {
+            json!([
             {"op":"add","key":"fix-b","title":"Correct B","description":"Publish the corrected design",
              "corrects":b,"dependsOn":[b]},
-            {"op":"update","member_id":c,"expected_version":env.version(c),"dependsOn":["fix-b"]}]);
-        assert_eq!(env.submit("previous-shape", t, changes())["review"], "scheduled");
+            {"op":"update","member_id":c,"expected_version":env.version(c),"dependsOn":["fix-b"]}])
+        };
+        assert_eq!(
+            env.submit("previous-shape", t, changes())["review"],
+            "scheduled"
+        );
         if legacy {
             // A revision durably submitted and reviewed under a runtime without a projection.
             env.store.write(|db| {
@@ -625,21 +901,42 @@ fn stale_or_legacy_typed_review_requires_a_fresh_proposal() {
             }).unwrap();
         } else {
             let mut saved = env.saved();
-            saved["tasks"][b]["produces"].as_array_mut().unwrap().push(
-                json!({"name":"release-notes","version":"1","kind":"markdown"}));
+            saved["tasks"][b]["produces"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"release-notes","version":"1","kind":"markdown"}));
             settings::write_json(&product_path(&env.state, "p").unwrap(), &saved).unwrap();
         }
         env.review("APPROVE");
         let before = env.saved();
         settle(&env.store, &env.state, "rt", &|_| None).unwrap();
         assert_eq!(env.saved(), before);
-        let states = env.store.read(|db| sprint_impact::revisions(db, "rt")).unwrap();
+        let states = env
+            .store
+            .read(|db| sprint_impact::revisions(db, "rt"))
+            .unwrap();
         assert_eq!(states[0]["status"], "apply_refused");
         assert_eq!(states[0]["code"], code);
-        assert_eq!(env.store.read(|db| sprint_impact::pending(db, "rt")).unwrap(), Some(t));
-        assert_eq!(env.submit("updated-shape", t, changes())["review"], "scheduled");
+        assert_eq!(
+            env.store
+                .read(|db| sprint_impact::pending(db, "rt"))
+                .unwrap(),
+            Some(t)
+        );
+        assert_eq!(
+            env.submit("updated-shape", t, changes())["review"],
+            "scheduled"
+        );
         env.review("APPROVE");
-        assert!(settle(&env.store, &env.state, "rt", &|_| None).unwrap().contains("applied"));
-        assert_eq!(env.saved()["sprints"][0]["taskIds"].as_array().unwrap().len(), 4);
+        assert!(settle(&env.store, &env.state, "rt", &|_| None)
+            .unwrap()
+            .contains("applied"));
+        assert_eq!(
+            env.saved()["sprints"][0]["taskIds"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
     }
 }

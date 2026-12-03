@@ -105,6 +105,12 @@ Other reports remain available for selective reading.
 its value. Where checks support command evidence, copy `tool_call_ref` verbatim
 from the completed command response; do not add or replace a prefix.
 
+A failed result with `tool_unavailable` must name the exact missing tool,
+operation or host capability in `blocker.capability` and describe the observed
+absence or refusal in `blocker.detail`. The runtime refuses an incomplete
+blocker before publishing the result, so the worker can continue in the same
+attempt or describe the actual obstacle.
+
 ## Report reads
 
 Report reads use bounded cursors and exact report identities. Workers receive
@@ -118,6 +124,8 @@ A worker can also use `read_report` with the exact ID of a published report boun
 ### Reports from related Workspace items
 
 Coordinators and workers select the published reports they need. Use the same `read_report` call for a report from any task in the current project or another registered Workspace project. The report ID selects the publication. An optional project ID disambiguates the lookup. The owner does not need to link each report in a message. Required input bindings and their verification continue to use the task's authenticated delivery path.
+
+Each background page verifies the stored bytes against a committed edition and returns metadata from that edition. If an interrupted publication leaves the bytes unavailable or inconsistent, the read returns an error. Publication recovery runs on the writer. For a positioned first page, pass `report_id` and `start`. Continue with `next_cursor` as `cursor` and omit `start`. The two pagination fields are mutually exclusive in direct calls and in `read_batch`. A new pipeline edition invalidates cursors from the preceding edition.
 
 Use `list_reports` with project scope to page the current project's published
 reports and their producer task IDs. Use `read_workspace_item` for metadata

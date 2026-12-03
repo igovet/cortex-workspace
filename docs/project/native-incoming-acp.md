@@ -965,7 +965,10 @@ stop another burst. Before/after token savings remain explicitly unmeasured;
 there is no pre-compaction hook or newly qualified installed-adapter claim.
 
 A continuation rebuilds state and redelivers instructions instead of trusting
-engine summaries. A settled coordinator can be replaced with a new channel and
+engine summaries. If an owner answer or command wake compacts the worker's
+context, Cortex settles the original delivery first. A worker that still has
+work and no open wait receives a separate continuation with a fresh capsule.
+A settled coordinator can be replaced with a new channel and
 a recorded replacement generation; an unknown old process cannot be replayed.
 Delivery records distinguish built, transmission attempted, exact transport
 reply and a later continuation; settling a session supersedes its unfinished
@@ -1045,8 +1048,11 @@ Responses with advertised output schemas are validated before returning.
 
 Discovery returns complete effective schema records or bounded summary pages.
 Its cursor binds the principal, attempt, epoch and catalogue revision; it cannot
-discover a filtered-out tool. read_batch runs its members through their own handlers; command/Git output is
-retained separately for read_large_output. Oversized authorized schema/catalogue
+discover a filtered-out tool. read_batch runs its members through their own handlers
+and classifies each native result against the batch inline budget before direct
+reply deferral can run. Deferred JSON carries its retained-output ID, byte count
+and SHA-256. Deferred images carry metadata and a hint to repeat the individual
+call. Command/Git output is retained separately for read_large_output. Oversized authorized schema/catalogue
 JSON is retained whole with a deferred large_output_id, not clipped into a
 purported complete response.
 The document tools advertise no redact_values field: the former runtime's

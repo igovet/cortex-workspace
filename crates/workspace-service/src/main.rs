@@ -16,6 +16,18 @@ fn main() {
     workspace_service::side_chat_files::dispatch();
     // `sudo`'s askpass helper and the `sudo` shim of host commands.
     workspace_service::native_askpass::dispatch();
+    // A command supervisor starts its own I/O runtime after its launch handshake.
+    if std::env::args().nth(1).as_deref()
+        == Some(workspace_service::native_command_supervisor::MODE)
+    {
+        std::process::exit(
+            if workspace_service::native_command_supervisor::run().is_ok() {
+                0
+            } else {
+                1
+            },
+        );
+    }
     service_main();
 }
 
@@ -56,17 +68,6 @@ async fn service_main() {
             false
         };
         std::process::exit(if ok { 0 } else { 1 });
-    }
-    if std::env::args().nth(1).as_deref()
-        == Some(workspace_service::native_command_supervisor::MODE)
-    {
-        std::process::exit(
-            if workspace_service::native_command_supervisor::run().is_ok() {
-                0
-            } else {
-                1
-            },
-        );
     }
     if run().await.is_err() {
         // Never publish child diagnostics, environment or command lines.

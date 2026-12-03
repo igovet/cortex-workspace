@@ -159,11 +159,15 @@ fn metadata(meta: &Publication<'_>) -> CoreResult<()> {
     }
     let mut typed = std::collections::HashSet::new();
     for artifact in artifacts {
-        if artifact.get("kind").is_some() || artifact.get("name").is_some() || artifact.get("data").is_some() {
+        if artifact.get("kind").is_some()
+            || artifact.get("name").is_some()
+            || artifact.get("data").is_some()
+        {
             let output = crate::deliverables::artifact(artifact)
                 .ok_or(CoreError::Refused("invalid_deliverable_artifact"))?;
             if typed.len() >= crate::deliverables::MAX_ITEMS
-                || !typed.insert((output.name, output.version)) {
+                || !typed.insert((output.name, output.version))
+            {
                 return refuse("invalid_deliverable_artifact");
             }
             continue;
@@ -407,7 +411,10 @@ impl<'a> Publisher<'a> {
         Ok((path, k, template))
     }
     fn reconcile_locked(&self, task: &str, dir: &Path) -> CoreResult<()> {
-        if self.store.mode == OpenMode::InspectImmutable {
+        if matches!(
+            self.store.mode,
+            OpenMode::InspectImmutable | OpenMode::LiveReadOnly
+        ) {
             return Ok(());
         }
         if !dir.exists() {
@@ -416,16 +423,25 @@ impl<'a> Publisher<'a> {
         let mut staging = Vec::new();
         for entry in fs::read_dir(dir)? {
             let path = entry?.path();
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
             if name.starts_with(".publication_") && name.ends_with(".json") {
+                if self.store.read_lane {
+                    return refuse("storage_read_lane");
+                }
                 self.store
                     .read(|db| PublicationIntent::reconcile(dir, &path, db))?;
-            } else if self.store.mode != OpenMode::LiveReadOnly && publication::scratch_name(name) {
+            } else if publication::scratch_name(name) {
                 staging.push(path);
             }
         }
         // Reconcile durable intents under the publication lock before taking
         // away any private staging file or backup left by an interrupted cleanup.
+        if self.store.read_lane && !staging.is_empty() {
+            return refuse("storage_read_lane");
+        }
         let mut removed_staging = false;
         for path in staging {
             if path.try_exists()? {
@@ -445,6 +461,9 @@ impl<'a> Publisher<'a> {
                 .query_map([task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<Result<_, _>>()?)
         })?;
+        if self.store.read_lane && !pending.is_empty() {
+            return refuse("storage_read_lane");
+        }
         for (id, p, digest) in pending {
             safe(&id)?;
             let path = PathBuf::from(p);
@@ -745,11 +764,18 @@ impl<'a> Publisher<'a> {
         check(&markdown)?;
         let content = crate::digest(markdown.as_bytes());
         let mut journal = None;
-        let result=self.store.write(|db| {
+        let result = self.store.write(|db| {
             let result = record_edition(db, task, &dir, &kind, &markdown, &meta, &mut journal)?;
-            db.execute("UPDATE drafts SET published_report_id=?,published_digest=? WHERE id=?",(&result.report_id,&content,id))?;
-            db.execute("INSERT INTO pending_source_deletions VALUES (?,?,?,?)",(task,id,source.to_str(),&content))?;
-            receipt(db,&scope,"write_report",key,&hash,&content,&result)?;Ok(result)
+            db.execute(
+                "UPDATE drafts SET published_report_id=?,published_digest=? WHERE id=?",
+                (&result.report_id, &content, id),
+            )?;
+            db.execute(
+                "INSERT INTO pending_source_deletions VALUES (?,?,?,?)",
+                (task, id, source.to_str(), &content),
+            )?;
+            receipt(db, &scope, "write_report", key, &hash, &content, &result)?;
+            Ok(result)
         });
         // Reconcile both commit and rollback paths from the same persisted intent.
         self.finish_edition(&dir, journal, false)?;
@@ -819,11 +845,44 @@ impl<'a> Publisher<'a> {
         cursor: Option<&str>,
         count: usize,
     ) -> CoreResult<ContentPage> {
+        self.read_report_edition(task, id, cursor, count)
+            .map(|(page, _)| page)
+    }
+
+    /// Read the current edition after checking for interrupted publication.
+    pub fn read_report_edition(
+        &self,
+        task: &str,
+        id: &str,
+        cursor: Option<&str>,
+        count: usize,
+    ) -> CoreResult<(ContentPage, i64)> {
+        if self.store.mode == OpenMode::LiveReadOnly {
+            return self.committed_report_page(task, id, cursor, None, count);
+        }
         limit(count, 4000)?;
         let _lock = self.lock(false)?;
         let dir = self.directory(task, false)?;
         self.reconcile_locked(task, &dir)?;
         self.published_page(task, id, cursor, count, &dir, false, None)
+    }
+    /// Read one exact committed edition without touching publication intents,
+    /// drafts, or the database. A pipeline cursor is stale after its edition
+    /// changes. The edition sequence identifies the matching metadata.
+    pub fn committed_report_page(
+        &self,
+        task: &str,
+        id: &str,
+        cursor: Option<&str>,
+        start: Option<u64>,
+        count: usize,
+    ) -> CoreResult<(ContentPage, i64)> {
+        if cursor.is_some() && start.is_some() {
+            return refuse("invalid_arguments");
+        }
+        limit(count, 4000)?;
+        let dir = self.directory(task, false)?;
+        self.published_page(task, id, cursor, count, &dir, false, start)
     }
     /// Read only a committed, digest-matching report; never follow a caller's
     /// filesystem path or perform recovery effects on the publishing task.
@@ -837,35 +896,58 @@ impl<'a> Publisher<'a> {
         limit(count, 4000)?;
         let dir = self.directory(task, false)?;
         self.published_page(task, id, cursor, count, &dir, true, None)
+            .map(|(page, _)| page)
     }
     /// A bounded initial page positioned by Unicode character offset in an immutable report.
     pub fn immutable_report_from(
-        &self, task: &str, id: &str, start: u64, count: usize,
+        &self,
+        task: &str,
+        id: &str,
+        start: u64,
+        count: usize,
     ) -> CoreResult<ContentPage> {
         limit(count, 4000)?;
         let dir = self.directory(task, false)?;
         self.published_page(task, id, None, count, &dir, true, Some(start))
+            .map(|(page, _)| page)
     }
     /// Verify the bytes of the exact committed report selected in the caller's
     /// current SQLite snapshot. The normal immutable content reader validates
     /// every byte before returning the bounded first page.
     pub fn verify_immutable_report_on(
-        &self, db: &Connection, task: &str, id: &str, expected: &str,
+        &self,
+        db: &Connection,
+        task: &str,
+        id: &str,
+        expected: &str,
     ) -> CoreResult<()> {
         safe(task)?;
         let dir = self.store.key().directory().join(task);
         locks::private_directory(&dir, false)?;
-        let (filename, digest): (String, String) = db.query_row(
-            "SELECT r.filename,e.digest FROM reports r JOIN editions e ON e.report_id=r.id
+        let (filename, digest): (String, String) = db
+            .query_row(
+                "SELECT r.filename,e.digest FROM reports r JOIN editions e ON e.report_id=r.id
              WHERE r.task_id=? AND r.id=? AND r.kind='report' AND
                    (SELECT count(*) FROM editions WHERE report_id=r.id)=1",
-            (task, id), |r| Ok((r.get(0)?, r.get(1)?)),
-        ).optional()?.ok_or(CoreError::Refused("not_found"))?;
+                (task, id),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or(CoreError::Refused("not_found"))?;
         if digest != expected {
             return refuse("file_conflict");
         }
         safe(&filename)?;
-        page(task, id, "cr", &dir.join(filename), Some(expected), None, 1, "invalid_cursor")?;
+        page(
+            task,
+            id,
+            "cr",
+            &dir.join(filename),
+            Some(expected),
+            None,
+            1,
+            "invalid_cursor",
+        )?;
         Ok(())
     }
     fn published_page(
@@ -877,19 +959,28 @@ impl<'a> Publisher<'a> {
         dir: &Path,
         immutable_only: bool,
         start: Option<u64>,
-    ) -> CoreResult<ContentPage> {
-        let row:Option<(String,String,String)>=self.store.read(|db| Ok(db.query_row(
-            "SELECT r.filename,r.kind,e.digest FROM reports r JOIN editions e ON e.report_id=r.id WHERE r.task_id=? AND r.id=? AND (NOT ? OR r.kind='report') ORDER BY e.sequence DESC LIMIT 1",
-            (task,id,immutable_only),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?))?;
-        let Some((filename, kind, digest)) = row else {
+    ) -> CoreResult<(ContentPage, i64)> {
+        let row:Option<(String,String,String,i64)>=self.store.read(|db| Ok(db.query_row(
+            "SELECT r.filename,r.kind,e.digest,e.sequence FROM reports r JOIN editions e ON e.report_id=r.id WHERE r.task_id=? AND r.id=? AND (NOT ? OR r.kind='report') ORDER BY e.sequence DESC LIMIT 1",
+            (task,id,immutable_only),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?))?;
+        let Some((filename, kind, digest, sequence)) = row else {
             return refuse("not_found");
         };
         safe(&filename)?;
-        let positioned = start.map(|start| {
-            Ok::<_, CoreError>(format!("cr.{}.{}.{}.{}", binding(task),
-                id.strip_prefix("r_").ok_or(CoreError::Refused("invalid_cursor"))?,
-                digest.get(..12).ok_or(CoreError::Refused("file_conflict"))?, number(start)))
-        }).transpose()?;
+        let positioned = start
+            .map(|start| {
+                Ok::<_, CoreError>(format!(
+                    "cr.{}.{}.{}.{}",
+                    binding(task),
+                    id.strip_prefix("r_")
+                        .ok_or(CoreError::Refused("invalid_cursor"))?,
+                    digest
+                        .get(..12)
+                        .ok_or(CoreError::Refused("file_conflict"))?,
+                    number(start)
+                ))
+            })
+            .transpose()?;
         page(
             task,
             id,
@@ -904,6 +995,7 @@ impl<'a> Publisher<'a> {
                 "invalid_cursor"
             },
         )
+        .map(|page| (page, sequence))
         .map_err(|error| {
             if error.code() == "invalid_utf8" {
                 CoreError::Refused("file_conflict")
@@ -964,7 +1056,8 @@ mod tests {
         let s = Store::open(key(root), OpenMode::Initialize).unwrap();
         let api = Publisher::new(&s);
         if std::env::var("CORTEX_CORE_PUBLICATION_RUNTIME").as_deref() == Ok("1") {
-            api.publish_runtime_pipeline("t", "second", "new", meta()).unwrap();
+            api.publish_runtime_pipeline("t", "second", "new", meta())
+                .unwrap();
             panic!("runtime checkpoint did not run");
         }
         let id = api
@@ -1085,15 +1178,50 @@ mod tests {
             {
                 let store = Store::open(key(&root), OpenMode::Initialize).unwrap();
                 let api = Publisher::new(&store);
-                let page = api.read_report("t", &first.report_id, None, 100).unwrap();
                 let committed =
                     matches!(point, "after_commit" | "during_cleanup" | "after_cleanup");
                 let updated = "new\n\n---\n\nold";
-                assert_eq!(
-                    page.markdown,
-                    if committed { updated } else { "old" },
-                    "{point}"
-                );
+                let expected = if committed { updated } else { "old" };
+                let task_files = || {
+                    fs::read_dir(store.key().directory().join("t"))
+                        .unwrap()
+                        .map(|entry| {
+                            let entry = entry.unwrap();
+                            (entry.file_name(), fs::read(entry.path()).unwrap())
+                        })
+                        .collect::<std::collections::BTreeMap<_, _>>()
+                };
+                let before = task_files();
+                match api.committed_report_page("t", &first.report_id, None, None, 1) {
+                    Ok((page, sequence)) => {
+                        assert_eq!(page.sha256, crate::digest(expected.as_bytes()), "{point}");
+                        let (next, next_sequence) = api
+                            .committed_report_page(
+                                "t",
+                                &first.report_id,
+                                page.next_cursor.as_deref(),
+                                None,
+                                100,
+                            )
+                            .unwrap();
+                        assert_eq!(next_sequence, sequence, "{point}");
+                        assert_eq!(page.markdown + &next.markdown, expected, "{point}");
+                    }
+                    Err(error) => {
+                        // The backup checkpoint can leave pipeline.md with a
+                        // second hard link. The private-file guard refuses it
+                        // until the writer removes the backup.
+                        let expected_error = match point {
+                            "after_backup" => "unsafe_storage",
+                            "after_replace" | "after_install" | "before_commit" => "file_conflict",
+                            _ => panic!("{point}: {error}"),
+                        };
+                        assert_eq!(error.code(), expected_error, "{point}");
+                    }
+                }
+                assert_eq!(task_files(), before, "{point}");
+                let page = api.read_report("t", &first.report_id, None, 100).unwrap();
+                assert_eq!(page.markdown, expected, "{point}");
                 let result = api
                     .publish_runtime_pipeline("t", "second", "new", meta())
                     .unwrap();
@@ -1159,7 +1287,12 @@ mod tests {
 }
 /// Offset already verified by the immutable page reader. Used in a page receipt.
 pub fn report_cursor_offset(cursor: &str) -> CoreResult<u64> {
-    parse(cursor.rsplit('.').next().ok_or(CoreError::Refused("invalid_cursor"))?)
+    parse(
+        cursor
+            .rsplit('.')
+            .next()
+            .ok_or(CoreError::Refused("invalid_cursor"))?,
+    )
 }
 fn page(
     task: &str,
@@ -1199,55 +1332,61 @@ fn page(
     let (markdown, total, digest) = match fast {
         Some(v) => v,
         None => {
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 65536];
-    let mut tail = Vec::new();
-    let mut total = 0;
-    let mut selected = 0;
-    let mut markdown = String::new();
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-        tail.extend_from_slice(&buffer[..n]);
-        let valid = match std::str::from_utf8(&tail) {
-            Ok(_) => tail.len(),
-            Err(error) if error.error_len().is_none() => error.valid_up_to(),
-            Err(_) => return refuse("invalid_utf8"),
-        };
-        let text =
-            std::str::from_utf8(&tail[..valid]).map_err(|_| CoreError::Refused("invalid_utf8"))?;
-        for c in text.chars() {
-            if total >= start && selected < count {
-                markdown.push(c);
-                selected += 1;
+            let mut hash = Sha256::new();
+            let mut buffer = [0u8; 65536];
+            let mut tail = Vec::new();
+            let mut total = 0;
+            let mut selected = 0;
+            let mut markdown = String::new();
+            loop {
+                let n = file.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buffer[..n]);
+                tail.extend_from_slice(&buffer[..n]);
+                let valid = match std::str::from_utf8(&tail) {
+                    Ok(_) => tail.len(),
+                    Err(error) if error.error_len().is_none() => error.valid_up_to(),
+                    Err(_) => return refuse("invalid_utf8"),
+                };
+                let text = std::str::from_utf8(&tail[..valid])
+                    .map_err(|_| CoreError::Refused("invalid_utf8"))?;
+                for c in text.chars() {
+                    if total >= start && selected < count {
+                        markdown.push(c);
+                        selected += 1;
+                    }
+                    total += 1;
+                }
+                tail.drain(..valid);
             }
-            total += 1;
-        }
-        tail.drain(..valid);
-    }
-    if !tail.is_empty() {
-        return refuse("invalid_utf8");
-    }
-    let after = file.metadata()?;
-    let named = path.symlink_metadata()?;
-    if identity.dev() != named.dev()
-        || identity.ino() != named.ino()
-        || identity.len() != after.len()
-        || identity.mtime_nsec() != after.mtime_nsec()
-        || identity.mtime() != after.mtime()
-        || identity.ctime_nsec() != after.ctime_nsec()
-        || identity.ctime() != after.ctime()
-    {
-        return refuse("file_conflict");
-    }
-    let digest = format!("{:x}", hash.finalize());
-    if committed == Some(digest.as_str()) {
-        publication::remember(path, Identity::of(&identity), digest.clone(), Some(total), false);
-    }
-    (markdown, total, digest)
+            if !tail.is_empty() {
+                return refuse("invalid_utf8");
+            }
+            let after = file.metadata()?;
+            let named = path.symlink_metadata()?;
+            if identity.dev() != named.dev()
+                || identity.ino() != named.ino()
+                || identity.len() != after.len()
+                || identity.mtime_nsec() != after.mtime_nsec()
+                || identity.mtime() != after.mtime()
+                || identity.ctime_nsec() != after.ctime_nsec()
+                || identity.ctime() != after.ctime()
+            {
+                return refuse("file_conflict");
+            }
+            let digest = format!("{:x}", hash.finalize());
+            if committed == Some(digest.as_str()) {
+                publication::remember(
+                    path,
+                    Identity::of(&identity),
+                    digest.clone(),
+                    Some(total),
+                    false,
+                );
+            }
+            (markdown, total, digest)
         }
     };
     if committed.is_some_and(|d| d != digest) {

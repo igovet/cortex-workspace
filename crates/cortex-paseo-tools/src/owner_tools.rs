@@ -75,7 +75,9 @@ fn owner_store_root(state: &Path) -> Result<cortex_core::store::StoreRoot, Strin
         cortex_core::StoreChannel::Release
     };
     cortex_core::store::StoreRoot::new(
-        state.parent().ok_or("the owner storage roots are unavailable")?,
+        state
+            .parent()
+            .ok_or("the owner storage roots are unavailable")?,
         channel,
     )
     .map_err(|e| e.code().to_owned())
@@ -88,10 +90,12 @@ fn legacy_project_store(project: &Path, environment: &Environment) -> Result<Pat
     let key = root.project_key(project).map_err(|e| e.code().to_owned())?;
     let legacy = key.anchor_directory();
     let logical = key.root().to_owned();
-    let selected = key.resolve_existing().map_err(|e| format!(
-        "store location cannot be verified ({}). Run cortex-acp project-stores list.",
-        e.code()
-    ))?;
+    let selected = key.resolve_existing().map_err(|e| {
+        format!(
+            "store location cannot be verified ({}). Run cortex-acp project-stores list.",
+            e.code()
+        )
+    })?;
     if selected.directory() != legacy {
         return Err("use cortex-acp project-stores list and delete STORE_ID --confirm for a relocated store".into());
     }
@@ -116,9 +120,14 @@ fn plan(project: Option<&Path>, environment: &Environment) -> Result<Vec<Value>,
     }
     if let Some(project) = project {
         validate_project(project)?;
-        entries.push(("project_cortex_store", legacy_project_store(project, environment)));
+        entries.push((
+            "project_cortex_store",
+            legacy_project_store(project, environment),
+        ));
     }
-    let store_root = roots.as_ref().and_then(|(_, state)| owner_store_root(state).ok());
+    let store_root = roots
+        .as_ref()
+        .and_then(|(_, state)| owner_store_root(state).ok());
     let preserved = store_root.as_ref().map(|root| root.path());
     Ok(entries
         .into_iter()
@@ -152,7 +161,11 @@ fn remove_verified(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-fn remove_user_scope(path: &Path, preserved: &Path, removed: &mut Vec<String>) -> Result<(), String> {
+fn remove_user_scope(
+    path: &Path,
+    preserved: &Path,
+    removed: &mut Vec<String>,
+) -> Result<(), String> {
     if path.starts_with(preserved) {
         return Ok(());
     }
@@ -193,15 +206,22 @@ fn remove_user_roots(config: &Path, state: &Path) -> Result<Vec<String>, String>
     let store_root = owner_store_root(state)?;
     let preserved = store_root.path();
     let normalize = |path: &Path| match directory_state(path) {
-        "owner_private" => fs::canonicalize(path).map(Some)
+        "owner_private" => fs::canonicalize(path)
+            .map(Some)
             .map_err(|e| format!("cannot inspect {}: {e}", path.display())),
         "absent" => Ok(None),
-        _ => Err(format!("refusing to remove {}: not an owner-private real directory", path.display())),
+        _ => Err(format!(
+            "refusing to remove {}: not an owner-private real directory",
+            path.display()
+        )),
     };
     let config = normalize(config)?;
     let state = normalize(state)?;
     let mut removed = Vec::new();
-    if let Some(config) = config.as_deref().filter(|config| Some(*config) != state.as_deref()) {
+    if let Some(config) = config
+        .as_deref()
+        .filter(|config| Some(*config) != state.as_deref())
+    {
         remove_user_scope(config, preserved, &mut removed)?;
     }
     if let Some(state) = state {
@@ -263,13 +283,16 @@ fn uninstall_in_environment(argv: &[String], environment: &Environment) -> (Stri
     let mut removed = serde_json::Map::new();
     let outcome = (|| -> Result<(), String> {
         let legacy = if store {
-            Some(legacy_project_store(project.as_deref().unwrap(), environment)?)
+            Some(legacy_project_store(
+                project.as_deref().unwrap(),
+                environment,
+            )?)
         } else {
             None
         };
         if user {
-            let (config, state) = owner_roots(environment)
-                .ok_or("the owner storage roots are unavailable")?;
+            let (config, state) =
+                owner_roots(environment).ok_or("the owner storage roots are unavailable")?;
             let gone = remove_user_roots(&config, &state)?;
             removed.insert("user_scope".into(), json!(gone));
         }
@@ -729,9 +752,13 @@ mod tests {
         );
         assert_eq!(
             uninstall_in_environment(
-                &["--remove-project-store".into(), "--i-confirm-removal".into()],
+                &[
+                    "--remove-project-store".into(),
+                    "--i-confirm-removal".into()
+                ],
                 &env,
-            ).1,
+            )
+            .1,
             2
         );
         fs::remove_dir_all(base).unwrap();
@@ -764,10 +791,7 @@ mod tests {
         assert!(!store.exists() && base.join("keep.txt").exists());
         // A symlinked store is never followed or removed.
         std::os::unix::fs::symlink(&base, &store).unwrap();
-        assert_eq!(
-            uninstall_in_environment(&remove, &env).1,
-            1
-        );
+        assert_eq!(uninstall_in_environment(&remove, &env).1, 1);
         assert!(base.join("keep.txt").exists());
         fs::remove_file(&store).unwrap();
         fs::remove_dir_all(base).unwrap();
@@ -789,7 +813,8 @@ mod tests {
         let store = Store::open(root.project_key(&project).unwrap(), OpenMode::Initialize).unwrap();
         let database = store.key().database();
         let marker = store.key().anchor_directory().join("cortex.sqlite3");
-        let other_store = Store::open(root.project_key(&other).unwrap(), OpenMode::Initialize).unwrap();
+        let other_store =
+            Store::open(root.project_key(&other).unwrap(), OpenMode::Initialize).unwrap();
         let other_database = other_store.key().database();
         drop((store, other_store));
         fs::create_dir_all(&config).unwrap();
@@ -798,8 +823,11 @@ mod tests {
 
         let args = |values: &[&str]| values.iter().map(ToString::to_string).collect::<Vec<_>>();
         let combined = args(&[
-            "--project", project.to_str().unwrap(), "--remove-user-scope",
-            "--remove-project-store", "--i-confirm-removal",
+            "--project",
+            project.to_str().unwrap(),
+            "--remove-user-scope",
+            "--remove-project-store",
+            "--i-confirm-removal",
         ]);
         assert_eq!(uninstall_in_environment(&combined, &env).1, 1);
         assert!(config.join("defaults.json").exists());
@@ -812,7 +840,10 @@ mod tests {
         assert!(database.exists() && other_database.exists() && marker.exists());
 
         let records = administration::list(&root).unwrap();
-        let record = records.iter().find(|item| item.project_root == project).unwrap();
+        let record = records
+            .iter()
+            .find(|item| item.project_root == project)
+            .unwrap();
         assert!(administration::remove(&root, &record.store_id, Removal::Database, false).is_err());
         assert!(database.exists() && marker.exists());
         administration::remove(&root, &record.store_id, Removal::Database, true).unwrap();

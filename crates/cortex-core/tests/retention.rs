@@ -39,9 +39,23 @@ fn scheduled_archive_requires_age_positive_closure_and_quiet_exact_execution() {
     });
     let due = 2 + 30 * DAY;
     for case in [
-        "eligible", "failed_closed", "cancelled_closed", "young", "unclosed", "active",
-        "paused", "blocked", "waiting", "loaded", "unknown_start", "foreign_root",
-        "wrong_execution", "adapter_only", "unsettled", "busy", "reserved_namespace",
+        "eligible",
+        "failed_closed",
+        "cancelled_closed",
+        "young",
+        "unclosed",
+        "active",
+        "paused",
+        "blocked",
+        "waiting",
+        "loaded",
+        "unknown_start",
+        "foreign_root",
+        "wrong_execution",
+        "adapter_only",
+        "unsettled",
+        "busy",
+        "reserved_namespace",
     ] {
         let (p, s) = setup_as(if case == "reserved_namespace" {
             Some(".migration-backups")
@@ -92,16 +106,31 @@ fn scheduled_archive_requires_age_positive_closure_and_quiet_exact_execution() {
                 Ok(())
             }).unwrap();
         }
-        let busy = (case == "busy").then(|| AccessLock::acquire(
-            &s.key().directory().join(".access.lock"), false, false, Duration::ZERO,
-        ).unwrap());
+        let busy = (case == "busy").then(|| {
+            AccessLock::acquire(
+                &s.key().directory().join(".access.lock"),
+                false,
+                false,
+                Duration::ZERO,
+            )
+            .unwrap()
+        });
         let draft = (case == "eligible").then(|| {
             Publisher::new(&s)
-                .create_draft("t_00000000000000000000000000000001", "owner", "implementation", "expire")
+                .create_draft(
+                    "t_00000000000000000000000000000001",
+                    "owner",
+                    "implementation",
+                    "expire",
+                )
                 .unwrap()
                 .draft_path
         });
-        let backup = s.key().directory().join(".migration-backups").join("sentinel");
+        let backup = s
+            .key()
+            .directory()
+            .join(".migration-backups")
+            .join("sentinel");
         fs::create_dir_all(backup.parent().unwrap()).unwrap();
         fs::write(&backup, b"keep").unwrap();
 
@@ -109,7 +138,11 @@ fn scheduled_archive_requires_age_positive_closure_and_quiet_exact_execution() {
         let deleted = store.purge_expired_workspace_archive("p", "draft", &record, at, 30);
         let expected = matches!(case, "eligible" | "failed_closed" | "cancelled_closed");
         assert_eq!(deleted.is_ok(), expected, "{case}: {deleted:?}");
-        assert_eq!(count(&s, "workspace_tasks"), if expected { 1 } else { 2 }, "{case}");
+        assert_eq!(
+            count(&s, "workspace_tasks"),
+            if expected { 1 } else { 2 },
+            "{case}"
+        );
         assert_eq!(count(&s, "pending_deletions"), 0, "{case}");
         assert_eq!(fs::read(backup).unwrap(), b"keep");
         if let Some(draft) = draft {
@@ -117,7 +150,9 @@ fn scheduled_archive_requires_age_positive_closure_and_quiet_exact_execution() {
         }
         if case == "busy" {
             drop(busy);
-            store.purge_expired_workspace_archive("p", "draft", &record, at, 30).unwrap();
+            store
+                .purge_expired_workspace_archive("p", "draft", &record, at, 30)
+                .unwrap();
         }
     }
 }

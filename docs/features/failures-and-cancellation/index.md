@@ -278,6 +278,10 @@ writer keeps changing (`review_project_revision_*`, `review_resubmit_required`),
 a command that is still running (`command_not_settled`) and a malformed
 submission are never relieved this way and never count toward this limit.
 
+A correctable result refusal leaves the worker's running commands available on
+the same channel and with the same references. Once the result commits, the
+runtime stops any uncited commands still running on that attempt's channel.
+
 ### Native authentication loss
 
 A positively classified native-account auth failure has a separate **one-shot,
@@ -591,6 +595,11 @@ Repeated stop on a terminal task retries teardown without changing
 its outcome. Unconfirmed cleanup retains reservations/quarantine and a
 metadata-only `resource_cleanup` progress diagnostic; it is not successful exit
 evidence.
+
+When a submitted report revokes a worker channel, the transport can receive
+the exact pending ACP reply within the existing grace period. A failed
+assignment stays failed. Without an observed reply, the turn's file-change
+observation remains incomplete.
 
 `EngineProcess` retains the launched Linux session/group identity, waits for
 active group members as well as its reaped leader, and escalates TERM to KILL

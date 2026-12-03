@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { capabilityOf, emptyWorkspace, MACHINE_COMMANDS, type CommandEnvelope, type CommandReceipt, type IntegrationText, type PortUpdate, type QueryOperation, type QueryResults, type RepoCheckout, type WorkspacePort, type WorkspaceState } from "@cortex/workspace-domain";
+import { capabilityOf, emptySession, emptyWorkspace, MACHINE_COMMANDS, type CommandEnvelope, type CommandReceipt, type IntegrationText, type PortUpdate, type QueryOperation, type QueryResults, type RepoCheckout, type WorkspacePort, type WorkspaceState } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
 import { DETACHED, DIRTY, DIVERGED, gitItems, gitPrimary, PR_UNKNOWN, RUNNING, STOPPED, type GitFacts } from "../src/git-actions-model";
 import { openTargets } from "../src/git-actions";
@@ -438,13 +438,24 @@ describe("View PR in the merge card", () => {
 });
 
 describe("the band on screen", () => {
+  it.each([2, 5])("keeps the task’s %i changed files separate from the checkout’s two uncommitted files", async recorded => {
+    const s = world(checkout({ files: [file("a.ts"), file("b.ts")], ahead: 1 }), { status: "working" });
+    s.sessions = [{ ...emptySession("t"), changes: { files: recorded, add: 2, del: 1 } }];
+    const { root } = await open(s, "/m/local/t/t", port(() => ({})));
+    expect(band(root).querySelector(".task-changes-toggle")?.textContent).toBe(String(recorded));
+    expect(band(root).querySelector(".hg-dirty")).toBeNull();
+    expect(band(root).querySelector(".hg-sync")?.getAttribute("aria-label")).toBe("1 ahead");
+    expect(root.querySelector("#m-git .mi-h")?.textContent).toBe("2 uncommitted files");
+  });
+
   it("commits from the band only through its dialog, with the drafted message, after the owner confirms", async () => {
     const s = world(checkout({ files: [file("src/a.ts", "staged"), file("b.ts")] }), { status: "review", result: { version: 1, digest: "d", summary: "Done", checks: [] } });
     const p = port(() => ({}), "Fix the login race");
     const { root } = await open(s, "/m/local/t/t", p);
     const primary = gitPrimaryButton(root);
     expect(primary.getAttribute("aria-label")).toBe("Commit…");
-    expect(band(root).querySelector(".hg-sync")?.getAttribute("aria-label")).toBe("2 uncommitted files");
+    expect(band(root).querySelector(".task-changes-toggle")?.getAttribute("aria-label")).toBe("Changes, 2 uncommitted files");
+    expect(band(root).querySelector(".hg-dirty")).toBeNull();
     primary.click(); await settle();
     const dialog = root.querySelector<HTMLDialogElement>("dialog[open]")!;
     expect(dialog.textContent).toContain("1 staged, 1 unstaged");
@@ -585,4 +596,24 @@ it("separates a local status refresh from fetching the project's remote", async 
   expect(p.commands).toHaveLength(0);
   fetch.click(); await settle();
   expect(p.commands.map(c => c.payload)).toEqual([expect.objectContaining({ type: "git_fetch", projectId: "p" })]);
+});
+
+it("browses an unoccupied local branch without changing the checkout", async () => {
+  const s = world(checkout({ files: [file("dirty.txt")] }), null);
+  s.repos[0].branches = ["main", "dev"].map(name => ({ name, where: "", task: null, ahead: 0, behind: 0 }));
+  const p = port(() => ({}));
+  const readBranch = vi.fn(async (_project: string, branch: string, location: { directory?: string; file?: string; headSha?: string }) => ({
+    branch, headSha: "a".repeat(40), commits: [], directory: "", entries: [{ name: "hello.txt", path: "hello.txt", kind: "file" as const }],
+    ...(location.file ? { path: location.file, text: "from dev" } : {}),
+  }));
+  p.port.readBranch = readBranch;
+  const { root } = await open(s, "/m/local/p/p/git", p);
+  const option = [...root.querySelectorAll<HTMLButtonElement>('#m-checkout [role="menuitem"]')].find(x => x.textContent?.includes("dev"))!;
+  expect(option).toBeTruthy(); option.click(); await settle();
+  expect(readBranch).toHaveBeenCalledWith("p", "dev", {});
+  expect(dialogOf(root).textContent).toContain("hello.txt");
+  press(dialogOf(root), "hello.txt"); await settle();
+  expect(readBranch).toHaveBeenLastCalledWith("p", "dev", { file: "hello.txt", headSha: "a".repeat(40) });
+  expect(dialogOf(root).textContent).toContain("from dev");
+  expect(p.commands).toEqual([]);
 });

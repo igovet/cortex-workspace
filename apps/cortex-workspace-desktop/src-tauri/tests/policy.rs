@@ -1,4 +1,4 @@
-use cortex_workspace_desktop::policy::{authorize, local_url};
+use cortex_workspace_desktop::policy::{authorize, desktop_navigation_url, local_url};
 use serde_json::{json, Value};
 
 fn query(op: &str) -> Value {
@@ -282,6 +282,24 @@ fn only_bundled_main_can_call() {
         "tauri://localhost?external=true",
     ] {
         assert!(!local_url(url));
+    }
+}
+
+#[test]
+fn sandboxed_preview_navigation_does_not_authorize_bridge_requests() {
+    assert!(desktop_navigation_url("about:srcdoc"));
+    assert!(!local_url("about:srcdoc"));
+    let request = json!({"operation":"service.capabilities","message":{}});
+    assert!(authorize("main", "tauri://localhost", request.clone()).is_ok());
+    assert!(authorize("main", "about:srcdoc", request).is_err());
+    for url in [
+        "about:blank",
+        "about:srcdoc#outside",
+        "about:srcdoc?outside",
+        "data:text/html,test",
+        "https://example.invalid/",
+    ] {
+        assert!(!desktop_navigation_url(url));
     }
 }
 
@@ -798,7 +816,7 @@ fn every_request_the_real_port_sends_is_allowed() {
                 "tasks.page",
                 json!({"target":"wp_1","cursor":null,"limit":50}),
             ),
-            "native.board" => native("tasks.board", json!({"id":"wp_1"})),
+            "native.board" | "native.board.snapshot" => native("tasks.board", json!({"id":"wp_1"})),
             "executions.prompt" => {
                 json!({"projectId":"wp_1","executionId":"we_1","text":"Go on","requestId":"r1"})
             }
@@ -939,6 +957,7 @@ fn every_request_the_real_port_sends_is_allowed() {
         [
             "native.query",
             "native.board",
+            "native.board.snapshot",
             "native.engine_login",
             "projects.activate",
             "projects.register",

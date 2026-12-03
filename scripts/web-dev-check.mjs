@@ -158,25 +158,133 @@ try {
       await delay(100);
     }
     if(!shown) throw Error("Seeded conversation did not render");
+    // Read the same focused projection the task screen uses, then observe the
+    // accepted card through its normal conversation route.
+    const scopeResponse=await request({"x-webdev-token":token},"machine.call",{
+      op:"product.facts",projectId:seeded.projectId,params:{taskIds:["webdev-draft-0"]}
+    });
+    const scopeBody=await scopeResponse.json();
+    const scopeTask=scopeBody.result?.result?.product?.tasks?.["webdev-draft-0"];
+    if(!scopeResponse.ok || scopeTask?.acceptance?.automatic!==true ||
+       !scopeTask.result?.originalGoal?.includes("measure speed and memory") ||
+       !scopeTask.result?.criteria?.some(c=>c.id==="ios" && c.status==="open") ||
+       !scopeTask.result?.openChecks?.some(c=>c.name.includes("Android")) ||
+       !scopeTask.result?.openChecks?.some(c=>c.name.includes("iOS")))
+      throw Error("Accepted result scope was not projected by the real service");
+    let scopeShown=false;
+    for(let i=0;i<200;i++) {
+      scopeShown=await evaluate(`(() => {const card=[...document.querySelectorAll(".rcard")].find(e=>e.textContent.includes("Synthetic build 47"));
+        return !!card && card.textContent.includes("accepted automatically") &&
+          !card.textContent.includes("Synthetic original request") && card.textContent.includes("Still open or unassessed") &&
+          card.textContent.includes("Android speed and memory measurements") && card.textContent.includes("iOS speed and memory measurements");})()`);
+      if(scopeShown) break;
+      await delay(100);
+    }
+    if(!scopeShown) throw Error("Accepted result scope did not render on the task conversation");
+    const scopeShot=await call("Page.captureScreenshot",{format:"png"},sessionId);
+    await writeFile(resolve(out,"seeded-accepted-scope.png"),Buffer.from(scopeShot.data,"base64"),{mode:0o600});
+    console.log("Accepted result scope projected and rendered on the task conversation; screenshot saved.");
     const historyShot=await call("Page.captureScreenshot",{format:"png"},sessionId);
     await writeFile(resolve(out,"seeded-history.png"),Buffer.from(historyShot.data,"base64"),{mode:0o600});
     console.log("Seeded history page and rendered conversation observed; screenshot saved.");
-    const details=await evaluate(`(() => {const e=[...document.querySelectorAll("a,button")].find(x=>x.textContent.includes("Work details") && x.getBoundingClientRect().width>0);if(!e)return null;const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
-    if(details) {
-      await call("Input.dispatchMouseEvent",{type:"mousePressed",button:"left",clickCount:1,...details},sessionId);
-      await call("Input.dispatchMouseEvent",{type:"mouseReleased",button:"left",clickCount:1,...details},sessionId);
-      await delay(500);
-      const worker=await evaluate(`(() => {const e=[...document.querySelectorAll("a,button")].find(x=>x.textContent.includes("Synthetic worker") && x.getBoundingClientRect().width>0);if(!e)return null;const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
-      if(worker) {
-        await call("Input.dispatchMouseEvent",{type:"mousePressed",button:"left",clickCount:1,...worker},sessionId);
-        await call("Input.dispatchMouseEvent",{type:"mouseReleased",button:"left",clickCount:1,...worker},sessionId);
-        await delay(500);
-        const shown=await evaluate("document.body.innerText.includes('Synthetic queued worker guidance')");
-        const workerView=await call("Page.captureScreenshot",{format:"png"},sessionId);
-        await writeFile(resolve(out,"seeded-worker.png"),Buffer.from(workerView.data,"base64"),{mode:0o600});
-        console.log("Seeded worker opened; queued guidance visible: "+shown);
-      } else console.log("Seeded worker UI row was not located; queue rendering unobserved.");
-    } else console.log("Work details control was not located; queue rendering unobserved.");
+    const pressTarget=async (expression, scroll = false) => {
+      let point=null;
+      for(let i=0;i<100;i++) {
+        point=await evaluate(`(() => {const e=${expression};if(!e)return null;if(${scroll})e.scrollIntoView({block:"nearest"});const r=e.getBoundingClientRect();return r.width && r.height ? {x:r.x+r.width/2,y:r.y+r.height/2}:null})()`);
+        if(point) break;
+        await delay(100);
+      }
+      if(!point) throw Error("Pointer target unavailable: "+expression);
+      await call("Input.dispatchMouseEvent",{type:"mousePressed",button:"left",clickCount:1,...point},sessionId);
+      await call("Input.dispatchMouseEvent",{type:"mouseReleased",button:"left",clickCount:1,...point},sessionId);
+    };
+    const openWorkDetails = async () => {
+      const closedToggle = "document.querySelector('.titlebar button[aria-label=\"Work panel\"][aria-pressed=false]')";
+      if (await evaluate(`Boolean(${closedToggle})`)) await pressTarget(closedToggle);
+      for(let i=0;i<100;i++) {
+        if(await evaluate("document.querySelector('.work-dock:not([hidden]) .work-dock-overview')?.getClientRects().length > 0")) return;
+        await delay(100);
+      }
+      throw Error("Work details dock did not open");
+    };
+    await openWorkDetails();
+    await pressTarget("document.querySelector('.work-dock:not([hidden]) .work-dock-roster-open')");
+    await pressTarget("document.querySelector('.work-dock:not([hidden]) .dock-worker-directory a[href$=\"/workers/webdev-worker\"]')");
+    let workerOpened=false;
+    for(let i=0;i<100;i++) {
+      workerOpened=await evaluate(`(() => {
+        const worker=document.querySelector('.work-dock:not([hidden]) .livepane');
+        return location.pathname.endsWith('/workers/webdev-worker') && worker?.querySelector('.d-title .st')?.textContent === 'Finished'
+          && !!worker.querySelector('.stream') && !worker.querySelector('[aria-label="Worker composer"]')
+          && document.querySelector('.task-conversation-column .task-conversation')?.getClientRects().length > 0;
+      })()`);
+      if(workerOpened) break;
+      await delay(100);
+    }
+    if(!workerOpened) throw Error("Seeded finished worker did not open as read-only activity beside the conversation");
+    const workerView=await call("Page.captureScreenshot",{format:"png"},sessionId);
+    await writeFile(resolve(out,"seeded-worker.png"),Buffer.from(workerView.data,"base64"),{mode:0o600});
+    console.log("Seeded finished worker observed in the work panel; screenshot saved. Queued guidance verified in the service projection; rendered queued guidance unobserved.");
+    // Normal real-service task routes: synthetic file contention is observable without starting an engine.
+    const waitDiagnostic=async () => {
+      const response=await request({"x-webdev-token":token},"native.query",{protocol:{major:2,mapping:2},requestId:"synthetic-wait-diagnostic",projectId:seeded.projectId,operation:"tasks.get",payload:{id:"webdev-draft-2"}});
+      const body=await response.json();
+      const task=body.result?.data?.value;
+      const diagnostic={httpStatus:response.status,replyType:body.result?.data?.type,errorCode:body.error?.code,
+        task:task && {taskId:task.taskId,phase:task.phase,runtimeState:task.runtimeState,executionState:task.executionState,warnings:task.warnings,waitReason:task.waitReason,filesWait:task.filesWait,orchestrationWaits:task.orchestrationWaits},
+        ui:await evaluate(`(() => ({path:location.pathname,waits:[...document.querySelectorAll('.ws-waiting')].map(e=>e.textContent),strips:[...document.querySelectorAll('.l-lane .l-strip')].map(e=>e.textContent),loading:[...document.querySelectorAll('[aria-busy="true"]')].map(e=>e.getAttribute('aria-label'))}))()`)};
+      await writeFile(resolve(out,"seeded-wait-diagnostic.json"),JSON.stringify(diagnostic,null,2),{mode:0o600});
+      console.log("Synthetic wait diagnostic: "+JSON.stringify(diagnostic));
+    };
+    const openWait=async () => {
+      await pressTarget(`[...document.querySelectorAll('a.nav')].find(e=>e.textContent.trim()==='Home' && e.getBoundingClientRect().width>0)`);
+      await pressTarget(`[...document.querySelectorAll('a')].find(e=>e.textContent.trim()==='Web development' && e.getBoundingClientRect().width>0)`);
+      await pressTarget(`[...document.querySelectorAll("a,button")].find(e=>e.textContent.includes("Synthetic history 2"))`);
+      for(let i=0;i<100;i++) {
+        if(await evaluate(`!!document.querySelector('.ws-waiting .ws-file-wait-link')`)) return;
+        await delay(100);
+      }
+      await waitDiagnostic();
+      throw Error("Real-service file wait did not render in conversation (safe synthetic projection retained in seeded-wait-diagnostic.json)");
+    };
+    await openWait();
+    const fileLink="document.querySelector('.ws-waiting a.ws-file-wait-link')";
+    if(!await evaluate(`(() => {
+      const wait=document.querySelector('.ws-waiting'), link=${fileLink};
+      link.scrollIntoView({block:"nearest"});
+      const rect=link.getBoundingClientRect(), viewport=wait.closest('.timeline')?.getBoundingClientRect();
+      return link.textContent==='src/synthetic-settings.rs' && rect.width>0 && rect.height>0 &&
+        rect.left>=0 && rect.right<=innerWidth && rect.top>=0 && rect.bottom<=innerHeight &&
+        (!viewport || (rect.top>=viewport.top && rect.bottom<=viewport.bottom)) &&
+        wait.textContent.includes('Synthetic history 1') && wait.textContent.includes('Work resumes automatically') &&
+        !document.querySelector('.l-lane .l-strip') && !wait.querySelector('details');
+    })()`))
+      throw Error("The sole file wait path was not directly visible in the conversation");
+    const waitShot=await call("Page.captureScreenshot",{format:"png"},sessionId);
+    await writeFile(resolve(out,"seeded-file-wait.png"),Buffer.from(waitShot.data,"base64"),{mode:0o600});
+    await pressTarget(fileLink, true);
+    for(let i=0;i<100;i++) {
+      if(await evaluate(`location.pathname.endsWith('/t/webdev-draft-2/code') && new URLSearchParams(location.search).get('file')==='src/synthetic-settings.rs' && document.body.innerText.includes('WEBDEV_WAIT_FIXTURE')`)) break;
+      await delay(100);
+    }
+    if(!await evaluate(`location.pathname.endsWith('/t/webdev-draft-2/code') && new URLSearchParams(location.search).get('file')==='src/synthetic-settings.rs' && document.body.innerText.includes('WEBDEV_WAIT_FIXTURE')`))
+      throw Error("File wait link did not open the fixture file in the waiting task's Code tab");
+    await openWait();
+    const holderHref=await evaluate(`document.querySelector('.ws-waiting a:not(.ws-file-wait-link)').getAttribute('href')`);
+    if(!holderHref?.includes('/t/webdev-draft-1')) throw Error('File-holder link does not target the synthetic holding task');
+    await pressTarget(`document.querySelector('.ws-waiting a:not(.ws-file-wait-link)')`);
+    for(let i=0;i<100;i++) {
+      if(await evaluate(`location.pathname+location.search===${JSON.stringify(holderHref)}`)) break;
+      await delay(100);
+    }
+    if(!await evaluate(`location.pathname+location.search===${JSON.stringify(holderHref)}`)) throw Error("File-holder link did not open the holding task");
+    await openWait();
+    await openWorkDetails();
+    if(await evaluate(`!!document.querySelector('[aria-label="Waiting"], .ws-wait-list')`))
+      throw Error("Future-step Waiting section was rendered");
+    const waitCardsShot=await call("Page.captureScreenshot",{format:"png"},sessionId);
+    await writeFile(resolve(out,"seeded-work-details.png"),Buffer.from(waitCardsShot.data,"base64"),{mode:0o600});
+    console.log("Real-service synthetic file wait, Code and holder links, and Work details without future-step Waiting section observed; screenshots saved.");
   }
   const button = await evaluate(`(() => {const e=[...document.querySelectorAll("button,a.nav")].find(x=>x.textContent.trim().startsWith("New task") && x.getBoundingClientRect().width>0);if(!e)return null;const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
   if(!button) throw Error("New task button unavailable");
@@ -203,6 +311,8 @@ try {
   await call("Input.insertText",{text:"Web loop draft"},sessionId);
   const saveBox=await evaluate(`(() => {const e=document.querySelector('[aria-label="Save draft"]');if(!e || e.getAttribute("aria-disabled")==="true")return null;const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
   if(!saveBox) throw Error("Save draft unavailable");
+  if(!await evaluate(`document.querySelector('[aria-label="Save draft"]').contains(document.elementFromPoint(${saveBox.x},${saveBox.y}))`))
+    throw Error("Save draft is obscured at its pointer target");
   await call("Input.dispatchMouseEvent",{type:"mousePressed",button:"left",clickCount:1,...saveBox},sessionId);
   await call("Input.dispatchMouseEvent",{type:"mouseReleased",button:"left",clickCount:1,...saveBox},sessionId);
   let saved=false;
@@ -211,7 +321,21 @@ try {
     if(saved) break;
     await delay(100);
   }
-  if(!saved) throw Error("Draft save did not complete");
+  if(!saved) {
+    const diagnostics=await evaluate(`(() => {const e=document.querySelector('[aria-label="Save draft"]');const r=e?.getBoundingClientRect();const hit=r&&document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);return {location:location.pathname,viewport:{w:innerWidth,h:innerHeight},save:e?{disabled:e.disabled,ariaDisabled:e.getAttribute('aria-disabled'),rect:{x:r.x,y:r.y,w:r.width,h:r.height},hit:hit?.outerHTML?.slice(0,500)}:null,alerts:[...document.querySelectorAll('[role="alert"],.error,[aria-live]')].map(x=>x.textContent?.slice(0,400)),buttons:[...document.querySelectorAll('button')].map(x=>({text:x.textContent?.trim().slice(0,100),label:x.getAttribute('aria-label'),disabled:x.disabled})),hasTitle:!!document.querySelector('[aria-label="Task title (optional)"]'),hasDraft:document.body.innerText.includes('Web loop draft')}})()`);
+    await writeFile(resolve(out,"draft-failure.json"),JSON.stringify(diagnostics,null,2),{mode:0o600});
+    const failureShot=await call("Page.captureScreenshot",{format:"png"},sessionId);
+    await writeFile(resolve(out,"draft-failure.png"),Buffer.from(failureShot.data,"base64"),{mode:0o600});
+    for (const [label,operation,message] of [
+      ["product-board","machine.call",{op:"product.board",projectId:seeded.projectId,params:{}}],
+      ["product-facts","machine.call",{op:"product.facts",projectId:seeded.projectId,params:{}}],
+    ]) {
+      try {const response=await request({"x-webdev-token":token},operation,message);const body=await response.text();await writeFile(resolve(out,"draft-failure-"+label+".json"),body,{mode:0o600});console.error("draft RPC",label,"status",response.status,"bytes",body.length);}
+      catch(error){console.error("draft RPC",label,"error",String(error));}
+    }
+    console.error("Draft failure diagnostics saved:",JSON.stringify(diagnostics));
+    throw Error("Draft save did not complete");
+  }
   const event=await Promise.race([nextEvent,delay(10000).then(()=>{throw Error("No framed service event");})]);
   if(!event || typeof event.type!=="string") throw Error("Invalid service event");
   console.log("A newline-framed service event was observed after subscription.");

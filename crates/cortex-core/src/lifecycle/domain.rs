@@ -200,7 +200,11 @@ pub fn task_language_tx(db: &Connection, task: &str) -> CoreResult<&'static str>
     // Older rows may have a retained effective language but no native admission.
     if admission.is_none() {
         let retained: Option<String> = db
-            .query_row("SELECT language FROM task_language WHERE task_id=?", [task], |r| r.get(0))
+            .query_row(
+                "SELECT language FROM task_language WHERE task_id=?",
+                [task],
+                |r| r.get(0),
+            )
             .optional()?;
         match retained.as_deref() {
             Some("ru") => return Ok("ru"),
@@ -226,16 +230,16 @@ pub fn task_language_tx(db: &Connection, task: &str) -> CoreResult<&'static str>
 }
 
 pub fn infer_language(goal: &str) -> &'static str {
-    let cyrillic = goal
-        .chars()
-        .filter(|c| c.is_alphabetic())
-        .take(400)
-        .fold((0, 0), |(ru, all), c| {
-            (
-                ru + usize::from(('\u{400}'..='\u{4ff}').contains(&c)),
-                all + 1,
-            )
-        });
+    let cyrillic =
+        goal.chars()
+            .filter(|c| c.is_alphabetic())
+            .take(400)
+            .fold((0, 0), |(ru, all), c| {
+                (
+                    ru + usize::from(('\u{400}'..='\u{4ff}').contains(&c)),
+                    all + 1,
+                )
+            });
     if cyrillic.1 > 0 && cyrillic.0 * 2 >= cyrillic.1 {
         "ru"
     } else {
@@ -377,12 +381,17 @@ pub fn coordinator_stop_pending(db: &Connection, task: &str) -> CoreResult<bool>
            AND json_extract(e.payload_json,'$.revision')=t.revision
            AND e.id>coalesce((SELECT max(id) FROM runtime_events
                WHERE task_id=e.task_id AND type='RETURNED_TO_COORDINATOR'),0))",
-        [task], |r| r.get(0),
+        [task],
+        |r| r.get(0),
     )?)
 }
 
 /// Command cancellation is not confirmed just because its wait was cancelled.
-pub fn coordinator_stop_commands_settled(db: &Connection, task: &str, channel: &str) -> CoreResult<bool> {
+pub fn coordinator_stop_commands_settled(
+    db: &Connection,
+    task: &str,
+    channel: &str,
+) -> CoreResult<bool> {
     Ok(db.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM runtime_requests
          WHERE task_id=? AND actor=? AND (operation IN ('outside_command','command_run')
@@ -496,7 +505,7 @@ pub(crate) fn legacy_stop_question_tx(
         ),
     )?;
     let mut payload = json!({"question_id":id,"question":notice.text,"options":options,
-        "resume_state":"RECOVERING","blocker":blocker,"revision":revision,"runtime_stop":true,"supersedes":supersedes});
+        "resume_state":"RECOVERING","blocker":blocker,"revision":revision,"runtime_stop":true,"supersedes":supersedes,"asked_by":"runtime"});
     if let (Some(p), Value::Object(n)) = (payload.as_object_mut(), notice.payload()) {
         p.extend(n);
     }
@@ -566,17 +575,27 @@ pub(crate) fn owner_rework_tx(
 ) -> CoreResult<i64> {
     let (state, revision) = task_tx(db, task)?;
     let synthesis: Option<String> = db.query_row(
-        "SELECT synthesis FROM runtime_tasks WHERE task_id=?", [task], |r| r.get(0),
+        "SELECT synthesis FROM runtime_tasks WHERE task_id=?",
+        [task],
+        |r| r.get(0),
     )?;
     waits::cancel_tx(db, task, None, "owner_rework", "cancelled")?;
     cancel_nodes_tx(db, task, "owner_rework")?;
     db.execute("UPDATE pending_questions SET status='superseded',answered_at=? WHERE task_id=? AND status='open'",
         (crate::now(),task))?;
-    db.execute("UPDATE trusted_channels SET revoked_at=? WHERE task_id=? AND revoked_at IS NULL",
-        (crate::now(),task))?;
+    db.execute(
+        "UPDATE trusted_channels SET revoked_at=? WHERE task_id=? AND revoked_at IS NULL",
+        (crate::now(), task),
+    )?;
     db.execute("DELETE FROM task_stopped WHERE task_id=?", [task])?;
-    db.execute("UPDATE task_orchestration SET wait_reason=NULL WHERE task_id=?", [task])?;
-    db.execute("UPDATE runtime_tasks SET synthesis=NULL WHERE task_id=?", [task])?;
+    db.execute(
+        "UPDATE task_orchestration SET wait_reason=NULL WHERE task_id=?",
+        [task],
+    )?;
+    db.execute(
+        "UPDATE runtime_tasks SET synthesis=NULL WHERE task_id=?",
+        [task],
+    )?;
     payload["closed"]["synthesis"] = json!(synthesis);
     state_tx(db, task, TaskState::Recovering, None)?;
     payload["origin"] = json!("owner_rework");
@@ -639,8 +658,12 @@ pub(super) fn stop_assignment_with_origin_tx(
             diagnostic["accepted"] = json!(false);
             event_tx(db, task, "WORKER_STOPPED_BY_COORDINATOR", diagnostic)?;
         } else {
-            event_tx(db, task, "WORKER_STOPPED_BY_OWNER",
-                json!({"assignment_ref":assignment,"reason":reason}))?;
+            event_tx(
+                db,
+                task,
+                "WORKER_STOPPED_BY_OWNER",
+                json!({"assignment_ref":assignment,"reason":reason}),
+            )?;
         }
     }
     db.execute("INSERT OR IGNORE INTO task_events(task_id,event_type,assignment_ref,dedup_key,payload_json,origin,created_at)
@@ -736,16 +759,14 @@ pub fn owner_pause_tx(
                     |r| r.get(0),
                 )?;
                 let held = held.filter(|b| b.ends_with("outcome_unknown"));
-                // A delivery that was claimed but never confirmed cannot be replayed.
-                let delivery_unknown = waits::projection_tx(db, task)?
-                    .iter()
-                    .any(|w| w["status"] == "resuming");
+                // Only an unfinished node's exact attempt can hold Resume.
+                // Retire old deliveries while retaining recorded command exits
+                // for replacement workers.
+                let delivery_unknown = waits::active_delivery_unknown_tx(db, task)?;
+                waits::recover_deliveries_tx(db, task)?;
                 let barrier = match (held, delivery_unknown) {
                     (Some(b), _) => Some(b),
-                    (None, true) => {
-                        waits::recover_deliveries_tx(db, task)?;
-                        Some("native_answer_delivery_outcome_unknown".to_owned())
-                    }
+                    (None, true) => Some("native_answer_delivery_outcome_unknown".to_owned()),
                     (None, false) => None,
                 };
                 let target = if barrier.is_some() {
@@ -949,9 +970,11 @@ pub fn settle_recovery_tx(db: &Transaction<'_>, task: &str, target: TaskState) -
         if unconfirmed {
             return refuse("lost_worker_termination_unconfirmed");
         }
-        let mut channels = db.prepare("SELECT json_extract(payload_json,'$.worker_channel') FROM runtime_events
+        let mut channels = db.prepare(
+            "SELECT json_extract(payload_json,'$.worker_channel') FROM runtime_events
             WHERE task_id=? AND type='WORKER_STOPPED_BY_COORDINATOR'
-              AND json_extract(payload_json,'$.assignment_ref')=?")?;
+              AND json_extract(payload_json,'$.assignment_ref')=?",
+        )?;
         for channel in channels.query_map((task, assignment), |r| r.get::<_, String>(0))? {
             if !coordinator_stop_commands_settled(db, task, &channel?)? {
                 return refuse("lost_worker_action_outcome_unknown");
@@ -990,7 +1013,9 @@ pub fn propose_replan_tx(
             return refuse("task_not_resumable");
         }
         let consultation_identity = if operation == "escalation_request" {
-            Some(super::plan::validate_consultation_request(db, task, revision, proposal)?)
+            Some(super::plan::validate_consultation_request(
+                db, task, revision, proposal,
+            )?)
         } else {
             None
         };
@@ -1034,7 +1059,12 @@ pub fn propose_replan_tx(
                 )?;
                 let repeats = replan_handoff_count(db, task, owner_input)?;
                 if !forward_progress && repeats >= 3 {
-                    return super::automatic::replan_limit_question_tx(db, task, revision, repeats + 1);
+                    return super::automatic::replan_limit_question_tx(
+                        db,
+                        task,
+                        revision,
+                        repeats + 1,
+                    );
                 }
             }
         }
@@ -1133,12 +1163,17 @@ fn replan_handoff_count(db: &Connection, task: &str, after: i64) -> CoreResult<i
             let index = returns.partition_point(|(return_id, _)| *return_id < event_id);
             index.checked_sub(1).and_then(|i| {
                 let (return_id, assignment) = &returns[i];
-                assignment.as_deref().filter(|a| failed_assignments.contains(*a))?;
+                assignment
+                    .as_deref()
+                    .filter(|a| failed_assignments.contains(*a))?;
                 Some(format!("handoff:{return_id}"))
             })
         };
         if let Some(identity) = identity {
-            latest.insert(identity, payload["forward_progress"].as_bool().unwrap_or(false));
+            latest.insert(
+                identity,
+                payload["forward_progress"].as_bool().unwrap_or(false),
+            );
         }
     }
     Ok(latest.values().filter(|progress| !**progress).count() as i64)
@@ -1157,7 +1192,9 @@ fn replan_forward_progress(db: &Connection, task: &str) -> CoreResult<Option<(i6
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some((handoff_id, Some(assignment))) = handoff else { return Ok(None) };
+    let Some((handoff_id, Some(assignment))) = handoff else {
+        return Ok(None);
+    };
     let node: Option<(String, String)> = db
         .query_row(
             "SELECT node_id,status FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
@@ -1165,18 +1202,24 @@ fn replan_forward_progress(db: &Connection, task: &str) -> CoreResult<Option<(i6
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some((node, status)) = node else { return Ok(None) };
+    let Some((node, status)) = node else {
+        return Ok(None);
+    };
     // Only an actually failed node is an eligible handoff. A cancelled or merely
     // assigned node is not evidence that a repeated replan made no progress.
     if status != "failed" {
         return Ok(None);
     }
-    Ok(Some((handoff_id, node.clone(), db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='TASK_PROGRESS'
+    Ok(Some((
+        handoff_id,
+        node.clone(),
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='TASK_PROGRESS'
            AND id>? AND json_extract(payload_json,'$.node')=?)",
-        (task, handoff_id, node),
-        |r| r.get(0),
-    )?)))
+            (task, handoff_id, node),
+            |r| r.get(0),
+        )?,
+    )))
 }
 
 /// Bounds per plan/user guidance and across plans. A new plan alone cannot reset

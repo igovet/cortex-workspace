@@ -1,13 +1,13 @@
 //! Workspace service owner for storage maintenance. It never starts or resumes
 //! execution. Only runtimes already opened by a local project activation qualify.
-use crate::{Service, machine::retention, project_path};
+use crate::{machine::retention, project_path, Service};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering},
+    sync::{atomic::Ordering, Arc},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::watch, time::Instant};
@@ -149,7 +149,8 @@ fn valid_crash_name(path: &Path) -> bool {
     let Some((stamp, pid)) = stem.split_once('-') else {
         return false;
     };
-    !pid.is_empty() && stamp.len() == 19
+    !pid.is_empty()
+        && stamp.len() == 19
         && pid.bytes().all(|b| b.is_ascii_digit())
         && stamp.bytes().all(|b| b.is_ascii_digit())
 }
@@ -157,8 +158,14 @@ fn valid_crash_name(path: &Path) -> bool {
 fn newest_mtime(path: &Path) -> Option<SystemTime> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.is_dir() {
-        let observed = fs::symlink_metadata(path.join("observations.jsonl")).ok()?.modified().ok()?;
-        let stderr = fs::symlink_metadata(path.join("stderr.log")).ok()?.modified().ok()?;
+        let observed = fs::symlink_metadata(path.join("observations.jsonl"))
+            .ok()?
+            .modified()
+            .ok()?;
+        let stderr = fs::symlink_metadata(path.join("stderr.log"))
+            .ok()?
+            .modified()
+            .ok()?;
         Some(observed.max(stderr))
     } else {
         Some(meta.modified().ok()?)
@@ -372,10 +379,10 @@ mod diagnostic_tests {
 mod tests {
     use super::*;
     use crate::{Config, LaunchSpec};
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
     use std::{
         fs,
-        future::{Future, poll_fn},
+        future::{poll_fn, Future},
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
         pin::pin,
@@ -712,7 +719,8 @@ impl Service {
                 retention::scheduled_attachments(&self.config.state_dir, at);
                 if Instant::now() >= next_diagnostics {
                     let state = self.config.state_dir.clone();
-                    let _ = tokio::task::spawn_blocking(move || retain_diagnostics(&state, at)).await;
+                    let _ =
+                        tokio::task::spawn_blocking(move || retain_diagnostics(&state, at)).await;
                     next_diagnostics = Instant::now() + Duration::from_secs(3600);
                 }
             }

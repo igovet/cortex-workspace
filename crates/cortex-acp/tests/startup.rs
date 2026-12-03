@@ -103,7 +103,10 @@ fn defaults_are_private_absent_only_and_stable_on_restart() {
     let profile: Value = serde_json::from_slice(&fs::read(&profile_path).unwrap()).unwrap();
     assert_eq!(profile["active"], "default");
     assert_eq!(profile["applied"]["profile"], "default");
-    assert_eq!(profile["profiles"]["default"]["settings"]["routing"], routing);
+    assert_eq!(
+        profile["profiles"]["default"]["settings"]["routing"],
+        routing
+    );
 
     // A missing registry must not label otherwise valid customized routing as default.
     fs::remove_file(&profile_path).unwrap();

@@ -180,16 +180,25 @@ fn automatic_member_chat_uses_the_owner_sprint_request_after_start() {
             "projectId":"p","actorId":crate::actor(),"operation":"tasks.start","target":draft,
             "expectedVersion":"1","ownerEpoch":null,"payload":{}});
         core_workspace::start_native(&store, "p", &crate::actor(), &start).unwrap();
-        store.write(|db| {
-            let task: String = db.query_row("SELECT runtime_task_id FROM workspace_executions WHERE task_id=?",
-                [&draft], |row| row.get(0))?;
-            let language = cortex_core::lifecycle::domain::task_language_tx;
-            assert_eq!(language(db, &task)?, "ru");
-            cortex_core::lifecycle::event_tx(db, &task, "NATIVE_TASK_SETTINGS",
-                json!({"settings":{"language":"en"}}))?;
-            assert_eq!(language(db, &task)?, "en");
-            Ok(())
-        }).unwrap();
+        store
+            .write(|db| {
+                let task: String = db.query_row(
+                    "SELECT runtime_task_id FROM workspace_executions WHERE task_id=?",
+                    [&draft],
+                    |row| row.get(0),
+                )?;
+                let language = cortex_core::lifecycle::domain::task_language_tx;
+                assert_eq!(language(db, &task)?, "ru");
+                cortex_core::lifecycle::event_tx(
+                    db,
+                    &task,
+                    "NATIVE_TASK_SETTINGS",
+                    json!({"settings":{"language":"en"}}),
+                )?;
+                assert_eq!(language(db, &task)?, "en");
+                Ok(())
+            })
+            .unwrap();
     }
 }
 
@@ -222,8 +231,10 @@ fn routed(env: &Env) -> Result<Value> {
                 "low" => ("xr_light", "light", "medium"),
                 _ => ("xr_sonnet", "standard", "high"),
             };
-            Some(json!({"routeId":route,"engine":"claude-agent-acp","model":route,
-                "tier":tier,"effort":effort,"complexity":complexity,"usedPercent":null}))
+            Some(
+                json!({"routeId":route,"engine":"claude-agent-acp","model":route,
+                "tier":tier,"effort":effort,"complexity":complexity,"usedPercent":null}),
+            )
         },
     )
 }
@@ -253,7 +264,11 @@ fn without_a_sprint_model_each_task_gets_the_route_of_its_complexity() {
         );
         let record = &saved["tasks"][id(key)]["sprintRoute"];
         assert_eq!(
-            (record["routeId"].as_str(), record["tier"].as_str(), record["effort"].as_str()),
+            (
+                record["routeId"].as_str(),
+                record["tier"].as_str(),
+                record["effort"].as_str()
+            ),
             (Some(route), Some(tier), Some(effort))
         );
         assert_eq!(record["complexity"], complexity);
@@ -281,10 +296,9 @@ fn an_owner_chosen_sprint_model_wins_over_the_automatic_route() {
 /// (the owner picked it) makes it every task's route.
 #[test]
 fn the_planning_model_is_not_a_sprint_model_unless_the_owner_picked_it() {
-    for (name, task_route, sprint_model) in [
-        ("auto", "automatic", false),
-        ("picked", "sprint", true),
-    ] {
+    for (name, task_route, sprint_model) in
+        [("auto", "automatic", false), ("picked", "sprint", true)]
+    {
         let env = env(name, 2);
         reshape(
             &env,
@@ -332,7 +346,10 @@ fn no_profile_route_leaves_the_task_on_the_default_coordinator() {
     let store = Store::open(context::key(&env.root).unwrap(), OpenMode::LiveReadOnly).unwrap();
     for (task, _, options) in env.drafts() {
         assert!(options.get("settings").is_none());
-        assert_eq!(options["sprintMemberDefaults"], json!({"mode":"auto","language":"en"}));
+        assert_eq!(
+            options["sprintMemberDefaults"],
+            json!({"mode":"auto","language":"en"})
+        );
         assert_eq!(
             core_workspace::draft_settings(&store, "p", &crate::actor(), &task).unwrap(),
             Some(json!({"mode":"auto","language":"en"})),
@@ -343,7 +360,11 @@ fn no_profile_route_leaves_the_task_on_the_default_coordinator() {
 #[test]
 fn an_unknown_complexity_refuses_the_plan() {
     let env = env("badcomplexity", 2);
-    reshape(&env, json!({"model":"","mode":"auto","language":"en"}), &[Some("huge")]);
+    reshape(
+        &env,
+        json!({"model":"","mode":"auto","language":"en"}),
+        &[Some("huge")],
+    );
     let before = env.bytes();
     assert_eq!(routed(&env).unwrap_err().code, "invalid_plan");
     untouched(&env, &before);
@@ -402,11 +423,15 @@ fn an_existing_same_project_draft_cannot_supply_a_plan_item() {
     }).unwrap();
     assert_eq!(env.run(1).unwrap_err().code, "payload_conflict");
     assert_eq!(env.bytes(), before);
-    let rows = store.read(|db| {
-        let mut query = db.prepare("SELECT task_id,description FROM workspace_tasks")?;
-        let rows = query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }).unwrap();
+    let rows = store
+        .read(|db| {
+            let mut query = db.prepare("SELECT task_id,description FROM workspace_tasks")?;
+            let rows = query.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap();
     assert_eq!(rows, [(id, "Other work".into())]);
 }
 
@@ -432,7 +457,10 @@ fn creating_again_returns_the_same_tasks_and_never_a_second_set() {
     assert_eq!(env.run(2).unwrap_err().code, "sprint_started");
     assert_eq!(env.drafts().len(), 12);
     let mut product = env.saved();
-    product["sprints"][0]["taskIds"].as_array_mut().unwrap().push(json!("later-draft"));
+    product["sprints"][0]["taskIds"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("later-draft"));
     settings::write_json(&product_path(&env.state, "p").unwrap(), &product).unwrap();
     assert_eq!(env.run(1).unwrap()["taskIds"], first["taskIds"]);
 }
@@ -463,7 +491,10 @@ fn materialization_crash_child() {
         return;
     };
     let base = PathBuf::from(base);
-    let checkpoint = std::env::var("CORTEX_TEST_MATERIALIZE_CRASH_CHECKPOINT").unwrap().parse().unwrap();
+    let checkpoint = std::env::var("CORTEX_TEST_MATERIALIZE_CRASH_CHECKPOINT")
+        .unwrap()
+        .parse()
+        .unwrap();
     FAIL.with(|fail| fail.set(checkpoint));
     let result = materialize(
         &base.join("repo"),
@@ -480,9 +511,15 @@ fn materialization_recovers_process_exit_on_either_side_of_commit() {
         let env = env("crash", 2);
         let before = env.saved();
         let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "machine::sprint_materialize::tests::materialization_crash_child"])
+            .args([
+                "--exact",
+                "machine::sprint_materialize::tests::materialization_crash_child",
+            ])
             .env("CORTEX_TEST_MATERIALIZE_CRASH_DIR", &env.base)
-            .env("CORTEX_TEST_MATERIALIZE_CRASH_CHECKPOINT", checkpoint.to_string())
+            .env(
+                "CORTEX_TEST_MATERIALIZE_CRASH_CHECKPOINT",
+                checkpoint.to_string(),
+            )
             .output()
             .unwrap();
         assert_eq!(child.status.code(), Some(80 + checkpoint), "{:?}", child);
@@ -497,7 +534,10 @@ fn materialization_recovers_process_exit_on_either_side_of_commit() {
         let retried = env.run(1).unwrap();
         assert_eq!(retried["created"], if committed { 0 } else { 2 });
         assert_eq!(retried["taskIds"], json!(ids));
-        assert_eq!(env.drafts().into_iter().map(|d| d.0).collect::<Vec<_>>(), ids);
+        assert_eq!(
+            env.drafts().into_iter().map(|d| d.0).collect::<Vec<_>>(),
+            ids
+        );
     }
 }
 
@@ -540,7 +580,10 @@ fn an_ambiguous_or_foreign_sprint_binding_cannot_publish_drafts() {
     settings::write_json(&path, &foreign).unwrap();
     assert_eq!(env.run(1).unwrap_err().code, "sprint_membership_invalid");
     let mut duplicate = saved.clone();
-    duplicate["sprints"].as_array_mut().unwrap().push(saved["sprints"][0].clone());
+    duplicate["sprints"]
+        .as_array_mut()
+        .unwrap()
+        .push(saved["sprints"][0].clone());
     settings::write_json(&path, &duplicate).unwrap();
     assert_eq!(env.run(1).unwrap_err().code, "sprint_membership_invalid");
     assert!(env.drafts().is_empty());
@@ -649,8 +692,11 @@ fn graph(env: &Env) -> Value {
 }
 
 fn edge(env: &Env, revision: &Value, task: &str, dep: &str, present: bool) -> Result<Value> {
-    live(env, json!({"action":"set_dependency","sprintId":"sp","expectedGraphRevision":revision,
-        "dependentTaskId":task,"predecessorTaskId":dep,"present":present}))
+    live(
+        env,
+        json!({"action":"set_dependency","sprintId":"sp","expectedGraphRevision":revision,
+        "dependentTaskId":task,"predecessorTaskId":dep,"present":present}),
+    )
 }
 
 #[tokio::test]
@@ -660,10 +706,13 @@ async fn sprint_live_graph_keeps_the_approved_plan_when_ten_later_drafts_are_lin
     let approved = env.saved()["sprints"][0].clone();
     let store = Store::open(context::key(&env.root).unwrap(), OpenMode::RuntimeValidate).unwrap();
     let config = crate::Config {
-        runtime_dir: env.base.join("runtime"), state_dir: env.state.clone(),
-        allowed_root: env.base.clone(), launch: crate::LaunchSpec::bare(),
+        runtime_dir: env.base.join("runtime"),
+        state_dir: env.state.clone(),
+        allowed_root: env.base.clone(),
+        launch: crate::LaunchSpec::bare(),
         request_timeout: std::time::Duration::from_secs(5),
-        shutdown_timeout: std::time::Duration::from_millis(100), event_capacity: 4,
+        shutdown_timeout: std::time::Duration::from_millis(100),
+        event_capacity: 4,
     };
     let mut git = super::super::git::Git::for_service(&config);
     let mut added = Vec::new();
@@ -671,10 +720,20 @@ async fn sprint_live_graph_keeps_the_approved_plan_when_ten_later_drafts_are_lin
         let request = json!({"protocol":{"major":1,"minor":8},"requestId":format!("later-{i}"),
             "projectId":"p","actorId":crate::actor(),"operation":"tasks.create","target":"p",
             "expectedVersion":"0","ownerEpoch":null,"payload":{"description":"Later draft","checkout":{"kind":"worktree"}}});
-        let draft = core_workspace::create_draft(&store, "p", &crate::actor(), &request).unwrap().receipt;
+        let draft = core_workspace::create_draft(&store, "p", &crate::actor(), &request)
+            .unwrap()
+            .receipt;
         let id = draft["target"].as_str().unwrap().to_owned();
-        super::super::task_actions::run(&env.root, "p", &env.state, &json!({"action":"sprint",
-            "sprintId":"sp","taskId":id,"dependencies":[]}), &mut git).await.unwrap();
+        super::super::task_actions::run(
+            &env.root,
+            "p",
+            &env.state,
+            &json!({"action":"sprint",
+            "sprintId":"sp","taskId":id,"dependencies":[]}),
+            &mut git,
+        )
+        .await
+        .unwrap();
         added.push(id);
     }
     let first = graph(&env);
@@ -687,18 +746,49 @@ async fn sprint_live_graph_keeps_the_approved_plan_when_ten_later_drafts_are_lin
     assert_eq!(first["priority"][11], added[9]);
 
     let rev = &first["graphRevision"];
-    assert_eq!(edge(&env, rev, &added[0], initial[1].as_str().unwrap(), true).unwrap()["changed"], true);
-    assert_eq!(edge(&env, rev, &added[1], &added[0], true).unwrap_err().code, "stale_graph_revision");
+    assert_eq!(
+        edge(&env, rev, &added[0], initial[1].as_str().unwrap(), true).unwrap()["changed"],
+        true
+    );
+    assert_eq!(
+        edge(&env, rev, &added[1], &added[0], true)
+            .unwrap_err()
+            .code,
+        "stale_graph_revision"
+    );
     let second = graph(&env);
-    assert_eq!(edge(&env, &second["graphRevision"], &added[1], &added[0], true).unwrap()["changed"], true);
+    assert_eq!(
+        edge(&env, &second["graphRevision"], &added[1], &added[0], true).unwrap()["changed"],
+        true
+    );
     let third = graph(&env);
     let rev = &third["graphRevision"];
     let bytes = env.bytes();
-    assert_eq!(edge(&env, rev, &added[1], &added[0], true).unwrap()["changed"], false);
-    assert_eq!(edge(&env, rev, &added[0], &added[1], true).unwrap_err().code, "dependency_cycle");
-    assert_eq!(edge(&env, rev, &added[0], &added[0], true).unwrap_err().code, "dependency_self");
-    assert_eq!(edge(&env, rev, &added[0], "absent", true).unwrap_err().code, "dependency_missing");
-    assert_eq!(env.bytes(), bytes, "no-op and refusals do not rewrite the product");
+    assert_eq!(
+        edge(&env, rev, &added[1], &added[0], true).unwrap()["changed"],
+        false
+    );
+    assert_eq!(
+        edge(&env, rev, &added[0], &added[1], true)
+            .unwrap_err()
+            .code,
+        "dependency_cycle"
+    );
+    assert_eq!(
+        edge(&env, rev, &added[0], &added[0], true)
+            .unwrap_err()
+            .code,
+        "dependency_self"
+    );
+    assert_eq!(
+        edge(&env, rev, &added[0], "absent", true).unwrap_err().code,
+        "dependency_missing"
+    );
+    assert_eq!(
+        env.bytes(),
+        bytes,
+        "no-op and refusals do not rewrite the product"
+    );
     assert_eq!(third["members"][2]["dependencies"], json!([initial[1]]));
     assert_eq!(third["members"][3]["dependencies"], json!([added[0]]));
     let saved = env.saved();
@@ -720,25 +810,45 @@ fn sprint_live_graph_reports_missing_and_accepts_only_confirmed_predecessors() {
     settings::write_json(&path, &saved).unwrap();
     let view = graph(&env);
     let rev = &view["graphRevision"];
-    assert_eq!(edge(&env, rev, &ids[2], "foreign", true).unwrap_err().code, "dependency_cross_sprint");
-    assert_eq!(edge(&env, rev, &ids[2], &ids[0], true).unwrap_err().code, "predecessor_unavailable");
+    assert_eq!(
+        edge(&env, rev, &ids[2], "foreign", true).unwrap_err().code,
+        "dependency_cross_sprint"
+    );
+    assert_eq!(
+        edge(&env, rev, &ids[2], &ids[0], true).unwrap_err().code,
+        "predecessor_unavailable"
+    );
     // A legacy duplicate stays readable; removing that link removes every copy.
     saved["tasks"][&ids[1]]["dependencies"] = json!([ids[0], ids[0]]);
     settings::write_json(&path, &saved).unwrap();
     let view = graph(&env);
     assert_eq!(view["members"][1]["dependencies"], json!([ids[0], ids[0]]));
-    assert_eq!(edge(&env, &view["graphRevision"], &ids[2], &ids[1], false).unwrap_err().code, "dependency_duplicate");
-    assert_eq!(edge(&env, &view["graphRevision"], &ids[1], &ids[0], false).unwrap()["changed"], true);
+    assert_eq!(
+        edge(&env, &view["graphRevision"], &ids[2], &ids[1], false)
+            .unwrap_err()
+            .code,
+        "dependency_duplicate"
+    );
+    assert_eq!(
+        edge(&env, &view["graphRevision"], &ids[1], &ids[0], false).unwrap()["changed"],
+        true
+    );
     let mut saved = env.saved();
     saved["tasks"][&ids[0]]["closedAs"] = json!("as_is");
     saved["tasks"][&ids[0]]["archive"] = json!({"previousStatus":"done"});
     settings::write_json(&path, &saved).unwrap();
     let view = graph(&env);
     assert_eq!(view["members"][0]["canBePredecessor"], true);
-    assert_eq!(edge(&env, &view["graphRevision"], &ids[2], &ids[0], true).unwrap()["changed"], true);
+    assert_eq!(
+        edge(&env, &view["graphRevision"], &ids[2], &ids[0], true).unwrap()["changed"],
+        true
+    );
 
     let mut saved = env.saved();
-    saved["sprints"][0]["taskIds"].as_array_mut().unwrap().push(json!("missing"));
+    saved["sprints"][0]["taskIds"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("missing"));
     settings::write_json(&path, &saved).unwrap();
     let view = graph(&env);
     assert_eq!(view["complete"], false);
@@ -748,7 +858,12 @@ fn sprint_live_graph_reports_missing_and_accepts_only_confirmed_predecessors() {
     // Even a valid revision cannot edit an archived sprint.
     saved["sprints"][0]["archivedAt"] = json!(1);
     settings::write_json(&path, &saved).unwrap();
-    assert_eq!(edge(&env, &graph(&env)["graphRevision"], &ids[2], &ids[1], false).unwrap_err().code, "sprint_read_only");
+    assert_eq!(
+        edge(&env, &graph(&env)["graphRevision"], &ids[2], &ids[1], false)
+            .unwrap_err()
+            .code,
+        "sprint_read_only"
+    );
 }
 
 #[test]
@@ -766,24 +881,56 @@ fn sprint_live_order_uses_the_claim_sequence_and_labels_unknown_start_order() {
         let request = json!({"protocol":{"major":1,"minor":8},"operation":"tasks.start",
             "requestId":format!("manual-{i}"),"projectId":"p","actorId":crate::actor(),
             "target":ids[i],"expectedVersion":"1","ownerEpoch":null,"payload":{}});
-        let result = core_workspace::start_native_input_with_policy(&store, "p", &crate::actor(), &request,
-            None, None, None).unwrap();
+        let result = core_workspace::start_native_input_with_policy(
+            &store,
+            "p",
+            &crate::actor(),
+            &request,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(result["fresh"], true);
         runtimes.push(result["task"].as_str().unwrap().to_owned());
     }
-    store.write(|db| {
-        // Model an older execution without retained native claim-order evidence.
-        db.execute("DELETE FROM runtime_events WHERE task_id=? AND type='NATIVE_START_ADMITTED'", [&runtimes[0]])?;
-        Ok(())
-    }).unwrap();
+    store
+        .write(|db| {
+            // Model an older execution without retained native claim-order evidence.
+            db.execute(
+                "DELETE FROM runtime_events WHERE task_id=? AND type='NATIVE_START_ADMITTED'",
+                [&runtimes[0]],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let view = graph(&env);
     let working = view["order"]["working"].as_array().unwrap();
-    assert_eq!(working.iter().map(|w| w["taskId"].as_str().unwrap()).collect::<Vec<_>>(),
-        vec![ids[1].as_str(), ids[0].as_str(), ids[2].as_str()]);
-    assert!(working[0]["startOrder"].as_str().unwrap().parse::<i64>().unwrap()
-        < working[1]["startOrder"].as_str().unwrap().parse::<i64>().unwrap());
+    assert_eq!(
+        working
+            .iter()
+            .map(|w| w["taskId"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![ids[1].as_str(), ids[0].as_str(), ids[2].as_str()]
+    );
+    assert!(
+        working[0]["startOrder"]
+            .as_str()
+            .unwrap()
+            .parse::<i64>()
+            .unwrap()
+            < working[1]["startOrder"]
+                .as_str()
+                .unwrap()
+                .parse::<i64>()
+                .unwrap()
+    );
     assert!(working[2]["startOrder"].is_null());
-    assert!(view["order"]["notStarted"].as_array().unwrap().iter().all(|r| r["next"] == false));
+    assert!(view["order"]["notStarted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["next"] == false));
 
     let mut saved = env.saved();
     saved["sprints"][0]["runMode"] = json!("hybrid");
@@ -793,7 +940,10 @@ fn sprint_live_order_uses_the_claim_sequence_and_labels_unknown_start_order() {
     let paused = graph(&env);
     assert_eq!(paused["order"]["notStarted"][0]["reason"], "queue_paused");
     assert!(paused["order"]["notStarted"][0]["rank"].is_null());
-    assert_eq!(edge(&env, &paused["graphRevision"], &ids[3], &ids[2], false).unwrap()["changed"], true);
+    assert_eq!(
+        edge(&env, &paused["graphRevision"], &ids[3], &ids[2], false).unwrap()["changed"],
+        true
+    );
     let after = graph(&env);
     assert_eq!(after["order"]["queueState"], "paused");
     assert_eq!(after["order"]["notStarted"][0]["next"], false);
@@ -812,7 +962,12 @@ fn sprint_live_graph_failed_atomic_save_leaves_the_previous_graph() {
     settings::write_json(&path, &saved).unwrap();
     let view = graph(&env);
     let before = env.bytes();
-    assert_eq!(edge(&env, &view["graphRevision"], &ids[1], &ids[0], true).unwrap_err().code, "graph_save_unconfirmed");
+    assert_eq!(
+        edge(&env, &view["graphRevision"], &ids[1], &ids[0], true)
+            .unwrap_err()
+            .code,
+        "graph_save_unconfirmed"
+    );
     assert_eq!(env.bytes(), before);
     assert_eq!(graph(&env), view);
 }
@@ -825,7 +980,10 @@ fn b64(bytes: &[u8]) -> String {
 /// The description's own file (a document) and a planning-chat message's file (an
 /// image) both become attachments of every created task.
 fn with_files(env: &Env) -> Vec<Value> {
-    let png: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, b'I', b'H', b'D', b'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89];
+    let png: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, b'I', b'H', b'D', b'R', 0,
+        0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89,
+    ];
     let files = vec![
         json!({"name":"Site Fixes v1.md","mimeType":"text/markdown","data":b64(b"# Fixes\n")}),
         json!({"name":"shot.png","mimeType":"image/png","data":b64(png)}),
@@ -855,7 +1013,11 @@ fn a_draft_created_without_the_files_gets_them_and_a_running_task_is_told_once()
     let files = with_files(&env);
     let store = Store::open(context::key(&env.root).unwrap(), OpenMode::Initialize).unwrap();
     let ids: Vec<String> = env.saved()["sprints"][0]["taskIds"]
-        .as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect();
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
     // The second task runs: bound to an execution whose runtime task is working.
     let running = ids[1].clone();
     store.write(move |db| {
@@ -866,10 +1028,16 @@ fn a_draft_created_without_the_files_gets_them_and_a_running_task_is_told_once()
     let mut product = env.saved();
     super::super::sprint_files::backfill(&store, &env.state, "p", &mut product, "sp").unwrap();
     let drafts = env.drafts();
-    assert_eq!(drafts.iter().find(|d| d.0 == ids[0]).unwrap().2["attachments"], json!(files));
+    assert_eq!(
+        drafts.iter().find(|d| d.0 == ids[0]).unwrap().2["attachments"],
+        json!(files)
+    );
     // Repeating adds nothing.
     super::super::sprint_files::backfill(&store, &env.state, "p", &mut product, "sp").unwrap();
-    assert_eq!(env.drafts().iter().find(|d| d.0 == ids[0]).unwrap().2["attachments"], json!(files));
+    assert_eq!(
+        env.drafts().iter().find(|d| d.0 == ids[0]).unwrap().2["attachments"],
+        json!(files)
+    );
 }
 
 #[test]
@@ -885,7 +1053,11 @@ fn a_shared_worktree_sprint_marks_every_member_with_its_sprint_and_a_per_task_on
         for (task, _, options) in &drafts {
             assert_eq!(options["checkout"], json!({"kind":"worktree"}), "{task}");
             if shared {
-                assert_eq!(options["sprintWorktree"], json!({"sprintId":"sp","title":"Sprint"}), "{task}");
+                assert_eq!(
+                    options["sprintWorktree"],
+                    json!({"sprintId":"sp","title":"Sprint"}),
+                    "{task}"
+                );
             } else {
                 assert!(options.get("sprintWorktree").is_none(), "{task}");
             }
@@ -900,13 +1072,17 @@ fn task_rename_publication_keeps_commit_and_rolls_back_failed_write() {
     committed["tasks"]["wt"]["title"] = json!("After");
     committed["tasks"]["wt"]["titleState"] = json!("user");
     let fingerprint = super::stage_task_rename(
-        &mut committed, "/fixture", "wt", "rename-commit",
+        &mut committed,
+        "/fixture",
+        "wt",
+        "rename-commit",
         json!({"title":"Before","titleState":"generated"}),
     );
     super::resolve_publication_with(&mut committed, |marker| {
         assert_eq!(marker["taskId"], "wt");
         Ok(Some(fingerprint))
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(committed["tasks"]["wt"]["title"], "After");
     assert_eq!(committed["tasks"]["wt"]["titleState"], "user");
     assert!(committed.get("sprintMaterializeInFlight").is_none());
@@ -915,7 +1091,10 @@ fn task_rename_publication_keeps_commit_and_rolls_back_failed_write() {
     failed["tasks"]["wt"]["title"] = json!("After");
     failed["tasks"]["wt"]["titleState"] = json!("user");
     super::stage_task_rename(
-        &mut failed, "/fixture", "wt", "rename-failed",
+        &mut failed,
+        "/fixture",
+        "wt",
+        "rename-failed",
         json!({"title":"Before","titleState":"generated"}),
     );
     super::resolve_publication_with(&mut failed, |_| Ok(None)).unwrap();

@@ -53,6 +53,13 @@ export function Diff(props: { file: FileDiff; layout: "unified" | "split"; hideS
   // The new comment being written, by line: a line rebuilt when a background read changes this file keeps its words.
   const drafts = new Map<number, string>();
   const hunks = createMemo(() => props.hideSpace ? props.file.hunks.map(withoutSpace) : props.file.hunks);
+  const digits = createMemo(() => {
+    let last = 0;
+    for (const hunk of hunks()) {
+      for (const line of hunk.lines) last = Math.max(last, line.old ?? 0, line.new ?? 0);
+    }
+    return String(last).length;
+  });
   const at = (line: number) => (props.comments ?? []).filter(c => c.line === line);
   const head = (h: DiffHunk, i: number) => <div class="dl hunk"><span>{h.header}</span>
     <Show when={props.actions}>{a => <span class="hact">
@@ -76,7 +83,7 @@ export function Diff(props: { file: FileDiff; layout: "unified" | "split"; hideS
           }}</For>
         </>}</For></div>}</For>
       </div>}>
-        <div class="code"><For each={hunks()}>{(h, i) => <>
+        <div class="code" style={{ "--diff-digits": digits() }}><For each={hunks()}>{(h, i) => <>
           {head(h, i())}
           <For each={h.lines}>{l => <>
             <div class={`dl${l.kind === "ctx" ? "" : ` ${l.kind}`}`}><span class="n">{l.old}</span><span class="n">{l.new}</span>

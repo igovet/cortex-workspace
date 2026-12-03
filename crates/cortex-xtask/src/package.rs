@@ -280,7 +280,8 @@ pub fn validate(root: &Path) -> Res<String> {
         .filter_map(|p| p.get("name").and_then(Value::as_str))
         .collect();
     let canonical: BTreeSet<_> = crate::profiles::BASE_ROLES.iter().copied().collect();
-    if profile_list.len() != canonical.len() || skill_count != canonical.len() || names != canonical {
+    if profile_list.len() != canonical.len() || skill_count != canonical.len() || names != canonical
+    {
         return Err("expected the five canonical worker profiles".into());
     }
     for profile in profile_list {

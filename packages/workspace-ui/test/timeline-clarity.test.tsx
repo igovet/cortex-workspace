@@ -6,7 +6,7 @@ import { Workspace } from "../src";
 import { ResultText, resultPreview } from "../src/result-text";
 import { WorkingIndicator } from "../src/worker";
 import { firstWindowEntries } from "../src/first-view";
-import { flush, projection, scriptedPort, withTask } from "./support";
+import { addPlanningSprint, flush, projection, scriptedPort, withTask } from "./support";
 let dispose: (() => void) | undefined;
 afterEach(() => { dispose?.(); document.body.innerHTML = ""; localStorage.clear(); });
 const settle = async () => { for (let i=0;i<8;i++) await flush(); };
@@ -52,11 +52,12 @@ it("opens worker rows directly in the full stream and hides result bookkeeping",
   state.sessions=[session];
   const port = await mount(`/m/${LOCAL_MACHINE_ID}/t/t`,state);
   expect(document.querySelector(".ws-working")).not.toBeNull();
-  // The team stands in the bar pinned above the composer; its rows are in the menu it opens, never in the feed.
+  // The team stands above the composer and opens Work details beside the feed.
   const team=document.querySelector<HTMLButtonElement>(".dock .ws-team-all")!;
   expect(team.textContent).toMatch(/^Workers:/);
   expect(document.querySelector(".timeline .wrow")).toBeNull();
-  (document.getElementById(team.getAttribute("popovertarget")!)!.querySelector(".wrow") as HTMLButtonElement).click(); await settle();
+  team.click(); await settle();
+  document.querySelector<HTMLAnchorElement>(".work-dock-worker")!.click(); await settle();
   expect(document.querySelector(".livepane .stream")).not.toBeNull();
   expect(document.querySelector(".detail")).toBeNull();
   expect(document.body.textContent).not.toMatch(/Full view|Submit result|mcp__cortex__/);
@@ -65,13 +66,13 @@ it("opens worker rows directly in the full stream and hides result bookkeeping",
   expect(fold.textContent).toContain("Edited 1 file");
   fold.click(); await settle();
   (document.querySelector(".livepane .step-row") as HTMLButtonElement).click(); await settle();
-  expect(document.querySelector(".ws-step-path")?.textContent).toBe("index.html");
-  (document.querySelector(".ws-step-path") as HTMLButtonElement).click(); await settle();
-  expect(document.querySelector(".ws-step-detail [role=alert]")?.textContent).toContain("Checkout is unavailable");
+  expect(document.querySelector(".livepane .ws-out.diff")?.textContent).toContain("+b");
+  expect(location.pathname).toContain("/workers/w");
   state.repos=[{projectId:"p",remote:"",tree:["index.html"],sources:{},commits:[],branches:[],fetchedAt:null,checkouts:[{id:"main",projectId:"p",kind:"main",path:"/fixture",branch:"main",files:[],sources:{},taskId:null,label:null,base:"main",ahead:0,behind:0,behindOf:{},draft:"",updateConflict:null}]}];
   port.port.readFile=async()=>({text:"<h1>Local coffee</h1>",revision:"fixture"});
   port.emit(projection("2", structuredClone(state))); await settle();
-  (document.querySelector(".ws-step-path") as HTMLButtonElement).click(); await settle();
+  document.querySelector(".livepane .step-row")!.dispatchEvent(new KeyboardEvent("keydown", {key:"F10", shiftKey:true, bubbles:true, cancelable:true})); await settle();
+  [...document.querySelectorAll<HTMLButtonElement>(".ws-path-actions button")].find(b => b.textContent === "Open in Code")!.click(); await settle();
   expect(location.search).toContain("file=index.html");
   expect(document.querySelector(".livepane")).toBeNull();
   expect(document.querySelector('[role=tab][aria-label="index.html"]')).not.toBeNull();
@@ -119,8 +120,9 @@ it("keeps finished worker previews and note bodies readable", async () => {
     activity:[{ sequence:1,kind:"note",text:"[final response] Readable" + String.fromCharCode(92) + "_note.",at:null }] } satisfies Worker];
   Object.assign(state.workers[0], { result:{summary:"Readable" + String.fromCharCode(92) + "_summary.",checks:[],reportId:null} });
   await mount(`/m/${LOCAL_MACHINE_ID}/t/t/workers/w`,state);
-  expect(document.querySelector(".wcard[aria-selected=true] .l2")?.textContent).toBe("Readable_summary.");
   expect(document.querySelector(".ev-note")?.textContent).toBe("Readable_note.");
+  document.querySelector<HTMLButtonElement>(".dock-worker-back")!.click(); await settle();
+  expect(document.querySelector(".wcard[aria-selected=true] .l2")?.textContent).toBe("Readable_summary.");
   const slash = String.fromCharCode(92), tick = String.fromCharCode(96);
   const code = tick + "C:" + slash + "work" + slash + "_file" + tick;
   expect(resultPreview("File" + slash + "_name and " + code)).toBe("File_name and " + code);
@@ -264,7 +266,8 @@ it("retries a failed earlier read, and coming back to the worker keeps its rows 
   });
   const stream = () => document.querySelector<HTMLElement>(".livepane .stream")!;
   const pick = async (id: string) => {
-    document.querySelector<HTMLButtonElement>(`.ws-worker-pop [data-worker="${id}"]`)!.click();
+    document.querySelector<HTMLButtonElement>(".dock-worker-back")!.click(); await settle();
+    document.querySelector<HTMLAnchorElement>(`.dock-worker-directory [data-worker="${id}"]`)!.click();
     await settle();
   };
   const original = stream();
@@ -314,7 +317,8 @@ it("drops an earlier read still under way when the reader leaves the worker, and
   });
   const stream = () => document.querySelector<HTMLElement>(".livepane .stream")!;
   const pick = async (id: string) => {
-    document.querySelector<HTMLButtonElement>(`.ws-worker-pop [data-worker="${id}"]`)!.click();
+    document.querySelector<HTMLButtonElement>(".dock-worker-back")!.click(); await settle();
+    document.querySelector<HTMLAnchorElement>(`.dock-worker-directory [data-worker="${id}"]`)!.click();
     await settle();
   };
   stream().querySelector<HTMLButtonElement>(".ws-earlier button")!.click(); await settle();
@@ -336,8 +340,8 @@ it("opens the worker result on a card with its report, without a disclosure tria
   await mount(`/m/${LOCAL_MACHINE_ID}/t/t/workers/w`,state);
   const card=document.querySelector(".ws-worker-result")!;
   expect(card.tagName).toBe("DIV");
-  expect(card.querySelector(".rcard-h")?.textContent).toContain("Worker result");
-  expect(card.querySelector(".rcard-h .btn")?.textContent).toBe("Open report");
+  expect(card.querySelector(".rcard-h")?.textContent).toContain("Reported failure");
+  expect(card.querySelector(".worker-outcome-report button")?.textContent).toBe("Open report");
   expect(card.querySelector(".i-x-circle")).not.toBeNull();
 });
 
@@ -348,7 +352,7 @@ it("shows a reported failure with its summary, report and checks, and a one-line
   await mount(`/m/${LOCAL_MACHINE_ID}/t/t/workers/w`,state);
   const card=document.querySelector(".ws-worker-result")!;
   expect(card.querySelector(".rcard-h")?.textContent).toContain("Reported failure");
-  expect(card.querySelector(".rcard-h .btn")?.textContent).toBe("Open report");
+  expect(card.querySelector(".worker-outcome-report button")?.textContent).toBe("Open report");
   expect(card.querySelector(".rcard-b")?.textContent).toContain("The documentation update remains incomplete.");
   expect(card.textContent).toContain("docs check");
   expect(card.textContent).not.toContain("reported no result");
@@ -371,21 +375,25 @@ it("shows the recorded model and effort wherever an agent is named, and omits th
   await mount(`/m/${LOCAL_MACHINE_ID}/t/t/workers/w`,state,p=>{p.port.readWorkerActivity=async()=>({activity:[],activityCursor:null,messages:[]});});
   document.querySelector<HTMLButtonElement>(".livepane .ws-head-toggle")!.click(); await settle();
   expect(document.querySelector(".d-grid")?.textContent).toMatch(/Model.*opus.5\.5.*high/i);
+  document.querySelector<HTMLButtonElement>(".dock-worker-back")!.click(); await settle();
   const worker=[...document.querySelectorAll<HTMLElement>(".wcard")].find(c=>/frontend.dev/i.test(c.textContent ?? ""))!;
   expect(worker.querySelector(".l3")?.textContent).toMatch(/opus.5\.5/i);
   expect([...document.querySelectorAll<HTMLElement>(".wcard")].find(c=>/reviewer/i.test(c.textContent ?? ""))!.querySelector(".l3")?.textContent).not.toMatch(/opus/i);
-  expect(document.querySelector('.wcard[href$="/workers/cortex"] .l3')?.textContent ?? "").toMatch(/gpt-6-luna|luna/i);
+  expect(document.querySelector('.dock-worker-directory [data-worker="cortex"]')).toBeNull();
   dispose?.(); document.body.innerHTML="";
   await mount(`/m/${LOCAL_MACHINE_ID}/t/t`,state);
-  expect([...document.querySelectorAll(".ws-team-pop .wrow .route")].map(e=>e.textContent).join(" ")).toMatch(/opus.5\.5/i);
+  document.querySelector<HTMLButtonElement>(".ws-team-all")!.click(); await settle();
+  document.querySelector<HTMLButtonElement>(".work-dock-roster-open")!.click(); await settle();
+  const roster = document.querySelector(".dock-worker-directory")!;
+  expect(roster.querySelector('.wcard[href$="/workers/w"] .l3')?.textContent).toMatch(/opus.5\.5/i);
 });
 
 it("shows the coordinator's recorded feed instead of an empty note",async()=>{
-  const state=withTask(emptyWorkspace(),"Coordinator");
+  const state=withTask(emptyWorkspace(),"Coordinator"); addPlanningSprint(state);
   state.tasks[0].status="working"; state.tasks[0].process="live"; state.tasks[0].coordinatorRoute={model:"gpt-6-luna",effort:"high"};
   let page={activity:[{sequence:1,kind:"note",text:"Planning the work.",at:null},{sequence:2,kind:"tool",text:"mcp__cortex__project_read",at:null},{sequence:9,kind:"tool",text:"mcp__cortex__plan_submit",at:null}],activityCursor:null,messages:[]} as Awaited<ReturnType<NonNullable<ReturnType<typeof scriptedPort>["port"]["readWorkerActivity"]>>>;
   const ids:string[]=[];
-  const p=await mount(`/m/${LOCAL_MACHINE_ID}/t/t/workers/cortex`,structuredClone(state),x=>{x.port.readWorkerActivity=async(taskId,id)=>{ids.push(`${taskId}:${id}`);return page;};});
+  const p=await mount(`/m/${LOCAL_MACHINE_ID}/p/p/s/sp/workers/cortex`,structuredClone(state),x=>{x.port.readWorkerActivity=async(taskId,id)=>{ids.push(`${taskId}:${id}`);return page;};});
   await settle();
   expect(ids).toContain("t:coordinator:t");
   const pane=document.querySelector(".livepane")!;
@@ -405,11 +413,11 @@ it("shows the coordinator's recorded feed instead of an empty note",async()=>{
 });
 
 it("reads the coordinator's streamed pieces as one message, not one paragraph per piece",async()=>{
-  const state=withTask(emptyWorkspace(),"Coordinator");
+  const state=withTask(emptyWorkspace(),"Coordinator"); addPlanningSprint(state);
   state.tasks[0].status="working"; state.tasks[0].process="live";
   const note=(sequence:number,text:string)=>({sequence,kind:"note" as const,text,at:null});
   const page={activity:[note(1,"Начинаю "),note(2,"делать поля "),note(3,"ввода."),{sequence:4,kind:"tool" as const,text:"mcp__cortex__plan_submit",at:null}/* hidden plumbing still ends a message */,note(5,"Изменения "),note(6,"готовы.")],activityCursor:null,messages:[]} as Awaited<ReturnType<NonNullable<ReturnType<typeof scriptedPort>["port"]["readWorkerActivity"]>>>;
-  await mount(`/m/${LOCAL_MACHINE_ID}/t/t/workers/cortex`,structuredClone(state),x=>{x.port.readWorkerActivity=async()=>page;});
+  await mount(`/m/${LOCAL_MACHINE_ID}/p/p/s/sp/workers/cortex`,structuredClone(state),x=>{x.port.readWorkerActivity=async()=>page;});
   await settle();
   const notes=[...document.querySelectorAll(".livepane .ev-note")].map(n=>n.textContent?.trim());
   expect(notes).toEqual(["Начинаю делать поля ввода.","Изменения готовы."]);

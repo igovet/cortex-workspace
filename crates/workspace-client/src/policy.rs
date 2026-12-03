@@ -24,6 +24,13 @@ pub fn local_url(url: &str) -> bool {
             .strip_prefix("tauri://localhost/")
             .is_some_and(|tail| !tail.contains('\\'))
 }
+
+/// The desktop WebKit navigation callback also sees the sandboxed HTML preview's srcdoc frame.
+/// Only navigation may use that URL. Native bridge authorization still requires `local_url`.
+pub fn desktop_navigation_url(url: &str) -> bool {
+    url == "about:srcdoc" || local_url(url)
+}
+
 fn refused() -> String {
     "bridge_request_refused".into()
 }
@@ -67,6 +74,7 @@ const MACHINE_OPERATIONS: &[&str] = &[
     "repo.skills",
     "git",
     "command.output",
+    "edit.diff",
     "workers",
     "product.read",
     "product.board",
@@ -318,8 +326,11 @@ fn phone_machine_operation(op: &str, params: &Value) -> bool {
         // Code is read-only from the phone; every Git action is a write; the logs folder
         // exists for the desktop's own opener.
         op if op.starts_with("repo.lsp.") || op.starts_with("repo.file.lease.") => false,
-        "machine.update" => !params["patch"].as_object().is_some_and(|patch|
-            ["rustAnalyzerPath", "typescriptLanguageServerPath"].iter().any(|key| patch.contains_key(*key))),
+        "machine.update" => !params["patch"].as_object().is_some_and(|patch| {
+            ["rustAnalyzerPath", "typescriptLanguageServerPath"]
+                .iter()
+                .any(|key| patch.contains_key(*key))
+        }),
         "repo.file.save" | "git" | "logs.folder" => false,
         // A Marketplace operation is local unless explicitly classified as a catalog read.
         "config.mcp.marketplace.search" | "config.mcp.marketplace.card" => true,
@@ -349,7 +360,11 @@ pub fn phone_allows(call: &Call) -> bool {
     if !phone_method(&call.operation) {
         return false;
     }
-    if call.operation == "tasks.create" && call.message["payload"].get("projectReleaseQualification").is_some() {
+    if call.operation == "tasks.create"
+        && call.message["payload"]
+            .get("projectReleaseQualification")
+            .is_some()
+    {
         return false;
     }
     if call.operation == "machine.call" {
@@ -376,7 +391,10 @@ pub fn phone_method(operation: &str) -> bool {
         || operation.starts_with("releaseQualification.")
         || operation.starts_with("projectRelease.")
         || (operation.starts_with("native.")
-            && !matches!(operation, "native.query" | "native.board"))
+            && !matches!(
+                operation,
+                "native.query" | "native.board" | "native.board.snapshot"
+            ))
         || operation.starts_with("notifications.")
         || matches!(operation, "service.stop" | "service.subscribe.code"))
 }
@@ -391,7 +409,9 @@ pub fn notification_target(target: &Value) -> bool {
     };
     let id = |key: &str| {
         map.get(key).and_then(Value::as_str).is_some_and(|t| {
-            !t.is_empty() && t.len() <= 256 && !t.chars().any(|c| c.is_control() || c.is_whitespace())
+            !t.is_empty()
+                && t.len() <= 256
+                && !t.chars().any(|c| c.is_control() || c.is_whitespace())
         })
     };
     let fields: &[&str] = match map.get("kind").and_then(Value::as_str) {
@@ -560,15 +580,25 @@ fn authorize_body(body: Value, phone: bool) -> Result<Call, String> {
                     })
                 })
             };
-            if map
-                .keys()
-                .any(|key| !matches!(key.as_str(), "projectId" | "checkoutId" | "file" | "line"))
-                || (call.operation == "native.reveal_file"
-                    && (map.len() != 3 || !map.contains_key("checkoutId") || !map.contains_key("file")))
+            let valid_position = |value: &Value| {
+                value
+                    .as_u64()
+                    .is_some_and(|n| (1..=10_000_000).contains(&n))
+            };
+            if map.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "projectId" | "checkoutId" | "file" | "line" | "column"
+                )
+            }) || (call.operation == "native.reveal_file"
+                && (map.len() != 3 || !map.contains_key("checkoutId") || !map.contains_key("file")))
                 || !bounded("checkoutId", 256)
                 || !bounded("file", 4096)
-                || map.get("line").is_some_and(|line| {
-                    !line.as_u64().is_some_and(|n| (1..=10_000_000).contains(&n))
+                || map.get("line").is_some_and(|line| !valid_position(line))
+                || map.get("column").is_some_and(|column| {
+                    !map.contains_key("file")
+                        || !map.contains_key("line")
+                        || !valid_position(column)
                 })
             {
                 return Err(refused());
@@ -601,7 +631,9 @@ fn authorize_body(body: Value, phone: bool) -> Result<Call, String> {
         if map.len() != 1
             || id.is_empty()
             || id.len() > 96
-            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
         {
             return Err(refused());
         }
@@ -692,16 +724,26 @@ fn authorize_body(body: Value, phone: bool) -> Result<Call, String> {
         }
         "releaseQualification.log" => {
             let map = call.message.as_object().ok_or_else(refused)?;
-            if map.len() != 3 || !call.message["logId"].as_str().is_some_and(|id| {
-                id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            }) {
+            if map.len() != 3
+                || !call.message["logId"].as_str().is_some_and(|id| {
+                    id.len() == 64
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+            {
                 return Err(refused());
             }
             for key in ["projectId", "taskId"] {
-                workspace_protocol::validate("Identity", &call.message[key]).map_err(|_| refused())?;
+                workspace_protocol::validate("Identity", &call.message[key])
+                    .map_err(|_| refused())?;
             }
         }
-        "projectRelease.propose" | "projectRelease.show" | "projectRelease.approve" | "projectRelease.run" | "projectRelease.status" => project_release(&call.operation, &call.message)?,
+        "projectRelease.propose"
+        | "projectRelease.show"
+        | "projectRelease.approve"
+        | "projectRelease.run"
+        | "projectRelease.status" => project_release(&call.operation, &call.message)?,
         "projects.status" | "projects.activate" => {
             let map = call.message.as_object().ok_or_else(refused)?;
             if map.len() != 1 {
@@ -879,13 +921,20 @@ fn authorize_body(body: Value, phone: bool) -> Result<Call, String> {
                 .map_err(|_| refused())?;
         }
         "sidebar.read" | "sidebar.markSeen" => {
-            workspace_protocol::sidebar::parse(&call.operation, call.message.clone()).map_err(|_| refused())?;
+            workspace_protocol::sidebar::parse(&call.operation, call.message.clone())
+                .map_err(|_| refused())?;
         }
-        "native.query" | "native.board" => {
-            workspace_protocol::core::decode_native_query(
+        "native.query" | "native.board" | "native.board.snapshot" => {
+            let request = workspace_protocol::core::decode_native_query(
                 &serde_json::to_vec(&call.message).map_err(|_| refused())?,
             )
             .map_err(|_| refused())?;
+            if call.operation == "native.board.snapshot"
+                && !matches!(&request.body, workspace_protocol::core::CoreQuery::TasksBoard(target)
+                    if request.project_id.as_deref() == Some(target.id.as_str()))
+            {
+                return Err(refused());
+            }
         }
         "project.snapshot" | "tasks.list" | "tasks.get" | "executions.get" | "decisions.list"
         | "decisions.get" | "results.get" | "reports.read" | "history.page" | "events.page"
@@ -993,13 +1042,22 @@ mod tests {
     fn sidebar_requests_cross_both_bridges_only_in_their_closed_shape() {
         for allowed in [desktop, phone] {
             assert!(allowed("sidebar.read", json!({"projectId":"p"})));
-            assert!(allowed("sidebar.markSeen", json!({"projectId":"p", "marks":[
-                {"row":"t:task","code":"0123456789abcdef"}
-            ]})));
-            assert!(!allowed("sidebar.read", json!({"projectId":"p","checkout":"/tmp"})));
-            assert!(!allowed("sidebar.markSeen", json!({"projectId":"p","marks":[
-                {"row":"t:task","code":"task content"}
-            ]})));
+            assert!(allowed(
+                "sidebar.markSeen",
+                json!({"projectId":"p", "marks":[
+                    {"row":"t:task","code":"0123456789abcdef"}
+                ]})
+            ));
+            assert!(!allowed(
+                "sidebar.read",
+                json!({"projectId":"p","checkout":"/tmp"})
+            ));
+            assert!(!allowed(
+                "sidebar.markSeen",
+                json!({"projectId":"p","marks":[
+                    {"row":"t:task","code":"task content"}
+                ]})
+            ));
         }
     }
 
@@ -1121,6 +1179,21 @@ mod tests {
     }
 
     #[test]
+    fn editor_accepts_a_column_only_for_a_file_at_a_bounded_line() {
+        let target =
+            json!({"projectId":"p","checkoutId":"p:main","file":"a.txt","line":2,"column":3});
+        assert!(desktop("native.open_editor", target.clone()));
+        for invalid in [json!(0), json!(10_000_001), json!("3")] {
+            let mut bad = target.clone();
+            bad["column"] = invalid;
+            assert!(!desktop("native.open_editor", bad));
+        }
+        let mut bad = target;
+        bad.as_object_mut().unwrap().remove("line");
+        assert!(!desktop("native.open_editor", bad));
+    }
+
+    #[test]
     fn desktop_reveal_requires_exactly_a_project_checkout_and_file() {
         let target = json!({"projectId":"p","checkoutId":"p:main","file":"src/é #%.txt"});
         assert!(desktop("native.reveal_file", target.clone()));
@@ -1146,7 +1219,11 @@ mod tests {
     /// desktop notification call, and a target passes only in one of the closed shapes.
     #[test]
     fn a_phone_web_view_never_subscribes_and_targets_are_closed() {
-        for operation in ["notifications.subscribe", "notifications.report", "notifications.take"] {
+        for operation in [
+            "notifications.subscribe",
+            "notifications.report",
+            "notifications.take",
+        ] {
             assert!(!phone(operation, json!({})), "{operation}");
         }
         assert!(!desktop("notifications.subscribe", json!({})));
@@ -1224,7 +1301,10 @@ mod tests {
             let params = json!({"checkoutId":"p:main","file":"a.txt","leaseToken":"a".repeat(64)});
             assert!(!machine(op, params.clone()), "{op}");
             assert!(
-                desktop("machine.call", json!({"op":op,"projectId":"p","params":params})),
+                desktop(
+                    "machine.call",
+                    json!({"op":op,"projectId":"p","params":params})
+                ),
                 "{op}"
             );
         }
@@ -1368,9 +1448,19 @@ mod tests {
         }
         // The sign-in address is never asked for by a window: `open` is the desktop client's own call.
         assert!(!desktop("owner_actions.act", act("open")));
-        assert!(desktop("native.open_mcp_signin", json!({"actionId":"mcp_0123456789abcdef01234567"})));
-        assert!(!phone("native.open_mcp_signin", json!({"actionId":"mcp_0123456789abcdef01234567"})));
-        for bad in [json!({"actionId":"mcp_1","url":"https://x.test/"}), json!({"actionId":"a b"}), json!({})] {
+        assert!(desktop(
+            "native.open_mcp_signin",
+            json!({"actionId":"mcp_0123456789abcdef01234567"})
+        ));
+        assert!(!phone(
+            "native.open_mcp_signin",
+            json!({"actionId":"mcp_0123456789abcdef01234567"})
+        ));
+        for bad in [
+            json!({"actionId":"mcp_1","url":"https://x.test/"}),
+            json!({"actionId":"a b"}),
+            json!({}),
+        ] {
             assert!(!desktop("native.open_mcp_signin", bad.clone()), "{bad}");
         }
         assert!(desktop("owner_actions.act", act("terminal")));
@@ -1391,7 +1481,12 @@ fn project_release(operation: &str, params: &Value) -> Result<(), String> {
                 && params["expectedRevision"].as_str().is_some_and(|revision| {
                     revision.len() == 64 && revision.bytes().all(|b| b.is_ascii_hexdigit())
                 })
-                && map.get("acknowledgeUnmappedRules").is_none_or(Value::is_boolean) => Ok(()),
+                && map
+                    .get("acknowledgeUnmappedRules")
+                    .is_none_or(Value::is_boolean) =>
+        {
+            Ok(())
+        }
         _ => Err(refused()),
     }
 }
@@ -1400,12 +1495,21 @@ fn project_release(operation: &str, params: &Value) -> Result<(), String> {
 fn project_release_owner_operations_require_exact_desktop_requests() {
     use serde_json::json;
     for (operation, message) in [
-        ("releaseQualification.log", json!({"projectId":"p","taskId":"t","logId":"a".repeat(64)})),
+        (
+            "releaseQualification.log",
+            json!({"projectId":"p","taskId":"t","logId":"a".repeat(64)}),
+        ),
         ("projectRelease.propose", json!({"projectId":"p"})),
         ("projectRelease.show", json!({"projectId":"p"})),
-        ("projectRelease.approve", json!({"projectId":"p","expectedRevision":"c".repeat(64),"acknowledgeUnmappedRules":true})),
+        (
+            "projectRelease.approve",
+            json!({"projectId":"p","expectedRevision":"c".repeat(64),"acknowledgeUnmappedRules":true}),
+        ),
         ("projectRelease.run", json!({"projectId":"p","taskId":"t"})),
-        ("projectRelease.status", json!({"projectId":"p","taskId":"t"})),
+        (
+            "projectRelease.status",
+            json!({"projectId":"p","taskId":"t"}),
+        ),
     ] {
         let body = json!({"operation":operation,"message":message});
         assert!(authorize("main", "tauri://localhost", body.clone()).is_ok());
@@ -1413,6 +1517,11 @@ fn project_release_owner_operations_require_exact_desktop_requests() {
         assert!(authorize("main", "https://example.invalid", body).is_err());
         let mut invalid = message;
         invalid["argv"] = json!(["gh", "workflow", "run"]);
-        assert!(authorize("main", "tauri://localhost", json!({"operation":operation,"message":invalid})).is_err());
+        assert!(authorize(
+            "main",
+            "tauri://localhost",
+            json!({"operation":operation,"message":invalid})
+        )
+        .is_err());
     }
 }

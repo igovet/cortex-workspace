@@ -75,7 +75,10 @@ pub fn api(channel: &Channel) -> Res<()> {
         "machine.call",
         parse(r#"{"op":"machine.update","params":{"patch":{"name":"Local"}}}"#)?,
     )?;
-    require(renamed.get("ok").is_some_and(Value::truthy), "machine rename refused")?;
+    require(
+        renamed.get("ok").is_some_and(Value::truthy),
+        "machine rename refused",
+    )?;
     let root = Path::new(HOME).join("large-project");
     let registered = rpc(
         &channel.socket,

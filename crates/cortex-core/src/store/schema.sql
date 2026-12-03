@@ -335,6 +335,58 @@ CREATE INDEX IF NOT EXISTS runtime_events_completed_timing ON runtime_events(typ
 CREATE INDEX IF NOT EXISTS runtime_events_delivery_attempt_timing ON runtime_events(type,task_id,json_extract(payload_json,'$.attempt'),id)
  WHERE type='NATIVE_ATTEMPT_DELIVERY';
 CREATE INDEX IF NOT EXISTS runtime_events_type ON runtime_events(type,task_id,id);
+
+-- Runtime-owned coordinator-to-coordinator messages.  The source and target
+-- attempt/channel bindings are retained for provenance and stale-delivery
+-- rejection; message bodies are bounded by the native tool schema.
+CREATE TABLE IF NOT EXISTS peer_messages (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ message_id TEXT NOT NULL UNIQUE,
+ request_key TEXT NOT NULL,
+ source_task_id TEXT NOT NULL REFERENCES runtime_tasks(task_id) ON DELETE CASCADE,
+ source_assignment_ref TEXT,
+ source_attempt_id TEXT NOT NULL,
+ source_channel_id TEXT NOT NULL,
+ source_owner_epoch INTEGER NOT NULL,
+ target_task_id TEXT NOT NULL REFERENCES runtime_tasks(task_id) ON DELETE CASCADE,
+ target_assignment_ref TEXT,
+ target_attempt_id TEXT,
+ in_reply_to TEXT REFERENCES peer_messages(message_id),
+ kind TEXT NOT NULL CHECK(kind IN ('inform','ask','reply','yield_offer','yield_update')),
+ body TEXT NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('pending','read','replied','expired','refused')),
+ created_at TEXT NOT NULL,
+ read_at TEXT,
+ replied_at TEXT,
+ UNIQUE(source_task_id,source_attempt_id,request_key)
+);
+CREATE INDEX IF NOT EXISTS peer_messages_target ON peer_messages(target_task_id,state,id);
+CREATE INDEX IF NOT EXISTS peer_messages_inbox ON peer_messages(target_task_id,id);
+CREATE INDEX IF NOT EXISTS peer_messages_thread ON peer_messages(in_reply_to,id);
+-- Only live cooperative checkout handoffs. Immutable transitions remain in runtime_events.
+CREATE TABLE IF NOT EXISTS peer_yields (
+ offer_id INTEGER PRIMARY KEY,
+ holder_task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+ waiter_task TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
+ status TEXT NOT NULL CHECK(status IN ('offered','accepted','ready','running')),
+ payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS peer_task_waits (
+ waiter_task TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+ target_task TEXT NOT NULL,
+ wait_id INTEGER NOT NULL UNIQUE,
+ until_state TEXT NOT NULL CHECK(until_state IN ('completed','terminal'))
+);
+CREATE INDEX IF NOT EXISTS peer_task_waits_target ON peer_task_waits(target_task);
+CREATE INDEX IF NOT EXISTS peer_yields_holder ON peer_yields(holder_task,offer_id);
+CREATE UNIQUE INDEX IF NOT EXISTS peer_yields_active_holder ON peer_yields(holder_task) WHERE status!='offered';
+-- The Workspace question timeline can read every pending question at once.
+CREATE INDEX IF NOT EXISTS runtime_question_descriptions ON runtime_events(
+ task_id, json_extract(payload_json,'$.question_id'), id)
+ WHERE json_type(payload_json,'$.description')='text'
+ AND (type='OWNER_QUESTION_SCOPE_RECORDED' OR
+      (type='USER_QUESTION_REQUESTED' AND (json_extract(payload_json,'$.node_question')=1
+       OR json_extract(payload_json,'$.skill_proposal') IS NOT NULL)));
 -- Tool-call lookups (worker history, task facts) name one reference per task; without these
 -- they parse every TOOL_COMPLETED / TOOL_AUTHORIZED / COMMAND_* payload of the task.
 CREATE INDEX IF NOT EXISTS runtime_events_by_tool_call_ref ON runtime_events(task_id, json_extract(payload_json,'$.tool_call_ref'), type, id);

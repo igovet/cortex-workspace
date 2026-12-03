@@ -1,11 +1,11 @@
 //! Task CAS epochs and a separate lifetime Core owner fence.
 //! Parity: ownership.py:30-63; shared .access.lock is NEVER the owner lock.
 use crate::{
-    CoreResult,
     error::refuse,
-    store::{ProjectKey, locks::AccessLock},
+    store::{locks::AccessLock, ProjectKey},
+    CoreResult,
 };
-use rusqlite::{OptionalExtension, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use std::time::Duration;
 pub struct ProjectOwner {
     _lease: AccessLock,
@@ -81,7 +81,7 @@ pub fn acquire_tx(
         epoch,
     })
 }
-pub fn check_tx(db: &Transaction<'_>, task: &str, owner: &OwnerEpoch) -> CoreResult<()> {
+pub fn check_tx(db: &Connection, task: &str, owner: &OwnerEpoch) -> CoreResult<()> {
     let row: Option<(String, i64)> = db
         .query_row(
             "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",

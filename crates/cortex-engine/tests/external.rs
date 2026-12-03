@@ -232,12 +232,23 @@ async fn an_exited_server_exposes_a_safe_last_stderr_line() {
         environment: BTreeMap::new(),
     };
     for (script, expected) in [
-        ("echo first >&2; echo 'node: Permission denied: /etc/ssl/openssl.cnf' >&2; exit 3", "node: Permission denied: /etc/ssl/openssl.cnf"),
-        ("echo 'Authorization Bearer abc123' >&2; exit 3", "<redacted> <redacted> <redacted>"),
+        (
+            "echo first >&2; echo 'node: Permission denied: /etc/ssl/openssl.cnf' >&2; exit 3",
+            "node: Permission denied: /etc/ssl/openssl.cnf",
+        ),
+        (
+            "echo 'Authorization Bearer abc123' >&2; exit 3",
+            "<redacted> <redacted> <redacted>",
+        ),
     ] {
         let p = ExternalProxy::launch(
             launch(script),
-            Credentials::new("ch_123456abcdef".into(), std::env::current_dir().unwrap(), "fixture-secret-12345".into()).unwrap(),
+            Credentials::new(
+                "ch_123456abcdef".into(),
+                std::env::current_dir().unwrap(),
+                "fixture-secret-12345".into(),
+            )
+            .unwrap(),
             core(),
             Grants {
                 name: "fixture".into(),
@@ -266,7 +277,10 @@ impl ExternalFixture {
         use std::os::unix::fs::DirBuilderExt;
         let parent = std::env::temp_dir();
         for nonce in 0..100 {
-            let root = parent.join(format!("cortex-external-overlap-{}-{nonce}", std::process::id()));
+            let root = parent.join(format!(
+                "cortex-external-overlap-{}-{nonce}",
+                std::process::id()
+            ));
             match std::fs::DirBuilder::new().mode(0o700).create(&root) {
                 Ok(()) => return Self(root),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -282,7 +296,12 @@ impl ExternalFixture {
         if std::fs::hard_link(fake, &executable).is_err() {
             std::fs::copy(fake, &executable).unwrap();
         }
-        let mut read_only_tools = BTreeSet::from(["search_graph".into(), "get_code_snippet".into(), "trace_path".into(), "unknown_read".into()]);
+        let mut read_only_tools = BTreeSet::from([
+            "search_graph".into(),
+            "get_code_snippet".into(),
+            "trace_path".into(),
+            "unknown_read".into(),
+        ]);
         if grant_search_code {
             read_only_tools.insert("search_code".into());
         }
@@ -291,18 +310,35 @@ impl ExternalFixture {
                 executable,
                 args: vec![],
                 cwd: self.0.clone(),
-                environment: BTreeMap::from([("CORTEX_EXTERNAL_OVERLAP_FIXTURE".into(), "1".into())]),
+                environment: BTreeMap::from([(
+                    "CORTEX_EXTERNAL_OVERLAP_FIXTURE".into(),
+                    "1".into(),
+                )]),
             },
-            Credentials::new("ch_123456abcdef".into(), self.0.clone(), "fixture-secret-12345".into()).unwrap(),
+            Credentials::new(
+                "ch_123456abcdef".into(),
+                self.0.clone(),
+                "fixture-secret-12345".into(),
+            )
+            .unwrap(),
             core,
             Grants {
                 name: name.into(),
-                allowed_tools: BTreeSet::from(["search_graph".into(), "search_code".into(), "get_code_snippet".into(), "trace_path".into(), "unknown_read".into(), "mutate".into()]),
+                allowed_tools: BTreeSet::from([
+                    "search_graph".into(),
+                    "search_code".into(),
+                    "get_code_snippet".into(),
+                    "trace_path".into(),
+                    "unknown_read".into(),
+                    "mutate".into(),
+                ]),
                 read_only_tools,
                 coordinator_tools: None,
                 always_load: BTreeSet::new(),
             },
-        ).await.unwrap()
+        )
+        .await
+        .unwrap()
     }
 }
 impl Drop for ExternalFixture {
@@ -312,7 +348,11 @@ impl Drop for ExternalFixture {
 }
 
 async fn discover(proxy: &ExternalProxy) {
-    for (method, id) in [("initialize", Some(-9)), ("notifications/initialized", None), ("tools/list", Some(8))] {
+    for (method, id) in [
+        ("initialize", Some(-9)),
+        ("notifications/initialized", None),
+        ("tools/list", Some(8)),
+    ] {
         let mut request = json!({"jsonrpc":"2.0","method":method});
         if let Some(id) = id {
             request["id"] = json!(id);
@@ -329,7 +369,9 @@ async fn discover(proxy: &ExternalProxy) {
 async fn trusted_same_server_reads_overlap_and_restore_out_of_order_caller_ids() {
     let fixture = ExternalFixture::new();
     let core = core();
-    let p = fixture.start(core.clone(), "codebase-memory-mcp", true).await;
+    let p = fixture
+        .start(core.clone(), "codebase-memory-mcp", true)
+        .await;
     let mut graph = request(101, "search_graph");
     graph["id"] = json!("graph-caller");
     graph["params"]["arguments"]["pair"] = json!(true);
@@ -351,11 +393,22 @@ async fn trusted_same_server_reads_overlap_and_restore_out_of_order_caller_ids()
     assert!(!p.independent(&malformed));
     let (graph_reply, code_reply) = tokio::time::timeout(Duration::from_secs(3), async {
         tokio::join!(p.handle(graph.clone()), p.handle(code))
-    }).await.expect("independent read replies could not overlap");
-    assert_eq!(graph_reply.unwrap().unwrap(), json!({"jsonrpc":"2.0","id":"graph-caller","result":{"tool":"search_graph"}}));
-    assert_eq!(code_reply.unwrap().unwrap(), json!({"jsonrpc":"2.0","id":422,"result":{"tool":"search_code"}}));
+    })
+    .await
+    .expect("independent read replies could not overlap");
+    assert_eq!(
+        graph_reply.unwrap().unwrap(),
+        json!({"jsonrpc":"2.0","id":"graph-caller","result":{"tool":"search_graph"}})
+    );
+    assert_eq!(
+        code_reply.unwrap().unwrap(),
+        json!({"jsonrpc":"2.0","id":422,"result":{"tool":"search_code"}})
+    );
     assert_eq!(core.dispatches.load(Ordering::SeqCst), 2);
-    assert_eq!(p.handle(graph).await.unwrap().unwrap()["result"]["tool"], "search_graph");
+    assert_eq!(
+        p.handle(graph).await.unwrap().unwrap()["result"]["tool"],
+        "search_graph"
+    );
     assert_eq!(core.dispatches.load(Ordering::SeqCst), 2);
     p.shutdown().await.unwrap();
 }
@@ -364,7 +417,9 @@ async fn trusted_same_server_reads_overlap_and_restore_out_of_order_caller_ids()
 async fn unknown_reads_mutations_and_control_wait_for_a_running_external_read() {
     let fixture = ExternalFixture::new();
     let core = core();
-    let p = fixture.start(core.clone(), "codebase-memory-mcp", true).await;
+    let p = fixture
+        .start(core.clone(), "codebase-memory-mcp", true)
+        .await;
     discover(&p).await;
     let mut graph = request(101, "search_graph");
     graph["params"]["arguments"]["hold"] = json!(true);
@@ -379,7 +434,9 @@ async fn unknown_reads_mutations_and_control_wait_for_a_running_external_read() 
                 }
             } => {}
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let unknown = p.handle(request(102, "unknown_read"));
     let mutation = p.handle(request(103, "mutate"));
     let ping = p.handle(json!({"jsonrpc":"2.0","id":104,"method":"ping"}));
@@ -394,7 +451,9 @@ async fn unknown_reads_mutations_and_control_wait_for_a_running_external_read() 
     std::fs::write(fixture.0.join("release"), b"finish").unwrap();
     let result = tokio::time::timeout(Duration::from_secs(3), async {
         tokio::join!(&mut graph, &mut unknown, &mut mutation, &mut ping)
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(result.0.unwrap().unwrap()["result"]["tool"], "search_graph");
     assert_eq!(result.1.unwrap().unwrap()["result"]["tool"], "unknown_read");
     assert_eq!(result.2.unwrap().unwrap()["result"]["tool"], "mutate");
@@ -417,7 +476,9 @@ async fn concurrency_requires_exact_registry_identity_and_read_grant() {
 async fn dropping_a_concurrent_external_read_fences_both_in_flight_exchanges() {
     let fixture = ExternalFixture::new();
     let core = core();
-    let p = fixture.start(core.clone(), "codebase-memory-mcp", true).await;
+    let p = fixture
+        .start(core.clone(), "codebase-memory-mcp", true)
+        .await;
     discover(&p).await;
     let mut hold = request(201, "search_graph");
     hold["params"]["arguments"]["hold"] = json!(true);
@@ -431,7 +492,9 @@ async fn dropping_a_concurrent_external_read_fences_both_in_flight_exchanges() {
                 }
             } => {}
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let second_request = request(202, "search_code");
     let mut second = Box::pin(p.handle(second_request.clone()));
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -444,18 +507,31 @@ async fn dropping_a_concurrent_external_read_fences_both_in_flight_exchanges() {
                 }
             } => {}
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     drop(first);
     let reply = tokio::time::timeout(Duration::from_secs(3), second)
-        .await.unwrap().unwrap().unwrap();
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(reply["id"], 202);
     assert!(reply.get("error").is_some(), "{reply}");
     assert!(p.exited());
     let replay = p.handle(second_request.clone()).await.unwrap().unwrap();
     assert!(replay.get("error").is_some());
     assert_eq!(core.dispatches.load(Ordering::SeqCst), 2);
-    assert!(core.requests.lock().unwrap().values().all(|(_, reply)| reply.is_none()));
+    assert!(core
+        .requests
+        .lock()
+        .unwrap()
+        .values()
+        .all(|(_, reply)| reply.is_none()));
     core.live.store(false, Ordering::SeqCst);
-    assert!(p.authorize_independent_reply(&second_request).await.is_err());
+    assert!(p
+        .authorize_independent_reply(&second_request)
+        .await
+        .is_err());
     p.shutdown().await.unwrap();
 }

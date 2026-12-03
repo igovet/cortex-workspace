@@ -1,12 +1,15 @@
+import { batchMembers, isBatch, inputFacts, reportArgument, resultFacts, structuredText } from "./tool-details";
+import "./tool-feed.css";
+import { exactReportId, ReportContext, ReportLink, reportParts } from "./report-links";
 import { LoadingBar } from "./skeleton";
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, type JSX } from "solid-js";
-import type { CommandOutput, CommandOutputRead, CommandOutputRef } from "@cortex/workspace-domain";
+import { createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, Show, useContext, type JSX } from "solid-js";
+import type { Activity, Check, EditDiffRef, EditDiffPage, CommandOutput, CommandOutputRead, CommandOutputRef } from "@cortex/workspace-domain";
 import { CopySource } from "./message-copy";
 import { useWs } from "./ctx";
 import { I } from "./kit";
 import { taskCheckout } from "./review-model";
-import { goToCode } from "./result-links";
-import { detailFailed, displayStep, editDiff, isProjectRoot, PROJECT_ROOT, hasRecordedDetail, stepHasContent, type DisplayStep, type StepView } from "./tool-names";
+import { FileContext, goToCode } from "./result-links";
+import { detailFailed, displayStep, editDiff, isToolName, isProjectRoot, PROJECT_ROOT, hasRecordedDetail, stepHasContent, type DisplayStep, type StepView } from "./tool-names";
 
 /** Which folds and steps the owner opened. It lives above the rows, so no live update or redraw of a row can close one. */
 export type OpenState = { is: (key: string) => boolean; toggle: (key: string) => void; clear: () => void };
@@ -53,6 +56,9 @@ export function maskSecrets(text: string): string {
       if (JSON.stringify(masked) !== JSON.stringify(parsed)) out = JSON.stringify(masked, null, 2);
     } catch { out = text; }
   }
+  // A bounded page can end inside JSON. Mask any complete credential field name even if the value has no closing quote.
+  out = out.replace(/"([A-Za-z0-9_-]+)"(\s*:\s*)"((?:\\.|[^"\\])*)("?)/g, (whole, key: string, separator: string, value: string, end: string) =>
+    isSecretName(key) && !MARKER.test(value) ? `"${key}"${separator}"[REDACTED]${end}` : whole);
   out = out
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, "[REDACTED]")
     .replace(/\b(Bearer|Basic|Token)\s+([A-Za-z0-9._~+/=_-]{8,})/gi, (whole, scheme: string, value: string) =>
@@ -62,6 +68,22 @@ export function maskSecrets(text: string): string {
   return out
     .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|sk-proj-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/g,
       value => /^sk-(?!proj-)/.test(value) && !/\d/.test(value) ? value : "[REDACTED]");
+}
+
+/** Technical identities stay in the recorded data. Tool prose links only to reports confirmed in this task. */
+function ToolReport(props: { id: string; taskId: string; inert?: boolean }) {
+  return <Show when={exactReportId.test(props.id)} fallback="Report">
+    <ReportLink id={props.id} verifiedTask={props.taskId} inert={props.inert} />
+  </Show>;
+}
+
+export function ToolWords(props: { text?: string; taskId?: string; inert?: boolean }) {
+  const reader = useContext(ReportContext);
+  const scope = () => props.taskId ?? reader?.taskId();
+  return <>{reportParts(maskSecrets(props.text ?? ""), id => {
+    const task = scope();
+    return task ? <ToolReport id={id} taskId={task} inert={props.inert} /> : "Report";
+  })}</>;
 }
 
 /** Recorded output exactly as written: a long line scrolls sideways inside this box, never wraps or widens its column. Keys,
@@ -101,40 +123,41 @@ function useOpenFile(taskId: () => string) {
       goToCode(ws, task.projectId, checkout.id, task.id, path);
     } catch { setError("The file could not be opened. Reconnect and try again."); }
   };
-  return { open, error };
+  return { open, error, source: () => { const task = ws.store.state().tasks.find(t => t.id === taskId()); return task ? { projectId: task.projectId, taskId: task.id, checkoutId: taskCheckout(ws.store.state(), task)?.id } : undefined; } };
 }
 
 /** Identical target, command and diff presentation wherever a step opens. */
 export function StepDetail(props: { step: DisplayStep; taskId: string; metadataOnly?: boolean }) {
   const file = useOpenFile(() => props.taskId), error = file.error, open = () => file.open(props.step.path);
   const diff = createMemo(() => editDiff(props.step));
-  const failure = () => props.step.failure?.trim();
-  const shownPath = () => isProjectRoot(props.step.path) ? PROJECT_ROOT : props.step.path;
+  const failure = () => { const reason = props.step.failure?.trim(); return reason && (structuredText(reason) ? "Tool reported a failure." : maskSecrets(reason)); };
+  const shownPath = () => isProjectRoot(props.step.path) ? PROJECT_ROOT : maskSecrets(props.step.path ?? "");
   return <Show when={props.step.path || (!props.metadataOnly && (props.step.query || props.step.command)) || diff() || props.step.notice || props.step.batchNotice || failure()}><div class="ws-step-detail">
-    <Show when={failure()}>{f => <div class="ws-step-failure st-bad" role="note">{f()}</div>}</Show>
-    <Show when={props.step.batchNotice}><div class="cap">{props.step.batchNotice}</div></Show>
-    <Show when={props.step.notice}><div class="cap st-warn">{props.step.notice}</div></Show>
-    <Show when={props.step.path}><button class="lnk ws-step-path" onClick={() => void open()} aria-label={`Open ${shownPath()} in Code`}>{shownPath()}</button></Show>
+    <Show when={failure()}>{f => <div class="ws-step-failure st-bad" role="note"><ToolWords text={f()} taskId={props.taskId} /></div>}</Show>
+    <Show when={props.step.batchNotice}><div class="cap"><ToolWords text={props.step.batchNotice} taskId={props.taskId} /></div></Show>
+    <Show when={props.step.notice}><div class="cap st-warn"><ToolWords text={props.step.notice} taskId={props.taskId} /></div></Show>
+    <Show when={props.step.path}><Show when={!isProjectRoot(props.step.path)} fallback={<button class="lnk ws-step-path" onClick={() => void open()} aria-label={`Open ${shownPath()} in Code`}>{shownPath()}</button>}><FileContext path={props.step.path!} source={file.source}><button class="lnk ws-step-path" onClick={() => void open()} aria-label={`Open ${shownPath()} in Code`}>{shownPath()}</button></FileContext></Show></Show>
     <Show when={error()}><div role="alert">{error()}</div></Show>
-    <Show when={!props.metadataOnly && props.step.query}><div>Search: <code>{props.step.query}</code></div></Show>
-    <Show when={!props.metadataOnly && props.step.command}><pre><code>{props.step.command}</code></pre>
+    <Show when={!props.metadataOnly && props.step.query}><div>Search <code>{maskSecrets(props.step.query!)}</code></div></Show>
+    <Show when={!props.metadataOnly && props.step.command}><pre><code>{maskSecrets(props.step.command!)}</code></pre>
       <OutputBox label="Command output">{props.step.output || (props.step.status === "in_progress" || props.step.status === "pending" ? "Waiting for output…" : "No output was recorded.")}</OutputBox>
     </Show>
-    <Show when={diff()}>{d => <DiffBox label="Edit" lines={d().lines} />}</Show>
+    <Show when={diff()}>{d => <DiffBox label="Edit" lines={d().lines.map(maskSecrets)} />}</Show>
   </div></Show>;
 }
 
 const TEXT_PREVIEW = 1000;
-function RecordedText(props: { label: string; text?: string | null; missing: string; box?: string; partial?: boolean; loading?: boolean }) {
+function RecordedText(props: { label: string; text?: string | null; missing: string; box?: string; partial?: boolean; loading?: boolean; raw?: boolean; full?: boolean }) {
   const [all, setAll] = createSignal(false);
-  const long = () => (props.text?.length ?? 0) > TEXT_PREVIEW;
+  const long = () => !props.full && (props.text?.length ?? 0) > TEXT_PREVIEW;
   const shown = () => all() || !long() ? props.text : props.text!.slice(0, TEXT_PREVIEW) + "…";
+  const content = () => props.raw ? shown() : <ToolWords text={shown() ?? undefined} />;
   return <section aria-label={props.label}>
     <div class="ev-dh">{props.label}</div>
     <Show when={props.text != null} fallback={<Show when={props.loading} fallback={<div>{props.missing}</div>}><LoadingBar label={props.missing} /></Show>}>
       <Show when={props.text !== ""} fallback={<div>Recorded empty.</div>}>
-        <Show when={props.label === "Input"} fallback={<OutputBox label={props.box ?? props.label}>{shown()}</OutputBox>}>
-          <pre class="args" role="region" tabIndex={0} aria-label="Input"><code>{shown()}</code></pre>
+        <Show when={props.label === "Input"} fallback={<OutputBox label={props.box ?? props.label}>{content()}</OutputBox>}>
+          <pre class="args" role="region" tabIndex={0} aria-label="Input"><code>{content()}</code></pre>
         </Show>
       </Show>
       <div class="ws-step-acts">
@@ -145,9 +168,46 @@ function RecordedText(props: { label: string; text?: string | null; missing: str
   </section>;
 }
 
+/** Mount retained fields only after the reader explicitly asks for them. */
+export function RecordedData(props: { input?: string; output?: string }) {
+  const [open, setOpen] = createSignal(false);
+  return <Show when={props.input !== undefined || props.output !== undefined}><div class="ws-recorded-data">
+    <button class="lnk" type="button" aria-expanded={open()} onClick={() => setOpen(v => !v)}>{open() ? "Hide recorded data" : "Show recorded data"}</button>
+    <Show when={open()}><div class="ws-step-detail ws-raw-fields">
+      <Show when={props.input !== undefined}><RecordedText raw label="Input" text={maskSecrets(props.input!)} missing="" /></Show>
+      <Show when={props.output !== undefined}><RecordedText raw label="Output" text={maskSecrets(props.output!)} missing="" /></Show>
+    </div></Show>
+  </div></Show>;
+}
+
+function BatchDetail(props: { step: DisplayStep; taskId: string; input?: string; output?: string; pending: boolean }) {
+  const file = useOpenFile(() => props.taskId);
+  const items = createMemo(() => batchMembers({ ...props.step, input: props.input, output: props.output }));
+  return <div class="ws-batch-detail">
+    <Show when={items().length} fallback={<div class="cap">{props.pending ? "Waiting for read details…" : "Individual read details were not recorded."}</div>}>
+      <ul class="ws-batch-steps" aria-label="Batch reads">
+        <For each={items()}>{member => <li>
+          <span class="ws-batch-action">{maskSecrets(member.action)}</span>
+          <Show when={member.path} fallback={<span class="ws-member-target"><Show when={member.reportId} fallback={<code><ToolWords text={member.target} taskId={props.taskId} /></code>}>{id => <ToolReport id={id()} taskId={props.taskId} />}</Show></span>}>{path =>
+            <button type="button" class="lnk ws-batch-path" onClick={() => void file.open(path())}>{isProjectRoot(path()) ? PROJECT_ROOT : maskSecrets(path())}</button>
+          }</Show>
+          <span class={member.failed ? "st-bad" : "ws-batch-result"}><ToolWords text={member.outcome} taskId={props.taskId} /></span>
+        </li>}</For>
+      </ul>
+    </Show>
+    <Show when={file.error()}><div role="alert">{file.error()}</div></Show>
+    <StepDetail step={props.step} taskId={props.taskId} metadataOnly />
+    <RecordedData input={props.input} output={props.output} />
+  </div>;
+}
+
 type CapturedPage = Extract<CommandOutput["output"], { state: "available" }>;
 
-/** This component is mounted only while the owner has opened this exact command. Pages never enter history. */
+function commandLine(args?: string[] | null) {
+  return args?.map(arg => /^[a-z0-9_@%+=:,./-]+$/i.test(arg) ? arg : "'" + arg.replaceAll("'", "'\\''") + "'").join(" ");
+}
+
+/** Mounted only while the owner has opened this exact command. Pages never enter history. */
 function CommandDetail(props: { request: CommandOutputRead; pending: boolean; read: (request: CommandOutputRead) => Promise<CommandOutput> }) {
   const [receipt, setReceipt] = createSignal<CommandOutput>();
   const [page, setPage] = createSignal<CapturedPage>();
@@ -201,16 +261,18 @@ function CommandDetail(props: { request: CommandOutputRead; pending: boolean; re
   const input = () => {
     const r = receipt();
     if (!r || (r.argv === null && r.cwd === null)) return undefined;
-    return maskSecrets(JSON.stringify({ argv: r.argv ?? undefined, cwd: r.cwd ?? undefined }, null, 2));
+    return JSON.stringify({ argv: r.argv ?? undefined, cwd: r.cwd ?? undefined }, null, 2);
   };
   const nextOffset = () => page()?.nextOffset;
   return <div class="ws-step-detail">
-    <RecordedText label="Input" text={input()} loading={busy() && !receipt()} missing={receipt() || !busy() ? "No input was recorded." : "Loading command input…"} />
+    <RecordedText raw full label="Input" text={receipt()?.argv ? maskSecrets(commandLine(receipt()!.argv)!) : undefined} loading={busy() && !receipt()} missing={receipt() || !busy() ? "No input was recorded." : "Loading command input…"} />
+    <Show when={receipt()?.cwd}>{cwd => <div class="ws-command-dir">Directory <code>{maskSecrets(cwd())}</code></div>}</Show>
     <Show when={receipt()}>{r => <div>
       Command {r().status}{r().exitCode !== null ? `, exit ${r().exitCode}` : ""}{r().signal !== null ? `, signal ${r().signal}` : ""}
     </div>}</Show>
     <RecordedText label="Output" box="Command output" text={page() && (text() || page()!.totalBytes === 0) ? maskSecrets(text()) : undefined} partial={nextOffset() != null} loading={busy() && !receipt()}
       missing={failed() ? "Command output could not be loaded." : receipt()?.output.state === "pending" && (pending() || busy()) ? "Waiting for output…" : busy() ? "Loading command output…" : page() ? "Load more bytes to decode the output." : "Command output is unavailable."} />
+    <RecordedData input={input()} />
     <Show when={page()}>{p => <>
       <div>{p().offset + p().byteLength} of {p().totalBytes} retained bytes loaded.</div>
       <Show when={p().truncated || !p().captureComplete}><div class="st-warn">{p().truncated ? "Output capture was truncated." : "Output capture is incomplete."}</div></Show>
@@ -238,64 +300,220 @@ function ToolDetail(props: { view: StepView; taskId: string; args?: string; outp
     return task && command && read && ws.shell.kind === "desktop"
       ? JSON.stringify({ projectId: task.projectId, taskId: task.id, ...command }) : undefined;
   });
-  const input = () => {
-    const d = step();
-    if (d?.input) return maskSecrets(d.input);
-    const selected = d && { path: d.path, query: d.query, reference: d.ref };
-    const command = d?.command ?? props.fallbackCommand;
-    if (selected && Object.values(selected).some(v => v !== undefined)) return maskSecrets(JSON.stringify({ command, ...selected }, null, 2));
-    const plain = command ?? (!displayStep(props.args) ? props.args : undefined);
-    return plain === undefined ? undefined : maskSecrets(plain);
-  };
   const fromTail = () => step()?.output === undefined && props.output === undefined && props.tail !== undefined;
   const output = () => { const text = step()?.output ?? props.output ?? props.tail; return text === undefined ? undefined : maskSecrets(text); };
+  const structured = createMemo(() => structuredText(output()));
+  const facts = createMemo(() => resultFacts(structured()?.value));
+  const command = () => step()?.command ?? props.fallbackCommand;
+  const rawInput = () => step()?.input ?? (!displayStep(props.args) ? props.args : undefined);
+  const parsedInput = createMemo(() => structuredText(rawInput()));
+  const script = () => { const v = parsedInput()?.value as Record<string, unknown> | undefined; return typeof v?.code === "string" ? v.code : typeof v?.script === "string" ? v.script : undefined; };
+  const inputSummary = createMemo(() => inputFacts(parsedInput()?.value));
+  const report = () => reportArgument(step());
+  const plainInput = () => command() ?? (!structuredText(rawInput()) ? rawInput() : undefined);
+  const batch = () => isBatch(step()?.title) || isBatch(props.view.source);
   return <>
-    <Show when={step()}>{d => <StepDetail step={d()} taskId={props.taskId} metadataOnly />}</Show>
-    <Show when={request()} keyed fallback={<div class="ws-step-detail">
-      <RecordedText label="Input" text={input()} missing="No input was recorded." />
-      <Show when={input() && !step()?.input}><div class="cap">Recorded input only; other fields may not have been retained.</div></Show>
-      <RecordedText label="Output" box={props.view.kind === "shell" ? "Command output" : undefined}
-        text={ref() ? undefined : output()}
-        missing={ref() ? "Command output is unavailable here." : pending() ? "Waiting for output…" : "No output was recorded."} />
+    <Show when={!batch() && step()}>{d => <StepDetail step={d()} taskId={props.taskId} metadataOnly />}</Show>
+    <Show when={request()} keyed fallback={<Show when={batch()} fallback={<div class="ws-step-detail">
+      <Show when={report()}>{id => <span><ToolReport id={id()} taskId={props.taskId} /></span>}</Show>
+      <Show when={!command() && script()}>{code => <RecordedText label="Code" text={maskSecrets(code())} missing="" />}</Show>
+      <Show when={inputSummary().length && !batch()}><dl class="ws-result-facts"><For each={inputSummary()}>{pair => <><dt>{pair[0]}</dt><dd><Show when={pair[0] === "Report"} fallback={<ToolWords text={pair[1]} taskId={props.taskId} />}><ToolReport id={pair[1]} taskId={props.taskId} /></Show></dd></>}</For></dl></Show>
+      <Show when={plainInput() !== undefined}><RecordedText raw full label="Input" text={maskSecrets(plainInput()!)} missing="" /></Show>
+      <Show when={!plainInput() && !rawInput() && !props.view.target && !step()?.ref && !step()?.path}><div class="cap">No input was recorded.</div></Show>
+      <Show when={structured() && !ref()} fallback={<RecordedText label="Output" box={props.view.kind === "shell" ? "Command output" : undefined}
+        text={ref() ? undefined : output()} missing={ref() ? "Command output is unavailable here." : pending() ? "Waiting for output…" : "No output was recorded."} />}>
+        <Show when={facts().length} fallback={<div class="cap">{structured()?.value === undefined ? "Only a partial or unreadable result was recorded." : "Structured result recorded."}</div>}>
+          <dl class="ws-result-facts"><For each={facts()}>{pair => <><dt>{pair[0]}</dt><dd><Show when={pair[0] === "Report"} fallback={<ToolWords text={pair[1]} taskId={props.taskId} />}><ToolReport id={pair[1]} taskId={props.taskId} /></Show></dd></>}</For></dl>
+        </Show>
+      </Show>
       <Show when={!ref() && fromTail()}><div class="cap">Recorded command tail only.</div></Show>
-    </div>}>{key => <CommandDetail request={JSON.parse(key)} pending={pending()} read={read!} />}</Show>
+      <RecordedData input={structuredText(rawInput()) ? rawInput() : undefined} output={structured() && !ref() ? output() : undefined} />
+    </div>}>
+      <BatchDetail step={step() ?? {}} taskId={props.taskId} input={rawInput()} output={output()} pending={!!pending()} />
+    </Show>}>{key => <CommandDetail request={JSON.parse(key)} pending={pending()} read={read!} />}</Show>
   </>;
 }
 
-/** File reads and edits keep their existing presentation. Other calls open on recorded Input and Output. */
-export function StepRow(props: { view: StepView; taskId: string; tone?: string; icon?: string; status?: JSX.Element; extra?: JSX.Element; hasExtra?: boolean; args?: string; output?: string; tail?: string; active?: boolean; pending?: boolean; commandRef?: CommandOutputRef; fallbackCommand?: string; state: OpenState; stateKey: string }) {
+function HistoricalEdit(props: { taskId: string; path: string; reference?: EditDiffRef }) {
+  const ws = useWs();
+  const task = () => ws.store.state().tasks.find(t => t.id === props.taskId);
+  const [lines, setLines] = createSignal<string[]>([]), [cursor, setCursor] = createSignal<number | null>(null);
+  const [kind, setKind] = createSignal<EditDiffPage["kind"]>("unavailable"), [partial, setPartial] = createSignal(false);
+  const [loading, setLoading] = createSignal(false), [error, setError] = createSignal(false);
+  const [current, setCurrent] = createSignal<{ lines: string[]; reason: string }>(), [loadingCurrent, setLoadingCurrent] = createSignal(false);
+  const request = createMemo(() => {
+    const t = task(), ref = props.reference;
+    return t && ref && ws.store.readEditDiff ? JSON.stringify({ projectId: t.projectId, taskId: t.id, path: props.path, ...ref }) : undefined;
+  });
+  let generation = 0;
+  onCleanup(() => { generation++; });
+  const load = async (offset?: number) => {
+    const key = request();
+    if (!key || !ws.store.readEditDiff) return;
+    const run = generation;
+    setLoading(true); setError(false);
+    try {
+      const page = await ws.store.readEditDiff({ ...JSON.parse(key), offset });
+      if (run !== generation) return;
+      if (!Array.isArray(page.lines) || !["patch", "replacements", "unavailable"].includes(page.kind) ||
+          page.lines.length > 100 || !page.lines.every(line => typeof line === "string" && line.length <= 6100) ||
+          (offset && page.kind !== kind()) ||
+          (page.nextOffset !== null && (!page.lines.length || page.nextOffset !== (offset ?? 0) + page.lines.length))) throw Error();
+      const safe = page.lines.map(maskSecrets);
+      setLines(previous => offset ? [...previous, ...safe] : safe); setCursor(page.nextOffset); setKind(page.kind); setPartial(page.partial);
+    } catch { if (run === generation) setError(true); }
+    finally { if (run === generation) setLoading(false); }
+  };
+  createEffect(on(request, () => {
+    generation++; setLines([]); setCursor(null); setKind("unavailable"); setPartial(false); setCurrent(undefined); setLoadingCurrent(false);
+    void load();
+  }));
+  const checkout = () => { const t = task(); return t && taskCheckout(ws.store.state(), t); };
+  const checkoutVersion = createMemo(() => {
+    const c = checkout();
+    return c && !c.unavailable ? JSON.stringify([c.id, c.branch, c.path]) : undefined;
+  });
+  createEffect(on(checkoutVersion, () => setCurrent(undefined), { defer: true }));
+  const showCurrent = async () => {
+    const t=task(), read=ws.store.readCheckoutFileDiff;
+    if (!t || !read) return;
+    const run=generation;
+    setLoadingCurrent(true);
+    try {
+      if (!checkout()) await ws.store.refreshProjectFacts(t.projectId, true, t.id);
+      const c=checkout();
+      if (!c || c.unavailable) throw Error();
+      const version = checkoutVersion();
+      const files = await read(t.projectId, c.id, props.path);
+      if (run !== generation || version !== checkoutVersion()) return;
+      const lines=files.flatMap(f=>f.hunks.flatMap(h=>[h.header,...h.lines.map(l=>({ctx:" ",add:"+",del:"-"}[l.kind])+l.text)])).map(maskSecrets);
+      setCurrent({lines,reason:files.some(f=>!f.hunks.length) ? "Git did not provide all changed lines." : lines.length ? "" : "No change for this file in the current Git snapshot."});
+    } catch { if(run===generation) setCurrent({lines:[],reason:"The current checkout could not be read."}); }
+    finally { if(run===generation) setLoadingCurrent(false); }
+  };
+  return <div class="ws-history-edit">
+    <Show when={lines().length}><Show when={kind()==="replacements"}><div class="cap">Recorded replacements, in order</div></Show>
+      <DiffBox label="Edit" lines={lines()} /></Show>
+    <Show when={loading()}><LoadingBar label="Loading recorded changes…" /></Show>
+    <Show when={error()}><div class="cap">The historical edit could not be read.</div></Show>
+    <Show when={!loading() && (cursor() !== null || error())}><button type="button" class="lnk" onClick={()=>void load(cursor() ?? undefined)}>{error() ? "Retry historical diff" : "Load more changed lines"}</button></Show>
+    <Show when={partial()}><div class="cap">The retained edit preview is partial.</div></Show>
+    <Show when={!loading() && !lines().length && !error()}><div class="cap">Changed lines were not recorded for this edit.</div></Show>
+    <Show when={(!lines().length || partial()) && !loading() && task() && ws.store.readCheckoutFileDiff}>
+      <button type="button" class="lnk" disabled={loadingCurrent()} aria-expanded={!!current()} onClick={()=>current() ? setCurrent(undefined) : void showCurrent()}>
+        {current() ? "Hide current checkout diff" : "Show current checkout diff"}</button>
+      <Show when={current()}>{data=><div><div class="cap">Current checkout · {checkout()?.branch}</div><DiffBox label="Current checkout diff" lines={data().lines} />{data().reason}</div>}</Show>
+    </Show>
+  </div>;
+}
+
+/** Edits reveal historical lines and use the path menu for navigation. Other tools reveal their recorded evidence. */
+export function StepRow(props: { view: StepView; taskId: string; tone?: string; icon?: string; status?: JSX.Element; editLines?: string[]; editRef?: EditDiffRef; content?: () => JSX.Element; extra?: JSX.Element; hasExtra?: boolean; args?: string; output?: string; tail?: string; active?: boolean; pending?: boolean; commandRef?: CommandOutputRef; fallbackCommand?: string; state: OpenState; stateKey: string }) {
   const open = () => props.state.is(props.stateKey);
   const detail = () => props.view.detail;
-  const recorded = () => hasRecordedDetail(props.view);
-  const expandable = () => recorded() || (!!detail() && stepHasContent(detail()!)) || !!props.hasExtra;
-  // A plain read or edit row opens its file in Code from its target; an opening row links it in its detail instead.
+  const detailId = createUniqueId();
+  const editPath = () => props.view.kind === "edit" ? detail()?.path : undefined;
+  const legacyEdit = () => props.view.kind === "edit" && props.output !== undefined && !displayStep(props.args);
+  const recorded = () => hasRecordedDetail(props.view) || legacyEdit();
+  const expandable = () => props.content !== undefined || !!editPath() || !!props.editLines?.length || recorded() || (!!detail() && stepHasContent(detail()!)) || !!props.hasExtra;
+  // Plain reads open the current file. Edits keep their historical diff on the primary action.
   const file = useOpenFile(() => props.taskId);
   const linked = () => !expandable() && !!detail()?.path && (props.view.kind === "read" || props.view.kind === "edit");
+  const report = () => reportArgument(detail());
+  const label = () => {
+    if (props.view.kind === "shell" && props.view.label === "Shell" && detail()?.status === "completed" && !detailFailed(detail())) return "Ran";
+    if (editPath() && props.view.label === "Edit") {
+      if (detailFailed(detail())) return "Edit failed";
+      if (detail()?.status === "completed") return "Edited";
+    }
+    return report() && props.view.label.endsWith(": " + report()) ? props.view.label.slice(0, -report()!.length - 2) : props.view.label;
+  };
   const row = () => <>
     <I n={props.icon ?? props.view.icon} s={14} class={props.tone ?? "faint"} />
-    <span class="step-l">{props.view.label}</span>
-    <Show when={props.view.target}>
-      <Show when={linked()} fallback={<span class="step-t">{props.view.target}</span>}>
-        <button class="lnk step-t" onClick={() => void file.open(detail()?.path)} aria-label={`Open ${props.view.target} in Code`}>{props.view.target}</button>
+    <span class="step-l"><ToolWords text={label()} taskId={props.taskId} inert /></span>
+    <Show when={report()}>{id => <span class="step-t"><ToolReport id={id()} taskId={props.taskId} inert /></span>}</Show>
+    <Show when={props.view.target && props.view.target !== report()}>
+      <Show when={linked()} fallback={<span class="step-t"><ToolWords text={props.view.target} taskId={props.taskId} inert /></span>}>
+        <FileContext path={detail()!.path!} source={file.source}><button class="lnk step-t" onClick={() => void file.open(detail()?.path)} aria-label={`Open ${props.view.target} in Code`}>{maskSecrets(props.view.target)}</button></FileContext>
       </Show>
     </Show>
-    <Show when={detail()?.batchNotice}><span class="step-r">More to read</span></Show>
+    <Show when={detail()?.batchNotice && !detailFailed(detail())}><span class="step-r">More to read</span></Show>
+    <Show when={!detail()?.batchNotice && !detailFailed(detail()) && detail()?.status === "completed" && !props.view.detail?.oldText && !props.view.detail?.newText && props.status === undefined}><span class="step-r">Completed</span></Show>
+    <Show when={detailFailed(detail())}><span class="step-r st-bad">Failed</span></Show>
     <Show when={props.status}><span class="step-r">{props.status}</span></Show>
   </>;
-  return <div class="step">
-    <Show when={expandable()} fallback={<><div class="step-row">{row()}</div><Show when={file.error()}><div class="step-sub" role="alert">{file.error()}</div></Show></>}>
-      <button class="ev-toggle step-row" aria-expanded={open() ? "true" : "false"} onClick={() => props.state.toggle(props.stateKey)}>
-        <I n={open() ? "chevron-down" : "chevron-right"} s={12} class="faint" />{row()}
-      </button>
-    </Show>
-    <Show when={open() && expandable()}><div class="step-sub">
-      <Show when={recorded()} fallback={<Show when={detail()}>{d => <StepDetail step={d()} taskId={props.taskId} />}</Show>}>
-        <ToolDetail view={props.view} taskId={props.taskId} args={props.args} output={props.output} tail={props.tail}
-          active={props.active} pending={props.pending} commandRef={props.commandRef} fallbackCommand={props.fallbackCommand} />
+  const toggle = () => <button type="button" class="ev-toggle step-row" aria-expanded={open()} aria-controls={open() ? detailId : undefined} onClick={() => props.state.toggle(props.stateKey)}>
+    <I n={open() ? "chevron-down" : "chevron-right"} s={12} class="faint" />{row()}
+  </button>;
+  const lines = () => props.editLines?.length ? props.editLines : detail() ? editDiff(detail()!)?.lines : undefined;
+  const showRecordedEdit = createMemo(() => props.view.kind === "edit" && (!!lines()?.length || (!!editPath() && !legacyEdit())));
+  const failureText = () => {
+    const reason = detail()?.failure?.trim();
+    return reason && (structuredText(reason) ? "Tool reported a failure." : reason);
+  };
+  const body = () => {
+    if (props.content) return props.content();
+    if (showRecordedEdit()) return <div class="ws-step-detail">
+      <Show when={failureText()}>{reason => <div class="ws-step-failure st-bad"><ToolWords text={reason()} taskId={props.taskId} /></div>}</Show>
+      <Show when={detail()?.notice}>{notice => <div class="cap"><ToolWords text={notice()} taskId={props.taskId} /></div>}</Show>
+      <Show when={lines()?.length} fallback={<HistoricalEdit taskId={props.taskId} path={editPath()!} reference={props.editRef ?? (detail()?.callId && !detailFailed(detail()) ? { callId: detail()!.callId! } : undefined)} />}>
+        <DiffBox label={editPath() ? "Edit" : "Diff"} lines={lines()!.map(maskSecrets)} />
       </Show>
+    </div>;
+    return <Show when={recorded()} fallback={<Show when={detail()}>{d => <StepDetail step={d()} taskId={props.taskId} />}</Show>}>
+      <ToolDetail view={props.view} taskId={props.taskId} args={props.args} output={props.output} tail={props.tail}
+        active={props.active} pending={props.pending} commandRef={props.commandRef} fallbackCommand={props.fallbackCommand} />
+    </Show>;
+  };
+  return <div class="step tool-step" classList={{ "command-step": props.view.kind === "shell" }}>
+    <Show when={expandable()} fallback={<><div class="step-row">{row()}</div><Show when={file.error()}><div class="step-sub" role="alert">{file.error()}</div></Show></>}>
+      <Show when={editPath()} fallback={toggle()}>{path =>
+        <FileContext path={path()} source={file.source}>{toggle()}</FileContext>
+      }</Show>
+    </Show>
+    <Show when={open() && expandable()}><div class="step-sub" id={detailId}>
+      {body()}
       {props.extra}
     </div></Show>
   </div>;
+}
+
+type EvidenceStepProps = { taskId: string; state: OpenState; stateKey: string };
+
+/** A worker's result can name an edited path and counts even when no historical lines were retained. */
+export function RecordedEditStep(props: EvidenceStepProps & { path: string; add?: number; del?: number; lines?: string[]; editRef?: EditDiffRef; label?: string; tone?: string }) {
+  return <StepRow view={{kind: "edit", label: props.label ?? "Edited", icon: "pencil", target: props.path, detail: {path: props.path}}}
+    taskId={props.taskId} state={props.state} stateKey={props.stateKey} tone={props.tone} editLines={props.lines} editRef={props.editRef}
+    status={props.add !== undefined && props.del !== undefined ? <EditCounts add={props.add} del={props.del} /> : undefined} />;
+}
+
+/** The check's own output and source stay attached to this check even when a later attempt ran the same command. */
+export function VerificationStep(props: EvidenceStepProps & { check: Check; activity?: Activity }) {
+  const check = () => props.check;
+  const detail = createMemo(() => displayStep(props.activity?.args));
+  const ref = () => props.activity?.commandOutputRef ?? detail()?.commandOutputRef;
+  const command = () => detail()?.command ?? (props.activity?.command && !isToolName(props.activity.text) ? props.activity.text : undefined) ?? commandLine(check().command);
+  const recordedOutput = () => detail()?.output ?? props.activity?.output ?? check().output;
+  const label = () => check().running ? "Running" : command() && (check().outcome === "failed" || check().outcome === "passed") ? "Ran" : "Check";
+  const outcome = () => check().running ? "Running" : ({ passed: "Passed", failed: "Failed", not_run: "Not run", unverified: "Unverified" })[check().outcome];
+  const body = () => <div class="ws-step-detail">
+    <Show when={command() && check().name !== command()}><div><ToolWords text={check().name} taskId={props.taskId} /></div></Show>
+    <Show when={check().cwd}><div>Directory <code>{maskSecrets(check().cwd!)}</code></div></Show>
+    <Show when={!ref() && command()}>{text => <RecordedText raw full label="Input" text={maskSecrets(text())} missing="" />}</Show>
+    <Show when={!ref() && (check().exitCode ?? props.activity?.command?.exit) != null}><div>Exit {check().exitCode ?? props.activity?.command?.exit}</div></Show>
+    <Show when={check().detail}><div><ToolWords text={check().detail} taskId={props.taskId} /></div></Show>
+    <Show when={ref()} fallback={<>
+      <RecordedText label="Output" box="Command output" text={recordedOutput() !== undefined ? maskSecrets(recordedOutput()!) : props.activity?.command?.tail ? maskSecrets(props.activity.command.tail) : undefined}
+        missing={check().running ? "Waiting for output…" : "No output was recorded."} />
+      <Show when={recordedOutput() === undefined && props.activity?.command?.tail}><div class="cap">Recorded command tail only.</div></Show>
+    </>}><ToolDetail taskId={props.taskId} view={{kind: "shell", label: "Ran", icon: "terminal", target: command() ?? check().name, detail: null}}
+      fallbackCommand={command()} commandRef={ref()} pending={!!check().running} /></Show>
+  </div>;
+  return <StepRow view={{ kind: "shell", label: label(), icon: "terminal", target: command() ?? check().name, detail: null }}
+    taskId={props.taskId} state={props.state} stateKey={props.stateKey} content={body}
+    status={<span class={check().outcome === "failed" ? "st-bad" : undefined}>{outcome()}
+      <Show when={check().source}> · {check().source === "runtime" ? "Recorded by runtime" : "Reported by worker"}</Show>
+    </span>} />;
 }
 
 /** A turn's tool calls as one collapsed line that opens on its steps. The same block in Conversation and in a worker's feed. */
@@ -305,7 +523,7 @@ export function Fold(props: { text: string; open: boolean; onToggle: () => void;
       <button class="fold" aria-expanded={props.open ? "true" : "false"} onClick={() => props.onToggle()}>
         <I n={props.open ? "chevron-down" : "chevron-right"} s={14} />
         <Show when={props.loading}><I n="loader" s={12} class="spin ws-wait" /></Show>
-        <span class="fold-t">{props.text}</span>
+        <span class="fold-t"><ToolWords text={props.text} inert /></span>
       </button>
       <Show when={props.right}><span class="fold-r">{props.right}</span></Show>
     </div>

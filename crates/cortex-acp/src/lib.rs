@@ -850,7 +850,8 @@ impl Agent {
             }
             Err(e) => {
                 if let Some(id) = id {
-                    self.send(python_protocol::request_error(id, method, &e)).await?;
+                    self.send(python_protocol::request_error(id, method, &e))
+                        .await?;
                 }
                 Ok(())
             }
@@ -1131,12 +1132,22 @@ async fn command(
         "cortex-setup" => return reply_text(commands::setup(&host.connection_states().await?, ru)),
         "cortex-language" => match commands::language(&argument) {
             Some(value) => ("language", value),
-            None => return reply_text(if ru { "Использование: /cortex-language auto|en|ru" } else { "Usage: /cortex-language auto|en|ru" }),
+            None => {
+                return reply_text(if ru {
+                    "Использование: /cortex-language auto|en|ru"
+                } else {
+                    "Usage: /cortex-language auto|en|ru"
+                })
+            }
         },
         "cortex-model" => {
             let entries = host.listing().await?;
             if entries.is_empty() {
-                return reply_text(if ru { "Пока нет доступных моделей. Воспользуйтесь /cortex-setup, чтобы настроить авторизованное подключение к движку." } else { "No model is selectable yet. Use /cortex-setup to configure an authorized engine connection." });
+                return reply_text(if ru {
+                    "Пока нет доступных моделей. Воспользуйтесь /cortex-setup, чтобы настроить авторизованное подключение к движку."
+                } else {
+                    "No model is selectable yet. Use /cortex-setup to configure an authorized engine connection."
+                });
             }
             match commands::model(&argument, &entries) {
                 Some(route) => ("route", route),
@@ -1146,20 +1157,28 @@ async fn command(
                         format!("Модель {model} не найдена. Текущие варианты можно посмотреть через /cortex-status.")
                     } else {
                         format!("No matching model for {model}. Use /cortex-status to see the current options.")
-                    })
+                    });
                 }
             }
         }
         "cortex-effort" => {
             if argument.is_empty() {
-                return reply_text(if ru { "Укажите значение для /cortex-effort. Текущие варианты можно посмотреть через /cortex-status." } else { "/cortex-effort requires a value. Use /cortex-status to see the current options." });
+                return reply_text(if ru {
+                    "Укажите значение для /cortex-effort. Текущие варианты можно посмотреть через /cortex-status."
+                } else {
+                    "/cortex-effort requires a value. Use /cortex-status to see the current options."
+                });
             }
             if !options()
                 .await?
                 .as_array()
                 .is_some_and(|a| a.iter().any(|o| o["id"] == "thought_level"))
             {
-                return reply_text(if ru { "Для текущей модели нельзя выбрать уровень рассуждения. Посмотрите варианты через /cortex-status. Если модель недоступна, воспользуйтесь /cortex-setup." } else { "No thought level is selectable for the current model. Use /cortex-status to inspect options, or /cortex-setup if no model is available." });
+                return reply_text(if ru {
+                    "Для текущей модели нельзя выбрать уровень рассуждения. Посмотрите варианты через /cortex-status. Если модель недоступна, воспользуйтесь /cortex-setup."
+                } else {
+                    "No thought level is selectable for the current model. Use /cortex-status to inspect options, or /cortex-setup if no model is available."
+                });
             }
             ("thought_level", argument)
         }
@@ -1295,7 +1314,10 @@ async fn turn_history_page(
     after: &mut i64,
 ) -> io::Result<(Value, bool, Vec<Value>)> {
     let state = host.session(sid).await?;
-    let terminal = matches!(state["state"].as_str(), Some("COMPLETED" | "CANCELLED" | "PAUSED" | "FAILED"));
+    let terminal = matches!(
+        state["state"].as_str(),
+        Some("COMPLETED" | "CANCELLED" | "PAUSED" | "FAILED")
+    );
     if terminal {
         host.settled(sid).await?;
     }
@@ -1475,7 +1497,7 @@ async fn follow(
                     }
                     // Python `elicit_batch` members carry the optional `topic` tab label.
                     let members:Vec<_>=items.iter().filter(|m|m["batchId"]==batch).map(|m| {
-                        let mut v=json!({"questionId":m["questionId"],"question":m["prompt"],
+                        let mut v=json!({"questionId":m["questionId"],"question":question_display(m),
                             "options":m["options"].as_array().unwrap().iter().map(|o|o["label"].clone()).collect::<Vec<_>>()});
                         if m["topic"].is_string() {v["topic"]=m["topic"].clone();}
                         if let Some(position) = recommended_position(m) {
@@ -1509,7 +1531,8 @@ async fn follow(
                         .collect();
                     let body = question_card(d, &labels, ru);
                     let answer = permissions.question(sid, body, &cancelled).await;
-                    if let Some(option) = answer.ok()
+                    if let Some(option) = answer
+                        .ok()
                         .and_then(|a| card_choice(&a, &labels))
                         .and_then(|index| d["options"][index]["optionId"].as_str())
                     {
@@ -1528,6 +1551,14 @@ async fn follow(
 /// question card only by this marker, tool call id and option-id shape. Paseo
 /// needs at least one action, so an option-less question offers Python's
 /// instructional action, which is never an answer.
+fn question_display(d: &Value) -> String {
+    let question = d["prompt"].as_str().unwrap_or_default();
+    match d["description"].as_str() {
+        Some(description) => format!("{question}\n\n{description}"),
+        None => question.to_owned(),
+    }
+}
+
 fn question_card(d: &Value, labels: &[&str], ru: bool) -> Value {
     let shown: Vec<&str> = if labels.is_empty() {
         vec![if ru {
@@ -1546,7 +1577,7 @@ fn question_card(d: &Value, labels: &[&str], ru: bool) -> Value {
             json!({"optionId":format!("cortex-question-{}",i+1),"name":recommended_label(label, mark, ru),"kind":"allow_once"})
         })
         .collect();
-    let question = d["prompt"].as_str().unwrap_or_default();
+    let question = question_display(d);
     let question: String = question.chars().take(4000).collect();
     let mut input = json!({"__cortex_question":true,"questionId":d["questionId"],
         "question":question,"language":if ru {"ru"} else {"en"}});
@@ -1569,7 +1600,10 @@ fn recommended_label(label: &str, recommended: bool, ru: bool) -> String {
 }
 
 fn recommended_position(decision: &Value) -> Option<usize> {
-    decision["options"].as_array()?.iter().position(|option| option["recommended"] == true)
+    decision["options"]
+        .as_array()?
+        .iter()
+        .position(|option| option["recommended"] == true)
         .map(|index| index + 1)
 }
 /// The offered position a selected card option names, if any.

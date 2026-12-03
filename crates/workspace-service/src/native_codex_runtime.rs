@@ -564,17 +564,31 @@ mod tests {
     #[test]
     fn permission_layers_define_the_worker_profile() {
         let layers = super::permission_layers();
-        let values: Vec<&str> = layers.iter().skip(1).step_by(2).map(String::as_str).collect();
+        let values: Vec<&str> = layers
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .map(String::as_str)
+            .collect();
         assert!(layers.iter().step_by(2).all(|flag| flag == "-c"));
         assert_eq!(values[0], r#"default_permissions=":workspace""#);
         assert!(values[1].starts_with(
             r#"permissions.cortex-workspace={extends=":workspace",filesystem={":project_roots"={".cortex"="read",".cortex-dev"="read","#
         ));
         assert!(values[1].ends_with(r#""credentials.json"="read"}}}"#));
-        assert_eq!(&values[2..], [r#"approval_policy="on-request""#, r#"approvals_reviewer="user""#]);
+        assert_eq!(
+            &values[2..],
+            [
+                r#"approval_policy="on-request""#,
+                r#"approvals_reviewer="user""#
+            ]
+        );
         assert_eq!(
             crate::native_engine_policy::CODEX_WORKER_PROFILE_MODE,
-            format!("permission-profile:{}", crate::native_engine_policy::CODEX_WORKER_PROFILE)
+            format!(
+                "permission-profile:{}",
+                crate::native_engine_policy::CODEX_WORKER_PROFILE
+            )
         );
     }
 
@@ -585,8 +599,13 @@ mod tests {
     #[ignore = "requires the bundled Codex CLI 0.166.0 binary and unprivileged namespaces"]
     fn real_codex_sandbox_keeps_profile_paths_read_only() {
         let binary = std::env::var_os("CORTEX_TEST_CODEX_CLI").expect("set CORTEX_TEST_CODEX_CLI");
-        let base = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap()
-            .join(format!(".cache/cortex-profile-probe-{}", std::process::id()));
+        let base = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap()
+            .join(format!(
+                ".cache/cortex-profile-probe-{}",
+                std::process::id()
+            ));
         let (project, codex_home) = (base.join("project"), base.join("codex-home"));
         std::fs::create_dir_all(project.join("src")).unwrap();
         std::fs::create_dir_all(project.join(".cortex")).unwrap();
@@ -594,9 +613,25 @@ mod tests {
         std::fs::create_dir_all(&codex_home).unwrap();
         let run = |target: &str| {
             let mut args = super::permission_layers();
-            args.extend(["sandbox", "-P", crate::native_engine_policy::CODEX_WORKER_PROFILE, "-C"].map(String::from));
+            args.extend(
+                [
+                    "sandbox",
+                    "-P",
+                    crate::native_engine_policy::CODEX_WORKER_PROFILE,
+                    "-C",
+                ]
+                .map(String::from),
+            );
             args.push(project.to_str().unwrap().to_owned());
-            args.extend(["--", "sh", "-c", &format!("mkdir -p \"$(dirname {target})\" && echo x > {target}")].map(String::from));
+            args.extend(
+                [
+                    "--",
+                    "sh",
+                    "-c",
+                    &format!("mkdir -p \"$(dirname {target})\" && echo x > {target}"),
+                ]
+                .map(String::from),
+            );
             std::process::Command::new(&binary)
                 .args(&args)
                 .env("CODEX_HOME", &codex_home)
@@ -607,7 +642,13 @@ mod tests {
                 .success()
         };
         assert!(run("src/ordinary"));
-        for target in [".cortex/injected", ".cortex-dev/injected", ".env", ".cortex-dev-owner.json", ".git/qa-note"] {
+        for target in [
+            ".cortex/injected",
+            ".cortex-dev/injected",
+            ".env",
+            ".cortex-dev-owner.json",
+            ".git/qa-note",
+        ] {
             assert!(!run(target), "{target}");
             assert!(!project.join(target).exists(), "{target}");
         }

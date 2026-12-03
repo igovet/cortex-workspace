@@ -87,19 +87,23 @@ state, result acceptance, Git contents or conversation history. A cold window re
 snapshot before waiting for the service, then reconciles registered identity
 and live state. Corrupt, oversized, wrong-actor or incomplete snapshots are ignored;
 removed projects and changed roots are discarded when the registry answers.
-Storage denial or quota exhaustion falls back to live reads. A fresh profile with
-no prior snapshot must obtain real data; no rows or success states are invented.
+Each changed project gets its own cache write. Storage denial or quota
+exhaustion falls back to live reads. A fresh profile with no prior snapshot
+obtains the board from the service.
 
-With `native.board`, one bounded `tasks.board` request reads up to 1,000 tasks in
-one SQLite snapshot (768 KiB reply ceiling). The client then reads saved owner
-overlays and sprint membership with `product.board` and publishes them with the
-task rows, even if the board answers after the presentation deadline. A native
+With `native.board.snapshot`, one request reads up to 1,000 compact task cards,
+saved owner overlays and sprint membership from the same SQLite snapshot. The
+card query selects the visible execution fields and leaves the runtime plan and
+full result in the store. A separate read connection assembles the board while
+the project's live reader continues delivering events and conversation updates.
+The legacy `native.board` and `product.board` reads remain available. A native
 delta that introduces a task triggers this paired read; a delta that only
 changes known rows can still apply directly. Older background reads cannot
 introduce or reclassify a newly observed row ahead of its paired board.
-Conversations, decisions,
-results, workers and repository details enrich that board separately and cannot
-hold task placement behind full conversation replay. Generation/watermark and
+Conversations, decisions, results, workers and repository details enrich that
+board separately. With the combined board, an opened task or an event for a
+specific task can request its result body while other cards keep their compact
+projection. Generation/watermark and
 owner-command fences discard obsolete enrichment. A details read overtaken by
 newer stream events (for example a Working task's activity) is not a failure: it
 is discarded and reread against the newer snapshot. Persistent detail failures
@@ -286,14 +290,16 @@ in progress can finish on its own.
 The reader tails committed public outbox metadata and publishes selected task
 DTOs through Core's bounded, generation-local event stream. The existing socket
 subscription forwards validated `native_delta` and
-`native_resync` messages. Contiguous small task changes update the window cache;
-only changed tasks reread related history/decisions/results, not the task list or
-machine facts. History for a changed task is still read in bounded complete pages,
-not append-only replication. Gaps, retention loss, oversized batches, changed
-generations or conflicting entity bases request resnapshot. A native patch that
-arrives during a coherent presentation read is queued and installed by version
-after that read, preserving cached Git and owner overlays. Neither a read nor a
-patch grants process, review or completion authority.
+`native_resync` messages. Contiguous task changes update the affected cards,
+decisions and results. An open conversation reads new entries in bounded pages
+from its confirmed cursor. Structural changes read machine facts for the affected
+visible tasks. Gaps, retention loss, oversized batches, changed generations or
+conflicting entity bases request a new project snapshot. A reconnect refreshes
+all registered projects. Pending replies from before the stream break expire,
+and the window shows its last confirmed board while the fresh read is in progress.
+Patches that arrive during that read are installed in delivery order when their
+versions still apply. Read and stream data carry no process, review or completion
+authority.
 
 ### Reads follow what is on screen
 

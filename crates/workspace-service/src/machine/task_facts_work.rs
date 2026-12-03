@@ -2,6 +2,9 @@
 //! Shapes the port cannot assess make the whole result's evidence unavailable
 //! (warnings, no acceptance, no pass); they never select another interpreter.
 use super::task_facts::safe_bytes;
+use cortex_core::lifecycle::reconciliation::{
+    covered_by_reviewed_verification, current_reviewed_verification,
+};
 use cortex_core::{CoreError, CoreResult, Store};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -100,7 +103,15 @@ fn not_run_row(
     }
     row
 }
-fn outcome_words(outcome: &str) -> &'static str {
+fn outcome_words(outcome: &str, russian: bool) -> &'static str {
+    if russian {
+        return match outcome {
+            "failed" => "завершилась неудачно",
+            "not_run" => "не запускалась",
+            "unverified" => "не подтверждена сохранённой записью о запуске",
+            _ => "не имеет подтверждённого результата",
+        };
+    }
     match outcome {
         "failed" => "failed",
         "not_run" => "was not run",
@@ -110,7 +121,7 @@ fn outcome_words(outcome: &str) -> &'static str {
 }
 /// One open check that keeps Accept off, in plain words and bounded, so the reason
 /// names what blocks instead of a generic instruction (`Evidence::blocking`).
-fn open_note(stage: &str, check: &Value, outcome: &str) -> String {
+fn open_note(stage: &str, check: &Value, outcome: &str, russian: bool) -> String {
     let who = if stage == "review" {
         "Reviewer"
     } else {
@@ -124,10 +135,17 @@ fn open_note(stage: &str, check: &Value, outcome: &str) -> String {
         .chars()
         .take(160)
         .collect();
-    format!(
-        "{who} check \u{201c}{name}\u{201d} {}.",
-        outcome_words(outcome)
-    )
+    let outcome = outcome_words(outcome, russian);
+    if russian {
+        let who = if stage == "review" {
+            "ревьюера"
+        } else {
+            "исполнителя"
+        };
+        format!("Проверка {who} «{name}» {outcome}.")
+    } else {
+        format!("{who} check \u{201c}{name}\u{201d} {outcome}.")
+    }
 }
 /// Whether every file this task recorded writing (Cortex project writes and their
 /// reconciliations, before its verification event `before`) still holds exactly the
@@ -433,12 +451,112 @@ fn policy(check: &Value) -> bool {
 }
 /// The repository's explicit no-paid reporting convention. Only a skipped
 /// observation outside the runtime verification plan can be informational.
-fn optional_paid_observation(check: &Value, expected: &[Value]) -> bool {
+fn optional_paid_observation(
+    check: &Value,
+    expected: &[Value],
+    required_live: bool,
+    offline_scope: bool,
+) -> bool {
     let command = &check["command"];
-    check["outcome"] == "not_run"
+    !required_live
+        && check["outcome"] == "not_run"
         && check["tool_call_ref"].is_null()
         && (command.is_null() || (paid_command(command) && !expected.contains(command)))
-        && check["blocker"].as_str().is_some_and(unrequested_paid)
+        && check["blocker"].as_str().is_some_and(|reason| {
+            unrequested_paid(reason)
+                || offline_scope && command.is_null() && offline_assignment_paid_observation(reason)
+        })
+}
+
+#[derive(Default)]
+struct LiveScope {
+    offline_tests: bool,
+    procedure: bool,
+    required: bool,
+}
+
+impl LiveScope {
+    /// Older plans store prose outcomes. Only an explicit documentation
+    /// deliverable establishes procedural scope. Any other live/voice obligation
+    /// keeps the check open, including one without command arguments.
+    fn observe(&mut self, text: &str) {
+        let text = text.to_lowercase();
+        for sentence in text.split(['.', '!', '?', '\n']) {
+            let mut follows_procedure = false;
+            for clause in sentence.split(';').map(str::trim) {
+                self.offline_tests |= clause.contains("offline")
+                    && (clause.contains("test") || clause.contains("validat"));
+                let procedure = qualification_procedure(clause);
+                let disclosure = follows_procedure
+                    && clause
+                        .strip_suffix(" alone do not qualify a voice")
+                        .is_some_and(|subject| {
+                            !subject.is_empty() && subject.chars().all(char::is_alphabetic)
+                        });
+                self.procedure |= procedure;
+                self.required |= live_qualification_mentioned(clause) && !procedure && !disclosure;
+                follows_procedure = procedure;
+            }
+        }
+    }
+
+    fn offline_procedure(&self) -> bool {
+        self.offline_tests && self.procedure && !self.required
+    }
+}
+
+fn live_qualification_mentioned(text: &str) -> bool {
+    [
+        "live qualification",
+        "live check",
+        "live provider",
+        "live test",
+        "live probe",
+        "paid run",
+        "voice qualification",
+        "qualify a voice",
+        "listen to",
+        "прослуш",
+        "живую проверку",
+        "живой проверки",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+}
+
+/// A documentation clause ends at its procedure object. Extra predicates in
+/// the same clause, even after a documentation object, leave the live check open.
+fn qualification_procedure(clause: &str) -> bool {
+    let Some(object) = ["publish ", "document ", "describe ", "write "]
+        .iter()
+        .find_map(|&verb| clause.strip_prefix(verb))
+    else {
+        return false;
+    };
+    let (other, procedure) = object.split_once(" and ").unwrap_or(("", object));
+    !live_qualification_mentioned(other)
+        && matches!(
+            procedure,
+            "live qualification procedure"
+                | "a live qualification procedure"
+                | "the live qualification procedure"
+                | "bounded live qualification procedure"
+                | "a bounded live qualification procedure"
+                | "the bounded live qualification procedure"
+        )
+}
+
+/// Compatibility for published reports that recorded an offline-only assignment
+/// and a separately authorized follow-up instead of the standard no-paid phrase.
+fn offline_assignment_paid_observation(reason: &str) -> bool {
+    let reason = reason.trim().to_ascii_lowercase();
+    reason.split_once(';').is_some_and(|(scope, follow_up)| {
+        scope.contains("offline")
+            && scope.contains("only")
+            && (scope.contains("test") || scope.contains("validat"))
+            && follow_up.contains("separately authorized")
+            && follow_up.contains("paid run")
+    })
 }
 /// The documented blocker of a paid live check the owner did not request, in English
 /// or Russian, optionally followed by more detail ("... for this recovery; ..."):
@@ -524,6 +642,7 @@ fn evaluate_exact(
     native: Option<&str>,
     own_writes: bool,
 ) -> CoreResult<Evidence> {
+    let russian = cortex_core::lifecycle::domain::task_language_tx(db, task)? == "ru";
     let native_task: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type IN ('TASK_CREATED','NATIVE_TASK_ADOPTED')
             AND json_extract(payload_json,'$.execution_host')='rust')",
@@ -539,6 +658,36 @@ fn evaluate_exact(
     let plan: Value = serde_json::from_str(plan.as_deref().unwrap_or("{}"))?;
     let empty = Value::Array(vec![]);
     let expected = commands(plan.get("verification").unwrap_or(&empty))?;
+    let mut plan_scope = LiveScope::default();
+    for outcome in plan["outcomes"].as_array().into_iter().flatten() {
+        if let Some(statement) = outcome["statement"].as_str() {
+            plan_scope.observe(statement);
+        }
+    }
+    let goal: Option<String> = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.goal') FROM runtime_events
+             WHERE task_id=? AND type='NATIVE_START_ADMITTED' ORDER BY id DESC LIMIT 1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let mut goal_scope = LiveScope::default();
+    if let Some(goal) = goal {
+        goal_scope.observe(&goal);
+    }
+    // The admitted goal and outcome statements do not contain subsequent
+    // owner input. Without its scope, leave paid observations open for review.
+    let later_owner_input = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?
+           AND type IN ('USER_STEERING','STEERING_DELIVERED','STEERING_COORDINATION_DELIVERED',
+                        'USER_ANSWER_RECEIVED','WORKER_USER_ANSWER_RECEIVED'))",
+        [task],
+        |r| r.get::<_, bool>(0),
+    )?;
+    let required_live = plan_scope.required || goal_scope.required || later_owner_input;
+    let offline_scope = plan_scope.offline_procedure() && goal_scope.offline_procedure();
     let verification: Option<(i64,String,String)> = db.query_row("SELECT id,type,payload_json FROM runtime_events WHERE task_id=? AND type IN ('VERIFICATION_PASSED','VERIFICATION_FAILED') ORDER BY id DESC LIMIT 1",
         [task], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     let work: bool = db.query_row(
@@ -574,13 +723,18 @@ fn evaluate_exact(
         for i in 0..expected.len().max(checks.len()) {
             let check = checks.get(i);
             let checkout_matches = match check {
-                Some(check) => cortex_core::workspace::worktrees::receipt_matches(db, task, check, true)?,
+                Some(check) => {
+                    cortex_core::workspace::worktrees::receipt_matches(db, task, check, true)?
+                }
                 None => false,
             };
             let outcome = match check {
                 None => "not_run",
                 Some(c)
-                    if !current || !checkout_matches || expected.get(i) != c.get("argv") || c["complete"] != true =>
+                    if !current
+                        || !checkout_matches
+                        || expected.get(i) != c.get("argv")
+                        || c["complete"] != true =>
                 {
                     "unverified"
                 }
@@ -647,11 +801,13 @@ fn evaluate_exact(
                 ));
             }
             if open && !manual && native_task {
-                blocking.push(format!(
-                    "Runtime check {} {}.",
-                    i + 1,
-                    outcome_words(outcome)
-                ));
+                let ordinal = i + 1;
+                let outcome = outcome_words(outcome, russian);
+                blocking.push(if russian {
+                    format!("Проверка Cortex №{ordinal} {outcome}.")
+                } else {
+                    format!("Runtime check {ordinal} {outcome}.")
+                });
             }
             unexplained |= unaccounted;
             count += 1;
@@ -688,10 +844,11 @@ fn evaluate_exact(
                     (task, *id),
                     |r| r.get(0),
                 )?;
-            // The checkout the verification ran in: `checkout_digest` when it was bound
-            // to the task's own files (its `revision_digest` is then that binding).
+            // With a task-file review binding, drift detection compares the
+            // separately observed whole checkout.
             let checkout = value
-                .get("checkout_digest")
+                .get("observed_checkout_digest")
+                .or_else(|| value.get("checkout_digest"))
                 .unwrap_or(&value["revision_digest"]);
             let actual = if native_task && native.is_some_and(|d| *checkout == d) {
                 native.map(str::to_owned)
@@ -754,6 +911,11 @@ fn evaluate_exact(
     let has_review = nodes.iter().any(|n| n.0 == "review");
     let mut approved = false;
     let settled = native_task && verified && observed.is_some();
+    let reviewed_verification = if settled {
+        current_reviewed_verification(db, task)?
+    } else {
+        None
+    };
     let mut superseded = Vec::new();
     for (stage, assignment, raw) in nodes {
         let result: Value = serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
@@ -849,7 +1011,11 @@ fn evaluate_exact(
         for (index, check) in checks.iter().enumerate() {
             // Python `active_checks`: a freshly re-derived withdrawal is omitted
             // (the index of later checks is unchanged).
-            if omitted[index] {
+            if omitted[index]
+                || !cortex_core::lifecycle::review::private_handoff::current_limit(
+                    db, task, &result, check,
+                )?
+            {
                 continue;
             }
             let original = check["outcome"].as_str().unwrap_or("unknown");
@@ -863,6 +1029,11 @@ fn evaluate_exact(
                 _ => "unknown",
             };
             let target = matches!(original, "not_run" | "unverified");
+            let required_paid_observation = required_live
+                && original == "not_run"
+                && check["blocker"].as_str().is_some_and(|reason| {
+                    unrequested_paid(reason) || offline_assignment_paid_observation(reason)
+                });
             let receipt_policy = check["tool_call_ref"]
                 .as_str()
                 .is_some_and(|r| paid_receipts.contains(r));
@@ -896,11 +1067,30 @@ fn evaluate_exact(
             let manual = if receipt_policy {
                 false
             } else if target {
-                !nonempty_command(&check["command"]) && !policy(check)
+                !nonempty_command(&check["command"]) && !policy(check) && !required_paid_observation
             } else {
                 matches!(outcome, "not_run" | "unverified")
             };
-            let policy_gap = (target && policy(check)) || receipt_policy;
+            let policy_gap =
+                (target && policy(check)) || receipt_policy || required_paid_observation;
+            let attempt = attempts.get(assignment.as_deref(), index);
+            if matches
+                && !policy_gap
+                && attempt.is_none()
+                && reviewed_verification.as_ref().is_some_and(|pass| {
+                    covered_by_reviewed_verification(
+                        pass,
+                        result["project_digest"].as_str(),
+                        revision,
+                        check,
+                    )
+                })
+            {
+                // The runtime row is the result of this check, with its receipt
+                // and original index. Omit the worker's preliminary declaration.
+                count += 1;
+                continue;
+            }
             // A native result whose runtime verification of this exact version passed
             // on the unchanged folder: a self-reported check that is only unconfirmed
             // or not run (never a failure, never a policy-blocked one) is a visible
@@ -910,14 +1100,15 @@ fn evaluate_exact(
             // list for review) is not a self-reported claim: it stays a manual check.
             let superseded_by_verification = settled
                 && matches!(outcome, "not_run" | "unverified")
+                && attempt.is_none()
+                && !(outcome == "not_run" && expected.contains(&check["command"]))
                 && !policy_gap
                 && check["source"] != "runtime";
-            let attempt = attempts.get(assignment.as_deref(), index);
             let optional_policy = settled
                 && matches
                 && attempt.is_none()
                 && !receipt_policy
-                && optional_paid_observation(check, expected);
+                && optional_paid_observation(check, expected, required_live, offline_scope);
             if outcome == "not_run" {
                 let attempt_reason = attempt.and_then(|a| a.blocker.as_deref());
                 let reason = attempt_reason
@@ -927,10 +1118,10 @@ fn evaluate_exact(
                     } else {
                         "No execution was recorded for this check."
                     });
-                not_run_checks.push(not_run_row(
+                let mut row = not_run_row(
                     check["name"].as_str().unwrap_or(""),
                     check.get("command"),
-                    if attempt_reason.is_some() {
+                    if attempt_reason.is_some() || check["source"] == "runtime" {
                         "runtime"
                     } else {
                         "worker"
@@ -939,7 +1130,11 @@ fn evaluate_exact(
                     manual,
                     reason,
                     superseded_by_verification || policy_gap || attempt_reason.is_some(),
-                ));
+                );
+                if superseded_by_verification || optional_policy {
+                    row["blocking"] = json!(false);
+                }
+                not_run_checks.push(row);
             }
             if outcome == "unverified" && manual && check["source"] == "runtime" {
                 // A limitation the runtime recorded is shown to the owner as a manual check
@@ -972,11 +1167,10 @@ fn evaluate_exact(
             count_open(&mut open_counts, outcome, manual);
             acknowledge |= open;
             let unaccounted = open
-                && !(target && policy(check))
-                && !receipt_policy
+                && !policy_gap
                 && (outcome != "not_run" || attempts.get(assignment.as_deref(), index).is_none());
             if open && native_task {
-                blocking.push(open_note(&stage, check, outcome));
+                blocking.push(open_note(&stage, check, outcome, russian));
             }
             unexplained |= unaccounted;
             count += 1;
@@ -1028,4 +1222,3 @@ fn evaluate_exact(
         not_run_checks,
     })
 }
-

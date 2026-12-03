@@ -77,7 +77,11 @@ fn unquoted(mut line: &str, open: &mut Option<String>) -> String {
 
 /// The inline quotation still open after `text`, starting from `open`. A streamed
 /// segment is not split while a quotation is open, and a later segment continues it.
-pub(crate) fn quotation_after(text: &str, open: Option<String>, line_has_text: bool) -> Option<String> {
+pub(crate) fn quotation_after(
+    text: &str,
+    open: Option<String>,
+    line_has_text: bool,
+) -> Option<String> {
     let mut open = open;
     scan("", text, &mut open, line_has_text);
     open
@@ -160,7 +164,12 @@ pub(crate) fn obvious_mismatch(language: &str, text: &str) -> bool {
 /// [`obvious_mismatch`] for one streamed segment: `open` carries an inline quotation
 /// open across segment boundaries in and out, so quoted evidence that spans lines or
 /// segments is never read as prose. Every line is scanned to settle `open`.
-pub(crate) fn mismatch_from(language: &str, text: &str, open: &mut Option<String>, line_has_text: bool) -> bool {
+pub(crate) fn mismatch_from(
+    language: &str,
+    text: &str,
+    open: &mut Option<String>,
+    line_has_text: bool,
+) -> bool {
     scan(language, text, open, line_has_text)
 }
 
@@ -235,7 +244,10 @@ fn publication_language(
 ) -> cortex_core::CoreResult<&'static str> {
     // Only the coordinator's owner-facing chat follows the task selection.
     if identity.role == "coordinator"
-        && matches!(name, "user_question_request" | "synthesis_submit" | "answer_submit")
+        && matches!(
+            name,
+            "user_question_request" | "synthesis_submit" | "answer_submit"
+        )
     {
         return cortex_core::lifecycle::domain::task_language_tx(db, &identity.task);
     }
@@ -262,7 +274,7 @@ fn mismatches(language: &str, value: &Value) -> bool {
 }
 
 fn question_field(language: &str, form: &Value, prefix: &str) -> Option<String> {
-    for field in ["question", "topic"] {
+    for field in ["question", "description", "topic"] {
         if mismatches(language, &form[field]) {
             return Some(format!("{prefix}{field}"));
         }
@@ -329,8 +341,22 @@ pub(super) fn mismatch_field(language: &str, name: &str, args: &Value) -> Option
             "result_submit" => mismatches(language, &args["blocker"]["detail"])
                 .then(|| "blocker.detail".to_owned())
                 .or_else(|| item_field(language, args, "remaining", &[]))
-                .or_else(|| item_field(language, args, "checks", &["name", "blocker", "probe_withdrawn"]))
-                .or_else(|| item_field(language, args, "not_covered", &["item", "blocker", "reason"]))
+                .or_else(|| {
+                    item_field(
+                        language,
+                        args,
+                        "checks",
+                        &["name", "blocker", "probe_withdrawn"],
+                    )
+                })
+                .or_else(|| {
+                    item_field(
+                        language,
+                        args,
+                        "not_covered",
+                        &["item", "blocker", "reason"],
+                    )
+                })
                 .or_else(|| item_field(language, args, "findings", &["fix"]))
                 .or_else(|| item_field(language, args, "goal_coverage", &["note"])),
             _ => None,
@@ -467,11 +493,26 @@ mod tests {
         let open = quotation_after("Цитата: «The tests passed and", None, false);
         assert_eq!(open.as_deref(), Some("»"));
         let mut carried = open.clone();
-        assert!(!mismatch_from("ru", "the report is ready for you to review.\n", &mut carried, false));
+        assert!(!mismatch_from(
+            "ru",
+            "the report is ready for you to review.\n",
+            &mut carried,
+            false
+        ));
         assert_eq!(carried, open);
-        assert!(!mismatch_from("ru", "Then the remaining part.» Готово.", &mut carried, false));
+        assert!(!mismatch_from(
+            "ru",
+            "Then the remaining part.» Готово.",
+            &mut carried,
+            false
+        ));
         assert_eq!(carried, None);
-        assert!(mismatch_from("ru", "Please review the report and choose the route.", &mut carried, false));
+        assert!(mismatch_from(
+            "ru",
+            "Please review the report and choose the route.",
+            &mut carried,
+            false
+        ));
         let ticks = quotation_after("Команда: ``cargo test", None, false);
         assert_eq!(ticks.as_deref(), Some("``"));
         assert_eq!(quotation_after("\n\n", ticks, true), None);
@@ -500,10 +541,9 @@ mod tests {
         use std::os::unix::fs::DirBuilderExt;
 
         use cortex_core::{
-            OpenMode, ProjectKey, Store, StoreChannel,
             channels::{self, Principal},
             lifecycle::{FoundationGuards, TaskMachine},
-            TaskState,
+            OpenMode, ProjectKey, Store, StoreChannel, TaskState,
         };
 
         struct Scratch(std::path::PathBuf);
@@ -514,7 +554,10 @@ mod tests {
         }
         let root =
             std::env::temp_dir().join(format!("language-guard-{}", crate::identity().unwrap()));
-        std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
         let scratch = Scratch(root);
         let store = Store::open(
             ProjectKey::new(&scratch.0, StoreChannel::Dev).unwrap(),
@@ -523,7 +566,16 @@ mod tests {
         .unwrap();
         let machine = TaskMachine::new(&store);
         let owner = machine.create("t", "English fixture", "owner").unwrap();
-        machine.transition("t", &owner, "planning", TaskState::Planning, None, &FoundationGuards).unwrap();
+        machine
+            .transition(
+                "t",
+                &owner,
+                "planning",
+                TaskState::Planning,
+                None,
+                &FoundationGuards,
+            )
+            .unwrap();
         let (credential, who) = store
             .write(|db| {
                 cortex_core::lifecycle::event_tx(
@@ -534,31 +586,52 @@ mod tests {
                 )?;
                 let credential = channels::issue_tx(db, "t", &owner, Principal::Coordinator)?;
                 channels::bind_session_tx(db, &credential, "language-session")?;
-                let who = channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
+                let who =
+                    channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
                 Ok((credential, who))
             })
             .unwrap();
         let mismatch = |name: &str, args: &Value| {
-            store.read(|db| live_mismatch(db, &who, &credential.channel_id, name, args)).unwrap()
+            store
+                .read(|db| live_mismatch(db, &who, &credential.channel_id, name, args))
+                .unwrap()
         };
         let documents = |name: &str, args: &Value| {
             crate::native_documents::execute(&store, &credential, &who, name, args)
         };
         let question = json!({"question":"Как действуем?", "options":["OpenAI Codex", "Please choose the other route."],"request_key":"q"});
-        assert_eq!(mismatch("user_question_request", &question), Some(("ru", "options[1]".into())));
-        assert_eq!(mismatch("user_question_request", &json!({"question":"Проверьте отчёт и выберите вариант."})), None);
+        assert_eq!(
+            mismatch("user_question_request", &question),
+            Some(("ru", "options[1]".into()))
+        );
+        assert_eq!(
+            mismatch(
+                "user_question_request",
+                &json!({"question":"Проверьте отчёт и выберите вариант."})
+            ),
+            None
+        );
         for name in ["synthesis_submit", "answer_submit"] {
-            assert_eq!(mismatch(name, &json!({"text":"The result is ready."})), Some(("ru", "text".into())));
+            assert_eq!(
+                mismatch(name, &json!({"text":"The result is ready."})),
+                Some(("ru", "text".into()))
+            );
             assert_eq!(mismatch(name, &json!({"text":"Проверка завершена."})), None);
             let mut answer = json!({"text":"Проверка завершена.", "not_verified":[{
                 "item":"The release was tested on the production server.",
                 "description":"Проверка выпуска на сервере", "blocker":"Доступ отсутствует."
             }]});
             assert_eq!(mismatch(name, &answer), None);
-            answer["not_verified"][0].as_object_mut().unwrap().remove("description");
+            answer["not_verified"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("description");
             assert_eq!(mismatch(name, &answer), None);
             answer["not_verified"][0]["blocker"] = json!("The deployment is unavailable.");
-            assert_eq!(mismatch(name, &answer), Some(("ru", "not_verified[0].blocker".into())));
+            assert_eq!(
+                mismatch(name, &answer),
+                Some(("ru", "not_verified[0].blocker".into()))
+            );
         }
         for (tool, field) in [
             ("escalation_request", "question"),
@@ -568,14 +641,25 @@ mod tests {
             ("result_submit", "report"),
         ] {
             assert_eq!(mismatch(tool, &json!({(field): "The test was run."})), None);
-            assert_eq!(mismatch(tool, &json!({(field): "Проверка завершена."})), Some(("en", field.into())));
+            assert_eq!(
+                mismatch(tool, &json!({(field): "Проверка завершена."})),
+                Some(("en", field.into()))
+            );
         }
 
-        let draft = documents("create_draft", &json!({"template":"general","request_key":"draft"})).unwrap();
+        let draft = documents(
+            "create_draft",
+            &json!({"template":"general","request_key":"draft"}),
+        )
+        .unwrap();
         let first_line = draft["required_first_line"].as_str().unwrap();
         let write = |body: &str, key: &str| {
-            documents("draft_write", &json!({"draft_id":draft["draft_id"],"request_key":key,
-                "content":format!("{first_line}\n\n{body}\n")})).unwrap();
+            documents(
+                "draft_write",
+                &json!({"draft_id":draft["draft_id"],"request_key":key,
+                "content":format!("{first_line}\n\n{body}\n")}),
+            )
+            .unwrap();
         };
         let mut meta = json!({"title":"Verification","summary":"The test was run.","author":"Coordinator",
             "draft_id":draft["draft_id"],"request_key":"publication"});
@@ -591,16 +675,27 @@ mod tests {
             documents("write_report", &meta).unwrap_err().code(),
             "publication_language_mismatch"
         );
-        let report_count = || store.read(|db| {
-            Ok(db.query_row("SELECT count(*) FROM reports WHERE task_id='t'", [], |r| r.get::<_, i64>(0))?)
-        }).unwrap();
+        let report_count = || {
+            store
+                .read(|db| {
+                    Ok(
+                        db.query_row("SELECT count(*) FROM reports WHERE task_id='t'", [], |r| {
+                            r.get::<_, i64>(0)
+                        })?,
+                    )
+                })
+                .unwrap()
+        };
         assert_eq!(report_count(), 0);
         write("The test was run.\n\n> Проверка завершена.", "write-en");
         meta["request_key"] = json!("corrected-publication");
         let published = documents("write_report", &meta).unwrap();
         assert!(published["report_id"].is_string(), "{published}");
         assert_eq!(report_count(), 1);
-        assert_eq!(documents("write_report", &meta).unwrap()["report_id"], published["report_id"]);
+        assert_eq!(
+            documents("write_report", &meta).unwrap()["report_id"],
+            published["report_id"]
+        );
         drop(store);
     }
 }

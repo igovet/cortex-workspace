@@ -236,6 +236,37 @@ mod tests {
     }
 
     #[test]
+    fn an_aggregate_progress_snapshot_does_not_bind_an_external_run() {
+        let fixture = Fixture::new();
+        let path = "observations.jsonl";
+        fixture.write(path, concat!(
+            r#"{"observed_utc":"2026-01-01T00:00:00Z","runs":[{"id":"run-1","status":"running"}],"terminal":false}"#,
+            "\n",
+        ));
+        assert_eq!(
+            fixture.observe(path),
+            Error("external_job_artifact_invalid")
+        );
+        fixture.write(
+            path,
+            concat!(r#"{"run_id":"run-1","status":"running"}"#, "\n"),
+        );
+        assert_eq!(fixture.observe(path), Running);
+        fixture.write(
+            path,
+            concat!(
+                r#"{"run_id":"run-1","status":"running"}"#,
+                "\n",
+                r#"{"run_id":"run-10","status":"success"}"#,
+                "\n",
+                r#"{"run_id":"run-1","status":"success"}"#,
+                "\n",
+            ),
+        );
+        assert_eq!(fixture.observe(path), Success);
+    }
+
+    #[test]
     fn object_requires_exact_identity_status_and_complete_bounded_json() {
         let fixture = Fixture::new();
         let path = "status.json";

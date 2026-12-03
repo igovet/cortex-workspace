@@ -191,6 +191,16 @@ if (query.get("world") === "review") {
   // `pages` adds a draft, an accepted and a closed task, a sprint being planned and the model choices, for every other page.
   const port = scriptedPort({ capabilities: { everything: true, operations: [] } });
   // The coordinator's record as its transcript keeps it: each reply in the pieces it streamed in, between folded tool steps.
+  if (query.has("report")) {
+    const markdown = "После независимого ревью файлы изменились. Проверьте текущую редакцию перед принятием результата.";
+    port.port.readReport = async (taskId, reportId, cursor, limit) => {
+      if (taskId !== "c-ask" || reportId !== "r_0123456789ab") throw new Error("Report unavailable");
+      const start = Number(cursor ?? 0), content = markdown.slice(start, start + (limit ?? 60));
+      const end = start + content.length, partial = end < markdown.length;
+      return { reportId, title: "Независимое ревью изменений в обработчике обновления токенов", sha256: "a".repeat(64),
+        totalCharacters: markdown.length, markdown: content, nextCursor: partial ? String(end) : null, partial };
+    };
+  }
   const pieces = (from: number, text: string) => text.split(/(?<= )/).map((t, i) => ({ sequence: from + i, kind: "note" as const, text: t, at: null }));
   const step = (sequence: number) => ({ sequence, kind: "tool" as const, text: "mcp__cortex__project_read", at: null });
   const workerActivity = port.port.readWorkerActivity?.bind(port.port);
@@ -202,9 +212,30 @@ if (query.get("world") === "review") {
   history.replaceState(null, "", (query.get("route") ?? "/m/<M>/t/c-ask").replaceAll("<M>", LOCAL_MACHINE_ID));
   // `phone`: the same pages in the phone shell, for rendered checks at phone sizes.
   const phone = query.has("phone") ? { kind: "phone" as const, machine: () => ({ name: "Workstation", state: "connected" as const, path: "direct" as const, lastConnectedAt: null }), openMachines() {}, openSettings() {}, retry() {}, attach() {} } : undefined;
-  render(() => <Workspace port={port.port} chrome={phone ? undefined : chrome} shell={phone} />, document.getElementById("root")!);
+  render(() => <Workspace port={port.port} chrome={phone || query.has("compactWeb") ? undefined : chrome} shell={phone} />, document.getElementById("root")!);
   const sprintState = query.get("sprint");
   const world = query.get("world") === "settings" ? settingsWorld() : query.get("world") === "pages" ? pagesWorld(sprintState === "running" || sprintState === "closed" ? sprintState : "planning") : scroll ? longConversation(conversationWorld()) : query.has("stopq") ? stopQuestion(conversationWorld()) : query.has("planningSprint") ? planningSprint(conversationWorld()) : conversationWorld();
+  if (query.has("navFit") && world.sprints[0]) {
+    const sprint = world.sprints[0];
+    sprint.taskIds.push("c-done");
+    for (const task of world.tasks) {
+      if (task.id === "c-done") task.sprintId = sprint.id;
+      if (task.id === "c-ask" || task.id === "c-work") task.checkoutBranch = "feature/refresh";
+    }
+  }
+  if (query.has("teamOutcomes")) {
+    const base = world.workers.find(worker => worker.id === "w-be2")!;
+    world.workers = Array.from({ length: 47 }, (_, i) => ({
+      ...base, id: `outcome-${i}`, roleLabel: "Performance + Accessibility developer", waitLabel: "Could not finish",
+      status: i < 11 ? "failed" : i < 15 ? "cancelled" : "completed",
+    }));
+  }
+  if (query.has("emptyHistory")) {
+    const task = world.tasks.find(t => t.id === "c-work")!;
+    task.description = "";
+    world.sessions.find(s => s.taskId === task.id)!.timeline = [];
+    world.messages = [];
+  }
   // `loading`: every conversation's transcript is still being read, for the first-view skeleton and, after its budget, its notice.
   if (query.has("loading")) for (const session of world.sessions) session.historyRead = { state: "loading" };
   // `earlier` (with `scroll`): the conversation and the worker feed are read in pages as the reader scrolls up (scroll-perf
@@ -262,13 +293,30 @@ if (query.get("world") === "review") {
 // a Recommended mark and the targets it names (as the live run showed it breaking one word a line).
 function stopQuestion(s: ReturnType<typeof conversationWorld>) {
   const session = s.sessions.find(x => x.taskId === "c-ask")!;
-  session.decisions = session.decisions.map(d => ({ ...d, from: "", workerId: null, headline: "Задача остановлена: файлы изменились после ревью.",
+  session.decisions = session.decisions.map(d => ({ ...d, language: "ru", from: "runtime", workerId: null, headline: "Задача остановлена: файлы изменились после ревью.",
     text: "Задача остановлена: файлы изменились после ревью.\n\nЧто произошло: Файлы проекта изменились после независимого ревью, поэтому проверенный результат больше не совпадает с проверяемыми файлами.\n\nЧто делать дальше?",
     options: [
       { label: "Продолжить: координатор решит, как действовать дальше", sub: "координатор заново отправит текущие файлы на ревью и проверку", optionId: "o-continue", recommended: true as const },
       { label: "Завершить: закрыть задачу как есть, без подтверждения незавершённой работы", sub: "задача закрывается как есть: уже сделанные изменения остаются в проекте, незавершённая часть остаётся неподтверждённой", optionId: "o-finish" },
     ],
     targets: [{ kind: "report" as const, reportId: "r_0123456789ab", role: "code-reviewer" }, { kind: "task" as const, taskId: "c-work", title: "Fix token refresh race" }] }));
+  if (query.has("structuredQuestion")) {
+    const ask = session.decisions[0];
+    ask.from = query.has("workerQuestion") ? "code-reviewer" : "coordinator";
+    ask.text = "Какую запись использовать для финальной редакции?";
+    ask.description = "Прослушайте обе записи и сравните начало реплики, громкость и паузу в конце.\n\n- Исходная версия: `audio/original.mp3`.\n- [Новая версия](/tmp/edited-audio.mp3) с более длинной паузой.\n\nЭтот выбор определит, какой файл получит редактор.";
+    ask.options = [
+      { label: "Передать исходную запись с полным вступлением", sub: "Редактор получит исходный файл. Сравнить с [новой версией](/tmp/edited-audio.mp3).", optionId: "original", recommended: true },
+      { label: "Передать отредактированную запись с более длинной паузой", sub: "Редактор получит новую версию. Исходная запись останется в проекте.", optionId: "edited" },
+    ];
+    ask.targets = [{ kind: "report", reportId: "r_0123456789ab", role: "code-reviewer" }, { kind: "task", taskId: "c-ask", title: "Текущая задача" }];
+  }
+  if (query.has("partialAnswers")) {
+    const pending = session.decisions[0];
+    session.decisions = [{ ...pending, id: "d-settled", batchId: "b-compare", text: "Какую запись использовать для сравнения?",
+      answer: { text: "Используйте исходную запись с полным вступлением.", at: 1000 } }, { ...pending, batchId: "b-compare" }];
+    session.timeline.push({ id: "settled-recording", kind: "decision", decisionId: "d-settled" });
+  }
   return s;
 }
 // `planningSprint`: the waiting task plans a sprint (its planning task), so its conversation and workers read on sprint `ps`,

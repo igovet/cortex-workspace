@@ -1137,9 +1137,7 @@ done
     #[test]
     fn opencode_catalog_is_read_natively_inside_the_jail_without_leaking() {
         if !landlock_usable() {
-            eprintln!(
-                "Landlock is unavailable: confined OpenCode read not run"
-            );
+            eprintln!("Landlock is unavailable: confined OpenCode read not run");
             return;
         }
         let f = Fixture::new();
@@ -1171,9 +1169,7 @@ done
     #[test]
     fn opencode_refresh_reports_unqualified_version_missing_mode_and_untrusted_install() {
         if !landlock_usable() {
-            eprintln!(
-                "Landlock is unavailable: confined OpenCode read not run"
-            );
+            eprintln!("Landlock is unavailable: confined OpenCode read not run");
             return;
         }
         for (version, mode, expected) in [

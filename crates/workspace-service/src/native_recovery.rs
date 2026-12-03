@@ -325,12 +325,15 @@ fn release_attempt_tx(
     observation: &str,
 ) -> CoreResult<bool> {
     use rusqlite::OptionalExtension;
-    let channel: Option<String> = db.query_row(
-        "SELECT json_extract(payload_json,'$.worker_channel') FROM runtime_events
+    let channel: Option<String> = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.worker_channel') FROM runtime_events
          WHERE task_id=? AND type='WORKER_STOPPED_BY_COORDINATOR'
            AND json_extract(payload_json,'$.attempt')=? ORDER BY id DESC LIMIT 1",
-        (task, attempt), |r| r.get(0),
-    ).optional()?;
+            (task, attempt),
+            |r| r.get(0),
+        )
+        .optional()?;
     // An absent engine is not proof that its supervised commands stopped.
     if let Some(channel) = channel {
         if !domain::coordinator_stop_commands_settled(db, task, &channel)? {
@@ -542,18 +545,24 @@ impl crate::Service {
         let mut visible = false;
         let mut opaque = std::collections::BTreeSet::new();
         let mut unidentified = false;
-        visit_engine_candidates(std::path::Path::new(SYSTEM_PROC), roots, |pid, is_opaque| {
-            if !is_opaque {
-                visible = true;
-            } else if let Some((_, start)) = process_stat(i64::from(pid)) {
-                opaque.insert((pid, start));
-            } else {
-                unidentified = true;
-            }
-            false
-        })?;
+        visit_engine_candidates(
+            std::path::Path::new(SYSTEM_PROC),
+            roots,
+            |pid, is_opaque| {
+                if !is_opaque {
+                    visible = true;
+                } else if let Some((_, start)) = process_stat(i64::from(pid)) {
+                    opaque.insert((pid, start));
+                } else {
+                    unidentified = true;
+                }
+                false
+            },
+        )?;
         if unidentified {
-            return Err(std::io::Error::other("opaque candidate has no process identity"));
+            return Err(std::io::Error::other(
+                "opaque candidate has no process identity",
+            ));
         }
         Ok((visible, opaque))
     }
@@ -675,7 +684,7 @@ fn settle_without_engine_attempts_tx(
             Ok(true) => {
                 settled_tasks.insert(task);
             }
-            Ok(false) => {},
+            Ok(false) => {}
             Err(error) => failures.push((task, error.code().to_owned())),
         }
     }
@@ -750,13 +759,19 @@ impl Runtime {
         let rows: Vec<String> = self
             .host
             .executor
-            .read(move |db| {
-                Ok(crate::native_command_handles::orphans(db)?
+            .read_store(move |store| {
+                Ok(store
+                    .read(crate::native_command_handles::orphans)?
                     .into_iter()
-                    .filter(|(_, _, _, r)| {
-                        !r.as_deref().is_some_and(|r| {
-                            skip.contains(r) || crate::native_commands::in_flight(r)
-                        })
+                    .filter(|(task, actor, key, reference)| {
+                        crate::native_command_handles::eligible_for_resettle(
+                            store,
+                            &skip,
+                            task,
+                            actor,
+                            key,
+                            reference.as_deref(),
+                        )
                     })
                     .map(|(t, a, k, _)| format!("{t}\u{0}{a}\u{0}{k}"))
                     .collect())
@@ -1082,6 +1097,7 @@ enum RestartResume {
     Paused,
     NotApplicable,
 }
+
 /// A service restart is infrastructure, never the model's failure. A task whose plan
 /// was being planned, executed or reviewed, whose every owned process is confirmed
 /// gone, resumes in the same state on the same ladder rung without a new plan
@@ -1276,9 +1292,7 @@ fn recover_task_tx(
     db.execute("UPDATE capacity_reservations SET state='ambiguous',
             release_observation='termination_unconfirmed',updated_at=? WHERE task_id=? AND state!='released'",
             (cortex_core::now(),&task))?;
-    let delivery_unknown = waits::projection_tx(db, &task)?
-        .iter()
-        .any(|w| w["status"] == "resuming" || w["reason"] == "answer_continuation_unconfirmed");
+    let delivery_unknown = waits::active_delivery_unknown_tx(db, task)?;
     waits::recover_deliveries_tx(db, &task)?;
     for mut w in waits::projection_tx(db, &task)? {
         // A wait an earlier restart already marked lost is not re-recorded.
@@ -1287,10 +1301,14 @@ fn recover_task_tx(
         {
             w["continuation_required"] = json!(true);
             w["reason"] = json!("native_session_lost");
-            if w["kind"] == "external_job" {
+            if w["kind"] == "external_job"
+                || w["kind"].is_null()
+                || w["kind"] == "question"
+            {
                 // The producer may still be running, but the exact worker that
-                // asked to be resumed is gone. Preserve its observation for
-                // recovery and retire this delivery without signalling the job.
+                // asked to be resumed is gone. Preserve the pending card or
+                // observation for recovery and retire this delivery without
+                // signalling the old session.
                 w["status"] = json!("orphaned");
                 w["next_probe_ms"] = Value::Null;
             }
@@ -1415,9 +1433,16 @@ fn recover_task_tx(
                 _ => false,
             }
     }) {
-        let waiting = waits::projection_tx(db, &task)?
-            .iter()
-            .any(|w| matches!(w["status"].as_str(), Some("open" | "ready" | "resuming")));
+        let waits = waits::projection_tx(db, &task)?;
+        let mut waiting = false;
+        for w in &waits {
+            if matches!(w["status"].as_str(), Some("open" | "ready" | "resuming"))
+                && !cortex_core::lifecycle::waits::restart_question_current(db, w)?
+            {
+                waiting = true;
+                break;
+            }
+        }
         if !waiting {
             match restart_resume_tx(db, task, state, restart_reason, boot)? {
                 RestartResume::Resumed => return Ok(Some((task.to_owned(), owner, state))),
@@ -1998,11 +2023,18 @@ mod tests {
     #[test]
     fn coordinator_stop_recovery_waits_for_the_exact_command_receipt() {
         use cortex_core::{lifecycle::TaskMachine, OpenMode, Store};
-        let root = std::env::temp_dir().join(format!("coordinator-stop-{}", crate::identity().unwrap()));
+        let root =
+            std::env::temp_dir().join(format!("coordinator-stop-{}", crate::identity().unwrap()));
         std::fs::create_dir(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let store = Store::open(crate::native_runtime::key(&root).unwrap(), OpenMode::Initialize).unwrap();
-        TaskMachine::new(&store).create("t", "Stop recovery", "owner").unwrap();
+        let store = Store::open(
+            crate::native_runtime::key(&root).unwrap(),
+            OpenMode::Initialize,
+        )
+        .unwrap();
+        TaskMachine::new(&store)
+            .create("t", "Stop recovery", "owner")
+            .unwrap();
         store.write(|db| {
             db.execute("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,owner_epoch,created_at,updated_at)
                 VALUES ('assignment','t','attempt','worker-general','ready','ambiguous','stopped',1,'now','now')", [])?;
@@ -2081,16 +2113,19 @@ done
     }
 
     async fn restart_unregistered_worker(opaque: bool) {
-        let root = std::env::temp_dir().join(format!("restart-worker-{}", crate::identity().unwrap()));
+        let root =
+            std::env::temp_dir().join(format!("restart-worker-{}", crate::identity().unwrap()));
         std::fs::create_dir(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let key = crate::native_runtime::key(&root).unwrap();
         let path = root.clone();
         let runtime = Arc::new(
-            tokio::task::spawn_blocking(move || Runtime::open(&path, "project", Arc::new(RestartPeer)))
-                .await
-                .unwrap()
-                .unwrap(),
+            tokio::task::spawn_blocking(move || {
+                Runtime::open(&path, "project", Arc::new(RestartPeer))
+            })
+            .await
+            .unwrap()
+            .unwrap(),
         );
         let store = cortex_core::Store::open(key, cortex_core::OpenMode::Initialize).unwrap();
         cortex_core::lifecycle::TaskMachine::new(&store)
@@ -2248,8 +2283,13 @@ done
                     lifecycle::event_tx(db,task,"COMMAND_PROCESS_STARTED",json!({"tool_call_ref":"lost-command"}))?;
                 }
                 if task=="claimed" {
+                    db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status,assignment_ref)
+                        VALUES (?,0,'impl','worker-backend-dev','work','[]','[]','execution','running','a')",[task])?;
+                    db.execute("INSERT INTO delegation_provisioning
+                        (idempotency_key,task_id,attempt_id,role_id,step,status,owner_epoch,created_at,updated_at)
+                        VALUES ('a',?,'attempt','worker-backend-dev','ready','terminated',1,'fixture','fixture')",[task])?;
                     let mut wait=json!({"wait_id":"lost-delivery","task_id":task,"assignment_ref":"a",
-                        "status":"resuming","owner_epoch":1,"delivery_id":"delivery"});
+                        "attempt_id":"attempt","revision":0,"status":"resuming","owner_epoch":1,"delivery_id":"delivery"});
                     waits::change_tx(db,&mut wait)?;
                 }
                 if task=="outside" {
@@ -2321,10 +2361,10 @@ done
                     [task],|r|r.get(0))?;
                 assert!(continued==reason || reason=="native_session_outcome_unknown" && continued=="native_service_interrupted","{task}: {continued}");
             }
-            assert_eq!(db.query_row("SELECT count(*) FROM delegation_provisioning",[],|r|r.get::<_,i64>(0))?,3);
+            assert_eq!(db.query_row("SELECT count(*) FROM delegation_provisioning",[],|r|r.get::<_,i64>(0))?,4);
             // The host that ran them is gone and no engine works in the project: the
             // attempts are settled, and their tasks are held as interrupted, not driven.
-            assert_eq!(db.query_row("SELECT count(*) FROM delegation_provisioning WHERE status='terminated'",[],|r|r.get::<_,i64>(0))?,3);
+            assert_eq!(db.query_row("SELECT count(*) FROM delegation_provisioning WHERE status='terminated'",[],|r|r.get::<_,i64>(0))?,4);
             assert_eq!(db.query_row("SELECT count(*) FROM capacity_reservations WHERE state='released' AND release_observation='no_engine_process'",[],|r|r.get::<_,i64>(0))?,3);
             assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE type='NATIVE_RECOVERY_RESUMED'",[],|r|r.get::<_,i64>(0))?,0);
             assert_eq!(db.query_row("SELECT state FROM runtime_tasks WHERE task_id='paused'",[],|r|r.get::<_,String>(0))?,"PAUSED");
@@ -2592,13 +2632,29 @@ mod restart_tests {
         for _ in 0..2 {
             store
                 .write(|db| {
-                    recover_task_tx(db, "t", "RECOVERING", "owner".into(), 1, false, false, Some("boot"), false)
+                    recover_task_tx(
+                        db,
+                        "t",
+                        "RECOVERING",
+                        "owner".into(),
+                        1,
+                        false,
+                        false,
+                        Some("boot"),
+                        false,
+                    )
                 })
                 .unwrap();
         }
         assert!(count(&store, "NATIVE_RECOVERY_REQUIRED") <= 1);
         let valid: bool = store
-            .read(|db| Ok(db.query_row("SELECT json_valid(result_json) FROM runtime_nodes WHERE node_id='n'", [], |r| r.get(0))?))
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT json_valid(result_json) FROM runtime_nodes WHERE node_id='n'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
             .unwrap();
         assert!(valid);
         drop(store);
@@ -2607,20 +2663,160 @@ mod restart_tests {
     #[test]
     fn a_restart_restores_an_owner_wait_without_recording_a_resume() {
         let (root, store) = empty_store();
-        store.write(|db| {
-            db.execute("UPDATE runtime_tasks SET state='WAITING_USER' WHERE task_id='t'", [])?;
-            for boot in ["boot-one", "boot-two"] {
-                let restored = recover_task_tx(db, "t", "WAITING_USER", "owner".into(),
-                    1, false, false, Some(boot), false)?;
-                assert_eq!(restored.map(|(_, _, state)| state), Some(TaskState::WaitingUser));
-            }
-            assert_eq!(domain::task_tx(db, "t")?.0, TaskState::WaitingUser);
-            Ok(())
-        }).unwrap();
+        store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='WAITING_USER' WHERE task_id='t'",
+                    [],
+                )?;
+                for boot in ["boot-one", "boot-two"] {
+                    let restored = recover_task_tx(
+                        db,
+                        "t",
+                        "WAITING_USER",
+                        "owner".into(),
+                        1,
+                        false,
+                        false,
+                        Some(boot),
+                        false,
+                    )?;
+                    assert_eq!(
+                        restored.map(|(_, _, state)| state),
+                        Some(TaskState::WaitingUser)
+                    );
+                }
+                assert_eq!(domain::task_tx(db, "t")?.0, TaskState::WaitingUser);
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(count(&store, "NATIVE_RECOVERY_RESUMED"), 0);
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn a_restart_only_holds_review_for_its_current_unconfirmed_delivery() {
+        for (case, revision, stage, attempt, node_status, wait_status, blocks) in [
+            (
+                "old revision",
+                2,
+                "review",
+                "a1",
+                "running",
+                "orphaned",
+                false,
+            ),
+            (
+                "old stage",
+                4,
+                "execution",
+                "a1",
+                "running",
+                "resuming",
+                false,
+            ),
+            (
+                "old attempt",
+                4,
+                "review",
+                "a0",
+                "running",
+                "orphaned",
+                false,
+            ),
+            (
+                "finished node",
+                4,
+                "review",
+                "a1",
+                "completed",
+                "orphaned",
+                false,
+            ),
+            (
+                "current claim",
+                4,
+                "review",
+                "a1",
+                "running",
+                "resuming",
+                true,
+            ),
+            (
+                "current loss",
+                4,
+                "review",
+                "a1",
+                "running",
+                "orphaned",
+                true,
+            ),
+        ] {
+            let (root, store) = empty_store();
+            store
+                .write(|db| {
+                    db.execute("UPDATE runtime_tasks SET state='REVIEWING',revision=4", [])?;
+                    db.execute(
+                        "INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status,assignment_ref)
+                         VALUES ('t',?,'review','worker-code-reviewer','review','[]','[]',?,?,'r1')",
+                        (revision, stage, node_status),
+                    )?;
+                    db.execute(
+                        "INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,owner_epoch,created_at,updated_at)
+                         VALUES ('r1','t','a1','worker-code-reviewer','ready','terminated',1,'now','now')",
+                        [],
+                    )?;
+                    if revision != 4 || stage != "review" {
+                        db.execute(
+                            "INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status,assignment_ref)
+                             VALUES ('t',4,'current-review','worker-code-reviewer','review','[]','[]','review','running','r2')",
+                            [],
+                        )?;
+                        db.execute(
+                            "INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,owner_epoch,created_at,updated_at)
+                             VALUES ('r2','t','a2','worker-code-reviewer','ready','terminated',1,'now','now')",
+                            [],
+                        )?;
+                    }
+                    let mut wait = json!({
+                        "task_id":"t","wait_id":"w1","assignment_ref":"r1","attempt_id":attempt,
+                        "revision":revision,"status":wait_status,"delivery_id":"d1","owner_epoch":1,
+                    });
+                    if wait_status == "orphaned" {
+                        wait["reason"] = json!("answer_continuation_unconfirmed");
+                    }
+                    waits::change_tx(db, &mut wait)?;
+                    let resumed = recover_task_tx(
+                        db, "t", "REVIEWING", "owner".into(), 1, false, true, Some("boot"), false,
+                    )?;
+                    if blocks {
+                        assert!(resumed.is_none(), "{case}");
+                        let reason: String = db.query_row(
+                            "SELECT json_extract(payload_json,'$.reason') FROM runtime_events
+                             WHERE task_id='t' AND type='NATIVE_RECOVERY_REQUIRED'",
+                            [],
+                            |r| r.get(0),
+                        )?;
+                        assert_eq!(reason, "native_answer_delivery_outcome_unknown", "{case}");
+                    } else {
+                        assert!(matches!(resumed, Some((_, _, TaskState::Reviewing))), "{case}");
+                        assert_eq!(domain::task_tx(db, "t")?, (TaskState::Reviewing, 4), "{case}");
+                    }
+                    let waits = waits::projection_tx(db, "t")?;
+                    assert_eq!(waits.len(), 1, "{case}");
+                    assert_eq!(waits[0]["status"], "orphaned", "{case}");
+                    assert_eq!(waits[0]["reason"], "answer_continuation_unconfirmed", "{case}");
+                    assert_eq!(waits[0]["delivery_id"], "d1", "{case}");
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(count(&store, "WORKER_CONTINUATION_STARTED"), 0, "{case}");
+            drop(store);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     /// Owner stores 2026-11-21 13:54 (cortex 323970-323984, Youtube 49909): a restart
     /// turned every interrupted task into a ladder rung (`repair`) and a new plan. It
     /// resumes on the same rung now, in the same revision, with the gone session's

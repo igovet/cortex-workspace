@@ -205,6 +205,14 @@ The native PTY is a registered-project shell, even when opened from a task. A
 worktree-local terminal action is disabled because the service does not offer a
 checkout-bound PTY. The machine service notifies through the Linux desktop session bus when something needs the owner: a question or permission, the runtime's stop question, a missing sign-in or `sudo` password (an open owner-action card of a task still running, raised under the stop kind with the service's title and withdrawn once the card is resolved or the task settles), a result to review, a failed task, a sprint planning question and a sprint that paused itself, each outside the task or sprint on view in the focused window, also while no window is open. Appearance can disable notifications and, below that switch, each kind; all are on by default in a new profile, and the window passes the choice to the service, which keeps it in its state folder (`notifications.json`, 0600, with the newest 1000 item states already announced). Notification text names the work and, for a stopped task or a paused sprint, the runtime's one-line reason; never a question's text. Each task or sprint has one notification, replaced by a newer state and withdrawn once resolved. The service's first start announces nothing already open, a relaunch of the window announces nothing again, and an item that arrived while the window was closed is announced when it arrives. A machine without a session bus raises nothing and `service.status` says why; Inbox and sidebar remain available. A service that does not raise notifications leaves the window's own question notifications, where a missing notification daemon produces an explicit delivery error. Browser-only builds disable the native notification switch. Clicking a notification raises the window, or starts the app, and opens the place it is about; see [notifications](SCREENS.md#notifications-desktop) and [GNOME and Wayland](platforms.md#desktop-notifications-on-gnome-and-wayland).
 
+The service checks the affected task when its question, result, failure or
+progress changes. Ordinary conversation history can stream while the notification
+service is active without reopening the project board. The service reconciles
+the project at startup, after a detected event gap and when project or sprint
+controls change. Each working task has its own next no-progress deadline, which
+moves on confirmed progress. The service replaces `notifications.json` only when
+the saved preferences or recently announced states change.
+
 ## Task clocks
 
 In Work details, the Coordinator card and activity header show elapsed time for

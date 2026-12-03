@@ -197,7 +197,7 @@ it("puts optional skipped evidence under a collapsed informational section after
   const s = withResult("ready_to_merge");
   s.tasks[0].result!.automaticReady = true;
   s.tasks[0].acceptance = { version: 1, digest: "digest", automatic: true, at: 1 };
-  s.tasks[0].result!.checks.push({ name: "Paid live check", outcome: "not_run", kind: "policy", technicalReason: "Paid live check not requested by the owner", detail: "", source: "worker" });
+  s.tasks[0].result!.checks.push({ name: "Paid live check", outcome: "not_run", kind: "policy", blocking: false, technicalReason: "Paid live check not requested by the owner", detail: "", source: "worker" });
   await mount(s, taskPath);
   expect(document.querySelector('[aria-label="Not passed"]')).toBeNull();
   expect(text()).toContain("Informational evidence");
@@ -221,6 +221,21 @@ it("puts optional skipped evidence under a collapsed informational section after
   expect(fold.open).toBe(true);
   summary.click();
   expect(fold.open).toBe(false);
+});
+it("keeps nonblocking checks informational beside a real failure", async () => {
+  const s = withResult("review");
+  s.tasks[0].result!.checks = [
+    { name: "Optional", outcome: "failed", kind: "automated", blocking: false, detail: "", rerunnable: true, command: ["optional"] },
+    { name: "Required", outcome: "failed", kind: "automated", blocking: true, detail: "", rerunnable: true, command: ["required"] },
+  ];
+  await mount(s, taskPath + "/changes");
+  const informational = document.querySelector(".rv-advisory")!;
+  expect(informational.textContent).toContain("Optional");
+  expect(informational.querySelector("button")).toBeNull();
+  const failures = [...document.querySelectorAll('[aria-label="Not passed"]')];
+  expect(failures.length).toBeGreaterThan(0);
+  expect(failures.every(section => section.textContent?.includes("Required") && !section.textContent?.includes("Optional"))).toBe(true);
+  expect(failures.some(section => section.textContent?.includes("Ask to fix"))).toBe(true);
 });
 it("explains an Automatic owner hold in the conversation before offering its actions", async () => {
   const s = withResult("ready_to_merge");
@@ -343,11 +358,16 @@ it("while a reopened task works, the Inspector counts only the current version's
 it("a new project-folder task says it stops at Ready to finish, a worktree task at Ready to merge", async () => {
   await mount(world(), `/m/${LOCAL_MACHINE_ID}/new`);
   const hint = () => document.querySelector(".fld.ws-inline .hint")?.textContent ?? "";
-  const folder = [...document.querySelectorAll<HTMLLabelElement>("label.rc")].find(l => l.textContent?.includes("Project folder"))!.querySelector("input")!;
-  const worktree = [...document.querySelectorAll<HTMLLabelElement>("label.rc")].find(l => l.textContent?.includes("Separate worktree"))!.querySelector("input")!;
-  worktree.click(); await settle();
+  const select = document.querySelector<HTMLSelectElement>('[aria-label="Working branch"]')!;
+  const folder = select.value;
+  const choose = async (value: string) => {
+    select.value = value;
+    select.dispatchEvent(new Event("change", { bubbles:true }));
+    await settle();
+  };
+  await choose("");
   expect(hint()).toBe("Git default branch. The task stops at Ready to merge for your confirmation.");
-  folder.click(); await settle();
+  await choose(folder);
   expect(hint()).toBe("Git default branch. The task stops at Ready to finish for your confirmation.");
 });
 

@@ -24,13 +24,19 @@ fn command() -> Value {
 #[test]
 fn workspace_resume_keeps_an_open_question_reachable_after_large_decision_history() {
     use cortex_core::{
-        TaskState,
         lifecycle::{domain, skill_proposals},
         workspace::{control, start_native},
+        TaskState,
     };
     let (p, s) = setup();
     let draft = create_draft(&s, "p", "owner", &command()).unwrap().receipt;
-    let started = start_native(&s, "p", "owner", &start_command(draft["target"].as_str().unwrap(), "start")).unwrap();
+    let started = start_native(
+        &s,
+        "p",
+        "owner",
+        &start_command(draft["target"].as_str().unwrap(), "start"),
+    )
+    .unwrap();
     let task = started["task"].as_str().unwrap();
     let execution = started["receipt"]["target"].as_str().unwrap();
     let answer_text = "é🪶\\\"".repeat(1500);
@@ -57,8 +63,14 @@ fn workspace_resume_keeps_an_open_question_reachable_after_large_decision_histor
         Ok((questions, pending))
     }).unwrap();
 
-    let read = |limit: u64, cursor: Value| control::decisions(&s, "p", "owner",
-        &json!({"operation":"decisions.list","target":execution,"limit":limit,"cursor":cursor}));
+    let read = |limit: u64, cursor: Value| {
+        control::decisions(
+            &s,
+            "p",
+            "owner",
+            &json!({"operation":"decisions.list","target":execution,"limit":limit,"cursor":cursor}),
+        )
+    };
     // A one-item page already worked; this is not a malformed decision.
     let small = read(1, Value::Null).unwrap();
     assert_eq!(small["items"][0]["questionId"], questions[0]);
@@ -70,7 +82,8 @@ fn workspace_resume_keeps_an_open_question_reachable_after_large_decision_histor
         domain::owner_pause_tx(db, task, &binding.owner, "resume", true, version)?;
         assert_eq!(domain::task_tx(db, task)?.0, TaskState::WaitingUser);
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
 
     let first = read(100, Value::Null).unwrap();
     assert!(first["nextCursor"].is_string());
@@ -102,20 +115,34 @@ fn workspace_resume_keeps_an_open_question_reachable_after_large_decision_histor
             "optionId":card["options"][0]["optionId"],"text":""
         }]}
     })).unwrap();
-    assert_eq!(s.read(|db| domain::task_tx(db, task)).unwrap().0, TaskState::Planning);
-    assert_eq!(read(100, first["nextCursor"].clone()).unwrap_err().code(), "invalid_cursor");
+    assert_eq!(
+        s.read(|db| domain::task_tx(db, task)).unwrap().0,
+        TaskState::Planning
+    );
+    assert_eq!(
+        read(100, first["nextCursor"].clone()).unwrap_err().code(),
+        "invalid_cursor"
+    );
 
     // If even one card cannot fit, keep the genuine refusal instead of hiding it
     // or handing out an empty page that can never advance.
     s.write(|db| {
         db.execute(
             "UPDATE pending_questions SET answer_text=? WHERE id=?",
-            ("x".repeat(workspace_protocol::PAGE_CONTENT_BYTES), &questions[0]),
+            (
+                "x".repeat(workspace_protocol::PAGE_CONTENT_BYTES),
+                &questions[0],
+            ),
         )?;
         Ok(())
-    }).unwrap();
-    assert_eq!(read(100, Value::Null).unwrap_err().code(), "native_decision_page_unavailable");
+    })
+    .unwrap();
+    assert_eq!(
+        read(100, Value::Null).unwrap_err().code(),
+        "native_decision_page_unavailable"
+    );
 }
+
 
 #[test]
 fn native_draft_commits_options_receipt_and_outbox_without_a_runtime_task() {
@@ -458,12 +485,24 @@ fn git(root: &std::path::Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args(["-c", "core.hooksPath=/dev/null", "-c", "user.name=Test",
-               "-c", "user.email=test@example.invalid", "-C"])
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-C",
+        ])
         .arg(root)
         .args(args)
-        .output().unwrap();
-    assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8(out.stdout).unwrap().trim().into()
 }
 
@@ -471,12 +510,17 @@ fn worktree_draft(s: &Store) -> String {
     let mut c = command();
     c["payload"]["description"] = json!("Worktree // run");
     c["payload"]["checkout"] = json!({"kind":"worktree"});
-    create_draft(s, "p", "owner", &c).unwrap().receipt["target"].as_str().unwrap().into()
+    create_draft(s, "p", "owner", &c).unwrap().receipt["target"]
+        .as_str()
+        .unwrap()
+        .into()
 }
 
 #[test]
 fn automatic_isolated_sprint_starts_bind_distinct_worktrees() {
-    use cortex_core::workspace::{NativeExecutionPolicy, start_native_worktree_with_policy, worktrees::resolve};
+    use cortex_core::workspace::{
+        start_native_worktree_with_policy, worktrees::resolve, NativeExecutionPolicy,
+    };
     let (project, store) = setup();
     let machine = Project::new();
     git(&project.0, &["init"]);
@@ -488,20 +532,25 @@ fn automatic_isolated_sprint_starts_bind_distinct_worktrees() {
         create["requestId"] = json!(format!("isolated-create-{member}"));
         create["payload"]["checkout"] = json!({"kind":"worktree"});
         let draft = create_draft(&store, "p", "owner", &create).unwrap().receipt["target"]
-            .as_str().unwrap().to_owned();
+            .as_str()
+            .unwrap()
+            .to_owned();
         let start = start_command(&draft, &format!("isolated-start-{member}"));
         let policy = Some(NativeExecutionPolicy::AutomaticContinuation);
         let first = start_native_worktree_with_policy(
             &store, "p", "owner", &start, &machine.0, policy, true,
-        ).unwrap();
+        )
+        .unwrap();
         let owner = cortex_core::ownership::OwnerEpoch {
-            owner: "owner".into(), epoch: first["owner"]["epoch"].as_i64().unwrap(),
+            owner: "owner".into(),
+            epoch: first["owner"]["epoch"].as_i64().unwrap(),
         };
         let checkout = resolve(&store, first["task"].as_str().unwrap(), &owner).unwrap();
         paths.push(checkout.worktree.unwrap().path);
         let replay = start_native_worktree_with_policy(
             &store, "p", "owner", &start, &machine.0, policy, true,
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(replay["fresh"], false);
         assert_eq!(replay["receipt"], first["receipt"]);
     }
@@ -544,7 +593,10 @@ fn worktree_start_materializes_only_committed_head_and_replays_exactly() {
     assert!(w.branch.starts_with("cw/worktree-run-"));
     assert_eq!(w.branch.rsplit('-').next().unwrap().len(), 12);
     assert_eq!(w.base_sha, base);
-    assert_eq!(fs::read_to_string(w.path.join("file")).unwrap(), "committed");
+    assert_eq!(
+        fs::read_to_string(w.path.join("file")).unwrap(),
+        "committed"
+    );
     assert!(!w.path.join("untracked").exists());
     assert_eq!(fs::read_to_string(p.0.join("file")).unwrap(), "unstaged");
     assert_eq!(git(&p.0, &["show", ":file"]), "staged");
@@ -556,13 +608,221 @@ fn worktree_start_materializes_only_committed_head_and_replays_exactly() {
     assert_eq!(count(&s, "task_workspaces"), 1);
     let mut changed = cmd;
     changed["expectedVersion"] = json!("2");
-    assert_eq!(start_native_worktree(&s, "p", "owner", &changed, &machine.0)
-        .unwrap_err().code(), "payload_conflict");
-    assert_eq!(resolve(&s, task, &cortex_core::ownership::OwnerEpoch {
-        owner: "owner".into(), epoch: owner.epoch + 1
-    }).unwrap_err().code(), "stale_owner");
+    assert_eq!(
+        start_native_worktree(&s, "p", "owner", &changed, &machine.0)
+            .unwrap_err()
+            .code(),
+        "payload_conflict"
+    );
+    assert_eq!(
+        resolve(
+            &s,
+            task,
+            &cortex_core::ownership::OwnerEpoch {
+                owner: "owner".into(),
+                epoch: owner.epoch + 1
+            }
+        )
+        .unwrap_err()
+        .code(),
+        "stale_owner"
+    );
     git(&w.path, &["update-ref", "--no-deref", "HEAD", &base]);
-    assert_eq!(resolve(&s, task, &owner).unwrap_err().code(), "worktree_unavailable");
+    assert_eq!(
+        resolve(&s, task, &owner).unwrap_err().code(),
+        "worktree_unavailable"
+    );
+}
+
+#[test]
+fn project_branch_witness_refuses_checkout_drift_until_the_draft_is_resaved() {
+    use cortex_core::workspace::{
+        edits::{change, Change},
+        start_native,
+    };
+
+    let (project, store) = setup();
+    git(&project.0, &["init", "-b", "main"]);
+    git(&project.0, &["commit", "--allow-empty", "-m", "initial"]);
+    git(&project.0, &["branch", "dev"]);
+    let mut create = command();
+    create["protocol"]["minor"] = json!(21);
+    create["payload"]["checkout"] = json!({"kind":"main","existingBranch":"main"});
+    let draft = create_draft(&store, "p", "owner", &create).unwrap().receipt["target"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let outbox = count(&store, "workspace_outbox");
+    git(&project.0, &["checkout", "--detach"]);
+    assert_eq!(
+        start_native(&store, "p", "owner", &start_command(&draft, "detached"))
+            .unwrap_err()
+            .code(),
+        "project_branch_changed"
+    );
+    git(&project.0, &["switch", "dev"]);
+    let mut start = start_command(&draft, "start");
+    assert_eq!(
+        start_native(&store, "p", "owner", &start)
+            .unwrap_err()
+            .code(),
+        "project_branch_changed"
+    );
+    for table in ["runtime_tasks", "workspace_executions", "runtime_events"] {
+        assert_eq!(count(&store, table), 0, "{table}");
+    }
+    assert_eq!(count(&store, "workspace_outbox"), outbox);
+    assert_eq!(git(&project.0, &["symbolic-ref", "HEAD"]), "refs/heads/dev");
+
+    let version = change(
+        &store,
+        "p",
+        &draft,
+        Change::Edit {
+            expected: "1",
+            payload: &json!({"checkout":{"kind":"main","existingBranch":"dev"}}),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    start["expectedVersion"] = json!(version);
+    let started = start_native(&store, "p", "owner", &start).unwrap();
+    assert_eq!(started["fresh"], true);
+    assert_eq!(git(&project.0, &["symbolic-ref", "HEAD"]), "refs/heads/dev");
+    assert_eq!(count(&store, "task_workspaces"), 0);
+
+    git(&project.0, &["switch", "main"]);
+    let replay = start_native(&store, "p", "owner", &start).unwrap();
+    assert_eq!(replay["fresh"], false);
+    assert_eq!(replay["receipt"], started["receipt"]);
+}
+
+#[test]
+fn existing_branch_worktree_start_binds_the_named_branch_and_preserves_owner_checkouts() {
+    use cortex_core::workspace::{start_native_worktree, worktrees::resolve};
+    use std::fs;
+
+    let (project, store) = setup();
+    let occupied = Project::new();
+    let machine = Project::new();
+    git(&project.0, &["init", "-b", "main"]);
+    fs::write(project.0.join("file"), "main").unwrap();
+    git(&project.0, &["add", "file"]);
+    git(&project.0, &["commit", "-m", "main"]);
+    let main = git(&project.0, &["rev-parse", "HEAD"]);
+    git(&project.0, &["tag", "dev"]);
+    git(&project.0, &["branch", "dev"]);
+    git(
+        &project.0,
+        &["worktree", "add", occupied.0.to_str().unwrap(), "dev"],
+    );
+    fs::write(occupied.0.join("file"), "dev").unwrap();
+    git(&occupied.0, &["commit", "-am", "dev"]);
+    let dev = git(&occupied.0, &["rev-parse", "HEAD"]);
+    git(&project.0, &["update-ref", "refs/remotes/origin/dev", &dev]);
+    fs::write(project.0.join("file"), "owner unstaged").unwrap();
+    fs::write(project.0.join("private"), "owner untracked").unwrap();
+
+    let mut create = command();
+    create["protocol"]["minor"] = json!(21);
+    create["payload"]["checkout"] = json!({"kind":"worktree","existingBranch":"dev"});
+    let draft = create_draft(&store, "p", "owner", &create).unwrap().receipt["target"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let blocked = start_command(&draft, "selected-occupied");
+    assert_eq!(
+        start_native_worktree(&store, "p", "owner", &blocked, &machine.0)
+            .unwrap_err()
+            .code(),
+        "worktree_branch_occupied"
+    );
+    assert_eq!(count(&store, "runtime_tasks"), 0);
+    assert!(fs::read_dir(&machine.0).unwrap().next().is_none());
+    assert_eq!(
+        git(&occupied.0, &["symbolic-ref", "HEAD"]),
+        "refs/heads/dev"
+    );
+    git(
+        &project.0,
+        &["worktree", "remove", occupied.0.to_str().unwrap()],
+    );
+
+    assert_eq!(
+        start_native_worktree(&store, "p", "owner", &blocked, &machine.0)
+            .unwrap_err()
+            .code(),
+        "worktree_branch_occupied"
+    );
+    let started = start_native_worktree(
+        &store,
+        "p",
+        "owner",
+        &start_command(&draft, "selected-free"),
+        &machine.0,
+    )
+    .unwrap();
+    let task = started["task"].as_str().unwrap();
+    let owner = cortex_core::ownership::OwnerEpoch {
+        owner: "owner".into(),
+        epoch: started["owner"]["epoch"].as_i64().unwrap(),
+    };
+    let checkout = resolve(&store, task, &owner).unwrap().worktree.unwrap();
+    assert_eq!(checkout.branch, "dev");
+    assert_eq!(checkout.base_sha, dev);
+    assert_eq!(
+        git(&checkout.path, &["symbolic-ref", "HEAD"]),
+        "refs/heads/dev"
+    );
+    assert_eq!(git(&checkout.path, &["rev-parse", "HEAD"]), dev);
+    assert_eq!(
+        fs::read_to_string(checkout.path.join("file")).unwrap(),
+        "dev"
+    );
+    assert!(!checkout.path.join("private").exists());
+    assert_eq!(
+        fs::read_to_string(project.0.join("file")).unwrap(),
+        "owner unstaged"
+    );
+    assert_eq!(
+        fs::read_to_string(project.0.join("private")).unwrap(),
+        "owner untracked"
+    );
+    assert_eq!(git(&project.0, &["show", ":file"]), "main");
+    assert_eq!(
+        git(&project.0, &["symbolic-ref", "HEAD"]),
+        "refs/heads/main"
+    );
+    assert_eq!(git(&project.0, &["rev-parse", "HEAD"]), main);
+    assert_eq!(
+        git(
+            &project.0,
+            &["for-each-ref", "--format=%(refname)", "refs/heads"]
+        ),
+        "refs/heads/dev\nrefs/heads/main"
+    );
+
+    use cortex_core::workspace::worktrees::{finish_cleanup, queue_close_tx, Cleanup};
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='CANCELLED' WHERE task_id=?",
+                [task],
+            )?;
+            queue_close_tx(db, "p", &draft)
+        })
+        .unwrap();
+    let result = finish_cleanup(&store, "p", &draft, Cleanup::Close)
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["status"], "removed");
+    assert!(!checkout.path.exists());
+    assert_eq!(git(&project.0, &["rev-parse", "refs/heads/dev"]), dev);
+    assert_eq!(
+        git(&project.0, &["rev-parse", "refs/remotes/origin/dev"]),
+        dev
+    );
 }
 
 #[test]
@@ -572,23 +832,42 @@ fn worktree_start_refuses_no_git_unborn_and_existing_path_without_main_fallback(
     let (p, s) = setup();
     let machine = Project::new();
     let draft = worktree_draft(&s);
-    let start = |request: &str| start_native_worktree(&s, "p", "owner",
-        &start_command(&draft, request), &machine.0);
-    assert_eq!(start("not-git").unwrap_err().code(), "worktree_git_required");
+    let start = |request: &str| {
+        start_native_worktree(
+            &s,
+            "p",
+            "owner",
+            &start_command(&draft, request),
+            &machine.0,
+        )
+    };
+    assert_eq!(
+        start("not-git").unwrap_err().code(),
+        "worktree_git_required"
+    );
     git(&p.0, &["init"]);
     assert_eq!(start("unborn").unwrap_err().code(), "worktree_head_unborn");
     git(&p.0, &["commit", "--allow-empty", "-m", "base"]);
-    assert_eq!(start("not-git").unwrap_err().code(), "worktree_git_required");
+    assert_eq!(
+        start("not-git").unwrap_err().code(),
+        "worktree_git_required"
+    );
 
     use sha2::{Digest, Sha256};
     let hex = |v: &[u8]| format!("{:x}", Sha256::digest(v));
     let repo = hex(p.0.join(".git").as_os_str().as_encoded_bytes());
     let suffix = hex(draft.as_bytes());
-    let collision = machine.0.join(&repo[..16]).join(format!("worktree-run-{}", &suffix[..12]));
+    let collision = machine
+        .0
+        .join(&repo[..16])
+        .join(format!("worktree-run-{}", &suffix[..12]));
     fs::create_dir_all(&collision).unwrap();
     fs::write(collision.join("keep"), "untouched").unwrap();
     assert_eq!(start("collision").unwrap_err().code(), "worktree_collision");
-    assert_eq!(fs::read_to_string(collision.join("keep")).unwrap(), "untouched");
+    assert_eq!(
+        fs::read_to_string(collision.join("keep")).unwrap(),
+        "untouched"
+    );
     assert_eq!(count(&s, "runtime_tasks"), 0);
     assert_eq!(count(&s, "task_workspaces"), 0);
 }
@@ -603,21 +882,41 @@ fn a_witnessed_worktree_survives_failed_admission_and_retries_without_new_git_ef
     let draft = worktree_draft(&s);
     let cmd = start_command(&draft, "one-start");
     s.write(|db| {
-        db.execute_batch("CREATE TRIGGER fixture_fail_admit BEFORE INSERT ON workspace_executions
-            BEGIN SELECT RAISE(ABORT, 'fixture injection'); END;")?;
+        db.execute_batch(
+            "CREATE TRIGGER fixture_fail_admit BEFORE INSERT ON workspace_executions
+            BEGIN SELECT RAISE(ABORT, 'fixture injection'); END;",
+        )?;
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert!(start_native_worktree(&s, "p", "owner", &cmd, &machine.0).is_err());
     assert_eq!(count(&s, "runtime_tasks"), 0);
     assert_eq!(count(&s, "task_workspaces"), 0);
     let witness = git(&p.0, &["worktree", "list", "--porcelain"]);
-    assert_eq!(witness.lines().filter(|l| l.starts_with("worktree ")).count(), 2);
-    assert_eq!(start_native_worktree(&s, "p", "owner", &start_command(&draft, "second-start"), &machine.0)
-        .unwrap_err().code(), "worktree_uncertain");
+    assert_eq!(
+        witness
+            .lines()
+            .filter(|l| l.starts_with("worktree "))
+            .count(),
+        2
+    );
+    assert_eq!(
+        start_native_worktree(
+            &s,
+            "p",
+            "owner",
+            &start_command(&draft, "second-start"),
+            &machine.0
+        )
+        .unwrap_err()
+        .code(),
+        "worktree_uncertain"
+    );
     s.write(|db| {
         db.execute_batch("DROP TRIGGER fixture_fail_admit;")?;
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let result = start_native_worktree(&s, "p", "owner", &cmd, &p.0).unwrap();
     assert_eq!(result["fresh"], true);
     assert_eq!(git(&p.0, &["worktree", "list", "--porcelain"]), witness);
@@ -746,32 +1045,75 @@ fn explicit_owner_rework_is_versioned_and_keeps_the_closed_history() {
         let mut create = command();
         create["requestId"] = json!(format!("rework-draft-{index}"));
         let draft = create_draft(&s, "p", "owner", &create).unwrap().receipt["target"]
-            .as_str().unwrap().to_owned();
-        let start = start_native(&s, "p", "owner",
-            &start_command(&draft, &format!("rework-start-{index}"))).unwrap();
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let start = start_native(
+            &s,
+            "p",
+            "owner",
+            &start_command(&draft, &format!("rework-start-{index}")),
+        )
+        .unwrap();
         let task = start["task"].as_str().unwrap();
         let execution = start["receipt"]["target"].as_str().unwrap();
         s.write(|db| {
-            db.execute("UPDATE runtime_tasks SET state=?,revision=4,synthesis='Earlier result',
-                blocker=? WHERE task_id=?", (state, if state == "COMPLETED" {None} else {Some("earlier blocker")},task))?;
+            db.execute(
+                "UPDATE runtime_tasks SET state=?,revision=4,synthesis='Earlier result',
+                blocker=? WHERE task_id=?",
+                (
+                    state,
+                    if state == "COMPLETED" {
+                        None
+                    } else {
+                        Some("earlier blocker")
+                    },
+                    task,
+                ),
+            )?;
             if state == "CANCELLED" {
                 db.execute("INSERT INTO task_stopped VALUES (?,?)", (task, "now"))?;
             }
-            cortex_core::lifecycle::event_tx(db, task, "OWNER_TASK_RESOLVED",
-                json!({"certified": state == "COMPLETED"}))?;
+            cortex_core::lifecycle::event_tx(
+                db,
+                task,
+                "OWNER_TASK_RESOLVED",
+                json!({"certified": state == "COMPLETED"}),
+            )?;
             Ok(())
-        }).unwrap();
-        let b = s.read(|db| control::binding(db, p.0.to_str().unwrap(), "p", "owner", execution)).unwrap();
+        })
+        .unwrap();
+        let b = s
+            .read(|db| control::binding(db, p.0.to_str().unwrap(), "p", "owner", execution))
+            .unwrap();
         let request = json!({"action":"rework","projectId":"p","taskId":draft,"executionId":execution,
             "requestId":"rework","text":"Please make a fresh plan.","expectedVersion":b.version.to_string(),
             "ownerEpoch":b.owner.epoch.to_string()});
-        let run = |request: &Value, archived| control::rework(&s, "p", "owner", request, None,
-            control::ReworkDisposition {
-                archived, closed: false, integrated: false, target: None,
-                history: json!({"acceptance":{"version":"previous"}}), worktree_root: &p.0,
-            });
+        let run = |request: &Value, archived| {
+            control::rework(
+                &s,
+                "p",
+                "owner",
+                request,
+                None,
+                control::ReworkDisposition {
+                    archived,
+                    closed: false,
+                    integrated: false,
+                    target: None,
+                    history: json!({"acceptance":{"version":"previous"}}),
+                    worktree_root: &p.0,
+                },
+            )
+        };
         let late = json!({"action":"prompt","executionId":execution,"requestId":"late","text":"Ordinary message"});
-        assert_eq!(control::admit(&s, "p", "owner", &late).err().unwrap().code(), "task_not_resumable");
+        assert_eq!(
+            control::admit(&s, "p", "owner", &late)
+                .err()
+                .unwrap()
+                .code(),
+            "task_not_resumable"
+        );
         assert_eq!(run(&request, true).unwrap_err().code(), "task_archived");
         let mut stale = request.clone();
         stale["expectedVersion"] = json!("0");
@@ -787,29 +1129,53 @@ fn explicit_owner_rework_is_versioned_and_keeps_the_closed_history() {
         assert_eq!(run(&request, false).unwrap(), result);
         assert_eq!(run(&empty, false).unwrap_err().code(), "payload_conflict");
         s.read(|db| {
-            let (state_now, revision, synthesis, blocker): (String, i64, Option<String>,Option<String>) =
-                db.query_row("SELECT state,revision,synthesis,blocker FROM runtime_tasks WHERE task_id=?",
-                    [task], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
-            assert_eq!((state_now.as_str(), revision, synthesis, blocker), ("PLANNING",4,None,None));
-            let raw: String = db.query_row("SELECT payload_json FROM runtime_events
-                WHERE task_id=? AND type='TASK_REOPENED'",[task],|r|r.get(0))?;
+            let (state_now, revision, synthesis, blocker): (
+                String,
+                i64,
+                Option<String>,
+                Option<String>,
+            ) = db.query_row(
+                "SELECT state,revision,synthesis,blocker FROM runtime_tasks WHERE task_id=?",
+                [task],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            assert_eq!(
+                (state_now.as_str(), revision, synthesis, blocker),
+                ("PLANNING", 4, None, None)
+            );
+            let raw: String = db.query_row(
+                "SELECT payload_json FROM runtime_events
+                WHERE task_id=? AND type='TASK_REOPENED'",
+                [task],
+                |r| r.get(0),
+            )?;
             let event: Value = serde_json::from_str(&raw)?;
             assert_eq!(event["previous"], state);
             assert_eq!(event["origin"], "owner_rework");
             assert_eq!(event["closed"]["acceptance"]["version"], "previous");
             assert_eq!(event["closed"]["synthesis"], "Earlier result");
             assert!(!cortex_core::lifecycle::reconciliation::direct_answer_allowed(db, task)?);
-            let count = |kind: &str| db.query_row("SELECT count(*) FROM runtime_events WHERE task_id=? AND type=?",
-                (task,kind),|r|r.get::<_,i64>(0));
-            assert_eq!(count("OWNER_TASK_RESOLVED")?,1);
-            assert_eq!(count("TASK_REOPENED")?,1);
-            assert_eq!(count("USER_STEERING")?,1);
+            let count = |kind: &str| {
+                db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE task_id=? AND type=?",
+                    (task, kind),
+                    |r| r.get::<_, i64>(0),
+                )
+            };
+            assert_eq!(count("OWNER_TASK_RESOLVED")?, 1);
+            assert_eq!(count("TASK_REOPENED")?, 1);
+            assert_eq!(count("USER_STEERING")?, 1);
             assert!(!control::owner_resolution_current(db, task)?);
-            let saved: String = db.query_row("SELECT text FROM host_transcript WHERE session_id=? AND kind='user_message'
-                ORDER BY seq DESC LIMIT 1",[&b.session],|r|r.get(0))?;
+            let saved: String = db.query_row(
+                "SELECT text FROM host_transcript WHERE session_id=? AND kind='user_message'
+                ORDER BY seq DESC LIMIT 1",
+                [&b.session],
+                |r| r.get(0),
+            )?;
             assert_eq!(saved, request["text"]);
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
     }
 }
 
@@ -818,43 +1184,84 @@ fn unconfirmed_close_does_not_authorize_rework_until_the_exact_execution_is_reco
     use cortex_core::workspace::{control, start_native};
     let (p, s) = setup();
     let draft = create_draft(&s, "p", "owner", &command()).unwrap().receipt["target"]
-        .as_str().unwrap().to_owned();
+        .as_str()
+        .unwrap()
+        .to_owned();
     let start = start_native(&s, "p", "owner", &start_command(&draft, "start")).unwrap();
     let task = start["task"].as_str().unwrap();
     let execution = start["receipt"]["target"].as_str().unwrap();
     s.write(|db| {
-        db.execute("UPDATE runtime_tasks SET state='COMPLETED' WHERE task_id=?", [task])?;
-        db.execute("UPDATE workspace_starts SET state='unknown' WHERE execution_id=?", [execution])?;
+        db.execute(
+            "UPDATE runtime_tasks SET state='COMPLETED' WHERE task_id=?",
+            [task],
+        )?;
+        db.execute(
+            "UPDATE workspace_starts SET state='unknown' WHERE execution_id=?",
+            [execution],
+        )?;
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let root = p.0.to_str().unwrap();
-    let project = || s.read(|db| cortex_core::projections::task_records(db, "p", root, &draft))
-        .unwrap().unwrap();
+    let project = || {
+        s.read(|db| cortex_core::projections::task_records(db, "p", root, &draft))
+            .unwrap()
+            .unwrap()
+    };
     control::close_unconfirmed(&s, "p", "owner", &draft, execution, project().version).unwrap();
     let mut request = json!({"action":"rework","projectId":"p","taskId":draft,"executionId":execution,
         "requestId":"repair","text":"Please do this again.","expectedVersion":project().version,
         "ownerEpoch":start["owner"]["epoch"].as_i64().unwrap().to_string()});
-    let run = |request: &Value| control::rework(&s, "p", "owner", request, None,
-        control::ReworkDisposition {
-            archived: false, closed: false, integrated: false, target: None,
-            history: json!({}), worktree_root: &p.0,
-        });
-    assert_eq!(run(&request).unwrap_err().code(), "native_execution_binding_invalid");
+    let run = |request: &Value| {
+        control::rework(
+            &s,
+            "p",
+            "owner",
+            request,
+            None,
+            control::ReworkDisposition {
+                archived: false,
+                closed: false,
+                integrated: false,
+                target: None,
+                history: json!({}),
+                worktree_root: &p.0,
+            },
+        )
+    };
+    assert_eq!(
+        run(&request).unwrap_err().code(),
+        "native_execution_binding_invalid"
+    );
     s.write(|db| {
-        db.execute("UPDATE workspace_starts SET state='claimed' WHERE execution_id=?", [execution])?;
+        db.execute(
+            "UPDATE workspace_starts SET state='claimed' WHERE execution_id=?",
+            [execution],
+        )?;
         Ok(())
-    }).unwrap();
-    assert!(project().warnings.iter().any(|w| w == "owner_closed_unconfirmed"));
+    })
+    .unwrap();
+    assert!(project()
+        .warnings
+        .iter()
+        .any(|w| w == "owner_closed_unconfirmed"));
     request["expectedVersion"] = json!(project().version);
     assert_eq!(run(&request).unwrap()["state"], "PLANNING");
     assert_eq!(project().phase, "planning");
-    assert!(!project().warnings.iter().any(|w| w == "owner_closed_unconfirmed"));
+    assert!(!project()
+        .warnings
+        .iter()
+        .any(|w| w == "owner_closed_unconfirmed"));
     s.read(|db| {
-        let history: i64 = db.query_row("SELECT count(*) FROM workspace_requests WHERE operation='tasks.close_unconfirmed'",
-            [], |r| r.get(0))?;
+        let history: i64 = db.query_row(
+            "SELECT count(*) FROM workspace_requests WHERE operation='tasks.close_unconfirmed'",
+            [],
+            |r| r.get(0),
+        )?;
         assert_eq!(history, 1);
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 /// Live N2: owner steering and Request changes text must read back as user
@@ -1111,26 +1518,60 @@ fn sprint_members_share_one_worktree_and_per_task_drafts_keep_their_own() {
         c["requestId"] = json!(format!("create-{n}"));
         c["payload"]["description"] = json!(format!("Member {n}"));
         c["payload"]["checkout"] = json!({"kind":"worktree"});
-        drafts.push(create_draft(&s, "p", "owner", &c).unwrap().receipt["target"].as_str().unwrap().to_owned());
+        drafts.push(
+            create_draft(&s, "p", "owner", &c).unwrap().receipt["target"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
     }
     let (a, b, c) = (drafts[0].clone(), drafts[1].clone(), drafts[2].clone());
     share_with_sprint(&s, &a, "sp_1", "Ship it");
     share_with_sprint(&s, &b, "sp_1", "Ship it");
-    let started: Vec<_> = [(&a, "a"), (&b, "b"), (&c, "c")].into_iter().map(|(draft, request)| {
-        let first = start_native_worktree(&s, "p", "owner", &start_command(draft, request), &machine.0).unwrap_or_else(|e| panic!("{request}: {e:?}"));
-        let task = first["task"].as_str().unwrap().to_owned();
-        let owner = cortex_core::ownership::OwnerEpoch { owner: "owner".into(), epoch: first["owner"]["epoch"].as_i64().unwrap() };
-        let w = resolve(&s, &task, &owner).unwrap().worktree.unwrap();
-        (w.id, w.path, w.branch)
-    }).collect();
-    assert_eq!(started[0], started[1], "two members of one sprint use one worktree, path and branch");
+    let started: Vec<_> = [(&a, "a"), (&b, "b"), (&c, "c")]
+        .into_iter()
+        .map(|(draft, request)| {
+            let first =
+                start_native_worktree(&s, "p", "owner", &start_command(draft, request), &machine.0)
+                    .unwrap_or_else(|e| panic!("{request}: {e:?}"));
+            let task = first["task"].as_str().unwrap().to_owned();
+            let owner = cortex_core::ownership::OwnerEpoch {
+                owner: "owner".into(),
+                epoch: first["owner"]["epoch"].as_i64().unwrap(),
+            };
+            let w = resolve(&s, &task, &owner).unwrap().worktree.unwrap();
+            (w.id, w.path, w.branch)
+        })
+        .collect();
+    assert_eq!(
+        started[0], started[1],
+        "two members of one sprint use one worktree, path and branch"
+    );
     assert!(started[0].2.starts_with("cw/ship-it-"), "{}", started[0].2);
-    assert_ne!(started[0].1, started[2].1, "a task without the sprint marker keeps its own worktree");
+    assert_ne!(
+        started[0].1, started[2].1,
+        "a task without the sprint marker keeps its own worktree"
+    );
     assert_ne!(started[0].2, started[2].2);
     assert_eq!(count(&s, "task_workspaces"), 3);
     // One checkout, one registration: the repository lists the main folder, the sprint worktree and the loose one.
-    assert_eq!(git(&p.0, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 3);
-    let options: String = s.read(|db| Ok(db.query_row(
-        "SELECT options_json FROM workspace_task_options WHERE task_id=?", [&b], |r| r.get(0))?)).unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&options).unwrap()["checkout"]["shared"], true);
+    assert_eq!(
+        git(&p.0, &["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        3
+    );
+    let options: String = s
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT options_json FROM workspace_task_options WHERE task_id=?",
+                [&b],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&options).unwrap()["checkout"]["shared"],
+        true
+    );
 }

@@ -156,7 +156,11 @@ mod stop_continuation_tests {
     use super::*;
     use crate::{native_runtime::NativeRoutes, native_sessions::SessionRoute};
     use cortex_engine::environment::{EngineKind, LaunchSpec};
-    use std::{collections::BTreeMap, path::{Path, PathBuf}, time::Duration};
+    use std::{
+        collections::BTreeMap,
+        path::{Path, PathBuf},
+        time::Duration,
+    };
 
     /// A real process that exits before initialize: a no-paid start failure.
     struct FailingStart;
@@ -372,7 +376,10 @@ mod stop_continuation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(launch_failures, 0, "a missing engine file was recorded as a launch failure");
+        assert_eq!(
+            launch_failures, 0,
+            "a missing engine file was recorded as a launch failure"
+        );
         runtime.shutdown().await;
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
@@ -445,7 +452,6 @@ mod stop_continuation_tests {
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
     }
-
 }
 
 /// Pause/Resume, bounded unknown outcomes and route ownership, without a paid engine.
@@ -642,9 +648,16 @@ mod resume_tests {
             .await
             .expect("stale result follow-up should be admitted");
         assert_eq!(first["outcome"], "recorded");
-        assert_ne!(sql(&runtime, "SELECT state FROM runtime_tasks").await, "COMPLETED");
+        assert_ne!(
+            sql(&runtime, "SELECT state FROM runtime_tasks").await,
+            "COMPLETED"
+        );
         assert_eq!(
-            sql(&runtime, "SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'").await,
+            sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'"
+            )
+            .await,
             "1"
         );
         let retry = runtime
@@ -653,7 +666,11 @@ mod resume_tests {
             .expect("same stale follow-up should replay");
         assert_eq!(retry, first);
         assert_eq!(
-            sql(&runtime, "SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'").await,
+            sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'"
+            )
+            .await,
             "1"
         );
         assert_eq!(
@@ -683,12 +700,35 @@ mod resume_tests {
             "action":"prompt",
             "text":"Please address this review note."
         });
-        let first = runtime.control("project".into(), request.clone()).await.unwrap();
+        let first = runtime
+            .control("project".into(), request.clone())
+            .await
+            .unwrap();
         assert_eq!(first["outcome"], "recorded");
-        assert_eq!(sql(&runtime, "SELECT state FROM runtime_tasks").await, "REVIEWING");
-        assert_eq!(sql(&runtime, "SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'").await, "1");
-        assert_eq!(runtime.control("project".into(), request).await.unwrap(), first);
-        assert_eq!(sql(&runtime, "SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'").await, "1");
+        assert_eq!(
+            sql(&runtime, "SELECT state FROM runtime_tasks").await,
+            "REVIEWING"
+        );
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'"
+            )
+            .await,
+            "1"
+        );
+        assert_eq!(
+            runtime.control("project".into(), request).await.unwrap(),
+            first
+        );
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'"
+            )
+            .await,
+            "1"
+        );
         assert_eq!(sql(&runtime, "SELECT json_extract(payload_json,'$.text') FROM runtime_events WHERE type='USER_STEERING'").await, "Please address this review note.");
         let _ = task;
         close(root, runtime).await;
@@ -1869,7 +1909,7 @@ mod resume_tests {
                     &task,
                     "coordinator",
                     "ask",
-                &json!({"question":"Continue?","recommended":1,"options":["Yes","No"]}),
+                    &json!({"question":"Continue?","recommended":1,"options":["Yes","No"]}),
                 )?;
                 Ok(question["question_id"].as_str().unwrap().to_owned())
             })
@@ -1928,6 +1968,7 @@ mod resume_tests {
     }
 }
 
+use crate::machine::merge_control::{MergeTask, Prepared, Settlement};
 use crate::{actor, failure, native_runtime::Runtime};
 use cortex_core::{
     lifecycle::{self, domain},
@@ -1938,19 +1979,30 @@ use cortex_core::{
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::{io, path::PathBuf, sync::Arc};
-use crate::machine::merge_control::{MergeTask, Prepared, Settlement};
 
 /// Recognize only a complete, standalone status question. In particular,
 /// punctuation, extra lines or attachments must never hide a steering request.
 fn standalone_status_question(request: &Value, has_capture: bool) -> bool {
     if has_capture
-        || !matches!(request["action"].as_str(), Some("prompt" | "incoming_prompt"))
+        || !matches!(
+            request["action"].as_str(),
+            Some("prompt" | "incoming_prompt")
+        )
         || !request["attachments"].is_null()
             && !request["attachments"].as_array().is_some_and(Vec::is_empty)
         || request.as_object().is_none_or(|fields| {
-            fields.keys().any(|key| !matches!(
-                key.as_str(), "projectId" | "executionId" | "requestId" | "action" | "text" | "attachments" | "expectedVersion"
-            ))
+            fields.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "projectId"
+                        | "executionId"
+                        | "requestId"
+                        | "action"
+                        | "text"
+                        | "attachments"
+                        | "expectedVersion"
+                )
+            })
         })
     {
         return false;
@@ -1960,13 +2012,27 @@ fn standalone_status_question(request: &Value, has_capture: bool) -> bool {
     };
     matches!(
         text.trim().to_lowercase().as_str(),
-        "status?" | "task status?" | "what is the status?" | "what's the status?"
-            | "what is the task status?" | "what's the task status?"
-            | "what are you waiting for?" | "why are you waiting?"
-            | "статус?" | "статус задачи?" | "какой статус?" | "какой статус задачи?"
-            | "как продвигается задача?" | "чего ждёшь?" | "чего ждешь?"
-            | "чего ты ждёшь?" | "чего ты ждешь?" | "чего ты ждёшь сейчас?" | "чего ты ждешь сейчас?"
-            | "что ты сейчас ждёшь?" | "что ты сейчас ждешь?"
+        "status?"
+            | "task status?"
+            | "what is the status?"
+            | "what's the status?"
+            | "what is the task status?"
+            | "what's the task status?"
+            | "what are you waiting for?"
+            | "why are you waiting?"
+            | "статус?"
+            | "статус задачи?"
+            | "какой статус?"
+            | "какой статус задачи?"
+            | "как продвигается задача?"
+            | "чего ждёшь?"
+            | "чего ждешь?"
+            | "чего ты ждёшь?"
+            | "чего ты ждешь?"
+            | "чего ты ждёшь сейчас?"
+            | "чего ты ждешь сейчас?"
+            | "что ты сейчас ждёшь?"
+            | "что ты сейчас ждешь?"
     )
 }
 
@@ -1977,8 +2043,12 @@ fn answer_wait_status(
     request: &Value,
 ) -> CoreResult<Option<Value>> {
     const OPERATION: &str = "native_owner_wait_status";
-    let request_id = request["requestId"].as_str().ok_or(CoreError::Refused("invalid_request"))?;
-    let text = request["text"].as_str().ok_or(CoreError::Refused("invalid_request"))?;
+    let request_id = request["requestId"]
+        .as_str()
+        .ok_or(CoreError::Refused("invalid_request"))?;
+    let text = request["text"]
+        .as_str()
+        .ok_or(CoreError::Refused("invalid_request"))?;
     store.write(|db| {
         let binding = control::binding(db, &store.key().checkout_root().to_string_lossy(), project, &actor(), execution)?;
         let (state, revision) = domain::task_tx(db, &binding.task)?;
@@ -2079,8 +2149,12 @@ struct BoundMerge {
 impl BoundMerge {
     fn task<'a>(&'a self, project: &'a str, execution: &'a str) -> MergeTask<'a> {
         MergeTask {
-            root: &self.root, state: &self.state, project, execution,
-            binding: &self.binding, checkout: &self.checkout,
+            root: &self.root,
+            state: &self.state,
+            project,
+            execution,
+            binding: &self.binding,
+            checkout: &self.checkout,
         }
     }
 }
@@ -2098,8 +2172,12 @@ fn err(e: CoreError) -> io::Error {
 }
 
 pub(super) fn pull_resolver(db: &rusqlite::Connection, task: &str) -> CoreResult<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events
-        WHERE task_id=? AND type='WORKSPACE_PULL_RESOLVER')", [task], |row| row.get(0))?)
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events
+        WHERE task_id=? AND type='WORKSPACE_PULL_RESOLVER')",
+        [task],
+        |row| row.get(0),
+    )?)
 }
 
 impl Runtime {
@@ -2119,62 +2197,110 @@ impl Runtime {
             if *runtime.stop.borrow() {
                 return Err(rework::error("service_stopping"));
             }
-            let state = runtime.host.workspace_state.clone()
+            let state = runtime
+                .host
+                .workspace_state
+                .clone()
                 .ok_or_else(|| rework::error("workspace_state_unavailable"))?;
             let maintenance = state.clone();
             let _maintenance = tokio::task::spawn_blocking(move || {
                 crate::machine::maintenance::admission(&maintenance)
-            }).await.map_err(|_| rework::error("maintenance_busy"))??;
+            })
+            .await
+            .map_err(|_| rework::error("maintenance_busy"))??;
             let request = control::canonical_request(request, capture.as_ref())
                 .map_err(|e| rework::error(e.code()))?;
             let (s, p, r) = (state.clone(), project.clone(), request.clone());
-            let (b, replay) = runtime.host.executor.publication(move |store| {
-                rework::preflight(store, &s, &p, &r)
-            }).map_err(|e| rework::error(e.code()))?.await
+            let (b, replay) = runtime
+                .host
+                .executor
+                .publication(move |store| rework::preflight(store, &s, &p, &r))
+                .map_err(|e| rework::error(e.code()))?
+                .await
                 .map_err(|_| rework::error("native_host_closed"))?
                 .map_err(|e| rework::error(e.code()))?;
             if let Some(receipt) = replay {
                 return Ok(receipt);
             }
-            let result_witness = if let (Some(version), Some(digest)) =
-                (request["resultVersion"].as_str(), request["resultDigest"].as_str())
-            {
+            let result_witness = if let (Some(version), Some(digest)) = (
+                request["resultVersion"].as_str(),
+                request["resultDigest"].as_str(),
+            ) {
                 let (_, witness) = crate::machine::side_chat::result_snapshot(
-                    &runtime.host.root, &state, &project, request["taskId"].as_str().unwrap(),
-                    version, digest,
-                ).await.map_err(|_| rework::error("stale_result"))?;
+                    &runtime.host.root,
+                    &state,
+                    &project,
+                    request["taskId"].as_str().unwrap(),
+                    version,
+                    digest,
+                )
+                .await
+                .map_err(|_| rework::error("stale_result"))?;
                 Some(witness)
             } else {
                 None
             };
             let (route, pin) = if let Some(b) = b {
-                let route = runtime.coordinator_route(&b.task, None).await
+                let route = runtime
+                    .coordinator_route(&b.task, None)
+                    .await
                     .map_err(|e| rework::error(e.code()))?;
-                runtime.settle_task(&b.task).await.map_err(|e| rework::error(e.code()))?;
+                runtime
+                    .settle_task(&b.task)
+                    .await
+                    .map_err(|e| rework::error(e.code()))?;
                 (route, None)
             } else {
-                let (p, draft) = (project.clone(), request["taskId"].as_str().unwrap().to_owned());
-                let saved = runtime.host.executor.publication(move |store| {
-                    cortex_core::workspace::draft_settings(store, &p, &actor(), &draft)
-                }).map_err(|e| rework::error(e.code()))?.await
+                let (p, draft) = (
+                    project.clone(),
+                    request["taskId"].as_str().unwrap().to_owned(),
+                );
+                let saved = runtime
+                    .host
+                    .executor
+                    .publication(move |store| {
+                        cortex_core::workspace::draft_settings(store, &p, &actor(), &draft)
+                    })
+                    .map_err(|e| rework::error(e.code()))?
+                    .await
                     .map_err(|_| rework::error("native_host_closed"))?
                     .map_err(|e| rework::error(e.code()))?;
                 let root = &runtime.host.root;
-                let (route, pin) = crate::native_runtime::start_coordinator(&*runtime.routes, root, saved.as_ref())
-                    .map_err(|e| rework::error(e.code()))?;
+                let (route, pin) = crate::native_runtime::start_coordinator(
+                    &*runtime.routes,
+                    root,
+                    saved.as_ref(),
+                )
+                .map_err(|e| rework::error(e.code()))?;
                 (route, pin)
             };
-            let (receipt, binding) = runtime.host.executor.publication(move |store| {
-                // The Core publication lane owns the store and Git/overlay
-                // changes. Keep the specific machine refusal in the response.
-                Ok(rework::admit(store, &state, &project, &request, capture.as_ref(), result_witness.as_ref()))
-            }).map_err(|e| rework::error(e.code()))?.await
+            let (receipt, binding) = runtime
+                .host
+                .executor
+                .publication(move |store| {
+                    // The Core publication lane owns the store and Git/overlay
+                    // changes. Keep the specific machine refusal in the response.
+                    Ok(rework::admit(
+                        store,
+                        &state,
+                        &project,
+                        &request,
+                        capture.as_ref(),
+                        result_witness.as_ref(),
+                    ))
+                })
+                .map_err(|e| rework::error(e.code()))?
+                .await
                 .map_err(|_| rework::error("native_host_closed"))?
                 .map_err(|e| rework::error(e.code()))??;
             if let Some(b) = binding {
                 // Admission clears a restored hold under the lock it already
                 // owns. Still respect an archive recorded after admission.
-                if runtime.archive_fenced(&b.task, true).await.map_err(|e| rework::error(e.code()))? {
+                if runtime
+                    .archive_fenced(&b.task, true)
+                    .await
+                    .map_err(|e| rework::error(e.code()))?
+                {
                     return Err(rework::error("task_archived"));
                 }
                 if let Some(pin) = pin {
@@ -2186,12 +2312,23 @@ impl Runtime {
                         let _ = saved.await;
                     }
                 }
-                runtime.continue_task(
-                    b.task, b.owner, format!("{}\n\nContinue from the retained task state with a fresh plan.", b.goal), route,
-                ).await.map_err(|e| rework::error(e.code()))?;
+                runtime
+                    .continue_task(
+                        b.task,
+                        b.owner,
+                        format!(
+                            "{}\n\nContinue from the retained task state with a fresh plan.",
+                            b.goal
+                        ),
+                        route,
+                    )
+                    .await
+                    .map_err(|e| rework::error(e.code()))?;
             }
             Ok(receipt)
-        }).await.map_err(|_| rework::error("native_control_outcome_unknown"))?
+        })
+        .await
+        .map_err(|_| rework::error("native_control_outcome_unknown"))?
     }
 
     pub(crate) async fn control(
@@ -2213,14 +2350,19 @@ impl Runtime {
         // FIFO cannot be held by Start, merge, or a verifier. Bound all waiters
         // before spawning any work; cancellation while waiting has no effect.
         if request["action"] == "task_settings" {
-            let slot = self.settings_slots.clone().try_acquire_owned()
+            let slot = self
+                .settings_slots
+                .clone()
+                .try_acquire_owned()
                 .map_err(|_| failure("owner_queue_busy"))?;
             let serial = self.settings_controls.clone().lock_owned().await;
             let runtime = self.clone();
             return tokio::spawn(async move {
                 let (_slot, _serial) = (slot, serial);
                 runtime.apply_control(project, request, capture, None).await
-            }).await.map_err(|_| failure("native_control_outcome_unknown"))?;
+            })
+            .await
+            .map_err(|_| failure("native_control_outcome_unknown"))?;
         }
         // Retain the operation if its socket/window disappears. Unknown effects are
         // reconciled from the intent, never silently retried.
@@ -2255,8 +2397,12 @@ impl Runtime {
         let runtime = self.clone();
         tokio::spawn(async move {
             let _serial = runtime.controls.lock().await;
-            runtime.apply_control(project, request, None, Some(fence)).await
-        }).await.map_err(|_| failure("native_control_outcome_unknown"))?
+            runtime
+                .apply_control(project, request, None, Some(fence))
+                .await
+        })
+        .await
+        .map_err(|_| failure("native_control_outcome_unknown"))?
     }
 
     async fn apply_control(
@@ -2280,8 +2426,16 @@ impl Runtime {
         // even if the caller disappears. Stop and cancellation remain available.
         let _maintenance = if matches!(
             request["action"].as_str(),
-            Some("resume" | "retry" | "prompt" | "incoming_prompt" | "rerun_check" |
-                "handoff_merge" | "request_merge_checks" | "inspect_merge")
+            Some(
+                "resume"
+                    | "retry"
+                    | "prompt"
+                    | "incoming_prompt"
+                    | "rerun_check"
+                    | "handoff_merge"
+                    | "request_merge_checks"
+                    | "inspect_merge"
+            )
         ) {
             if let Some(state) = self.host.workspace_state.clone() {
                 Some(
@@ -2306,16 +2460,29 @@ impl Runtime {
         ) {
             return self.owner_control(project, request).await.map_err(err);
         }
-        if matches!(request["action"].as_str(), Some("handoff_merge" | "inspect_merge" | "request_merge_checks")) {
+        if matches!(
+            request["action"].as_str(),
+            Some("handoff_merge" | "inspect_merge" | "request_merge_checks")
+        ) {
             return self.merge_control(&project, &request, capture).await;
         }
-        let execution = request["executionId"].as_str().unwrap_or_default().to_owned();
-        let settle = matches!(request["action"].as_str(), Some("pause" | "stop" | "close_task" | "mark_resolved"));
-        let result = self.apply_runtime_control(project.clone(), request, capture, None, None, planning).await;
+        let execution = request["executionId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let settle = matches!(
+            request["action"].as_str(),
+            Some("pause" | "stop" | "close_task" | "mark_resolved")
+        );
+        let result = self
+            .apply_runtime_control(project.clone(), request, capture, None, None, planning)
+            .await;
         if settle {
             // Core's checked Stop receipt, not a UI action or a cancelled future,
             // decides whether the merge's writers are gone.
-            let _ = self.reconcile_merge_execution(&project, &execution, None, false).await;
+            let _ = self
+                .reconcile_merge_execution(&project, &execution, None, false)
+                .await;
         }
         result
     }
@@ -2360,7 +2527,9 @@ impl Runtime {
                 if replay.is_some() || !status {
                     return Ok(replay);
                 }
-                let execution = r["executionId"].as_str().ok_or(CoreError::Refused("invalid_execution"))?;
+                let execution = r["executionId"]
+                    .as_str()
+                    .ok_or(CoreError::Refused("invalid_execution"))?;
                 let answer = || answer_wait_status(store, &p, execution, &r);
                 match state.as_ref() {
                     Some(state) => crate::machine::task_rework::with_plain_prompt_guard(
@@ -2430,13 +2599,28 @@ impl Runtime {
             if let Some(state) = self.host.workspace_state.clone() {
                 let lock = held_lock.clone();
                 let project = project.clone();
-                let execution = request["executionId"].as_str().unwrap_or_default().to_owned();
+                let execution = request["executionId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
                 let planning = planning.clone();
-                self.host.executor.publication(move |store| {
-                    crate::machine::task_rework::with_plain_prompt_guard(
-                        store, &state, &project, &execution, lock.as_deref(), planning.as_ref(), || Ok(()),
-                    )
-                }).map_err(err)?.await.map_err(|_| failure("native_host_closed"))?.map_err(err)?;
+                self.host
+                    .executor
+                    .publication(move |store| {
+                        crate::machine::task_rework::with_plain_prompt_guard(
+                            store,
+                            &state,
+                            &project,
+                            &execution,
+                            lock.as_deref(),
+                            planning.as_ref(),
+                            || Ok(()),
+                        )
+                    })
+                    .map_err(err)?
+                    .await
+                    .map_err(|_| failure("native_host_closed"))?
+                    .map_err(err)?;
             }
         }
         let route = if let Some(task) = relaunch_task.as_ref().filter(|_| restart) {
@@ -2454,8 +2638,13 @@ impl Runtime {
                 let admit = || control::admit_input(s, &p, &actor(), &r, capture.as_ref());
                 if let Some(state) = workspace_state.as_ref().filter(|_| message) {
                     crate::machine::task_rework::with_plain_prompt_guard(
-                        s, state, &p, r["executionId"].as_str().unwrap_or_default(),
-                        held_lock.as_deref(), planning.as_ref(), admit,
+                        s,
+                        state,
+                        &p,
+                        r["executionId"].as_str().unwrap_or_default(),
+                        held_lock.as_deref(),
+                        planning.as_ref(),
+                        admit,
                     )
                 } else {
                     admit()
@@ -2580,10 +2769,19 @@ impl Runtime {
                     request["text"].as_str().unwrap_or("Continue.")
                 )
             };
-            let handoff = merge.filter(|m| m.handoff)
-                .and_then(|_| request["requestId"].as_str()).map(str::to_owned);
-            let pull = merge.and_then(|m| m.pull_merge.as_ref()
-                .map(|witness| (project.clone(), m.task.execution.to_owned(), witness.clone())));
+            let handoff = merge
+                .filter(|m| m.handoff)
+                .and_then(|_| request["requestId"].as_str())
+                .map(str::to_owned);
+            let pull = merge.and_then(|m| {
+                m.pull_merge.as_ref().map(|witness| {
+                    (
+                        project.clone(),
+                        m.task.execution.to_owned(),
+                        witness.clone(),
+                    )
+                })
+            });
             self.continue_with_handoff(b.task, b.owner, prompt, route, handoff, pull)
                 .await
                 .map_err(err)?;
@@ -2600,7 +2798,11 @@ impl Runtime {
     }
 
     pub(crate) async fn resolve_pull(
-        self: &Arc<Self>, project: String, root: PathBuf, params: Value, auto: bool,
+        self: &Arc<Self>,
+        project: String,
+        root: PathBuf,
+        params: Value,
+        auto: bool,
     ) -> crate::machine::native::Result<Value> {
         use crate::machine::{native::refuse, pull_handoff as pull};
         use cortex_core::workspace::{self, NativeExecutionPolicy};
@@ -2668,7 +2870,9 @@ impl Runtime {
     /// abandoned claim only if the existing recovery observed all effects.
     pub(crate) async fn recover_pull_resolution(&self, project: &str) -> CoreResult<()> {
         use crate::machine::pull_handoff as pull;
-        let Some(state) = self.host.workspace_state.clone() else { return Ok(()); };
+        let Some(state) = self.host.workspace_state.clone() else {
+            return Ok(());
+        };
         let project = project.to_owned();
         self.host.executor.owner_publication(move |store| {
             let root = store.key().checkout_root();
@@ -2700,28 +2904,62 @@ impl Runtime {
     }
 
     async fn bound_merge(&self, project: &str, execution: &str) -> CoreResult<BoundMerge> {
-        let state = self.host.workspace_state.clone().ok_or(CoreError::Refused("workspace_state_unavailable"))?;
+        let state = self
+            .host
+            .workspace_state
+            .clone()
+            .ok_or(CoreError::Refused("workspace_state_unavailable"))?;
         let (project, execution) = (project.to_owned(), execution.to_owned());
-        self.host.executor.publication(move |store| {
-            let root = store.key().checkout_root().to_owned();
-            store.read(|db| {
-                let binding = control::binding(db, &root.to_string_lossy(), &project, &actor(), &execution)?;
-                let checkout = cortex_core::workspace::worktrees::desktop_checkout_on(
-                    db, store.key(), &project, Some(&binding.draft), Some(&execution),
-                )?.ok_or(CoreError::Refused("worktree_binding_invalid"))?;
-                Ok(BoundMerge { binding, checkout: checkout.path().to_owned(), root, state })
-            })
-        })?.await.map_err(|_| CoreError::Refused("native_host_closed"))?
+        self.host
+            .executor
+            .publication(move |store| {
+                let root = store.key().checkout_root().to_owned();
+                store.read(|db| {
+                    let binding = control::binding(
+                        db,
+                        &root.to_string_lossy(),
+                        &project,
+                        &actor(),
+                        &execution,
+                    )?;
+                    let checkout = cortex_core::workspace::worktrees::desktop_checkout_on(
+                        db,
+                        store.key(),
+                        &project,
+                        Some(&binding.draft),
+                        Some(&execution),
+                    )?
+                    .ok_or(CoreError::Refused("worktree_binding_invalid"))?;
+                    Ok(BoundMerge {
+                        binding,
+                        checkout: checkout.path().to_owned(),
+                        root,
+                        state,
+                    })
+                })
+            })?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))?
     }
 
-    async fn merge_settlement(&self, task: &MergeTask<'_>, retained: &Value) -> CoreResult<Settlement> {
+    async fn merge_settlement(
+        &self,
+        task: &MergeTask<'_>,
+        retained: &Value,
+    ) -> CoreResult<Settlement> {
         let driven = self.driven(&task.binding.task).await;
         let (runtime, draft, project, root) = (
-            task.binding.task.clone(), task.binding.draft.clone(),
-            task.project.to_owned(), task.root.to_owned(),
+            task.binding.task.clone(),
+            task.binding.draft.clone(),
+            task.project.to_owned(),
+            task.root.to_owned(),
         );
-        let handoff = retained["handoff"]["runtimeRequestId"].as_str().map(str::to_owned);
-        let checks = retained["freshChecks"]["runtimeRequestId"].as_str().map(str::to_owned);
+        let handoff = retained["handoff"]["runtimeRequestId"]
+            .as_str()
+            .map(str::to_owned);
+        let checks = retained["freshChecks"]["runtimeRequestId"]
+            .as_str()
+            .map(str::to_owned);
         self.host.executor.read(move |db| {
             let (phase, revision): (String, i64) = db.query_row(
                 "SELECT state,revision FROM runtime_tasks WHERE task_id=?", [&runtime],
@@ -2757,23 +2995,36 @@ impl Runtime {
     }
 
     async fn merge_control(
-        self: &Arc<Self>, project: &str, request: &Value, capture: Option<cortex_core::input::Capture>,
+        self: &Arc<Self>,
+        project: &str,
+        request: &Value,
+        capture: Option<cortex_core::input::Capture>,
     ) -> io::Result<Value> {
         let handoff = request["action"] == "handoff_merge";
         let inspect = request["action"] == "inspect_merge";
-        if request.as_object().is_none_or(|fields| fields.keys().any(|key| {
-            !matches!(key.as_str(), "projectId" | "executionId" | "requestId" | "action" | "conflictId")
-                && !(handoff && matches!(key.as_str(), "text" | "attachments"))
-        })) || (!handoff && capture.is_some())
-            || request.get("text").is_some_and(|t| t.as_str().is_none_or(|s| s.len() > 12_000))
+        if request.as_object().is_none_or(|fields| {
+            fields.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "projectId" | "executionId" | "requestId" | "action" | "conflictId"
+                ) && !(handoff && matches!(key.as_str(), "text" | "attachments"))
+            })
+        }) || (!handoff && capture.is_some())
+            || request
+                .get("text")
+                .is_some_and(|t| t.as_str().is_none_or(|s| s.len() > 12_000))
             || ((!inspect || !request["conflictId"].is_null())
                 && workspace_protocol::validate("Identity", &request["conflictId"]).is_err())
         {
             return Err(failure("invalid_request"));
         }
         if let Some(guidance) = request["text"].as_str() {
-            if !lifecycle::steering::parse_denials(guidance).map_err(err)?.is_empty()
-                || !lifecycle::steering::parse_lifts(guidance).map_err(err)?.is_empty()
+            if !lifecycle::steering::parse_denials(guidance)
+                .map_err(err)?
+                .is_empty()
+                || !lifecycle::steering::parse_lifts(guidance)
+                    .map_err(err)?
+                    .is_empty()
             {
                 // Unlike ordinary steering this one-shot guidance is not kept in
                 // that queue. Never silently discard a requested write constraint.
@@ -2782,15 +3033,30 @@ impl Runtime {
         }
         let execution = request["executionId"].as_str().unwrap_or_default();
         if inspect {
-            return self.reconcile_merge_execution(project, execution, Some(&request["conflictId"]), false).await;
+            return self
+                .reconcile_merge_execution(project, execution, Some(&request["conflictId"]), false)
+                .await;
         }
         let bound = self.bound_merge(project, execution).await.map_err(err)?;
         let task = bound.task(project, execution);
-        let settlement = self.merge_settlement(&task, &Value::Null).await.map_err(err)?;
+        let settlement = self
+            .merge_settlement(&task, &Value::Null)
+            .await
+            .map_err(err)?;
         let fingerprint = capture.as_ref().map(|c| c.fingerprint());
-        let prepared = task.prepare(handoff, request, settlement.quiet, fingerprint).await.map_err(|e| failure(e.code))?;
-        let Prepared::Dispatch { prompt, guidance, runtime_key } = prepared else {
-            let Prepared::Existing(receipt) = prepared else { unreachable!() };
+        let prepared = task
+            .prepare(handoff, request, settlement.quiet, fingerprint)
+            .await
+            .map_err(|e| failure(e.code))?;
+        let Prepared::Dispatch {
+            prompt,
+            guidance,
+            runtime_key,
+        } = prepared
+        else {
+            let Prepared::Existing(receipt) = prepared else {
+                unreachable!()
+            };
             return Ok(receipt);
         };
         // Steering still records owner consent/attachments transactionally. The merge
@@ -2809,30 +3075,58 @@ impl Runtime {
             "action":"incoming_prompt","text":text,"attachments":[]});
         let retained = task.retained().map_err(|e| failure(e.code))?;
         let pull_merge = (handoff && retained["pull"] == true).then_some(retained);
-        let dispatch = MergeDispatch { task, owner_request: request, handoff, initial_goal, pull_merge };
-        let result = self.apply_runtime_control(project.to_owned(), input, capture, Some(&dispatch), None, None).await;
+        let dispatch = MergeDispatch {
+            task,
+            owner_request: request,
+            handoff,
+            initial_goal,
+            pull_merge,
+        };
+        let result = self
+            .apply_runtime_control(
+                project.to_owned(),
+                input,
+                capture,
+                Some(&dispatch),
+                None,
+                None,
+            )
+            .await;
         if result.is_err() {
             // A route/admission refusal need not strand the owner. A recorded but
             // unconfirmed input stays unknown instead of launching it again.
-            let _ = self.reconcile_merge_execution(project, execution, Some(&request["conflictId"]), false).await;
+            let _ = self
+                .reconcile_merge_execution(project, execution, Some(&request["conflictId"]), false)
+                .await;
         }
         result
     }
 
     pub(super) async fn reconcile_merge_execution(
-        &self, project: &str, execution: &str, id: Option<&Value>, allow_commit: bool,
+        &self,
+        project: &str,
+        execution: &str,
+        id: Option<&Value>,
+        allow_commit: bool,
     ) -> io::Result<Value> {
         let bound = self.bound_merge(project, execution).await.map_err(err)?;
         let task = bound.task(project, execution);
         let retained = task.retained().map_err(|e| failure(e.code))?;
-        if id.is_none() && retained["finished"] == true
+        if id.is_none()
+            && retained["finished"] == true
             && retained["freshChecks"]["state"] != "request_unknown"
         {
             return Ok(Value::Null);
         }
         let outcome = self.merge_settlement(&task, &retained).await.map_err(err)?;
-        let (reply, changed) = task.reconcile(Some(id.unwrap_or(&retained["conflictId"])), outcome, allow_commit)
-            .await.map_err(|e| failure(e.code))?;
+        let (reply, changed) = task
+            .reconcile(
+                Some(id.unwrap_or(&retained["conflictId"])),
+                outcome,
+                allow_commit,
+            )
+            .await
+            .map_err(|e| failure(e.code))?;
         if changed {
             if let Some(updates) = &self.workspace_updates {
                 let _ = updates.send(json!({"projectId":project,"type":"project_state"}));
@@ -2858,7 +3152,9 @@ impl Runtime {
         }) else { return; };
         if let Ok(Ok(Some((project, execution)))) = read.await {
             if matches!(self.archive_fenced(runtime, false).await, Ok(false)) {
-                let _ = self.reconcile_merge_execution(&project, &execution, None, true).await;
+                let _ = self
+                    .reconcile_merge_execution(&project, &execution, None, true)
+                    .await;
             }
         }
     }
@@ -2922,15 +3218,23 @@ impl Runtime {
         let stored = self.stored_coordinator_route(task, fallback).await;
         let error = match stored {
             Ok(route) => return Ok(route),
-            Err(e) if e.code() == "native_task_route_unavailable"
-                || e.code() == "unsupported_dependent_setting" => e,
+            Err(e)
+                if e.code() == "native_task_route_unavailable"
+                    || e.code() == "unsupported_dependent_setting" =>
+            {
+                e
+            }
             Err(e) => return Err(e),
         };
         // The nearest allowed choice: the same model with its effort moved into
         // the allowed range when it is still listed, else the default coordinator.
         let mut stored = self.task_settings(task).await.unwrap_or(Value::Null);
         if stored["model"].as_str().is_none_or(str::is_empty) {
-            if let Some(id) = self.coordinator_pin(task).await.ok().flatten()
+            if let Some(id) = self
+                .coordinator_pin(task)
+                .await
+                .ok()
+                .flatten()
                 .and_then(|p| p["route_id"].as_str().map(str::to_owned))
             {
                 stored = json!({"model":id});
@@ -2971,9 +3275,12 @@ impl Runtime {
         fallback: Option<crate::native_sessions::SessionRoute>,
     ) -> CoreResult<crate::native_sessions::SessionRoute> {
         let task = task.to_owned();
-        let selection = self.host.executor.read(move |db| {
-            crate::native_sessions::worker_question::route_selection(db, &task)
-        })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
+        let selection = self
+            .host
+            .executor
+            .read(move |db| crate::native_sessions::worker_question::route_selection(db, &task))?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))??;
         selection.coordinator(self.routes.as_ref(), &self.host.root, fallback)
     }
     /// The coordinator route persisted when the task started.
@@ -3088,7 +3395,10 @@ impl Runtime {
         let (send, reply) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let _serial = runtime.controls.lock().await;
-            let execution = request["payload"]["executionId"].as_str().unwrap_or_default().to_owned();
+            let execution = request["payload"]["executionId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
             let key = request["requestId"].as_str().unwrap_or_default().to_owned();
             let answer_project = project.clone();
             let result = async {
@@ -3179,9 +3489,12 @@ impl Runtime {
         let Some(_serial) = self.background_control().await else {
             return Ok(());
         };
-        let tasks = self.host.executor.read(|db| {
-            let mut rows = db.prepare(
-                "SELECT r.task_id,r.id,o.owner_ref,o.epoch FROM runtime_events r
+        let tasks = self
+            .host
+            .executor
+            .read(|db| {
+                let mut rows = db.prepare(
+                    "SELECT r.task_id,r.id,o.owner_ref,o.epoch FROM runtime_events r
                  JOIN runtime_tasks t USING(task_id)
                  JOIN task_owners o USING(task_id)
                  JOIN runtime_events transition ON transition.id=(
@@ -3199,30 +3512,48 @@ impl Runtime {
                      WHERE c.task_id=r.task_id AND c.type='NATIVE_COORDINATOR_RELAUNCH_CLAIMED'
                        AND json_extract(c.payload_json,'$.required_event_id')=r.id)
                  ORDER BY r.id",
-            )?;
-            let values = rows.query_map([], |r| Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                OwnerEpoch { owner: r.get(2)?, epoch: r.get(3)? },
-            )))?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(values)
-        })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
+                )?;
+                let values = rows
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            OwnerEpoch {
+                                owner: r.get(2)?,
+                                epoch: r.get(3)?,
+                            },
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(values)
+            })?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))??;
         let mut grouped = std::collections::BTreeMap::<String, (OwnerEpoch, Vec<i64>)>::new();
         for (task, required, owner) in tasks {
-            grouped.entry(task).or_insert_with(|| (owner.clone(), Vec::new())).1.push(required);
+            grouped
+                .entry(task)
+                .or_insert_with(|| (owner.clone(), Vec::new()))
+                .1
+                .push(required);
         }
         for (task, (owner, required)) in grouped {
-            self.resume_answered_planning_task(&task, owner, &required).await?;
+            self.resume_answered_planning_task(&task, owner, &required)
+                .await?;
         }
         Ok(())
     }
 
-    async fn resume_answered_planning_task(self: &Arc<Self>, task: &str, owner: OwnerEpoch, due: &[i64]) -> CoreResult<()> {
+    async fn resume_answered_planning_task(
+        self: &Arc<Self>,
+        task: &str,
+        owner: OwnerEpoch,
+        due: &[i64],
+    ) -> CoreResult<()> {
         // A driver may be the turn that asked the question and is still
         // draining. Never cancel or claim it as the relaunch.
         if self.driven(task).await {
-            return Ok(())
+            return Ok(());
         }
         if self.archive_fenced(task, true).await? {
             return Ok(());
@@ -3440,11 +3771,13 @@ impl Runtime {
             let ready = self
                 .host
                 .executor
-                .publication(move |store| store.write(|db| {
-                    cortex_core::ownership::check_tx(db, &t, &o)?;
-                    cortex_core::deliverables::continue_tx(store, db, &t)?;
-                    automatic::resume_tx(db, &t, event)
-                }))?
+                .publication(move |store| {
+                    store.write(|db| {
+                        cortex_core::ownership::check_tx(db, &t, &o)?;
+                        cortex_core::deliverables::continue_tx(store, db, &t)?;
+                        automatic::resume_tx(db, &t, event)
+                    })
+                })?
                 .await
                 .map_err(|_| CoreError::Refused("native_host_closed"))?;
             match ready {
@@ -3574,11 +3907,13 @@ impl Runtime {
         let ready = self
             .host
             .executor
-            .publication(move |store| store.write(|db| {
-                cortex_core::ownership::check_tx(db, &t, &o)?;
-                cortex_core::deliverables::require_available(store, db, &t)?;
-                automatic::resume_tx(db, &t, event)
-            }))?
+            .publication(move |store| {
+                store.write(|db| {
+                    cortex_core::ownership::check_tx(db, &t, &o)?;
+                    cortex_core::deliverables::require_available(store, db, &t)?;
+                    automatic::resume_tx(db, &t, event)
+                })
+            })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))?;
         let evidence = match ready {
@@ -3718,8 +4053,14 @@ impl Runtime {
     }
     /// Use the same Pause admission and stop evidence as the desktop Stop control.
     /// The archive caller owns the control lane. Do not reconcile or change Git merge state.
-    pub(crate) async fn pause_for_archive(self: &Arc<Self>, project: &str, execution: &str) -> bool {
-        let Ok(key) = crate::identity() else { return false; };
+    pub(crate) async fn pause_for_archive(
+        self: &Arc<Self>,
+        project: &str,
+        execution: &str,
+    ) -> bool {
+        let Ok(key) = crate::identity() else {
+            return false;
+        };
         let request = json!({"projectId":project,"executionId":execution,
             "requestId":format!("archive-stop-{key}"),"action":"pause"});
         matches!(

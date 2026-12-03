@@ -111,7 +111,10 @@ pub(crate) fn check_tasks(value: &Value, complete: bool) -> Result<Vec<Value>, P
             }
         };
         let mut dependencies = BTreeSet::new();
-        if deps.iter().any(|d| !dependencies.insert(d.as_str().unwrap())) {
+        if deps
+            .iter()
+            .any(|d| !dependencies.insert(d.as_str().unwrap()))
+        {
             return Err(fail(
                 "invalid_dependencies",
                 format!("{label} repeats the same dependency"),
@@ -125,9 +128,7 @@ pub(crate) fn check_tasks(value: &Value, complete: bool) -> Result<Vec<Value>, P
                 Some(Value::String(cut))
             }
             Some(t @ Value::String(_)) => Some(t.clone()),
-            Some(_) => {
-                return Err(fail("invalid_task", format!("{label}: title must be text")))
-            }
+            Some(_) => return Err(fail("invalid_task", format!("{label}: title must be text"))),
         };
         let complexity = match item.get("complexity") {
             None | Some(Value::Null) => None,
@@ -152,11 +153,20 @@ pub(crate) fn check_tasks(value: &Value, complete: bool) -> Result<Vec<Value>, P
             clean.insert("complexity".into(), complexity);
         }
         for (field, valid) in [
-            ("produces", cortex_core::deliverables::outputs(item).is_some()),
-            ("consumes", cortex_core::deliverables::inputs(item).is_some()),
+            (
+                "produces",
+                cortex_core::deliverables::outputs(item).is_some(),
+            ),
+            (
+                "consumes",
+                cortex_core::deliverables::inputs(item).is_some(),
+            ),
         ] {
             if !valid {
-                return Err(fail("invalid_deliverable_contract", format!("{label}: invalid {field}")));
+                return Err(fail(
+                    "invalid_deliverable_contract",
+                    format!("{label}: invalid {field}"),
+                ));
             }
             if let Some(value) = item.get(field) {
                 clean.insert(field.into(), value.clone());
@@ -221,22 +231,32 @@ pub(crate) fn check_deliverables(items: &[Value]) -> Result<(), PlanError> {
     use cortex_core::deliverables::{inputs, outputs};
     let mut declared = std::collections::HashMap::new();
     for (index, item) in items.iter().enumerate() {
-        let produced = outputs(item).ok_or_else(|| fail(
-            "invalid_deliverable_contract", format!("{} has invalid outputs", task_label(index + 1, item)),
-        ))?;
+        let produced = outputs(item).ok_or_else(|| {
+            fail(
+                "invalid_deliverable_contract",
+                format!("{} has invalid outputs", task_label(index + 1, item)),
+            )
+        })?;
         if let Some(key) = item["key"].as_str() {
             declared.insert(key, produced);
         }
     }
     for (index, item) in items.iter().enumerate() {
-        let consumed = inputs(item).ok_or_else(|| fail(
-            "invalid_deliverable_contract", format!("{} has invalid inputs", task_label(index + 1, item)),
-        ))?;
+        let consumed = inputs(item).ok_or_else(|| {
+            fail(
+                "invalid_deliverable_contract",
+                format!("{} has invalid inputs", task_label(index + 1, item)),
+            )
+        })?;
         for input in consumed {
-            let direct = item["dependsOn"].as_array().is_some_and(|dependencies| {
-                dependencies.iter().any(|dep| dep == &input.from)
-            });
-            if !direct || !declared.get(input.from.as_str()).is_some_and(|outputs| outputs.contains(&input.output())) {
+            let direct = item["dependsOn"]
+                .as_array()
+                .is_some_and(|dependencies| dependencies.iter().any(|dep| dep == &input.from));
+            if !direct
+                || !declared
+                    .get(input.from.as_str())
+                    .is_some_and(|outputs| outputs.contains(&input.output()))
+            {
                 return Err(fail(
                     "deliverable_not_declared",
                     format!("{} requires {} {} from {}; declare the exact output and include its producer in dependsOn",
@@ -268,7 +288,9 @@ pub(crate) fn planning_request(
         Some("en") => "English",
         _ => "the language of the description",
     };
-    use cortex_core::lifecycle::sprint_planning::{DESCRIPTION_HEADER, HISTORY_HEADER, PROMPT_PREFIX};
+    use cortex_core::lifecycle::sprint_planning::{
+        DESCRIPTION_HEADER, HISTORY_HEADER, PROMPT_PREFIX,
+    };
     let mut text = format!(
         "{PROMPT_PREFIX} Study this project and plan the sprint described below.\n\
          - This task is read-only: read and inspect the project, run read-only discovery and, \
@@ -346,10 +368,7 @@ pub(super) fn planning_files(sprint: &Value) -> Vec<Value> {
 }
 /// A sole planned task keeps the original owner requirements as a safeguard
 /// against a shortened summary; oversized combined descriptions refuse.
-pub(crate) fn finalize_items(
-    sprint: &Value,
-    mut items: Vec<Value>,
-) -> Result<Vec<Value>, String> {
+pub(crate) fn finalize_items(sprint: &Value, mut items: Vec<Value>) -> Result<Vec<Value>, String> {
     if items.len() == 1 {
         let mut context = format!("\n\nOriginal owner requirements (take precedence over this task summary; never decide an explicitly requested owner question yourself; ask it before implementation unless the owner already answered):\n{}",
             sprint["description"].as_str().unwrap_or(""));
@@ -442,7 +461,9 @@ fn recorded_planning_failure(
         return Ok(PlanningFailure::Unknown);
     };
     Ok(match recorded.as_deref() {
-        Some("owner_resolved_without_certification" | "user_force_finished") if state == "CANCELLED" => {
+        Some("owner_resolved_without_certification" | "user_force_finished")
+            if state == "CANCELLED" =>
+        {
             PlanningFailure::OwnerStopped
         }
         Some("scheduler_capacity_timeout") => PlanningFailure::CapacityTimeout,
@@ -451,18 +472,25 @@ fn recorded_planning_failure(
         // Generic cancellation carries no owner attribution. Only use a
         // size refusal that was not superseded in the final planning phase.
         None | Some("cancelled") => {
-            let code: Option<String> = db.query_row(
-                "SELECT CASE WHEN type=?3 THEN json_extract(payload_json,'$.code') END
+            let code: Option<String> = db
+                .query_row(
+                    "SELECT CASE WHEN type=?3 THEN json_extract(payload_json,'$.code') END
                  FROM runtime_events
                  WHERE task_id=?1 AND id<?2 AND actor='runtime' AND type IN (
                      ?3,?4,?5,'TASK_STATE_CHANGED','NATIVE_TURN_DEGENERATE','USER_ANSWER_RECEIVED'
                  )
                  ORDER BY id DESC LIMIT 1",
-                (task, event, crate::native_sprint_plan::REJECTED,
-                    cortex_core::lifecycle::sprint_planning::PART,
-                    cortex_core::lifecycle::sprint_planning::SUBMITTED),
-                |r| r.get(0),
-            ).optional()?.flatten();
+                    (
+                        task,
+                        event,
+                        crate::native_sprint_plan::REJECTED,
+                        cortex_core::lifecycle::sprint_planning::PART,
+                        cortex_core::lifecycle::sprint_planning::SUBMITTED,
+                    ),
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
             match code.as_deref() {
                 Some("plan_part_too_large") => PlanningFailure::PartSize,
                 Some("plan_too_large") => PlanningFailure::TotalSize,
@@ -680,4 +708,3 @@ pub(crate) fn planning_step(sprint: &Value, fact: &PlanningFact) -> PlanningStep
         _ => PlanningStep::Wait,
     }
 }
-

@@ -208,7 +208,10 @@ impl LaunchSpec {
                     .and_then(|s| s.to_str())
                     != Some("opencode")
                 {
-                    return Err(invalid("credential_directory", "opencode_directory_required"));
+                    return Err(invalid(
+                        "credential_directory",
+                        "opencode_directory_required",
+                    ));
                 }
                 (
                     "XDG_DATA_HOME",
@@ -231,9 +234,8 @@ impl LaunchSpec {
             env.insert("NO_BROWSER".into(), "1".into());
             env.insert(CODEX_CONFIG.into(), codex_thread_config());
             if !launcher.servers.is_empty() {
-                let servers =
-                    serde_json::to_string(&launcher.servers)
-                        .map_err(|_| invalid("codex_mcp_servers", "serialization_failed"))?;
+                let servers = serde_json::to_string(&launcher.servers)
+                    .map_err(|_| invalid("codex_mcp_servers", "serialization_failed"))?;
                 if servers.contains('\0') {
                     return Err(invalid("codex_mcp_servers", "contains_nul"));
                 }
@@ -263,10 +265,16 @@ mod launch_diagnostics {
         };
         match spec.environment() {
             Err(Error::InvalidField { field, reason }) => {
-                assert_eq!((field.as_str(), reason), ("executable", "missing_or_wrong_type"));
+                assert_eq!(
+                    (field.as_str(), reason),
+                    ("executable", "missing_or_wrong_type")
+                );
             }
             other => panic!("unexpected {:?}", other.map(|_| ())),
         }
-        assert_eq!(spec.environment().err().unwrap().to_string(), "invalid_arguments");
+        assert_eq!(
+            spec.environment().err().unwrap().to_string(),
+            "invalid_arguments"
+        );
     }
 }

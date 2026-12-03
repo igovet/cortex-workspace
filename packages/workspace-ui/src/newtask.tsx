@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, Show, useContext } from "solid-js";
 import { Portal } from "solid-js/web";
 import { capabilityOf, effectiveCeiling, FEATURES, machineDefaults, machineEffort, resolveEffort, routingFor, type CommandReceipt, type SprintRunMode, type TaskSettings } from "@cortex/workspace-domain";
+import { workingBranchCopy } from "./copy";
 import { createAttachments, createDictation, MessageComposer, RouteBar } from "./composer";
 import { useWs } from "./ctx";
 import { createRequestFeedback, RequestStatus } from "./request-feedback";
@@ -11,7 +12,7 @@ import { A, I, MenuItem, Pop } from "./kit";
 import { ActionBar, Toolbar } from "./layout";
 import { sessionOptions } from "./port/real";
 import type { Route } from "./router";
-import { sprintModeDescription, projectsOn, readyStep, sprintTitle } from "./selectors";
+import { describeSprintMode, projectsOn, readyStep, sprintTitle } from "./selectors";
 import { InitialTaskTitle } from "./task-edit";
 import { TaskWorkspaceDock, TaskWorkspacePanel } from "./task-workspace";
 
@@ -41,7 +42,10 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
   const noGit = () => summary()?.project.hasGit === false;
   const noWorktree = () => noGit() ? ws.t("worktreeNeedsGit") : !ws.can(FEATURES.taskWorktrees) ? ws.t("noTaskWorktrees") : undefined;
   const separate = () => !noWorktree();
-  const checkout = () => pickedSprint()?.checkout?.kind ?? (separate() ? chosen() : "main");
+  const checkout = () => pickedSprint()?.checkout?.kind
+    ?? (branchPickerAvailable()
+      ? (existingBranch() || newBranchSelected() ? "worktree" : "main")
+      : (separate() ? chosen() : "main"));
   const [runMode, setRunMode] = createSignal<SprintRunMode>("manual");
   // A worktree sprint shares one worktree by default; separate task worktrees support
   // Manual and Automatic. Automatic leaves each completed branch for owner integration.
@@ -57,6 +61,12 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
   const targetMenu = `new-target-${formId}`;
   const checkoutGroup = `checkout-${formId}`;
   const [target, setTarget] = createSignal<string | null>(null);
+  // Empty selects a generated branch. None follows the project checkout.
+  const [chosenBranch, setChosenBranch] = createSignal<string | null>(null);
+  const branchPickerAvailable = () => ws.store.mode === "real" && kind() === "task" && !pickedSprint() && ws.can(FEATURES.existingTaskBranch);
+  const newBranchSelected = () => branchPickerAvailable() && !noGit() && chosenBranch() === "";
+  const existingBranch = () => branchPickerAvailable() && !noGit() && chosenBranch() !== openBranch() ? chosenBranch() ?? "" : "";
+  const branchCopy = workingBranchCopy(navigator.language);
   const [otherBranch, setOtherBranch] = createSignal<string | null>(null);
   const [titleState, setTitleState] = createSignal<TitleState>("empty");
   const [renamed, setRenamed] = createSignal<string | null>(null);
@@ -80,19 +90,35 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
     });
   });
   const blocked = () => !summary() ? "Add a project to this machine first" : summary()!.offline ? `${summary()!.machine.name} is offline`
-    : (pickedSprint()?.checkout?.kind === "worktree" ? noWorktree() ?? null : null);
+    : pickedSprint()?.checkout?.kind === "worktree" && noWorktree() ? noWorktree()
+    : existingBranch() && !localBranches().includes(existingBranch()) ? branchCopy.branchUnavailable
+    : existingBranch() && occupiedBranches().has(existingBranch()) ? branchCopy.branchOccupied
+    : null;
   const empty = () => !text().trim();
   const draftTitle = () => ws.demo?.title.draft(text()) ?? "";
   const title = () => ws.demo ? renamed() ?? draftTitle() : manualTitle().trim();
   const branch = () => `cw/${slug(title())}`;
   const kind = () => props.route.kind;
   const defaultBranch = () => summary()?.project.defaultBranch ?? "";
-  const openBranch = () => summary()?.project.openBranch ?? "";
-  const branches = () => summary() ? [...new Set([summary()!.project.defaultBranch, summary()!.project.openBranch, pickedSprint()?.targetBranch ?? ""])].filter(Boolean) : [];
+  const openBranch = () => {
+    const read = repositoryRead();
+    return read?.status === "loaded" ? read.openBranch : summary()?.project.openBranch ?? "";
+  };
+  const repositoryRead = () => projectId() ? ws.store.repositoryRead(projectId()!) : undefined;
+  const repo = () => {
+    const read = repositoryRead();
+    return read?.status === "loaded" ? read.repo : ws.store.state().repos.find(repo => repo.projectId === projectId());
+  };
+  const localBranches = () => repo()?.branches.map(branch => branch.name) ?? [];
+  const occupiedBranches = () => new Set(repo()?.checkouts.filter(checkout => checkout.kind === "worktree").map(checkout => checkout.branch) ?? []);
+  const otherWorkingBranches = () => [...new Set([...(existingBranch() ? [existingBranch()] : []), ...localBranches()])]
+    .filter(name => name !== openBranch())
+    .sort();
+  const branches = () => [...new Set([defaultBranch(), openBranch(), pickedSprint()?.targetBranch ?? "", ...localBranches()])].filter(Boolean);
   const inheritedTarget = () => pickedSprint()?.targetBranch ?? defaultBranch();
   const mergeInto = () => target() ?? inheritedTarget();
   // The step the task header will name: a project-folder task on the branch it would merge into is finished in place.
-  const step = () => readyStep({ checkout: checkout() === "main" ? { kind: "main", branch: openBranch() } : { kind: "worktree", branch: branch(), path: "" } }, mergeInto(), summary()?.project.hasGit);
+  const step = () => readyStep({ checkout: checkout() === "main" ? { kind: "main", branch: openBranch() } : { kind: "worktree", branch: existingBranch() || branch(), path: "" } }, mergeInto(), summary()?.project.hasGit);
   const sprints = () => summary()?.sprints.filter(s => s.planning === "created") ?? [];
   const pickedSprint = () => sprints().find(s => s.id === sprintId()) ?? null;
   const swap = (next: "task" | "sprint") => ws.go({ ...props.route, kind: next }, { replace: true });
@@ -114,11 +140,12 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
   const shown = useContext(ScreenActive);
   const dock = useContext(TaskWorkspaceDock);
   const hasTaskPanel = () => kind() === "task" && ws.shell.kind === "desktop" && ws.store.mode === "real" && !ws.demo;
-  createEffect(on(() => hasTaskPanel() && shown() ? projectId() : undefined, id => {
-    if (id) onCleanup(ws.store.interest(id, "facts"));
+  const gitInterest = createMemo(() => ws.store.mode === "real" && shown() && !noGit() ? projectId() : undefined);
+  createEffect(on(gitInterest, id => {
+    if (id) onCleanup(ws.store.interest(id, "git"));
   }));
   // Only a real switch of project clears them, not the first projection arriving under a deep link.
-  createEffect(on(projectId, (_id, previous) => { if (previous === undefined) return; setSprintId(null); setTarget(null); }, { defer: true }));
+  createEffect(on(projectId, (_id, previous) => { if (previous === undefined) return; setSprintId(null); setTarget(null); setChosenBranch(null); }, { defer: true }));
   /** The title is kept here until the draft is saved, so Save on it writes nothing to the machine yet. */
   const saveTitle = (title: string): Promise<CommandReceipt> => { clearTimeout(naming); setRenamed(title); setTitleState("named"); return Promise.resolve({ requestId: "new-task-title", ok: true, outcome: "local", message: "" }); };
 
@@ -139,10 +166,14 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
       return;
     }
     const initialTitle = manualTitle().trim();
+    const selectedBranch = existingBranch();
+    const selectedProjectBranch = branchPickerAvailable() && !noGit() && checkout() === "main" ? openBranch() : "";
     const receipt = await request.run({
       ...(initialTitle ? { draftTitle: initialTitle } : {}),
       type: "create_task", projectId: s.project.id, description: prepared.text, attachments: prepared.attachments, settings: settings(), sprintId: pickedSprint()?.id,
-      checkout: checkout() === "main" ? { kind: "main" } : { kind: "worktree", branch: branch(), path: `worktrees/${slug(title())}-${ws.unique()}` },
+      checkout: checkout() === "main"
+        ? { kind: "main", ...(selectedProjectBranch ? { existingBranch: selectedProjectBranch } : {}) }
+        : { kind: "worktree", branch: selectedBranch || branch(), path: `worktrees/${slug(title())}-${ws.unique()}`, ...(selectedBranch ? { existingBranch: selectedBranch } : {}) },
     });
     if (!receipt.ok || !receipt.entityId) {
       if (receipt.entityId && receipt.outcome === "partial_effect") ws.go({ name: "task", machine: s.machine.id, task: receipt.entityId });
@@ -155,7 +186,7 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
     else if (!initialTitle && ws.can(capabilityOf("generate_title"))) void ws.run({ type: "generate_title", taskId, fail: titleState() === "failed" });
     if (start) {
       const started = await request.run({ type: "start_task", taskId, now: ws.store.clock() });
-      if (started.ok) { ws.go({ name: "task", machine: s.machine.id, task: taskId }); return; }
+      if (started.ok || selectedBranch || selectedProjectBranch) { ws.go({ name: "task", machine: s.machine.id, task: taskId }); return; }
     }
     ws.go({ name: "project", machine: s.machine.id, project: s.project.id, view: "board", scope: { kind: "all" } });
     } finally { setSaving(false); }
@@ -182,10 +213,36 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
     </span></Show>
   </div></Show>;
 
+  // A colon is not valid in a Git ref, so it can name the detached checkout.
+  const projectCheckoutValue = () => openBranch() || ":";
+  const workingBranch = () => chosenBranch() ?? projectCheckoutValue();
+  const WorkingBranch = (p: { panel?: boolean }) => <Show when={!noGit()} fallback={<div class="cap muted">{ws.t("worktreeNeedsGit")}</div>}>
+    <div class="fld">
+      <label class="fld"><span class="lab">{branchCopy.label}</span>
+        <select class="inp mono" aria-label={branchCopy.label} disabled={saving()} value={workingBranch()}
+          onChange={event => {
+            const value = event.currentTarget.value;
+            setChosenBranch(value === projectCheckoutValue() ? null : value);
+          }}>
+          <option value={projectCheckoutValue()} selected={checkout() === "main"}>
+            {openBranch() ? `${openBranch()} (${branchCopy.projectFolder})` : repositoryRead()?.status === "loaded" || summary()?.project.hasGit === true ? branchCopy.detached : ws.t("taskWorkspaceProjectFolder")}
+          </option>
+          <For each={otherWorkingBranches()}>{name => <option value={name} selected={chosenBranch() === name} disabled={occupiedBranches().has(name) || !localBranches().includes(name)}>
+            {name}{occupiedBranches().has(name) ? ` (${branchCopy.checkedOut})` : !localBranches().includes(name) ? ` (${branchCopy.unavailable})` : ""}
+          </option>}</For>
+          <option value="" selected={chosenBranch() === ""}>{branchCopy.newBranch}</option>
+        </select>
+      </label>
+      <Show when={repositoryRead()?.status === "loading"}><span class="hint" role="status">{branchCopy.loading}</span></Show>
+      <Show when={repositoryRead()?.status === "error"}><span class="hint">{branchCopy.readFailed} <button class="btn btn-sm" onClick={() => ws.store.retryRepository(projectId()!)}>{branchCopy.retry}</button></span></Show>
+      <Show when={existingBranch()}><span class="hint">{branchCopy.separate}</span></Show>
+      <Show when={checkout() === "main" && !p.panel}><span class="hint">{ws.t("taskWorkspaceSharedEffect")}</span></Show>
+    </div>
+  </Show>;
   const Checkout = (p: { panel?: boolean }) => <div class="fld">
     <Show when={!p.panel}><span class="lab">Where it works</span></Show>
     <div class="two" role="radiogroup" aria-label={ws.t("taskWorkspaceFolder")}>
-      <label class={`rc${separate() ? "" : " ws-rc-off"}`}><input type="radio" name={checkoutGroup} disabled={!separate()} checked={checkout() === "worktree"} onChange={() => chooseCheckout("worktree")} /><span><span class="t">{kind() === "sprint" ? "Worktree" : ws.t("taskWorkspaceWorktree")}</span><span class="d"><Show when={separate()} fallback={noWorktree()}><Show when={!p.panel} fallback={ws.t("taskWorkspaceCreatedAtStart")}>{kind() === "sprint" ? "One branch named after the sprint" : "New task branch"}<Show when={kind() === "task"}> <span class="mono">{ws.demo ? branch() : "cw/…"}</span></Show> from the currently open branch <span class="mono">{openBranch()}</span>. Your open checkout is not touched.</Show></Show></span></span></label>
+      <label class={`rc${separate() ? "" : " ws-rc-off"}`}><input type="radio" name={checkoutGroup} disabled={!separate()} checked={checkout() === "worktree"} onChange={() => chooseCheckout("worktree")} /><span><span class="t">{kind() === "sprint" ? "Worktree" : ws.t("taskWorkspaceWorktree")}</span><span class="d"><Show when={separate()} fallback={noWorktree()}><Show when={!p.panel} fallback={ws.t("taskWorkspaceCreatedAtStart")}><Show when={existingBranch()} fallback={<>{kind() === "sprint" ? "One branch named after the sprint" : "New task branch"}<Show when={kind() === "task"}> <span class="mono">{ws.demo ? branch() : "cw/…"}</span></Show> from the currently open branch <span class="mono">{openBranch()}</span>. Your open checkout is not touched.</>}><span class="mono">{existingBranch()}</span> in a separate folder.</Show></Show></Show></span></span></label>
       <label class="rc"><input type="radio" name={checkoutGroup} checked={checkout() === "main"} onChange={() => chooseCheckout("main")} /><span><span class="t">{ws.t("taskWorkspaceProjectFolder")}</span><Show when={!p.panel}><span class="d">{kind() === "sprint" ? "All tasks work" : "Works"} in <span class="mono">{summary()?.project.repository ?? "the project"}</span><Show when={openBranch() && !noGit()}> on the open branch <span class="mono">{openBranch()}</span></Show>.</span></Show></span></label>
     </div>
     <Show when={kind() === "sprint" && checkout() === "worktree" && !pickedSprint()}><div class="two" role="radiogroup" aria-label="Worktree scope">
@@ -196,15 +253,17 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
   </div>;
   const TaskCheckout = (p: { panel?: boolean }) => <Show when={!pickedSprint()?.checkout}
     fallback={<div class="cap muted">{ws.t("taskWorkspaceFollowsSprint")} {ws.t(checkout() === "worktree" ? "taskWorkspaceWorktree" : "taskWorkspaceProjectFolder")}.<Show when={checkout() === "worktree" && noWorktree()}> {noWorktree()}</Show></div>}>
-    <Checkout panel={p.panel} />
+    <Show when={branchPickerAvailable()} fallback={<Checkout panel={p.panel} />}>
+      <WorkingBranch panel={p.panel} />
+    </Show>
   </Show>;
   const taskTargetHint = () => {
-    if (pickedSprint() || !openBranch() || !mergeInto()) return ws.t("taskWorkspaceTargetHint");
+    if (pickedSprint() || !(existingBranch() || openBranch()) || !mergeInto()) return ws.t("taskWorkspaceTargetHint");
     const gate = ws.t(step() === "Ready to merge" ? "taskWorkspaceGateMerge" : "taskWorkspaceGateFinish");
     return target() ? gate : `${ws.t("taskWorkspaceGitDefault")}. ${gate}`;
   };
   const TaskWorkspace = () => <TaskWorkspacePanel summary={summary()} checkout={checkout()} sharedSprintCheckout={pickedSprint()?.checkout?.shared === true}
-    target={mergeInto()} checkoutControls={<TaskCheckout panel />} targetControls={<Target hint={taskTargetHint()} />} />;
+    target={mergeInto()} existingBranch={existingBranch()} checkoutControls={<Show when={!noGit()}><TaskCheckout panel /></Show>} targetControls={<Target hint={taskTargetHint()} />} />;
   const docked = () => shown() ? dock() : undefined;
 
   return <div class="create"><div class="create-in">
@@ -249,12 +308,12 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
       <div class="fld">
         <span class="lab">How tasks run after planning <span class="faint">You can switch this later</span></span>
         <div class="two">
-          <label class="rc"><input type="radio" name="sprint-run" checked={runMode() === "manual"} onChange={() => setRunMode("manual")} /><span><span class="t">Manual</span><span class="d">{sprintModeDescription.manual}</span></span></label>
-          <label class={`rc${perTask() ? " ws-rc-off" : ""}`} data-why={perTask() ? ws.t("separateWorktreesManualOnly") : undefined}><input type="radio" name="sprint-run" disabled={perTask()} checked={runMode() === "hybrid"} onChange={() => setRunMode("hybrid")} /><span><span class="t">Hybrid</span><span class="d">{sprintModeDescription.hybrid}</span></span></label>
-          <label class="rc"><input type="radio" name="sprint-run" checked={runMode() === "automatic"} onChange={() => setRunMode("automatic")} /><span><span class="t">Automatic</span><span class="d">{sprintModeDescription.automatic}{perTask() ? " Finished task branches wait for your review and merge." : ""}</span></span></label>
+          <label class="rc"><input type="radio" name="sprint-run" checked={runMode() === "manual"} onChange={() => setRunMode("manual")} /><span><span class="t">Manual</span><span class="d">{describeSprintMode("manual", summary()?.project.hasGit)}</span></span></label>
+          <label class={`rc${perTask() ? " ws-rc-off" : ""}`} data-why={perTask() ? ws.t("separateWorktreesManualOnly") : undefined}><input type="radio" name="sprint-run" disabled={perTask()} checked={runMode() === "hybrid"} onChange={() => setRunMode("hybrid")} /><span><span class="t">Hybrid</span><span class="d">{describeSprintMode("hybrid", summary()?.project.hasGit)}</span></span></label>
+          <label class="rc"><input type="radio" name="sprint-run" checked={runMode() === "automatic"} onChange={() => setRunMode("automatic")} /><span><span class="t">Automatic</span><span class="d">{describeSprintMode("automatic", summary()?.project.hasGit)}{perTask() ? " Finished task branches wait for your review and merge." : ""}</span></span></label>
         </div>
       </div>
-      <Checkout />
+      <Show when={!noGit()}><Checkout /></Show>
       <Target hint="Git default branch for this sprint. Each task can override it." />
     </div>}>
       <div style={{ display: "grid", gap: "14px" }}>
@@ -266,7 +325,7 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
           <Show when={titleState() === "named"}><dd><FieldEdit label="Task title" value={title()} save={saveTitle} closed={{ class: "tt ws-edit", text: saved => saved }} /></dd></Show>
           <Show when={titleState() === "failed"}><dd><FieldEdit label="Task title" value={draftTitle()} save={saveTitle} closed={{ class: "tt muted ws-edit", text: saved => saved }} /></dd><dd class="row"><span class="cap st-warn">Title not generated</span><button class="btn btn-sm" onClick={generate}>Retry</button></dd></Show>
         </dl></Show>
-        <Show when={hasTaskPanel()} fallback={<><TaskCheckout /><Target hint={`Git default branch. The task stops at ${step()} for your confirmation.`} /></>}>
+        <Show when={hasTaskPanel()} fallback={<Show when={!noGit()}><TaskCheckout /><Target hint={`Git default branch. The task stops at ${step()} for your confirmation.`} /></Show>}>
           <Show when={docked()} fallback={<div class="task-workspace__inline"><TaskWorkspace /></div>}>{mount =>
             <Portal mount={mount()}><TaskWorkspace /></Portal>}
           </Show>

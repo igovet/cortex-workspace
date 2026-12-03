@@ -15,11 +15,11 @@ const SCREEN: (i64, i64) = (1920, 1200);
 pub(super) const MONITOR: (i64, i64) = (1920, 1200);
 pub(super) const WAYLAND_NAME: &str = "cw-full-wayland";
 // The accepted stylesheet's values, read again from the app itself on every audit.
-const TITLEBAR_H: f64 = 40.0;
+const TITLEBAR_H: f64 = 44.0;
 const CHEVRON_MAX: f64 = 34.0;
 const SHADOW_BLUR_MAX: f64 = 8.0;
-/// The interface face of the design (docs/cortex-workspace/DESIGN.md): bundled by `packages/workspace-ui` `fonts.css` and named first by its `--font` token.
-pub const DESIGN_FONT: &str = "Noto Sans Variable";
+/// The first system face in the interface stack of Concept E.
+pub const DESIGN_FONT: &str = "Inter";
 // What a dying process leaves on stderr, counted by name. Message bodies are never retained.
 const STDERR_MARKERS: [&str; 15] = [
     "panic",
@@ -178,24 +178,35 @@ pub fn judge(report: &Value) -> Vec<String> {
         .and_then(Value::as_obj)
         .map(|o| o.iter().map(|(k, _)| k.as_str()).collect())
         .unwrap_or_default();
-    let loaded: Vec<&str> = at(report, "fonts.loaded")
-        .and_then(Value::as_arr)
-        .map(|a| a.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    if faces.contains(&"Cousine") && !loaded.iter().any(|f| f.starts_with("Cousine")) {
-        wrong.push("code_font_not_loaded".into());
-    }
-    if text(report, "fonts.stack") != DESIGN_FONT || !flag(report, "fonts.check") {
+    if text(report, "fonts.stack") != DESIGN_FONT {
         wrong.push("design_font_not_first".into());
     }
-    if !loaded.iter().any(|f| f.starts_with(DESIGN_FONT)) {
-        wrong.push("design_font_not_loaded".into());
+    if !flag(report, "fonts.metrics.bundledValid") {
+        wrong.push("bundled_font_fallback_not_rendering".into());
     }
-    if num(report, "fonts.widths.design") == num(report, "fonts.widths.sans") {
-        wrong.push("design_font_not_rendering".into());
+    for key in [
+        "sansLatin",
+        "sansCyrillic",
+        "serifLatin",
+        "serifCyrillic",
+        "monoLatin",
+        "monoCyrillic",
+    ] {
+        if !flag(report, &format!("fonts.metrics.{key}.valid")) {
+            wrong.push(format!("design_font_not_rendering:{key}"));
+        }
     }
-    if faces.iter().any(|f| *f != DESIGN_FONT && *f != "Cousine") {
+    if faces
+        .iter()
+        .any(|f| *f != DESIGN_FONT && *f != "JetBrains Mono")
+    {
         wrong.push("text_in_a_fallback_face".into());
+    }
+    if at(report, "fonts.proseFaces")
+        .and_then(Value::as_obj)
+        .is_some_and(|faces| faces.iter().any(|(face, _)| face != "Charter"))
+    {
+        wrong.push("conversation_prose_font_is_not_first".into());
     }
     wrong
 }
@@ -490,7 +501,8 @@ impl Stack {
         require(unsafe { libc::pipe(fds.as_mut_ptr()) } == 0, "pipe failed")?;
         let mut xvfb = Command::new("Xvfb");
         xvfb.arg("-auth").arg(&authority.seed);
-        let child = xvfb.args([
+        let child = xvfb
+            .args([
                 "-displayfd",
                 &fds[1].to_string(),
                 "-screen",
@@ -542,7 +554,10 @@ impl Stack {
             .map_err(|e| e.to_string())?;
         let mut command = Command::new(self.artifacts.join(self.ns("service_binary")));
         if self.peer_timing {
-            command.env("CORTEX_FIXTURE_SQL_TRACE", self.scratch.join("sqlite.trace"));
+            command.env(
+                "CORTEX_FIXTURE_SQL_TRACE",
+                self.scratch.join("sqlite.trace"),
+            );
         }
         self.service = Some(
             command
@@ -981,21 +996,26 @@ pub(super) fn band_blank(st: &mut Stack) -> Res<(f64, f64)> {
     Ok((num(&blank, "0"), num(&blank, "1")))
 }
 
+pub(super) fn native_surface(run_: &mut Run, st: &mut Stack) -> Res<()> {
+    let native = st.query("@native", 10)?;
+    let page = st.query("const rgb = getComputedStyle(document.body).backgroundColor.match(/^rgb\\(\\s*(\\d+),\\s*(\\d+),\\s*(\\d+)\\s*\\)$/); return JSON.stringify(rgb ? rgb.slice(1).map(Number) : null);", 10)?;
+    let matches = page.as_arr().is_some_and(|rgb| rgb.len() == 3)
+        && (0..3).all(|i| num(&native, &format!("background.{i}")) == num(&page, &i.to_string()));
+    if !matches {
+        fault(
+            run_,
+            "window_background_is_not_the_surface",
+            vec![("native", native), ("page", page)],
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn window_behaviour(run_: &mut Run, st: &mut Stack) -> Res<()> {
     let window = st.window_id()?;
     let hints = xprop(&window, "_MOTIF_WM_HINTS");
     let extents = xprop(&window, "_NET_FRAME_EXTENTS");
     let native = parse(&st.js("@native", 10)?)?;
-    let background: Vec<f64> = (0..3)
-        .map(|i| num(&native, &format!("background.{i}")))
-        .collect();
-    if background != [24.0, 27.0, 26.0] {
-        fault(
-            run_,
-            "window_background_is_not_the_surface",
-            vec![("native", native.clone())],
-        );
-    }
     // `_MOTIF_WM_HINTS = flags, functions, decorations, ...`: decorations off in the third field.
     let fields: Vec<u64> = hints
         .split('=')
@@ -1575,8 +1595,8 @@ mod tests {
     fn report(font: &str, theme_surface: &str) -> Value {
         parse(&format!(
             r#"{{"page":{{"theme":"dark","surface":"{theme_surface}","viewport":[1440,900],"html":"{theme_surface}","body":"{theme_surface}","root":"{theme_surface}","rootBox":{{"x":0,"y":0,"w":1440,"h":900}},"htmlBox":{{"x":0,"y":0,"w":1440,"h":900}},"bodyBox":{{"x":0,"y":0,"w":1440,"h":900}},"bodyMargin":"0px","scroll":[1440,900]}},
-            "chrome":{{"barBox":{{"x":0,"y":0,"w":1440,"h":40}},"outside":[],"overlaps":[],"controls":8,"winGroups":1,"winButtons":3,"winHidden":false,"split":null}},
-            "fonts":{{"stack":"{font}","faces":{{"{font}":12}},"loaded":["{font} 400"],"check":true,"widths":{{"design":120.5,"sans":114.25,"medium":122}}}},
+            "chrome":{{"barBox":{{"x":0,"y":0,"w":1440,"h":44}},"outside":[],"overlaps":[],"controls":8,"winGroups":1,"winButtons":3,"winHidden":false,"split":null}},
+            "fonts":{{"stack":"{font}","faces":{{"{font}":12}},"metrics":{{"bundledValid":true,"sansLatin":{{"valid":true}},"sansCyrillic":{{"valid":true}},"serifLatin":{{"valid":true}},"serifCyrillic":{{"valid":true}},"monoLatin":{{"valid":true}},"monoCyrillic":{{"valid":true}}}}}},
             "ui":{{"plainIcons":0,"userSelect":"text"}},"light":[],"native":[],"dashes":[],"clipped":[],"maxShadow":4}}"#
         ))
         .unwrap()
@@ -1584,14 +1604,13 @@ mod tests {
 
     #[test]
     fn a_sound_screen_passes_and_every_broken_rule_is_named() {
-        assert!(judge(&report("Noto Sans Variable", "rgb(24, 27, 26)")).is_empty());
-        // The interface face is Noto Sans Variable; the rule stays strict, so the face the design no longer uses is a regression.
-        let wrong = judge(&report("Roboto Variable", "rgb(24, 27, 26)"));
+        assert!(judge(&report("Inter", "rgb(27, 26, 24)")).is_empty());
+        let wrong = judge(&report("Roboto Variable", "rgb(27, 26, 24)"));
         assert!(
             wrong.contains(&"design_font_not_first".to_string())
                 && wrong.contains(&"text_in_a_fallback_face".to_string())
         );
-        let mut broken = report("Noto Sans Variable", "rgb(24, 27, 26)");
+        let mut broken = report("Inter", "rgb(27, 26, 24)");
         broken.set("maxShadow", n(12));
         broken.set("dashes", arr(vec![s("span.x")]));
         let wrong = judge(&broken);

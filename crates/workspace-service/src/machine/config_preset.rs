@@ -35,7 +35,9 @@ pub(super) mod oracle_delta {
         files["defaults.json"]["content"] = json!(defaults);
         let result = &mut reply["result"];
         let routing = result["files"]["routing"]["revision"].as_str().unwrap();
-        let pair = format!("{{\n  \"routing\": \"{routing}\",\n  \"defaults\": \"{defaults_token}\"\n}}\n");
+        let pair = format!(
+            "{{\n  \"routing\": \"{routing}\",\n  \"defaults\": \"{defaults_token}\"\n}}\n"
+        );
         result["revision"] = json!(token(&pair));
         result["files"]["defaults"]["revision"] = json!(defaults_token);
     }

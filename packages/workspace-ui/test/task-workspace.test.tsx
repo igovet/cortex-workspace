@@ -24,7 +24,7 @@ function repo(projectId: string, path: string, file: string): ProjectRepo {
   return { projectId, hasGit: true, remote: "", tree: [], sources: {}, commits: [], branches: [], checkouts: [checkout], fetchedAt: 1 };
 }
 
-async function mount(wide: boolean, hasGit = true) {
+async function mount(wide: boolean, hasGit = true, openBranch = "main", latestService = true) {
   const media = new EventTarget();
   vi.stubGlobal("matchMedia", (query: string) => Object.assign(new EventTarget(), {
     matches: wide && query.includes("min-width"),
@@ -34,12 +34,13 @@ async function mount(wide: boolean, hasGit = true) {
   history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/new?kind=task&project=p`);
   const state = withTask(emptyWorkspace(), "Running fixture");
   state.machines[0].connection = "connected";
-  Object.assign(state.projects[0], { hasGit, openBranch: hasGit ? "main" : "", defaultBranch: hasGit ? "main" : "" });
+  state.machines[0].config.surfaces.user_defaults.checkout = "worktree";
+  Object.assign(state.projects[0], { hasGit, openBranch: hasGit ? openBranch : "", defaultBranch: hasGit ? "main" : "" });
   Object.assign(state.tasks[0], { executionId: "running", status: "working", process: "live" });
   state.tasks.push({ ...draftTask(), id: "stale", executionId: "stale-execution", title: "Uncertain fixture", status: "working", process: "unknown" });
   state.projects.push({ ...state.projects[0], id: "q", repository: "/q", name: "Unrelated project" });
   state.tasks.push({ ...state.tasks[0], projectId: "q", id: "elsewhere", executionId: "elsewhere-execution", title: "Unrelated running task" });
-  const port = scriptedPort({ capabilities: { everything: true, operations: [] } });
+  const port = scriptedPort({ capabilities: { everything: latestService, operations: ["workspace.task_worktrees", "tasks.create"] } });
   Object.defineProperty(port.port, "readsFacts", { value: true });
   const root = document.createElement("div");
   document.body.append(root);
@@ -53,6 +54,32 @@ async function mount(wide: boolean, hasGit = true) {
 }
 
 const panel = () => document.querySelector<HTMLElement>(".task-workspace")!;
+const branchPicker = () => panel().querySelector<HTMLSelectElement>('select[aria-label="Working branch"]')!;
+function chooseBranch(branch: string) {
+  const select = branchPicker();
+  select.value = branch;
+  select.dispatchEvent(new Event("change", { bubbles:true }));
+}
+
+async function saveDraft() {
+  const text = document.querySelector<HTMLTextAreaElement>('[aria-label="Describe the task"]')!;
+  text.value = "Keep this saved request";
+  text.dispatchEvent(new Event("input", { bubbles:true }));
+  await settle();
+  document.querySelector<HTMLButtonElement>('button[aria-label="Save draft"]')!.click();
+  await settle();
+}
+
+async function publishBranches(port: Awaited<ReturnType<typeof mount>>, current: string) {
+  const localRepo = repo("p", "/p", "owner-change.txt");
+  localRepo.checkouts[0].branch = current;
+  localRepo.branches = [
+    { name:"main", where:"origin/main", task:null, ahead:0, behind:0 },
+    { name:"dev", where:"origin/dev", task:null, ahead:0, behind:0 },
+  ];
+  port.emit({ kind:"repository", projectId:"p", read:{ status:"loaded", repo:localRepo, openBranch:current, defaultBranch:"main" } });
+  await settle();
+}
 
 it("docks the new task panel and preserves the machine inspector, with only selected-project facts", async () => {
   const port = await mount(true);
@@ -82,48 +109,44 @@ it("docks the new task panel and preserves the machine inspector, with only sele
   expect(panel().textContent).toContain("changed.txt");
   expect(panel().textContent).not.toContain("not-this-project.txt");
   expect(panel().textContent).not.toContain("Unrelated running task");
-  const tasks = [...panel().querySelectorAll(".task-workspace__tasks li")].map(item => item.textContent);
+  const tasks = [...panel().querySelectorAll(".task-workspace__tasks li")].map(item => item.textContent?.trim());
   expect(tasks.sort()).toEqual(["Running fixtureActiveProject folder", "Uncertain fixtureUnknownCheckout not confirmed"]);
 });
 
 it("keeps controls inline at narrow widths and saves the selected checkout without starting", async () => {
   const port = await mount(false);
   expect(panel().closest(".task-workspace__inline")).not.toBeNull();
-  const modes = panel().querySelectorAll<HTMLInputElement>('input[type="radio"]');
-  modes[1].click();
+  expect(branchPicker().value).toBe("main");
   expect(panel().textContent).toContain("including uncommitted changes");
-  modes[0].click();
+  chooseBranch("");
   expect(panel().textContent).toContain("committed HEAD");
-  const textarea = document.querySelector<HTMLTextAreaElement>('[aria-label="Describe the task"]')!;
-  textarea.value = "Keep this saved request";
-  textarea.dispatchEvent(new Event("input", { bubbles: true }));
-  await settle();
-  document.querySelector<HTMLButtonElement>('button[aria-label="Save draft"]')!.click();
-  await settle();
+  await saveDraft();
   expect(port.commands.map(command => command.payload)).toEqual([
     expect.objectContaining({ type: "create_task", projectId: "p", description: "Keep this saved request", checkout: expect.objectContaining({ kind: "worktree" }) }),
   ]);
 });
 
 it("explains a non-Git project and keeps its project-folder mode available", async () => {
-  await mount(false, false);
-  expect(panel().textContent).toContain("Git changes are unavailable in this folder.");
-  expect(panel().querySelector('input[type="radio"]:disabled')).not.toBeNull();
-  expect(panel().querySelector<HTMLInputElement>('input[type="radio"]:checked')?.disabled).toBe(false);
+  const port = await mount(false, false);
+  expect(panel().textContent).not.toContain("Local changes");
+  expect(branchPicker()).toBeNull();
+  await saveDraft();
+  expect(port.commands[0].payload).toMatchObject({ type:"create_task", checkout:{ kind:"main" } });
+  expect(port.commands[0].payload).not.toHaveProperty("checkout.existingBranch");
 });
 
 it("moves between the dock and inline without changing the owner's inspector or checkout choices", async () => {
   const port = await mount(true);
   const dock = () => panel().closest("[data-task-workspace-dock]");
   expect(dock()).not.toBeNull();
-  panel().querySelectorAll<HTMLInputElement>('input[type="radio"]')[0].click();
+  chooseBranch("");
   port.resize(false);
   await settle();
   expect(panel().closest(".task-workspace__inline")).not.toBeNull();
   port.resize(true);
   await settle();
   expect(dock()).not.toBeNull();
-  expect(panel().querySelector<HTMLInputElement>('input[type="radio"]:checked')).toBe(panel().querySelector('input[type="radio"]'));
+  expect(branchPicker().value).toBe("");
 
   const inspector = document.querySelector<HTMLButtonElement>('button[aria-label="Inspector"]')!;
   inspector.focus();
@@ -142,4 +165,43 @@ it("moves between the dock and inline without changing the owner's inspector or 
   expect(document.activeElement).toBe(inspector);
   expect(dock()).not.toBeNull();
   expect(panel().textContent).toContain("committed HEAD");
+});
+
+it.each([["main", "dev"], ["dev", "main"]])("works on the selected %s project's other branch %s", async (current, other) => {
+  const port = await mount(false, true, current);
+  await publishBranches(port, current);
+  expect(Array.from(branchPicker().options, option => option.value)).toEqual([current, other, ""]);
+  expect(branchPicker().value).toBe(current);
+  expect(panel().querySelector('input[type="radio"]')).toBeNull();
+  chooseBranch(other);
+  expect(branchPicker().value).toBe(other);
+  expect(panel().querySelector('[aria-label="Merge into main"]')).not.toBeNull();
+  await saveDraft();
+  expect(port.commands[0].payload).toMatchObject({ type:"create_task", checkout:{ kind:"worktree", existingBranch:other } });
+});
+
+it("defaults to the current dev checkout when the repository defaults to main", async () => {
+  const port = await mount(false, true, "dev");
+  await publishBranches(port, "dev");
+  expect(branchPicker().value).toBe("dev");
+  expect(branchPicker().selectedOptions[0].textContent).toContain("dev (project folder)");
+  expect(panel().querySelector('[aria-label="Merge into main"]')).not.toBeNull();
+  await saveDraft();
+  expect(port.commands[0].payload).toMatchObject({ type:"create_task", checkout:{ kind:"main", existingBranch:"dev" } });
+});
+
+it("keeps a detached checkout in the project folder without recording a branch", async () => {
+  const port = await mount(false, true, "");
+  await publishBranches(port, "");
+  expect(branchPicker().selectedOptions[0].textContent?.trim()).toBe("Project folder (detached HEAD)");
+  await saveDraft();
+  expect(port.commands[0].payload).toMatchObject({ type:"create_task", checkout:{ kind:"main" } });
+  expect(port.commands[0].payload).not.toHaveProperty("checkout.existingBranch");
+});
+
+it("uses the legacy folder controls on a service without branch selection", async () => {
+  await mount(false, true, "dev", false);
+  expect(branchPicker()).toBeNull();
+  expect(panel().querySelectorAll('input[type="radio"]')).toHaveLength(2);
+  expect(panel().querySelector('input[type="radio"]:checked')?.closest("label")?.textContent).toContain("Separate worktree");
 });

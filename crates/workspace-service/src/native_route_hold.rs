@@ -42,7 +42,10 @@ struct Hold {
 
 pub(super) enum Admission {
     Ready,
-    Waiting { reason: &'static str, until: Option<Instant> },
+    Waiting {
+        reason: &'static str,
+        until: Option<Instant>,
+    },
 }
 
 // A probe is owned by precisely one launch future. Dropping the future or
@@ -56,7 +59,12 @@ pub(super) struct Attempt {
 
 impl Attempt {
     pub fn new(holds: Arc<Holds>, key: RouteKey) -> Self {
-        Self { holds, key, probe: false, refused_channel: None }
+        Self {
+            holds,
+            key,
+            probe: false,
+            refused_channel: None,
+        }
     }
 
     pub fn key(&self) -> &RouteKey {
@@ -94,7 +102,9 @@ impl Attempt {
     }
 
     pub fn limited(&mut self, limit: ProviderLimit, channel: String) {
-        let unix_now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let unix_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
         self.limited_at(limit, channel, unix_now);
     }
 
@@ -105,7 +115,8 @@ impl Attempt {
         // Only the fallback is capped. Never cut short a recognized provider hint.
         let backoff = Duration::from_secs((5 * (1 << failures.min(6))).min(300));
         let retry_after = Duration::from_secs(limit.retry_after_seconds.unwrap_or(0).into());
-        let reset = limit.resets_at_unix_seconds
+        let reset = limit
+            .resets_at_unix_seconds
             .map(|at| Duration::from_secs(at).saturating_sub(unix_now))
             .unwrap_or_default();
         let until = Instant::now() + backoff.max(retry_after).max(reset);
@@ -113,7 +124,15 @@ impl Attempt {
         // An already-running request may report a new refusal while a probe is
         // running. Extend the hold, but leave that probe's ownership intact.
         let probe = !self.probe && previous.is_some_and(|h| h.probe);
-        states.insert(self.key.clone(), Hold { limit: limit.kind, until, failures, probe });
+        states.insert(
+            self.key.clone(),
+            Hold {
+                limit: limit.kind,
+                until,
+                failures,
+                probe,
+            },
+        );
         self.probe = false;
         self.refused_channel = Some(channel);
         self.holds.changed.notify_waiters();
@@ -151,9 +170,9 @@ pub(super) struct ReservationGuard<'a> {
 impl ReservationGate {
     pub(super) fn lock_ready(&self) -> Option<ReservationGuard<'_>> {
         let states = self.holds.states.lock().unwrap();
-        let ready = states.get(&self.key).is_none_or(|hold| {
-            self.probe && hold.probe && hold.until <= Instant::now()
-        });
+        let ready = states
+            .get(&self.key)
+            .is_none_or(|hold| self.probe && hold.probe && hold.until <= Instant::now());
         ready.then_some(ReservationGuard { _states: states })
     }
 }
@@ -176,9 +195,14 @@ mod tests {
         let key = RouteKey("codex-acp", "conn".into(), "one".into());
         let mut first = Attempt::new(holds.clone(), key.clone());
         let mut second = Attempt::new(holds.clone(), key.clone());
-        let mut other = Attempt::new(holds.clone(), RouteKey("codex-acp", "conn".into(), "two".into()));
+        let mut other = Attempt::new(
+            holds.clone(),
+            RouteKey("codex-acp", "conn".into(), "two".into()),
+        );
         let rate = ProviderLimit {
-            kind: LimitKind::Rate, retry_after_seconds: Some(11), resets_at_unix_seconds: Some(120),
+            kind: LimitKind::Rate,
+            retry_after_seconds: Some(11),
+            resets_at_unix_seconds: Some(120),
         };
         let now = Instant::now();
         first.limited_at(rate, "first".into(), Duration::from_secs(100));
@@ -193,7 +217,10 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(holds.active_routes().is_empty());
         assert!(matches!(first.admit(true), Admission::Ready));
-        assert!(matches!(second.admit(true), Admission::Waiting { until: None, .. }));
+        assert!(matches!(
+            second.admit(true),
+            Admission::Waiting { until: None, .. }
+        ));
         first.limited_at(rate, "retry".into(), Duration::from_secs(120));
         tokio::time::advance(Duration::from_secs(10)).await;
         assert!(matches!(second.admit(true), Admission::Waiting { .. }));
@@ -233,11 +260,17 @@ mod tests {
             Admission::Waiting { reason: "provider_rate_limited", until: Some(at) }
                 if at == extended_until
         ));
-        assert!(matches!(follower.admit(true), Admission::Waiting { until: None, .. }));
+        assert!(matches!(
+            follower.admit(true),
+            Admission::Waiting { until: None, .. }
+        ));
         tokio::time::advance(Duration::from_secs(14)).await;
         assert!(gate.lock_ready().is_none());
         tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(matches!(follower.admit(true), Admission::Waiting { until: None, .. }));
+        assert!(matches!(
+            follower.admit(true),
+            Admission::Waiting { until: None, .. }
+        ));
         assert!(matches!(probe.admit(true), Admission::Ready));
         assert!(gate.lock_ready().is_some());
         probe.succeeded();
@@ -250,7 +283,9 @@ mod tests {
         let key = RouteKey("codex-acp", "conn".into(), "one".into());
         let mut probe = Attempt::new(holds.clone(), key.clone());
         let limit = ProviderLimit {
-            kind: LimitKind::Quota, retry_after_seconds: None, resets_at_unix_seconds: None,
+            kind: LimitKind::Quota,
+            retry_after_seconds: None,
+            resets_at_unix_seconds: None,
         };
         for delay in [5, 10, 20, 40, 80, 160, 300, 300] {
             let since = Instant::now();

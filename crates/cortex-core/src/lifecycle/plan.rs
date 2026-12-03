@@ -78,7 +78,9 @@ fn validated_competencies(value: &Value) -> CoreResult<BTreeSet<&str>> {
 pub const BASE_SUFFICIENCY_REASON_MAX: usize = 600;
 
 fn validate_competency_decision(node: &Value) -> CoreResult<()> {
-    let selected = node.get("competencies").ok_or(CoreError::Refused("plan_competencies_required"))?;
+    let selected = node
+        .get("competencies")
+        .ok_or(CoreError::Refused("plan_competencies_required"))?;
     let modules = validated_competencies(selected)?;
     if modules.is_empty() && node.get("base_sufficiency_reason").is_none() {
         return refuse("plan_base_sufficiency_reason_required");
@@ -119,8 +121,13 @@ pub fn assignment_competencies(
     let plan = serde_json::from_str(plan.as_deref().unwrap_or("{}"))?;
     let data = node_routing(&plan, &node);
     data.get("competencies").map_or_else(
-        || Ok(legacy_profile(&role).map_or(&[][..], |(_, ids)| ids)
-            .iter().map(|id| (*id).to_owned()).collect()),
+        || {
+            Ok(legacy_profile(&role)
+                .map_or(&[][..], |(_, ids)| ids)
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect())
+        },
         |items| {
             Ok(validated_competencies(items)?
                 .into_iter()
@@ -276,7 +283,10 @@ fn blank(v: &Value, max: usize) -> bool {
 /// The required results of the goal a plan names (`plan.outcomes`), each delivered
 /// by a node (`delivers`) or explicitly deferred with its reason. A deferred
 /// outcome stays part of the goal: completion still needs it done.
-fn validate_outcomes(plan: &Value) -> CoreResult<BTreeSet<String>> {
+fn validate_outcomes(
+    plan: &Value,
+    allow_legacy_verification: bool,
+) -> CoreResult<BTreeSet<String>> {
     let outcomes = plan["outcomes"]
         .as_array()
         .filter(|a| !a.is_empty() && a.len() <= MAX_OUTCOMES)
@@ -287,10 +297,16 @@ fn validate_outcomes(plan: &Value) -> CoreResult<BTreeSet<String>> {
         let fields = outcome
             .as_object()
             .ok_or(CoreError::Refused("invalid_plan_outcome"))?;
-        if fields
-            .keys()
-            .any(|k| !["id", "statement", "deferred", "deferred_by"].contains(&k.as_str()))
-        {
+        if fields.keys().any(|k| {
+            ![
+                "id",
+                "statement",
+                "deferred",
+                "deferred_by",
+                "after_verification",
+            ]
+            .contains(&k.as_str())
+        }) {
             return refuse("invalid_plan_outcome");
         }
         let id = outcome_id(&outcome["id"]).ok_or(CoreError::Refused("invalid_plan_outcome"))?;
@@ -309,6 +325,46 @@ fn validate_outcomes(plan: &Value) -> CoreResult<BTreeSet<String>> {
             }
             None => {}
         }
+        if let Some(after) = outcome.get("after_verification") {
+            if after != true
+                || !deferred.contains(id)
+                || plan["verification"].as_array().is_none_or(Vec::is_empty)
+            {
+                return refuse("plan_outcome_verification_order");
+            }
+        }
+    }
+    let requires = match plan.get("verification_requires_outcomes") {
+        Some(value) => {
+            let values = value
+                .as_array()
+                .ok_or(CoreError::Refused("invalid_verification_outcomes"))?;
+            let mut required = BTreeSet::new();
+            for value in values {
+                let id =
+                    outcome_id(value).ok_or(CoreError::Refused("invalid_verification_outcomes"))?;
+                if !ids.contains(id) || !required.insert(id.to_owned()) {
+                    return refuse("invalid_verification_outcomes");
+                }
+            }
+            required
+        }
+        None if !allow_legacy_verification
+            && outcomes
+                .iter()
+                .any(|outcome| outcome["after_verification"] == true) =>
+        {
+            return refuse("verification_outcomes_required");
+        }
+        None => BTreeSet::new(),
+    };
+    if outcomes.iter().any(|outcome| {
+        outcome["after_verification"] == true
+            && outcome["id"]
+                .as_str()
+                .is_some_and(|id| requires.contains(id))
+    }) {
+        return refuse("plan_outcome_verification_order");
     }
     let mut delivered = BTreeSet::new();
     for node in plan["tasks"].as_array().into_iter().flatten() {
@@ -337,6 +393,13 @@ fn validate_outcomes(plan: &Value) -> CoreResult<BTreeSet<String>> {
             _ => {}
         }
     }
+    if delivered.is_empty()
+        && outcomes
+            .iter()
+            .any(|outcome| outcome["after_verification"] == true)
+    {
+        return refuse("plan_outcome_verification_order");
+    }
     Ok(ids)
 }
 /// What a plan refused for `plan_outcome_uncovered`, `plan_outcome_unknown`,
@@ -351,7 +414,12 @@ pub fn outcome_diagnosis(plan: &Value) -> Value {
     let mut delivered: BTreeSet<&str> = BTreeSet::new();
     let mut unknown = Vec::new();
     for node in plan["tasks"].as_array().into_iter().flatten() {
-        for id in node["delivers"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+        for id in node["delivers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+        {
             if ids.contains(&id) {
                 delivered.insert(id);
             } else {
@@ -448,7 +516,183 @@ pub fn verbatim(outcome: &Value) -> Value {
     if outcome["deferred_by"] == RUNTIME_DEFERRED {
         v["deferred_by"] = json!(RUNTIME_DEFERRED);
     }
+    if outcome["after_verification"] == true {
+        v["after_verification"] = json!(true);
+    }
     v
+}
+
+pub(super) fn after_verification(plan: &Value) -> Vec<Value> {
+    plan["outcomes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|outcome| outcome["after_verification"] == true)
+        .map(verbatim)
+        .collect()
+}
+
+pub(super) fn verified_outcomes_pending(db: &Connection, task: &str) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND type='VERIFIED_OUTCOMES_PENDING'
+          AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='TASK_REOPENED'),0))",
+        [task], |row| row.get(0),
+    )?)
+}
+
+/// An amendment without a marker inherits the accepted contract of its revision.
+pub(super) fn outcome_order_contract(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+) -> CoreResult<Option<bool>> {
+    Ok(db.query_row(
+        "SELECT max(json_extract(payload_json,'$.outcome_order_contract') IS NOT NULL)
+         FROM runtime_events WHERE task_id=?1 AND actor='runtime'
+          AND type IN ('PLAN_ACCEPTED','PLAN_AMENDED')
+          AND json_extract(payload_json,'$.revision')=?2",
+        (task, revision),
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn legacy_deferred_after_review(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    plan: &Value,
+    undelivered: &[Value],
+) -> CoreResult<Vec<Value>> {
+    let Ok(commands) = verification(&plan["verification"]) else {
+        return Ok(Vec::new());
+    };
+    if undelivered.is_empty()
+        || plan.get("verification_requires_outcomes").is_some()
+        || plan["outcomes"]
+            .as_array()
+            .is_none_or(|outcomes| outcomes.len() <= undelivered.len())
+        || commands
+            .iter()
+            .any(|argv| super::completion::trivial_command(argv))
+    {
+        return Ok(Vec::new());
+    }
+    if outcome_order_contract(db, task, revision)? != Some(false) {
+        return Ok(Vec::new());
+    }
+    let deferred: Vec<_> = plan["outcomes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item["deferred_by"] != RUNTIME_DEFERRED
+                && item["deferred"]
+                    .as_str()
+                    .is_some_and(|reason| !reason.trim().is_empty())
+                && undelivered
+                    .iter()
+                    .any(|outstanding| outstanding["id"] == item["id"])
+        })
+        .map(verbatim)
+        .collect();
+    Ok(if deferred.len() == undelivered.len() {
+        deferred
+    } else {
+        Vec::new()
+    })
+}
+
+pub(super) fn reviewed_deferred_outcomes(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    review_event: Option<i64>,
+) -> CoreResult<Vec<Value>> {
+    let outcomes: Option<String> = db.query_row(
+        "SELECT json_extract(payload_json,'$.outcomes') FROM runtime_events
+         WHERE task_id=?1 AND type='OUTCOMES_AWAITING_VERIFICATION'
+         AND json_extract(payload_json,'$.revision')=?2 AND json_extract(payload_json,'$.report_ref')=
+             (SELECT json_extract(payload_json,'$.result.report_ref') FROM runtime_events
+               WHERE task_id=?1 AND id=?3 AND type='WORKER_COMPLETED')
+         ORDER BY id DESC LIMIT 1",
+        (task, revision, review_event), |row| row.get(0),
+    ).optional()?;
+    Ok(outcomes
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()?
+        .unwrap_or_default())
+}
+
+fn require_verification_order(
+    db: &Connection,
+    task: &str,
+    previous: &Value,
+    next: &Value,
+) -> CoreResult<()> {
+    let removing = after_verification(previous).into_iter().any(|outcome| {
+        !next["outcomes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|item| item["id"] == outcome["id"] && item["after_verification"] == true)
+    });
+    if !removing {
+        return Ok(());
+    }
+    let ready: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events e JOIN runtime_tasks t USING(task_id)
+          WHERE e.task_id=?1 AND e.actor='runtime' AND e.type='VERIFIED_OUTCOMES_PENDING'
+          AND json_extract(e.payload_json,'$.revision')=t.revision
+          AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
+            AND type IN ('PLAN_ACCEPTED','PLAN_AMENDED','TASK_REOPENED','VERIFICATION_REVISED')),0))",
+        [task], |row| row.get(0),
+    )?;
+    if !ready {
+        return refuse("plan_outcome_verification_pending");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_verification_order_inherits_accepted_provenance_across_unmarked_amendments() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE runtime_events(id INTEGER PRIMARY KEY, task_id TEXT, actor TEXT, type TEXT, payload_json TEXT);").unwrap();
+    for (task, events) in [
+        ("legacy", [r#"{"revision":1}"#, r#"{"revision":1}"#]),
+        (
+            "new",
+            [
+                r#"{"revision":1,"outcome_order_contract":1}"#,
+                r#"{"revision":1}"#,
+            ],
+        ),
+    ] {
+        for (kind, payload) in ["PLAN_ACCEPTED", "PLAN_AMENDED"].into_iter().zip(events) {
+            db.execute("INSERT INTO runtime_events(task_id,actor,type,payload_json) VALUES (?,'runtime',?,?)",
+                (task, kind, payload)).unwrap();
+        }
+    }
+    let mut plan = json!({"verification":[["cargo","test"]],
+        "outcomes":[{"id":"prepare","statement":"Prepare"}, {"id":"publish","statement":"Publish","deferred":"After checks"}]});
+    let undelivered = [json!({"id":"publish"})];
+    assert_eq!(
+        legacy_deferred_after_review(&db, "legacy", 1, &plan, &undelivered)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        legacy_deferred_after_review(&db, "new", 1, &plan, &undelivered)
+            .unwrap()
+            .is_empty()
+    );
+    plan["verification_requires_outcomes"] = json!(["prepare"]);
+    assert!(
+        legacy_deferred_after_review(&db, "legacy", 1, &plan, &undelivered)
+            .unwrap()
+            .is_empty()
+    );
 }
 /// The ids of `plan`'s outcome entries that carry no statement and name no outcome
 /// of the plan in force (`plan_outcome_statement_required`).
@@ -520,9 +764,14 @@ pub fn keep_dropped(previous: &Value, plan: &Value) -> Value {
     }
     let list = kept["outcomes"].as_array_mut().unwrap();
     for m in missing {
-        match list.iter_mut().find(|o| o["id"] == m["id"] && o.is_object()) {
+        match list
+            .iter_mut()
+            .find(|o| o["id"] == m["id"] && o.is_object())
+        {
             Some(o) => o["statement"] = m["statement"].clone(),
-            None => list.push(json!({"id":m["id"],"statement":m["statement"],"deferred":KEPT_REASON})),
+            None => {
+                list.push(json!({"id":m["id"],"statement":m["statement"],"deferred":KEPT_REASON}))
+            }
         }
     }
     kept
@@ -567,7 +816,12 @@ pub fn refused_outcomes_tx(
         .filter_map(|raw| serde_json::from_str::<Value>(&raw).ok())
         .filter(|p| p["missing"] == json!(missing))
         .count();
-    event_tx(db, task, OUTCOME_REFUSED, json!({"missing":missing,"count":same + 1}))?;
+    event_tx(
+        db,
+        task,
+        OUTCOME_REFUSED,
+        json!({"missing":missing,"count":same + 1}),
+    )?;
     if same + 1 < OUTCOME_REFUSAL_LIMIT {
         return Ok(None);
     }
@@ -593,7 +847,13 @@ pub fn refused_outcomes_tx(
     // from those the coordinator deferred itself with a reason. Still owed.
     let appended: Vec<&String> = missing
         .iter()
-        .filter(|id| !plan["outcomes"].as_array().into_iter().flatten().any(|o| o["id"] == id.as_str()))
+        .filter(|id| {
+            !plan["outcomes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|o| o["id"] == id.as_str())
+        })
         .collect();
     if !appended.is_empty() {
         if let Some(mut stored) = plan_in_force(db, task)? {
@@ -602,13 +862,21 @@ pub fn refused_outcomes_tx(
                     o["deferred_by"] = json!(RUNTIME_DEFERRED);
                 }
             }
-            db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id=?", (stored.to_string(), task))?;
+            db.execute(
+                "UPDATE runtime_tasks SET plan_json=? WHERE task_id=?",
+                (stored.to_string(), task),
+            )?;
         }
     }
-    event_tx(db, task, "LOOP_BROKEN", json!({
+    event_tx(
+        db,
+        task,
+        "LOOP_BROKEN",
+        json!({
         "key":super::loop_guard::key("plan_outcome_refusal", "", &missing.join("|")),
         "kind":"plan_outcome_refusal","code":"plan_outcome_dropped","count":OUTCOME_REFUSAL_LIMIT,
-        "action":"outcomes_kept","kept":missing}))?;
+        "action":"outcomes_kept","kept":missing}),
+    )?;
     let mut reply = accepted;
     reply["outcomes_kept_by_runtime"] = json!(missing);
     Ok(Some(reply))
@@ -618,16 +886,33 @@ pub const VERIFICATION_KEPT: &str = "PLAN_VERIFICATION_KEPT";
 /// Why a verification command is owed by the next plan (`required_verification`).
 pub const OWED_GOAL_NOT_MET: &str = "goal_not_met";
 pub const OWED_FAILED_CHECK: &str = "failed_check";
+pub const OWED_PEER_CHECK: &str = "peer_check";
 /// The verification commands the next plan owes, each argv verbatim with the reason:
 /// those of an approved stage that missed the goal before verification ran
 /// (`goal_not_met`) and the unresolved failed checks (`failed_check`). They are
 /// runtime-owned obligations: a coordinator cannot waive them by leaving them out.
-pub fn required_verification(db: &rusqlite::Connection, task: &str) -> CoreResult<Vec<(Value, &'static str)>> {
+pub fn required_verification(
+    db: &rusqlite::Connection,
+    task: &str,
+) -> CoreResult<Vec<(Value, &'static str)>> {
     let mut out: Vec<(Value, &'static str)> = Vec::new();
     let sets = [
-        (super::review::owed_goal_commands(db, task)?, OWED_GOAL_NOT_MET),
-        (super::automatic::owed_failed_checks(db, task)?, OWED_FAILED_CHECK),
-        (super::completion::unaccepted_commands(db, task)?, OWED_FAILED_CHECK),
+        (
+            super::peer_verification::outstanding(db, task)?,
+            OWED_PEER_CHECK,
+        ),
+        (
+            super::review::owed_goal_commands(db, task)?,
+            OWED_GOAL_NOT_MET,
+        ),
+        (
+            super::automatic::owed_failed_checks(db, task)?,
+            OWED_FAILED_CHECK,
+        ),
+        (
+            super::completion::unaccepted_commands(db, task)?,
+            OWED_FAILED_CHECK,
+        ),
     ];
     for (commands, why) in sets {
         for argv in commands {
@@ -681,15 +966,21 @@ pub(crate) fn plan_in_force(db: &rusqlite::Connection, task: &str) -> CoreResult
 }
 
 pub(crate) fn plan_competency_decisions(plan: &Value) -> Vec<Value> {
-    plan["tasks"].as_array().into_iter().flatten().filter_map(|node| {
-        let mut decision = competency_decision(node)?;
-        decision["node"] = node["id"].clone();
-        decision["role"] = node["role"].clone();
-        if let Some(objective) = node["objective"].as_str() {
-            decision["objective_excerpt"] = json!(objective.chars().take(500).collect::<String>());
-        }
-        Some(decision)
-    }).collect()
+    plan["tasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|node| {
+            let mut decision = competency_decision(node)?;
+            decision["node"] = node["id"].clone();
+            decision["role"] = node["role"].clone();
+            if let Some(objective) = node["objective"].as_str() {
+                decision["objective_excerpt"] =
+                    json!(objective.chars().take(500).collect::<String>());
+            }
+            Some(decision)
+        })
+        .collect()
 }
 /// The plan the coordinator submitted with every id-only outcome reference of the
 /// plan in force filled with its recorded statement.
@@ -697,17 +988,29 @@ pub fn carried_plan(db: &rusqlite::Connection, task: &str, plan: &Value) -> Core
     carry_outcomes(plan_in_force(db, task)?.as_ref(), plan)
 }
 pub fn validate(plan: &Value) -> CoreResult<Value> {
+    validate_inner(plan, false)
+}
+
+fn validate_inner(plan: &Value, allow_legacy_verification: bool) -> CoreResult<Value> {
     let obj = plan
         .as_object()
         .ok_or(CoreError::Refused("invalid_plan_fields"))?;
     if !obj.contains_key("tasks")
         || !obj.contains_key("verification")
-        || obj
-            .keys()
-            .any(|k| !["tasks", "verification", "outcomes"].contains(&k.as_str()))
+        || obj.keys().any(|k| {
+            ![
+                "tasks",
+                "verification",
+                "outcomes",
+                "verification_requires_outcomes",
+                "private_handoff_review",
+            ]
+            .contains(&k.as_str())
+        })
     {
         return refuse("invalid_plan_fields");
     }
+    super::review::private_handoff::validate_plan(plan)?;
     // A command that checks nothing (`true`, `echo ...`, `sh -c "exit 0"`) can never
     // be the verification that lets work complete.
     if verification(&plan["verification"])?
@@ -807,8 +1110,7 @@ pub fn validate(plan: &Value) -> CoreResult<Value> {
                 .ok_or(CoreError::Refused("invalid_assignment_scope"))?;
             // Cortex private state and Git control paths may be named: a scope grants no
             // write there, each write is decided by the runtime (owner decision 2026-11-25).
-            if s.starts_with('/') || s.contains(['\\', '\0']) || s.split('/').any(|p| p == "..")
-            {
+            if s.starts_with('/') || s.contains(['\\', '\0']) || s.split('/').any(|p| p == "..") {
                 return refuse("forbidden_assignment_scope");
             }
             let p = policy::canonical(s);
@@ -837,8 +1139,10 @@ pub fn validate(plan: &Value) -> CoreResult<Value> {
             normalized["tasks"][index]["competencies"] = json!(ids);
         }
         if let Some(reason) = n.get("base_sufficiency_reason") {
-            if n.get("competencies").is_none() || reason.as_str().is_none_or(|text|
-                text.trim().is_empty() || text.chars().count() > BASE_SUFFICIENCY_REASON_MAX)
+            if n.get("competencies").is_none()
+                || reason.as_str().is_none_or(|text| {
+                    text.trim().is_empty() || text.chars().count() > BASE_SUFFICIENCY_REASON_MAX
+                })
             {
                 return refuse("invalid_plan_base_sufficiency_reason");
             }
@@ -851,7 +1155,15 @@ pub fn validate(plan: &Value) -> CoreResult<Value> {
         });
     }
     scheduler::dependency_ready(&graph, "execution")?;
-    validate_outcomes(plan)?;
+    validate_outcomes(plan, allow_legacy_verification)?;
+    // Prerequisites form a set. Reordering their IDs preserves the plan digest
+    // and the locked verification contract during a later amendment.
+    if let Some(inputs) = normalized
+        .get_mut("verification_requires_outcomes")
+        .and_then(Value::as_array_mut)
+    {
+        inputs.sort_unstable_by(|a, b| a.as_str().cmp(&b.as_str()));
+    }
     Ok(normalized)
 }
 pub fn accept_tx(
@@ -887,7 +1199,10 @@ pub fn steerable_plan(stored: &Value) -> CoreResult<Value> {
     let runtime_ids = runtime_node_ids(prior);
     let mut tasks = Vec::new();
     for node in prior {
-        if node["id"].as_str().is_some_and(|id| runtime_ids.contains(id)) {
+        if node["id"]
+            .as_str()
+            .is_some_and(|id| runtime_ids.contains(id))
+        {
             continue;
         }
         let mut node = node.clone();
@@ -901,6 +1216,12 @@ pub fn steerable_plan(stored: &Value) -> CoreResult<Value> {
         tasks.push(node);
     }
     let mut editable = json!({"tasks":tasks,"verification":stored["verification"]});
+    if let Some(required) = stored.get("verification_requires_outcomes") {
+        editable["verification_requires_outcomes"] = required.clone();
+    }
+    if let Some(check) = stored.get("private_handoff_review") {
+        editable["private_handoff_review"] = check.clone();
+    }
     if let Some(outcomes) = stored_outcomes(stored) {
         editable["outcomes"] = json!(outcomes);
     }
@@ -932,7 +1253,10 @@ fn restore_runtime_nodes(prior: &[Value], supplied: &mut Vec<Value>) -> CoreResu
         }
     }
     for (i, node) in prior.iter().enumerate() {
-        if node["id"].as_str().is_some_and(|id| runtime_ids.contains(id)) {
+        if node["id"]
+            .as_str()
+            .is_some_and(|id| runtime_ids.contains(id))
+        {
             supplied.insert(i.min(supplied.len()), node.clone());
         }
     }
@@ -974,7 +1298,11 @@ fn validate_amended_graph(
     if prior.iter().any(|p| !graph.iter().any(|n| p["id"] == n.id)) {
         return refuse("active_plan_graph_mismatch");
     }
-    graph.retain(|n| !prior.iter().any(|p| p["id"] == n.id && !supplied.contains(p)));
+    graph.retain(|n| {
+        !prior
+            .iter()
+            .any(|p| p["id"] == n.id && !supplied.contains(p))
+    });
     for n in supplied.iter().filter(|n| !prior.contains(n)) {
         graph.push(scheduler::Node {
             id: n["id"].as_str().unwrap().into(),
@@ -1000,12 +1328,16 @@ fn overlay_active_changes(stored: &Value, changes: &Value) -> CoreResult<Value> 
         if !touched.insert(id) {
             return refuse("active_plan_duplicate_change");
         }
-        let index = tasks.iter().position(|n| n["id"] == id)
+        let index = tasks
+            .iter()
+            .position(|n| n["id"] == id)
             .ok_or(CoreError::Refused("active_plan_unknown_task"))?;
         tasks.remove(index);
     }
     for node in changes["upsert_tasks"].as_array().into_iter().flatten() {
-        let id = node["id"].as_str().ok_or(CoreError::Refused("invalid_arguments"))?;
+        let id = node["id"]
+            .as_str()
+            .ok_or(CoreError::Refused("invalid_arguments"))?;
         if !touched.insert(id) {
             return refuse("active_plan_duplicate_change");
         }
@@ -1030,7 +1362,8 @@ fn overlay_active_changes(stored: &Value, changes: &Value) -> CoreResult<Value> 
             tasks.push(next);
         }
     }
-    let deliveries: BTreeSet<String> = tasks.iter()
+    let deliveries: BTreeSet<String> = tasks
+        .iter()
         .flat_map(|node| node["delivers"].as_array().into_iter().flatten())
         .filter_map(|id| id.as_str().map(str::to_owned))
         .collect();
@@ -1038,15 +1371,23 @@ fn overlay_active_changes(stored: &Value, changes: &Value) -> CoreResult<Value> 
         // A previously deferred outcome is still owed. A new delivery lets the
         // amendment schedule it without rewriting its statement.
         for outcome in outcomes {
-            if outcome["id"].as_str().is_some_and(|id| deliveries.contains(id)) {
+            if outcome["id"]
+                .as_str()
+                .is_some_and(|id| deliveries.contains(id))
+            {
                 if let Some(fields) = outcome.as_object_mut() {
                     fields.remove("deferred");
+                    fields.remove("after_verification");
                 }
             }
         }
     }
     if let Some(added) = changes["add_outcomes"].as_array() {
-        let outcomes = plan.as_object_mut().unwrap().entry("outcomes").or_insert_with(|| json!([]));
+        let outcomes = plan
+            .as_object_mut()
+            .unwrap()
+            .entry("outcomes")
+            .or_insert_with(|| json!([]));
         let outcomes = outcomes.as_array_mut().unwrap();
         for outcome in added {
             if outcomes.iter().any(|o| o["id"] == outcome["id"]) {
@@ -1061,16 +1402,16 @@ fn overlay_active_changes(stored: &Value, changes: &Value) -> CoreResult<Value> 
 /// Replace only work that has never been claimed, on the same execution revision.
 /// Keeping both the node rows and active custody unchanged preserves channel and
 /// result authority. The current digest and claim status are checked in the writer transaction.
-pub fn amend_active_tx(
-    db: &Transaction<'_>,
-    task: &str,
-    args: &Value,
-) -> CoreResult<Value> {
+pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreResult<Value> {
     let (state, revision) = domain::task_tx(db, task)?;
     if state != TaskState::Executing || super::automatic::held(db, task)? {
         return refuse("active_plan_not_expected");
     }
-    let raw: String = db.query_row("SELECT plan_json FROM runtime_tasks WHERE task_id=?", [task], |r| r.get(0))?;
+    let raw: String = db.query_row(
+        "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
+        [task],
+        |r| r.get(0),
+    )?;
     if args["expected_plan"] != crate::digest(raw.as_bytes()) {
         return refuse("active_plan_changed");
     }
@@ -1081,7 +1422,17 @@ pub fn amend_active_tx(
         args["plan"].clone()
     };
     let carried = carry_outcomes(Some(&old), &proposal)?;
-    let mut next = super::sprint_planning::validate_plan(db, task, &carried, validate)?;
+    // Only a targeted amendment of an existing legacy plan may retain an
+    // undeclared relationship, and only while outcomes and checks are identical.
+    // Never invent an empty declaration for that unknown relationship.
+    let legacy_unchanged = args.get("changes").is_some()
+        && old.get("verification_requires_outcomes").is_none()
+        && carried.get("verification_requires_outcomes").is_none()
+        && old["outcomes"] == carried["outcomes"]
+        && old["verification"] == carried["verification"];
+    let mut next = super::sprint_planning::validate_plan(db, task, &carried, |plan| {
+        validate_inner(plan, legacy_unchanged)
+    })?;
     if next.get("typed_output_bindings").is_none() {
         if let Some(previous) = old.get("typed_output_bindings") {
             next["typed_output_bindings"] = previous.clone();
@@ -1092,7 +1443,15 @@ pub fn amend_active_tx(
     if old["verification"] != next["verification"] {
         return refuse("active_plan_verification_locked");
     }
+    // Existing declarations remain bound to the locked commands. A legacy plan
+    // may add its first declaration, but an amendment cannot erase or change it.
+    if let Some(previous) = old.get("verification_requires_outcomes") {
+        if next.get("verification_requires_outcomes") != Some(previous) {
+            return refuse("active_plan_verification_outcomes_locked");
+        }
+    }
     require_kept_outcomes(&old, &next)?;
+    require_verification_order(db, task, &old, &next)?;
     super::sprint_planning::require_read_only_plan(db, task, &next)?;
     let prior = plan_nodes(&old)?;
     let locked = locked_execution_nodes(db, task, revision)?;
@@ -1104,28 +1463,37 @@ pub fn amend_active_tx(
         next.get("typed_output_bindings").and_then(Value::as_array),
     ) {
         for binding in previous {
-            let Some(node) = binding["node"].as_str() else { continue };
-            if !locked.contains(node) { continue }
+            let Some(node) = binding["node"].as_str() else {
+                continue;
+            };
+            if !locked.contains(node) {
+                continue;
+            }
             let same = current.iter().any(|candidate| {
                 candidate["name"] == binding["name"]
                     && candidate["version"] == binding["version"]
                     && candidate["kind"] == binding["kind"]
                     && candidate["node"] == node
             });
-            if !same { return refuse("active_plan_node_already_claimed"); }
+            if !same {
+                return refuse("active_plan_node_already_claimed");
+            }
         }
     }
     let supplied = next["tasks"].as_array_mut().unwrap();
     restore_runtime_nodes(prior, supplied)?;
-    let cancelled: Vec<_> = prior.iter()
+    let cancelled: Vec<_> = prior
+        .iter()
         .filter(|n| !supplied.iter().any(|s| s["id"] == n["id"]))
         .filter_map(|n| n["id"].as_str())
         .collect();
-    let added: Vec<_> = supplied.iter()
+    let added: Vec<_> = supplied
+        .iter()
         .filter(|n| !prior.iter().any(|p| p["id"] == n["id"]))
         .filter_map(|n| n["id"].as_str())
         .collect();
-    let changed: Vec<_> = prior.iter()
+    let changed: Vec<_> = prior
+        .iter()
         .filter(|n| supplied.iter().any(|s| s["id"] == n["id"] && s != *n))
         .filter_map(|n| n["id"].as_str())
         .collect();
@@ -1137,11 +1505,16 @@ pub fn amend_active_tx(
     validate_amended_graph(db, task, revision, prior, supplied)?;
     let changes = json!({"added":added,"changed":changed,"cancelled":cancelled});
     for id in cancelled {
-        db.execute("DELETE FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?", (task, revision, id))?;
+        db.execute(
+            "DELETE FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?",
+            (task, revision, id),
+        )?;
     }
     let denials = super::steering::denials(db, task)?;
     for node in supplied.iter() {
-        if prior.contains(node) { continue; }
+        if prior.contains(node) {
+            continue;
+        }
         let id = node["id"].as_str().unwrap();
         let role = node["role"].as_str().unwrap();
         // An amendment cannot select or change a provider/model outside ordinary
@@ -1153,43 +1526,77 @@ pub fn amend_active_tx(
             return refuse("plan_requires_base_role");
         }
         validate_competency_decision(node)?;
-        let allowed_routing = previous.map(routing_fields).unwrap_or_else(|| json!({"model":"auto"}));
+        let allowed_routing = previous
+            .map(routing_fields)
+            .unwrap_or_else(|| json!({"model":"auto"}));
         if routing_fields(node) != allowed_routing {
             return refuse("active_plan_routing_locked");
         }
-        if !policy::plan_node_read_only(node) && node["scope"].as_array().unwrap().iter().any(|s| {
-            denials.iter().any(|p| policy::overlaps(s.as_str().unwrap(), p))
-        }) {
+        if !policy::plan_node_read_only(node)
+            && node["scope"].as_array().unwrap().iter().any(|s| {
+                denials
+                    .iter()
+                    .any(|p| policy::overlaps(s.as_str().unwrap(), p))
+            })
+        {
             return refuse("write_denied");
         }
         if previous.is_some() {
             db.execute(
                 "UPDATE runtime_nodes SET role=?,objective=?,dependencies_json=?,scope_json=?
                  WHERE task_id=? AND revision=? AND node_id=?",
-                (role, node["objective"].as_str(), node["dependencies"].to_string(),
-                 node["scope"].to_string(), task, revision, id),
+                (
+                    role,
+                    node["objective"].as_str(),
+                    node["dependencies"].to_string(),
+                    node["scope"].to_string(),
+                    task,
+                    revision,
+                    id,
+                ),
             )?;
         } else {
-            db.execute("INSERT INTO runtime_nodes VALUES (?,?,?,?,?,?,?,'execution','pending',NULL,NULL)",
-                (task, revision, id, role, node["objective"].as_str(),
-                 node["dependencies"].to_string(), node["scope"].to_string()))?;
+            db.execute(
+                "INSERT INTO runtime_nodes VALUES (?,?,?,?,?,?,?,'execution','pending',NULL,NULL)",
+                (
+                    task,
+                    revision,
+                    id,
+                    role,
+                    node["objective"].as_str(),
+                    node["dependencies"].to_string(),
+                    node["scope"].to_string(),
+                ),
+            )?;
         }
     }
     old["tasks"] = next["tasks"].take();
     old["outcomes"] = next["outcomes"].take();
+    if let Some(required) = next.get("verification_requires_outcomes") {
+        old["verification_requires_outcomes"] = required.clone();
+    }
     if let Some(bindings) = next.get("typed_output_bindings") {
         old["typed_output_bindings"] = bindings.clone();
     }
     let updated = old.to_string();
     let digest = crate::digest(updated.as_bytes());
     if updated != raw {
-        db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id=?", (&updated, task))?;
+        db.execute(
+            "UPDATE runtime_tasks SET plan_json=? WHERE task_id=?",
+            (&updated, task),
+        )?;
         let strategy = crate::strategy::select_plan(db, task, &old)?;
-        event_tx(db, task, "PLAN_AMENDED", json!({"revision":revision,"plan":old,
-            "source_request":args["source_request"],"plan_digest":digest,"nodes":changes,"strategy":strategy}))?;
+        let mut amendment = json!({"revision":revision,"plan":old,
+            "source_request":args["source_request"],"plan_digest":digest,"nodes":changes,"strategy":strategy});
+        if !legacy_unchanged || outcome_order_contract(db, task, revision)? != Some(false) {
+            amendment["outcome_order_contract"] = json!(1);
+        }
+        event_tx(db, task, "PLAN_AMENDED", amendment)?;
     }
     let warnings = policy::plan_scope_warnings(db, task, &old)?;
-    Ok(json!({"accepted":true,"revision":revision,"plan_digest":digest,"changed":updated!=raw,"nodes":changes,"scope_warnings":warnings}))
+    Ok(
+        json!({"accepted":true,"revision":revision,"plan_digest":digest,"changed":updated!=raw,"nodes":changes,"scope_warnings":warnings}),
+    )
 }
 
 fn normalized_consultation_text(value: &Value) -> String {
@@ -1203,18 +1610,28 @@ fn normalized_consultation_text(value: &Value) -> String {
 
 fn consultation_subject(db: &Connection, task: &str, proposal: &Value) -> CoreResult<Value> {
     let mut reports = std::collections::BTreeMap::new();
-    for id in proposal["report_ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-        let digest = db.query_row(
-            "SELECT e.digest FROM reports r JOIN editions e ON e.report_id=r.id
+    for id in proposal["report_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let digest = db
+            .query_row(
+                "SELECT e.digest FROM reports r JOIN editions e ON e.report_id=r.id
              WHERE r.task_id=? AND r.id=? AND r.kind='report' ORDER BY e.sequence DESC LIMIT 1",
-            (task, id), |row| row.get::<_, String>(0),
-        ).optional()?;
+                (task, id),
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
         if let Some(digest) = digest {
             reports.insert(id, digest);
         }
     }
-    Ok(json!({"question":normalized_consultation_text(&proposal["question"]),
-        "reason":normalized_consultation_text(&proposal["reason"]),"reports":reports}))
+    Ok(
+        json!({"question":normalized_consultation_text(&proposal["question"]),
+        "reason":normalized_consultation_text(&proposal["reason"]),"reports":reports}),
+    )
 }
 
 /// A replay of the original request key is answered before this validation.
@@ -1232,11 +1649,13 @@ pub(super) fn validate_consultation_request(
     let input: i64 = db.query_row(
         "SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=? AND type IN
           ('USER_STEERING','USER_ANSWER_RECEIVED','WORKER_USER_ANSWER_RECEIVED','TASK_REOPENED')",
-        [task], |row| row.get(0),
+        [task],
+        |row| row.get(0),
     )?;
     let source: i64 = db.query_row(
         "SELECT coalesce(max(revision),0) FROM source_revisions WHERE task_id=?",
-        [task], |row| row.get(0),
+        [task],
+        |row| row.get(0),
     )?;
     let identity = json!({"subject":subject,"owner_input":input,"source_revision":source});
     let mut stmt = db.prepare(
@@ -1248,7 +1667,9 @@ pub(super) fn validate_consultation_request(
     for raw in rows {
         let previous: Value = serde_json::from_str(&raw?)?;
         let old = &previous["consultation_identity"];
-        if old == &identity || (old.is_null() && consultation_subject(db, task, &previous["proposal"])? == subject) {
+        if old == &identity
+            || (old.is_null() && consultation_subject(db, task, &previous["proposal"])? == subject)
+        {
             return refuse("consultation_request_already_recorded");
         }
     }
@@ -1258,7 +1679,12 @@ pub(super) fn validate_consultation_request(
     Ok(identity)
 }
 
-pub(super) fn consultation_consumed(db: &Connection, task: &str, id: i64, revision: i64) -> CoreResult<bool> {
+pub(super) fn consultation_consumed(
+    db: &Connection,
+    task: &str,
+    id: i64,
+    revision: i64,
+) -> CoreResult<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='CONSULTATION_REQUIRED'
          AND id>? AND (? IN (json_extract(payload_json,'$.request_event'),
@@ -1269,7 +1695,11 @@ pub(super) fn consultation_consumed(db: &Connection, task: &str, id: i64, revisi
     )?)
 }
 
-fn explicit_consultation(db: &Connection, task: &str, revision: i64) -> CoreResult<Option<(i64, Value)>> {
+fn explicit_consultation(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+) -> CoreResult<Option<(i64, Value)>> {
     let request = db.query_row(
         "SELECT id,payload_json FROM runtime_events WHERE task_id=? AND type='REPLAN_REQUEST_ACCEPTED'
          AND json_extract(payload_json,'$.revision')=?
@@ -1278,7 +1708,9 @@ fn explicit_consultation(db: &Connection, task: &str, revision: i64) -> CoreResu
          ORDER BY id DESC LIMIT 1",
         (task, revision), |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
     ).optional()?;
-    let Some((id, raw)) = request else { return Ok(None); };
+    let Some((id, raw)) = request else {
+        return Ok(None);
+    };
     let event: Value = serde_json::from_str(&raw)?;
     if consultation_consumed(db, task, id, revision)? {
         return Ok(None);
@@ -1287,7 +1719,11 @@ fn explicit_consultation(db: &Connection, task: &str, revision: i64) -> CoreResu
 }
 
 /// A previous completed consultation with an exact, published result and digest.
-pub(crate) fn previous_consultation(db: &Connection, task: &str, through_revision: i64) -> CoreResult<Option<Value>> {
+pub(crate) fn previous_consultation(
+    db: &Connection,
+    task: &str,
+    through_revision: i64,
+) -> CoreResult<Option<Value>> {
     Ok(db.query_row(
         "SELECT r.id,e.digest,e.sequence,n.revision
          FROM runtime_nodes n
@@ -1374,6 +1810,7 @@ pub fn accept_routed_tx(
         )?;
         if let Some(previous) = previous.and_then(|p| serde_json::from_str::<Value>(&p).ok()) {
             require_kept_outcomes(&previous, &canonical)?;
+            require_verification_order(db, task, &previous, &canonical)?;
         }
         let revision = revision + 1;
         let mut proposed = canonical["tasks"].as_array().unwrap().clone();
@@ -1384,59 +1821,63 @@ pub fn accept_routed_tx(
             (None, recovery) => (recovery, None),
         };
         if let Some((request_event, escalation)) = escalation.as_ref() {
-                let proposal = &escalation["proposal"];
-                let mut objective = format!(
-                    "Answer this independent consultation question: {}\nReason: {}",
-                    proposal["question"]
-                        .as_str()
-                        .or_else(|| proposal["reason"].as_str())
-                        .unwrap_or(""),
-                    proposal["reason"].as_str().unwrap_or("")
-                );
-                let mut reports = proposal["report_ids"]
+            let proposal = &escalation["proposal"];
+            let mut objective = format!(
+                "Answer this independent consultation question: {}\nReason: {}",
+                proposal["question"]
+                    .as_str()
+                    .or_else(|| proposal["reason"].as_str())
+                    .unwrap_or(""),
+                proposal["reason"].as_str().unwrap_or("")
+            );
+            let mut reports = proposal["report_ids"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if let Some((_, recovery)) = &additional_recovery {
+                objective.push_str("\nAutomatic recovery context: ");
+                objective.push_str(recovery["proposal"]["reason"].as_str().unwrap_or(""));
+                for report in recovery["proposal"]["report_ids"]
                     .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some((_, recovery)) = &additional_recovery {
-                    objective.push_str("\nAutomatic recovery context: ");
-                    objective.push_str(recovery["proposal"]["reason"].as_str().unwrap_or(""));
-                    for report in recovery["proposal"]["report_ids"].as_array().into_iter().flatten() {
-                        if !reports.contains(report) {
-                            reports.push(report.clone());
-                        }
+                    .into_iter()
+                    .flatten()
+                {
+                    if !reports.contains(report) {
+                        reports.push(report.clone());
                     }
                 }
-                let prior=db.prepare("SELECT json_extract(result_json,'$.report_ref') FROM runtime_nodes WHERE task_id=? AND revision=? AND result_json IS NOT NULL ORDER BY rowid")?
+            }
+            let prior=db.prepare("SELECT json_extract(result_json,'$.report_ref') FROM runtime_nodes WHERE task_id=? AND revision=? AND result_json IS NOT NULL ORDER BY rowid")?
                     .query_map((task,revision-1),|r|r.get::<_,Option<String>>(0))?.collect::<Result<Vec<_>,_>>()?;
-                for report in prior.into_iter().flatten() {
-                    if !reports.contains(&json!(report)) {
-                        reports.push(json!(report));
-                    }
+            for report in prior.into_iter().flatten() {
+                if !reports.contains(&json!(report)) {
+                    reports.push(json!(report));
                 }
-                let previous = previous_consultation(db, task, revision - 1)?;
-                let mut packet = previous.into_iter().collect::<Vec<_>>();
-                for report in reports {
-                    if packet.iter().any(|entry| entry["report_id"] == report) {
-                        continue;
-                    }
-                    let metadata:Option<(String,i64)>=db.query_row("SELECT digest,sequence FROM editions e JOIN reports r ON r.id=e.report_id WHERE r.task_id=? AND r.id=? AND r.kind='report' ORDER BY sequence DESC LIMIT 1",
+            }
+            let previous = previous_consultation(db, task, revision - 1)?;
+            let mut packet = previous.into_iter().collect::<Vec<_>>();
+            for report in reports {
+                if packet.iter().any(|entry| entry["report_id"] == report) {
+                    continue;
+                }
+                let metadata:Option<(String,i64)>=db.query_row("SELECT digest,sequence FROM editions e JOIN reports r ON r.id=e.report_id WHERE r.task_id=? AND r.id=? AND r.kind='report' ORDER BY sequence DESC LIMIT 1",
                         (task,report.as_str()),|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-                    packet.push(if let Some((sha,sequence))=metadata { json!({"report_id":report,"sha256":sha,"artifact_revision":sequence,"availability":"recorded"}) }
+                packet.push(if let Some((sha,sequence))=metadata { json!({"report_id":report,"sha256":sha,"artifact_revision":sequence,"availability":"recorded"}) }
                         else { json!({"report_id":report,"availability":"unavailable"}) });
-                }
-                for n in &mut proposed {
-                    n["dependencies"]
-                        .as_array_mut()
-                        .unwrap()
-                        .insert(0, json!(CONSULTATION));
-                }
-                proposed.insert(0,json!({"id":CONSULTATION,"role":"worker-senior-consultant","objective":objective,"scope":["."],"dependencies":[]}));
-                let mut receipt = json!({"role":"worker-senior-consultant","source_revision":revision-1,
+            }
+            for n in &mut proposed {
+                n["dependencies"]
+                    .as_array_mut()
+                    .unwrap()
+                    .insert(0, json!(CONSULTATION));
+            }
+            proposed.insert(0,json!({"id":CONSULTATION,"role":"worker-senior-consultant","objective":objective,"scope":["."],"dependencies":[]}));
+            let mut receipt = json!({"role":"worker-senior-consultant","source_revision":revision-1,
                     "revision":revision,"node":CONSULTATION,"request_event":request_event,"dependency_reports":packet});
-                if let Some((recovery_event, _)) = &additional_recovery {
-                    receipt["recovery_request_event"] = json!(recovery_event);
-                }
-                event_tx(db, task, "CONSULTATION_REQUIRED", receipt)?;
+            if let Some((recovery_event, _)) = &additional_recovery {
+                receipt["recovery_request_event"] = json!(recovery_event);
+            }
+            event_tx(db, task, "CONSULTATION_REQUIRED", receipt)?;
         }
         // The stored plan and PLAN_ACCEPTED carry exactly the nodes and edges that
         // were inserted, including a runtime-added `_consultation` node.
@@ -1448,8 +1889,11 @@ pub fn accept_routed_tx(
         // lineage across revisions and grants further fix rounds only while the
         // findings strictly shrink (`review::advance_tx`), so a continuation's new
         // plan never starts a fresh budget.
-        db.execute("UPDATE pending_questions SET status='superseded',answered_at=?
-            WHERE task_id=? AND dedup_key LIKE 'obstacle:%' AND status='open'", (crate::now(), task))?;
+        db.execute(
+            "UPDATE pending_questions SET status='superseded',answered_at=?
+            WHERE task_id=? AND dedup_key LIKE 'obstacle:%' AND status='open'",
+            (crate::now(), task),
+        )?;
         db.execute("UPDATE runtime_tasks SET revision=?,plan_json=?,synthesis=NULL,review_cycle=0 WHERE task_id=?",
             (revision,stored.to_string(),task))?;
         for n in &proposed {
@@ -1471,10 +1915,12 @@ pub fn accept_routed_tx(
             strategy["consultation"] = json!("scheduled");
         }
         let warnings = policy::plan_scope_warnings(db, task, &stored)?;
-        let mut accepted = json!({"revision":revision,"plan":stored,"strategy":strategy});
-        if crate::deliverables::runtime_contract(db, task)?
-            .is_some_and(|contract| contract["consumes"].as_array().is_some_and(|v| !v.is_empty()))
-        {
+        let mut accepted = json!({"revision":revision,"plan":stored,"strategy":strategy,"outcome_order_contract":1});
+        if crate::deliverables::runtime_contract(db, task)?.is_some_and(|contract| {
+            contract["consumes"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+        }) {
             accepted["sprint_consumer_channel"] = json!(actor);
         }
         if !warnings.is_empty() {
@@ -1482,7 +1928,12 @@ pub fn accept_routed_tx(
         }
         event_tx(db, task, "PLAN_ACCEPTED", accepted)?;
         if !kept_verification.is_empty() {
-            event_tx(db, task, VERIFICATION_KEPT, json!({"revision":revision,"kept":kept_verification}))?;
+            event_tx(
+                db,
+                task,
+                VERIFICATION_KEPT,
+                json!({"revision":revision,"kept":kept_verification}),
+            )?;
         }
         domain::state_tx(db, task, TaskState::PlanReady, None)?;
         let mut reply = json!({"revision":revision,"state":"PLAN_READY","model_hints":model_hints});

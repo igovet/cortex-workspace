@@ -43,9 +43,9 @@ pub const WEBKIT_HOST: &str =
     include_str!("../../../../packages/workspace-ui/test/rendered/webkit-host.c");
 /// Where the image keeps the pieces it compiled at build time.
 pub const PREBUILT: &str = "/opt/cortex-render";
-pub const AUDIT: &str = include_str!("audit.js");
+pub const AUDIT: &str = concat!(include_str!("type-metrics.js"), include_str!("audit.js"));
 pub const POPOVERS: &str = include_str!("popovers.js");
-pub const ENGINE: &str = include_str!("engine.js");
+pub const ENGINE: &str = concat!(include_str!("type-metrics.js"), include_str!("engine.js"));
 
 pub fn run(command: &str, raw: &[String]) -> Res<i32> {
     let cli = Cli::parse(raw)?;
@@ -143,7 +143,14 @@ mod baseline_flag_tests {
             peer_timing_requested(&Cli::parse(&args).unwrap())
         };
         assert!(!check(&["--only", "baseline", "--baseline", "yes"]).unwrap());
-        let focused = ["--only", "baseline", "--baseline", "yes", "--peer-timing", "yes"];
+        let focused = [
+            "--only",
+            "baseline",
+            "--baseline",
+            "yes",
+            "--peer-timing",
+            "yes",
+        ];
         assert!(check(&focused).unwrap());
         assert!(check(&["--only", "baseline", "--peer-timing", "yes"]).is_err());
         let mut lifecycle = focused;
@@ -163,14 +170,24 @@ mod baseline_flag_tests {
         assert!(check(&["--only", "baseline", "--baseline", "yes"]).unwrap());
         assert!(check(&["--only", "lifecycle", "--baseline", "yes"]).unwrap());
         assert!(check(&["--baseline", "yes"]).is_err());
-        assert!(check(&["--only", "baseline", "--baseline", "yes", "--display", "wayland"]).is_err());
+        assert!(check(&[
+            "--only",
+            "baseline",
+            "--baseline",
+            "yes",
+            "--display",
+            "wayland"
+        ])
+        .is_err());
     }
 }
 
 fn peer_timing_requested(cli: &Cli) -> Res<bool> {
     if let Some(arm) = cli.flag("history-delivery") {
-        require(matches!(arm, "pull" | "push") && cli.flag("peer-timing") == Some("yes"),
-                "--history-delivery pull|push requires --peer-timing yes")?;
+        require(
+            matches!(arm, "pull" | "push") && cli.flag("peer-timing") == Some("yes"),
+            "--history-delivery pull|push requires --peer-timing yes",
+        )?;
     }
     let Some(mode) = cli.flag("peer-timing") else {
         return Ok(false);
@@ -234,7 +251,10 @@ fn host(cli: &Cli) -> Res<i32> {
         baseline::compile_peer_hook(&tmp.0, uid, gid)?;
         argv.push("--pull=never".into());
     }
-    if cli.flag("only") == Some("baseline") {
+    if matches!(
+        cli.flag("only"),
+        Some("baseline" | "typography" | "conversation-workers")
+    ) {
         let mask = tmp.0.join("empty");
         std::fs::create_dir(&mask).map_err(|e| e.to_string())?;
         // The fixture needs checkout assets, not either channel's live stores.

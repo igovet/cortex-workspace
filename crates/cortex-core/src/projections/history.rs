@@ -3,9 +3,10 @@ use super::{field, row, ver};
 use crate::{error::refuse, CoreError, CoreResult};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use workspace_protocol::{
-    core::Page,
-    read::{HistoryRow, ReadPage},
+    core::{Page, Version},
+    read::{HistoryRow, ReadPage, WorkerDispatch, WorkerDispatchRoute},
 };
 
 fn hidden(title: &str) -> bool {
@@ -130,8 +131,11 @@ fn detail(update: &Value) -> Value {
     if let (Some(server), Some(status @ ("failed" | "needs-auth"))) =
         (field(mcp, "server"), field(mcp, "status"))
     {
-        if !server.is_empty() && server.len() <= 128
-            && server.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        if !server.is_empty()
+            && server.len() <= 128
+            && server
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
         {
             d["mcpServerStatus"] = json!({"server":server,"status":status});
         }
@@ -140,8 +144,10 @@ fn detail(update: &Value) -> Value {
         field(&update["commandOutputRef"], "attemptId"),
         field(&update["commandOutputRef"], "toolCallRef"),
     ) {
-        if matches!(title, "mcp__cortex__command_run" | "mcp__cortex__outside_command")
-            && d["callId"] == format!("cortex-broker:{attempt}:{reference}")
+        if matches!(
+            title,
+            "mcp__cortex__command_run" | "mcp__cortex__outside_command"
+        ) && d["callId"] == format!("cortex-broker:{attempt}:{reference}")
         {
             d["commandOutputRef"] = json!({"attemptId":attempt,"toolCallRef":reference});
         }
@@ -202,6 +208,27 @@ fn detail(update: &Value) -> Value {
         d["failure"] = json!(s.chars().take(1000).collect::<String>());
     }
     if operation == "read_batch" {
+        if let Some(items) = update["batchResults"].as_array().filter(|a| a.len() <= 8) {
+            let members: Vec<_> = items
+                .iter()
+                .filter_map(|item| {
+                    let id = field(item, "id")?;
+                    let tool = field(item, "tool")?;
+                    let status = field(item, "status")?;
+                    if id.len() > 128
+                        || tool.len() > 128
+                        || !matches!(
+                            status,
+                            "ok" | "paged" | "deferred" | "image_deferred" | "error" | "not_run"
+                        )
+                    {
+                        return None;
+                    }
+                    Some(json!({"id":id,"tool":tool,"status":status}))
+                })
+                .collect();
+            d["batchResults"] = json!(members);
+        }
         if let Some(s) = field(update, "batchNotice").filter(|s| !s.trim().is_empty()) {
             d["batchNotice"] = json!(s.chars().take(300).collect::<String>());
         }
@@ -261,13 +288,21 @@ fn detail(update: &Value) -> Value {
         && (matches!(kind, "read" | "edit")
             || matches!(
                 operation.as_str(),
-                "project_read" | "project_edit" | "project_write" | "project_delete" | "project_mkdir" | "outside_write" | "project_skill_link"
+                "project_read"
+                    | "project_edit"
+                    | "project_write"
+                    | "project_delete"
+                    | "project_mkdir"
+                    | "outside_write"
+                    | "project_skill_link"
             ));
     if !file_call {
         if raw.as_object().is_some_and(|m| !m.is_empty()) {
             d["input"] = json!(serde_json::to_string_pretty(&raw).unwrap_or_default());
         }
-        if let Some(text) = retained_command_text(update).filter(|_| d.get("commandOutputRef").is_none()) {
+        if let Some(text) =
+            retained_command_text(update).filter(|_| d.get("commandOutputRef").is_none())
+        {
             d["output"] = json!(text);
         }
     }
@@ -468,6 +503,15 @@ pub fn tool_step_from(
 /// adjacent chunks back into one message, so without it the last sentence of one
 /// message (say the coordinator's) ran straight into the next (a worker's).
 const PARAGRAPH: &str = "\n\n";
+/// A Workspace message may carry its exact runtime prompt identity after the attempt identity.
+pub const WORKSPACE_REPLY_PREFIX: &str = "!workspace-turn:";
+fn workspace_reply_turn(value: &str) -> Option<&str> {
+    let turn = value
+        .strip_prefix(WORKSPACE_REPLY_PREFIX)?
+        .split_once(':')?
+        .0;
+    (turn.len() == 24 && turn.bytes().all(|b| b.is_ascii_hexdigit())).then_some(turn)
+}
 /// Whether this agent chunk begins a different message than the agent chunk
 /// right before it: both carry an identity and the identities differ. A chunk
 /// after a user message, or one with no recorded identity, is left as written.
@@ -569,14 +613,297 @@ pub fn is_legacy_language_notice(kind: &str, text: Option<&str>) -> bool {
                 | "\n[Part of the message was withheld because it was written in a different language.]\n"))
 }
 
+struct LegacyQuestionNarration<'db> {
+    last: Option<(String, bool)>,
+    context_last: Option<(String, Option<i64>)>,
+    context_supported: Option<bool>,
+    has_questions: Option<bool>,
+    chunks: Option<rusqlite::Statement<'db>>,
+}
+
+impl<'db> LegacyQuestionNarration<'db> {
+    fn new(db: &'db Connection) -> CoreResult<Self> {
+        // A retained store can be opened read-only before its additive indexes
+        // are installed. Leave its transcript visible instead of scanning it.
+        let (indexed, events_indexed): (bool, bool) = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='host_transcript_by_message' AND tbl_name='host_transcript' AND type='index'),
+                    EXISTS(SELECT 1 FROM sqlite_schema WHERE name='runtime_events_type' AND type='index')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let chunks = indexed
+            .then(|| {
+                db.prepare(
+                    "SELECT seq,substr(text,1,257),created_at FROM host_transcript
+                 INDEXED BY host_transcript_by_message
+                 WHERE session_id=? AND kind='agent_message' AND message_id=? LIMIT 129",
+                )
+            })
+            .transpose()?;
+        Ok(Self {
+            last: None,
+            context_last: None,
+            context_supported: None,
+            has_questions: if events_indexed { None } else { Some(false) },
+            chunks,
+        })
+    }
+
+    // Resolve only a whole, bounded message on the exact recorded coordinator channel. A question opening and
+    // its next settled turn must bracket every chunk; ambiguous openings and messages cut by an answer stay unlinked.
+    fn context(
+        &mut self,
+        db: &Connection,
+        session: &str,
+        runtime: &str,
+        source: &Source,
+    ) -> CoreResult<Option<Version>> {
+        let (_, kind, _, _, _, message) = source;
+        let Some((id, (attempt, _))) = message
+            .as_deref()
+            .filter(|_| kind == "agent_message")
+            .and_then(|id| id.split_once(':').map(|parts| (id, parts)))
+        else {
+            return Ok(None);
+        };
+        if let Some((previous, sequence)) = &self.context_last {
+            if previous == id {
+                return sequence.map(ver).transpose();
+            }
+        }
+        if self.chunks.is_none() {
+            return Ok(None);
+        }
+        let has_questions = if let Some(value) = self.has_questions {
+            value
+        } else {
+            let value = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_events INDEXED BY runtime_events_type
+                WHERE type='USER_QUESTION_REQUESTED' AND task_id=?)",
+                [runtime],
+                |r| r.get(0),
+            )?;
+            self.has_questions = Some(value);
+            value
+        };
+        if !has_questions {
+            return Ok(None);
+        }
+        let supported = if let Some(value) = self.context_supported {
+            value
+        } else {
+            let value = db.query_row(
+                "SELECT count(*)=2 FROM sqlite_schema WHERE type='index' AND name IN
+                ('runtime_events_settled_channel_time','runtime_requests_by_operation')",
+                [],
+                |r| r.get(0),
+            )?;
+            self.context_supported = Some(value);
+            value
+        };
+        if !supported {
+            return Ok(None);
+        }
+        // The lookup uses the message index and reads only this exact message, regardless of chunk count. Min/max
+        // timestamps conservatively bracket every chunk even when an adapter's timestamps are not monotonic.
+        let bounds: (Option<i64>, Option<String>, Option<String>) = db.query_row(
+            "SELECT min(seq), min(created_at), max(created_at) FROM host_transcript INDEXED BY host_transcript_by_message
+             WHERE session_id=? AND kind='agent_message' AND message_id=?", (session, id),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let sequence = if let (Some(first_seq), Some(first_at), Some(last_at)) = bounds {
+            let mut query = db.prepare("SELECT DISTINCT json_extract(q.payload_json,'$.workspace_conversation_anchor.sequence')
+                FROM delegation_provisioning p JOIN runtime_events q ON q.task_id=p.task_id
+                WHERE p.task_id=?1 AND p.attempt_id=?2 AND q.type='USER_QUESTION_REQUESTED'
+                  AND (json_extract(q.payload_json,'$.channel_id')=p.channel_id OR EXISTS (
+                       SELECT 1 FROM runtime_requests rr WHERE rr.task_id=p.task_id AND rr.actor=p.channel_id
+                         AND rr.operation='user_question_request' AND json_valid(rr.result_json)
+                         AND json_extract(rr.result_json,'$.question_id')=json_extract(q.payload_json,'$.question_id')))
+                  AND json_extract(q.payload_json,'$.workspace_conversation_anchor.session')=?3
+                  AND json_extract(q.payload_json,'$.workspace_conversation_anchor.sequence')<?4
+                  AND q.created_at<=?5
+                  AND (SELECT CASE WHEN json_extract(e.payload_json,'$.stop_reason')='end_turn' THEN e.created_at END
+                       FROM runtime_events e INDEXED BY runtime_events_settled_channel_time WHERE e.task_id=p.task_id AND e.type='NATIVE_TURN_SETTLED'
+                         AND json_extract(e.payload_json,'$.channel_id')=p.channel_id AND e.created_at>=q.created_at
+                       ORDER BY e.created_at LIMIT 1)>?6
+                  AND NOT EXISTS (SELECT 1 FROM pending_questions pq WHERE pq.task_id=q.task_id
+                       AND pq.id=json_extract(q.payload_json,'$.question_id') AND pq.answered_at IS NOT NULL AND pq.answered_at<=?6)
+                  AND NOT EXISTS (SELECT 1 FROM json_each(q.payload_json,'$.questions') member
+                       JOIN pending_questions pq ON pq.id=json_extract(member.value,'$.question_id') AND pq.task_id=q.task_id
+                       WHERE pq.answered_at IS NOT NULL AND pq.answered_at<=?6)
+                  AND NOT EXISTS (SELECT 1 FROM runtime_events a WHERE a.task_id=p.task_id AND a.type='USER_ANSWER_RECEIVED'
+                       AND a.id>q.id AND a.created_at<=?6)
+                  AND NOT EXISTS (SELECT 1 FROM runtime_events later WHERE later.task_id=p.task_id
+                       AND later.type='USER_QUESTION_REQUESTED' AND later.id>q.id AND later.created_at<=?6)
+                LIMIT 2")?;
+            let matches = query
+                .query_map(
+                    (runtime, attempt, session, first_seq, &first_at, &last_at),
+                    |r| r.get::<_, i64>(0),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            if matches.len() == 1 {
+                Some(matches[0])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.context_last = Some((id.to_owned(), sequence));
+        sequence.map(ver).transpose()
+    }
+
+    fn hidden(
+        &mut self,
+        db: &'db Connection,
+        session: &str,
+        runtime: &str,
+        source: &Source,
+    ) -> CoreResult<bool> {
+        let Some(chunks) = &mut self.chunks else {
+            return Ok(false);
+        };
+        let (_, kind, _, _, _, message) = source;
+        let Some((id, (attempt, _))) = message
+            .as_deref()
+            .filter(|_| kind == "agent_message")
+            .and_then(|id| id.split_once(':').map(|parts| (id, parts)))
+        else {
+            return Ok(false);
+        };
+        if let Some((previous, hidden)) = &self.last {
+            if previous == id {
+                return Ok(*hidden);
+            }
+        }
+        let hidden = legacy_question_acknowledgement(db, chunks, session, runtime, id, attempt)?;
+        self.last = Some((id.to_owned(), hidden));
+        Ok(hidden)
+    }
+}
+
+fn legacy_question_acknowledgement(
+    db: &Connection,
+    chunks: &mut rusqlite::Statement<'_>,
+    session: &str,
+    runtime: &str,
+    id: &str,
+    attempt: &str,
+) -> CoreResult<bool> {
+    let mut rows = chunks
+        .query_map((session, id), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if rows.len() == 129 {
+        return Ok(false);
+    }
+    rows.sort_unstable_by_key(|row| row.0);
+    let Some((first_seq, _, first_at)) = rows.first() else {
+        return Ok(false);
+    };
+    let mut text = String::new();
+    for (offset, (seq, piece, _)) in rows.iter().enumerate() {
+        if *seq != first_seq + offset as i64 {
+            return Ok(false);
+        }
+        text.push_str(piece);
+        if !crate::question_narration::possible_acknowledgement(&text) {
+            return Ok(false);
+        }
+    }
+    if !crate::question_narration::is_acknowledgement(&text) {
+        return Ok(false);
+    }
+    let last_at = &rows.last().unwrap().2;
+    // Historical records have an exact channel and question anchor but no
+    // per-message turn generation. Require the previous question and next
+    // normal settlement to bracket the whole message on that same attempt.
+    Ok(db.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM delegation_provisioning p JOIN runtime_events q ON q.task_id=p.task_id
+           WHERE p.task_id=?1 AND p.attempt_id=?2 AND q.type='USER_QUESTION_REQUESTED'
+             AND json_extract(q.payload_json,'$.channel_id')=p.channel_id
+             AND json_extract(q.payload_json,'$.workspace_conversation_anchor.session')=?3
+             AND json_extract(q.payload_json,'$.workspace_conversation_anchor.sequence')<?4
+             AND q.created_at<=?5
+             AND (SELECT CASE WHEN json_extract(e.payload_json,'$.stop_reason')='end_turn'
+                              THEN e.created_at END
+                   FROM runtime_events e WHERE e.task_id=p.task_id
+                   AND e.type='NATIVE_TURN_SETTLED'
+                   AND json_extract(e.payload_json,'$.channel_id')=p.channel_id
+                   AND e.created_at>=q.created_at ORDER BY e.created_at LIMIT 1)>?6
+             AND NOT EXISTS (SELECT 1 FROM runtime_events a WHERE a.task_id=p.task_id
+                   AND a.type='USER_ANSWER_RECEIVED' AND a.id>q.id AND a.created_at<=?6
+                   AND json_extract(a.payload_json,'$.question_id')=json_extract(q.payload_json,'$.question_id'))
+         )",
+        (runtime, attempt, session, first_seq, first_at, last_at),
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
 /// The display row one source row reads as, or None for a row the conversation leaves out (a worker's narration or
 /// tool call, a hidden update). Every row reads the same whichever direction it is read in: what it merges (its
 /// call's earlier updates, the message before it) is looked up by its own position.
+const DISPATCH_ROUTE_SQL: &str = "SELECT e.payload_json FROM trusted_channels c INDEXED BY trusted_channels_by_worker_attempt
+        CROSS JOIN runtime_events e INDEXED BY runtime_events_configured_channel
+        WHERE c.task_id=?1 AND c.attempt_id=?2 AND c.assignment_id=?3 AND c.role='worker'
+          AND e.task_id=c.task_id AND e.type='NATIVE_SESSION_CONFIGURED' AND json_valid(e.payload_json) AND json_extract(e.payload_json,'$.channel_id')=c.channel_id
+        ORDER BY e.id DESC LIMIT 1";
+
+fn dispatch_route(
+    db: &Connection,
+    task: &str,
+    worker: &str,
+    attempt: &str,
+) -> CoreResult<Option<WorkerDispatchRoute>> {
+    // Inspection opens may predate these additive indexes. Do not scan an old store or substitute a planned route.
+    let indexed: bool = db.query_row(
+        "SELECT count(*)=2 FROM sqlite_schema WHERE type='index' AND name IN
+        ('trusted_channels_by_worker_attempt','runtime_events_configured_channel')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !indexed {
+        return Ok(None);
+    }
+    let raw: Option<String> = db
+        .query_row(DISPATCH_ROUTE_SQL, (task, attempt, worker), |r| r.get(0))
+        .optional()?;
+    let Some(value) = raw.map(|s| serde_json::from_str::<Value>(&s)).transpose()? else {
+        return Ok(None);
+    };
+    let (Some(engine), Some(model)) = (
+        value["engine"].as_str().filter(|s| !s.is_empty()),
+        value["model"].as_str().filter(|s| !s.is_empty()),
+    ) else {
+        return Ok(None);
+    };
+    let effort = ["thought_level", "effort", "reasoning_effort"]
+        .iter()
+        .find_map(|key| value["parameters"][key].as_str().filter(|s| !s.is_empty()))
+        .unwrap_or("");
+    Ok(Some(WorkerDispatchRoute {
+        engine: engine.into(),
+        model: model.into(),
+        effort: effort.into(),
+        model_label: value["model_label"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    }))
+}
+
 fn display_row(
     db: &Connection,
     session: &str,
     runtime: &str,
     source: &Source,
+    closed_replies: &mut HashMap<String, bool>,
 ) -> CoreResult<Option<HistoryRow>> {
     let (seq, kind, text, update, at, message) = source;
     // A worker's or reviewer's narration is not the task's conversation: it is read on that worker's own page. A row
@@ -587,16 +914,78 @@ fn display_row(
         return Ok(None);
     }
     // A worker's tool calls (call identity `{attempt}:{call}`) belong to its own page, like its narration.
-    if kind == "update" {
-        let call = update
+    let update_value = if kind == "update" {
+        update
             .as_deref()
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .and_then(|u| field(&u, "toolCallId").map(str::to_owned));
-        if from_worker(db, runtime, call.as_deref())? {
+    } else {
+        None
+    };
+    if let Some(update) = &update_value {
+        if from_worker(db, runtime, field(update, "toolCallId"))? {
             return Ok(None);
         }
     }
-    let (kind, text, status) = if kind == "update" {
+    let worker_dispatch = update_value
+        .as_ref()
+        .filter(|update| update["sessionUpdate"] == "workspace_worker_dispatch")
+        .and_then(|update| {
+            Some(WorkerDispatch {
+                worker_id: field(update, "workerId")?.to_owned(),
+                attempt_id: field(update, "attemptId")?.to_owned(),
+                route: None,
+            })
+        });
+    let worker_dispatch = if let Some(mut dispatch) = worker_dispatch {
+        dispatch.route = dispatch_route(db, runtime, &dispatch.worker_id, &dispatch.attempt_id)?;
+        Some(dispatch)
+    } else {
+        None
+    };
+    let verification_start = update_value
+        .as_ref()
+        .filter(|update| update["sessionUpdate"] == "workspace_verification_start")
+        .and_then(|update| field(update, "runId"))
+        .map(str::to_owned);
+    let closed = update_value
+        .as_ref()
+        .filter(|update| update["sessionUpdate"] == "workspace_reply_closed")
+        .and_then(|update| field(update, "replyTurn"));
+    let (reply_turn, reply_closed) = if let Some(turn) = closed {
+        (Some(turn.to_owned()), None)
+    } else if let Some(turn) = message
+        .as_deref()
+        .and_then(|id| id.split_once(':'))
+        .and_then(|(_, marker)| workspace_reply_turn(marker))
+    {
+        // A bookmark can reopen a historical page without the closing row.
+        // Seek that exact marker once per turn through the retained call index.
+        let is_closed = if let Some(closed) = closed_replies.get(turn) {
+            *closed
+        } else {
+            let closed = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM host_updates WHERE session_id=?1 AND json_valid(update_json)
+                AND json_extract(update_json,'$.toolCallId')=?2
+                AND json_extract(update_json,'$.sessionUpdate')='workspace_reply_closed')",
+                (session, format!("workspace-reply-closed:{turn}")),
+                |row| row.get::<_, bool>(0),
+            )?;
+            closed_replies.insert(turn.to_owned(), closed);
+            closed
+        };
+        (Some(turn.to_owned()), is_closed.then_some(true))
+    } else {
+        (None, None)
+    };
+    let (kind, text, status) = if closed.is_some() {
+        (
+            "system".into(),
+            Some("Display update: Reply closed".into()),
+            None,
+        )
+    } else if worker_dispatch.is_some() || verification_start.is_some() {
+        ("system".into(), None, None)
+    } else if kind == "update" {
         let Some((kind, text, status)) =
             display(db, session, *seq, update.as_deref().unwrap_or(""))?
         else {
@@ -642,9 +1031,14 @@ fn display_row(
         tool_status: status,
         recorded_at: at.clone(),
         availability: "available".into(),
+        worker_dispatch,
+        verification_start,
+        reply_turn,
+        reply_closed,
+        question_context_sequence: None,
         reason: None,
     };
-    if item.text.is_none() {
+    if item.text.is_none() && item.worker_dispatch.is_none() && item.verification_start.is_none() {
         item.availability = "unavailable".into();
         item.reason = Some("invalid_history_content".into());
     }
@@ -747,10 +1141,17 @@ pub(super) fn page(db: &Connection, project: &str, p: &Page) -> CoreResult<ReadP
     let mut items = Vec::new();
     let mut consumed = after;
     let mut bytes = 256;
+    let mut question_narration = LegacyQuestionNarration::new(db)?;
+    let mut closed_replies = HashMap::new();
     for source in rows.iter().take(p.limit as usize) {
-        if let Some(item) = display_row(db, session, &runtime, source)? {
-            if !fits(&mut items, &mut bytes, item)? {
-                break;
+        if !question_narration.hidden(db, session, &runtime, source)? {
+            if let Some(mut item) = display_row(db, session, &runtime, source, &mut closed_replies)?
+            {
+                item.question_context_sequence =
+                    question_narration.context(db, session, &runtime, source)?;
+                if !fits(&mut items, &mut bytes, item)? {
+                    break;
+                }
             }
         }
         consumed = source.0;
@@ -783,8 +1184,10 @@ pub(super) fn page(db: &Connection, project: &str, p: &Page) -> CoreResult<ReadP
 /// of the session, with the forward cursor (`tailCursor`) at the newest row, exactly as a complete forward read would
 /// end, so later rows are read forward as before. With a backward cursor (`prevCursor`, `np1.`): the `limit` source
 /// rows before the row it names. Rows are returned in source order and read exactly as a forward read returns them;
-/// `prevCursor` names the first row consumed while earlier rows remain. A cursor of another project, task, session or
-/// page size is `invalid_cursor`; one whose row is gone or was written again is `history_reset`.
+/// `prevCursor` names the first row consumed while earlier rows remain. A saved forward (`nt1.`) cursor also opens a
+/// bounded page ending at its position. Every nonempty source page names a forward cursor at its newest consumed row.
+/// A cursor of another project, task, session or page size is `invalid_cursor`. A position whose row is gone or
+/// was written again is `history_reset`.
 pub(super) fn earlier(
     db: &Connection,
     project: &str,
@@ -795,19 +1198,25 @@ pub(super) fn earlier(
     let maximum: i64 = db.query_row(MAXIMUM_SQL, [session, session], |r| r.get(0))?;
     let before = if let Some(c) = &p.cursor {
         let fields: Vec<_> = c.split('.').collect();
-        if fields.len() != 4 || fields[0] != "np1" || fields[1] != binding {
+        if fields.len() != 4 || !matches!(fields[0], "np1" | "nt1") || fields[1] != binding {
             return refuse("invalid_cursor");
         }
-        let before = fields[2]
+        let position = fields[2]
             .parse::<i64>()
             .map_err(|_| CoreError::Refused("invalid_cursor"))?;
-        if before.to_string() != fields[2] || before < 1 {
+        let forwards = fields[0] == "nt1";
+        let minimum = if forwards { -1 } else { 1 };
+        if position.to_string() != fields[2] || position < minimum {
             return refuse("invalid_cursor");
         }
-        if before > maximum || anchor(db, session, before)? != fields[3] {
+        if position > maximum || anchor(db, session, position)? != fields[3] {
             return refuse("history_reset");
         }
-        before
+        if forwards {
+            position + 1
+        } else {
+            position
+        }
     } else {
         maximum + 1
     };
@@ -822,14 +1231,23 @@ pub(super) fn earlier(
     )?;
     let mut items = Vec::new();
     let mut consumed = before;
+    let mut newest_consumed = None;
     let mut bytes = 256;
+    let mut question_narration = LegacyQuestionNarration::new(db)?;
+    let mut closed_replies = HashMap::new();
     for source in rows.iter().take(p.limit as usize) {
-        if let Some(item) = display_row(db, session, &runtime, source)? {
-            if !fits(&mut items, &mut bytes, item)? {
-                break;
+        if !question_narration.hidden(db, session, &runtime, source)? {
+            if let Some(mut item) = display_row(db, session, &runtime, source, &mut closed_replies)?
+            {
+                item.question_context_sequence =
+                    question_narration.context(db, session, &runtime, source)?;
+                if !fits(&mut items, &mut bytes, item)? {
+                    break;
+                }
             }
         }
         consumed = source.0;
+        newest_consumed.get_or_insert(consumed);
     }
     items.reverse();
     // `rows` holds the newest `limit + 1` rows before the position: a row it holds that was not consumed is an earlier one.
@@ -841,13 +1259,17 @@ pub(super) fn earlier(
     } else {
         None
     };
-    let tail_cursor = if p.cursor.is_none() {
-        Some(format!(
-            "nt1.{binding}.{maximum}.{}",
-            anchor(db, session, maximum)?
-        ))
+    let tail_position = if p.cursor.is_none() {
+        Some(maximum)
     } else {
-        None
+        newest_consumed
+    };
+    let tail_cursor = match tail_position {
+        Some(position) => Some(format!(
+            "nt1.{binding}.{position}.{}",
+            anchor(db, session, position)?
+        )),
+        None => None,
     };
     Ok(ReadPage {
         items,
@@ -887,7 +1309,9 @@ pub(super) fn heads(
     let mut heads = Vec::new();
     while let Some(row) = rows.next()? {
         let maximum: i64 = row.get(2)?;
-        let Some(position) = maximum.checked_add(1) else { continue };
+        let Some(position) = maximum.checked_add(1) else {
+            continue;
+        };
         heads.push(workspace_protocol::read::HistoryHead {
             task_id: row.get(0)?,
             execution_id: row.get(1)?,
@@ -935,6 +1359,210 @@ mod tests {
         .unwrap();
         db
     }
+
+    #[test]
+    fn history_hides_only_exact_question_narration_bracketed_by_the_same_turn() {
+        let db = fixture();
+        db.execute_batch(
+            "ALTER TABLE delegation_provisioning ADD COLUMN channel_id TEXT;
+             UPDATE delegation_provisioning SET channel_id='c' WHERE attempt_id='xa_c';
+             CREATE INDEX host_transcript_by_message ON host_transcript(session_id,kind,message_id);
+             CREATE TABLE runtime_events(id INTEGER PRIMARY KEY, task_id TEXT, type TEXT,
+                 payload_json TEXT, created_at TEXT);
+             CREATE TABLE runtime_requests(task_id TEXT, actor TEXT, operation TEXT, result_json TEXT);
+             CREATE TABLE pending_questions(task_id TEXT, id TEXT, answered_at TEXT);
+             CREATE INDEX runtime_events_type ON runtime_events(type,task_id,id);
+             CREATE INDEX runtime_events_settled_channel_time ON runtime_events(task_id,json_extract(payload_json,'$.channel_id'),created_at) WHERE type='NATIVE_TURN_SETTLED';
+             CREATE INDEX runtime_requests_by_operation ON runtime_requests(task_id,actor,operation);
+             INSERT INTO runtime_events VALUES
+               (1,'r','USER_QUESTION_REQUESTED',
+                json_object('channel_id','c','question_id','q',
+                 'workspace_conversation_anchor',json_object('session','s','sequence',0)),'02'),
+               (2,'r','NATIVE_TURN_SETTLED',json_object('channel_id','c','stop_reason','end_turn'),'07'),
+               (3,'r','USER_ANSWER_RECEIVED',json_object('question_id','q'),'08');",
+        )
+        .unwrap();
+        for (seq, text, id, at) in [
+            (
+                0,
+                "Я задал вам вопрос о том, как продолжать задачу.",
+                "before",
+                "01",
+            ),
+            (1, "Я задал вам вопрос о том, ", "ack", "03"),
+            (2, "как продолжать задачу.", "ack", "04"),
+            (
+                3,
+                "Я задал вам вопрос о том, как продолжать задачу.",
+                "mixed",
+                "05",
+            ),
+            (4, "\n\nТесты завершились.", "mixed", "06"),
+            (
+                5,
+                "Я задал вам вопрос о том, как продолжать задачу.",
+                "after",
+                "09",
+            ),
+        ] {
+            db.execute(
+                "INSERT INTO host_transcript VALUES ('s',?,'agent_message',?,?,?)",
+                (seq, text, format!("xa_c:{id}"), at),
+            )
+            .unwrap();
+        }
+        let page = page(
+            &db,
+            "p",
+            &Page {
+                target: "t".into(),
+                cursor: None,
+                limit: 20,
+            },
+        )
+        .unwrap();
+        let positions: Vec<_> = page.items.iter().map(|row| row.sequence.get()).collect();
+        assert_eq!(positions, [1, 4, 5, 6]);
+        // The substantive mixed message belongs to the exact bracketed coordinator turn; the earlier and later
+        // messages do not. This survives paging because it is derived from the complete stored message identity.
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|row| row.question_context_sequence.map(|v| v.get()))
+                .collect::<Vec<_>>(),
+            [None, Some(0), Some(0), None]
+        );
+        for seq in 10..160 {
+            db.execute("INSERT INTO host_transcript VALUES ('s',?,'agent_message','context','xa_c:long','05')", [seq]).unwrap();
+        }
+        let source = (
+            10,
+            "agent_message".to_owned(),
+            Some("context".to_owned()),
+            None,
+            "05".to_owned(),
+            Some("xa_c:long".to_owned()),
+        );
+        assert_eq!(
+            LegacyQuestionNarration::new(&db)
+                .unwrap()
+                .context(&db, "s", "r", &source)
+                .unwrap()
+                .map(|v| v.get()),
+            Some(0)
+        );
+        db.execute("UPDATE runtime_events SET payload_json=json_remove(payload_json,'$.channel_id') WHERE id=1", []).unwrap();
+        db.execute("INSERT INTO runtime_requests VALUES ('r','c','user_question_request',json_object('question_id','q'))", []).unwrap();
+        assert_eq!(
+            LegacyQuestionNarration::new(&db)
+                .unwrap()
+                .context(&db, "s", "r", &source)
+                .unwrap()
+                .map(|v| v.get()),
+            Some(0)
+        );
+        db.execute("INSERT INTO pending_questions VALUES ('r','q','04')", [])
+            .unwrap();
+        assert_eq!(
+            LegacyQuestionNarration::new(&db)
+                .unwrap()
+                .context(&db, "s", "r", &source)
+                .unwrap(),
+            None
+        );
+        db.execute("DELETE FROM pending_questions", []).unwrap();
+        db.execute("UPDATE runtime_events SET payload_json=json_set(payload_json,'$.questions',json_array(json_object('question_id','q'),json_object('question_id','q2'))) WHERE id=1", []).unwrap();
+        db.execute("INSERT INTO pending_questions VALUES ('r','q2','04')", [])
+            .unwrap();
+        assert_eq!(
+            LegacyQuestionNarration::new(&db)
+                .unwrap()
+                .context(&db, "s", "r", &source)
+                .unwrap(),
+            None
+        );
+        db.execute(
+            "UPDATE pending_questions SET answered_at='06' WHERE id='q2'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            LegacyQuestionNarration::new(&db)
+                .unwrap()
+                .context(&db, "s", "r", &source)
+                .unwrap()
+                .map(|v| v.get()),
+            Some(0)
+        );
+        db.execute("DELETE FROM pending_questions", []).unwrap();
+        db.execute("UPDATE runtime_events SET created_at='05' WHERE id=2", [])
+            .unwrap();
+        assert_eq!(
+            LegacyQuestionNarration::new(&db)
+                .unwrap()
+                .context(&db, "s", "r", &source)
+                .unwrap(),
+            None
+        );
+        db.execute(
+            "DELETE FROM host_transcript WHERE message_id='xa_c:long'",
+            [],
+        )
+        .unwrap();
+        db.execute("DROP INDEX host_transcript_by_message", [])
+            .unwrap();
+        let unindexed = earlier(
+            &db,
+            "p",
+            &Page {
+                target: "t".into(),
+                cursor: None,
+                limit: 20,
+            },
+        )
+        .unwrap();
+        assert_eq!(unindexed.items.len(), 6);
+    }
+
+    #[test]
+    fn a_workspace_reply_recovers_its_closed_boundary_outside_the_page() {
+        let db = fixture();
+        let turn = "aaaaaaaaaaaaaaaaaaaaaaaa";
+        db.execute(
+            "INSERT INTO host_transcript VALUES ('s',0,'agent_message','Hello','xa_c:!workspace-turn:aaaaaaaaaaaaaaaaaaaaaaaa:msg','now')",
+            [],
+        ).unwrap();
+        let read = || {
+            page(
+                &db,
+                "p",
+                &Page {
+                    target: "t".into(),
+                    cursor: None,
+                    limit: 1,
+                },
+            )
+            .unwrap()
+        };
+        let first = read();
+        assert_eq!(first.items[0].reply_turn.as_deref(), Some(turn));
+        assert_eq!(first.items[0].reply_closed, None);
+        db.execute(
+            "INSERT INTO host_updates VALUES ('s',1,?,'now')",
+            [
+                json!({"sessionUpdate":"workspace_reply_closed","replyTurn":turn,
+                "toolCallId":format!("workspace-reply-closed:{turn}")})
+                .to_string(),
+            ],
+        )
+        .unwrap();
+        let closed = read();
+        assert_eq!(closed.items.len(), 1);
+        assert_eq!(closed.items[0].reply_turn.as_deref(), Some(turn));
+        assert_eq!(closed.items[0].reply_closed, Some(true));
+        assert_eq!(closed.items[0].text.as_deref(), Some("Hello"));
+    }
+
     #[test]
     fn history_hides_retained_language_notices_without_changing_user_text() {
         let db = fixture();
@@ -949,29 +1577,63 @@ mod tests {
             db.execute(
                 "INSERT INTO host_transcript VALUES ('s',?,?,?,'xa_c:message','now')",
                 (seq, kind, text),
-            ).unwrap();
+            )
+            .unwrap();
         }
-        let result = page(&db, "p", &Page { target: "t".into(), cursor: None, limit: 20 }).unwrap();
-        assert_eq!(result.items.iter().map(|row| row.text.as_deref().unwrap()).collect::<Vec<_>>(),
-            vec!["Результат готов.", ru]);
+        let result = page(
+            &db,
+            "p",
+            &Page {
+                target: "t".into(),
+                cursor: None,
+                limit: 20,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            result
+                .items
+                .iter()
+                .map(|row| row.text.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["Результат готов.", ru]
+        );
     }
 
     #[test]
     fn command_output_ref_on_conversation_is_a_namespaced_receipt_only() {
         let db = fixture();
         let reference = json!({"attemptId":"xa_c","toolCallRef":"native-command:fixture"});
-        for (seq, call) in [(0, "cortex-broker:xa_c:native-command:fixture"), (1, "xa_c:native-command:fixture")] {
+        for (seq, call) in [
+            (0, "cortex-broker:xa_c:native-command:fixture"),
+            (1, "xa_c:native-command:fixture"),
+        ] {
             let update = json!({"sessionUpdate":"tool_call","toolCallId":call,
                 "title":"mcp__cortex__command_run","kind":"execute","status":"completed",
                 "commandOutputRef":reference,"large_output_id":"never-projected",
                 "rawOutput":"not a retained display field"});
-            db.execute("INSERT INTO host_updates VALUES ('s',?,?,'now')",
-                (seq, update.to_string())).unwrap();
+            db.execute(
+                "INSERT INTO host_updates VALUES ('s',?,?,'now')",
+                (seq, update.to_string()),
+            )
+            .unwrap();
         }
-        let request = Page { target: "t".into(), cursor: None, limit: 20 };
+        let request = Page {
+            target: "t".into(),
+            cursor: None,
+            limit: 20,
+        };
         let result = page(&db, "p", &request).unwrap();
-        let get = |n:usize| -> Value {
-            serde_json::from_str(result.items[n].text.as_deref().unwrap().strip_prefix("Workspace step: ").unwrap()).unwrap()
+        let get = |n: usize| -> Value {
+            serde_json::from_str(
+                result.items[n]
+                    .text
+                    .as_deref()
+                    .unwrap()
+                    .strip_prefix("Workspace step: ")
+                    .unwrap(),
+            )
+            .unwrap()
         };
         assert_eq!(get(0)["commandOutputRef"], reference);
         assert!(get(0).get("output").is_none());
@@ -1044,6 +1706,176 @@ mod tests {
         }
     }
 
+    #[test]
+    fn worker_dispatches_share_the_native_history_cursor_and_keep_attempt_identity() {
+        let db = retained(0);
+        db.execute_batch(crate::store::schema::READ_INDEXES)
+            .unwrap();
+        let plan = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {DISPATCH_ROUTE_SQL}"))
+            .unwrap()
+            .query_map(("r", "attempt-a", "worker-a"), |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("trusted_channels_by_worker_attempt")),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("runtime_events_configured_channel")),
+            "{plan:?}"
+        );
+        db.execute_batch("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at) VALUES
+          ('ca','hash','r','p','worker','worker-a','attempt-a',1,'now'),
+          ('cb','hash','r','p','worker','worker-b','attempt-b',1,'now'),
+          ('wrong','hash','r','p','worker','worker-a','attempt-b',1,'now');
+          INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at) VALUES
+          ('r','NATIVE_SESSION_CONFIGURED','runtime',json_object('channel_id','ca','engine','codex-acp','model','first','model_label','First','parameters',json_object('effort','low')),'now'),
+          ('r','NATIVE_SESSION_CONFIGURED','runtime',json_object('channel_id','cb','engine','claude-agent-acp','model','second','parameters',json_object('thought_level','high')),'now'),
+          ('r','NATIVE_SESSION_CONFIGURED','runtime',json_object('channel_id','wrong','engine','codex-acp','model','wrong','parameters',json_object('effort','max')),'now');").unwrap();
+        assert!(dispatch_route(&db, "r", "worker-a", "missing-attempt")
+            .unwrap()
+            .is_none());
+        db.execute_batch("DELETE FROM host_updates;
+          INSERT INTO acp_host_sessions VALUES ('s','/p','r','{\"name\":\"cortex-native\"}','{}','[]','now',NULL);
+          INSERT INTO host_transcript(session_id,seq,kind,text,message_id,created_at)
+          VALUES ('s',0,'user_message','Please proceed',NULL,'2026-12-03T08:13:59Z');").unwrap();
+        crate::workspace::record_worker_conversation_dispatch_tx(
+            &db,
+            "r",
+            "worker-a",
+            "attempt-a",
+            "2026-12-03T08:14:00Z",
+        )
+        .unwrap();
+        let first = page(
+            &db,
+            "p",
+            &Page {
+                target: "t".into(),
+                cursor: None,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        crate::workspace::record_worker_conversation_dispatch_tx(
+            &db,
+            "r",
+            "worker-b",
+            "attempt-b",
+            "2026-12-03T08:14:01Z",
+        )
+        .unwrap();
+        let tail = page(
+            &db,
+            "p",
+            &Page {
+                target: "t".into(),
+                cursor: first.tail_cursor,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        let latest = earlier(
+            &db,
+            "p",
+            &Page {
+                target: "t".into(),
+                cursor: None,
+                limit: 1,
+            },
+        )
+        .unwrap();
+        let previous = earlier(
+            &db,
+            "p",
+            &Page {
+                target: "t".into(),
+                cursor: latest.prev_cursor,
+                limit: 1,
+            },
+        )
+        .unwrap();
+        let a = serde_json::to_value(&first.items[1]).unwrap();
+        let b = serde_json::to_value(&tail.items[0]).unwrap();
+        assert_eq!(a, serde_json::to_value(&previous.items[0]).unwrap());
+        assert_eq!(b, serde_json::to_value(&latest.items[0]).unwrap());
+        assert_eq!(
+            a["workerDispatch"],
+            json!({"workerId":"worker-a","attemptId":"attempt-a","route":{"engine":"codex-acp","model":"first","effort":"low","modelLabel":"First"}})
+        );
+        assert_eq!(
+            b["workerDispatch"],
+            json!({"workerId":"worker-b","attemptId":"attempt-b","route":{"engine":"claude-agent-acp","model":"second","effort":"high"}})
+        );
+        assert_eq!(a["recordedAt"], "2026-12-03T08:14:00Z");
+        assert_eq!(b["recordedAt"], "2026-12-03T08:14:01Z");
+        assert_eq!(a["sequence"], "2");
+        assert_eq!(b["sequence"], "3");
+        assert!(a["text"].is_null());
+        assert_eq!(a["availability"], "available");
+        // A legacy inspection open does not install indexes or guess a route. The dispatch remains readable.
+        db.execute("DROP INDEX runtime_events_configured_channel", [])
+            .unwrap();
+        let legacy = page(
+            &db,
+            "p",
+            &Page {
+                target: "t".into(),
+                cursor: None,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        let old = serde_json::to_value(&legacy.items[1]).unwrap();
+        assert_eq!(
+            old["workerDispatch"],
+            json!({"workerId":"worker-a","attemptId":"attempt-a"})
+        );
+        db.execute_batch(crate::store::schema::READ_INDEXES)
+            .unwrap();
+        let run = "verification-native";
+        for index in 0..2 {
+            crate::lifecycle::event_tx(
+                &db, "r", "NATIVE_COMMAND_STARTED",
+                json!({"ref":format!("cmd-{index}"),"verificationRun":run,"verificationIndex":index}),
+            ).unwrap();
+        }
+        crate::lifecycle::event_tx(
+            &db,
+            "r",
+            "NATIVE_COMMAND_STARTED",
+            json!({"ref":"worker-command","verificationRun":"other","channel_id":"worker-channel"}),
+        )
+        .unwrap();
+        let next = page(
+            &db,
+            "p",
+            &Page {
+                target: "t".into(),
+                cursor: tail.tail_cursor,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(next.items.len(), 1);
+        assert_eq!(next.items[0].verification_start.as_deref(), Some(run));
+        assert!(next.items[0].text.is_none());
+        let recorded_at: String = db
+            .query_row(
+                "SELECT created_at FROM runtime_events
+            WHERE type='NATIVE_COMMAND_STARTED' AND json_extract(payload_json,'$.verificationRun')=?
+            ORDER BY id LIMIT 1",
+                [run],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(next.items[0].recorded_at, recorded_at);
+    }
+
     /// The store's own schema, with one session `s` of task `t` holding `calls` tool calls of
     /// three updates each, one call of 150 updates, and one malformed update.
     fn retained(calls: usize) -> Connection {
@@ -1093,31 +1925,67 @@ mod tests {
         )
         .unwrap();
         let read = || heads(&db, "p", "/fixture", &["t", "missing"]).unwrap();
-        let expected = page(&db, "p", &Page { target: "t".into(), cursor: None, limit: 20 }).unwrap();
-        assert_eq!(read(), [workspace_protocol::read::HistoryHead {
-            task_id: "t".into(), execution_id: "e".into(),
-            position: expected.high_watermark, questions_empty: true,
-        }]);
+        let expected = page(
+            &db,
+            "p",
+            &Page {
+                target: "t".into(),
+                cursor: None,
+                limit: 20,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read(),
+            [workspace_protocol::read::HistoryHead {
+                task_id: "t".into(),
+                execution_id: "e".into(),
+                position: expected.high_watermark,
+                questions_empty: true,
+            }]
+        );
         db.execute("INSERT INTO pending_questions(id,task_id,dedup_key,text,created_at) VALUES ('q','r','q','private','now')", []).unwrap();
         assert!(!read()[0].questions_empty);
         assert!(heads(&db, "other", "/fixture", &["t"]).unwrap().is_empty());
         assert!(heads(&db, "p", "/other", &["t"]).unwrap().is_empty());
         assert!(heads(&db, "p", "/fixture", &["t"; 65]).unwrap().is_empty());
 
-        let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {HEADS_SQL}")).unwrap();
-        let details = plan.query_map(("[\"t\"]", "p", "/fixture"), |row| row.get::<_, String>(3)).unwrap()
-            .collect::<Result<Vec<_>, _>>().unwrap();
+        let mut plan = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {HEADS_SQL}"))
+            .unwrap();
+        let details = plan
+            .query_map(("[\"t\"]", "p", "/fixture"), |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         for table in ["host_transcript", "host_updates", "q", "t", "e", "s"] {
-            assert!(details.iter().any(|detail| detail.starts_with(&format!("SEARCH {table} "))), "{table}: {details:?}");
+            assert!(
+                details
+                    .iter()
+                    .any(|detail| detail.starts_with(&format!("SEARCH {table} "))),
+                "{table}: {details:?}"
+            );
         }
-        assert!(details.iter().filter(|detail| detail.starts_with("SCAN ")).all(|detail| detail.starts_with("SCAN ids ")), "{details:?}");
+        assert!(
+            details
+                .iter()
+                .filter(|detail| detail.starts_with("SCAN "))
+                .all(|detail| detail.starts_with("SCAN ids ")),
+            "{details:?}"
+        );
         let (small, _) = steps(&db, read);
-        db.execute_batch("WITH RECURSIVE rows(seq) AS (
+        db.execute_batch(
+            "WITH RECURSIVE rows(seq) AS (
             SELECT 1000 UNION ALL SELECT seq+1 FROM rows WHERE seq<11000)
-            INSERT INTO host_updates SELECT 's',seq,'{}','now' FROM rows").unwrap();
+            INSERT INTO host_updates SELECT 's',seq,'{}','now' FROM rows",
+        )
+        .unwrap();
         let (large, heads) = steps(&db, read);
         assert_eq!(heads[0].position.get(), 11001);
-        assert!(large <= small + 30, "history growth increased seek cost: {small} → {large}");
+        assert!(
+            large <= small + 30,
+            "history growth increased seek cost: {small} → {large}"
+        );
     }
 
     /// Every tool row merges its call's earlier updates. Through the session index alone that
@@ -1409,13 +2277,19 @@ mod tests {
             "No plan was recorded (plan_invalid)."
         );
         assert_eq!(last("plan")["status"], "failed");
-        assert_eq!(last("draft")["failure"], "PRIVATE", "a refusal reason shows for every call");
+        assert_eq!(
+            last("draft")["failure"],
+            "PRIVATE",
+            "a refusal reason shows for every call"
+        );
     }
 
     /// The store's schema with an empty session `s` of task `t` (runtime task `r`), whose coordinator attempt is `xa_c`
     /// and whose worker attempt is `xa_w`.
     fn session() -> Connection {
         let db = retained(0);
+        db.execute_batch(crate::store::schema::READ_INDEXES)
+            .unwrap();
         db.execute_batch(
             "DELETE FROM host_updates;
              INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,owner_epoch,created_at,updated_at) VALUES
@@ -1630,6 +2504,7 @@ mod tests {
         say(&db, 160, "xa_c", 99, "coordinator");
         let (vm, (rows, _)) = steps(&db, || follow(&db, 100, Some(tail)).unwrap());
         assert_eq!(said(&rows), ["\n\ncoordinator"]);
+        eprintln!("forward_after_worker_rows vm_steps={vm}");
         // Only the one new row is read, never the 150 worker rows behind it again.
         assert!(vm < 2_000, "{vm}");
     }
@@ -1713,8 +2588,8 @@ mod tests {
             };
             page = back_page(db, limit, Some(cursor)).unwrap();
             assert!(
-                page.tail_cursor.is_none(),
-                "only the newest page names a forward cursor"
+                page.tail_cursor.is_some(),
+                "every consumed page names its own forward cursor"
             );
         }
     }
@@ -1806,9 +2681,24 @@ mod tests {
         );
     }
 
-    /// A backward cursor is bound like a forward one: another page size, session or project is `invalid_cursor`, a
-    /// forward cursor is not a backward one (nor the reverse), and rows gone or written again at its position are
-    /// `history_reset`.
+    #[test]
+    fn a_historical_page_cursor_restores_the_page_and_continues_forward() {
+        let db = session();
+        grow(&db, 0, 120);
+        let latest = back_page(&db, 10, None).unwrap();
+        let historical = back_page(&db, 10, latest.prev_cursor).unwrap();
+        let cursor = historical
+            .tail_cursor
+            .expect("historical page names its end");
+        let restored = back_page(&db, 10, Some(cursor.clone())).unwrap();
+        assert_eq!(ids(&restored.items), ids(&historical.items));
+        assert_eq!(restored.prev_cursor, historical.prev_cursor);
+        let (newer, _) = follow(&db, 10, Some(cursor)).unwrap();
+        assert_eq!(ids(&newer), ids(&latest.items));
+    }
+
+    /// Both cursor directions bind to the page size, task and session. A cursor
+    /// whose position was removed or rewritten reports `history_reset`.
     #[test]
     fn a_backward_cursor_is_bound_and_checked() {
         let db = session();
@@ -1829,7 +2719,8 @@ mod tests {
             "invalid_cursor"
         );
         let (_, tail) = follow(&db, 10, None).unwrap();
-        assert_eq!(code(&db, 10, &tail), "invalid_cursor");
+        assert_eq!(code(&db, 20, &tail), "invalid_cursor");
+        assert!(back_page(&db, 10, Some(tail)).is_ok());
         let forward = page(
             &db,
             "p",

@@ -143,7 +143,8 @@ pub async fn resolve_block(
     let mut effects = false;
     let outcome: Result<Value> = async {
         if merge["sourceRevision"].is_string()
-            && super::task_merge::observe(&path, &merge, git).await? != super::task_merge::Observed::Stopped
+            && super::task_merge::observe(&path, &merge, git).await?
+                != super::task_merge::Observed::Stopped
         {
             return Err(super::task_merge::unsafe_merge());
         }

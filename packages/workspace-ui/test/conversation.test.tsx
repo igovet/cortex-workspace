@@ -26,9 +26,9 @@ function world(task: Partial<Task>, decisions: Decision[] = []) {
   state.machines[0].connection = "connected";
   return state;
 }
-async function mount(state: ReturnType<typeof world>, draftNamespace?: string[]) {
+async function mount(state: ReturnType<typeof world>, draftNamespace?: string[], suffix = "") {
   const p = scriptedPort({ capabilities: { everything: true, operations: [] } });
-  history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/t`);
+  history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/t${suffix}`);
   const root = document.createElement("div"); document.body.append(root);
   dispose = render(() => <Workspace port={p.port} draftNamespace={draftNamespace} />, root);
   await settle(); p.emit(projection("1", state)); await settle();
@@ -37,6 +37,31 @@ async function mount(state: ReturnType<typeof world>, draftNamespace?: string[])
 const live = { status: "working", process: "live", executionId: "e" } as Partial<Task>;
 const typeMessage = (text: string) => { const el = $<HTMLTextAreaElement>('.dock [aria-label="Message"]')!; el.value = text; el.dispatchEvent(new Event("input", { bubbles: true })); return el; };
 const sent = (p: ReturnType<typeof scriptedPort>) => p.commands.map(c => c.payload as WorkspaceCommand).filter(c => c.type === "send_message") as Extract<WorkspaceCommand, { type: "send_message" }>[];
+
+it("with streaming off, shows recorded replies at closure while tools and questions remain live", async () => {
+  localStorage.setItem("cw.ws.streamingText", "false");
+  const state = world(live, [question()]);
+  const session = state.sessions[0];
+  session.timeline.unshift(
+    { id: "older", kind: "cortex", text: "Older recorded reply." },
+    { id: "active", kind: "cortex", text: "Fragment under construction", streaming: true },
+    { id: "tool", kind: "fold", text: "Read a file", steps: ["Read a file"] },
+  );
+  const port = await mount(state);
+  const feed = $(".timeline")!;
+  expect(feed.textContent).toContain("Older recorded reply.");
+  expect(feed.textContent).toContain("Read a file");
+  expect(feed.textContent).toContain("Which concurrency level?");
+  expect(feed.textContent).not.toContain("Fragment under construction");
+
+  const settled = structuredClone(state);
+  settled.sessions[0].timeline[1] = { id: "active", kind: "cortex", text: "The complete recorded reply." };
+  port.emit(projection("2", settled));
+  await settle();
+  expect(feed.textContent).toContain("The complete recorded reply.");
+  expect(feed.textContent).toContain("Which concurrency level?");
+  expect(feed.textContent).not.toContain("Fragment under construction");
+});
 
 it("persists a follow-up in the queue while a stop is still in flight", async () => {
   const p = await mount(world({ status: "stopping", process: "live", executionId: "e" }));
@@ -172,12 +197,49 @@ it("shows the actual integration action beside the composer for an Automatic dif
 it("folds the general composer while a question waits, and opening it says it is not an answer", async () => {
   await mount(world(live, [question()]));
   expect($('.dock [aria-label="Message"]')).toBeNull();
-  named("Send a separate message")!.click(); await settle();
+  named("Send a separate message to the coordinator")!.click(); await settle();
   expect($<HTMLTextAreaElement>('.dock [aria-label="Message"]')).not.toBeNull();
   expect($(".dock .mc-effect")?.textContent).toBe("To the coordinator, not an answer to the question.");
   // The answer has its own composer inside the question, with its own plane.
   expect($('.dc [aria-label="Your answer"]')).not.toBeNull();
   expect($('.dc [aria-label="Send answer"]')?.getAttribute("aria-disabled")).toBe("true");
+});
+
+it("keeps the question heading separate from its Markdown description on load and reload", async () => {
+  const state = world(live, [question({ text: "Which recording?", description: "Listen to both recordings.\n\n- Compare `intro.mp3`.\n- Open [the new version](/tmp/updated.mp3).\n\nSend one choice." })]);
+  for (let pass = 0; pass < 2; pass++) {
+    await mount(state);
+    expect($(".dc-q")?.textContent).toBe("Which recording?");
+    const detail = $(".dc-context")!;
+    expect(detail.querySelectorAll("li")).toHaveLength(2);
+    expect(detail.querySelector("code")?.textContent).toBe("intro.mp3");
+    expect(detail.textContent).toContain("Send one choice.");
+    expect(detail.compareDocumentPosition($(".dc-opts")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    detail.querySelector<HTMLAnchorElement>("a[href*='updated.mp3']")!.click(); await settle();
+    expect($(".ws-path-pop")?.textContent).toContain("/tmp/updated.mp3");
+    dispose?.(); dispose = undefined; document.body.innerHTML = "";
+  }
+});
+
+it("uses one task route button for all offered settings and keeps the message draft", async () => {
+  const state = world(live);
+  state.options = { models: [{ id: "m", label: "First model", engine: "codex" }, { id: "n", label: "Second model", engine: "codex" }], efforts: [{ id: "high", label: "High" }, { id: "low", label: "Low" }], modes: [{ id: "guarded", label: "Guarded" }], languages: [{ id: "ru", label: "Russian" }] };
+  state.tasks[0].settings = { model: "m", effort: "high", mode: "guarded", language: "auto" };
+  const p = await mount(state);
+  const field = typeMessage("Keep this message");
+  const control = $(".dock .c-route-combined > button")!;
+  expect(control.textContent).toBe("First model · High");
+  const menu = document.getElementById(control.getAttribute("popovertarget")!)!;
+  for (const [label, expected] of [["Second model", { model: "n" }], ["Low", { effort: "low" }], ["Guarded", { mode: "guarded" }], ["Russian", { language: "ru" }]] as const) {
+    control.click();
+    [...menu.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.startsWith(label))!.click();
+    await settle();
+    expect(p.commands.at(-1)?.payload).toMatchObject({ type: "set_task_settings", settings: expected });
+    p.receipt(); await settle();
+    expect(field.value).toBe("Keep this message");
+  }
+  named("Send message now")!.click(); await settle();
+  expect(sent(p)[0]?.text).toBe("Keep this message");
 });
 
 it("formats an ordinary question’s answer labels and details inline without selecting on link activation", async () => {
@@ -198,8 +260,10 @@ it("formats an ordinary question’s answer labels and details inline without se
   document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   radio.click();
   expect(radio.getAttribute("aria-checked")).toBe("true");
-  expect($(".dc-answer .mc-effect")?.textContent).toBe("Answer: Pick A");
+  expect($(".dc-selection [aria-live]")?.textContent).toBe("Answer: Pick A");
   expect($(".dc-answer .mc-effect strong")?.textContent).toBe("Pick");
+  $(".dc-clear-choice")?.click();
+  expect(radio.getAttribute("aria-checked")).toBe("false");
 });
 
 it("links a bare root-level file name in question text and option labels only when the checkout has it", async () => {
@@ -246,7 +310,7 @@ it("keeps Attach and Voice first and ends with one action button: Stop while the
   expect(last().getAttribute("aria-label")).toBe("Stop");
   expect(last().querySelector(".i-stop")).not.toBeNull();
   expect(last().getAttribute("aria-disabled")).toBeNull();
-  expect($(".dock .mc-effect")?.textContent).toMatch(/^Stop pauses the task/);
+  expect(last().getAttribute("aria-description")).toMatch(/^Stop pauses the task/);
   // The composer is one named group; its action button is the only Stop on the page, and there is no second one beside the plane.
   expect($('.dock [role="group"][aria-label="Task composer"]')).not.toBeNull();
   const field = typeMessage("Lock the row"); await settle();
@@ -265,7 +329,9 @@ it("keeps Attach and Voice first and ends with one action button: Stop while the
 it("reads progress in words with details one activation away, and names no product", async () => {
   await mount(world(live));
   expect($(".phases")).toBeNull();
-  expect(all('nav[aria-label="Task details"] a').map(a => a.textContent?.trim().split(/\s/)[0])).toEqual(["Work", "Changes", "Code", "Terminal"]);
+  expect($('.titlebar button[aria-label="Work panel"]')).toBeTruthy();
+  expect($(".titlebar .task-changes-toggle")).toBeTruthy();
+  expect($('.titlebar button[aria-label="Terminal"]')).toBeTruthy();
   expect(document.body.textContent).not.toMatch(/cortex/i);
 });
 
@@ -289,6 +355,18 @@ it("stops from the task menu with a draft in the field, and keeps the draft", as
   all<HTMLElement>('[role="menuitem"], .mi').find(e => e.textContent?.trim().startsWith("Stop"))!.click(); await settle();
   expect(p.commands.map(c => c.payload.type)).toContain("stop_task");
   expect($<HTMLTextAreaElement>('.dock [aria-label="Message"]')!.value).toBe("Half written");
+});
+
+it("keeps Stop in the empty composer when another task holds the files and no worker is running", async () => {
+  const p = await mount(world({ ...live, warnings: ["waiting_for_files"], filesWait: {
+    message: "Waiting for files", holder: { holderTaskId: "other", releaseTarget: "a.rs", paths: ["a.rs"] },
+  } }));
+  expect(action().getAttribute("aria-label")).toBe("Stop");
+  typeMessage("Continue later"); await settle();
+  expect(action().getAttribute("aria-label")).not.toBe("Stop");
+  typeMessage(""); await settle();
+  action().click(); await settle();
+  expect(p.commands.map(c => c.payload.type)).toEqual(["stop_task"]);
 });
 
 it("resumes a paused task from the empty composer, and sends and resumes once it has text", async () => {
@@ -351,4 +429,93 @@ it("restores the current result's saved text on first opening a stale review", a
   expect($<HTMLTextAreaElement>('.dock [aria-label="Message"]')?.value).toBe("Please continue");
   expect(localStorage.getItem(exact + ":previous")).toBeNull();
   expect(localStorage.getItem(other + ":previous")).toBe("Other result");
+});
+
+it("switches the work dock without replacing the conversation or submitting a draft", async () => {
+  const p = await mount(world(live));
+  const field = typeMessage("Keep this draft when I inspect the task.");
+  const panel = $<HTMLElement>(".work-dock")!;
+  const details = $<HTMLButtonElement>('.titlebar button[aria-label="Work panel"]')!;
+  expect(panel.hidden).toBe(true);
+  const taskPath = location.pathname;
+  details.click();
+  await settle();
+  expect(panel.hidden).toBe(false);
+  expect(location.pathname).toBe(taskPath);
+  expect(panel.querySelector('[aria-label="Work details"]')).not.toBeNull();
+  panel.querySelector<HTMLAnchorElement>('a[href$="/changes"]')!.click();
+  await settle();
+  expect(panel.querySelector('[aria-label="Changes"].task-panel')).not.toBeNull();
+  expect($(".dock textarea")).toBe(field);
+  expect(field.value).toBe("Keep this draft when I inspect the task.");
+  details.click();
+  await settle();
+  expect(panel.hidden).toBe(true);
+  expect(location.pathname).toBe(`${taskPath}/changes`);
+  expect($(".dock textarea")).toBe(field);
+  expect(field.value).toBe("Keep this draft when I inspect the task.");
+  details.click();
+  await settle();
+  expect(panel.hidden).toBe(false);
+  expect(panel.querySelector('[aria-label="Changes"].task-panel')).not.toBeNull();
+  expect(location.pathname).toBe(`${taskPath}/changes`);
+  expect($(".dock textarea")).toBe(field);
+  expect(field.value).toBe("Keep this draft when I inspect the task.");
+  expect(p.commands).toHaveLength(0);
+});
+
+it("opens the legacy Terminal route in the bottom terminal panel", async () => {
+  await mount(world(live), undefined, "/terminal");
+  expect($(".ws-app")?.getAttribute("data-terminal")).toBe("open");
+  expect($<HTMLElement>(".work-dock")?.hidden).toBe(true);
+  expect($(".task-conversation-column textarea")).not.toBeNull();
+  named("Terminal")!.click(); await settle();
+  expect($(".ws-app")?.getAttribute("data-terminal")).toBe("closed");
+});
+
+it("retains a batch's question context before choices and answers across refresh and later replies", async () => {
+  const questions = [1, 2, 3].map(n => question({ id: `batch-${n}`, batchId: "batch", text: n === 1 ? "Context for the choices.\n\nFirst question?" : `Question ${n}?` }));
+  const state = world(live, questions);
+  const port = await mount(state);
+  const context = () => [...document.querySelectorAll(".dc-q, .dc-context, .qa-context")].find(el => el.textContent?.includes("Context for the choices."));
+  expect(context()).toBeTruthy();
+  expect(context()!.compareDocumentPosition($("#decision-batch-1 .dc-opts")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  const settled = (count: number) => questions.map((d, i) => i < count ? { ...d, answer: { text: `Answer ${i + 1}`, at: 25 } } : d);
+  port.emit(projection("2", { ...state, sessions: [{ ...state.sessions[0], decisions: settled(1) }] })); await settle();
+  expect(context()).toBeUndefined();
+  expect($(".qa-q")?.textContent).toBe("First question?");
+  expect($(".qa-a")?.textContent).toBe("Answer 1");
+  $<HTMLButtonElement>(".qa-toggle")!.click(); await settle();
+  expect(context()?.textContent).toContain("Context for the choices.");
+  const finished = { ...state, sessions: [{ ...state.sessions[0], decisions: settled(3), timeline: [...state.sessions[0].timeline, { id: "next-turn", kind: "cortex" as const, text: "A later reply." }] }] };
+  port.emit(projection("3", finished)); await settle();
+  const later = [...document.querySelectorAll(".ai")].find(el => el.textContent?.includes("A later reply."))!;
+  if ($(".qa-toggle")!.getAttribute("aria-expanded") !== "true") { $<HTMLButtonElement>(".qa-toggle")!.click(); await settle(); }
+  expect(context()!.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  dispose?.(); dispose = undefined; document.body.innerHTML = "";
+  await mount(finished);
+  expect(context()).toBeUndefined();
+  $<HTMLButtonElement>(".qa-toggle")!.click(); await settle();
+  expect(context()).toBeTruthy();
+  const reloadedLater = [...document.querySelectorAll(".ai")].find(el => el.textContent?.includes("A later reply."))!;
+  expect(context()!.compareDocumentPosition(reloadedLater) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
+it("keeps a legacy question compact and its full context reachable from the keyboard", async () => {
+  const full = "Обе очереди выполняются. ".repeat(9) + "\n\nРаботе нужен только временный каталог. Как поступаем?";
+  const description = "Review the comparison in `notes/queue.md`.";
+  await mount(world(live, [question({ text: full, description, answer: { text: "Продолжить сейчас\n\nСохраните журнал.", at: 25 },
+    options: [{ label: "Продолжить сейчас", sub: "Проверить оба запуска." }] })]));
+  expect($(".qa-q")?.textContent).toBe("Как поступаем?");
+  expect($(".qa-a")?.textContent).toContain("Сохраните журнал.");
+  const toggle = $<HTMLButtonElement>(".qa-toggle")!;
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  toggle.click(); await settle();
+  const context = document.getElementById(toggle.getAttribute("aria-controls")!)!;
+  expect(context.textContent).toContain("Обе очереди выполняются.");
+  expect(context.textContent).toContain("notes/queue.md");
+  expect(context.textContent).toContain("Проверить оба запуска.");
+  toggle.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await settle();
+  expect(context.hidden).toBe(true);
+  expect(document.activeElement).toBe(toggle);
 });

@@ -209,16 +209,28 @@ fn retire_intermediates(out: &Path) -> Res<()> {
     let mut protect = Protect::default();
     containers(&mut protect)?;
     let parent = out.canonicalize().map_err(|e| e.to_string())?;
-    if protect.mounts.iter().any(|m| m.starts_with(&parent) || parent.starts_with(m)) {
+    if protect
+        .mounts
+        .iter()
+        .any(|m| m.starts_with(&parent) || parent.starts_with(m))
+    {
         return Err("container still references build".into());
     }
     // mountinfo escapes whitespace and backslashes as octal sequences.
-    let escaped = parent.to_str().ok_or("non-UTF8 build path")?
-        .replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011").replace('\n', "\\012");
+    let escaped = parent
+        .to_str()
+        .ok_or("non-UTF8 build path")?
+        .replace('\\', "\\134")
+        .replace(' ', "\\040")
+        .replace('\t', "\\011")
+        .replace('\n', "\\012");
     let mounts = fs::read_to_string("/proc/self/mountinfo").map_err(|e| e.to_string())?;
     let prefix = format!("{escaped}/");
-    if mounts.lines().filter_map(|line| line.split_whitespace().nth(4))
-        .any(|path| path == escaped || path.starts_with(&prefix)) {
+    if mounts
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(4))
+        .any(|path| path == escaped || path.starts_with(&prefix))
+    {
         return Err("filesystem mounted inside build".into());
     }
     let mut removed = 0;
@@ -231,7 +243,11 @@ fn retire_intermediates(out: &Path) -> Res<()> {
         }
     }
     fs::remove_file(out.join("scratch-owned")).map_err(|e| e.to_string())?;
-    eprintln!("retired {} of package scratch in {}", human(removed), out.display());
+    eprintln!(
+        "retired {} of package scratch in {}",
+        human(removed),
+        out.display()
+    );
     Ok(())
 }
 
@@ -239,8 +255,12 @@ pub fn reconcile_intermediates(root: &Path) -> Res<()> {
     for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
-        if !build_name(&entry.file_name().to_string_lossy()) || !real_dir(&path)
-            || !path.join("scratch-owned").is_file() { continue; }
+        if !build_name(&entry.file_name().to_string_lossy())
+            || !real_dir(&path)
+            || !path.join("scratch-owned").is_file()
+        {
+            continue;
+        }
         if let Ok(_lock) = lock_build(&path) {
             drop(BuildScratch(&path));
         }
@@ -285,9 +305,9 @@ pub fn inventory(output_root: &Path) -> Res<Vec<Item>> {
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .unwrap_or(stamp_file);
-                let image = ["cache_key", "image"].iter().find_map(|field| {
-                    m.get(field).and_then(Value::as_str).and_then(digest_of)
-                });
+                let image = ["cache_key", "image"]
+                    .iter()
+                    .find_map(|field| m.get(field).and_then(Value::as_str).and_then(digest_of));
                 let artifacts = m
                     .get("artifacts")
                     .and_then(Value::as_arr)
@@ -629,7 +649,11 @@ fn local_dev_guard(output_root: &Path) -> (bool, Option<fs::File>) {
     if std::env::var_os(LOCAL_DEV_LOCK_HELD).is_some() || absent(&dir) {
         return (true, None);
     }
-    let guard = if real_dir(&dir) { lock_build(&dir).ok() } else { None };
+    let guard = if real_dir(&dir) {
+        lock_build(&dir).ok()
+    } else {
+        None
+    };
     (guard.is_some(), guard)
 }
 
@@ -839,9 +863,16 @@ mod tests {
 
     #[test]
     fn clean_options_consume_output_root_without_build_options() {
-        let args = vec!["--output-root".to_owned(), "/mnt/owned/packages".to_owned(), "--dry-run".to_owned()];
+        let args = vec![
+            "--output-root".to_owned(),
+            "/mnt/owned/packages".to_owned(),
+            "--dry-run".to_owned(),
+        ];
         let parsed = Options::parse(&args).unwrap();
-        assert_eq!(parsed.output_root, Some(PathBuf::from("/mnt/owned/packages")));
+        assert_eq!(
+            parsed.output_root,
+            Some(PathBuf::from("/mnt/owned/packages"))
+        );
         assert!(parsed.dry_run);
     }
     fn removed(decisions: &[Decision], root: &Path) -> BTreeSet<String> {
@@ -858,13 +889,23 @@ mod tests {
         let image = img('a');
         let platform = img('b');
         let dir = build(&temp.0, "build-abcdefgh", None, 1);
-        let write_manifest = |fields: &str| fs::write(dir.join("manifest.json"), format!(
-            r#"{{"channel":"dev","image":"sha256:{image}"{fields}}}"#
-        )).unwrap();
+        let write_manifest = |fields: &str| {
+            fs::write(
+                dir.join("manifest.json"),
+                format!(r#"{{"channel":"dev","image":"sha256:{image}"{fields}}}"#),
+            )
+            .unwrap()
+        };
         write_manifest(&format!(r#","cache_key":"sha256:{platform}""#));
-        assert_eq!(inventory(&temp.0).unwrap()[0].image.as_deref(), Some(platform.as_str()));
+        assert_eq!(
+            inventory(&temp.0).unwrap()[0].image.as_deref(),
+            Some(platform.as_str())
+        );
         write_manifest("");
-        assert_eq!(inventory(&temp.0).unwrap()[0].image.as_deref(), Some(image.as_str()));
+        assert_eq!(
+            inventory(&temp.0).unwrap()[0].image.as_deref(),
+            Some(image.as_str())
+        );
     }
 
     fn publication(root: &Path, id: &str, stamp: &str) -> PathBuf {
@@ -884,7 +925,12 @@ mod tests {
         let root = &temp.0;
         let old = publication(root, "build-older001", "20261101");
         let retained = publication(root, "build-newer001", "20261102");
-        build(root, "build-paired01", Some(("dev", "20261103", &img('a'), "new.deb")), 1);
+        build(
+            root,
+            "build-paired01",
+            Some(("dev", "20261103", &img('a'), "new.deb")),
+            1,
+        );
         let paired = publication(root, "build-paired01", "20261103");
         let extra = publication(root, "build-notes001", "20261101");
         fs::write(extra.join("notes.txt"), "keep").unwrap();
@@ -894,11 +940,17 @@ mod tests {
 
         // The cleaner already owns the channel lock. Its own lock cannot hold all copies forever.
         let _channel_lock = lock_build(&root.join("local-dev")).unwrap();
-        let protect = Protect { local_dev_free: true, ..Protect::default() };
+        let protect = Protect {
+            local_dev_free: true,
+            ..Protect::default()
+        };
         let items = inventory(root).unwrap();
         assert_eq!(items.len(), 3);
         let decisions = select(&items, 2, &protect, root);
-        assert_eq!(removed(&decisions, root), BTreeSet::from(["local-dev/build-older001".into()]));
+        assert_eq!(
+            removed(&decisions, root),
+            BTreeSet::from(["local-dev/build-older001".into()])
+        );
         let (bytes, errors) = apply(root, &decisions, false, |_| {});
         assert!(bytes > 0 && errors.is_empty());
         assert!(!old.exists());

@@ -29,7 +29,11 @@ async function mount(path: string, mobile = false) {
   h.emit(projection("1", s));
   await settle();
 }
-const button = () => document.querySelector<HTMLButtonElement>(".ws-object-id button")!;
+const button = () => document.querySelector<HTMLButtonElement>('.ws-object-id button[aria-label^="Copy"]')!;
+async function openTaskMenu() {
+  document.querySelector<HTMLButtonElement>('.titlebar [aria-label="Task actions"]')!.click();
+  await settle();
+}
 
 it.each([
   ["t/t", "task", "t", false], ["p/p/s/sp/board", "sprint", "sp", false],
@@ -38,6 +42,7 @@ it.each([
   const writeText = vi.fn(async () => {});
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
   await mount(path, mobile);
+  if (kind === "task") await openTaskMenu();
   expect(button().getAttribute("aria-label")).toBe(`Copy ${kind} ID`);
   button().click();
   await settle();
@@ -48,6 +53,7 @@ it.each([
     expect(entry.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/t`);
     entry.click();
     await settle();
+    await openTaskMenu();
     expect(button().getAttribute("aria-label")).toBe("Copy task ID");
     expect(document.querySelector(".ws-object-id [aria-live]")?.textContent).toBe("");
   }
@@ -55,6 +61,7 @@ it.each([
 it("selects the canonical ID for manual copy when the clipboard refuses", async () => {
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async () => { throw Error("denied"); } } });
   await mount("t/t");
+  await openTaskMenu();
   button().click();
   await settle();
   const field = document.querySelector<HTMLInputElement>(".ws-object-id-manual input")!;

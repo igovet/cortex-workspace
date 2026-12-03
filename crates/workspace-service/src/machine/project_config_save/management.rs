@@ -5,7 +5,10 @@
 use super::{routing::view::Ordered, user_defaults::ceiling_patch, validation::Errors, *};
 use crate::config_read_model::{mcp, ConfigurationReader};
 use crate::native_routes::RouteEnvironment;
-use cortex_core::{store::{locks::AccessLock, StoreRoot}, OpenMode, ProjectKey, Store, StoreChannel};
+use cortex_core::{
+    store::{locks::AccessLock, StoreRoot},
+    OpenMode, ProjectKey, Store, StoreChannel,
+};
 use std::path::{Component, PathBuf};
 
 pub type Answer = std::result::Result<Value, Value>;
@@ -170,14 +173,19 @@ fn project_routing_path(
     // initialization that copies their routing. The same lock fences an
     // existing local database's relocation.
     cortex_core::store::locks::private_directory(&anchor, false).map_err(|error| {
-        if crate::local::store_missing(&key, &error) { missing() } else { from_store(error) }
+        if crate::local::store_missing(&key, &error) {
+            missing()
+        } else {
+            from_store(error)
+        }
     })?;
     let lease = AccessLock::acquire(
         &anchor.join(".access.lock"),
         true,
         false,
         std::time::Duration::ZERO,
-    ).map_err(from_store)?;
+    )
+    .map_err(from_store)?;
     let directory = crate::store_locations::directory(key).map_err(from_store)?;
     let meta = fs::symlink_metadata(&directory).map_err(|_| missing())?;
     if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != unsafe { libc::getuid() } {
@@ -200,7 +208,8 @@ pub fn view_project(
     };
     let root = PathBuf::from(project);
     let key = routing_key(environment, &root, store).map_err(from_store)?;
-    let routing = crate::store_locations::directory(key).map_err(from_store)?
+    let routing = crate::store_locations::directory(key)
+        .map_err(from_store)?
         .join("routing.json");
     Ok(Some((root, routing)))
 }
@@ -469,8 +478,15 @@ pub fn update_mcp(environment: &RouteEnvironment, expected: &Value, operations: 
     for (index, (operation, node)) in items.iter().zip(&ordered_items).enumerate() {
         let field = format!("operations[{index}]");
         let name = &operation["name"];
-        if name.as_str().is_some_and(crate::native_mcp::installed_builtin) {
-            errors.coded(format!("{field}.name"), "built_in_mcp", "This server is built into Cortex Workspace.");
+        if name
+            .as_str()
+            .is_some_and(crate::native_mcp::installed_builtin)
+        {
+            errors.coded(
+                format!("{field}.name"),
+                "built_in_mcp",
+                "This server is built into Cortex Workspace.",
+            );
             continue;
         }
         let known = name.as_str().and_then(|n| {

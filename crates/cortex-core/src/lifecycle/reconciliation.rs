@@ -24,14 +24,83 @@ fn results(db: &Connection, task: &str) -> CoreResult<Vec<Value>> {
 /// A runtime pass closes a declared-command gap only on the current reviewed
 /// revision. Command-less gaps remain disclosed; unrelated passes cannot hide them.
 pub fn gaps(db: &Connection, task: &str) -> CoreResult<BTreeMap<String, String>> {
-    let verified: Option<(String,String)> = db.query_row("SELECT type,payload_json FROM runtime_events
-        WHERE task_id=? AND type IN ('VERIFICATION_PASSED','VERIFICATION_FAILED') ORDER BY id DESC LIMIT 1",
-        [task], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
-    let verified: Value = verified
-        .filter(|(kind, _)| kind == "VERIFICATION_PASSED")
-        .map(|(_, s)| serde_json::from_str(&s))
-        .transpose()?
-        .unwrap_or(Value::Null);
+    gaps_with_reviewed_pass(db, task, true)
+}
+
+/// The current reviewed runtime pass, with its exact retained command receipts.
+/// A reopened task or a newer verification decision invalidates the old pass.
+pub fn current_reviewed_verification(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
+    let latest: Option<(i64, String, String, String)> = db
+        .query_row(
+            "SELECT id,type,actor,payload_json FROM runtime_events WHERE task_id=?1
+         AND type IN ('VERIFICATION_PASSED','VERIFICATION_FAILED','VERIFICATION_REVISED',
+                      'VERIFICATION_REVISION_CHANGED','VERIFICATION_ENVIRONMENT_WAIT')
+         AND id > coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
+             AND type IN ('TASK_REOPENED','PLAN_ACCEPTED','PLAN_AMENDED')),0)
+         ORDER BY id DESC LIMIT 1",
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((id, kind, actor, raw)) = latest else {
+        return Ok(None);
+    };
+    if kind != "VERIFICATION_PASSED" || actor != "runtime" {
+        return Ok(None);
+    }
+    let pass: Value = serde_json::from_str(&raw)?;
+    if !pass["owner_close_event"].is_null()
+        || !super::completion::retained_verification_pass(db, task, id, &pass)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(pass))
+}
+
+/// A worker's prospective declaration is covered by the accepted plan command
+/// on the same reviewed contents. A claimed execution with unknown evidence
+/// and an actual failure are separate observations.
+pub fn covered_by_reviewed_verification(
+    pass: &Value,
+    project_digest: Option<&str>,
+    revision: i64,
+    check: &Value,
+) -> bool {
+    check["outcome"] == "not_run"
+        && check["source"] != "runtime"
+        && check["tool_call_ref"].is_null()
+        && check["evidence_gap"].is_null()
+        && pass["revision"] == revision
+        && project_digest.is_some()
+        && project_digest == pass["revision_digest"].as_str()
+        && check["command"]
+            .as_array()
+            .is_some_and(|argv| !argv.is_empty())
+        && pass["checks"].as_array().is_some_and(|checks| {
+            checks
+                .iter()
+                .any(|receipt| receipt["argv"] == check["command"])
+        })
+}
+
+fn gaps_with_reviewed_pass(
+    db: &Connection,
+    task: &str,
+    use_pass: bool,
+) -> CoreResult<BTreeMap<String, String>> {
+    let verified = if use_pass {
+        current_reviewed_verification(db, task)?
+    } else {
+        None
+    };
+    gaps_with_verification(db, task, verified.as_ref())
+}
+
+fn gaps_with_verification(
+    db: &Connection,
+    task: &str,
+    verified: Option<&Value>,
+) -> CoreResult<BTreeMap<String, String>> {
     let current: i64 = db.query_row(
         "SELECT revision FROM runtime_tasks WHERE task_id=?",
         [task],
@@ -43,16 +112,17 @@ pub fn gaps(db: &Connection, task: &str) -> CoreResult<BTreeMap<String, String>>
             if !matches!(check["outcome"].as_str(), Some("not_run" | "unverified")) {
                 continue;
             }
-            let closed = check["command"].as_array().is_some_and(|a| !a.is_empty())
-                && verified["revision"] == current
-                && verified["checks"].as_array().is_some_and(|a| {
-                    a.iter().any(|c| {
-                        c["argv"] == check["command"]
-                            && c["complete"] == true
-                            && c["exit_code"] == 0
-                            && c["revision_digest"] == verified["revision_digest"]
-                    })
-                });
+            if !super::review::private_handoff::current_limit(db, task, &result, check)? {
+                continue;
+            }
+            let closed = verified.is_some_and(|pass| {
+                covered_by_reviewed_verification(
+                    pass,
+                    result["project_digest"].as_str(),
+                    current,
+                    check,
+                )
+            });
             if !closed {
                 let name = check["name"]
                     .as_str()
@@ -173,20 +243,35 @@ fn authored_disclosure(text: &str) -> bool {
 /// revision since it was last reopened) that did not pass, or a limit the runtime
 /// itself recorded. Anything else (a deliverable that was not made, a step that was
 /// skipped) is not a check gap: it is goal work, refused `not_verified_not_a_check`.
-fn check_names(db: &Connection, task: &str) -> CoreResult<BTreeSet<String>> {
-    let mut names: BTreeSet<String> = gaps(db, task)?.into_keys().collect();
+fn check_names(
+    db: &Connection,
+    task: &str,
+    verified: Option<&Value>,
+    mut names: BTreeSet<String>,
+) -> CoreResult<BTreeSet<String>> {
     let rows = db
         .prepare(
-            "SELECT c.value FROM runtime_nodes n, json_each(n.result_json,'$.checks') c
+            "SELECT n.revision,json_extract(n.result_json,'$.project_digest'),c.value
+             FROM runtime_nodes n, json_each(n.result_json,'$.checks') c
              WHERE n.task_id=?1 AND n.result_json IS NOT NULL AND json_valid(n.result_json)
              AND n.revision>=coalesce((SELECT json_extract(payload_json,'$.revision')+1 FROM runtime_events
                WHERE task_id=?1 AND type='TASK_REOPENED' ORDER BY id DESC LIMIT 1),0)",
         )?
-        .query_map([task], |r| r.get::<_, String>(0))?
+        .query_map([task], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
-    for raw in rows {
+    for (revision, digest, raw) in rows {
         let check: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-        if check["outcome"] != "passed" {
+        if check["outcome"] != "passed"
+            && !verified.is_some_and(|pass| {
+                covered_by_reviewed_verification(pass, digest.as_deref(), revision, &check)
+            })
+        {
             if let Some(name) = check["name"].as_str() {
                 names.insert(normalized(name));
             }
@@ -257,7 +342,8 @@ pub fn final_outcomes(
     }
     let mut seen = BTreeSet::new();
     for item in &list {
-        let id = plan::outcome_id(&item["id"]).ok_or(CoreError::Refused("invalid_final_outcomes"))?;
+        let id =
+            plan::outcome_id(&item["id"]).ok_or(CoreError::Refused("invalid_final_outcomes"))?;
         if !seen.insert(id.to_owned()) {
             return refuse("invalid_final_outcomes");
         }
@@ -330,6 +416,75 @@ pub fn goal_met(db: &Connection, task: &str, payload: &Value) -> CoreResult<bool
     }))
 }
 pub fn disclosed(db: &Connection, task: &str, text: &str, entries: &Value) -> CoreResult<String> {
+    disclosed_with_reviewed_pass(db, task, text, entries, true)
+}
+
+/// Render the runtime's failure disposition after certification, so the final
+/// result names each failing command even if it failed after answer submission.
+pub(super) fn record_verification_disclosure(
+    db: &Transaction<'_>,
+    task: &str,
+    failure: &Value,
+    disposition: &Value,
+) -> CoreResult<()> {
+    let ru = domain::task_language_tx(db, task)? == "ru";
+    let intro = if disposition["handoffs"].is_array() {
+        if ru {
+            "Эти команды завершились с ошибкой. Их исправление и повторная проверка переданы указанным задачам."
+        } else {
+            "These commands failed. The listed tasks received responsibility for fixing and rerunning them."
+        }
+    } else if ru {
+        "По вашему решению задача закрыта с неуспешной повторной проверкой."
+    } else {
+        "You chose to close the task with these failed checks."
+    };
+    let commands = failure["unresolved_commands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|argv| {
+            let command = escape_markdown(&argv.to_string());
+            match disposition["handoffs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|h| h["argv"] == *argv)
+                .and_then(|h| h["recipient_task"].as_str())
+            {
+                Some(recipient) => format!("- {command} → {}", escape_markdown(recipient)),
+                None => format!("- {command}"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text: String = db.query_row(
+        "UPDATE runtime_tasks SET synthesis=rtrim(synthesis)||? WHERE task_id=? RETURNING synthesis",
+        (format!("\n\n{intro}\n\n{commands}"), task), |r| r.get(0),
+    )?;
+    let synthesis_event: Option<i64> = db.query_row(
+        "SELECT max(id) FROM runtime_events WHERE task_id=? AND type IN (
+            'ANSWER_SUBMITTED','SYNTHESIS_RUNTIME_COMPOSED','SYNTHESIS_SUBMITTED')",
+        [task],
+        |r| r.get(0),
+    )?;
+    event_tx(
+        db,
+        task,
+        "SYNTHESIS_VERIFICATION_DISCLOSED",
+        json!({"synthesis_event":synthesis_event,"text":text,"revision":disposition["revision"],
+            "verification_event":disposition["verification_event"]}),
+    )?;
+    Ok(())
+}
+
+fn disclosed_with_reviewed_pass(
+    db: &Connection,
+    task: &str,
+    text: &str,
+    entries: &Value,
+    use_pass: bool,
+) -> CoreResult<String> {
     if text.trim().is_empty() {
         return refuse("synthesis_text_required");
     }
@@ -365,11 +520,17 @@ pub fn disclosed(db: &Connection, task: &str, text: &str, entries: &Value) -> Co
             groups.push((key, blocker.into(), vec![label]));
         }
     }
-    if gaps(db, task)?.keys().any(|s| !listed.contains(s)) {
+    let verified = if use_pass {
+        current_reviewed_verification(db, task)?
+    } else {
+        None
+    };
+    let required = gaps_with_verification(db, task, verified.as_ref())?;
+    if required.keys().any(|s| !listed.contains(s)) {
         return refuse("synthesis_gaps_undisclosed");
     }
     if !listed.is_empty() {
-        let known = check_names(db, task)?;
+        let known = check_names(db, task, verified.as_ref(), required.into_keys().collect())?;
         if listed.iter().any(|s| !known.contains(s)) {
             return refuse("not_verified_not_a_check");
         }
@@ -409,6 +570,9 @@ pub fn submit_synthesis_tx(db: &Transaction<'_>, task: &str, args: &Value) -> Co
     if domain::task_tx(db, task)?.0 != TaskState::Reconciling {
         return refuse("synthesis_not_expected");
     }
+    if !super::sprint_planning::completion_ready(db, task)? {
+        return refuse("sprint_plan_completion_required");
+    }
     let text = disclosed(
         db,
         task,
@@ -429,13 +593,19 @@ pub fn submit_synthesis_tx(db: &Transaction<'_>, task: &str, args: &Value) -> Co
         if previous != text {
             return refuse("synthesis_conflict");
         }
-        let raw: Option<String> = db.query_row(
-            "SELECT payload_json FROM runtime_events WHERE task_id=?
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT payload_json FROM runtime_events WHERE task_id=?
              AND type IN ('SYNTHESIS_SUBMITTED','SYNTHESIS_RUNTIME_COMPOSED')
              ORDER BY id DESC LIMIT 1",
-            [task], |row| row.get(0),
-        ).optional()?;
-        let entries = args["not_verified"].as_array().map(Vec::as_slice).unwrap_or_default();
+                [task],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let entries = args["not_verified"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let same = if let Some(raw) = raw {
             let saved: Value = serde_json::from_str(&raw)?;
             saved["text"].as_str() == Some(previous.as_str())
@@ -482,7 +652,8 @@ pub fn first_baseline_matches_verified_checkout(
     checkout_digest: &str,
 ) -> CoreResult<bool> {
     let (state, _) = domain::task_tx(db, task)?;
-    if state != TaskState::Completed || checkout_digest.len() != 64
+    if state != TaskState::Completed
+        || checkout_digest.len() != 64
         || !checkout_digest.bytes().all(|byte| byte.is_ascii_hexdigit())
         || !crate::workspace::worktrees::receipt_matches(db, task, &Value::Null, true)?
     {
@@ -493,11 +664,16 @@ pub fn first_baseline_matches_verified_checkout(
          ORDER BY id LIMIT 1",
         [task], |r| Ok((r.get(0)?, r.get(1)?)),
     ).optional()?;
-    let Some((first, raw)) = baseline else { return Ok(false) };
+    let Some((first, raw)) = baseline else {
+        return Ok(false);
+    };
     let baseline: Value = serde_json::from_str(&raw)?;
-    if baseline["kind"] != "observed" || baseline["revision_digest"] != checkout_digest
-        || baseline["metadata_only"] != false || baseline["cap_reached"] != false
-        || baseline["incomplete"] != false || baseline.get("checkout").is_some()
+    if baseline["kind"] != "observed"
+        || baseline["revision_digest"] != checkout_digest
+        || baseline["metadata_only"] != false
+        || baseline["cap_reached"] != false
+        || baseline["incomplete"] != false
+        || baseline.get("checkout").is_some()
         || !baseline["head"].as_str().is_some_and(|head| {
             matches!(head.len(), 40 | 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit())
         })
@@ -512,9 +688,17 @@ pub fn first_baseline_matches_verified_checkout(
          ORDER BY id DESC LIMIT 1",
         (task, first), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     ).optional()?;
-    let Some((passed, kind, raw)) = last else { return Ok(false) };
+    let Some((passed, kind, raw)) = last else {
+        return Ok(false);
+    };
     let verification: Value = serde_json::from_str(&raw)?;
-    if kind != "VERIFICATION_PASSED" || verification["checkout_digest"] != checkout_digest
+    // This compares the review checkout observation with the first baseline
+    // solely to determine net Git changes.
+    let observed = verification["observed_checkout_digest"]
+        .as_str()
+        .or(verification["checkout_digest"].as_str());
+    if kind != "VERIFICATION_PASSED"
+        || observed != Some(checkout_digest)
         || verification.get("checkout").is_some()
         || !super::completion::retained_verification_pass(db, task, passed, &verification)?
     {
@@ -523,7 +707,8 @@ pub fn first_baseline_matches_verified_checkout(
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND id>?2
          AND type='TASK_STATE_CHANGED' AND json_extract(payload_json,'$.state')='COMPLETED')",
-        (task, passed), |r| r.get(0),
+        (task, passed),
+        |r| r.get(0),
     )?)
 }
 
@@ -766,23 +951,123 @@ fn recorded_changes(
     }
     Ok((paths, complete))
 }
-/// Whether review must assume the work changed the checkout. Use task-attributed
-/// effects, not the shared checkout delta (which can belong to another writer).
-pub(crate) fn has_checkout_changes(db: &Connection, task: &str) -> CoreResult<bool> {
-    let written: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND
-         type IN ('NATIVE_PROJECT_WRITTEN','NATIVE_PROJECT_CHANGED',
-                  'VERIFICATION_REVISION_CHANGED','RUNTIME_UNCERTAINTY_RECORDED')
-         OR task_id=?1 AND type='ASSIGNMENT_WORKTREE_INTEGRATED'
-              AND json_array_length(payload_json,'$.paths')>0)",
-        [task],
-        |r| r.get(0),
-    )?;
-    if written {
-        return Ok(true);
+fn review_baseline_event(db: &Connection, task: &str) -> CoreResult<Option<i64>> {
+    Ok(db.query_row(
+        "SELECT min(id) FROM runtime_events WHERE task_id=?1 AND type='EXECUTION_BASELINE'
+         AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='TASK_REOPENED'),0)",
+        [task], |r| r.get(0))?)
+}
+
+pub(super) struct HandoffChanges {
+    pub baseline: i64,
+    pub changed: BTreeSet<String>,
+    pub owned: BTreeSet<String>,
+}
+
+pub(super) fn handoff_changes(
+    db: &Connection,
+    task: &str,
+    manifest: &BTreeMap<String, String>,
+) -> CoreResult<Option<HandoffChanges>> {
+    let Some(baseline) = review_baseline_event(db, task)? else {
+        return Ok(None);
+    };
+    let Some(changes) = changed_files(db, task, Some(manifest), None)? else {
+        return Ok(None);
+    };
+    let (observed, complete) = recorded_changes(db, task, Some(baseline))?;
+    if complete.is_err() {
+        return Ok(None);
     }
-    let (paths, complete) = recorded_changes(db, task, None)?;
-    Ok(!paths.is_empty() || complete.is_err())
+    let mut owned: BTreeSet<_> = observed.into_keys().collect();
+    let mut writes = db.prepare(REVIEW_WRITES)?;
+    for row in writes.query_map([task], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (event, path) = row?;
+        if event > baseline {
+            owned.insert(path);
+        }
+    }
+    Ok(Some(HandoffChanges {
+        baseline,
+        changed: changes.files.into_iter().collect(),
+        owned,
+    }))
+}
+
+const REVIEW_WRITES: &str = "SELECT e.id, json_extract(e.payload_json,'$.path'), coalesce(json_extract(e.payload_json,'$.operation'),'written'),
+                json_extract(e.payload_json,'$.sha256'), n.node_id, n.revision
+         FROM runtime_events e LEFT JOIN trusted_channels c ON c.task_id=e.task_id
+           AND c.channel_id=json_extract(e.payload_json,'$.channel_id')
+         LEFT JOIN runtime_nodes n ON n.task_id=c.task_id AND n.assignment_ref=c.assignment_id
+         WHERE e.task_id=?1 AND e.type IN ('NATIVE_PROJECT_WRITTEN','NATIVE_PROJECT_CHANGED')
+           AND length(json_extract(e.payload_json,'$.path'))>0
+         UNION ALL
+         SELECT e.id, p.value, 'modified', NULL, n.node_id, n.revision
+         FROM runtime_events e JOIN json_each(e.payload_json,'$.paths') p
+         JOIN runtime_nodes n ON n.task_id=e.task_id
+           AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref')
+         WHERE e.task_id=?1 AND e.type='ASSIGNMENT_WORKTREE_INTEGRATED' AND p.type='text'
+         ORDER BY 1";
+
+fn review_attribution(
+    db: &Connection,
+    task: &str,
+    baseline: Option<i64>,
+) -> CoreResult<(BTreeMap<String, BTreeSet<String>>, Result<(), String>)> {
+    let (paths, mut attribution) = recorded_changes(db, task, baseline)?;
+    if attribution.is_ok()
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND id>?
+         AND type='RUNTIME_UNCERTAINTY_RECORDED')",
+            (task, baseline.unwrap_or(0)),
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        attribution = Err("effects_unconfirmed".into());
+    }
+    Ok((paths, attribution))
+}
+
+fn review_binding(
+    paths: impl IntoIterator<Item = String>,
+    attribution: &Result<(), String>,
+) -> Result<BTreeSet<String>, String> {
+    attribution.as_ref().map_err(Clone::clone)?;
+    let mut bound = BTreeSet::new();
+    for path in paths {
+        if crate::store::owner_file_leases::RelativePath::new(&path).is_err() {
+            return Err("invalid_task_path".into());
+        }
+        bound.insert(path);
+        if bound.len() > REVIEW_BINDING_FILES {
+            return Err("too_many_task_files".into());
+        }
+    }
+    Ok(bound)
+}
+
+/// Derive the pre-claim lease from the same authoritative records as the packet.
+/// Command paths are reserved even when they currently match the baseline.
+pub(crate) fn review_lease_files(
+    db: &Connection,
+    task: &str,
+) -> CoreResult<Option<BTreeSet<String>>> {
+    if plan::plan_in_force(db, task)?
+        .is_some_and(|plan| plan.get("private_handoff_review").is_some())
+    {
+        return Ok(None);
+    }
+    let (commanded, attribution) = review_attribution(db, task, review_baseline_event(db, task)?)?;
+    if attribution.is_err() {
+        return Ok(None);
+    }
+    let paths = db
+        .prepare(REVIEW_WRITES)?
+        .query_map([task], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(review_binding(paths.into_iter().chain(commanded.into_keys()), &attribution).ok())
 }
 
 /// `read_report` characters per page.
@@ -807,7 +1092,8 @@ const REPORT_PAGE_CHARS: i64 = 4000;
 /// incomplete: the required set stays the task's recorded changes, other files stay
 /// context, and the approval discloses the gap as an unverified limit. The packet's
 /// `review_binding` names what the review binds: the task's own files
-/// (`task_files`, their paths) or, when there are too many, the whole checkout. The host keeps it with the recorded packet, not in the
+/// (`task_files`, their paths) or the whole checkout when attribution is uncertain
+/// or there are too many paths. The host keeps it with the recorded packet, not in the
 /// reviewer's brief.
 pub fn review_packet_tx(
     db: &Connection,
@@ -817,10 +1103,7 @@ pub fn review_packet_tx(
     current_ignored: Option<&str>,
     content_hashes: &BTreeMap<String, String>,
 ) -> CoreResult<Value> {
-    let baseline_event: Option<i64> = db.query_row(
-        "SELECT min(id) FROM runtime_events WHERE task_id=?1 AND type='EXECUTION_BASELINE'
-         AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='TASK_REOPENED'),0)",
-        [task], |r| r.get(0))?;
+    let baseline_event = review_baseline_event(db, task)?;
     let mut files: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
     let mut last_writes = BTreeMap::new();
     let manifest = changed_files(db, task, current, current_ignored)?;
@@ -847,21 +1130,7 @@ pub fn review_packet_tx(
     }
     // A reopened task can ask for fresh review of work from earlier plans.
     // Keep the latest concrete write per path alongside the current baseline delta.
-    let mut statement = db.prepare(
-        "SELECT e.id, json_extract(e.payload_json,'$.path'), coalesce(json_extract(e.payload_json,'$.operation'),'written'),
-                json_extract(e.payload_json,'$.sha256'), n.node_id, n.revision
-         FROM runtime_events e LEFT JOIN trusted_channels c ON c.task_id=e.task_id
-           AND c.channel_id=json_extract(e.payload_json,'$.channel_id')
-         LEFT JOIN runtime_nodes n ON n.task_id=c.task_id AND n.assignment_ref=c.assignment_id
-         WHERE e.task_id=?1 AND e.type IN ('NATIVE_PROJECT_WRITTEN','NATIVE_PROJECT_CHANGED')
-           AND length(json_extract(e.payload_json,'$.path'))>0
-         UNION ALL
-         SELECT e.id, p.value, 'modified', NULL, n.node_id, n.revision
-         FROM runtime_events e JOIN json_each(e.payload_json,'$.paths') p
-         JOIN runtime_nodes n ON n.task_id=e.task_id
-           AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref')
-         WHERE e.task_id=?1 AND e.type='ASSIGNMENT_WORKTREE_INTEGRATED' AND p.type='text'
-         ORDER BY 1")?;
+    let mut statement = db.prepare(REVIEW_WRITES)?;
     let mut rows = statement.query([task])?;
     while let Some(row) = rows.next()? {
         let path: String = row.get(1)?;
@@ -889,7 +1158,7 @@ pub fn review_packet_tx(
     // baseline comparison they only name the writer of a listed change (a path a
     // command touched and that now equals the baseline has nothing to review);
     // without one they are listed like recorded writes.
-    let (commanded, attribution) = recorded_changes(db, task, baseline_event)?;
+    let (commanded, attribution) = review_attribution(db, task, baseline_event)?;
     for (path, nodes) in &commanded {
         let entry = match files.get_mut(path) {
             Some(entry) => entry,
@@ -975,14 +1244,12 @@ pub fn review_packet_tx(
         "recorded_task_paths":last_writes.len(),
         "command_changed_paths":commanded.len(),
         "guidance":"Use the objective and task write receipts across plans to focus your review. Files with required true are this task's own changes (a write receipt, or a path changed while one of its commands ran): read each of them. Files with required false changed in the checkout without a writer from this task; they are context only and never required. A matching hash binds the observed file bytes to the latest recorded write. For changed or unobserved bytes, inspect the relevant file and predecessor reports. Manifest-only paths have no confirmed writer. A whole-checkout diff may include unrelated work."});
-    // What the review binds: the bytes of the task's own files, unless the set is
-    // too large to hash, when it is the whole checkout. Other actors' edits never
-    // make the review stale.
-    let bound: Vec<&String> = files.keys().filter(|p| required(p)).collect();
-    let binding = if bound.len() > REVIEW_BINDING_FILES {
-        json!({"kind":"checkout","reason":"too_many_task_files"})
-    } else {
-        json!({"kind":"task_files","paths":bound})
+    let binding = match review_binding(
+        last_writes.keys().chain(commanded.keys()).cloned(),
+        &attribution,
+    ) {
+        Ok(paths) => json!({"kind":"task_files","paths":paths}),
+        Err(reason) => json!({"kind":"checkout","reason":reason}),
     };
     let reports = db
         .prepare(
@@ -1035,6 +1302,62 @@ pub fn review_packet_tx(
     let mut packet = json!({"changed_files":changed,"change_boundary":boundary,"predecessor_reports":reports,"read_scope":scope,
         "read_scope_covers_change":outside.is_empty(),"outside_read_scope":outside,"review_binding":binding,
         "goal":review_goal(db, task)?});
+    let (_, revision) = super::domain::task_tx(db, task)?;
+    let previous: Option<(i64, String, String, Option<String>)> = db.query_row(
+        "SELECT n.revision,n.node_id,n.result_json,n.assignment_ref FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+         WHERE n.task_id=? AND n.revision<=t.revision AND n.stage='review'
+         AND n.status='completed' AND n.result_json IS NOT NULL
+         AND NOT (n.revision=t.revision AND n.node_id=?)
+         AND instr(n.node_id,'_plan_review_')!=1 AND instr(n.node_id,'_sprint_revision_review_')!=1
+         ORDER BY n.revision DESC,n.rowid DESC LIMIT 1",
+        (task, review_node),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).optional()?;
+    if let Some((source_revision, source_review, previous, source_assignment)) = previous {
+        let previous: Value = serde_json::from_str(&previous)?;
+        let has_findings = previous["findings"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty());
+        let has_gaps = previous["not_covered"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty());
+        if previous["verdict"] != "APPROVE" && (has_findings || has_gaps) {
+            let finding_routes = super::review::finding_routes(
+                db,
+                task,
+                source_revision,
+                revision,
+                previous["findings"].as_array().map_or(&[], Vec::as_slice),
+            )?;
+            let scheduled_routes: Option<String> = db.query_row(
+                "SELECT json_extract(payload_json,'$.finding_routes') FROM runtime_events
+                 WHERE task_id=? AND type='REVIEW_CHANGES_REQUESTED'
+                 AND json_extract(payload_json,'$.review')=? AND json_extract(payload_json,'$.revision')=?
+                 ORDER BY id DESC LIMIT 1",
+                (task, &source_review, source_revision),
+                |r| r.get(0),
+            ).optional()?.flatten();
+            let scheduled_routes = scheduled_routes
+                .as_deref()
+                .map(serde_json::from_str::<Value>)
+                .transpose()?;
+            packet["previous_review"] = json!({
+                "review_node":source_review,"revision":source_revision,
+                "assignment_ref":source_assignment,
+                "report_id":previous["report_ref"],
+                "findings":previous["findings"],
+                "finding_routes":finding_routes,
+                "scheduled_routes":scheduled_routes,
+                "not_covered":previous["not_covered"],
+                "guidance":"Start with the repair reports, previous findings and outstanding coverage. Confirm the fixes and check required files without verified prior coverage at their current bytes. Judge the work independently against the original goal."
+            });
+        }
+    }
+    if !super::sprint_planning::is_plan_review(review_node) {
+        packet["finding_references"] = json!(super::review::packet_finding_references(
+            db, task, revision, &packet
+        )?);
+    }
     if let Some(plan) = super::plan::plan_in_force(db, task)? {
         let mut decisions = super::plan::plan_competency_decisions(&plan);
         let mut repairs = db.prepare(
@@ -1046,14 +1369,19 @@ pub fn review_packet_tx(
              ORDER BY n.rowid",
         )?;
         let rows = repairs.query_map((task, review_node), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
         })?;
         for row in rows {
             let (node, role, objective) = row?;
             if let Some(mut decision) = super::plan::competency_decision(&plan["routing"][&node]) {
                 decision["node"] = json!(node);
                 decision["role"] = json!(role);
-                decision["objective_excerpt"] = json!(objective.chars().take(500).collect::<String>());
+                decision["objective_excerpt"] =
+                    json!(objective.chars().take(500).collect::<String>());
                 decisions.push(decision);
             }
         }
@@ -1064,7 +1392,8 @@ pub fn review_packet_tx(
     }
     packet["review_strategy"]["path_risk"] = json!(crate::strategy::path_risk(
         files.keys().filter(|p| required(p)).map(String::as_str),
-    ).name());
+    )
+    .name());
     let outstanding = super::completion::unaccepted_commands(db, task)?;
     if !outstanding.is_empty() {
         packet["outstanding_verification_commands"] = json!(outstanding);
@@ -1187,6 +1516,9 @@ pub fn compose_runtime_synthesis_tx(
     if domain::task_tx(db, task)?.0 != TaskState::Reconciling {
         return Ok(None);
     }
+    if !super::sprint_planning::completion_ready(db, task)? {
+        return Ok(None);
+    }
     let (review_cycle, existing): (i64, Option<String>) = db.query_row(
         "SELECT review_cycle,synthesis FROM runtime_tasks WHERE task_id=?",
         [task],
@@ -1196,8 +1528,11 @@ pub fn compose_runtime_synthesis_tx(
     // keeps the coordinator.
     let blocked: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?
-            AND type IN ('REPLAN_REQUEST_ACCEPTED','RETURNED_TO_COORDINATOR','TASK_REOPENED',
-                'VERIFICATION_REVISED','VERIFICATION_FAILED','REVIEW_CHANGES_REQUESTED','REVIEW_NOT_REQUIRED'))
+            AND (type IN ('REPLAN_REQUEST_ACCEPTED','RETURNED_TO_COORDINATOR','TASK_REOPENED',
+                'VERIFICATION_REVISED','REVIEW_CHANGES_REQUESTED','REVIEW_NOT_REQUIRED')
+              OR type='VERIFICATION_FAILED' AND NOT EXISTS(SELECT 1 FROM runtime_events h
+                WHERE h.task_id=runtime_events.task_id AND h.type='VERIFICATION_HANDOFF_RECORDED'
+                AND json_extract(h.payload_json,'$.verification_event')=runtime_events.id)))
          OR EXISTS(SELECT 1 FROM pending_questions WHERE task_id=? AND status='open')",
         (task, task),
         |r| r.get(0),
@@ -1266,10 +1601,23 @@ pub fn compose_runtime_synthesis_tx(
     }
     // Ignored files are not deliverable: whether they changed never keeps the
     // coordinator, and they are not listed as changed files.
-    let Some(ChangeSet { files: changed, .. }) = changed_files(db, task, current, current_ignored)?
+    let Some(ChangeSet {
+        files: mut changed, ..
+    }) = changed_files(db, task, current, current_ignored)?
     else {
         return Ok(None);
     };
+    let handoff: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='VERIFICATION_HANDOFF_RECORDED')",
+        [task], |r| r.get(0),
+    )?;
+    if handoff {
+        let files = super::completion::bound_files_tx(db, task)?;
+        if files.is_empty() {
+            return Ok(None);
+        }
+        changed.retain(|file| files.contains(file));
+    }
     if changed.iter().any(|f| {
         f.contains('`')
             || f.chars()
@@ -1277,24 +1625,16 @@ pub fn compose_runtime_synthesis_tx(
     }) {
         return Ok(None);
     }
-    let (done, summary_label, files_label) = if domain::task_language_tx(db, task)? == "ru" {
-        (
-            "Работа выполнена.",
-            "Сводки работы (как их передали исполнители):",
-            "Изменённые файлы:",
-        )
-    } else {
-        (
-            "The work is done.",
-            "Work summaries (as submitted by the workers):",
-            "Changed files:",
-        )
-    };
-    let mut text = format!("{done}\n\n{summary_label}\n");
+    let mut text = String::new();
     for s in &summaries {
         text += &format!("- {s}\n");
     }
     if !changed.is_empty() {
+        let files_label = if domain::task_language_tx(db, task)? == "ru" {
+            "Изменённые файлы:"
+        } else {
+            "Changed files:"
+        };
         text += &format!("\n{files_label}\n");
         for f in &changed {
             text += &format!("- `{f}`\n");
@@ -1334,16 +1674,19 @@ pub(super) fn planless_read_only(db: &Connection, task: &str) -> CoreResult<bool
 
 /// Rework can clarify an earlier Direct answer. The owner reopen must retain the
 /// exact closed answer and there must be no planned, delegated or attributed work.
-pub(super) fn informational_grounds(db: &Connection, task: &str) -> CoreResult<Option<&'static str>> {
-    if super::automatic::enabled(db, task)? || !planless_read_only(db, task)? {
+pub(super) fn informational_grounds(
+    db: &Connection,
+    task: &str,
+) -> CoreResult<Option<&'static str>> {
+    if super::sprint_planning::enabled(db, task)?
+        || super::automatic::enabled(db, task)?
+        || !planless_read_only(db, task)?
+    {
         return Ok(None);
     }
     let Some(rework) = crate::workspace::control::owner_rework_event(db, task)? else {
         return Ok(Some("informational"));
     };
-    if super::sprint_planning::enabled(db, task)? {
-        return Ok(None);
-    }
     let exact: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_events r JOIN runtime_events a ON a.id=(
              SELECT max(p.id) FROM runtime_events p WHERE p.task_id=r.task_id AND p.id<r.id
@@ -1358,10 +1701,8 @@ pub(super) fn informational_grounds(db: &Connection, task: &str) -> CoreResult<O
     Ok(exact.then_some("informational_followup"))
 }
 
-/// Why a direct answer is allowed: a planless informational answer, `owner_closed`
-/// (the owner answered a question asked after verification or a runtime stop
-/// question, deciding how the task ends) or `steered` (an owner message after a
-/// passed verification returned the work to planning). None: not allowed.
+/// Why a direct answer is allowed. Only a close decision or the runtime's
+/// existing stop-release path allows the answer to leave goal outcomes unfinished.
 pub fn answer_grounds(db: &Connection, task: &str) -> CoreResult<Option<&'static str>> {
     let allowed = |v: bool, why: &'static str| Ok(v.then_some(why));
     if let Some(grounds) = informational_grounds(db, task)? {
@@ -1370,7 +1711,11 @@ pub fn answer_grounds(db: &Connection, task: &str) -> CoreResult<Option<&'static
     if super::automatic::enabled(db, task)? || domain::owner_rework_needs_plan(db, task)? {
         return Ok(None);
     }
-    let revision: i64 = db.query_row("SELECT revision FROM runtime_tasks WHERE task_id=?", [task], |r| r.get(0))?;
+    let revision: i64 = db.query_row(
+        "SELECT revision FROM runtime_tasks WHERE task_id=?",
+        [task],
+        |r| r.get(0),
+    )?;
     if revision == 0 {
         return Ok(None);
     }
@@ -1403,11 +1748,333 @@ pub fn answer_grounds(db: &Connection, task: &str) -> CoreResult<Option<&'static
         WHERE v.task_id=? AND v.type='VERIFICATION_PASSED' AND v.id>?
         AND json_extract(v.payload_json,'$.revision')=? AND NOT EXISTS(SELECT 1 FROM runtime_events f
             WHERE f.task_id=v.task_id AND f.id>v.id AND f.type='VERIFICATION_FAILED'))",(task,boundary,revision),|r|r.get(0))?;
-    if release || stopped_release {
+    if stopped_release || (release && owner_finish_answer(db, task, boundary)?.is_some()) {
         return allowed(true, "owner_closed");
+    }
+    if release {
+        return allowed(true, "answered_after_verification");
     }
     allowed(steered, "steered")
 }
+fn close_choice(s: &str) -> bool {
+    matches!(
+        s,
+        "close the task"
+            | "close task"
+            | "finish the task"
+            | "finish task"
+            | "close this task"
+            | "finish this task"
+            | "close as is"
+            | "закрыть задачу"
+            | "завершить задачу"
+            | "закрыть как есть"
+    )
+}
+
+fn close_as_is_choice(s: &str) -> bool {
+    matches!(
+        s,
+        "close as is"
+            | "close task as is"
+            | "close the task as is"
+            | "закрыть как есть"
+            | "закрыть задачу как есть"
+            | "не трогать статьи, закрыть задачу"
+    )
+}
+
+fn close_normalized(text: &str) -> String {
+    normalized(text.trim().trim_end_matches(['.', '!', '?']))
+}
+
+fn close_question(question: &str) -> bool {
+    close_choice(question)
+        || matches!(
+            question,
+            "should i close the task"
+                | "should i finish the task"
+                | "закрываем задачу"
+                | "завершаем задачу"
+        )
+}
+
+/// An ordinary answer after verification allows explanation, not skipping
+/// independent review. Only an unambiguous owner choice to close qualifies.
+fn owner_finish_answer(db: &Connection, task: &str, after: i64) -> CoreResult<Option<i64>> {
+    owner_finish_decision(db, task, after, false)
+}
+
+fn owner_finish_decision(
+    db: &Connection,
+    task: &str,
+    after: i64,
+    already_submitted: bool,
+) -> CoreResult<Option<i64>> {
+    let row: Option<(i64, String, String, String)> = db.query_row(
+        "SELECT e.id,q.payload_json,a.text,a.answer_text FROM runtime_events q
+         JOIN pending_questions a ON a.task_id=q.task_id AND a.id=json_extract(q.payload_json,'$.question_id')
+         JOIN runtime_events e ON e.task_id=q.task_id AND e.id>q.id
+           AND e.type='USER_ANSWER_RECEIVED' AND e.actor='runtime'
+           AND json_extract(e.payload_json,'$.question_id')=a.id
+           AND json_extract(e.payload_json,'$.answer_source')=a.answer_source
+         WHERE q.task_id=?1 AND q.type='USER_QUESTION_REQUESTED' AND q.id>?2
+           AND q.actor='runtime'
+           AND q.id=(SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='USER_QUESTION_REQUESTED')
+           AND json_extract(q.payload_json,'$.after_verification')=1
+           AND json_extract(q.payload_json,'$.revision')=(SELECT revision FROM runtime_tasks WHERE task_id=?1)
+           AND json_extract(q.payload_json,'$.skill_proposal') IS NULL
+           AND json_extract(q.payload_json,'$.batch_id') IS NULL
+           AND a.status='answered' AND a.answer_source IN ('text','elicitation')
+           AND NOT EXISTS(SELECT 1 FROM runtime_events newer WHERE newer.task_id=e.task_id AND newer.id>e.id
+             AND (newer.type IN ('USER_STEERING','TASK_REOPENED',
+               'PLAN_ACCEPTED','PLAN_AMENDED','VERIFICATION_REVISED','REPLAN_REQUEST_ACCEPTED','ASSIGNMENT_CREATED')
+               OR (newer.type='ANSWER_SUBMITTED' AND NOT ?3)))",
+        (task, after, already_submitted),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).optional()?;
+    let Some((event, raw, question, saved_answer)) = row else {
+        return Ok(None);
+    };
+    let saved: Value = serde_json::from_str(&raw)?;
+    let norm = close_normalized;
+    let short = |s: &str| matches!(s, "close" | "finish" | "закрыть" | "завершить");
+    let question = norm(&question);
+    let asks_to_close = close_question(&question);
+    let options = saved["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(norm)
+        .collect::<Vec<_>>();
+    let answer = norm(&saved_answer);
+    let binary_confirmation = asks_to_close
+        && (options == ["yes", "no"]
+            || options == ["no", "yes"]
+            || options == ["да", "нет"]
+            || options == ["нет", "да"]);
+    let explicit_confirmation = asks_to_close
+        && matches!(
+            answer.as_str(),
+            "да, закрыть" | "да закрыть" | "yes, close it"
+        );
+    let explicitly_chose_close = close_choice(&answer)
+        && (asks_to_close || options.contains(&answer))
+        || close_as_is_choice(&answer) && options.contains(&answer)
+        || asks_to_close && short(&answer)
+        || binary_confirmation
+            && matches!(answer.as_str(), "yes" | "да")
+            && options.contains(&answer)
+        || explicit_confirmation;
+    Ok(explicitly_chose_close.then_some(event))
+}
+
+/// Close consent has already been resolved for this plan. This guards creation
+/// of another close request without supplying an answer to a different form.
+pub(super) fn close_decision_already_recorded(
+    db: &Connection,
+    task: &str,
+    form: &super::waits::QuestionForm,
+) -> CoreResult<bool> {
+    let labels: Vec<_> = form
+        .options
+        .iter()
+        .filter_map(super::waits::option_label)
+        .map(close_normalized)
+        .collect();
+    let as_is = labels.iter().any(|label| close_as_is_choice(label));
+    if !as_is
+        && !close_question(&close_normalized(&form.question))
+        && !labels.iter().any(|label| close_choice(label))
+    {
+        return Ok(false);
+    }
+    let Some(answer) = owner_finish_decision(db, task, 0, true)? else {
+        return Ok(false);
+    };
+    // Permission to finish with incomplete checks is a distinct decision.
+    Ok(!as_is || owner_close_as_is(db, task, answer)?)
+}
+
+/// Closing despite a failing recheck requires an explicitly offered as-is choice.
+pub(super) fn owner_close_as_is(db: &Connection, task: &str, answer: i64) -> CoreResult<bool> {
+    let row: Option<(String, String, String)> = db.query_row(
+        "SELECT a.answer_text,q.payload_json,e.payload_json FROM runtime_events e JOIN pending_questions a
+            ON a.task_id=e.task_id AND a.id=json_extract(e.payload_json,'$.question_id')
+         JOIN runtime_events q ON q.task_id=e.task_id AND q.id<e.id
+            AND q.type='USER_QUESTION_REQUESTED' AND json_extract(q.payload_json,'$.question_id')=a.id
+         WHERE e.task_id=? AND e.id=? AND e.type='USER_ANSWER_RECEIVED'",
+        (task, answer), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional()?;
+    let Some((answer, question, answer_event)) = row else {
+        return Ok(false);
+    };
+    let question: Value = serde_json::from_str(&question)?;
+    let answer_event: Value = serde_json::from_str(&answer_event)?;
+    let answer = close_normalized(&answer);
+    let typed_selection = (question["runtime_stop"] == true
+        || question["owner_action"] == "close_as_is")
+        && (answer_event["selected_option_index"]
+            .as_u64()
+            .and_then(|index| question["options"].as_array()?.get(index as usize))
+            .and_then(|option| option["action"].as_str())
+            .is_some_and(|action| action == "finish" || action == "close_as_is")
+            || answer_event["selected_option_index"]
+                .as_u64()
+                .and_then(|index| question["option_details"].as_array()?.get(index as usize))
+                .and_then(|option| option["action"].as_str())
+                .is_some_and(|action| action == "finish" || action == "close_as_is"));
+    Ok(typed_selection
+        || close_as_is_choice(&answer)
+            && question["options"].as_array().is_some_and(|options| {
+                options
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|s| close_normalized(s) == answer)
+            }))
+}
+
+fn exact_reviewed_pass(db: &Connection, task: &str) -> CoreResult<Option<i64>> {
+    let prior: Option<(i64, String, String, String)> = db.query_row(
+        "SELECT id,type,actor,payload_json FROM runtime_events WHERE task_id=? AND type IN
+         ('VERIFICATION_PASSED','VERIFICATION_FAILED','VERIFICATION_REVISED') ORDER BY id DESC LIMIT 1",
+        [task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).optional()?;
+    let Some((pass, kind, actor, raw)) = prior else {
+        return Ok(None);
+    };
+    if kind != "VERIFICATION_PASSED"
+        || actor != "runtime"
+        || !super::completion::retained_verification_pass(
+            db,
+            task,
+            pass,
+            &serde_json::from_str(&raw)?,
+        )?
+    {
+        return Ok(None);
+    }
+    Ok(Some(pass))
+}
+
+/// The previous reviewed pass remains history. If the bound bytes changed,
+/// authorize a new runtime verification, but do not renew the review binding.
+fn fast_close_binding(
+    db: &Connection,
+    task: &str,
+    evidence: &super::completion::EvidenceSnapshot,
+    current: &str,
+) -> CoreResult<Option<Value>> {
+    let (review, reviewed) = super::completion::review_binding_tx(db, task)?;
+    if evidence.metadata_only || evidence.incomplete || evidence.cap_reached {
+        return Ok(None);
+    }
+    let Some(pass) = exact_reviewed_pass(db, task)? else {
+        return Ok(None);
+    };
+    let Some(owner_answer) = owner_finish_answer(db, task, pass)? else {
+        return Ok(None);
+    };
+    let independently_approved: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events e JOIN runtime_nodes n ON n.task_id=e.task_id
+         AND n.revision=(SELECT revision FROM runtime_tasks WHERE task_id=e.task_id)
+         AND json_extract(n.result_json,'$.report_ref')=json_extract(e.payload_json,'$.result.report_ref')
+         WHERE e.task_id=? AND e.id=? AND e.actor='runtime' AND e.type='WORKER_COMPLETED'
+         AND n.stage='review' AND n.role='worker-code-reviewer' AND n.status='completed'
+         AND json_extract(n.result_json,'$.verdict')='APPROVE'
+         AND json_extract(e.payload_json,'$.result.verdict')='APPROVE'
+         AND json_extract(e.payload_json,'$.result.review_digest')=?
+         AND length(trim(n.assignment_ref))>0
+         AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref'))",
+        (task, review, &reviewed), |r| r.get(0),
+    )?;
+    let raw: String = db.query_row(
+        "SELECT payload_json FROM runtime_events WHERE task_id=? AND id=?",
+        (task, pass),
+        |r| r.get(0),
+    )?;
+    let prior: Value = serde_json::from_str(&raw)?;
+    let checkout_changed = prior["observed_checkout_digest"]
+        .as_str()
+        .is_some_and(|prior| Some(prior) != evidence.project_digest.as_deref());
+    let comparison_changed = prior["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|check| {
+            check["comparison_inputs"].is_object()
+                && !super::completion::reused_comparison(check, evidence, &[])
+        });
+    if current == reviewed && !checkout_changed && !comparison_changed {
+        return Ok(None);
+    }
+    if !independently_approved {
+        return refuse("answer_project_revision_changed");
+    }
+    let peer = super::peer_verification::outstanding(db, task)?;
+    let (reused, invalidated): (Vec<_>, Vec<_>) = prior["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .partition(|(_, check)| super::completion::reused_comparison(check, evidence, &peer));
+    let references = |checks: &[(usize, &Value)]| {
+        checks
+            .iter()
+            .map(|(_, check)| json!({"argv":check["argv"],"receipt_ref":check["receipt_ref"]}))
+            .collect::<Vec<_>>()
+    };
+    let changed_paths = prior["reviewed_task_files"]
+        .as_object()
+        .into_iter()
+        .chain(
+            prior["checks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|check| check["comparison_inputs"].as_object()),
+        )
+        .flatten()
+        .filter_map(|(path, previous)| {
+            let current = evidence
+                .task_files
+                .get(path)
+                .filter(|s| !s.starts_with("meta:") && *s != "unobservable")?;
+            (previous.as_str() != Some(current.as_str())).then_some(path)
+        })
+        .collect::<BTreeSet<_>>();
+    Ok(Some(json!({
+        "owner_answer_event": owner_answer,
+        "previous_verification_event": pass,
+        "invalidated_checks": references(&invalidated),
+        "reused_checks": references(&reused),
+        "reused_check_indices": reused.iter().map(|(index, _)| index).collect::<Vec<_>>(),
+        "changed_paths": (!changed_paths.is_empty()).then_some(changed_paths),
+        "revision_digest": current,
+        "checkout_digest": evidence.project_digest
+    })))
+}
+
+pub fn answer_gaps(
+    db: &Connection,
+    task: &str,
+    evidence: Option<&super::completion::EvidenceSnapshot>,
+) -> CoreResult<BTreeMap<String, String>> {
+    let use_pass = match evidence {
+        Some(evidence) if answer_grounds(db, task)? == Some("owner_closed") => {
+            let current = super::completion::current_binding_digest(db, task, evidence)?;
+            match fast_close_binding(db, task, evidence, &current) {
+                Ok(binding) => binding.is_none(),
+                Err(CoreError::Refused("completion_review_missing")) => true,
+                Err(error) => return Err(error),
+            }
+        }
+        _ => true,
+    };
+    gaps_with_reviewed_pass(db, task, use_pass)
+}
+
 pub fn submit_answer_tx(
     db: &Transaction<'_>,
     task: &str,
@@ -1422,33 +2089,103 @@ pub fn submit_answer_tx(
         if state != TaskState::Planning || grounds.is_none() {
             return refuse("direct_answer_not_allowed");
         }
+        let owner_closed = grounds == Some("owner_closed");
+        let owner_finish = if owner_closed {
+            owner_finish_answer(db, task, 0)?
+        } else {
+            None
+        };
+        let mut fast_close = None;
         if revision > 0 {
             match super::completion::review_binding_tx(db, task) {
                 Ok((_, reviewed)) => {
-                    let evidence = evidence.ok_or(CoreError::Refused("project_revision_unavailable"))?;
-                    if super::completion::current_binding_digest(db, task, evidence)? != reviewed {
+                    let evidence =
+                        evidence.ok_or(CoreError::Refused("project_revision_unavailable"))?;
+                    let current = super::completion::current_binding_digest(db, task, evidence)?;
+                    if owner_finish.is_some() {
+                        fast_close = fast_close_binding(db, task, evidence, &current)?;
+                    }
+                    if current != reviewed && fast_close.is_none() {
                         return refuse("answer_project_revision_changed");
+                    } else if owner_finish.is_some() && fast_close.is_none() {
+                        if evidence.metadata_only || evidence.incomplete || evidence.cap_reached {
+                            return refuse("project_revision_unavailable");
+                        }
+                        let pass = exact_reviewed_pass(db, task)?
+                            .ok_or(CoreError::Refused("completion_verification_missing"))?;
+                        if owner_finish_answer(db, task, pass)?.is_none() {
+                            return refuse("completion_verification_missing");
+                        }
                     }
                 }
-                // An owner-released answer may explain work stopped before approval.
-                // Its existing completion gate retains the answer and records the gap.
-                Err(CoreError::Refused("completion_review_missing")) => {}
+                // A stop release can explain unfinished work. A finish decision
+                // after verification needs the exact independent approval.
+                Err(CoreError::Refused("completion_review_missing")) if owner_finish.is_none() => {}
                 Err(error) => return Err(error),
             }
         }
         // Planned work: the answer reports every goal outcome. Only the owner's own
         // decision about how the task ends lets an outcome stay not done, and the
         // runtime then discloses it below.
-        let owner_closed = grounds == Some("owner_closed");
         let outcomes = final_outcomes(db, task, &args["outcomes"], owner_closed)?;
-        let mut text = disclosed(
+        let mut text = disclosed_with_reviewed_pass(
             db,
             task,
             args["text"]
                 .as_str()
                 .ok_or(CoreError::Refused("synthesis_text_required"))?,
             &args["not_verified"],
+            fast_close.is_none(),
         )?;
+        if let Some(close) = &fast_close {
+            let paths = close["changed_paths"].as_array().map(|paths| {
+                paths
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
+            let pass = &close["previous_verification_event"];
+            let check_list = |kind: &str| {
+                close[kind]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|check| format!("- `{}` ({}).", check["argv"], check["receipt_ref"]))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let checks = check_list("invalidated_checks");
+            let reused = check_list("reused_checks");
+            let disclosure = if domain::task_language_tx(db, task)? == "ru" {
+                let paths = paths
+                    .map(|p| format!("Файлы, изменения которых удалось установить: {p}."))
+                    .unwrap_or_else(|| {
+                        "Точные пути изменившихся файлов установить не удалось.".into()
+                    });
+                let mut detail = format!("Изменения после последнего независимого ревью не проходили независимое ревью. {paths}");
+                if !checks.is_empty() {
+                    detail.push_str(&format!("\n\nПроверки из результата {pass}, требующие повторного запуска\n\n{checks}"));
+                }
+                if !reused.is_empty() {
+                    detail.push_str(&format!("\n\nПроверки из результата {pass} с неизменившимися входными файлами\n\n{reused}"));
+                }
+                detail
+            } else {
+                let paths = paths
+                    .map(|p| format!("Files observed to have changed: {p}."))
+                    .unwrap_or_else(|| "The exact changed paths could not be established.".into());
+                let mut detail = format!("Changes since the last independent review were not independently reviewed. {paths}");
+                if !checks.is_empty() {
+                    detail.push_str(&format!("\n\nChecks from verification result {pass} that require a rerun\n\n{checks}"));
+                }
+                if !reused.is_empty() {
+                    detail.push_str(&format!("\n\nChecks from verification result {pass} whose input files are unchanged\n\n{reused}"));
+                }
+                detail
+            };
+            text = format!("{}\n\n{disclosure}", text.trim_end());
+        }
         let unmet: Vec<String> = outcomes
             .iter()
             .filter(|o| o["status"] != "done")
@@ -1488,10 +2225,17 @@ pub fn submit_answer_tx(
             json!({"text":text,"not_verified":args["not_verified"],"actor":actor,
                 "outcomes":if outcomes.is_empty() { Value::Null } else { json!(outcomes) },
                 "strategy":(revision == 0).then(|| json!({"mode":crate::strategy::Mode::Direct.name(),"ground":grounds})),
-                "owner_closed_as_is":owner_closed && !unmet.is_empty()}),
+                "owner_closed_as_is":owner_closed && !unmet.is_empty(),
+                "owner_close":fast_close,"owner_finish_answer_event":owner_finish,"revision":revision,
+                "owner_finish_checkout_digest":owner_finish.and_then(|_| evidence.and_then(|e| e.project_digest.as_deref()))}),
         )?;
-        domain::state_tx(db, task, TaskState::AnswerReady, None)?;
-        Ok(json!({"recorded":true,"state":"ANSWER_READY"}))
+        let target = if fast_close.is_some() {
+            TaskState::Verifying
+        } else {
+            TaskState::AnswerReady
+        };
+        domain::state_tx(db, task, target, None)?;
+        Ok(json!({"recorded":true,"state":target}))
     })
 }
 pub fn submit_verification_tx(
@@ -1546,6 +2290,16 @@ pub fn submit_verification_tx(
             return refuse("automatic_consultation_plan_required");
         }
         super::automatic::require_failed_checks(db, task, &args["verification"])?;
+        if super::peer_verification::outstanding(db, task)?
+            .iter()
+            .any(|argv| {
+                !args["verification"]
+                    .as_array()
+                    .is_some_and(|commands| commands.contains(argv))
+            })
+        {
+            return refuse("automatic_required_check_missing");
+        }
         if empty {
             return accept_all_unverified_tx(db, task, revision);
         }
@@ -1636,6 +2390,17 @@ fn accept_all_unverified_tx(db: &Transaction<'_>, task: &str, revision: i64) -> 
         |r| r.get(0),
     )?;
     let mut plan: Value = serde_json::from_str(&raw)?;
+    let ordered_stage: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='OUTCOMES_AWAITING_VERIFICATION'
+          AND json_extract(payload_json,'$.revision')=?)",
+        (task, revision), |row| row.get(0),
+    )?;
+    if ordered_stage
+        || !plan::after_verification(&plan).is_empty()
+        || plan::verified_outcomes_pending(db, task)?
+    {
+        return refuse("verification_required");
+    }
     let current = plan["verification"].as_array().cloned().unwrap_or_default();
     let accepted = super::automatic::owner_accepted_commands(db, task)?;
     if current.is_empty() || current.iter().any(|argv| !accepted.contains(argv)) {
@@ -1667,8 +2432,64 @@ pub fn close_answer_tx(
     if state != TaskState::AnswerReady {
         return refuse("answer_not_expected");
     }
-    match super::completion::complete_tx(db, task, evidence) {
+    let owner_finish: bool = db.query_row(
+        "SELECT coalesce((SELECT json_type(payload_json,'$.owner_finish_answer_event')='integer'
+         AND json_extract(payload_json,'$.revision')=?2 FROM runtime_events
+         WHERE task_id=?1 AND type='ANSWER_SUBMITTED' ORDER BY id DESC LIMIT 1),0)",
+        (task, revision),
+        |r| r.get(0),
+    )?;
+    let expected_checkout: Option<String> = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.owner_finish_checkout_digest') FROM runtime_events
+         WHERE task_id=?1 AND type='ANSWER_SUBMITTED' ORDER BY id DESC LIMIT 1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let outcome = if owner_finish
+        && (evidence.metadata_only || evidence.incomplete || evidence.cap_reached)
+    {
+        refuse("project_revision_unavailable")
+    } else if owner_finish
+        && expected_checkout.is_some()
+        && expected_checkout != evidence.project_digest
+    {
+        refuse("completion_project_revision_changed")
+    } else {
+        super::completion::complete_tx(db, task, evidence)
+    };
+    match outcome {
         Ok(()) => Ok(()),
+        Err(CoreError::Refused(gap @ "sprint_plan_completion_required")) => {
+            event_tx(
+                db,
+                task,
+                "ANSWER_NOT_CERTIFIED",
+                json!({"revision":revision,"reason":gap}),
+            )?;
+            db.execute(
+                "UPDATE runtime_tasks SET synthesis=NULL WHERE task_id=?",
+                [task],
+            )?;
+            domain::state_tx(db, task, TaskState::Planning, None)
+        }
+        Err(CoreError::Refused(
+            gap @ ("completion_project_revision_changed" | "project_revision_unavailable"),
+        )) if owner_finish => {
+            event_tx(
+                db,
+                task,
+                "ANSWER_NOT_CERTIFIED",
+                json!({"revision":revision,"reason":gap}),
+            )?;
+            db.execute(
+                "UPDATE runtime_tasks SET synthesis=NULL WHERE task_id=?",
+                [task],
+            )?;
+            domain::state_tx(db, task, TaskState::Planning, None)
+        }
         Err(CoreError::Refused(gap))
             if [
                 "completion_nodes_incomplete",
@@ -1743,7 +2564,9 @@ mod tests {
     #[test]
     fn direct_followup_binds_exactly_to_completed_planless_answer() {
         let (root, store) = store();
-        lifecycle::TaskMachine::new(&store).create("t", "Compare the existing options", "o").unwrap();
+        lifecycle::TaskMachine::new(&store)
+            .create("t", "Compare the existing options", "o")
+            .unwrap();
         store.write(|db| {
             db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
             submit_answer_tx(db, "t", "coordinator", "first", &json!({"text":"Original comparison"}), None)?;

@@ -1,5 +1,5 @@
 //! Evidence for a single Cargo test target, observed from Cargo's own build output.
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -284,9 +284,9 @@ pub(crate) fn stale(current: &Value, previous: &Value) -> bool {
     current["fresh"] == true
         && previous["fresh"] == false
         && same_artifact(current, previous)
-        && current["source_digest"]
+        && current["observed_checkout_digest"]
             .as_str()
-            .zip(previous["source_digest"].as_str())
+            .zip(previous["observed_checkout_digest"].as_str())
             .is_some_and(|(now, then)| now.len() == 64 && then.len() == 64 && now != then)
 }
 
@@ -399,9 +399,9 @@ mod tests {
         let (passed, mut prior) = run("target");
         assert!(!passed);
         assert_eq!(prior["fresh"], false);
-        prior["source_digest"] = json!(old_digest);
+        prior["observed_checkout_digest"] = json!(old_digest);
         let (_, mut current) = run("target");
-        current["source_digest"] = prior["source_digest"].clone();
+        current["observed_checkout_digest"] = prior["observed_checkout_digest"].clone();
         assert_eq!(current["fresh"], true);
         assert!(!stale(&current, &prior));
         let mtime = source.metadata().unwrap().modified().unwrap();
@@ -419,20 +419,19 @@ mod tests {
         assert_ne!(dirty_digest, old_digest);
         let (passed, mut reused) = run("target");
         assert!(!passed, "the shared target kept the old failing executable");
-        reused["source_digest"] = json!(dirty_digest);
+        reused["observed_checkout_digest"] = json!(dirty_digest);
         assert!(stale(&reused, &prior));
         assert!(!stale(&reused, &Value::Null));
         if check_sandbox {
             let mut pinned = argv.clone();
             let home = PathBuf::from(std::env::var_os("HOME").unwrap());
             assert!(home.parent() == Some(std::env::temp_dir().as_path()));
-            assert!(
-                home.file_name()
-                    .unwrap()
-                    .to_str()
-                    .unwrap()
-                    .starts_with("cw-test-home-")
-            );
+            assert!(home
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("cw-test-home-"));
             let cargo_path = home.join(".cargo/bin/cargo");
             fs::create_dir_all(cargo_path.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(&cargo, &cargo_path).unwrap();

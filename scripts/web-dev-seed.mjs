@@ -1,6 +1,6 @@
 // Private, synthetic fixture. The store is modified only while its service is stopped.
 import {createConnection} from "node:net";
-import {readdir, realpath, readFile, writeFile, lstat, stat} from "node:fs/promises";
+import {readdir, realpath, readFile, writeFile, lstat, stat, mkdir} from "node:fs/promises";
 import {resolve, join, relative, isAbsolute, dirname} from "node:path";
 import {DatabaseSync} from "node:sqlite";
 import {setTimeout as delay} from "node:timers/promises";
@@ -31,6 +31,8 @@ function rpc(method, params) {
   });
 }
 if (process.argv[2] === "register") {
+  await mkdir(resolve(root,"src"),{mode:0o700});
+  await writeFile(resolve(root,"src/synthetic-settings.rs"),"pub const WEBDEV_WAIT_FIXTURE: bool = true;\n",{mode:0o600});
   const project = await rpc("projects.register",{root,displayName:"Web development"});
   await rpc("projects.activate",{projectId:project.projectId});
   let ready = false;
@@ -101,10 +103,47 @@ VALUES ('webdev-worker',${quote(task)},'worker-general','ready','completed','web
 INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
 VALUES (${quote(task)},'NATIVE_GUIDANCE_QUEUED','webdev',${quote(JSON.stringify({request:"webdev-guidance",worker:"webdev-worker",text:"Synthetic queued worker guidance"}))},${quote(at)});`);
   }
+  const goal = "Synthetic original request: measure speed and memory on iOS and Android devices.";
+  const summary = "Synthetic build 47 confirmed on one iPhone; wider device measurements remain unrun.";
+  const plan = {outcomes:[{id:"phone",statement:"Confirm build 47 on iPhone."},{id:"ios",statement:"Measure iOS devices with at least 6 GB memory."}]};
+  const submission = {text:summary,revision:1,outcomes:[{id:"phone",status:"done",evidence:"Owner confirmed iPhone 11 Pro Max."}],not_verified:[
+    {item:"Android speed and memory measurements",blocker:"Android device unavailable."},
+    {item:"iOS speed and memory measurements",blocker:"Other iOS devices unavailable."}
+  ]};
+  sql.push(`UPDATE workspace_tasks SET description=${quote(goal)} WHERE task_id='webdev-draft-0';
+UPDATE runtime_tasks SET goal=${quote(goal)}, plan_json=${quote(JSON.stringify(plan))}, synthesis=${quote(summary)} WHERE task_id='webdev-runtime-0';
+INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+VALUES ('webdev-runtime-0','SYNTHESIS_SUBMITTED','webdev',${quote(JSON.stringify(submission))},${quote(at)});`);
+  const longFuture = "Prepare the independently verified synthetic output and preserve its evidence for the next step. ".repeat(12);
+  const waitPlan={tasks:[{id:"webdev-private-wait-node",role:"worker-general",objective:"Update synthetic shared settings",dependencies:[],scope:["src/synthetic-settings.rs"],stage:"execution"},
+    {id:"webdev-long-future-a",role:"worker-general",objective:longFuture+"First",dependencies:["webdev-private-wait-node"],scope:["src/future-a.rs"],stage:"execution"},
+    {id:"webdev-long-future-b",role:"worker-general",objective:longFuture+"Second",dependencies:["webdev-long-future-a"],scope:["src/future-b.rs"],stage:"execution"}]};
+  sql.push(`UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='webdev-runtime-1';
+UPDATE runtime_tasks SET state='EXECUTING',plan_json=${quote(JSON.stringify(waitPlan))} WHERE task_id='webdev-runtime-2';
+INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
+VALUES ('webdev-runtime-2',1,'webdev-private-wait-node','worker-general','Update synthetic shared settings','[]','["src/synthetic-settings.rs"]','execution','pending');
+INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status) VALUES
+ ('webdev-runtime-2',1,'webdev-long-future-a','worker-general',${quote(longFuture+'First')},'["webdev-private-wait-node"]','["src/future-a.rs"]','execution','pending'),
+ ('webdev-runtime-2',1,'webdev-long-future-b','worker-general',${quote(longFuture+'Second')},'["webdev-long-future-a"]','["src/future-b.rs"]','execution','pending');
+INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+VALUES ('webdev-runtime-2','NATIVE_WRITE_CONFLICT_WAITING','webdev',${quote(JSON.stringify({node:"webdev-private-wait-node",holder_task:"webdev-runtime-1",paths:["src/synthetic-settings.rs"]}))},${quote(at)});`);
   sql.push("COMMIT;");
   sqlite(sql.join("\n"));
   if(sqlite("SELECT count(*) FROM host_transcript WHERE session_id LIKE 'webdev-session-%';")!=="3600")
     throw Error("Fixture history count mismatch");
   database.close();
+  // Product state represents the already accepted decision; the runtime store above
+  // supplies the result and its structured disclosures through the real service.
+  const productDir=resolve(scratch,"state/cortex-workspace-dev/product");
+  await mkdir(productDir,{recursive:true,mode:0o700});
+  const productFile=join(productDir,`${projectId}.json`);
+  const product=await readFile(productFile,"utf8").then(JSON.parse,()=>({tasks:{},sprints:[],messages:[],comments:{},drafts:{}}));
+  product.tasks ??= {};
+  // A restored-task hold fences startup drivers. These are synthetic read-only
+  // presentation fixtures: no native engine may be resumed by service recovery.
+  product.tasks["webdev-draft-1"]={archiveHold:"stopped"};
+  product.tasks["webdev-draft-2"]={archiveHold:"stopped"};
+  product.tasks["webdev-draft-0"]={title:"Synthetic history 0",titleState:"user",status:"done",acceptance:{version:"1",digest:"synthetic-accepted",automatic:true,open:{failed:0,not_run:0,unverified:0}},integration:{method:"squash",targetBranch:"main",digest:"synthetic-accepted",automatic:true},work:"merged"};
+  await writeFile(productFile,JSON.stringify(product),{mode:0o600});
   console.log("Seeded three synthetic tasks, 3600 transcript rows, and one worker node.");
 } else throw Error("Expected register or store");

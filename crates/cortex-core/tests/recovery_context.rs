@@ -360,12 +360,25 @@ fn goals_and_followups_at_the_message_cap_stay_under_the_ceiling() {
     .unwrap();
     let v = s.read(|db| snapshot(db, "t")).unwrap();
     let text = v.to_string();
-    assert!(text.chars().count() <= cortex_core::recovery_context::MAX_CHARACTERS, "{}", text.chars().count());
+    assert!(
+        text.chars().count() <= cortex_core::recovery_context::MAX_CHARACTERS,
+        "{}",
+        text.chars().count()
+    );
     assert_eq!(v["original_goal"]["clipped"], true);
     assert_eq!(v["original_goal"]["size_chars"], cap);
-    assert!(v["original_goal"]["how_to_read"].as_str().unwrap().contains("read_source"));
-    assert!(!text.contains(&"g".repeat(33_000)), "a long goal is carried as a preview");
-    assert!(!text.contains(&"f".repeat(5_000)), "a long follow-up is carried as a preview");
+    assert!(v["original_goal"]["how_to_read"]
+        .as_str()
+        .unwrap()
+        .contains("read_source"));
+    assert!(
+        !text.contains(&"g".repeat(33_000)),
+        "a long goal is carried as a preview"
+    );
+    assert!(
+        !text.contains(&"f".repeat(5_000)),
+        "a long follow-up is carried as a preview"
+    );
 }
 #[test]
 fn maximum_size_plans_fit_and_keep_own_objective_whole() {
@@ -513,6 +526,30 @@ fn environment_preflight_and_rule_files_are_in_the_capsule() {
     let v = s.read(|db| snapshot(db, "t")).unwrap();
     assert_eq!(v["environment"]["recorded"], false);
     assert_eq!(v["rule_file_protection"]["paths"], json!([]));
+    assert!(v["rule_file_protection"]["note"]
+        .as_str()
+        .unwrap()
+        .contains("no default write protection"));
+    assert!(v["rule_file_protection"]["note"]
+        .as_str()
+        .unwrap()
+        .contains("explicit owner deny-write"));
+    s.write(|db| {
+        lifecycle::event_tx(
+            db,
+            "t",
+            "USER_STEERING",
+            json!({
+                "text":"deny-write: AGENTS.md", "deny_write":["AGENTS.md"],
+                "delivery":"boundary", "request":"m-rule-denial"
+            }),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let v = s.read(|db| snapshot(db, "t")).unwrap();
+    assert_eq!(v["owner_write_denials"]["paths"], json!(["AGENTS.md"]));
+    assert_eq!(v["rule_file_protection"]["paths"], json!([]));
     s.write(|db| {
         lifecycle::event_tx(db, "t", "ENVIRONMENT_PREFLIGHT", json!({"gh_auth":{"status":"old"}}))?;
         lifecycle::event_tx(db, "t", "ENVIRONMENT_PREFLIGHT",
@@ -609,7 +646,13 @@ fn brief_lists_predecessor_reports_constraints_and_acceptance() {
     assert_eq!(decision["question"], "Which transfer route?");
     assert_eq!(decision["answer"], "Use the configured SSH alias.");
     assert_eq!(decision["complete"], true);
-    assert_eq!(brief["constraints"]["owner_decisions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        brief["constraints"]["owner_decisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(brief["report"]["template"], "implementation");
     assert_eq!(brief["user_question_language"], "en");
     assert_eq!(
@@ -623,7 +666,10 @@ fn brief_lists_predecessor_reports_constraints_and_acceptance() {
         review.get("predecessor_reports").is_none(),
         "a review reads its review_packet"
     );
-    assert_eq!(review["constraints"]["owner_decisions"][0]["question"], "Which transfer route?");
+    assert_eq!(
+        review["constraints"]["owner_decisions"][0]["question"],
+        "Which transfer route?"
+    );
     assert_eq!(review["constraints"]["owner_decisions_omitted"], 1);
     assert_eq!(review["report"]["sections"][0]["heading"], "## Verdict");
     drop(s);
@@ -769,11 +815,18 @@ test result: FAILED. 2 passed; 1 failed\nStep 2: exit=101, 122.47s\nStep 3: exit
 fn unresolved_commands_keep_legacy_receipt_precedence_and_start_order() {
     let p = Project::new();
     let s = p.open();
-    TaskMachine::new(&s).create("t", "Recovery goal", "owner").unwrap();
+    TaskMachine::new(&s)
+        .create("t", "Recovery goal", "owner")
+        .unwrap();
     s.write(|db| {
-        let started = |reference| lifecycle::event_tx(
-            db, "t", "NATIVE_COMMAND_STARTED", json!({"ref": reference, "argv": ["test"]}),
-        );
+        let started = |reference| {
+            lifecycle::event_tx(
+                db,
+                "t",
+                "NATIVE_COMMAND_STARTED",
+                json!({"ref": reference, "argv": ["test"]}),
+            )
+        };
         let finished = |payload| lifecycle::event_tx(db, "t", "NATIVE_COMMAND_FINISHED", payload);
         finished(json!({"ref": "earlier"}))?;
         started("earlier")?;
@@ -783,19 +836,33 @@ fn unresolved_commands_keep_legacy_receipt_precedence_and_start_order() {
         started("unrelated")?;
         finished(json!({"receipt": {"tool_call_ref": "modern"}, "ref": "unrelated"}))?;
         finished(json!({"receipt": {"tool_call_ref": null}, "ref": "legacy"}))?;
-        lifecycle::event_tx(db, "t", "NATIVE_COMMAND_RECOVERED",
-            json!({"ref": "recovered", "handle_state": "unknown", "outcome": "unknown"}))?;
+        lifecycle::event_tx(
+            db,
+            "t",
+            "NATIVE_COMMAND_RECOVERED",
+            json!({"ref": "recovered", "handle_state": "unknown", "outcome": "unknown"}),
+        )?;
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let capsule = s.read(|db| snapshot(db, "t")).unwrap();
-    let references: Vec<_> = capsule["unresolved_commands"].as_array().unwrap().iter()
-        .map(|row| row["ref"].as_str().unwrap()).collect();
+    let references: Vec<_> = capsule["unresolved_commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["ref"].as_str().unwrap())
+        .collect();
     assert_eq!(references, ["earlier", "unrelated"]);
-    assert_eq!(s.read(|db| Ok(db.query_row(
-        "SELECT json_extract(payload_json,'$.outcome') FROM runtime_events
+    assert_eq!(
+        s.read(|db| Ok(db.query_row(
+            "SELECT json_extract(payload_json,'$.outcome') FROM runtime_events
          WHERE task_id='t' AND type='NATIVE_COMMAND_RECOVERED'",
-        [], |row| row.get::<_, String>(0)
-    )?)).unwrap(), "unknown");
+            [],
+            |row| row.get::<_, String>(0)
+        )?))
+        .unwrap(),
+        "unknown"
+    );
 }
 
 #[test]
@@ -804,19 +871,34 @@ fn legacy_and_live_read_only_recovery_agree_without_installing_projection() {
 
     let project = Project::new();
     let store = project.open();
-    TaskMachine::new(&store).create("t", "Recovery goal", "owner").unwrap();
-    store.write(|db| {
-        for reference in ["settled", "unresolved"] {
-            lifecycle::event_tx(db, "t", "NATIVE_COMMAND_STARTED",
-                json!({"ref":reference,"argv":["test"]}))?;
-        }
-        lifecycle::event_tx(db, "t", "NATIVE_COMMAND_FINISHED",
-            json!({"receipt":{"tool_call_ref":"settled"}}))?;
-        Ok(())
-    }).unwrap();
+    TaskMachine::new(&store)
+        .create("t", "Recovery goal", "owner")
+        .unwrap();
+    store
+        .write(|db| {
+            for reference in ["settled", "unresolved"] {
+                lifecycle::event_tx(
+                    db,
+                    "t",
+                    "NATIVE_COMMAND_STARTED",
+                    json!({"ref":reference,"argv":["test"]}),
+                )?;
+            }
+            lifecycle::event_tx(
+                db,
+                "t",
+                "NATIVE_COMMAND_FINISHED",
+                json!({"receipt":{"tool_call_ref":"settled"}}),
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let read = |s: &Store| s.read(|db| snapshot(db, "t")).unwrap();
     let installed = read(&store);
-    assert_eq!(installed["unresolved_commands"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        installed["unresolved_commands"].as_array().unwrap().len(),
+        1
+    );
     assert_eq!(installed["unresolved_commands"][0]["ref"], "unresolved");
     drop(store);
 
@@ -832,37 +914,55 @@ fn legacy_and_live_read_only_recovery_agree_without_installing_projection() {
          DROP INDEX runtime_command_outcomes_ref;
          DROP TABLE runtime_open_commands;
          DROP TABLE runtime_open_commands_dirty;",
-    ).unwrap();
+    )
+    .unwrap();
     drop(db);
 
     let before = std::fs::read(&database).unwrap();
     for mode in [OpenMode::LiveReadOnly, OpenMode::InspectImmutable] {
         let reader = Store::open(project.key(), mode).unwrap();
         assert_eq!(read(&reader), installed);
-        assert!(!reader.read(|db| Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='runtime_open_commands')",
-            [], |row| row.get::<_, bool>(0)
-        )?)).unwrap());
+        assert!(!reader
+            .read(|db| Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='runtime_open_commands')",
+                [],
+                |row| row.get::<_, bool>(0)
+            )?))
+            .unwrap());
     }
     assert_eq!(std::fs::read(&database).unwrap(), before);
     let writer = project.open();
     assert_eq!(read(&writer), installed);
-    assert_eq!(writer.read(|db| Ok(db.query_row(
-        "SELECT count(*) FROM runtime_open_commands WHERE task_id='t'",
-        [], |row| row.get::<_, i64>(0)
-    )?)).unwrap(), 1);
-    writer.write(|db| {
-        db.execute("DELETE FROM runtime_events WHERE task_id='t' AND type='NATIVE_COMMAND_FINISHED'", [])?;
-        Ok(())
-    }).unwrap();
+    assert_eq!(
+        writer
+            .read(|db| Ok(db.query_row(
+                "SELECT count(*) FROM runtime_open_commands WHERE task_id='t'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )?))
+            .unwrap(),
+        1
+    );
+    writer
+        .write(|db| {
+            db.execute(
+                "DELETE FROM runtime_events WHERE task_id='t' AND type='NATIVE_COMMAND_FINISHED'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let reader = Store::open(project.key(), OpenMode::LiveReadOnly).unwrap();
     let journal = read(&reader);
     assert_eq!(journal["unresolved_commands"][0]["ref"], "settled");
     assert_eq!(journal["unresolved_commands"][1]["ref"], "unresolved");
-    assert!(reader.read(|db| Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_open_commands_dirty WHERE task_id='t')",
-        [], |row| row.get::<_, bool>(0)
-    )?)).unwrap());
+    assert!(reader
+        .read(|db| Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_open_commands_dirty WHERE task_id='t')",
+            [],
+            |row| row.get::<_, bool>(0)
+        )?))
+        .unwrap());
     drop(reader);
     drop(writer);
     assert_eq!(read(&project.open()), journal);
@@ -872,7 +972,9 @@ fn legacy_and_live_read_only_recovery_agree_without_installing_projection() {
 fn command_count_marks_a_lower_bound_only_after_the_limit() {
     let p = Project::new();
     let s = p.open();
-    TaskMachine::new(&s).create("t", "Bounded goal", "owner").unwrap();
+    TaskMachine::new(&s)
+        .create("t", "Bounded goal", "owner")
+        .unwrap();
     let read = || s.read(|db| snapshot(db, "t")).unwrap();
     let add_commands = |count| {
         s.write(|db| {
@@ -880,20 +982,26 @@ fn command_count_marks_a_lower_bound_only_after_the_limit() {
                 lifecycle::event_tx(db, "t", "NATIVE_COMMAND_DIAGNOSTIC", json!({}))?;
             }
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
     };
     assert_eq!(read()["command_events_not_restated"], 0);
     add_commands(1023);
     let below = read();
     assert_eq!(below["command_events_not_restated"], 1023);
-    assert!(below.get("command_events_not_restated_is_lower_bound").is_none());
+    assert!(below
+        .get("command_events_not_restated_is_lower_bound")
+        .is_none());
     s.write(|db| {
         lifecycle::event_tx(db, "t", "native-command-legacy", json!({}))?;
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let exact = read();
     assert_eq!(exact["command_events_not_restated"], 1024);
-    assert!(exact.get("command_events_not_restated_is_lower_bound").is_none());
+    assert!(exact
+        .get("command_events_not_restated_is_lower_bound")
+        .is_none());
     add_commands(1);
     let above = read();
     assert_eq!(above["command_events_not_restated"], 1024);

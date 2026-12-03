@@ -6,7 +6,7 @@ import { createTicker } from "./freshness";
 import { PR_UNKNOWN, viewPrItem } from "./git-actions-model";
 import { A, Count, I, Keyed, useWantOverview } from "./kit";
 import { Action, ActionBar, Row, Strip, Whole } from "./layout";
-import { AcceptBlocker, AcceptButton, OpenChecks, Outcomes } from "./review";
+import { AcceptBlocker, AcceptButton, OpenChecks, Outcomes, ResultScope } from "./review";
 import { ResultText } from "./result-text";
 import { acceptBlocked, behindTarget, conflictFacts, mergeControls, repoOf, cxOf, blockWord, fileName, fileResolved, finishBlocked, noCommitReason, RESOLVE_STEPS, taskCheckout, type Cx } from "./review-model";
 import type { Route } from "./router";
@@ -147,11 +147,11 @@ export function ReadyPanel(props: { m: SessionModel; route: TaskRoute }) {
     <Show when={t().integration?.method === "squash"}>{(() => {
       const i = () => t().integration!;
       return <div class="rcard"><div class="rcard-h"><I n="merge" s={14} class="st-merge" />Merged into <span class="mono">{i().targetBranch}</span><span class="r">Squash merge</span></div>
-        <div class="rcard-b"><ResultText text={t().result?.summary} /></div><ActionBar place="card" class="rv-card-f"><A class="btn btn-line btn-sm" to={at("diff")}>Review the diff</A></ActionBar></div>;
+        <div class="rcard-b"><ResultText text={t().result?.summary} /></div><Show when={t().result}>{result => <ResultScope result={result()} machineId={props.m.view.machine.id} />}</Show><ActionBar place="card" class="rv-card-f"><A class="btn btn-line btn-sm" to={at("diff")}>Review the diff</A></ActionBar></div>;
     })()}</Show>
-    <Show when={t().status === "ready_to_merge" && !same() && nothingToCommit(t()) && t().integrationFacts?.alreadyInTarget === true}>
+    <Show when={t().status === "ready_to_merge" && !same() && nothingToCommit(t()) && contained()}>
       <div class="rcard" data-no-file-changes><div class="rcard-h"><I n="check" s={14} />No file changes — the result is the report</div>
-        <ActionBar place="card" class="rv-card-f"><A class="btn btn-line btn-sm" to={{ name: "task", machine: props.route.machine, task: props.route.task }}>Open the report</A><CloseAsIs /></ActionBar></div>
+        <ActionBar place="card" class="rv-card-f"><A class="btn btn-line btn-sm" to={{ name: "task", machine: props.route.machine, task: props.route.task }}>Open the report</A></ActionBar></div>
     </Show>
     <Show when={!same()}>
     <Show when={ws.store.mode === "real" && (t().conflict !== "none" || !!merge()?.freshChecks)}><RealMergeStatus task={t()} route={props.route} summary /></Show>
@@ -186,7 +186,7 @@ export function ReadyPanel(props: { m: SessionModel; route: TaskRoute }) {
           <Show when={t().integrationFacts?.commitAvailable}><button class="btn btn-primary btn-sm" aria-disabled={finish() ? "true" : undefined} data-why={finish()} {...ws.needs("integrate")} onClick={() => { if (!finish()) ws.open({ kind: "merge", taskId: t().id, how: "squash" }); }}>Commit to <span class="l-branch">{view().target}</span>…</button></Show>
         </ActionBar></div>
     </Show>
-    <Show when={t().integration?.method === "commit"}><div class="rcard"><div class="rcard-h"><I n="check" s={14} />{t().integration?.automatic ? view().fact.text : `Committed to ${t().integration!.targetBranch}`}</div><div class="rcard-b"><ResultText text={t().result?.summary} /></div></div></Show>
+    <Show when={t().integration?.method === "commit"}><div class="rcard"><div class="rcard-h"><I n="check" s={14} />{t().integration?.automatic ? view().fact.text : `Committed to ${t().integration!.targetBranch}`}</div><div class="rcard-b"><ResultText text={t().result?.summary} /></div><Show when={t().result}>{result => <ResultScope result={result()} machineId={props.m.view.machine.id} />}</Show></div></Show>
     <Show when={t().status === "ready_to_merge" && contained()}>
       <div class="rcard"><div class="rcard-h"><I n="check" s={14} />Already in {t().integrationFacts!.targetBranch}</div>
         <div class="rcard-b">The task's recorded content landed in the local target branch. No Git operation is needed. Close it when you are ready; this records your closing decision only.</div>
@@ -216,6 +216,7 @@ export function ReadyPanel(props: { m: SessionModel; route: TaskRoute }) {
       <div class="rcard-h"><I n="merge" s={14} class="st-merge" />Ready to merge<span class="r">Accepted{acceptedVersionSuffix(a())} {a().automatic ? "automatically" : "by you"}{a().at != null ? `, ${clock(a().at!)}` : ""}</span></div>
       <div class="rcard-b"><ResultText text={t().result?.summary} /><Show when={view().sprint && dependents().length > 0}> This task is part of the {view().sprint!.description} sprint, and <A class="lnk" to={{ name: "task", machine: view().machine.id, task: dependents()[0].id }}>{dependents()[0].title}</A> depends on its checked result. The queue does not wait for a merge.</Show></div>
       <Outcomes checks={t().result?.checks ?? []} />
+      <Show when={t().result}>{result => <ResultScope result={result()} machineId={props.m.view.machine.id} />}</Show>
       <Show when={t().integration?.method === "pr"}><CreatedPrRow task={t()} /></Show>
       <Show when={!noGit()} fallback={<ActionBar place="card" class="rv-card-f"><SetUpGit /><CloseAsIs /></ActionBar>}>
       <ActionBar place="card" class="rv-card-f" start={<Flow from={t().checkout.branch} to={view().target} behind={behind()} />}>

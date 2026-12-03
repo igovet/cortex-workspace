@@ -79,7 +79,11 @@ pub(super) async fn execute(
             .ok_or(CoreError::Refused("invalid_request_key"))?;
         if arguments["final"] != false && !is_replay(db, &i.task, &c.channel_id, key)? {
             let changed = crate::native_project::changed_plan_inputs(
-                db, &root, &i.task, &c.channel_id, checkout.as_ref(),
+                db,
+                &root,
+                &i.task,
+                &c.channel_id,
+                checkout.as_ref(),
             )?;
             if !changed.is_empty() {
                 return Ok(crate::native_project::changed_plan_inputs_reply(changed));
@@ -120,12 +124,16 @@ pub(crate) fn submit_in_tx(
     let replay = is_replay(db, task, actor, key)?;
     if !replay {
         if tasks.to_string().len() > MAX_PART_BYTES {
-            return refused_submission(db, task, PlanError {
-                code: "plan_part_too_large",
-                detail: format!(
-                    "this part exceeds {MAX_PART_BYTES} UTF-8 bytes; send fewer tasks per part"
-                ),
-            });
+            return refused_submission(
+                db,
+                task,
+                PlanError {
+                    code: "plan_part_too_large",
+                    detail: format!(
+                        "this part exceeds {MAX_PART_BYTES} UTF-8 bytes; send fewer tasks per part"
+                    ),
+                },
+            );
         }
         let (next, so_far) = sprint_planning::draft(db, task)?;
         if part != 1 && part != next {

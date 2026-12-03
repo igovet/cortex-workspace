@@ -875,8 +875,10 @@ fn git(args: &[&str], cwd: &Path) -> bool {
 fn main() {
     let scripts = scripts();
     let recording = std::env::var_os("CORTEX_PARITY_RECORD").is_some();
-    assert!(!recording || !workspace_protocol::channel::current().is_dev(),
-        "the historical oracle records only the release channel");
+    assert!(
+        !recording || !workspace_protocol::channel::current().is_dev(),
+        "the historical oracle records only the release channel"
+    );
     let mut cases = Cases {
         count: 0,
         failures: Vec::new(),

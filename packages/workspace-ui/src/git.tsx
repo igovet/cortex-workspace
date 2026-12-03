@@ -1,3 +1,4 @@
+import { FileContext } from "./result-links";
 import { CopyButton } from "./message-copy";
 import { createMemo, createSignal, createUniqueId, For, onCleanup, Show } from "solid-js";
 import { draftNotice, WRITING_CHANGES } from "./copy";
@@ -5,7 +6,7 @@ import { GitLetter } from "./diff";
 import type { CheckoutOperation, Commit, GitFile, ProjectRepo, RepoCheckout } from "@cortex/workspace-domain";
 import { DIRTY, operationWord, pullResolving, STOPPED, stoppedPull, trackedChanges, updateBlocked } from "./git-actions-model";
 import { useWs } from "./ctx";
-import { A, Count, I, Keyed, MenuItem, place, Pop, useWantOverview } from "./kit";
+import { A, Count, I, Keyed, MenuItem, Modal, place, Pop, useWantOverview } from "./kit";
 import { ActionBar, revealCutIn, SectionHead, Toolbar } from "./layout";
 import { conflictFacts, dirName, fileName, fileResolved, inConflict, mergeControls, worktreeRows, worktreeState, type WorktreeRow } from "./review-model";
 import type { Route } from "./router";
@@ -19,7 +20,7 @@ const Row = (props: { path: string; status: string; children?: unknown }) => <>
 function FileRow(props: { f: GitFile; c: RepoCheckout; go: (path: string) => void }) {
   const ws = useWs();
   const staged = () => props.f.stage === "staged";
-  return <div class="gf"><button class="ws-gf" onClick={() => props.go(props.f.path)}><Row path={props.f.path} status={props.f.status} /><Show when={props.f.filter}><span class="cap muted">{props.f.filter === "lfs" ? "Git LFS" : `Filter: ${props.f.filter}`}</span></Show></button>
+  return <div class="gf"><FileContext path={props.f.path} source={() => ({ projectId: props.c.projectId, taskId: props.c.taskId ?? undefined, checkoutId: props.c.id, projectCode: !props.c.taskId })}><button class="ws-gf" onClick={() => props.go(props.f.path)}><Row path={props.f.path} status={props.f.status} /><Show when={props.f.filter}><span class="cap muted">{props.f.filter === "lfs" ? "Git LFS" : `Filter: ${props.f.filter}`}</span></Show></button></FileContext>
     <span class="acts">
       <Show when={!staged()}><button data-tooltip="" class="ib" aria-label={`Revert ${fileName(props.f.path)}`} {...ws.needs("git_revert")} onClick={() => ws.open({ kind: "revert", checkoutId: props.c.id, path: props.f.path })}><I n="undo" s={14} /></button></Show>
       <button data-tooltip="" class="ib" aria-label={`${staged() ? "Unstage" : "Stage"} ${fileName(props.f.path)}`} {...ws.needs("git_stage")} onClick={() => ws.run({ type: "git_stage", checkoutId: props.c.id, path: props.f.path, staged: !staged() })}><I n={staged() ? "minus" : "plus"} s={14} /></button>
@@ -189,7 +190,7 @@ function Worktrees(props: { repo: ProjectRepo | null; summary: ProjectSummary; p
     <span><span class={`st ${r().state.tone}`}><I n={r().state.icon} s={12} class={r().state.spin ? "spin" : undefined} />{r().state.label}</span></span>
     <button data-tooltip="" class="ib ws-ib" aria-label={`Actions for ${r().branch}`} onClick={e => open(r(), e.currentTarget)}><I n="more" s={14} /></button>
   </div>;
-  return <div class="hist" aria-label="Branches and worktrees">
+  return <div class="hist git-checkouts" aria-label="Branches and worktrees">
     <Show when={main()}>{m => <>
       <SectionHead class="ws-wg" title="Project folder" />
       <div class="gt"><div class="gr" style={{ "--cols": COLS }}><span class="trunc"><span class="mono ws-fg">{m().branch}</span><span class="sub">{m().path}</span></span><span class="cap muted trunc">Git default branch</span><span class="cap tnum">{m().ahead} / {m().behind}</span><span><span class="st st-idle"><I n="file" s={12} />{m().files.length ? `${m().files.length} uncommitted` : "Clean"}</span></span>
@@ -322,6 +323,24 @@ export function CheckoutButton(props: { repo: ProjectRepo; checkout: RepoCheckou
   const ws = useWs();
   const main = () => props.repo.checkouts.filter(c => c.kind === "main");
   const trees = () => props.repo.checkouts.filter(c => c.kind === "worktree");
+  const otherBranches = () => props.repo.branches.filter(b => !props.repo.checkouts.some(c => c.branch === b.name));
+  const [branch, setBranch] = createSignal<string | null>(null);
+  const [read, setRead] = createSignal<import("@cortex/workspace-domain").BranchRead | null>(null);
+  const [error, setError] = createSignal("");
+  const [loading, setLoading] = createSignal(false);
+  let request = 0;
+  const load = async (name: string, location: { directory?: string; file?: string; headSha?: string } = {}) => {
+    const id = ++request; setLoading(true); setError("");
+    try {
+      if (!ws.store.readBranch) throw new Error("Branch browsing is unavailable on this service.");
+      const result = await ws.store.readBranch(props.repo.projectId, name, location);
+      if (id === request) setRead(result);
+    } catch (e) { if (id === request) { setRead(null); setError(e instanceof Error ? e.message : "Could not read this branch."); } }
+    finally { if (id === request) setLoading(false); }
+  };
+  const openBranch = (name: string) => { setBranch(name); setRead(null); void load(name); };
+  const closeBranch = () => { request++; setBranch(null); setRead(null); };
+
   const sub = (c: RepoCheckout) => { const v = c.taskId ? ws.store.index().byId.get(c.taskId) : null; return v ? `${v.task.title}, ${worktreeState(ws.store.state(), c).label.toLowerCase()}` : c.kind === "main" ? `${c.path}, ${c.files.length} uncommitted file${c.files.length === 1 ? "" : "s"}` : c.unavailable ? "Unavailable" : "No task"; };
   return <>
     <button class="scope-btn l-scope" popovertarget="m-checkout" aria-label={`Checkout: ${props.checkout.branch}`}><I n="branch" s={14} class="faint" /><span class="faint ws-w400 l-compact-hide">{props.checkout.kind === "main" ? "Project folder" : "Worktree"}</span><span class="mono trunc ws-scope">{props.checkout.branch}</span><I n="chevron-down" s={12} /></button>
@@ -330,7 +349,26 @@ export function CheckoutButton(props: { repo: ProjectRepo; checkout: RepoCheckou
       <For each={main()}>{c => <MenuItem icon="folder" label={<span class="mono">{c.branch}</span>} sub={sub(c)} check={c.id === props.checkout.id} onSelect={() => props.onPick(c.id)} />}</For>
       <div class="mi-h">Worktrees</div>
       <For each={trees()}>{c => <MenuItem icon="branch" label={<span class="mono">{c.branch}</span>} sub={sub(c)} check={c.id === props.checkout.id} onSelect={() => props.onPick(c.id)} />}</For>
+      <Show when={otherBranches().length}><div class="mi-h">Other branches</div>
+        <For each={otherBranches()}>{b => <MenuItem icon="branch" label={<span class="mono">{b.name}</span>} sub="Browse committed files and history" onSelect={() => openBranch(b.name)} />}</For>
+      </Show>
     </Pop>
+    <Modal open={branch() !== null} onClose={closeBranch} label="Browse branch">
+      <h2>Browse {branch()}</h2>
+      <p>Committed files and history. The project folder and worktrees are unchanged.</p>
+      <Show when={loading()}><p>Loading branch…</p></Show>
+      <Show when={error()}>{message => <p role="alert">{message()}</p>}</Show>
+      <Show when={read()}>{r => <>
+        <p class="mono">{r().headSha}</p>
+        <Show when={r().path !== undefined} fallback={<>
+          <h3>Files {r().directory || "/"}</h3>
+          <Show when={r().directory}><button class="btn btn-line" onClick={() => void load(branch()!, { directory: r().directory!.split("/").slice(0, -1).join("/"), headSha: r().headSha })}>Up</button></Show>
+          <ul><For each={r().entries ?? []}>{entry => <li><button class="btn btn-line" disabled={entry.kind !== "file" && entry.kind !== "directory"} onClick={() => void load(branch()!, { [entry.kind === "directory" ? "directory" : "file"]: entry.path, headSha: r().headSha })}>{entry.name}{entry.kind === "directory" ? "/" : ""}</button></li>}</For></ul>
+          <h3>History (up to 100 commits)</h3><ul><For each={r().commits ?? []}>{commit => <li><span class="mono">{commit.sha.slice(0, 8)}</span> {commit.message}</li>}</For></ul>
+        </>}><h3>{r().path}</h3><button class="btn btn-line" onClick={() => void load(branch()!, { directory: r().path!.split("/").slice(0, -1).join("/"), headSha: r().headSha })}>Back to files</button><Show when={r().text !== null && r().text !== undefined} fallback={<p>This file cannot be displayed as text.</p>}><pre>{r().text}</pre></Show></Show>
+      </>}</Show>
+      <ActionBar place="dialog"><button class="btn btn-line" onClick={closeBranch}>Close</button></ActionBar>
+    </Modal>
   </>;
 }
 

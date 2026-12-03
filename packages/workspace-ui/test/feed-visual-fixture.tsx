@@ -1,6 +1,9 @@
 import { render } from "solid-js/web";
 import { emptyWorkspace, emptySession, type Activity, type Worker } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
+import { createRealPort } from "../src/port/real";
+import { inlineToolExample } from "./inline-tool-example";
+import { attemptMachine } from "./conversation-attempt-machine";
 import "../src/mockup-styles.css";
 import "../src/workspace.css";
 
@@ -71,11 +74,61 @@ const port: any = {
   },
 };
 const selectedView = new URLSearchParams(location.search).get("view") ?? "worker";
+const query = new URLSearchParams(location.search);
+const phoneShell = query.has("phone");
+if (selectedView === "batch-worker" || selectedView === "batch-conversation") {
+  port.readReport = async (task: string, id: string) => {
+    if (task !== "t" || id !== "r_0123456789ab") throw Error("Report unavailable");
+    return {reportId: id, title: "Retry policy review", sha256: "a".repeat(64), markdown: "The retry rule was reviewed.", totalCharacters: 28, nextCursor: null, partial: false};
+  };
+  const title = "mcp.cortex.read_batch";
+  const calls = [
+    { id: "docs", tool: "project_read", arguments: { path: "docs/project" } },
+    { id: "code", tool: "project_read", arguments: { path: "src/sync/retry.rs" } },
+    { id: "test", tool: "project_read", arguments: { path: "tests/sync/retry_policy.rs" } },
+    { id: "report", tool: "read_report", arguments: { report_id: "r_0123456789ab" } },
+  ];
+  const statuses = ["paged", "ok", "not_run", "deferred"];
+  const detail = { title, kind: "other", status: "failed", callId: "batch-example", input: JSON.stringify({ calls }),
+    batchResults: calls.map(({id, tool}, i) => ({ id, tool, status: statuses[i] })),
+    batchNotice: "More pages to read (1). Results retained for a separate read (1).",
+    failure: "Did not run: test (project_read: batch_budget_exhausted)." };
+  const brief = "Check retry handling in the sync client";
+  Object.assign(s.tasks[0], { title: brief, description: brief });
+  s.workers = [worker({ status: "working", result: null, goal: brief, activity: [
+    { sequence: 1, kind: "note", text: "Checking retry handling against the project notes and tests.", at: 1000 },
+    { sequence: 2, kind: "tool", text: title, args: step(detail), at: 1400 },
+  ] })];
+  session.timeline = [
+    { id: "said", kind: "cortex", text: "I’m checking the implementation, tests and review notes together." },
+    { id: "batch", kind: "fold", text: "Read batch", steps: ["Workspace step: " + step(detail)] },
+  ];
+}
+if (selectedView === "inline-worker" || selectedView === "inline-conversation") inlineToolExample(s, worker({}));
+if (selectedView === "file-wait") {
+  const title = "Подготовить частную передачу текущей версии проекта и проверить документы по результатам независимого ревью";
+  const paths = Array.from({ length: 8 }, (_, i) => `docs/project/документы-передачи/проверка-результатов-независимого-ревью-раздел-${i + 1}.md`);
+  s.tasks.push({ ...s.tasks[0], id: "holder", title, executionId: "h" });
+  s.tasks[0].warnings = ["waiting_for_files"];
+  s.tasks[0].filesWait = { message: "Waiting for file access", holder: { holderTaskId: "holder", paths, releaseTarget: paths[0] } };
+}
+if (selectedView === "answered-question") {
+  Object.assign(s.tasks[0], { title: "Наблюдение за очередью", description: "Проверь, как выполняются запуски в очереди." });
+  const prompt = "Наблюдение за очередью остановлено. Другие задачи могут продолжать работу с общими файлами. Уже запущенные операции продолжаются, остальные источники ожидают своей очереди.\n\nДля дальнейшего наблюдения нужен только временный каталог `.cache/observations/`. Выбор определит, продолжится ли чтение статуса сегодня. Как поступаем?";
+  session.decisions = [{ id: "archive", kind: "question", workerId: null, from: "coordinator", at: null, withdrawn: false,
+    text: prompt, options: [{ label: "Продолжить сейчас, только с папкой .cache", sub: "Проверять статус до завершения." }, { label: "Остановить наблюдение" }],
+    answer: { text: "Продолжить сейчас, только с папкой .cache", at: Date.UTC(2026, 11, 3, 15, 19) } }];
+  session.timeline = [
+    { id: "before", kind: "cortex", text: "Оба запуска ещё выполняются. Файлы проекта свободны." },
+    { id: "pair", kind: "decision", decisionId: "archive" },
+    { id: "after", kind: "cortex", text: "Продолжаю наблюдение за очередью и сохраняю результаты во временной папке." },
+  ];
+}
 if (selectedView === "links") {
   s.projects[0].repository = "/fixture";
   s.repos = [{ projectId: "p", remote: "", tree: ["src/app.ts"], sources: { "src/app.ts": "line one\nline two\nline three\n" }, commits: [], branches: [], fetchedAt: null,
     checkouts: [{ id: "p:main", projectId: "p", kind: "main", path: "/fixture", branch: "main", files: [], sources: {}, taskId: null, label: null, base: "main", ahead: 0, behind: 0, behindOf: {}, draft: "", updateConflict: null }] }];
-  session.decisions = [{ id: "links", kind: "question", from: "", workerId: null, at: null,
+  session.decisions = [{ id: "links", kind: "question", from: "coordinator", workerId: null, at: null,
     text: "Which layout should use `src/app.ts:2`?",
     options: [{ label: "**Keep** the compact layout", sub: "See [design notes](/tmp/mock-workspace/a-very-long-example-design-notes-path-that-must-wrap.md)", optionId: "keep" },
       { label: "Move to `grid`", sub: "Read the final behavior in `src/app.ts:3`.", optionId: "grid" }], answer: null, withdrawn: false }];
@@ -94,7 +147,7 @@ if (selectedView === "review") {
       ] }
   });
 }
-const VIEW: Record<string, string> = { links: "/m/local/t/t", review: "/m/local/t/t/changes", worker: "/m/local/t/t/workers/w", working: "/m/local/t/t/workers/w2", coordinator: "/m/local/t/t/workers/cortex", conversation: "/m/local/t/t", settings: "/settings/app/appearance", board: "/m/local/p/p/board" };
+const VIEW: Record<string, string> = { "file-wait": query.has("split") ? "/m/local/t/t/workers/w" : "/m/local/t/t", "inline-worker": "/m/local/t/t/workers/w", "inline-conversation": "/m/local/t/t", "worker-attempts": "/m/local/t/task-1", "answered-question": "/m/local/t/t", "batch-conversation": "/m/local/t/t", "batch-worker": "/m/local/t/t/workers/w", links: "/m/local/t/t", review: "/m/local/t/t/changes", worker: "/m/local/t/t/workers/w", working: "/m/local/t/t/workers/w2", coordinator: "/m/local/t/t/workers/cortex", conversation: "/m/local/t/t", settings: "/settings/app/appearance", board: "/m/local/p/p/board" };
 history.replaceState(null, "", VIEW[selectedView] ?? VIEW.worker);
-render(() => <Workspace port={port} openResultTarget={selectedView === "links" ? async () => { throw new Error("Native opening is not available in this fixture."); } : undefined} />, document.getElementById("root")!);
+render(() => <Workspace port={selectedView === "worker-attempts" ? createRealPort({ transport: attemptMachine(query.has("runningRetry")).transport, actorId: "owner", registry: true }) : port} shell={phoneShell ? { kind: "phone", machine: () => ({name: "Development", state: "connected", path: "direct", lastConnectedAt: null}), openMachines: () => {}, openSettings: () => {}, retry: () => {}, attach: () => {} } : undefined} openResultTarget={selectedView === "links" ? async () => { throw new Error("Native opening is not available in this fixture."); } : undefined} />, document.getElementById("root")!);
 (window as any).fixture = { emit };

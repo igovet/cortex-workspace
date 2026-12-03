@@ -20,6 +20,10 @@ fn text(value: &Value, limit: usize) -> Option<String> {
         .map(|s| s.chars().take(limit).collect())
 }
 
+fn blocks(check: &Value) -> bool {
+    check["blocking"] != false && check["kind"] != "manual" && check["outcome"] != "passed"
+}
+
 /// Produce a repair prompt only when every blocking item is ordinary worker
 /// evidence that the assigned engine can inspect and fix. Manual rows are
 /// informational. Policy, ambiguous and unknown evidence return `None`.
@@ -34,7 +38,7 @@ pub(crate) fn plan(actions: &Value, checks: &[Value], warnings: bool) -> Option<
     }) {
         // Manual rows are informational in the result projection. They must
         // not prevent an otherwise actionable worker repair from starting.
-        if check["kind"] == "manual" {
+        if !blocks(check) {
             continue;
         }
         if check["kind"] == "policy"
@@ -117,27 +121,46 @@ pub(crate) fn reconcile_files(paths: &Value) -> Option<RepairPlan> {
 /// Such a result is never repaired by an agent: the effect must not be replayed.
 pub(crate) fn unknown_evidence(checks: &[Value]) -> bool {
     checks.iter().any(|check| {
-        check["source"] == "runtime"
+        blocks(check)
+            && check["source"] == "runtime"
             && check["technicalReason"]
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty())
-            && check["outcome"] != "passed"
     })
 }
 
 /// Plain-language items an owner grants when Automatic finishes a result whose
 /// checks did not all pass. Every open check is listed; none is marked passed.
-pub(crate) fn finish_asks(checks: &[Value]) -> Vec<String> {
+pub(crate) fn finish_asks(checks: &[Value], russian: bool) -> Vec<String> {
     let mut asks = Vec::new();
     for check in checks.iter().filter(|c| {
-        c["kind"] != "manual"
+        blocks(c)
             && matches!(
                 c["outcome"].as_str(),
                 Some("failed" | "not_run" | "unverified")
             )
     }) {
-        let name = text(&check["name"], 160).unwrap_or_else(|| "unnamed check".into());
-        let ask = match check["outcome"].as_str() {
+        let name = text(&check["name"], 160).unwrap_or_else(|| {
+            if russian {
+                "проверка без названия"
+            } else {
+                "unnamed check"
+            }
+            .into()
+        });
+        let ask = if russian {
+            match check["outcome"].as_str() {
+                Some("failed") => format!("Завершить работу с проваленной проверкой «{name}»."),
+                Some("unverified") => {
+                    format!("Завершить работу без подтверждения результата проверки «{name}».")
+                }
+                _ if check["kind"] == "policy" => format!(
+                    "Завершить работу без проверки «{name}». Агенту запрещено её запускать."
+                ),
+                _ => format!("Завершить работу без проверки «{name}», которую не запускали."),
+            }
+        } else {
+            match check["outcome"].as_str() {
             Some("failed") => format!("Finish although the check \u{201c}{name}\u{201d} failed."),
             Some("unverified") => {
                 format!("Finish although the check \u{201c}{name}\u{201d} could not be confirmed.")
@@ -146,6 +169,7 @@ pub(crate) fn finish_asks(checks: &[Value]) -> Vec<String> {
                 "Finish without the restricted check \u{201c}{name}\u{201d}. Agents are not allowed to run it."
             ),
             _ => format!("Finish without the check \u{201c}{name}\u{201d}. It was not run."),
+        }
         };
         if !asks.contains(&ask) {
             asks.push(ask);
@@ -169,10 +193,7 @@ pub(crate) fn owner_plan(
     if unknown_evidence(checks) {
         return None;
     }
-    let open: Vec<_> = checks
-        .iter()
-        .filter(|c| c["kind"] != "manual" && c["outcome"] != "passed")
-        .collect();
+    let open: Vec<_> = checks.iter().filter(|c| blocks(c)).collect();
     if !stale && !open.is_empty() && open.iter().all(|c| c["kind"] == "policy") {
         return None;
     }
@@ -244,13 +265,18 @@ mod tests {
             json!({"name":"lint","outcome":"failed","kind":"automated"}),
             json!({"name":"lint","outcome":"failed","kind":"automated"}),
             json!({"name":"human","outcome":"not_run","kind":"manual"}),
+            json!({"name":"advisory","outcome":"not_run","kind":"automated","blocking":false}),
             json!({"name":"unit","outcome":"passed","kind":"automated"}),
         ];
-        let asks = finish_asks(&checks);
+        let asks = finish_asks(&checks, false);
         assert_eq!(asks.len(), 2, "{asks:?}");
         assert!(asks[0].contains("restricted check") && asks[0].contains("deploy"));
         assert!(asks[1].contains("lint") && asks[1].contains("failed"));
         assert!(asks.iter().all(|a| !a.contains('_')));
+        let russian = finish_asks(&checks, true);
+        assert_eq!(russian.len(), 2);
+        assert!(russian[0].contains("Агенту запрещено её запускать."));
+        assert!(russian[1].contains("«lint»"));
     }
 
     #[test]

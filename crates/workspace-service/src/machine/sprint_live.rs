@@ -16,7 +16,13 @@ pub(crate) const STALE: &str = "stale_sprint_selection";
 pub(crate) fn handles(p: &Value) -> bool {
     matches!(
         p["action"].as_str(),
-        Some("live_graph" | "set_dependency" | "move_priority" | "apply_revision" | "reject_revision")
+        Some(
+            "live_graph"
+                | "set_dependency"
+                | "move_priority"
+                | "apply_revision"
+                | "reject_revision"
+        )
     )
 }
 
@@ -351,24 +357,38 @@ pub(super) fn load(
         // An owner card is atomic: one provably stale update makes the whole
         // proposal inapplicable. Never let it hold the other drafts indefinitely.
         // Missing or ambiguous member facts are not proof that a hold is stale.
-        let stale = revision["changes"].as_array().into_iter().flatten().any(|change| {
-            change["op"] == "update" && change["member_id"].as_str().is_some_and(|id| {
-                members.iter().any(|m| m.id == id && m.status == "confirmed")
-                    && tasks.get(id).is_some_and(|task| {
-                        super::sprint_revision::version_text(&task["version"])
-                            .zip(change["expected_version"].as_str())
-                            .is_some_and(|(current, expected)| current != expected)
+        let stale = revision["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|change| {
+                change["op"] == "update"
+                    && change["member_id"].as_str().is_some_and(|id| {
+                        members
+                            .iter()
+                            .any(|m| m.id == id && m.status == "confirmed")
+                            && tasks.get(id).is_some_and(|task| {
+                                super::sprint_revision::version_text(&task["version"])
+                                    .zip(change["expected_version"].as_str())
+                                    .is_some_and(|(current, expected)| current != expected)
+                            })
                     })
-            })
-        });
+            });
         if stale {
             revision["status"] = json!("apply_refused");
             revision["code"] = json!("stale_version");
             revision["held"] = json!([]);
         }
     }
-    for held in revisions.iter().flat_map(|r| r["held"].as_array().into_iter().flatten()) {
-        if let Some(record) = held.as_str().and_then(|h| projected["tasks"].get_mut(h)).filter(|r| r.is_object()) {
+    for held in revisions
+        .iter()
+        .flat_map(|r| r["held"].as_array().into_iter().flatten())
+    {
+        if let Some(record) = held
+            .as_str()
+            .and_then(|h| projected["tasks"].get_mut(h))
+            .filter(|r| r.is_object())
+        {
             record["revisionPending"] = json!(true);
         }
     }
@@ -590,7 +610,13 @@ fn describe(snapshot: &Snapshot, project: &str) -> Value {
         "revisions":super::sprint_revision::owner_view(&snapshot.revisions)})
 }
 
-pub(super) fn owner_action(root: &Path, state: &Path, project: &str, p: &Value, routes: super::sprint_revision::Routes<'_>) -> Result<Value> {
+pub(super) fn owner_action(
+    root: &Path,
+    state: &Path,
+    project: &str,
+    p: &Value,
+    routes: super::sprint_revision::Routes<'_>,
+) -> Result<Value> {
     let id = id_param(p, "sprintId")?;
     let reading = p["action"] == "live_graph";
     let _lock = settings::Lock::new(state, "machine.lock")?;
@@ -611,9 +637,21 @@ pub(super) fn owner_action(root: &Path, state: &Path, project: &str, p: &Value, 
         drop(_lock);
         return Ok(describe(&snapshot, project));
     }
-    if matches!(p["action"].as_str(), Some("apply_revision" | "reject_revision")) {
+    if matches!(
+        p["action"].as_str(),
+        Some("apply_revision" | "reject_revision")
+    ) {
         drop(store);
-        return super::sprint_revision::owner_decision(root, state, project, &mut product, index, &snapshot, p, routes);
+        return super::sprint_revision::owner_decision(
+            root,
+            state,
+            project,
+            &mut product,
+            index,
+            &snapshot,
+            p,
+            routes,
+        );
     }
     if !editable_sprint(&snapshot.sprint) {
         return Err(refuse(
@@ -677,8 +715,12 @@ pub(super) fn owner_action(root: &Path, state: &Path, project: &str, p: &Value, 
                 replacement.push(predecessor.to_owned());
             } else {
                 let record = &product["tasks"][task];
-                if record["corrects"] == predecessor || record["consumes"].as_array().into_iter().flatten()
-                    .any(|entry| entry["from"] == predecessor)
+                if record["corrects"] == predecessor
+                    || record["consumes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|entry| entry["from"] == predecessor)
                 {
                     return Err(refuse("artifact_dependency_required",
                         "This prerequisite supplies a declared artifact or names the execution this card corrects."));

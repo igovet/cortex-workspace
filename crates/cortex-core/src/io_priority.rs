@@ -121,13 +121,20 @@ mod tests {
     fn a_lowered_thread_is_raised_and_restored() {
         // A fresh thread so the test runner's own threads keep their level.
         std::thread::spawn(|| {
-            assert!(set(best_effort(7)), "lowering a thread's own level needs no privilege");
+            assert!(
+                set(best_effort(7)),
+                "lowering a thread's own level needs no privilege"
+            );
             {
                 let guard = raised();
                 assert!(guard.changed());
                 assert_eq!(current(), Some(CLASS_NONE));
             }
-            assert_eq!(current(), Some(best_effort(7)), "the guard restores the inherited level");
+            assert_eq!(
+                current(),
+                Some(best_effort(7)),
+                "the guard restores the inherited level"
+            );
             assert!(raise_thread());
             assert_eq!(current(), Some(CLASS_NONE));
             assert!(!raise_thread(), "an already default thread is left alone");

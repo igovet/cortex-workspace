@@ -11,6 +11,7 @@ export function createLocalDictation(port: VoicePort) {
   const terminal = () => ["ready", "error", "cancelled"].includes(phase());
   const apply = (page: VoicePage) => {
     setLanguage(page.language); setPhase(page.phase); setText(page.text); setSeconds(page.seconds); setProgress(page.progress);
+    if (page.phase === "cancelled") { setOn(false); setText(""); }
     if (page.phase === "error") { setFault(voiceReason(page.error, page.language)); setOn(false); }
   };
   const stop = () => {
@@ -27,6 +28,12 @@ export function createLocalDictation(port: VoicePort) {
     try {
       const page = await port.read(session);
       if (run !== generation) return;
+      // A read that started before Stop can arrive after Stop's ready/error receipt.
+      if (terminal()) return;
+      if (phase() === "stopping" && !["stopping", "ready", "error", "cancelled"].includes(page.phase)) {
+        timer = setTimeout(() => void poll(run), 250);
+        return;
+      }
       apply(page);
       if (!terminal()) timer = setTimeout(() => void poll(run), 250);
     } catch (error) { if (run === generation) fail(error); }

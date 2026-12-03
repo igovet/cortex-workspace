@@ -701,6 +701,33 @@ impl J {
         Ok(())
     }
 
+    pub fn work_panel_open(&mut self) -> Res<()> {
+        self.wait_js("work_panel_visible", 15, "return [...document.querySelectorAll('.work-dock:not([hidden])')].some(p => p.getClientRects().length) ? 'yes' : '';")?;
+        let geometry = self.q("const p = [...document.querySelectorAll('.work-dock:not([hidden])')].find(e => e.getClientRects().length), c = document.querySelector('.task-conversation:not([hidden])'), a = p.getBoundingClientRect(), b = c?.getBoundingClientRect(); if (!b) return 'null'; return JSON.stringify({ width: a.width, height: a.height, conversationWidth: b.width, conversationHeight: b.height, overlap: a.left < b.right - .5 && a.top < b.bottom - .5, pressed: !!document.querySelector('.titlebar button[aria-pressed=true][aria-label=\"Work panel\"]'), active: p.querySelector('[aria-current=page]')?.getAttribute('href') === location.pathname });")?;
+        let ok = ["width", "height", "conversationWidth", "conversationHeight"]
+            .iter()
+            .all(|dimension| num(&geometry, dimension) > 0.0)
+            && !flag(&geometry, "overlap")
+            && flag(&geometry, "pressed")
+            && flag(&geometry, "active");
+        self.check("work_panel_layout", ok, outcome_pairs(&geometry));
+        Ok(())
+    }
+
+    pub fn work_panel_closed(&mut self, label: &str) -> Res<()> {
+        let closed = self.yes("const toggle = document.querySelector('.titlebar button[aria-label=\"Work panel\"][aria-pressed=false]'), panel = toggle && document.getElementById(toggle.getAttribute('aria-controls')); return panel?.hidden && !panel.getClientRects().length && document.querySelector('.task-conversation:not([hidden])')?.getClientRects().length ? 'yes' : '';")?;
+        self.check("work_panel_closed", closed, vec![("screen", s(label))]);
+        Ok(())
+    }
+
+    pub fn close_work_panel(&mut self, task_url: &str) -> Res<()> {
+        self.click_document_control(
+            ".titlebar button[aria-label='Work panel'][aria-pressed='true']",
+        )?;
+        let task_url = crate::json::quote(task_url, true);
+        self.wait_js("work_panel_closed", 15, &format!("const toggle = document.querySelector('.titlebar button[aria-label=\"Work panel\"][aria-pressed=false]'), pane = toggle && document.getElementById(toggle.getAttribute('aria-controls')), path = location.pathname; return (path === {task_url} || path.startsWith({task_url} + '/')) && pane?.hidden && !pane.getClientRects().length && document.querySelector('.task-conversation:not([hidden])')?.getClientRects().length ? 'yes' : '';"))
+    }
+
     pub fn wait_found_role(
         &mut self,
         step: &str,
@@ -774,13 +801,20 @@ impl J {
             rect.get("x")?.as_i64()? as f64,
             rect.get("y")?.as_i64()? as f64,
         );
-        // While a modal dialog is open every accessible extent is offset, the document's too, so the page's own
-        // pointer coordinates calibrate the screen-to-page offset: move the real pointer and read where it lands.
-        let doc = a11y::tree(self.group())
+        self.page_pointer_point(cx, cy)
+    }
+
+    fn page_pointer_point(&mut self, cx: f64, cy: f64) -> Option<(f64, f64)> {
+        // The page can have a different origin from its accessible document.
+        // Calibrate that offset with a physical pointer move before clicking.
+        let frame = a11y::tree(self.group())
             .into_iter()
-            .find(|n| n.role.starts_with("document"))?;
-        let (dx, dy, _, _) = doc.acc.extents(crate::installed::ffi::COORD_SCREEN).ok()?;
-        let (px, py) = (dx as f64 + cx, dy as f64 + cy);
+            .find(|node| node.role == "frame")?;
+        let (x, y, width, height) = frame
+            .acc
+            .extents(crate::installed::ffi::COORD_SCREEN)
+            .ok()?;
+        let (px, py) = ((x + width / 2) as f64, (y + height / 2) as f64);
         self.js("window.__cwMove = null; if (!window.__cwMoveArmed) { window.__cwMoveArmed = true; document.addEventListener('pointermove', e => { window.__cwMove = [Math.round(e.clientX), Math.round(e.clientY)]; }, true); } return 'armed';").ok()?;
         let input = self.st.input.as_ref()?;
         input.move_to(px - 3.0, py - 3.0).ok()?;
@@ -793,6 +827,46 @@ impl J {
             landed.get("y")?.as_i64()? as f64,
         );
         Some((px + (cx - mx), py + (cy - my)))
+    }
+
+    pub(super) fn document_control_point(&mut self, selector: &str) -> Res<(f64, f64)> {
+        let quoted = crate::json::quote(selector, true);
+        let point = self.q(&format!("const matches = document.querySelectorAll({quoted}); if (matches.length !== 1) return 'null'; const target = matches[0]; target.scrollIntoView({{block: 'center'}}); const r = target.getBoundingClientRect(); const x = Math.round(r.x+r.width/2), y = Math.round(r.y+r.height/2); return JSON.stringify(target.contains(document.elementFromPoint(x,y)) ? {{x,y}} : null);"))?;
+        let x = point
+            .get("x")
+            .and_then(Value::as_i64)
+            .ok_or("no visible document control x")?;
+        let y = point
+            .get("y")
+            .and_then(Value::as_i64)
+            .ok_or("no visible document control y")?;
+        let (px, py) = self
+            .page_pointer_point(x as f64, y as f64)
+            .ok_or("no physical input origin for document control")?;
+        self.st
+            .input
+            .as_ref()
+            .ok_or("no pointer")?
+            .move_to(px, py)?;
+        if self.wait_js("physical pointer reaches the exact document control", 3, &format!("const p = window.__cwMove; const target = document.querySelector({quoted}); return p && target?.contains(document.elementFromPoint(p[0],p[1])) ? 'yes' : '';")).is_err() {
+            let observed = self.js(&format!("const p = window.__cwMove; const target = document.querySelector({quoted}); const r = target?.getBoundingClientRect(); const hit = p && document.elementFromPoint(p[0],p[1]); return JSON.stringify({{observed:p,rect:r?.toJSON(),hit:hit?.outerHTML.slice(0,200)}});"))?;
+            return Err(format!("physical pointer misses {selector}: document=({x},{y}) screen=({px},{py}) {observed}"));
+        }
+        Ok((px, py))
+    }
+
+    pub fn click_document_control(&mut self, selector: &str) -> Res<()> {
+        let (px, py) = self.document_control_point(selector)?;
+        self.st.input.as_ref().ok_or("no pointer")?.click_at(px, py)
+    }
+
+    pub fn right_click_document_control(&mut self, selector: &str) -> Res<()> {
+        let (px, py) = self.document_control_point(selector)?;
+        self.st
+            .input
+            .as_ref()
+            .ok_or("no pointer")?
+            .right_click_at(px, py)
     }
 
     pub fn click_pointer(&mut self, name: &str) -> Res<()> {

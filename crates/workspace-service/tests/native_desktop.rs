@@ -2,26 +2,32 @@
 #[path = "support/hermetic.rs"]
 mod hermetic;
 // harness = false keeps cfg(test) but strips #[test], so the reused sandbox's unit-test helpers look unused.
+#[path = "support/external_job_wait.rs"]
+mod external_job_wait;
+#[path = "../../../tests/fixtures/plan-choice-defaults.rs"]
+mod fixture_choices;
+#[path = "support/handoff_pump.rs"]
+mod handoff_pump;
 #[allow(dead_code, unused_imports)]
 #[path = "support/namespace_host.rs"]
 mod namespace_host;
+#[cfg(feature = "test-observations")]
+#[path = "support/native_baseline.rs"]
+mod native_baseline;
+#[path = "support/native_fastpath.rs"]
+mod native_fastpath;
+#[path = "support/orch_metrics.rs"]
+mod orch_metrics;
 #[path = "../../cortex-engine/src/bin/fake-engine.rs"]
 mod peer;
 #[path = "support/service_regressions.rs"]
 mod service_regressions;
-#[path = "support/external_job_wait.rs"]
-mod external_job_wait;
+#[path = "support/stage_steering_restart.rs"]
+mod stage_steering_restart;
 #[path = "support/typed_deliverables.rs"]
 mod typed_deliverables;
-#[path = "support/handoff_pump.rs"]
-mod handoff_pump;
 #[path = "support/waits_restart.rs"]
 mod waits_restart;
-#[cfg(feature = "test-observations")]
-#[path = "support/native_baseline.rs"]
-mod native_baseline;
-#[path = "../../../tests/fixtures/plan-choice-defaults.rs"]
-mod fixture_choices;
 
 use cortex_core::{lifecycle::TaskMachine, CoreResult, OpenMode, Store};
 use cortex_engine::environment::{EngineKind, LaunchSpec as EngineLaunch};
@@ -82,9 +88,11 @@ impl NativeRoutes for Routes {
         let other = role != "orchestrator" && root.join("worker-route.txt").exists();
         Ok(SessionRoute {
             launch: EngineLaunch {
-                engine: if other || scenario == "mcp-terminal-claude"
+                engine: if other
+                    || scenario == "mcp-terminal-claude"
                     || (role != "orchestrator"
-                        && (matches!(scenario.trim(), "pending-result" | "pending-end-turn") || scenario.starts_with("command-wait-")))
+                        && (matches!(scenario.trim(), "pending-result" | "pending-end-turn")
+                            || scenario.starts_with("command-wait-")))
                 {
                     EngineKind::Claude
                 } else {
@@ -107,7 +115,9 @@ impl NativeRoutes for Routes {
             }),
             connection: "qualified-fake".into(),
             connection_limit: 4,
-            model: if other || role == "worker-code-reviewer" && scenario.starts_with("typed-deliverables") {
+            model: if other
+                || role == "worker-code-reviewer" && scenario.starts_with("typed-deliverables")
+            {
                 "fixture-other"
             } else {
                 "fixture-model"
@@ -116,7 +126,7 @@ impl NativeRoutes for Routes {
             parameters: BTreeMap::new(),
             instructions: "No-paid fixture.".into(),
             deadline: Duration::from_secs(match scenario.as_str() {
-                "active-steering-stop" => 30,
+                "active-steering-stop" | "peer-yield" | "peer-owner-wait" => 30,
                 "active-steering-hold" => 12,
                 "active-steering-regression-hold" => 8,
                 _ => 3,
@@ -134,9 +144,15 @@ impl Fixture {
         // Connection roots must not be nested below a project marker. A configured build
         // mount may itself be a registered project; keep this fixture outside it.
         let temp = std::env::temp_dir();
-        let temp = if temp.ancestors().any(|a| [".git", ".cortex", ".cortex-dev"].iter().any(|m| a.join(m).symlink_metadata().is_ok())) {
+        let temp = if temp.ancestors().any(|a| {
+            [".git", ".cortex", ".cortex-dev"]
+                .iter()
+                .any(|m| a.join(m).symlink_metadata().is_ok())
+        }) {
             PathBuf::from("/tmp")
-        } else { temp };
+        } else {
+            temp
+        };
         let p = temp.join(format!(
             "nd-{}-{}",
             std::process::id(),
@@ -749,6 +765,178 @@ async fn sprint_cross_task_gateway() -> CoreResult<()> {
     }
     panic!("coordinator did not complete sprint_task_result gateway call");
 }
+
+/// Run several eligible coordinator executions in one project. Each native
+/// coordinator discovers a peer, sends an authenticated message, and replies
+/// to an incoming message. The prompt handoff is exercised by the real service
+/// instead of a direct store call.
+async fn peer_multi_coordinator_gateway() -> CoreResult<()> {
+    let f = Fixture::new();
+    std::fs::write(f.0.join("project/scenario.txt"), "peer-multi").unwrap();
+    std::fs::write(f.0.join("project/record-prompts"), "").unwrap();
+    assert!(std::process::Command::new("/usr/bin/git")
+        .args(["add", "work.txt", "scenario.txt"])
+        .current_dir(f.0.join("project"))
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("/usr/bin/git")
+        .args([
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "fixture"
+        ])
+        .current_dir(f.0.join("project"))
+        .status()
+        .unwrap()
+        .success());
+    let service = Service::bind_native(f.config(), Arc::new(Routes))
+        .await
+        .unwrap();
+    let id = service
+        .register(&f.0.join("project"), "Peer coordination")
+        .await?["projectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    service.activate(&id).await?;
+    let runner = tokio::spawn(service.clone().serve());
+    let mut tasks = Vec::new();
+    for (n, description) in ["Coordinator A", "Coordinator B", "Coordinator C"]
+        .into_iter()
+        .enumerate()
+    {
+        let created = service
+            .workspace(command(
+                &id,
+                "tasks.create",
+                json!(id),
+                &format!("create-{n}"),
+                json!({"description":description,"checkout":{"kind":"main"}}),
+            ))
+            .await?;
+        tasks.push(created["target"].clone());
+    }
+    for (n, task) in tasks.iter().enumerate() {
+        let started = service
+            .workspace(command(
+                &id,
+                "tasks.start",
+                task.clone(),
+                &format!("peer-multi-start-{n}"),
+                json!({}),
+            ))
+            .await?;
+        assert_eq!(started["outcome"], "recorded", "start {n}: {started}");
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let marker = f.0.join("project/peer-multi-result");
+            if marker.exists() {
+                let text = std::fs::read_to_string(marker).unwrap();
+                if text.lines().count() >= 2 {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        let store = f.store();
+        let diagnostic = store
+            .read(|db| {
+                let mut q = db.prepare(
+                    "SELECT type,task_id FROM runtime_events ORDER BY id DESC LIMIT 30",
+                )?;
+                let rows = q
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap_or_default();
+        eprintln!("peer-multi timeout events={diagnostic:?}");
+        let messages = store.read(|db| {
+            let mut q = db.prepare("SELECT message_id,source_task_id,target_task_id,kind,state,request_key FROM peer_messages ORDER BY rowid")?;
+            let rows = q.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?, r.get::<_,String>(4)?, r.get::<_,String>(5)?)))?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }).unwrap_or_default();
+        eprintln!("peer-multi timeout messages={messages:?}");
+        let log = std::fs::read_to_string(f.0.join("state/logs/service.log")).unwrap_or_default();
+        let tail: String = log.chars().rev().take(4000).collect::<String>().chars().rev().collect();
+        eprintln!("peer-multi service log tail={tail}");
+        cortex_core::CoreError::Refused("peer_multi_timeout")
+    })?;
+    let marker = std::fs::read_to_string(f.0.join("project/peer-multi-result")).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let delivered = f.store().read(|db| Ok(db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE type='PEER_MESSAGE_DELIVERED' AND json_extract(payload_json,'$.kind')='reply'",
+                [], |r| r.get::<_, i64>(0),
+            )?)).unwrap();
+            if delivered == 1 { break; }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.map_err(|_| {
+        let rows = f.store().read(|db| {
+            let mut q = db.prepare("SELECT type,payload_json FROM runtime_events ORDER BY id")?;
+            let rows = q.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
+            Ok(rows)
+        }).unwrap_or_default();
+        eprintln!("peer-multi reply delivery timeout events={rows:?}");
+        cortex_core::CoreError::Refused("peer_multi_reply_delivery_timeout")
+    })?;
+    std::fs::write(f.0.join("project/peer-multi-release"), "release")?;
+    let marker_lines: Vec<_> = marker.lines().collect();
+    assert_eq!(marker_lines.len(), 2, "{marker}");
+    assert!(
+        marker_lines[0].starts_with("ask:") && marker_lines[1].starts_with("reply:"),
+        "{marker}"
+    );
+    let peer_rows = f.store().read(|db| {
+        let mut q = db.prepare("SELECT message_id,source_task_id,target_task_id,kind,in_reply_to FROM peer_messages ORDER BY rowid")?;
+        let rows = q.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?, r.get::<_,Option<String>>(4)?)))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }).unwrap();
+    assert_eq!(peer_rows.len(), 2, "{peer_rows:?}");
+    assert_eq!(peer_rows[0].3, "ask");
+    assert_eq!(peer_rows[1].3, "reply");
+    assert_eq!(peer_rows[1].4.as_deref(), Some(peer_rows[0].0.as_str()));
+    assert_eq!(peer_rows[0].1, peer_rows[1].2, "reply must target A");
+    assert_eq!(peer_rows[0].2, peer_rows[1].1, "reply must originate at B");
+    let delivered_asks = f.store().read(|db| Ok(db.query_row(
+        "SELECT count(*) FROM runtime_events WHERE type='PEER_MESSAGE_DELIVERED' AND json_extract(payload_json,'$.kind')='ask'",
+        [], |r| r.get::<_, i64>(0),
+    )?)).unwrap();
+    assert_eq!(delivered_asks, 1, "the ask must be delivered exactly once");
+    let delivered_replies = f.store().read(|db| Ok(db.query_row(
+        "SELECT count(*) FROM runtime_events WHERE type='PEER_MESSAGE_DELIVERED' AND json_extract(payload_json,'$.message_id')=?",
+        [&peer_rows[1].0], |r| r.get::<_, i64>(0),
+    )?)).unwrap();
+    assert_eq!(
+        delivered_replies, 1,
+        "A must receive B's exact reply envelope"
+    );
+    let prompts = std::fs::read_to_string(f.0.join("project/prompt-log.jsonl")).unwrap();
+    assert!(
+        prompts.contains(
+            "Peer task messages (runtime-delivered; these are from other tasks, not the owner)"
+        ),
+        "{prompts}"
+    );
+    assert!(
+        prompts.contains(&peer_rows[1].0),
+        "A prompt did not contain reply id {}",
+        peer_rows[1].0
+    );
+    service.stop().await?;
+    runner.abort();
+    Ok(())
+}
 /// Live D3 regression: Start refused every task (single or sprint) saved with a
 /// chosen model/effort (`native_start_options_unavailable`). A saved Claude
 /// `claude-sonnet-5` or Codex `gpt-6.1-sol` choice with a valid effort now
@@ -1162,78 +1350,189 @@ async fn active_steering_regressions() {
     let f = Fixture::new();
     let project = f.0.join("project");
     let marker = |name: &str| project.join(".git").join(name);
-    std::fs::write(project.join("scenario.txt"), "active-steering-regression-hold").unwrap();
-    let service = Service::bind_native(f.config(), Arc::new(Routes)).await.unwrap();
-    let registered = service.register(&project, "Steering regressions").await.unwrap();
+    std::fs::write(
+        project.join("scenario.txt"),
+        "active-steering-regression-hold",
+    )
+    .unwrap();
+    let service = Service::bind_native(f.config(), Arc::new(Routes))
+        .await
+        .unwrap();
+    let registered = service
+        .register(&project, "Steering regressions")
+        .await
+        .unwrap();
     let id = registered["projectId"].as_str().unwrap();
     service.activate(id).await.unwrap();
     let runner = tokio::spawn(service.clone().serve());
     let store = f.store();
-    let created = service.workspace(command(id, "tasks.create", json!(id), "create",
-        json!({"description":"Steering regression fixture","checkout":{"kind":"main"}}))).await.unwrap();
-    let started = service.workspace(command(id, "tasks.start", created["target"].clone(), "start",
-        json!({}))).await.unwrap();
+    let created = service
+        .workspace(command(
+            id,
+            "tasks.create",
+            json!(id),
+            "create",
+            json!({"description":"Steering regression fixture","checkout":{"kind":"main"}}),
+        ))
+        .await
+        .unwrap();
+    let started = service
+        .workspace(command(
+            id,
+            "tasks.start",
+            created["target"].clone(),
+            "start",
+            json!({}),
+        ))
+        .await
+        .unwrap();
     let execution = started["target"].as_str().unwrap();
-    let count = |sql: &str| store.read(|db| Ok(db.query_row(sql, [], |r| r.get::<_, i64>(0))?)).unwrap();
-    let events = |event: &str| count(&format!("SELECT count(*) FROM runtime_events WHERE type='{event}'"));
+    let count = |sql: &str| {
+        store
+            .read(|db| Ok(db.query_row(sql, [], |r| r.get::<_, i64>(0))?))
+            .unwrap()
+    };
+    let events = |event: &str| {
+        count(&format!(
+            "SELECT count(*) FROM runtime_events WHERE type='{event}'"
+        ))
+    };
     let wait_for = async |name: &str, ready: &dyn Fn() -> bool| {
         tokio::time::timeout(Duration::from_secs(12), async {
-            while !ready() { tokio::time::sleep(Duration::from_millis(10)).await; }
-        }).await.unwrap_or_else(|_| {
-            let recent = store.read(|db| Ok(db.prepare("SELECT type,coalesce(json_extract(payload_json,'$.reason'),'')
-               FROM runtime_events ORDER BY id DESC LIMIT 25")?.query_map([], |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?)))?
-               .collect::<Result<Vec<_>,_>>()?)).unwrap();
+            while !ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let recent = store
+                .read(|db| {
+                    Ok(db
+                        .prepare(
+                            "SELECT type,coalesce(json_extract(payload_json,'$.reason'),'')
+               FROM runtime_events ORDER BY id DESC LIMIT 25",
+                        )?
+                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                        .collect::<Result<Vec<_>, _>>()?)
+                })
+                .unwrap();
             let refusal = std::fs::read_to_string(marker("steer-fixture-refused")).ok();
             panic!("missing checkpoint {name}; refusal: {refusal:?}; recent: {recent:?}");
         });
     };
-    let active_with_state = |provisioning: &str, capacity: &str| count(&format!(
+    let active_with_state = |provisioning: &str, capacity: &str| {
+        count(&format!(
         "SELECT count(*) FROM runtime_events e JOIN delegation_provisioning p
          ON p.channel_id=json_extract(e.payload_json,'$.channel_id')
          JOIN capacity_reservations r ON r.attempt_id=p.attempt_id
          WHERE e.type='NATIVE_ACTIVE_STEER_CHANNEL' AND p.status='{provisioning}' AND r.state='{capacity}'"
-    ));
-    let pending = || store.read(|db| {
-        let task: String = db.query_row("SELECT task_id FROM runtime_tasks", [], |r| r.get(0))?;
-        steering::pending(db, &task)
-    }).unwrap();
-    let send = async |name: &str| service.prompt_execution(id, execution, name, Some(name), json!([])).await.unwrap();
-    wait_for("two workers held", &|| marker("steer-first-worker-held").exists() && marker("steer-second-held").exists()).await;
-    store.write(|db| {
-        db.execute_batch("CREATE TRIGGER fail_steering_display BEFORE INSERT ON host_transcript
-            WHEN NEW.text='Injected display failure' BEGIN SELECT RAISE(ABORT,'injected'); END;")?;
-        Ok(())
-    }).unwrap();
-    for (i, case) in ["max-tokens","max-turn-requests","empty","blank","ignored","persistence","valid"].into_iter().enumerate() {
+    ))
+    };
+    let pending = || {
+        store
+            .read(|db| {
+                let task: String =
+                    db.query_row("SELECT task_id FROM runtime_tasks", [], |r| r.get(0))?;
+                steering::pending(db, &task)
+            })
+            .unwrap()
+    };
+    let send = async |name: &str| {
+        service
+            .prompt_execution(id, execution, name, Some(name), json!([]))
+            .await
+            .unwrap()
+    };
+    wait_for("two workers held", &|| {
+        marker("steer-first-worker-held").exists() && marker("steer-second-held").exists()
+    })
+    .await;
+    store
+        .write(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER fail_steering_display BEFORE INSERT ON host_transcript
+            WHEN NEW.text='Injected display failure' BEGIN SELECT RAISE(ABORT,'injected'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    for (i, case) in [
+        "max-tokens",
+        "max-turn-requests",
+        "empty",
+        "blank",
+        "ignored",
+        "persistence",
+        "valid",
+    ]
+    .into_iter()
+    .enumerate()
+    {
         send(case).await;
         let n = i as i64 + 1;
         wait_for(case, &|| active_with_state("terminated", "released") == n).await;
         assert_eq!(events("NATIVE_ACTIVE_STEER_CHANNEL"), n, "{case}");
         assert_eq!(events("STEERING_HANDED"), n, "{case}");
-        assert_eq!(events("STEERING_DELIVERED"), i64::from(case == "valid"), "{case}");
-        assert_eq!(pending().len(), if case == "valid" { 6 } else { i + 1 }, "{case}");
-        assert_eq!(count("SELECT count(*) FROM capacity_reservations WHERE kind='worker' AND state='reserved'"), 2);
+        assert_eq!(
+            events("STEERING_DELIVERED"),
+            i64::from(case == "valid"),
+            "{case}"
+        );
+        assert_eq!(
+            pending().len(),
+            if case == "valid" { 6 } else { i + 1 },
+            "{case}"
+        );
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM capacity_reservations WHERE kind='worker' AND state='reserved'"
+            ),
+            2
+        );
     }
-    assert_eq!(count("SELECT count(*) FROM host_transcript WHERE text='Injected display failure'"), 0);
-    assert_eq!(count("SELECT count(*) FROM host_transcript WHERE text='Committed owner reply'"), 1);
+    assert_eq!(
+        count("SELECT count(*) FROM host_transcript WHERE text='Injected display failure'"),
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM host_transcript WHERE text='Committed owner reply'"),
+        1
+    );
     std::fs::write(marker("steer-regression-timeout"), "").unwrap();
     send("silent").await;
-    wait_for("silent peer received exact prompt", &|| marker("steer-regression-silent").exists()).await;
-    wait_for("silent peer fenced and settled", &|| events("NATIVE_ACTIVE_STEER_EXPIRED") == 1
-        && active_with_state("terminated", "released") == 8).await;
+    wait_for("silent peer received exact prompt", &|| {
+        marker("steer-regression-silent").exists()
+    })
+    .await;
+    wait_for("silent peer fenced and settled", &|| {
+        events("NATIVE_ACTIVE_STEER_EXPIRED") == 1
+            && active_with_state("terminated", "released") == 8
+    })
+    .await;
     assert_eq!(pending().len(), 7);
     assert_eq!(events("STEERING_DELIVERED"), 1);
     std::fs::write(marker("steer-regression-slow-start"), "").unwrap();
     send("delayed").await;
-    wait_for("delayed peer received exact prompt", &|| marker("steer-regression-delayed").exists()).await;
+    wait_for("delayed peer received exact prompt", &|| {
+        marker("steer-regression-delayed").exists()
+    })
+    .await;
     std::fs::remove_file(marker("steer-regression-slow-start")).unwrap();
-    wait_for("fenced peer entered its shutdown hold", &|| marker("steer-regression-cleanup-held").exists()).await;
+    wait_for("fenced peer entered its shutdown hold", &|| {
+        marker("steer-regression-cleanup-held").exists()
+    })
+    .await;
     assert_eq!(events("NATIVE_ACTIVE_STEER_EXPIRED"), 2);
     assert_eq!(events("NATIVE_ACTIVE_STEER_CHANNEL"), 9);
     assert_eq!(active_with_state("ready", "reserved"), 1);
-    assert_eq!(count("SELECT count(*) FROM trusted_channels c JOIN runtime_events e
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM trusted_channels c JOIN runtime_events e
         ON c.channel_id=json_extract(e.payload_json,'$.channel_id')
-        WHERE e.type='NATIVE_ACTIVE_STEER_EXPIRED' AND c.revoked_at IS NOT NULL"), 2);
+        WHERE e.type='NATIVE_ACTIVE_STEER_EXPIRED' AND c.revoked_at IS NOT NULL"
+        ),
+        2
+    );
     assert_eq!(pending().len(), 8);
     assert_eq!(events("STEERING_DELIVERED"), 1);
     std::fs::write(marker("steer-regression-release-workers"), "").unwrap();
@@ -1247,16 +1546,31 @@ async fn active_steering_regressions() {
         && active_with_state("terminated", "released") == 9
         && count("SELECT count(*) FROM runtime_nodes WHERE revision=1 AND stage='execution' AND status='completed'") == 2).await;
     assert_eq!(events("ASSIGNMENT_RETRIED"), 0);
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'
-        AND json_type(payload_json,'$.channel_id')='text'"), 1);
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='STEERING_HANDED'
-        AND json_type(payload_json,'$.handoff')='integer'"), 9);
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'
+        AND json_type(payload_json,'$.channel_id')='text'
+        AND json_type(payload_json,'$.action')='false'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_events WHERE type='STEERING_HANDED'
+        AND json_type(payload_json,'$.handoff')='integer'"
+        ),
+        9
+    );
     service.stop().await.unwrap();
     runner.await.unwrap().unwrap();
-    println!("9 active-steering regression cases passed: two limited stops, empty, blank, ignored, persistence failure, valid, silent, delayed settlement");
+    println!(
+        "9 active-steering regression cases passed: two limited stops, empty, blank, ignored, persistence failure, valid, silent, delayed settlement"
+    );
     planning_steering_journey(false).await;
     planning_steering_journey(true).await;
-    println!("Planning burst delivered in order both normally and after cancellation, restart, and resume");
+    println!(
+        "Planning burst delivered in order both normally and after cancellation, restart, and resume"
+    );
 }
 
 /// The fake coordinator calls through the real broker while a command wait is open.
@@ -1264,25 +1578,59 @@ async fn coordinator_stops_exact_worker_and_replans() {
     let f = Fixture::new();
     let project = f.0.join("project");
     std::fs::write(project.join("scenario.txt"), "active-steering-stop").unwrap();
-    let service = Service::bind_native(f.config(), Arc::new(Routes)).await.unwrap();
-    let registered = service.register(&project, "Coordinator stop").await.unwrap();
+    let service = Service::bind_native(f.config(), Arc::new(Routes))
+        .await
+        .unwrap();
+    let registered = service
+        .register(&project, "Coordinator stop")
+        .await
+        .unwrap();
     let id = registered["projectId"].as_str().unwrap();
     service.activate(id).await.unwrap();
     let runner = tokio::spawn(service.clone().serve());
     let store = f.store();
-    let created = service.workspace(command(id, "tasks.create", json!(id), "create",
-        json!({"description":"Coordinator stop fixture","checkout":{"kind":"main"}}))).await.unwrap();
-    let started = service.workspace(command(id, "tasks.start", created["target"].clone(), "start",
-        json!({}))).await.unwrap();
+    let created = service
+        .workspace(command(
+            id,
+            "tasks.create",
+            json!(id),
+            "create",
+            json!({"description":"Coordinator stop fixture","checkout":{"kind":"main"}}),
+        ))
+        .await
+        .unwrap();
+    let started = service
+        .workspace(command(
+            id,
+            "tasks.start",
+            created["target"].clone(),
+            "start",
+            json!({}),
+        ))
+        .await
+        .unwrap();
     let execution = started["target"].as_str().unwrap();
-    let count = |sql: &str| store.read(|db| Ok(db.query_row(sql, [], |r| r.get::<_, i64>(0))?)).unwrap();
+    let count = |sql: &str| {
+        store
+            .read(|db| Ok(db.query_row(sql, [], |r| r.get::<_, i64>(0))?))
+            .unwrap()
+    };
     let wait = async |sql: &str| {
         tokio::time::timeout(Duration::from_secs(22), async {
-            while count(sql) == 0 { tokio::time::sleep(Duration::from_millis(20)).await; }
-        }).await.unwrap_or_else(|_| {
-            let recent = store.read(|db| Ok(db.prepare(
-                "SELECT type FROM runtime_events ORDER BY id DESC LIMIT 25"
-            )?.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?)).unwrap();
+            while count(sql) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let recent = store
+                .read(|db| {
+                    Ok(db
+                        .prepare("SELECT type FROM runtime_events ORDER BY id DESC LIMIT 25")?
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?)
+                })
+                .unwrap();
             panic!("did not observe {sql}; recent event kinds: {recent:?}")
         });
     };
@@ -1290,49 +1638,102 @@ async fn coordinator_stops_exact_worker_and_replans() {
         AND json_extract(payload_json,'$.kind')='command' AND json_extract(payload_json,'$.status')='open'").await;
     wait("SELECT count(*) FROM delegation_provisioning p JOIN runtime_nodes n ON n.assignment_ref=p.idempotency_key
         WHERE n.node_id='second' AND p.status='ready'").await;
-    assert_eq!(count("SELECT count(*) FROM runtime_requests WHERE request_key='stop-live-command'
-        AND json_extract(result_json,'$.settled') IS NOT 1"), 1);
-    service.prompt_execution(id, execution, "Stop the first worker and replan", Some("stop-source"), json!([])).await.unwrap();
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_requests WHERE request_key='stop-live-command'
+        AND json_extract(result_json,'$.settled') IS NOT 1"
+        ),
+        1
+    );
+    service
+        .prompt_execution(
+            id,
+            execution,
+            "Stop the first worker and replan",
+            Some("stop-source"),
+            json!([]),
+        )
+        .await
+        .unwrap();
     wait("SELECT count(*) FROM host_transcript WHERE text='Steering reply: Stop the first worker and replan'").await;
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='WORKER_STOPPED_BY_COORDINATOR'
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_events WHERE type='WORKER_STOPPED_BY_COORDINATOR'
         AND json_extract(payload_json,'$.accepted')=0
-        AND json_extract(payload_json,'$.reason')='The owner needs a different approach.'"), 1);
+        AND json_extract(payload_json,'$.reason')='The owner needs a different approach.'"
+        ),
+        1
+    );
     assert_eq!(count("SELECT count(*) FROM runtime_nodes n JOIN delegation_provisioning p ON n.assignment_ref=p.idempotency_key
         JOIN trusted_channels c ON c.channel_id=p.channel_id JOIN capacity_reservations r ON r.attempt_id=p.attempt_id
         WHERE n.revision=1 AND n.node_id='work' AND n.status='cancelled' AND n.result_json IS NULL
           AND p.status='terminated' AND c.revoked_at IS NOT NULL
           AND r.state='released' AND r.release_observation='process_exited'"), 1);
-    assert_eq!(count("SELECT count(*) FROM runtime_requests WHERE request_key='stop-live-command'
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_requests WHERE request_key='stop-live-command'
         AND json_extract(result_json,'$.settled')=1 AND json_extract(result_json,'$.complete')=0
-        AND json_extract(result_json,'$.failure') IN ('owner_stopped','authority_changed')"), 1);
+        AND json_extract(result_json,'$.failure') IN ('owner_stopped','authority_changed')"
+        ),
+        1
+    );
     assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='WORKER_WAIT_CHANGED'
         AND json_extract(payload_json,'$.kind')='command' AND json_extract(payload_json,'$.status')='cancelled'"), 1);
     // Check the owned supervisor has actually exited. The pid and start time
     // are recorded before the payload was released, not inferred from a missing row.
-    let supervisor: Value = store.read(|db| {
-        let raw: String = db.query_row("SELECT json_extract(e.payload_json,'$.process_identity')
+    let supervisor: Value = store
+        .read(|db| {
+            let raw: String = db.query_row(
+                "SELECT json_extract(e.payload_json,'$.process_identity')
             FROM runtime_events e JOIN runtime_requests q ON q.task_id=e.task_id
             AND json_extract(q.result_json,'$.tool_call_ref')=json_extract(e.payload_json,'$.ref')
             WHERE e.type='NATIVE_COMMAND_PROCESS' AND q.request_key='stop-live-command'
-            AND json_extract(e.payload_json,'$.supervised')=1", [], |r| r.get(0))?;
-        Ok(serde_json::from_str(&raw)?)
-    }).unwrap();
+            AND json_extract(e.payload_json,'$.supervised')=1",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(serde_json::from_str(&raw)?)
+        })
+        .unwrap();
     let pid = supervisor["pid"].as_u64().unwrap();
     let ticks = supervisor["start_ticks"].as_u64().unwrap();
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => {
-            let live_ticks = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().parse::<u64>().unwrap();
-            assert_ne!(ticks, live_ticks, "the exact command supervisor is still present");
+            let live_ticks = stat
+                .rsplit_once(')')
+                .unwrap()
+                .1
+                .split_whitespace()
+                .nth(19)
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            assert_ne!(
+                ticks, live_ticks,
+                "the exact command supervisor is still present"
+            );
         }
-        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "could not verify supervisor exit: {error}"),
+        Err(error) => assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::NotFound,
+            "could not verify supervisor exit: {error}"
+        ),
     }
-    let call = serde_json::from_value(json!({"op":"product.facts","projectId":id,"params":{}})).unwrap();
+    let call =
+        serde_json::from_value(json!({"op":"product.facts","projectId":id,"params":{}})).unwrap();
     let facts = service.machine(call).await.unwrap();
-    let stopped = facts["result"]["workers"].as_array().unwrap().iter()
-        .find(|worker| worker["node"] == "work").unwrap();
+    let stopped = facts["result"]["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|worker| worker["node"] == "work")
+        .unwrap();
     assert_eq!(stopped["status"], "cancelled");
     assert_eq!(stopped["endedReason"], "stopped_by_coordinator");
-    assert_eq!(stopped["stopReason"], "The owner needs a different approach.");
+    assert_eq!(
+        stopped["stopReason"],
+        "The owner needs a different approach."
+    );
     assert!(stopped["result"].is_null());
     assert_ne!(stopped["stopping"], true);
     assert_ne!(stopped["stopUnconfirmed"], true);
@@ -1341,16 +1742,32 @@ async fn coordinator_stops_exact_worker_and_replans() {
     // or unclaimed work can start while this sibling still owns its scope.
     assert_eq!(count("SELECT count(*) FROM delegation_provisioning p JOIN runtime_nodes n ON n.assignment_ref=p.idempotency_key
         WHERE n.node_id='second' AND p.status='ready'"), 1);
-    assert_eq!(count("SELECT count(*) FROM runtime_tasks WHERE revision=1 AND state='EXECUTING'"), 1);
+    assert_eq!(
+        count("SELECT count(*) FROM runtime_tasks WHERE revision=1 AND state='EXECUTING'"),
+        1
+    );
     std::fs::write(project.join(".git/steer-second-release"), "").unwrap();
-    wait("SELECT count(*) FROM runtime_nodes WHERE node_id='work' AND revision=2
-        AND objective='Replace the stopped work with the requested approach'").await;
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='RETURNED_TO_COORDINATOR'
-        AND json_extract(payload_json,'$.reason')='worker_stopped_by_coordinator'"), 1);
+    wait(
+        "SELECT count(*) FROM runtime_nodes WHERE node_id='work' AND revision=2
+        AND objective='Replace the stopped work with the requested approach'",
+    )
+    .await;
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_events WHERE type='RETURNED_TO_COORDINATOR'
+        AND json_extract(payload_json,'$.reason')='worker_stopped_by_coordinator'"
+        ),
+        1
+    );
     assert_eq!(count("SELECT count(*) FROM runtime_tasks t, json_each(t.plan_json,'$.outcomes') o
         WHERE json_extract(o.value,'$.id')='goal' AND json_extract(o.value,'$.statement')='The requested change is made'"), 1);
     wait("SELECT count(*) FROM runtime_events WHERE type='VERIFICATION_PASSED'").await;
-    assert_eq!(count("SELECT count(*) FROM runtime_nodes WHERE revision=2 AND stage='review' AND status='completed'"), 1);
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_nodes WHERE revision=2 AND stage='review' AND status='completed'"
+        ),
+        1
+    );
     service.stop().await.unwrap();
     runner.await.unwrap().unwrap();
 }
@@ -1363,24 +1780,56 @@ async fn active_steering_journey() {
     let f = Fixture::new();
     let project = f.0.join("project");
     std::fs::write(project.join("scenario.txt"), "active-steering-hold").unwrap();
-    let service = Service::bind_native(f.config(), Arc::new(Routes)).await.unwrap();
+    let service = Service::bind_native(f.config(), Arc::new(Routes))
+        .await
+        .unwrap();
     let registered = service.register(&project, "Active steer").await.unwrap();
     let id = registered["projectId"].as_str().unwrap();
     service.activate(id).await.unwrap();
     let runner = tokio::spawn(service.clone().serve());
     let store = f.store();
-    let created = service.workspace(command(id, "tasks.create", json!(id), "create",
-        json!({"description":"Active steering fixture","checkout":{"kind":"main"}}))).await.unwrap();
-    let started = service.workspace(command(id, "tasks.start", created["target"].clone(), "start",
-        json!({}))).await.unwrap();
+    let created = service
+        .workspace(command(
+            id,
+            "tasks.create",
+            json!(id),
+            "create",
+            json!({"description":"Active steering fixture","checkout":{"kind":"main"}}),
+        ))
+        .await
+        .unwrap();
+    let started = service
+        .workspace(command(
+            id,
+            "tasks.start",
+            created["target"].clone(),
+            "start",
+            json!({}),
+        ))
+        .await
+        .unwrap();
     let execution = started["target"].as_str().unwrap();
-    let count = |sql: &str| store.read(|db| Ok(db.query_row(sql, [], |r| r.get::<_, i64>(0))?)).unwrap();
+    let count = |sql: &str| {
+        store
+            .read(|db| Ok(db.query_row(sql, [], |r| r.get::<_, i64>(0))?))
+            .unwrap()
+    };
     let wait = async |sql: &str| {
         tokio::time::timeout(Duration::from_secs(8), async {
-            while count(sql) == 0 { tokio::time::sleep(Duration::from_millis(15)).await; }
-        }).await.unwrap_or_else(|_| {
-            let events = store.read(|db| Ok(db.prepare("SELECT type FROM runtime_events ORDER BY id DESC LIMIT 30")?
-                .query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?)).unwrap();
+            while count(sql) == 0 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let events = store
+                .read(|db| {
+                    Ok(db
+                        .prepare("SELECT type FROM runtime_events ORDER BY id DESC LIMIT 30")?
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?)
+                })
+                .unwrap();
             panic!("did not observe {sql}; recent event kinds: {events:?}")
         });
     };
@@ -1399,18 +1848,29 @@ async fn active_steering_journey() {
     };
     mark("steer-first-worker-held").await;
     mark("steer-second-held").await;
-    let send = async |key: &str, message: &str| service.prompt_execution(id, execution, message, Some(key), json!([])).await.unwrap();
+    let send = async |key: &str, message: &str| {
+        service
+            .prompt_execution(id, execution, message, Some(key), json!([]))
+            .await
+            .unwrap()
+    };
     let first = send("live-1", "Hold the first steering reply").await;
     assert_eq!(send("live-1", "Hold the first steering reply").await, first);
     mark("steer-first-entered").await;
     send("live-2", "Amend pending work and guide one worker").await;
     send("live-3", "Reply to the third owner message").await;
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'"), 0);
+    assert_eq!(
+        count("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'"),
+        0
+    );
     std::fs::write(project.join(".git/steer-first-release"), "").unwrap();
     wait("SELECT count(*) FROM host_transcript WHERE kind='agent_message'
           AND text='Steering reply: Amend pending work and guide one worker / Reply to the third owner message'").await;
-    wait("SELECT count(*) FROM runtime_events WHERE type='NATIVE_COORDINATOR_GUIDANCE_SETTLED'
-          AND json_extract(payload_json,'$.outcome')='delivered'").await;
+    wait(
+        "SELECT count(*) FROM runtime_events WHERE type='NATIVE_COORDINATOR_GUIDANCE_SETTLED'
+          AND json_extract(payload_json,'$.outcome')='delivered'",
+    )
+    .await;
     wait("SELECT count(*) FROM runtime_nodes WHERE node_id='work' AND status='completed'").await;
     assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='NATIVE_PERMISSION_AUTO_ALLOWED'
         AND json_extract(payload_json,'$.request_id')=701 AND json_extract(payload_json,'$.rule')='channel_mcp'
@@ -1418,33 +1878,97 @@ async fn active_steering_journey() {
     assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='NATIVE_PERMISSION_AUTO_ALLOWED'
         AND json_extract(payload_json,'$.request_id')=703 AND json_extract(payload_json,'$.rule')='channel_mcp'
         AND json_extract(payload_json,'$.outcome.optionId')='allow_once'"), 1);
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='NATIVE_PERMISSION_AUTO_ALLOWED'
-        AND json_extract(payload_json,'$.request_id')=702"), 0);
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='PLAN_AMENDED'
-        AND json_extract(payload_json,'$.source_request')='live-2'"), 1);
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='PLAN_AMENDED'"), 1);
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_events WHERE type='NATIVE_PERMISSION_AUTO_ALLOWED'
+        AND json_extract(payload_json,'$.request_id')=702"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_events WHERE type='PLAN_AMENDED'
+        AND json_extract(payload_json,'$.source_request')='live-2'"
+        ),
+        1
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM runtime_events WHERE type='PLAN_AMENDED'"),
+        1
+    );
     assert_eq!(count("SELECT count(*) FROM runtime_tasks t, json_each(t.plan_json,'$.outcomes') o
         WHERE json_extract(o.value,'$.id')='goal' AND json_extract(o.value,'$.statement')='The requested change is made'"), 1);
-    assert_eq!(count("SELECT count(*) FROM runtime_tasks t, json_each(t.plan_json,'$.outcomes') o
-        WHERE json_extract(o.value,'$.id')='owner_addition'"), 1);
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='NATIVE_COORDINATOR_GUIDANCE_QUEUED'"), 1);
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'"), 3);
-    assert_eq!(count("SELECT count(*) FROM runtime_nodes WHERE node_id='third' AND objective='Use the amended pending objective'"), 1);
-    assert_eq!(std::fs::read_to_string(project.join("work.txt")).unwrap(), "directed");
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_tasks t, json_each(t.plan_json,'$.outcomes') o
+        WHERE json_extract(o.value,'$.id')='owner_addition'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_events WHERE type='NATIVE_COORDINATOR_GUIDANCE_QUEUED'"
+        ),
+        1
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'"),
+        3
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_nodes WHERE node_id='third' AND objective='Use the amended pending objective'"
+        ),
+        1
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("work.txt")).unwrap(),
+        "directed"
+    );
     assert!(project.join(".git/steer-guided").exists());
     assert_eq!(count("SELECT count(*) FROM delegation_provisioning p JOIN runtime_nodes n ON n.task_id=p.task_id
           AND n.assignment_ref=p.idempotency_key WHERE n.node_id='second' AND p.status='ready'"), 1);
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='ASSIGNMENT_RETRIED'"), 0);
-    assert_eq!(count("SELECT count(*) FROM runtime_tasks WHERE state='EXECUTING' AND revision=1"), 1);
-    send("live-4", "Try the worker that finishes before tool admission").await;
+    assert_eq!(
+        count("SELECT count(*) FROM runtime_events WHERE type='ASSIGNMENT_RETRIED'"),
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM runtime_tasks WHERE state='EXECUTING' AND revision=1"),
+        1
+    );
+    send(
+        "live-4",
+        "Try the worker that finishes before tool admission",
+    )
+    .await;
     wait("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED' AND json_extract(payload_json,'$.request')='live-4'").await;
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='NATIVE_COORDINATOR_GUIDANCE_QUEUED'"), 1);
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='PLAN_AMENDED'
-        AND json_extract(payload_json,'$.source_request')='live-4'"), 1);
-    assert_eq!(count("SELECT count(*) FROM runtime_tasks t, json_each(t.plan_json,'$.outcomes') o
-        WHERE json_extract(o.value,'$.id') IN ('goal','owner_addition','later_addition')"), 3);
-    assert_eq!(count("SELECT count(*) FROM runtime_nodes WHERE revision=1 AND node_id='work'
-        AND status='completed' AND result_json IS NOT NULL"), 1);
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_events WHERE type='NATIVE_COORDINATOR_GUIDANCE_QUEUED'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_events WHERE type='PLAN_AMENDED'
+        AND json_extract(payload_json,'$.source_request')='live-4'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_tasks t, json_each(t.plan_json,'$.outcomes') o
+        WHERE json_extract(o.value,'$.id') IN ('goal','owner_addition','later_addition')"
+        ),
+        3
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_nodes WHERE revision=1 AND node_id='work'
+        AND status='completed' AND result_json IS NOT NULL"
+        ),
+        1
+    );
     wait("SELECT count(*)=3 FROM runtime_nodes WHERE revision=1 AND stage='execution' AND status='completed'").await;
     send("stale-amendment", "Request an amendment on a stale plan").await;
     wait("SELECT count(*) FROM host_transcript WHERE text='Steering reply: Request an amendment on a stale plan'").await;
@@ -1452,40 +1976,93 @@ async fn active_steering_journey() {
     mark("steer-burst-entered").await;
     send("burst-0", "Cancel the first burst handoff").await;
     for i in 1..16 {
-        send(&format!("burst-{i}"), &format!("Queued behind the active handoff {i}")).await;
+        send(
+            &format!("burst-{i}"),
+            &format!("Queued behind the active handoff {i}"),
+        )
+        .await;
     }
     send("burst-tail", "Add the burst follow-up").await;
     std::fs::write(project.join(".git/steer-burst-release"), "").unwrap();
     wait("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED' AND json_extract(payload_json,'$.request')='burst-tail'").await;
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='PLAN_AMENDED'
-        AND json_extract(payload_json,'$.source_request')='burst-tail'"), 1);
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'
-        AND json_extract(payload_json,'$.request') IN ('stale-amendment','burst-0')"), 0);
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='STEERING_HANDED'
-        AND json_extract(payload_json,'$.request') LIKE 'burst-%'"), 18);
-    let facts = machine(&service, "product.facts", id, json!({"taskIds":[created["target"]]})).await;
-    let visible_plan = &facts["product"]["tasks"][created["target"].as_str().unwrap()]["workerPlan"];
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_events WHERE type='PLAN_AMENDED'
+        AND json_extract(payload_json,'$.source_request')='burst-tail'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'
+        AND json_extract(payload_json,'$.request') IN ('stale-amendment','burst-0')"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_events WHERE type='STEERING_HANDED'
+        AND json_extract(payload_json,'$.request') LIKE 'burst-%'"
+        ),
+        18
+    );
+    let facts = machine(
+        &service,
+        "product.facts",
+        id,
+        json!({"taskIds":[created["target"]]}),
+    )
+    .await;
+    let visible_plan =
+        &facts["product"]["tasks"][created["target"].as_str().unwrap()]["workerPlan"];
     assert_eq!(visible_plan["revision"], 1);
-    assert_eq!(count("SELECT count(*) FROM (SELECT e.summary FROM editions e
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM (SELECT e.summary FROM editions e
         JOIN reports r ON r.id=e.report_id WHERE r.kind='pipeline' ORDER BY e.sequence DESC LIMIT 1)
-        WHERE summary='Plan revision 1; stage EXECUTING. Amendments: 3.'"), 1);
-    assert!(visible_plan["nodes"].as_array().unwrap().iter().any(|node| {
-        node["id"] == "burst_followup" && node["title"] == "Keep the last request in the burst"
-    }), "{visible_plan}");
+        WHERE summary='Plan revision 1; stage EXECUTING. Amendments: 3.'"
+        ),
+        1
+    );
+    assert!(
+        visible_plan["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| {
+                node["id"] == "burst_followup"
+                    && node["title"] == "Keep the last request in the burst"
+            }),
+        "{visible_plan}"
+    );
     // Earlier unconfirmed input fences in-batch refill. The amendment is
     // already visible, but this new worker must wait for the next safe claim.
-    assert_eq!(count("SELECT count(*) FROM runtime_nodes WHERE revision=1 AND node_id='burst_followup'
-        AND status='pending' AND assignment_ref IS NULL"), 1);
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_nodes WHERE revision=1 AND node_id='burst_followup'
+        AND status='pending' AND assignment_ref IS NULL"
+        ),
+        1
+    );
     send("live-5", "Hold the final steering reply").await;
     mark("steer-final-entered").await;
     std::fs::write(project.join("scenario.txt"), "complete").unwrap();
     wait("SELECT count(*)=4 FROM runtime_nodes WHERE revision=1 AND stage='execution' AND status='completed'").await;
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='REVIEW_STARTED'"), 0);
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'"), 6);
+    assert_eq!(
+        count("SELECT count(*) FROM runtime_events WHERE type='REVIEW_STARTED'"),
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'"),
+        6
+    );
     std::fs::write(project.join(".git/steer-final-release"), "").unwrap();
     wait("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED' AND json_extract(payload_json,'$.request')='live-5'").await;
     wait("SELECT count(*)=5 FROM runtime_nodes WHERE revision=1 AND stage='execution' AND status='completed'").await;
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'"), 24);
+    assert_eq!(
+        count("SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'"),
+        24
+    );
     service.stop().await.unwrap();
     runner.await.unwrap().unwrap();
 }
@@ -1496,70 +2073,163 @@ async fn planning_steering_journey(restart: bool) {
     let f = Fixture::new();
     let project = f.0.join("project");
     std::fs::write(project.join("scenario.txt"), "steering-planning-hold").unwrap();
-    let service = Service::bind_native(f.config(), Arc::new(Routes)).await.unwrap();
-    let registered = service.register(&project, "Planning steering").await.unwrap();
+    let service = Service::bind_native(f.config(), Arc::new(Routes))
+        .await
+        .unwrap();
+    let registered = service
+        .register(&project, "Planning steering")
+        .await
+        .unwrap();
     let id = registered["projectId"].as_str().unwrap();
     service.activate(id).await.unwrap();
     let runner = tokio::spawn(service.clone().serve());
     let store = f.store();
-    let created = service.workspace(command(id, "tasks.create", json!(id), "create",
-        json!({"description":"Planning steering fixture","checkout":{"kind":"main"}}))).await.unwrap();
-    let started = service.workspace(command(id, "tasks.start", created["target"].clone(), "start", json!({}))).await.unwrap();
+    let created = service
+        .workspace(command(
+            id,
+            "tasks.create",
+            json!(id),
+            "create",
+            json!({"description":"Planning steering fixture","checkout":{"kind":"main"}}),
+        ))
+        .await
+        .unwrap();
+    let started = service
+        .workspace(command(
+            id,
+            "tasks.start",
+            created["target"].clone(),
+            "start",
+            json!({}),
+        ))
+        .await
+        .unwrap();
     let execution = started["target"].as_str().unwrap();
-    let count = |sql: &str| store.read(|db| Ok(db.query_row(sql, [], |r| r.get::<_, i64>(0))?)).unwrap();
+    let count = |sql: &str| {
+        store
+            .read(|db| Ok(db.query_row(sql, [], |r| r.get::<_, i64>(0))?))
+            .unwrap()
+    };
 
     tokio::time::timeout(Duration::from_secs(8), async {
         while !project.join(".git/steer-planning-entered").exists() {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-    }).await.expect("initial planning prompt did not reach the peer");
+    })
+    .await
+    .expect("initial planning prompt did not reach the peer");
     for (key, text) in [
         ("planning-first", "Add the first planning requirement"),
-        ("planning-second", "Add the second planning requirement; deny-write: locked.txt"),
+        (
+            "planning-second",
+            "Add the second planning requirement; deny-write: locked.txt",
+        ),
     ] {
-        service.prompt_execution(id, execution, text, Some(key), json!([])).await.unwrap();
+        service
+            .prompt_execution(id, execution, text, Some(key), json!([]))
+            .await
+            .unwrap();
     }
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'
-        AND json_extract(payload_json,'$.delivery')='boundary'"), 2);
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type IN ('STEERING_HANDED','PLAN_ACCEPTED')"), 0);
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'
+        AND json_extract(payload_json,'$.delivery')='boundary'"
+        ),
+        2
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_events WHERE type IN ('STEERING_HANDED','PLAN_ACCEPTED')"
+        ),
+        0
+    );
 
     let (service, runner) = if restart {
         service.cancel_execution(id, execution).await.unwrap();
-        assert_eq!(count("SELECT count(*) FROM runtime_tasks WHERE state='PAUSED'"), 1);
-        assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'"), 0);
+        assert_eq!(
+            count("SELECT count(*) FROM runtime_tasks WHERE state='PAUSED'"),
+            1
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'"),
+            0
+        );
         service.stop().await.unwrap();
         runner.await.unwrap().unwrap();
         drop(service);
-        let reopened = Service::bind_native(f.config(), Arc::new(Routes)).await.unwrap();
+        let reopened = Service::bind_native(f.config(), Arc::new(Routes))
+            .await
+            .unwrap();
         reopened.activate(id).await.unwrap();
         let runner = tokio::spawn(reopened.clone().serve());
         let paused = read_page(&reopened, json!({"protocol":{"major":2,"mapping":2},"requestId":"page",
             "projectId":id,"operation":"tasks.page","payload":{"target":id,"cursor":null,"limit":50}})).await;
-        reopened.control_execution(json!({"projectId":id,"executionId":execution,"requestId":"resume",
-            "action":"resume","expectedVersion":paused["data"]["value"]["items"][0]["version"]})).await.unwrap();
+        reopened
+            .control_execution(
+                json!({"projectId":id,"executionId":execution,"requestId":"resume",
+            "action":"resume","expectedVersion":paused["data"]["value"]["items"][0]["version"]}),
+            )
+            .await
+            .unwrap();
         (reopened, runner)
     } else {
         std::fs::write(project.join(".git/steer-planning-release"), "").unwrap();
         (service, runner)
     };
     tokio::time::timeout(Duration::from_secs(12), async {
-        while count("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'
-            AND json_extract(payload_json,'$.request') IN ('planning-first','planning-second')") < 2 {
+        while count(
+            "SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'
+            AND json_extract(payload_json,'$.request') IN ('planning-first','planning-second')",
+        ) < 2
+        {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-    }).await.unwrap_or_else(|_| {
-        let events = store.read(|db| Ok(db.prepare("SELECT type FROM runtime_events ORDER BY id DESC LIMIT 20")?
-            .query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?)).unwrap();
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let events = store
+            .read(|db| {
+                Ok(db
+                    .prepare("SELECT type FROM runtime_events ORDER BY id DESC LIMIT 20")?
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap();
         panic!("planning inputs did not settle (restart={restart}): {events:?}");
     });
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='STEERING_HANDED'"), 2);
-    assert_eq!(count("SELECT count(*) FROM runtime_tasks t, json_each(t.plan_json,'$.outcomes') o
-        WHERE json_extract(o.value,'$.id') IN ('goal','first_owner','second_owner')"), 3);
-    assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='PLAN_ACCEPTED'"), if restart { 1 } else { 2 });
-    assert_eq!(count("SELECT count(*) FROM runtime_nodes WHERE objective='Change work.txt' AND assignment_ref IS NOT NULL"), 0);
-    let facts = machine(&service, "product.facts", id, json!({"taskIds":[created["target"]]})).await;
+    assert_eq!(
+        count("SELECT count(*) FROM runtime_events WHERE type='STEERING_HANDED'"),
+        2
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_tasks t, json_each(t.plan_json,'$.outcomes') o
+        WHERE json_extract(o.value,'$.id') IN ('goal','first_owner','second_owner')"
+        ),
+        3
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM runtime_events WHERE type='PLAN_ACCEPTED'"),
+        if restart { 1 } else { 2 }
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runtime_nodes WHERE objective='Change work.txt' AND assignment_ref IS NOT NULL"
+        ),
+        0
+    );
+    let facts = machine(
+        &service,
+        "product.facts",
+        id,
+        json!({"taskIds":[created["target"]]}),
+    )
+    .await;
     let task = &facts["product"]["tasks"][created["target"].as_str().unwrap()];
-    assert_eq!(task["workerPlan"]["nodes"][0]["title"], "Deliver both planning requirements");
+    assert_eq!(
+        task["workerPlan"]["nodes"][0]["title"],
+        "Deliver both planning requirements"
+    );
     assert_eq!(task["writeDenials"][0]["path"], "locked.txt");
     service.stop().await.unwrap();
     runner.await.unwrap().unwrap();
@@ -1906,54 +2576,123 @@ async fn degenerate_turn_journey(scenario: &str) {
     service.stop().await.unwrap();
     runner.await.unwrap().unwrap();
 }
+async fn compacted_wait_qualification(store: &Store, kind: &str) {
+    let delivery = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let recovered = store.read(|db| {
+                let mut query = db.prepare(
+                    "SELECT w.payload_json FROM runtime_events w JOIN runtime_events e
+                     ON e.task_id=w.task_id AND e.type='WORKER_COMPLETED' AND e.id>w.id
+                     AND json_extract(e.payload_json,'$.attempt_id')=json_extract(w.payload_json,'$.attempt_id')
+                     WHERE w.type='WORKER_WAIT_CHANGED' AND coalesce(json_extract(w.payload_json,'$.kind'),'question')=?
+                     AND json_extract(w.payload_json,'$.status')='resumed'",
+                )?;
+                let rows = query.query_map([kind], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            }).unwrap();
+            if !recovered.is_empty() {
+                break recovered;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.expect("the worker did not submit a result after compaction on its wake turn");
+    let [delivery] = delivery.as_slice() else {
+        panic!("expected exactly one settled wake")
+    };
+    let delivery: Value = serde_json::from_str(delivery).unwrap();
+    store
+        .read(|db| {
+            let (count, delivery_id): (i64, String) = db.query_row(
+                "SELECT count(*), json_extract(payload_json,'$.delivery_id') FROM runtime_events
+             WHERE type='WORKER_CONTINUATION_STARTED' AND json_extract(payload_json,'$.wait_id')=?",
+                [delivery["wait_id"].as_str().unwrap()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(count, 1);
+            assert_eq!(delivery["delivery_id"], delivery_id);
+            Ok(())
+        })
+        .unwrap();
+}
+
 async fn command_wait_qualification(f: &Fixture, store: &Store, scenario: &str) {
     let outside = scenario == "command-wait-outside";
-    let operation = if outside { "outside_command" } else { "command_run" };
-    let (reference, actor): (String, String) = tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let wait: Vec<(String, String)> = store.read(|db| {
-                let mut query = db.prepare(
+    let operation = if outside {
+        "outside_command"
+    } else {
+        "command_run"
+    };
+    let (reference, actor): (String, String) =
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let wait: Vec<(String, String)> = store
+                    .read(|db| {
+                        let mut query = db.prepare(
                     "SELECT json_extract(result_json,'$.tool_call_ref'), actor FROM runtime_requests
                     WHERE operation='command_wait' AND request_key='wait-register'
                     AND json_extract(result_json,'$.state')='waiting'",
                 )?;
-                let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<Result<_, _>>()?;
-                Ok(rows)
-            }).unwrap();
-            if let Some((reference, actor)) = wait.into_iter().next() {
-                let ended: bool = store.read(|db| Ok(db.query_row(
+                        let rows = query
+                            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                            .collect::<Result<_, _>>()?;
+                        Ok(rows)
+                    })
+                    .unwrap();
+                if let Some((reference, actor)) = wait.into_iter().next() {
+                    let ended: bool = store
+                        .read(|db| {
+                            Ok(db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_TURN_SETTLED'
                      AND json_extract(payload_json,'$.channel_id')=?)",
                     [&actor], |row| row.get(0),
-                )?)).unwrap();
-                if ended {
-                    break (reference, actor);
+                )?)
+                        })
+                        .unwrap();
+                    if ended {
+                        break (reference, actor);
+                    }
                 }
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }).await.unwrap_or_else(|_| {
-        let events: Vec<String> = store.read(|db| {
-            let mut q = db.prepare("SELECT type FROM runtime_events ORDER BY id DESC LIMIT 20")?;
-            let rows = q.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
-            Ok(rows)
-        }).unwrap();
-        panic!("{scenario}: the fake worker did not hand off its live command: {events:?}");
-    });
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let events: Vec<String> = store
+                .read(|db| {
+                    let mut q =
+                        db.prepare("SELECT type FROM runtime_events ORDER BY id DESC LIMIT 20")?;
+                    let rows = q
+                        .query_map([], |row| row.get(0))?
+                        .collect::<Result<_, _>>()?;
+                    Ok(rows)
+                })
+                .unwrap();
+            panic!("{scenario}: the fake worker did not hand off its live command: {events:?}");
+        });
     let event_count = |kind: &str| -> i64 {
-        store.read(|db| Ok(db.query_row(
-            "SELECT count(*) FROM runtime_events WHERE type=? AND (
+        store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE type=? AND (
              json_extract(payload_json,'$.channel_id')=? OR json_extract(payload_json,'$.ref')=? OR
              json_extract(payload_json,'$.receipt.tool_call_ref')=?)",
-            (kind, &actor, &reference, &reference), |row| row.get(0),
-        )?)).unwrap()
+                    (kind, &actor, &reference, &reference),
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap()
     };
     let continuation_count = || -> i64 {
-        store.read(|db| Ok(db.query_row(
-            "SELECT count(*) FROM runtime_events WHERE type='WORKER_CONTINUATION_STARTED'",
-            [], |row| row.get(0),
-        )?)).unwrap()
+        store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE type='WORKER_CONTINUATION_STARTED'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap()
     };
     // Keep the payload blocked while the fake model stays idle.
     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -1968,7 +2707,9 @@ async fn command_wait_qualification(f: &Fixture, store: &Store, scenario: &str) 
         while event_count("NATIVE_TURN_SETTLED") < 2 {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-    }).await.expect("the original fake worker never received its terminal receipt");
+    })
+    .await
+    .expect("the original fake worker never received its terminal receipt");
     assert_eq!(continuation_count(), 1);
     assert_eq!(event_count("NATIVE_COMMAND_STARTED"), 1);
     assert_eq!(event_count("NATIVE_COMMAND_FINISHED"), 1);
@@ -1983,7 +2724,11 @@ async fn command_wait_qualification(f: &Fixture, store: &Store, scenario: &str) 
     assert_eq!(receipt["exit_code"], if outside { 7 } else { 0 });
     assert_eq!(receipt["settled"], true);
     assert_eq!(receipt["complete"], true);
-    let expected_output = if outside { "terminal-outside\n" } else { "terminal-project\n" };
+    let expected_output = if outside {
+        "terminal-outside\n"
+    } else {
+        "terminal-project\n"
+    };
     store.read(|db| {
         use sha2::{Digest, Sha256};
         let (task, file, digest, size, code): (String, String, String, i64, i64) = db.query_row(
@@ -1999,18 +2744,24 @@ async fn command_wait_qualification(f: &Fixture, store: &Store, scenario: &str) 
         Ok(())
     }).unwrap();
     if outside {
-        assert_eq!(std::fs::read_to_string(f.0.join("outside-launch-count")).unwrap(), "launch\n");
-        store.read(|db| {
-            let decision: String = db.query_row(
-                "SELECT payload_json FROM runtime_events WHERE type='NATIVE_OUTSIDE_SETTLED'
+        assert_eq!(
+            std::fs::read_to_string(f.0.join("outside-launch-count")).unwrap(),
+            "launch\n"
+        );
+        store
+            .read(|db| {
+                let decision: String = db.query_row(
+                    "SELECT payload_json FROM runtime_events WHERE type='NATIVE_OUTSIDE_SETTLED'
                  AND json_extract(payload_json,'$.request_key')='wait-launch'",
-                [], |row| row.get(0),
-            )?;
-            let decision: Value = serde_json::from_str(&decision)?;
-            assert_eq!(decision["decider"], "mode:auto");
-            assert_eq!(decision["allowed"], true);
-            Ok(())
-        }).unwrap();
+                    [],
+                    |row| row.get(0),
+                )?;
+                let decision: Value = serde_json::from_str(&decision)?;
+                assert_eq!(decision["decider"], "mode:auto");
+                assert_eq!(decision["allowed"], true);
+                Ok(())
+            })
+            .unwrap();
     }
 }
 
@@ -2158,6 +2909,15 @@ async fn controls(scenario: &str, action: &str) {
         assert_eq!(reviews, 2);
         service.stop().await.unwrap();
         runner.await.unwrap().unwrap();
+        orch_metrics::capture(
+            "F4-local-failed-check",
+            &store,
+            id,
+            created["target"].as_str().unwrap(),
+            execution,
+            &task,
+            &[],
+        );
         return;
     }
     let query = json!({"protocol":{"major":2,"mapping":2},"requestId":"page","projectId":id,"operation":"tasks.page","payload":{"target":id,"cursor":null,"limit":50}});
@@ -2173,7 +2933,7 @@ async fn controls(scenario: &str, action: &str) {
                     AND json_extract(payload_json,'$.infrastructure_wait')=1)
                     AND NOT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_DRIVER_STOPPED'
                     AND json_extract(payload_json,'$.reason')='worker_retry_limit')"}
-                else if scenario=="question" || scenario=="batch" || scenario=="reconcile-question" {"SELECT EXISTS(SELECT 1 FROM pending_questions WHERE status='open')"}
+                else if matches!(scenario, "question" | "question-compaction" | "batch" | "reconcile-question") {"SELECT EXISTS(SELECT 1 FROM pending_questions WHERE status='open')"}
                 else {"SELECT EXISTS(SELECT 1 FROM delegation_provisioning WHERE role_id!='orchestrator' AND status='ready')"},
                 [],|r|r.get(0))?)).unwrap();
             // A ready provisioning row precedes capsule preparation and the
@@ -2216,8 +2976,16 @@ async fn controls(scenario: &str, action: &str) {
                 AND json_extract(payload_json,'$.status')='open' AND json_extract(payload_json,'$.retry_attempt')=3")==0 {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='ACCESS_DECIDED'"), 0);
-            assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='WORKER_CONTINUATION_STARTED'"), 0);
+            assert_eq!(
+                count("SELECT count(*) FROM runtime_events WHERE type='ACCESS_DECIDED'"),
+                0
+            );
+            assert_eq!(
+                count(
+                    "SELECT count(*) FROM runtime_events WHERE type='WORKER_CONTINUATION_STARTED'"
+                ),
+                0
+            );
             service.stop().await.unwrap();
             let _ = runner.await;
             return;
@@ -2260,6 +3028,9 @@ async fn controls(scenario: &str, action: &str) {
     }
     if action == "command-wait" {
         command_wait_qualification(&f, &store, scenario).await;
+        if scenario == "command-wait-compaction" {
+            compacted_wait_qualification(&store, "command").await;
+        }
         service.stop().await.unwrap();
         runner.await.unwrap().unwrap();
         return;
@@ -2491,6 +3262,9 @@ async fn controls(scenario: &str, action: &str) {
             service.workspace(answer).await.unwrap_err().to_string(),
             "payload_conflict"
         );
+        if scenario == "question-compaction" {
+            compacted_wait_qualification(&store, "question").await;
+        }
     } else if action == "pause_resume_question" {
         // Pause preserves an open worker or coordinator question, and Resume
         // continues the retained task: the same question stays open and
@@ -2724,11 +3498,23 @@ async fn controls(scenario: &str, action: &str) {
             "the message disturbed the running worker"
         );
         tokio::time::timeout(Duration::from_secs(8), async {
-            while store.read(|db| Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM host_transcript
-                WHERE kind='agent_message' AND text='Steering reply: Use the other output')", [], |r| r.get::<_, bool>(0))?)).unwrap() == false {
+            while store
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM host_transcript
+                WHERE kind='agent_message' AND text='Steering reply: Use the other output')",
+                        [],
+                        |r| r.get::<_, bool>(0),
+                    )?)
+                })
+                .unwrap()
+                == false
+            {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }).await.expect("the coordinator did not reply before worker release");
+        })
+        .await
+        .expect("the coordinator did not reply before worker release");
         assert_eq!(
             running(&store),
             "EXECUTING:ready:1:0",
@@ -2794,7 +3580,16 @@ async fn controls(scenario: &str, action: &str) {
         panic!("native control did not reach terminal state: {diagnostics}");
     });
     if action == "retry" {
-        assert!(store.read(|db|Ok(db.query_row("SELECT count(*) FROM delegation_provisioning WHERE role_id='worker-general'",[],|r|r.get::<_,i64>(0))?)).unwrap()>=2);
+        assert!(
+            store
+                .read(|db| Ok(db.query_row(
+                    "SELECT count(*) FROM delegation_provisioning WHERE role_id='worker-general'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?))
+                .unwrap()
+                >= 2
+        );
     }
     if action == "prompt" {
         // The held worker's result and execution revision were kept. One active turn
@@ -2806,9 +3601,16 @@ async fn controls(scenario: &str, action: &str) {
                     (SELECT count(*) FROM runtime_events WHERE type='TURN_INTERRUPTED')",
             [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?)).unwrap();
         assert_eq!((completed, applied, delivered, interrupted), (1, 0, 1, 0));
-        assert_eq!(store.read(|db| Ok(db.query_row(
+        assert_eq!(
+            store
+                .read(|db| {
+                    Ok(db.query_row(
             "SELECT count(*) FROM runtime_events WHERE type='STEERING_COORDINATION_REQUIRED'",
-            [], |r| r.get::<_, i64>(0))?)).unwrap(), 1);
+            [], |r| r.get::<_, i64>(0))?)
+                })
+                .unwrap(),
+            1
+        );
         assert_eq!(store.read(|db| Ok(db.query_row(
             "SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED' AND json_type(payload_json,'$.channel_id')='text'",
             [], |r| r.get::<_, i64>(0))?)).unwrap(), 1);
@@ -2839,6 +3641,26 @@ async fn controls(scenario: &str, action: &str) {
     assert_eq!(delta["batch"]["generation"], initial["generation"]);
     service.stop().await.unwrap();
     runner.await.unwrap().unwrap();
+    if action == "rolling" {
+        let task: String = store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT runtime_task_id FROM workspace_executions WHERE execution_id=?",
+                    [execution],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        orch_metrics::capture(
+            "F2-shared-checkout-control",
+            &store,
+            id,
+            created["target"].as_str().unwrap(),
+            execution,
+            &task,
+            &[],
+        );
+    }
 }
 async fn positive_owner_control(action: &str) {
     let f = Fixture::new();
@@ -2952,27 +3774,37 @@ async fn positive_owner_control(action: &str) {
             json!({"settings":{"model":"fixture-other","effort":"","mode":"guarded","language":"ru"}})
         }
         "command_stop" => {
-            let (reference, argv): (String, String) = store.read(|db| Ok(db.query_row(
+            let (reference, argv): (String, String) = store
+                .read(|db| {
+                    Ok(db.query_row(
                 "SELECT json_extract(payload_json,'$.ref'), json_extract(payload_json,'$.argv')
                  FROM runtime_events WHERE type='NATIVE_COMMAND_STARTED' ORDER BY id LIMIT 1",
                 [], |r| Ok((r.get(0)?, r.get(1)?)),
-            )?)).unwrap();
+            )?)
+                })
+                .unwrap();
             assert_eq!(
                 serde_json::from_str::<Value>(&argv).unwrap(),
                 json!(["/bin/sh", peer::VERIFICATION_STOP_SCRIPT])
             );
             // The exact gateway ref is visible as a stoppable command, not native activity:
             // under its worker, or on the Runtime verification page when no worker owns it.
-            let running = |a: &Value| a["toolCallRef"] == reference && a["command"]["state"] == "running";
-            assert!(before["workers"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .flat_map(|w| w["activity"].as_array().unwrap())
-                .any(running)
-                || before["product"]["tasks"].as_object().is_some_and(|t| t.values()
-                    .filter_map(|t| t["verificationCommands"].as_array()).flatten().any(running)),
-                "{before}");
+            let running =
+                |a: &Value| a["toolCallRef"] == reference && a["command"]["state"] == "running";
+            assert!(
+                before["workers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|w| w["activity"].as_array().unwrap())
+                    .any(running)
+                    || before["product"]["tasks"].as_object().is_some_and(|t| t
+                        .values()
+                        .filter_map(|t| t["verificationCommands"].as_array())
+                        .flatten()
+                        .any(running)),
+                "{before}"
+            );
             json!({"toolCallRef":reference,"reason":"Stop the bounded verifier"})
         }
         "rerun_check" => {
@@ -3002,7 +3834,11 @@ async fn positive_owner_control(action: &str) {
     if action == "task_settings" {
         // Changing the route of a task whose turn is still running records the intent and answers at once: it never
         // waits for the turn, and the route applies from the next use.
-        assert!(asked.elapsed() < Duration::from_secs(5), "task_settings waited {:?}", asked.elapsed());
+        assert!(
+            asked.elapsed() < Duration::from_secs(5),
+            "task_settings waited {:?}",
+            asked.elapsed()
+        );
         let activation: String = store.read(|db| Ok(db.query_row("SELECT json_extract(payload_json,'$.activation') FROM runtime_events WHERE type='NATIVE_TASK_SETTINGS' ORDER BY id DESC LIMIT 1", [], |r| r.get(0))?)).unwrap();
         assert_eq!(activation, "next_use");
     }
@@ -3116,8 +3952,9 @@ async fn positive_owner_control(action: &str) {
             }).unwrap();
         }
         "command_stop" => {
-            let f = facts(&service, id).await;
-            let r = &f["product"]["tasks"][created["target"].as_str().unwrap()]["result"];
+            let stopped_facts = facts(&service, id).await;
+            let r =
+                &stopped_facts["product"]["tasks"][created["target"].as_str().unwrap()]["result"];
             assert_eq!(r["checks"][0]["outcome"], "failed");
             assert_eq!(r["checks"][0]["detail"], "owner_stopped");
             // A check rerun holds the ordinary control lane; stopping its exact
@@ -3132,36 +3969,76 @@ async fn positive_owner_control(action: &str) {
             let mut settled = payload.clone();
             settled["requestId"] = json!("stop-settled-verifier");
             assert_eq!(
-                service.control_execution(settled).await.unwrap_err().to_string(),
+                service
+                    .control_execution(settled)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
                 "native_command_not_live"
             );
+            let waiting = facts(&service, id).await;
+            let r = &waiting["product"]["tasks"][created["target"].as_str().unwrap()]["result"];
+            assert!(r["digest"].is_string(), "{r}");
+            assert_eq!(r["checks"][0]["rerunnable"], true);
             let rerun = json!({"projectId":id,"executionId":execution,"requestId":"rerun-stopped","action":"rerun_check",
                 "checkIndex":0,"checkName":r["checks"][0]["name"],"digest":r["digest"],"resultVersion":r["sourceVersion"]});
+            let source = f.0.join("project").join(peer::VERIFICATION_STOP_SCRIPT);
+            std::fs::write(&source, "exit 0\n").unwrap();
+            let mut stale = rerun.clone();
+            stale["requestId"] = json!("rerun-stale-source");
+            assert_eq!(
+                service
+                    .control_execution(stale)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "stale_result"
+            );
+            std::fs::write(&source, "exec /bin/sleep 120\n").unwrap();
             let running_service = service.clone();
-            let running =
+            let mut running =
                 tokio::spawn(async move { running_service.control_execution(rerun).await });
-            wait_for(
-                &store,
-                "SELECT count(*)=2 FROM runtime_events WHERE type='NATIVE_COMMAND_STARTED'",
-            )
-            .await;
+            tokio::select! {
+                () = wait_for(
+                    &store,
+                    "SELECT count(*)=2 FROM runtime_events WHERE type='NATIVE_COMMAND_STARTED'",
+                ) => {}
+                outcome = &mut running => panic!("stopped check rerun settled before start: {outcome:?}"),
+            }
             let reference:String=store.read(|db|Ok(db.query_row("SELECT json_extract(payload_json,'$.ref') FROM runtime_events WHERE type='NATIVE_COMMAND_STARTED' ORDER BY id DESC LIMIT 1",[],|r|r.get(0))?)).unwrap();
             service.control_execution(json!({"projectId":id,"executionId":execution,"requestId":"stop-rerun","action":"command_stop","toolCallRef":reference,"reason":"Stop owner rerun"})).await.unwrap();
             let rerun_receipt = running.await.unwrap().unwrap();
+            assert_eq!(rerun_receipt["effect"]["argv"], r["checks"][0]["command"]);
+            assert_eq!(rerun_receipt["effect"]["tool_call_ref"], reference);
+            assert_ne!(
+                rerun_receipt["effect"]["tool_call_ref"],
+                r["checks"][0]["toolCallRef"]
+            );
+            assert_eq!(
+                rerun_receipt["effect"]["rerun_checkout_digest"],
+                r["digest"]
+            );
             assert_eq!(rerun_receipt["effect"]["observation"]["complete"], false);
             assert_eq!(
                 rerun_receipt["effect"]["observation"]["failure"],
                 "owner_stopped"
             );
             let stopped = |a: &Value| a["command"]["state"] == "stopped";
-            assert!(f["workers"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .flat_map(|w| w["activity"].as_array().unwrap())
-                .any(stopped)
-                || f["product"]["tasks"].as_object().is_some_and(|t| t.values()
-                    .filter_map(|t| t["verificationCommands"].as_array()).flatten().any(stopped)));
+            assert!(
+                stopped_facts["workers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|w| w["activity"].as_array().unwrap())
+                    .any(stopped)
+                    || stopped_facts["product"]["tasks"]
+                        .as_object()
+                        .is_some_and(|t| t
+                            .values()
+                            .filter_map(|t| t["verificationCommands"].as_array())
+                            .flatten()
+                            .any(stopped))
+            );
             assert_eq!(
                 store
                     .read(|db| Ok(db.query_row(
@@ -3298,12 +4175,27 @@ async fn coordinator_prompt_language(
     service.activate(id).await.unwrap();
     let runner = tokio::spawn(service.clone().serve());
     let store = f.store();
-    let created = service.workspace(command(id, "tasks.create", json!(id), "create",
-        json!({"description":"Language fixture","checkout":{"kind":"main"},
-            "settings":{"model":"fixture-model","effort":"","mode":"guarded","language":language}})))
-        .await.unwrap();
-    let started = service.workspace(command(id, "tasks.start", created["target"].clone(), "start",
-        json!({}))).await.unwrap();
+    let created = service
+        .workspace(command(
+            id,
+            "tasks.create",
+            json!(id),
+            "create",
+            json!({"description":"Language fixture","checkout":{"kind":"main"},
+            "settings":{"model":"fixture-model","effort":"","mode":"guarded","language":language}}),
+        ))
+        .await
+        .unwrap();
+    let started = service
+        .workspace(command(
+            id,
+            "tasks.start",
+            created["target"].clone(),
+            "start",
+            json!({}),
+        ))
+        .await
+        .unwrap();
     let execution = started["target"].as_str().unwrap();
     let wait = async |sql: &str| {
         tokio::time::timeout(Duration::from_secs(15), restart_signal(&store, sql))
@@ -3320,9 +4212,12 @@ async fn coordinator_prompt_language(
             });
     };
     wait("SELECT EXISTS(SELECT 1 FROM pending_questions WHERE status='open')").await;
-    let page = service.workspace(json!({"protocol":{"major":1,"minor":8},
+    let page = service
+        .workspace(json!({"protocol":{"major":1,"minor":8},
         "projectId":id,"requestId":"questions","operation":"decisions.list",
-        "target":execution,"cursor":null,"limit":100})).await.unwrap();
+        "target":execution,"cursor":null,"limit":100}))
+        .await
+        .unwrap();
     let d = &page["items"][0];
     assert_eq!(d["status"], "pending");
     let mut answer = command(
@@ -3353,8 +4248,16 @@ async fn coordinator_prompt_language(
         });
     };
     wait_for_prompt("worker").await;
-    service.prompt_execution(id, execution, "Language fixture steering", Some("steer"), json!([]))
-        .await.unwrap();
+    service
+        .prompt_execution(
+            id,
+            execution,
+            "Language fixture steering",
+            Some("steer"),
+            json!([]),
+        )
+        .await
+        .unwrap();
     wait("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='STEERING_DELIVERED')").await;
     std::fs::write(project.join(".git/owner-language-release"), "").unwrap();
     wait_for_prompt("verification").await;
@@ -3370,25 +4273,55 @@ async fn coordinator_prompt_language(
     let service = Service::bind_native(f.config(), Arc::new(LanguageRoutes(engine)))
         .await
         .unwrap();
-    let registered = service.register(&project, "Retained prompt language").await.unwrap();
-    let key = cortex_core::ProjectKey::new(&project, if workspace_protocol::channel::current().is_dev() {
-        cortex_core::StoreChannel::Dev
-    } else {
-        cortex_core::StoreChannel::Release
-    }).unwrap();
-    let host = tokio::task::spawn_blocking(move || workspace_service::native_sessions::NativeHost::open(key))
-        .await.unwrap().unwrap();
-    host.create("language-recovery".into(), "Retained language fixture".into(), "owner".into())
-        .await.unwrap();
+    let registered = service
+        .register(&project, "Retained prompt language")
+        .await
+        .unwrap();
+    let key = cortex_core::ProjectKey::new(
+        &project,
+        if workspace_protocol::channel::current().is_dev() {
+            cortex_core::StoreChannel::Dev
+        } else {
+            cortex_core::StoreChannel::Release
+        },
+    )
+    .unwrap();
+    let host = tokio::task::spawn_blocking(move || {
+        workspace_service::native_sessions::NativeHost::open(key)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    host.create(
+        "language-recovery".into(),
+        "Retained language fixture".into(),
+        "owner".into(),
+    )
+    .await
+    .unwrap();
     let store = f.store();
-    store.write(|db| {
-        db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='language-recovery'", [])?;
-        cortex_core::lifecycle::event_tx(db, "language-recovery", "NATIVE_TASK_SETTINGS",
-            json!({"settings":{"language":language}}))?;
-        Ok(())
-    }).unwrap();
-    tokio::task::spawn_blocking(move || drop(host)).await.unwrap();
-    service.activate(registered["projectId"].as_str().unwrap()).await.unwrap();
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='language-recovery'",
+                [],
+            )?;
+            cortex_core::lifecycle::event_tx(
+                db,
+                "language-recovery",
+                "NATIVE_TASK_SETTINGS",
+                json!({"settings":{"language":language}}),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    tokio::task::spawn_blocking(move || drop(host))
+        .await
+        .unwrap();
+    service
+        .activate(registered["projectId"].as_str().unwrap())
+        .await
+        .unwrap();
     let recovery = tokio::time::timeout(Duration::from_secs(15), async {
         let record = project.join(".git/owner-language-recovery");
         loop {
@@ -3399,7 +4332,9 @@ async fn coordinator_prompt_language(
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("recovery prompt not observed");
+    })
+    .await
+    .expect("recovery prompt not observed");
     service.stop().await.unwrap();
     (journey, recovery)
 }
@@ -3413,16 +4348,40 @@ fn assert_coordinator_prompt_language(runtime: &tokio::runtime::Runtime) {
         (EngineKind::OpenCode, "ru"),
     ] {
         let (journey, recovery) = runtime.block_on(coordinator_prompt_language(engine, language));
-        let expected = ["initial", "answer", "worker", "steering", "worker-result", "worker",
-            "reviewer", "review", "worker", "reviewer", "verification"].map(|phase| {
-                let directive = if matches!(phase, "worker" | "reviewer") { "" } else { language };
-                format!("Owner language prompt: {phase}:{directive}")
-            });
-        if journey != expected || recovery != [format!("Owner language prompt: recovery:{language}")] {
-            mismatches.push(format!("{engine:?} {language}: journey {journey:?}; recovery {recovery:?}"));
+        let expected = [
+            "initial",
+            "answer",
+            "worker",
+            "steering",
+            "worker-result",
+            "worker",
+            "reviewer",
+            "review",
+            "worker",
+            "reviewer",
+            "verification",
+        ]
+        .map(|phase| {
+            let directive = if matches!(phase, "worker" | "reviewer") {
+                ""
+            } else {
+                language
+            };
+            format!("Owner language prompt: {phase}:{directive}")
+        });
+        if journey != expected
+            || recovery != [format!("Owner language prompt: recovery:{language}")]
+        {
+            mismatches.push(format!(
+                "{engine:?} {language}: journey {journey:?}; recovery {recovery:?}"
+            ));
         }
     }
-    assert!(mismatches.is_empty(), "session/prompt owner language mismatches:\n{}", mismatches.join("\n"));
+    assert!(
+        mismatches.is_empty(),
+        "session/prompt owner language mismatches:\n{}",
+        mismatches.join("\n")
+    );
 }
 
 /// A task saved in Russian still instructs the worker and reviewer to write in English.
@@ -3992,16 +4951,24 @@ impl PauseCheckpoint {
             }
         }
         let [(_, key, receipt)] = self.commands.as_slice() else {
-            panic!("expected one settled broker command, got {:?}", self.commands);
+            panic!(
+                "expected one settled broker command, got {:?}",
+                self.commands
+            );
         };
         assert_eq!(key, peer::CHECKPOINT_COMMAND);
-        assert_eq!(receipt["argv"], json!(["/bin/echo", peer::CHECKPOINT_COMMAND]));
+        assert_eq!(
+            receipt["argv"],
+            json!(["/bin/echo", peer::CHECKPOINT_COMMAND])
+        );
         assert_eq!(receipt["settled"], true);
         assert_eq!(receipt["complete"], true);
         assert_eq!(receipt["output_truncated"], false);
         assert_eq!(receipt["exit_code"], 0);
         assert_eq!(receipt["output"], format!("{}\n", peer::CHECKPOINT_COMMAND));
-        let reference = receipt["tool_call_ref"].as_str().expect("command reference");
+        let reference = receipt["tool_call_ref"]
+            .as_str()
+            .expect("command reference");
         for (kind, pointer) in [
             ("NATIVE_COMMAND_STARTED", "/ref"),
             ("NATIVE_COMMAND_FINISHED", "/receipt/tool_call_ref"),
@@ -4018,46 +4985,88 @@ impl PauseCheckpoint {
         }
         assert_eq!(self.files[0].0, b"after");
         assert_eq!(self.files[1].0, b"after");
-        assert_eq!(self.files[2].0, b"delivered\n", "the peer saw the answer more or less than once");
+        assert_eq!(
+            self.files[2].0, b"delivered\n",
+            "the peer saw the answer more or less than once"
+        );
     }
 
     fn assert_resumed(&self, after: &Self) {
         assert_eq!(after.identity, self.identity);
-        assert_eq!(after.files[..2], self.files[..2], "completed worker files were rewritten");
-        assert_eq!(after.files[2], self.files[2], "the peer observed duplicate owner-answer delivery");
+        assert_eq!(
+            after.files[..2],
+            self.files[..2],
+            "completed worker files were rewritten"
+        );
+        assert_eq!(
+            after.files[2], self.files[2],
+            "the peer observed duplicate owner-answer delivery"
+        );
         for node in &self.nodes {
             let resumed = after.nodes.iter().find(|n| n.0 == node.0).unwrap();
             assert_eq!(resumed.2, "completed");
             if node.2 == "completed" {
                 assert_eq!(resumed, node);
                 assert_eq!(
-                    after.attempts.iter().filter(|a| a.0 == node.1).collect::<Vec<_>>(),
-                    self.attempts.iter().filter(|a| a.0 == node.1).collect::<Vec<_>>(),
-                    "completed worker was replayed: {}", node.0
+                    after
+                        .attempts
+                        .iter()
+                        .filter(|a| a.0 == node.1)
+                        .collect::<Vec<_>>(),
+                    self.attempts
+                        .iter()
+                        .filter(|a| a.0 == node.1)
+                        .collect::<Vec<_>>(),
+                    "completed worker was replayed: {}",
+                    node.0
                 );
             }
         }
         assert!(self.reports.iter().all(|r| after.reports.contains(r)));
-        assert_eq!(after.effects, self.effects, "worker command or owner answer replayed");
-        assert_eq!(after.answers, self.answers, "retained questions or answers changed");
+        assert_eq!(
+            after.effects, self.effects,
+            "worker command or owner answer replayed"
+        );
+        assert_eq!(
+            after.answers, self.answers,
+            "retained questions or answers changed"
+        );
         assert_eq!(after.commands, self.commands, "broker receipts changed");
         let second_assignment = |checkpoint: &Self| {
-            checkpoint.nodes.iter().find(|n| n.0 == "second").unwrap().1.clone()
+            checkpoint
+                .nodes
+                .iter()
+                .find(|n| n.0 == "second")
+                .unwrap()
+                .1
+                .clone()
         };
         let interrupted = second_assignment(self);
         let resumed = second_assignment(after);
-        assert!(self.attempts.iter().any(|a| a.0 == interrupted && a.3 == "worker-general"));
+        assert!(self
+            .attempts
+            .iter()
+            .any(|a| a.0 == interrupted && a.3 == "worker-general"));
         assert!(self.attempts.iter().any(|a| a.3 == "orchestrator"));
         let fresh = |a: &(String, String, String, String)| {
-            !a.1.is_empty() && !a.2.is_empty()
+            !a.1.is_empty()
+                && !a.2.is_empty()
                 && self.attempts.iter().all(|old| old.1 != a.1 && old.2 != a.2)
         };
-        assert!(after.attempts.iter().any(|a| {
-            a.0 == resumed && a.3 == "worker-general" && fresh(a)
-        }), "the interrupted worker did not get a fresh attempt and channel");
+        assert!(
+            after
+                .attempts
+                .iter()
+                .any(|a| { a.0 == resumed && a.3 == "worker-general" && fresh(a) }),
+            "the interrupted worker did not get a fresh attempt and channel"
+        );
         // The clean completion path can synthesize without another coordinator.
         // If Resume did provision one, it must not reuse an earlier identity.
-        for a in after.attempts.iter().filter(|a| a.3 == "orchestrator" && !self.attempts.contains(a)) {
+        for a in after
+            .attempts
+            .iter()
+            .filter(|a| a.3 == "orchestrator" && !self.attempts.contains(a))
+        {
             assert!(fresh(a), "coordinator reused a previous attempt or channel");
         }
     }
@@ -4065,13 +5074,22 @@ impl PauseCheckpoint {
 
 fn pause_checkpoint(store: &Store, root: &Path) -> PauseCheckpoint {
     use std::os::unix::fs::MetadataExt;
-    let files = ["work.txt", "third.txt", peer::CHECKPOINT_ANSWER_LOG].into_iter().map(|file| {
-        let path = root.join(file);
-        let meta = std::fs::metadata(&path).unwrap();
-        // A blind rewrite of the same bytes must not count as preservation.
-        (std::fs::read(&path).unwrap(), meta.ino(), meta.mtime(),
-         meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec())
-    }).collect();
+    let files = ["work.txt", "third.txt", peer::CHECKPOINT_ANSWER_LOG]
+        .into_iter()
+        .map(|file| {
+            let path = root.join(file);
+            let meta = std::fs::metadata(&path).unwrap();
+            // A blind rewrite of the same bytes must not count as preservation.
+            (
+                std::fs::read(&path).unwrap(),
+                meta.ino(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            )
+        })
+        .collect();
     store.read(|db| {
         let identity = db.query_row("SELECT task_id,revision FROM runtime_tasks", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -4120,6 +5138,7 @@ async fn binary_journey(scenario: &str) {
     use sha2::{Digest, Sha256};
     let hash = |v: &Value| format!("{:x}", Sha256::digest(serde_json::to_vec(v).unwrap()));
     let f = Fixture::new();
+
     let channel = workspace_protocol::channel::current();
     let config_base = f.0.join("config");
     let state_base = f.0.join("state");
@@ -4166,7 +5185,11 @@ async fn binary_journey(scenario: &str) {
     };
     std::fs::write(
         &wrapper,
-        format!("#!/bin/sh\nexec '{}' desktop-auto{restart_peer}\n", peer.display()),
+        format!(
+            "#!/bin/sh\nexec '{}' desktop-auto{restart_peer} 2>> '{}'\n",
+            peer.display(),
+            f.0.join("state/fake-engine.log").display()
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -4222,8 +5245,15 @@ async fn binary_journey(scenario: &str) {
         let root = f.0.join("project");
         for args in [
             &["add", "--", "work.txt"][..],
-            &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-              "commit", "-qm", "Checkpoint baseline"][..],
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "Checkpoint baseline",
+            ][..],
         ] {
             assert!(std::process::Command::new("/usr/bin/git")
                 .args(args)
@@ -4254,6 +5284,11 @@ async fn binary_journey(scenario: &str) {
     let scratch = f.0.join("tmp");
     std::fs::create_dir(&scratch).unwrap();
     let spawn_service = || {
+        let stderr = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(f.0.join("state/service-stderr.log"))
+            .unwrap();
         tokio::process::Command::new(env!("CARGO_BIN_EXE_workspace-service"))
             .args([f.0.as_os_str(), checkout.as_os_str()])
             .env_clear()
@@ -4271,7 +5306,7 @@ async fn binary_journey(scenario: &str) {
             .env("CORTEX_TEST_UNCONFINED_ENGINES", "1")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(stderr)
             .kill_on_drop(true)
             .spawn()
             .unwrap()
@@ -4303,6 +5338,11 @@ async fn binary_journey(scenario: &str) {
         assert!(reply.get("error").is_none(), "{method}: {reply}");
         reply["result"].clone()
     }
+    async fn rpc_allow_error(socket: &Path, method: &str, params: Value) -> Value {
+        let mut stream = workspace_service::connect(socket).await.unwrap();
+        workspace_service::write_frame(&mut stream, &json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})).await.unwrap();
+        workspace_service::read_frame(&mut stream).await.unwrap()
+    }
     async fn pause_history(socket: &Path, project: &str, task: &str) -> Vec<Value> {
         let (mut rows, mut cursor) = (Vec::new(), Value::Null);
         for page_number in 0..128 {
@@ -4321,26 +5361,48 @@ async fn binary_journey(scenario: &str) {
             for item in items {
                 assert_eq!(item["availability"], "available");
                 if let Some(previous) = rows.last() {
-                    assert!(sequence(previous) < sequence(item), "duplicate or reordered history");
+                    assert!(
+                        sequence(previous) < sequence(item),
+                        "duplicate or reordered history"
+                    );
                 }
                 rows.push(item.clone());
             }
             let next = &value["nextCursor"];
             if next.is_null() {
                 assert!(page_number > 0, "fixture did not exercise multiple pages");
-                assert!(rows.len() > 1, "fixture must retain several visible rows: {rows:?}");
-                assert!(rows.iter().any(|row| row["text"].as_str().is_some_and(
-                    |text| text.contains("Native fixture progress.")
-                )), "the fake coordinator's actual output was not retained: {rows:?}");
-                let whole = rpc(socket, "native.query", json!({
-                    "protocol":{"major":2,"mapping":2},"requestId":"pause-unpaged-history",
-                    "projectId":project,"operation":"history.page",
-                    "payload":{"target":task,"cursor":null,"limit":100}
-                })).await;
+                assert!(
+                    rows.len() > 1,
+                    "fixture must retain several visible rows: {rows:?}"
+                );
+                assert!(
+                    rows.iter().any(|row| row["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("Native fixture progress."))),
+                    "the fake coordinator's actual output was not retained: {rows:?}"
+                );
+                let whole = rpc(
+                    socket,
+                    "native.query",
+                    json!({
+                        "protocol":{"major":2,"mapping":2},"requestId":"pause-unpaged-history",
+                        "projectId":project,"operation":"history.page",
+                        "payload":{"target":task,"cursor":null,"limit":100}
+                    }),
+                )
+                .await;
                 let whole = &whole["data"]["value"];
-                assert_eq!(whole["nextCursor"], Value::Null, "fixture exceeds the bulk read");
+                assert_eq!(
+                    whole["nextCursor"],
+                    Value::Null,
+                    "fixture exceeds the bulk read"
+                );
                 assert_eq!(whole["highWatermark"], value["highWatermark"]);
-                assert_eq!(whole["items"], json!(rows), "cursor walk lost or changed rows");
+                assert_eq!(
+                    whole["items"],
+                    json!(rows),
+                    "cursor walk lost or changed rows"
+                );
                 return rows;
             }
             assert!(next.is_string());
@@ -4421,8 +5483,11 @@ async fn binary_journey(scenario: &str) {
         let wait = external_job_wait::wait_open(&store).await;
         child.kill().await.unwrap();
         assert!(!child.wait().await.unwrap().success());
-        std::fs::write(f.0.join("project/external-job.json"),
-            json!({"run_id":"fixture-run","status":"success"}).to_string()).unwrap();
+        std::fs::write(
+            f.0.join("project/external-job.json"),
+            json!({"run_id":"fixture-run","status":"success"}).to_string(),
+        )
+        .unwrap();
         // An unrelated replacement worker may start after recovery. It must
         // not be mistaken for the exact session that registered this wait.
         std::fs::write(f.0.join("project/scenario.txt"), "hold").unwrap();
@@ -4699,16 +5764,21 @@ async fn binary_journey(scenario: &str) {
             }).unwrap();
         }
         if scenario == "command-restart-wait" {
-            store.read(|db| {
-                let resumed: i64 = db.query_row(
+            store
+                .read(|db| {
+                    let resumed: i64 = db.query_row(
                     "SELECT count(*) FROM runtime_events WHERE type='WORKER_CONTINUATION_STARTED'
                       AND json_extract(payload_json,'$.kind')='command'
                       AND json_extract(payload_json,'$.tool_call_ref')=?",
                     [reference], |row| row.get(0),
                 )?;
-                assert_eq!(resumed, 0, "a dead ACP session cannot receive a continuation");
-                Ok(())
-            }).unwrap();
+                    assert_eq!(
+                        resumed, 0,
+                        "a dead ACP session cannot receive a continuation"
+                    );
+                    Ok(())
+                })
+                .unwrap();
         }
         assert_eq!(
             std::fs::read_to_string(f.0.join("project/command-launches")).unwrap(),
@@ -4749,29 +5819,52 @@ async fn binary_journey(scenario: &str) {
         return;
     }
     if checkpoint_pause {
-        restart_signal(&store, "SELECT EXISTS(SELECT 1 FROM pending_questions WHERE status='open')").await;
-        let execution: String = store.read(|db| {
-            Ok(db.query_row("SELECT execution_id FROM workspace_executions", [], |r| r.get(0))?)
-        }).unwrap();
-        let decisions = rpc(&socket, "workspace", json!({
-            "protocol":{"major":1,"minor":8},"projectId":id,"requestId":"checkpoint-question",
-            "operation":"decisions.list","target":execution,"cursor":null,"limit":100
-        })).await;
+        restart_signal(
+            &store,
+            "SELECT EXISTS(SELECT 1 FROM pending_questions WHERE status='open')",
+        )
+        .await;
+        let execution: String = store
+            .read(|db| {
+                Ok(
+                    db.query_row("SELECT execution_id FROM workspace_executions", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        let decisions = rpc(
+            &socket,
+            "workspace",
+            json!({
+                "protocol":{"major":1,"minor":8},"projectId":id,"requestId":"checkpoint-question",
+                "operation":"decisions.list","target":execution,"cursor":null,"limit":100
+            }),
+        )
+        .await;
         let pending = decisions["items"].as_array().unwrap();
         let [question] = pending.as_slice() else {
             panic!("expected one checkpoint question: {decisions}");
         };
         assert_eq!(question["status"], "pending");
         assert_eq!(question["allowedOperations"], json!(["decisions.answer"]));
-        let option = question["options"].as_array().unwrap().iter()
+        let option = question["options"]
+            .as_array()
+            .unwrap()
+            .iter()
             .find(|option| option["label"] == peer::CHECKPOINT_ANSWER)
             .expect("checkpoint answer option");
-        let mut answer = command(id, "decisions.answer", question["decisionId"].clone(),
-            "answer-before-pause", json!({
+        let mut answer = command(
+            id,
+            "decisions.answer",
+            question["decisionId"].clone(),
+            "answer-before-pause",
+            json!({
                 "executionId":execution,"acpSessionId":question["acpSessionId"],"batchId":null,
                 "answers":[{"decisionId":question["decisionId"],"questionId":question["questionId"],
                     "expectedVersion":question["version"],"optionId":option["optionId"],"text":option["label"]}]
-            }));
+            }),
+        );
         answer["expectedVersion"] = question["version"].clone();
         answer["ownerEpoch"] = question["ownerEpoch"].clone();
         rpc(&socket, "workspace", answer).await;
@@ -4793,11 +5886,16 @@ async fn binary_journey(scenario: &str) {
             "verify-slow" => {
                 "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_COMMAND_STARTED')"
             }
-            "question" => "SELECT EXISTS(SELECT 1 FROM pending_questions WHERE status='open')",
+            "question" | "question-term" => {
+                "SELECT EXISTS(SELECT 1 FROM pending_questions WHERE status='open')"
+            }
             _ => unreachable!(),
         };
         restart_signal(&store, signal).await;
-        if matches!(scenario, "hold" | "hold-ambiguous" | "paused" | "review-hold") {
+        if matches!(
+            scenario,
+            "hold" | "hold-ambiguous" | "paused" | "review-hold"
+        ) {
             let marker = if scenario != "review-hold" {
                 "worker-entered"
             } else {
@@ -4817,7 +5915,8 @@ async fn binary_journey(scenario: &str) {
                 let git = std::process::Command::new("/usr/bin/git")
                     .args(["status", "--porcelain", "--", "work.txt", "third.txt"])
                     .current_dir(&root)
-                    .output().unwrap();
+                    .output()
+                    .unwrap();
                 assert!(git.status.success());
                 assert_eq!(git.stdout, b" M work.txt\n?? third.txt\n");
                 let checkpoint = pause_checkpoint(&store, &root);
@@ -4882,10 +5981,22 @@ async fn binary_journey(scenario: &str) {
                 assert_eq!(saved.identity, live.identity);
                 assert_eq!(saved.files, live.files, "Pause changed worker files");
                 assert_eq!(saved.reports, live.reports, "Pause changed worker reports");
-                assert_eq!(saved.effects, live.effects, "Pause replayed a command or answer");
-                assert_eq!(saved.answers, live.answers, "Pause changed the retained answer");
-                assert_eq!(saved.commands, live.commands, "Pause changed broker receipts");
-                Some((pause_history(&socket, id, created["target"].as_str().unwrap()).await, saved))
+                assert_eq!(
+                    saved.effects, live.effects,
+                    "Pause replayed a command or answer"
+                );
+                assert_eq!(
+                    saved.answers, live.answers,
+                    "Pause changed the retained answer"
+                );
+                assert_eq!(
+                    saved.commands, live.commands,
+                    "Pause changed broker receipts"
+                );
+                Some((
+                    pause_history(&socket, id, created["target"].as_str().unwrap()).await,
+                    saved,
+                ))
             } else {
                 None
             };
@@ -4949,12 +6060,18 @@ async fn binary_journey(scenario: &str) {
                     "protocol":{"major":2,"mapping":2},"requestId":"reopen-after-kill","projectId":id,
                     "operation":"tasks.board","payload":{"id":id}
                 })).await;
-                let row = reopened["data"]["value"]["items"].as_array().unwrap().iter()
+                let row = reopened["data"]["value"]["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
                     .find(|row| row["taskId"] == created["target"])
                     .expect("same draft on reopened board");
                 assert_eq!(row["executionId"], execution);
                 assert_eq!(&pause_checkpoint(&store, &f.0.join("project")), saved);
-                assert_eq!(&pause_history(&socket, id, created["target"].as_str().unwrap()).await, history);
+                assert_eq!(
+                    &pause_history(&socket, id, created["target"].as_str().unwrap()).await,
+                    history
+                );
             }
             // Only an explicit owner Resume continues. The runtime may finish
             // without a second coordinator on the clean synthesis path.
@@ -4996,7 +6113,9 @@ async fn binary_journey(scenario: &str) {
                 .unwrap();
             if let Some((_, saved)) = &before_checkpoint {
                 saved.assert_resumed(&pause_checkpoint(&store, &f.0.join("project")));
-                println!("checkpoint pause/restart: retained task, reports, conversation and file effects; interrupted worker continued with a fresh attempt and channel; completed broker command and delivered owner answer were not replayed");
+                println!(
+                    "checkpoint pause/restart: retained task, reports, conversation and file effects; interrupted worker continued with a fresh attempt and channel; completed broker command and delivered owner answer were not replayed"
+                );
             }
             unsafe {
                 libc::kill(child.id().unwrap() as i32, libc::SIGTERM);
@@ -5033,12 +6152,43 @@ async fn binary_journey(scenario: &str) {
         if matches!(scenario, "hold" | "hold-ambiguous") {
             std::fs::write(&peer_exit_gate, "").unwrap();
         }
-        child.kill().await.unwrap();
-        assert!(!child.wait().await.unwrap().success());
+        // Keep the worker's question identity so the post-restart service read
+        // proves that it did not publish a replacement card.
+        let question_before_restart = if matches!(scenario, "question" | "question-term") {
+            Some(store.read(|db| {
+                let row = db.query_row(
+                    "SELECT id,text,assignment_ref FROM pending_questions WHERE status='open' ORDER BY created_at DESC LIMIT 1",
+                    [],
+                    |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<String>>(2)?)),
+                )?;
+                assert_eq!(row.1, "Which output?", "unexpected pre-restart question");
+                assert!(row.2.is_some(), "worker question has no assignment binding before restart");
+                Ok(row.0)
+            }).unwrap())
+        } else {
+            None
+        };
+        let restart_event_before: i64 = store.read(|db| Ok(db.query_row(
+            "SELECT coalesce(max(rowid),0) FROM runtime_events", [], |r| r.get(0)
+        )?)).unwrap();
+        if scenario == "question-term" {
+            let pid = child.id().expect("service pid") as i32;
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+            assert!(
+                child.wait().await.unwrap().success(),
+                "SIGTERM service shutdown failed"
+            );
+        } else {
+            child.kill().await.unwrap();
+            assert!(!child.wait().await.unwrap().success());
+        }
         if scenario == "hold" {
             // Reaping the service doesn't reap its engine peers or their relays.
             // The safe restart must observe their absence, not assume it.
-            assert!(project_process_running(), "fixture did not hold an old peer");
+            assert!(
+                project_process_running(),
+                "fixture did not hold an old peer"
+            );
             std::fs::remove_file(&peer_exit_gate).unwrap();
             tokio::time::timeout(Duration::from_secs(5), async {
                 while project_process_running() {
@@ -5074,25 +6224,30 @@ async fn binary_journey(scenario: &str) {
         // The test and its service child see the same shared /proc from the
         // same restriction context. Classify independently of the stored decision.
         let observe = || {
-            Service::recovery_process_observation(
-                std::slice::from_ref(&project),
-            )
-            .expect("could not identify recovery process candidates")
+            Service::recovery_process_observation(std::slice::from_ref(&project))
+                .expect("could not identify recovery process candidates")
         };
         let opaque_before = (scenario == "hold").then(|| {
             let (visible, opaque) = observe();
-            assert!(!visible, "the old project engine is still visible before restart");
+            assert!(
+                !visible,
+                "the old project engine is still visible before restart"
+            );
             opaque
         });
         child = spawn_service();
         // A worker question keeps its own wait (a recovery barrier); anything else
         // resumes in its state on the same rung (a restart is infrastructure), or, while
         // a process or command is unconfirmed, is a continuation the runtime relaunches.
-        restart_signal(
-            &store,
-            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type IN ('NATIVE_RECOVERY_REQUIRED','AUTOMATIC_CONTINUATION') OR (type='NATIVE_RECOVERY_RESUMED' AND json_extract(payload_json,'$.restart_resume')=1))",
-        )
-        .await;
+        // A graceful shutdown can resume an executing task without marking an interrupted turn.
+        let resume_event = if scenario == "question-term" {
+            "type='NATIVE_RECOVERY_RESUMED'"
+        } else {
+            "(type='NATIVE_RECOVERY_RESUMED' AND json_extract(payload_json,'$.restart_resume')=1)"
+        };
+        let restart_sql = format!("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE id>{restart_event_before}
+            AND (type IN ('NATIVE_RECOVERY_REQUIRED','AUTOMATIC_CONTINUATION') OR {resume_event}))");
+        restart_signal(&store, &restart_sql).await;
         let opaque_restart = opaque_before.is_some_and(|before| {
             let (_, after) = observe();
             assert_eq!(
@@ -5105,7 +6260,7 @@ async fn binary_journey(scenario: &str) {
             // The interrupted sessions are never replayed: no earlier attempt is live again.
             assert_eq!(db.query_row("SELECT count(*) FROM delegation_provisioning WHERE rowid<=? AND status='ready'",[last_attempt],|r|r.get::<_,i64>(0))?,0,"unknown session replayed");
             assert!(db.query_row("SELECT count(*) FROM delegation_provisioning",[],|r|r.get::<_,i64>(0))?>=before);
-            if scenario!="question" {
+            if !matches!(scenario, "question" | "question-term") {
                 let resumed:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE type='NATIVE_RECOVERY_RESUMED' AND json_extract(payload_json,'$.restart_resume')=1",[],|r|r.get(0))?;
                 if resumed==0 {
                     let reason:String=db.query_row("SELECT json_extract(payload_json,'$.reason') FROM runtime_events WHERE type='AUTOMATIC_CONTINUATION' ORDER BY id LIMIT 1",[],|r|r.get(0))?;
@@ -5114,23 +6269,119 @@ async fn binary_journey(scenario: &str) {
                 assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE type='AUTOMATIC_PAUSED'",[],|r|r.get::<_,i64>(0))?,0);
                 assert_eq!(db.query_row("SELECT count(*) FROM pending_questions WHERE status='open'",[],|r|r.get::<_,i64>(0))?,0);
             }
-            if scenario=="question" {
-                let (state,blocker):(String,String)=db.query_row("SELECT state,blocker FROM runtime_tasks",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
-                assert_eq!(state,"RECOVERING");
-                assert_eq!(blocker,"native_session_outcome_unknown");
-                assert_eq!(db.query_row("SELECT count(*) FROM delegation_provisioning",[],|r|r.get::<_,i64>(0))?,before,"unknown session replayed");
-                assert_eq!(db.query_row("SELECT count(*) FROM trusted_channels WHERE revoked_at IS NULL",[],|r|r.get::<_,i64>(0))?,0);
-                assert_eq!(db.query_row("SELECT count(*) FROM pending_questions WHERE status='open'",[],|r|r.get::<_,i64>(0))?,1);
+            if matches!(scenario, "question" | "question-term") {
+                let (state,blocker):(String,Option<String>)=db.query_row("SELECT state,blocker FROM runtime_tasks",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                assert!(matches!(state.as_str(), "WAITING_USER" | "RECOVERING" | "EXECUTING"), "unexpected post-restart state: {state}");
+                assert!(blocker.as_deref().is_none_or(|value| matches!(value, "native_session_outcome_unknown" | "coordinator_session_start_failed")), "unexpected restart blocker: {blocker:?}");
+                assert_eq!(db.query_row("SELECT count(*) FROM trusted_channels WHERE revoked_at IS NULL AND channel_id IN (SELECT channel_id FROM delegation_provisioning WHERE rowid<=?)",[last_attempt],|r|r.get::<_,i64>(0))?,0);
+                let (question_id, task_id, text, dedup_key):(String,String,String,String)=db.query_row(
+                    "SELECT id,task_id,text,dedup_key FROM pending_questions WHERE status='open'",
+                    [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+                assert_eq!(question_id, question_before_restart.as_deref().unwrap(), "safe recovery replaced the worker question identity");
+                assert_eq!(task_id, db.query_row("SELECT task_id FROM runtime_tasks", [], |r| r.get::<_,String>(0))?);
+                assert_eq!(text, "Which output?");
+                assert!(dedup_key.contains("question"), "unexpected owner question dedup key: {dedup_key}");
                 let payload:String=db.query_row("SELECT payload_json FROM runtime_events WHERE type='WORKER_WAIT_CHANGED' ORDER BY id DESC LIMIT 1",[],|r|r.get(0))?;
                 let wait:Value=serde_json::from_str(&payload)?;
-                assert_eq!(wait["status"],"open");
-                assert_eq!(wait["continuation_required"],true);
+                assert!(wait["status"] == "open" || wait["status"] == "orphaned", "{wait}");
+                assert_eq!(wait["question_id"].as_str(), Some(question_id.as_str()));
             }
             Ok(())
         }).unwrap();
+        if matches!(scenario, "question" | "question-term") {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if workspace_service::connect(&socket).await.is_ok() { break; }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }).await.expect("service did not become reachable after restart");
+            {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let status = rpc(&socket, "projects.status", json!({"projectId":id})).await;
+                        if status["ready"] == true { break; }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }).await.expect("project did not finish activation after restart");
+            }
+            // The ordinary native service route exposes exactly the same owner
+            // card after SIGKILL/restart. Answering the exact request twice is
+            // one durable answer and one continuation, never two deliveries.
+            let execution: String = store
+                .read(|db| {
+                    Ok(
+                        db.query_row("SELECT execution_id FROM workspace_executions", [], |r| {
+                            r.get(0)
+                        })?,
+                    )
+                })
+                .unwrap();
+            let answer_event_before: i64 = store.read(|db| Ok(db.query_row(
+                "SELECT coalesce(max(rowid),0) FROM runtime_events", [], |r| r.get(0)
+            )?)).unwrap();
+            let (first_answer, answer) = loop {
+                let decisions = rpc(&socket, "workspace", json!({
+                    "protocol":{"major":1,"minor":8},"projectId":id,
+                    "requestId":"question-restart-decisions","operation":"decisions.list",
+                    "target":execution,"cursor":null,"limit":100
+                })).await;
+                let items = decisions["items"].as_array().unwrap();
+                assert_eq!(items.len(), 1, "restart duplicated the worker question: {decisions}");
+                let question = &items[0];
+                assert_eq!(question["questionId"].as_str(), question_before_restart.as_deref(), "question replacement lost wait binding: {question}");
+                assert_eq!(question["status"], "pending", "worker question was not answerable: {question}");
+                let mut candidate = command(id, "decisions.answer", question["decisionId"].clone(), "question-restart-answer", json!({
+                    "executionId":execution,"acpSessionId":question["acpSessionId"],"batchId":null,
+                    "answers":[{"decisionId":question["decisionId"],"questionId":question["questionId"],"expectedVersion":question["version"],
+                    "optionId":question["options"].as_array().unwrap().first().unwrap()["optionId"],"text":format!("{}\n\nRestart delivery proof",question["options"][0]["label"].as_str().unwrap())}]
+                }));
+                candidate["expectedVersion"] = question["version"].clone();
+                candidate["ownerEpoch"] = question["ownerEpoch"].clone();
+                let reply = rpc_allow_error(&socket, "workspace", candidate.clone()).await;
+                if reply.get("error").and_then(|e| e["message"].as_str()) == Some("stale_version") {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                assert!(reply.get("error").is_none(), "decisions.answer failed: {reply}");
+                break (reply["result"].clone(), candidate);
+            };
+            let second_reply = rpc_allow_error(&socket, "workspace", answer).await;
+            assert!(second_reply.get("error").is_none(), "replayed decisions.answer failed: {second_reply}");
+            let second_answer = second_reply["result"].clone();
+            assert_eq!(
+                first_answer, second_answer,
+                "answer replay was not idempotent"
+            );
+            restart_signal(&store, "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='WORKER_WAIT_CHANGED' AND json_extract(payload_json,'$.status')='resumed')").await;
+            let receipts = std::fs::read_to_string(f.0.join("project/worker-question-answer-received")).unwrap();
+            let sessions: Vec<_> = receipts.lines().collect();
+            assert_eq!(sessions.len(), 1, "expected one physical delivery of the exact owner answer");
+            store.read(|db| {
+                let question_id = question_before_restart.as_deref().unwrap();
+                let answer_count: i64 = db.query_row("SELECT count(*) FROM pending_questions
+                    WHERE id=? AND status='answered' AND answer_text=?", (question_id, "Detailed\n\nRestart delivery proof"), |r| r.get(0))?;
+                assert_eq!(answer_count, 1);
+                let mut started = db.prepare("SELECT payload_json FROM runtime_events
+                    WHERE id>? AND type='WORKER_CONTINUATION_STARTED'")?;
+                let claims = started.query_map([answer_event_before], |r| r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+                assert_eq!(claims.len(), 1);
+                let claim: Value = serde_json::from_str(&claims[0])?;
+                assert_eq!(claim["question_id"], question_id);
+                assert_eq!(claim["engine_session_ref"], sessions[0]);
+                let settled:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE type='WORKER_WAIT_CHANGED'
+                    AND json_extract(payload_json,'$.status')='resumed' AND json_extract(payload_json,'$.delivery_id')=?
+                    AND json_extract(payload_json,'$.question_id')=? AND json_extract(payload_json,'$.attempt_id')=?",
+                    (claim["delivery_id"].as_str().unwrap(),question_id,claim["attempt_id"].as_str().unwrap()),|r| r.get(0))?;
+                assert_eq!(settled,1);
+                Ok(())
+            }).unwrap();
+        }
         if scenario == "hold-ambiguous" || opaque_restart {
             if scenario == "hold-ambiguous" {
-                assert!(project_process_running(), "fixture did not hold an old peer");
+                assert!(
+                    project_process_running(),
+                    "fixture did not hold an old peer"
+                );
             }
             let (task, attempt, channel, _, _, _) = old_worker.as_ref().unwrap();
             store.read(|db| {
@@ -5155,10 +6406,14 @@ async fn binary_journey(scenario: &str) {
                 Ok(())
             }).unwrap();
             if opaque_restart {
-                println!("stable opaque candidate across real service restart: old channel fenced, no replacement; confirmed exit covered by the controlled-process test");
+                println!(
+                    "stable opaque candidate across real service restart: old channel fenced, no replacement; confirmed exit covered by the controlled-process test"
+                );
             } else {
                 // Keep the peer live until the restarted service is stopped below.
-                println!("live old fixture peer: restart fenced its channel and did not provision a replacement");
+                println!(
+                    "live old fixture peer: restart fenced its channel and did not provision a replacement"
+                );
             }
         }
         if scenario == "hold" && !opaque_restart {
@@ -5219,8 +6474,11 @@ async fn binary_journey(scenario: &str) {
             restart_signal(
                 &store,
                 "SELECT EXISTS(SELECT 1 FROM runtime_tasks WHERE state='COMPLETED')",
-            ).await;
-            println!("live service SIGKILL: replacement worker ran automatically and the task completed without an owner action");
+            )
+            .await;
+            println!(
+                "live service SIGKILL: replacement worker ran automatically and the task completed without an owner action"
+            );
         }
         unsafe {
             libc::kill(child.id().unwrap() as i32, libc::SIGTERM);
@@ -5230,9 +6488,12 @@ async fn binary_journey(scenario: &str) {
             .unwrap()
             .unwrap()
             .success());
-        println!(
-            "service SIGKILL during {scenario}: no session/command replay; a continuation (or the question's own wait) carries the unknown outcome"
-        );
+        if matches!(scenario, "question" | "question-term") {
+            let signal = if scenario == "question-term" { "SIGTERM" } else { "SIGKILL" };
+            println!("{signal}: same question, one exact answer received by the replacement worker, one settled delivery");
+        } else {
+            println!("service SIGKILL during {scenario}: no session or command replay");
+        }
         return;
     }
     tokio::time::timeout(Duration::from_secs(20),async {
@@ -5349,7 +6610,6 @@ async fn maintenance_admission() {
     );
 }
 
-
 async fn worktree_fixture_peer() {
     use cortex_engine::wire::{read_frame, write_frame};
     use tokio::io::BufReader;
@@ -5362,7 +6622,9 @@ async fn worktree_fixture_peer() {
     ]);
     while let Some(frame) = read_frame(&mut input).await.unwrap() {
         let call_id = &frame["id"];
-        if call_id.is_null() { continue; }
+        if call_id.is_null() {
+            continue;
+        }
         let params = &frame["params"];
         let result = match frame["method"].as_str() {
             Some("initialize") => json!({"protocolVersion":1}),
@@ -5376,10 +6638,22 @@ async fn worktree_fixture_peer() {
             Some("session/prompt") => {
                 if let Ok(expected) = std::fs::read_to_string("expected-attachment.txt") {
                     assert!(carries_text(&params["prompt"], &expected));
-                    let other = if expected.ends_with("first") { "second" } else { "first" };
-                    assert!(!carries_text(&params["prompt"], &format!("Scoped attachment {other}")));
-                    write_frame(&mut output, &json!({"jsonrpc":"2.0","id":call_id,
-                        "result":{"stopReason":"end_turn"}})).await.unwrap();
+                    let other = if expected.ends_with("first") {
+                        "second"
+                    } else {
+                        "first"
+                    };
+                    assert!(!carries_text(
+                        &params["prompt"],
+                        &format!("Scoped attachment {other}")
+                    ));
+                    write_frame(
+                        &mut output,
+                        &json!({"jsonrpc":"2.0","id":call_id,
+                        "result":{"stopReason":"end_turn"}}),
+                    )
+                    .await
+                    .unwrap();
                     continue;
                 }
                 let Some(calls) = params["prompt"].as_array().and_then(|blocks| {
@@ -5388,23 +6662,42 @@ async fn worktree_fixture_peer() {
                         serde_json::from_str::<Vec<Value>>(text.rsplit_once("\n\n")?.1).ok()
                     })
                 }) else {
-                    write_frame(&mut output,&json!({"jsonrpc":"2.0","id":call_id,
-                        "result":{"stopReason":"max_turn_requests"}})).await.unwrap();
+                    write_frame(
+                        &mut output,
+                        &json!({"jsonrpc":"2.0","id":call_id,
+                        "result":{"stopReason":"max_turn_requests"}}),
+                    )
+                    .await
+                    .unwrap();
                     continue;
                 };
-                write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update",
+                write_frame(
+                    &mut output,
+                    &json!({"jsonrpc":"2.0","method":"session/update",
                     "params":{"sessionId":"fixture","update":{"sessionUpdate":"agent_message_chunk",
-                    "content":{"type":"text","text":"Fixture call starting"}}}})).await.unwrap();
+                    "content":{"type":"text","text":"Fixture call starting"}}}}),
+                )
+                .await
+                .unwrap();
                 let mut relay = tokio::process::Command::new(server["command"].as_str().unwrap())
                     .arg(server["args"][0].as_str().unwrap())
-                    .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
-                    .kill_on_drop(true).spawn().unwrap();
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
                 let mut stdin = relay.stdin.take().unwrap();
                 let mut stdout = BufReader::new(relay.stdout.take().unwrap());
                 let mut observed = true;
                 for (index, call) in calls.into_iter().map(fixture_defaults).enumerate() {
-                    if write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":index+1,
-                        "method":"tools/call","params":call})).await.is_err() {
+                    if write_frame(
+                        &mut stdin,
+                        &json!({"jsonrpc":"2.0","id":index+1,
+                        "method":"tools/call","params":call}),
+                    )
+                    .await
+                    .is_err()
+                    {
                         observed = false;
                         break;
                     }
@@ -5416,8 +6709,10 @@ async fn worktree_fixture_peer() {
                     });
                     if reply["error"].is_object() || reply["result"]["isError"] == true {
                         // Only fixture-safe error tokens; no body, credentials or endpoint.
-                        let code = reply["result"]["structuredContent"]["code"].as_str()
-                            .or(reply["error"]["message"].as_str()).unwrap_or("unknown");
+                        let code = reply["result"]["structuredContent"]["code"]
+                            .as_str()
+                            .or(reply["error"]["message"].as_str())
+                            .unwrap_or("unknown");
                         write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update",
                             "params":{"sessionId":"fixture","update":{"sessionUpdate":"agent_message_chunk",
                             "content":{"type":"text","text":format!("Fixture call refused: {code}")}}}})).await.unwrap();
@@ -5430,7 +6725,12 @@ async fn worktree_fixture_peer() {
             }
             _ => continue,
         };
-        write_frame(&mut output,&json!({"jsonrpc":"2.0","id":call_id,"result":result})).await.unwrap();
+        write_frame(
+            &mut output,
+            &json!({"jsonrpc":"2.0","id":call_id,"result":result}),
+        )
+        .await
+        .unwrap();
     }
 }
 
@@ -5445,125 +6745,227 @@ async fn bound_worktree_journey(attachment_store: Option<&cortex_core::store::St
     std::fs::create_dir_all(home.join(".claude")).unwrap();
     let git = |path: &Path, argv: &[&str]| {
         let o = std::process::Command::new("/usr/bin/git")
-            .env_clear().env("PATH", "/usr/bin:/bin")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
-            .current_dir(path).args(["-c", "core.hooksPath=/dev/null"]).args(argv)
-            .output().unwrap();
-        assert!(o.status.success(), "{argv:?}: {}", String::from_utf8_lossy(&o.stderr));
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(path)
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(argv)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{argv:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
         String::from_utf8_lossy(&o.stdout).trim().to_owned()
     };
-    git(&root, &["symbolic-ref","HEAD","refs/heads/main"]);
+    git(&root, &["symbolic-ref", "HEAD", "refs/heads/main"]);
     git(&root, &["config", "user.name", "Fixture"]);
     git(&root, &["config", "user.email", "fixture@example.invalid"]);
-    std::fs::write(root.join(".gitignore"), ".cortex/\n.cortex-dev/\nlocal.tmp\n").unwrap();
+    std::fs::write(
+        root.join(".gitignore"),
+        ".cortex/\n.cortex-dev/\nlocal.tmp\n",
+    )
+    .unwrap();
     git(&root, &["add", "--", "work.txt", ".gitignore"]);
     git(&root, &["commit", "-qm", "Baseline"]);
     git(&root, &["branch", "backup"]);
-    let service = Service::bind_native(f.config(), Arc::new(Routes)).await.unwrap();
+    let service = Service::bind_native(f.config(), Arc::new(Routes))
+        .await
+        .unwrap();
     let registered = service.register(&root, "Worktree fixture").await.unwrap();
     let id = registered["projectId"].as_str().unwrap();
     let call = |op: &str, params: Value| {
         let service = service.clone();
-        let request = serde_json::from_value(json!({"op":op,"projectId":id,"params":params})).unwrap();
+        let request =
+            serde_json::from_value(json!({"op":op,"projectId":id,"params":params})).unwrap();
         async move { service.machine(request).await.unwrap() }
     };
     let key = if let Some(attachment_store) = attachment_store {
         attachment_store.project_key(&root).unwrap()
     } else {
-        cortex_core::ProjectKey::new(&root, if workspace_protocol::channel::current().is_dev() {
-            cortex_core::StoreChannel::Dev
-        } else { cortex_core::StoreChannel::Release }).unwrap()
+        cortex_core::ProjectKey::new(
+            &root,
+            if workspace_protocol::channel::current().is_dev() {
+                cortex_core::StoreChannel::Dev
+            } else {
+                cortex_core::StoreChannel::Release
+            },
+        )
+        .unwrap()
     };
     let reader_key = key.clone();
     let state = f.0.join("state");
-    let host = tokio::task::spawn_blocking(move || NativeHost::open_workspace(key, Default::default(), state)).await.unwrap().unwrap();
+    let host = tokio::task::spawn_blocking(move || {
+        NativeHost::open_workspace(key, Default::default(), state)
+    })
+    .await
+    .unwrap()
+    .unwrap();
     let store = Store::open(reader_key, OpenMode::RuntimeValidate).unwrap();
     let actor = format!("uid:{}", unsafe { libc::getuid() });
-    store.write(|db| {
-        db.execute("INSERT INTO workspace_projects VALUES (?,?,?,'fixture',1)", (id,root.to_str(),&actor))?;
-        Ok(())
-    }).unwrap();
+    store
+        .write(|db| {
+            db.execute(
+                "INSERT INTO workspace_projects VALUES (?,?,?,'fixture',1)",
+                (id, root.to_str(), &actor),
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let exe = std::env::current_exe().unwrap();
     let route = |mode: &str| SessionRoute {
         launch: EngineLaunch {
-            engine: EngineKind::Claude, executable: exe.clone(), args: vec![mode.into()],
-            cwd:root.clone(), native_home:home.clone(), credential_directory:home.join(".claude"),
+            engine: EngineKind::Claude,
+            executable: exe.clone(),
+            args: vec![mode.into()],
+            cwd: root.clone(),
+            native_home: home.clone(),
+            credential_directory: home.join(".claude"),
             base_environment: [("PATH".into(), "/usr/bin:/bin".into())].into(),
-            codex_launcher:None, confinement:None,
+            codex_launcher: None,
+            confinement: None,
         },
-        relay:exe.clone(), broker_parent:store.key().directory(),
-        connection:"worktree-fake".into(), connection_limit:4, model:"fixture-model".into(),
-        parameters:Default::default(), instructions:"Offline worktree fixture.".into(),
-        deadline:Duration::from_secs(10),
+        relay: exe.clone(),
+        broker_parent: store.key().directory(),
+        connection: "worktree-fake".into(),
+        connection_limit: 4,
+        model: "fixture-model".into(),
+        parameters: Default::default(),
+        instructions: "Offline worktree fixture.".into(),
+        deadline: Duration::from_secs(10),
     };
-    let refusals = |task: &str| store.read(|db| {
+    let refusals = |task: &str| {
+        store.read(|db| {
         let mut q = db.prepare("SELECT h.text FROM host_transcript h JOIN acp_host_sessions s USING(session_id)
             WHERE s.task_id=? AND h.text LIKE 'Fixture call%'")?;
         let rows = q.query_map([task], |r| r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
         Ok(rows)
-    }).unwrap();
+    }).unwrap()
+    };
     let mut runs = Vec::new();
     for label in ["first", "second"] {
-        let mut create = command(id, "tasks.create", json!(id), label,
-            json!({"description":format!("Worktree {label}"),"checkout":{"kind":"worktree"}}));
+        let mut create = command(
+            id,
+            "tasks.create",
+            json!(id),
+            label,
+            json!({"description":format!("Worktree {label}"),"checkout":{"kind":"worktree"}}),
+        );
         create["actorId"] = json!(actor);
-        let created = create_draft(&store,id,&actor,&create).unwrap().receipt;
+        let created = create_draft(&store, id, &actor, &create).unwrap().receipt;
         let draft = created["target"].as_str().unwrap().to_owned();
         // The public rollout flag is intentionally off at this stage. Exercise the
         // same trusted admission directly, then only production driver/gateway calls.
-        let mut start = command(id, "tasks.start", json!(draft), &format!("start-{label}"), json!({}));
+        let mut start = command(
+            id,
+            "tasks.start",
+            json!(draft),
+            &format!("start-{label}"),
+            json!({}),
+        );
         start["actorId"] = json!(actor);
         let admitted = start_native_worktree(&store, id, &actor, &start, &trees).unwrap();
         let task = admitted["task"].as_str().unwrap().to_owned();
         let owner = cortex_core::ownership::OwnerEpoch {
             owner: admitted["owner"]["owner"].as_str().unwrap().into(),
-            epoch: admitted["owner"]["epoch"].as_i64().unwrap()
+            epoch: admitted["owner"]["epoch"].as_i64().unwrap(),
         };
-        let w = resolve(&store,&task,&owner).unwrap().worktree.unwrap();
+        let w = resolve(&store, &task, &owner).unwrap().worktree.unwrap();
         if attachment_store.is_some() {
             use cortex_core::input::{retain_for_answer, Block, Capture};
             let text = format!("Scoped attachment {label}");
             std::fs::write(w.path.join("expected-attachment.txt"), &text).unwrap();
-            retain_for_answer(&store, &task, label, "Fixture attachment", &Capture {
-                blocks: vec![Block {
-                    index: 0,
-                    kind: "resource".into(),
-                    mime: Some("text/plain".into()),
-                    name: Some("scope.txt".into()),
-                    uri: None,
-                    availability: "stored".into(),
-                    reason: None,
-                    body: Some(text.into_bytes()),
-                }],
-            }).unwrap();
-            let session = host.dispatch(task.clone(), owner, SessionRole::Coordinator, route("worktree-fixture-peer")).await.unwrap();
-            let turn = session.prompt("Inspect the scoped attachment.").await.unwrap();
+            retain_for_answer(
+                &store,
+                &task,
+                label,
+                "Fixture attachment",
+                &Capture {
+                    blocks: vec![Block {
+                        index: 0,
+                        kind: "resource".into(),
+                        mime: Some("text/plain".into()),
+                        name: Some("scope.txt".into()),
+                        uri: None,
+                        availability: "stored".into(),
+                        reason: None,
+                        body: Some(text.into_bytes()),
+                    }],
+                },
+            )
+            .unwrap();
+            let session = host
+                .dispatch(
+                    task.clone(),
+                    owner,
+                    SessionRole::Coordinator,
+                    route("worktree-fixture-peer"),
+                )
+                .await
+                .unwrap();
+            let turn = session
+                .prompt("Inspect the scoped attachment.")
+                .await
+                .unwrap();
             assert_eq!(turn.stop_reason, "end_turn");
             session.shutdown().await.unwrap();
             continue;
         }
         std::fs::write(w.path.join("expected.txt"), label).unwrap();
         git(&w.path, &["add", "--", "expected.txt"]);
-        git(&w.path, &["commit", "-qm", "Checkout-specific verification fixture"]);
+        git(
+            &w.path,
+            &["commit", "-qm", "Checkout-specific verification fixture"],
+        );
         eprintln!("worktree fixture: planning {label}");
-        let session = host.dispatch(task.clone(),owner.clone(),SessionRole::Coordinator,route("worktree-fixture-peer")).await.unwrap();
+        let session = host
+            .dispatch(
+                task.clone(),
+                owner.clone(),
+                SessionRole::Coordinator,
+                route("worktree-fixture-peer"),
+            )
+            .await
+            .unwrap();
         let plan = json!({"name":"plan_submit","arguments":{"request_key":"plan","plan":{
             "tasks":[{"id":"work","role":"general","objective":"Edit work.txt","dependencies":[],"scope":["work.txt"],"model":"auto"}],
             "verification":[["/usr/bin/cmp","expected.txt","work.txt"]]
         }}});
-        let turn = tokio::time::timeout(Duration::from_secs(15), session.prompt(&json!([plan]).to_string()))
-            .await.expect("plan prompt timeout").unwrap();
+        let turn = tokio::time::timeout(
+            Duration::from_secs(15),
+            session.prompt(&json!([plan]).to_string()),
+        )
+        .await
+        .expect("plan prompt timeout")
+        .unwrap();
         assert_eq!(turn.stop_reason, "end_turn", "{:?}", refusals(&task));
         eprintln!("worktree fixture: plan turn returned {label}");
         session.shutdown().await.unwrap();
-        let step = host.advance(task.clone(),owner.clone()).await.unwrap();
-        let assignment = step["assignments"][0]["assignment_ref"].as_str().unwrap_or_else(|| panic!("{step}"));
-        let worker = host.dispatch(task.clone(),owner.clone(),SessionRole::Worker { assignment:assignment.into() },route("worktree-fixture-peer")).await.unwrap();
+        let step = host.advance(task.clone(), owner.clone()).await.unwrap();
+        let assignment = step["assignments"][0]["assignment_ref"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{step}"));
+        let worker = host
+            .dispatch(
+                task.clone(),
+                owner.clone(),
+                SessionRole::Worker {
+                    assignment: assignment.into(),
+                },
+                route("worktree-fixture-peer"),
+            )
+            .await
+            .unwrap();
         eprintln!("worktree fixture: worker claimed {label}");
         runs.push((label, draft, task, owner, w, worker));
     }
     if attachment_store.is_some() {
-        tokio::task::spawn_blocking(move || drop(host)).await.unwrap();
+        tokio::task::spawn_blocking(move || drop(host))
+            .await
+            .unwrap();
         service.stop().await.unwrap();
         return;
     }
@@ -5575,16 +6977,28 @@ async fn bound_worktree_journey(attachment_store: Option<&cortex_core::store::St
             {"name":"project_edit","arguments":{"path":"work.txt","edits":[{"old_string":"before","new_string":label}],"request_key":"edit"}},
             {"name":"result_submit","arguments":{"report":report,"summary":"Edited the fixture.","checks":[],"request_key":"result"}}
         ]);
-        let turn = tokio::time::timeout(Duration::from_secs(15), worker.prompt(&request.to_string()))
-            .await.unwrap_or_else(|_| panic!("{label}: worker prompt timed out"));
+        let turn =
+            tokio::time::timeout(Duration::from_secs(15), worker.prompt(&request.to_string()))
+                .await
+                .unwrap_or_else(|_| panic!("{label}: worker prompt timed out"));
         // The worker may be revoked after its publication commits. The review
         // consumes the actual retained report, not the fake peer's stop reason.
-        let completed = store.read(|db| Ok(db.query_row(
+        let completed = store
+            .read(|db| {
+                Ok(db.query_row(
             "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='WORKER_COMPLETED'
              AND json_type(payload_json,'$.result.report_ref')='text'",
             [task], |r| r.get::<_, i64>(0),
-        )?)).unwrap();
-        assert_eq!(completed, 1, "{label}: turn {:?}: {:?}", turn.as_ref().map(|t| &t.stop_reason), refusals(task));
+        )?)
+            })
+            .unwrap();
+        assert_eq!(
+            completed,
+            1,
+            "{label}: turn {:?}: {:?}",
+            turn.as_ref().map(|t| &t.stop_reason),
+            refusals(task)
+        );
     }
     eprintln!("worktree fixture: both worker turns returned");
     let snap = call("repo.snapshot", json!({})).await;
@@ -5594,26 +7008,53 @@ async fn bound_worktree_journey(attachment_store: Option<&cortex_core::store::St
         assert!(changes.contains(label), "{draft} {changes}");
         let other = if *label == "first" { "second" } else { "first" };
         assert!(!changes.contains(other), "{draft} {changes}");
-        let code = call("repo.file", json!({"checkoutId":w.id, "file":"work.txt", "taskId":draft})).await;
+        let code = call(
+            "repo.file",
+            json!({"checkoutId":w.id, "file":"work.txt", "taskId":draft}),
+        )
+        .await;
         assert_eq!(code["result"]["text"], *label, "{code}");
-        let denied = call("repo.file.save", json!({"checkoutId":w.id,"taskId":draft,
-            "file":"work.txt","revision":code["result"]["revision"],"text":"must not write"})).await;
+        let denied = call(
+            "repo.file.save",
+            json!({"checkoutId":w.id,"taskId":draft,
+            "file":"work.txt","revision":code["result"]["revision"],"text":"must not write"}),
+        )
+        .await;
         assert_eq!(denied["code"], "edit_lease_lost", "{denied}");
-        let wrong = call("repo.file", json!({"checkoutId":format!("{id}:main"),"taskId":draft,"file":"work.txt"})).await;
+        let wrong = call(
+            "repo.file",
+            json!({"checkoutId":format!("{id}:main"),"taskId":draft,"file":"work.txt"}),
+        )
+        .await;
         assert_eq!(wrong["code"], "worktree_binding_invalid", "{wrong}");
-        assert_eq!(std::fs::read_to_string(w.path.join("work.txt")).unwrap(), *label);
+        assert_eq!(
+            std::fs::read_to_string(w.path.join("work.txt")).unwrap(),
+            *label
+        );
     }
-    assert_eq!(std::fs::read_to_string(root.join("work.txt")).unwrap(), "before");
+    assert_eq!(
+        std::fs::read_to_string(root.join("work.txt")).unwrap(),
+        "before"
+    );
     for (label, draft, task, owner, w, worker) in runs {
         worker.shutdown().await.unwrap();
-        let step = host.advance(task.clone(),owner.clone()).await.unwrap();
+        let step = host.advance(task.clone(), owner.clone()).await.unwrap();
         let brief = &step["assignments"][0];
         assert_eq!(brief["stage"], "review", "{step}");
         let packet = brief["review_packet"].to_string();
         assert!(packet.contains("work.txt"), "{packet}");
         eprintln!("worktree fixture: reviewing {label}");
-        let reviewer = host.dispatch(task.clone(),owner.clone(),
-            SessionRole::Worker { assignment:brief["assignment_ref"].as_str().unwrap().into() },route("worktree-fixture-peer")).await.unwrap();
+        let reviewer = host
+            .dispatch(
+                task.clone(),
+                owner.clone(),
+                SessionRole::Worker {
+                    assignment: brief["assignment_ref"].as_str().unwrap().into(),
+                },
+                route("worktree-fixture-peer"),
+            )
+            .await
+            .unwrap();
         let worker_report: String = store.read(|db| Ok(db.query_row(
             "SELECT json_extract(result_json,'$.report_ref') FROM runtime_nodes WHERE task_id=? AND stage='execution'",
             [&task], |r| r.get(0),
@@ -5621,7 +7062,10 @@ async fn bound_worktree_journey(attachment_store: Option<&cortex_core::store::St
         let mut review_report = "# Fixture review".to_owned();
         for section in brief["report"]["sections"].as_array().unwrap() {
             if section["required"] == true {
-                review_report.push_str(&format!("\n\n{}\nObserved the fixture's changed bytes and report.", section["heading"].as_str().unwrap()));
+                review_report.push_str(&format!(
+                    "\n\n{}\nObserved the fixture's changed bytes and report.",
+                    section["heading"].as_str().unwrap()
+                ));
             }
         }
         let calls = json!([
@@ -5629,15 +7073,23 @@ async fn bound_worktree_journey(attachment_store: Option<&cortex_core::store::St
             {"name":"read_report","arguments":{"report_id":worker_report}},
             {"name":"result_submit","arguments":{"report":review_report,"summary":"Approved the checkout.","checks":[],"request_key":"verdict","verdict":"APPROVE","findings":[]}}
         ]);
-        let turn = tokio::time::timeout(Duration::from_secs(15), reviewer.prompt(&calls.to_string()))
-            .await.expect("review prompt timeout");
+        let turn =
+            tokio::time::timeout(Duration::from_secs(15), reviewer.prompt(&calls.to_string()))
+                .await
+                .expect("review prompt timeout");
         let verdict: Option<String> = store.read(|db| Ok(db.query_row(
             "SELECT json_extract(result_json,'$.verdict') FROM runtime_nodes WHERE task_id=? AND stage='review'",
             [&task], |r| r.get(0),
         )?)).unwrap();
-        assert_eq!(verdict.as_deref(), Some("APPROVE"), "{label}: {:?}: {:?}", turn.as_ref().map(|t| &t.stop_reason), refusals(&task));
+        assert_eq!(
+            verdict.as_deref(),
+            Some("APPROVE"),
+            "{label}: {:?}: {:?}",
+            turn.as_ref().map(|t| &t.stop_reason),
+            refusals(&task)
+        );
         reviewer.shutdown().await.unwrap();
-        host.advance(task.clone(),owner.clone()).await.unwrap();
+        host.advance(task.clone(), owner.clone()).await.unwrap();
         let receipt = store.read(|db| {
             let raw: String = db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=? AND type='VERIFICATION_PASSED' ORDER BY id DESC LIMIT 1",
                 [&task], |r| r.get(0))?;
@@ -5646,34 +7098,38 @@ async fn bound_worktree_journey(attachment_store: Option<&cortex_core::store::St
         assert_eq!(receipt["checks"][0]["cwd"], json!(w.path));
         assert_eq!(receipt["checks"][0]["checkout"]["id"], w.id);
         assert_eq!(receipt["checks"][0]["task"], task);
-        store.read(|db| {
-            use cortex_core::workspace::worktrees::receipt_matches;
-            let check = &receipt["checks"][0];
-            assert!(receipt_matches(db, &task, check, true)?);
-            let mut wrong = check.clone();
-            wrong["cwd"] = json!(root);
-            assert!(!receipt_matches(db, &task, &wrong, true)?);
-            wrong = check.clone();
-            wrong["checkout"]["owner_epoch"] = json!(owner.epoch + 1);
-            assert!(!receipt_matches(db, &task, &wrong, true)?);
-            // An outside_command receipt names no checkout; its cwd inside the task
-            // checkout binds it, a cwd elsewhere never does.
-            let mut outside = check.clone();
-            outside.as_object_mut().unwrap().remove("checkout");
-            outside["cwd"] = json!(w.path.join("sub"));
-            cortex_core::workspace::worktrees::bind_outside_receipt(db, &task, &mut outside)?;
-            assert!(receipt_matches(db, &task, &outside, false)?);
-            let mut elsewhere = outside.clone();
-            elsewhere.as_object_mut().unwrap().remove("checkout");
-            elsewhere["cwd"] = json!(root);
-            cortex_core::workspace::worktrees::bind_outside_receipt(db, &task, &mut elsewhere)?;
-            assert!(elsewhere["checkout"].is_null());
-            Ok(())
-        }).unwrap();
+        store
+            .read(|db| {
+                use cortex_core::workspace::worktrees::receipt_matches;
+                let check = &receipt["checks"][0];
+                assert!(receipt_matches(db, &task, check, true)?);
+                let mut wrong = check.clone();
+                wrong["cwd"] = json!(root);
+                assert!(!receipt_matches(db, &task, &wrong, true)?);
+                wrong = check.clone();
+                wrong["checkout"]["owner_epoch"] = json!(owner.epoch + 1);
+                assert!(!receipt_matches(db, &task, &wrong, true)?);
+                // An outside_command receipt names no checkout; its cwd inside the task
+                // checkout binds it, a cwd elsewhere never does.
+                let mut outside = check.clone();
+                outside.as_object_mut().unwrap().remove("checkout");
+                outside["cwd"] = json!(w.path.join("sub"));
+                cortex_core::workspace::worktrees::bind_outside_receipt(db, &task, &mut outside)?;
+                assert!(receipt_matches(db, &task, &outside, false)?);
+                let mut elsewhere = outside.clone();
+                elsewhere.as_object_mut().unwrap().remove("checkout");
+                elsewhere["cwd"] = json!(root);
+                cortex_core::workspace::worktrees::bind_outside_receipt(db, &task, &mut elsewhere)?;
+                assert!(elsewhere["checkout"].is_null());
+                Ok(())
+            })
+            .unwrap();
         {
             // An ignored local artifact does not invalidate a deliverable check,
             // but the stronger cleanup proof must retain this second checkout.
-            if label == "second" { std::fs::write(w.path.join("local.tmp"), "keep me").unwrap(); }
+            if label == "second" {
+                std::fs::write(w.path.join("local.tmp"), "keep me").unwrap();
+            }
             let facts = call("product.read", json!({})).await;
             let action = &facts["result"]["tasks"][&draft]["reviewActions"];
             assert_eq!(action["accept"], true, "{action}");
@@ -5681,10 +7137,17 @@ async fn bound_worktree_journey(attachment_store: Option<&cortex_core::store::St
             assert_eq!(accept["ok"], true, "{accept}");
             let staged = call("git", json!({"action":"stage","checkoutId":w.id,"taskId":draft,"path":"work.txt","staged":true})).await;
             assert_eq!(staged["ok"], true, "{staged}");
-            assert_eq!(git(&w.path,&["diff","--cached","--name-only"]), "work.txt");
-            assert!(git(&root,&["diff","--cached","--name-only"]).is_empty());
-            let committed = call("git", json!({"action":"commit","checkoutId":w.id,"taskId":draft,
-                "message":"Task change"})).await;
+            assert_eq!(
+                git(&w.path, &["diff", "--cached", "--name-only"]),
+                "work.txt"
+            );
+            assert!(git(&root, &["diff", "--cached", "--name-only"]).is_empty());
+            let committed = call(
+                "git",
+                json!({"action":"commit","checkoutId":w.id,"taskId":draft,
+                "message":"Task change"}),
+            )
+            .await;
             assert_eq!(committed["ok"], true, "{committed}");
             let target = if label == "first" { "main" } else { "backup" };
             if label == "first" {
@@ -5692,28 +7155,50 @@ async fn bound_worktree_journey(attachment_store: Option<&cortex_core::store::St
                     "method":"squash","targetBranch":target,"confirmed":true,"digest":action["digest"],
                     "message":"Must not merge","deleteWorktree":"false"})).await;
                 assert_eq!(refused["code"], "invalid_request", "{refused}");
-                assert_eq!(git(&root,&["show","main:work.txt"]), "before");
+                assert_eq!(git(&root, &["show", "main:work.txt"]), "before");
                 assert!(w.path.is_dir());
             }
             let merge = call("product.integrate",json!({"taskId":draft,"requestId":format!("squash-{label}"),
                 "method":"squash","targetBranch":target,"confirmed":true,"digest":action["digest"],"message":format!("Merge {label}")})).await;
-            assert_eq!(git(&root,&["show",&format!("{target}:work.txt")]), label);
-            assert!(!git(&root,&["rev-parse",&format!("refs/heads/{}",w.branch)]).is_empty());
+            assert_eq!(git(&root, &["show", &format!("{target}:work.txt")]), label);
+            assert!(!git(&root, &["rev-parse", &format!("refs/heads/{}", w.branch)]).is_empty());
             if label == "first" {
-                assert_eq!(merge["result"]["worktreeCleanup"]["status"], "removed", "{merge}");
+                assert_eq!(
+                    merge["result"]["worktreeCleanup"]["status"], "removed",
+                    "{merge}"
+                );
                 assert!(!w.path.exists());
-                let missing = call("repo.file", json!({"checkoutId":w.id,"taskId":draft,"file":"work.txt"})).await;
+                let missing = call(
+                    "repo.file",
+                    json!({"checkoutId":w.id,"taskId":draft,"file":"work.txt"}),
+                )
+                .await;
                 assert_eq!(missing["code"], "worktree_closed", "{missing}");
             } else {
-                assert_eq!(merge["result"]["worktreeCleanup"]["reason"], "worktree_dirty", "{merge}");
-                assert_eq!(std::fs::read_to_string(w.path.join("local.tmp")).unwrap(), "keep me");
-                let retained = call("repo.file", json!({"checkoutId":w.id,"taskId":draft,"file":"work.txt"})).await;
+                assert_eq!(
+                    merge["result"]["worktreeCleanup"]["reason"], "worktree_dirty",
+                    "{merge}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(w.path.join("local.tmp")).unwrap(),
+                    "keep me"
+                );
+                let retained = call(
+                    "repo.file",
+                    json!({"checkoutId":w.id,"taskId":draft,"file":"work.txt"}),
+                )
+                .await;
                 assert_eq!(retained["result"]["text"], "second", "{retained}");
             }
         }
     }
-    assert_eq!(std::fs::read_to_string(root.join("work.txt")).unwrap(), "first");
-    tokio::task::spawn_blocking(move || drop(host)).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("work.txt")).unwrap(),
+        "first"
+    );
+    tokio::task::spawn_blocking(move || drop(host))
+        .await
+        .unwrap();
     service.stop().await.unwrap();
 }
 
@@ -5734,8 +7219,12 @@ async fn terminal_mcp_server() {
             _ if request.get("id").is_none() => continue,
             _ => panic!("unexpected fixture request"),
         };
-        wire::write_frame(&mut output,
-            &json!({"jsonrpc":"2.0","id":request["id"],"result":result})).await.unwrap();
+        wire::write_frame(
+            &mut output,
+            &json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
+        )
+        .await
+        .unwrap();
     }
 }
 
@@ -5747,9 +7236,10 @@ impl NativeRoutes for TerminalRoutes {
             // The fixture ACP peer consumes the launcher's relay handoff just as
             // the packaged Codex route does, without starting real App Server.
             let launcher = std::env::current_exe()?;
-            route.launch.codex_launcher = Some(cortex_engine::environment::CodexLauncher::new(
-                move || Ok(launcher.clone()),
-            ));
+            route.launch.codex_launcher =
+                Some(cortex_engine::environment::CodexLauncher::new(move || {
+                    Ok(launcher.clone())
+                }));
         }
         Ok(route)
     }
@@ -5767,45 +7257,86 @@ async fn terminal_mcp_journey(scenario: &str, engine: &str) {
     let config = f.config();
     let env = workspace_service::native_routes::RouteEnvironment::for_workspace(&config).unwrap();
     assert!(hermetic::is_private_home(&env.home));
-    let registry = workspace_service::native_mcp::project_registry_path(&env.config.join("cortex"), &root).unwrap();
+    let registry =
+        workspace_service::native_mcp::project_registry_path(&env.config.join("cortex"), &root)
+            .unwrap();
     use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700)
-        .create(registry.parent().unwrap()).unwrap();
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(registry.parent().unwrap())
+        .unwrap();
     let executable = std::env::current_exe().unwrap();
-    std::fs::write(&registry, json!({"version":1,"servers":{"terminal-fixture":{
+    std::fs::write(
+        &registry,
+        json!({"version":1,"servers":{"terminal-fixture":{
         "command":executable,"args":["terminal-mcp-server"],"read_paths":[executable],
         "allowed_tools":["lookup"],"read_only_tools":["lookup"],"roles":["coordinator"],
-        "containment":"contained"}}}).to_string()).unwrap();
+        "containment":"contained"}}})
+        .to_string(),
+    )
+    .unwrap();
     std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let service = Service::bind_native(config, Arc::new(TerminalRoutes(env))).await.unwrap();
-    let project = service.register(&root, "Terminal MCP fixture").await.unwrap();
+    let service = Service::bind_native(config, Arc::new(TerminalRoutes(env)))
+        .await
+        .unwrap();
+    let project = service
+        .register(&root, "Terminal MCP fixture")
+        .await
+        .unwrap();
     let id = project["projectId"].as_str().unwrap();
     service.activate(id).await.unwrap();
     let runner = tokio::spawn(service.clone().serve());
-    let created = service.workspace(command(id, "tasks.create", json!(id), "terminal-create",
-        json!({"description":"Read the fixture once and submit the direct answer.",
-            "checkout":{"kind":"main"}}))).await.unwrap();
-    let start = service.workspace(command(id, "tasks.start", created["target"].clone(),
-        "terminal-start", json!({}))).await.unwrap();
+    let created = service
+        .workspace(command(
+            id,
+            "tasks.create",
+            json!(id),
+            "terminal-create",
+            json!({"description":"Read the fixture once and submit the direct answer.",
+            "checkout":{"kind":"main"}}),
+        ))
+        .await
+        .unwrap();
+    let start = service
+        .workspace(command(
+            id,
+            "tasks.start",
+            created["target"].clone(),
+            "terminal-start",
+            json!({}),
+        ))
+        .await
+        .unwrap();
     assert_eq!(start["outcome"], "recorded");
     let store = f.store();
     let state = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let state: String = store.read(|db| Ok(db.query_row(
-                "SELECT state FROM runtime_tasks", [], |row| row.get(0),
-            )?)).unwrap();
-            if matches!(state.as_str(), "COMPLETED" | "FAILED" | "WAITING_USER" | "CANCELLED") {
+            let state: String = store
+                .read(|db| {
+                    Ok(db.query_row("SELECT state FROM runtime_tasks", [], |row| row.get(0))?)
+                })
+                .unwrap();
+            if matches!(
+                state.as_str(),
+                "COMPLETED" | "FAILED" | "WAITING_USER" | "CANCELLED"
+            ) {
                 break state;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await;
+    })
+    .await;
     let state = state.unwrap_or_else(|_| {
-        let diagnostics = store.read(|db| Ok(db.query_row(
+        let diagnostics = store
+            .read(|db| {
+                Ok(db.query_row(
             "SELECT group_concat(type || ':' || coalesce(json_extract(payload_json,'$.reason'),
                  json_extract(payload_json,'$.state'), json_extract(payload_json,'$.code'), ''))
              FROM runtime_events", [], |row| row.get::<_, String>(0),
-        )?)).unwrap();
+        )?)
+            })
+            .unwrap();
         panic!("{scenario} task did not settle: {diagnostics}");
     });
     store.read(|db| {
@@ -5869,10 +7400,16 @@ async fn terminal_mcp_journey(scenario: &str, engine: &str) {
 
 fn coordinator_worker_stop_probe() {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
-        tokio::time::timeout(Duration::from_secs(70), coordinator_stops_exact_worker_and_replans())
-            .await.expect("coordinator worker stop journey timed out");
+        tokio::time::timeout(
+            Duration::from_secs(70),
+            coordinator_stops_exact_worker_and_replans(),
+        )
+        .await
+        .expect("coordinator worker stop journey timed out");
     });
-    println!("Coordinator stop: exact refusal and replay, supervised command and wait settled, sibling retained, replacement reviewed and verified");
+    println!(
+        "Coordinator stop: exact refusal and replay, supervised command and wait settled, sibling retained, replacement reviewed and verified"
+    );
 }
 
 fn main() {
@@ -5889,7 +7426,10 @@ fn main() {
     }
     let mode = std::env::args().nth(1).unwrap_or_default();
     if mode == "terminal-mcp-server" {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
             .block_on(terminal_mcp_server());
         return;
     }
@@ -5903,29 +7443,61 @@ fn main() {
             return;
         }
     }
-    if matches!(mode.as_str(), "typed-deliverables-probe" | "typed-deliverables-replan-probe" | "typed-deliverables-auto-probe") {
-        assert!(!namespace_host::assert_unavailable_view(), "typed deliverables need the real plan-admission namespace");
+    if matches!(
+        mode.as_str(),
+        "typed-deliverables-probe"
+            | "typed-deliverables-replan-probe"
+            | "typed-deliverables-auto-probe"
+    ) {
+        assert!(
+            !namespace_host::assert_unavailable_view(),
+            "typed deliverables need the real plan-admission namespace"
+        );
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            tokio::time::timeout(Duration::from_secs(110), typed_deliverables::run(mode.ends_with("replan-probe"), mode.ends_with("auto-probe")))
-                .await.expect("typed deliverables timed out").expect("typed deliverables refused");
+            tokio::time::timeout(
+                Duration::from_secs(110),
+                typed_deliverables::run(
+                    mode.ends_with("replan-probe"),
+                    mode.ends_with("auto-probe"),
+                ),
+            )
+            .await
+            .expect("typed deliverables timed out")
+            .expect("typed deliverables refused");
         });
         return;
     }
-    if matches!(mode.as_str(), "handoff-pump-probe" | "handoff-pump-interrupt-probe") {
-        assert!(!namespace_host::assert_unavailable_view(), "the handoff pump journey needs the real plan-admission namespace");
+    if matches!(
+        mode.as_str(),
+        "handoff-pump-probe" | "handoff-pump-interrupt-probe" | "handoff-pump-scope-recovery-probe"
+    ) {
+        assert!(
+            !namespace_host::assert_unavailable_view(),
+            "the handoff pump journey needs the real plan-admission namespace"
+        );
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            tokio::time::timeout(Duration::from_secs(110), handoff_pump::run(mode.contains("interrupt")))
-                .await.expect("handoff pump journey timed out").expect("handoff pump journey refused");
+            tokio::time::timeout(Duration::from_secs(110), handoff_pump::run(&mode))
+                .await
+                .expect("handoff pump journey timed out")
+                .expect("handoff pump journey refused");
         });
         println!("handoff pump journey ({mode}) passed");
         return;
     }
-    if matches!(mode.as_str(), "waits-restart-handoff-probe" | "waits-restart-outage-probe") {
-        assert!(!namespace_host::assert_unavailable_view(), "the waits restart journey needs the real plan-admission namespace");
+    if matches!(
+        mode.as_str(),
+        "waits-restart-handoff-probe" | "waits-restart-outage-probe"
+    ) {
+        assert!(
+            !namespace_host::assert_unavailable_view(),
+            "the waits restart journey needs the real plan-admission namespace"
+        );
         let outage = mode.contains("outage");
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             tokio::time::timeout(Duration::from_secs(150), waits_restart::run(outage))
-                .await.expect("waits restart journey timed out").expect("waits restart journey refused");
+                .await
+                .expect("waits restart journey timed out")
+                .expect("waits restart journey refused");
         });
         println!("waits restart journey ({mode}) passed");
         return;
@@ -5936,7 +7508,9 @@ fn main() {
                 .await
                 .expect("worker language journey timeout");
         });
-        println!("English communication policy: delivered to execution and review despite Russian task language");
+        println!(
+            "English communication policy: delivered to execution and review despite Russian task language"
+        );
         return;
     }
     if mode == "native-baseline-probe" {
@@ -5944,6 +7518,28 @@ fn main() {
         native_baseline::run();
         #[cfg(not(feature = "test-observations"))]
         panic!("native-baseline-probe requires --features test-observations");
+        return;
+    }
+    if mode == "worker-question-restart-probe" {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+        for scenario in ["question", "question-term"] {
+                tokio::time::timeout(Duration::from_secs(60), binary_journey(scenario))
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("worker question {scenario} restart journey timed out")
+                    });
+            }
+        });
+        println!("worker question SIGKILL and SIGTERM restart journeys passed");
+        return;
+    }
+    if matches!(
+        mode.as_str(),
+        "native-fastpath-probe"
+            | "native-fastpath-authors-probe"
+            | "native-fastpath-permission-probe"
+    ) {
+        native_fastpath::run(&mode);
         return;
     }
     if mode == "service-regression-peer" {
@@ -5956,7 +7552,11 @@ fn main() {
         return;
     }
     if mode == "worktree-fixture-peer" {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(worktree_fixture_peer());
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(worktree_fixture_peer());
         return;
     }
     if mode.starts_with("desktop-") || mode.starts_with('/') {
@@ -5971,13 +7571,22 @@ fn main() {
     }
     if mode.is_empty() || mode == "worktree-bound-probe" {
         if !namespace_host::assert_unavailable_view() {
-            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-                tokio::time::timeout(Duration::from_secs(90), bound_worktree_journey(None))
-                    .await.expect("bound worktree journey timeout");
-            });
-            println!("two task checkouts passed Changes, Code, independent review, verification and squash cleanup");
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(90), bound_worktree_journey(None))
+                        .await
+                        .expect("bound worktree journey timeout");
+                });
+            println!(
+                "two task checkouts passed Changes, Code, independent review, verification and squash cleanup"
+            );
         }
-        if !mode.is_empty() { return; }
+        if !mode.is_empty() {
+            return;
+        }
     }
     if mode.is_empty() || mode == "sprint-cross-task-probe" {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -5994,24 +7603,90 @@ fn main() {
         }
     }
 
+    if mode == "peer-owner-wait-probe" {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(40), peer_owner_wait_gateway())
+                .await
+                .expect("owner peer wait timeout")
+                .expect("owner peer wait failed");
+        });
+        return;
+    }
+    if mode == "peer-checkout-yield-probe" {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(40), peer_checkout_yield_gateway())
+                .await
+                .expect("peer checkout yield timeout")
+                .expect("peer checkout yield failed");
+        });
+        return;
+    }
+
+    if mode == "peer-multi-coordinator-probe" {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(45), peer_multi_coordinator_gateway())
+                .await
+                .expect("peer multi-coordinator timeout")
+                .expect("peer multi-coordinator gateway failed");
+        });
+        println!("peer coordination: multiple authenticated coordinators exchanged messages");
+        return;
+    }
 
     if mode == "external-job-wait-probe" || mode == "external-job-wait-restart-probe" {
-        assert!(!namespace_host::assert_unavailable_view(), "external job wait needs the real plan-admission namespace");
+        assert!(
+            !namespace_host::assert_unavailable_view(),
+            "external job wait needs the real plan-admission namespace"
+        );
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             if mode == "external-job-wait-probe" {
-                for scenario in ["external-job-wait-success", "external-job-wait-failure", "external-job-wait-error",
-                    "external-job-wait-deadline", "external-job-wait-mismatch", "external-job-wait-stop"] {
-                    tokio::time::timeout(Duration::from_secs(27), controls(scenario, "external-job-wait"))
-                        .await.unwrap_or_else(|_| panic!("{scenario} exceeded its deadline"));
+                for scenario in [
+                    "external-job-wait-success",
+                    "external-job-wait-failure",
+                    "external-job-wait-error",
+                    "external-job-wait-deadline",
+                    "external-job-wait-mismatch",
+                    "external-job-wait-stop",
+                ] {
+                    tokio::time::timeout(
+                        Duration::from_secs(27),
+                        controls(scenario, "external-job-wait"),
+                    )
+                    .await
+                    .unwrap_or_else(|_| panic!("{scenario} exceeded its deadline"));
                 }
             }
-            tokio::time::timeout(Duration::from_secs(33), binary_journey("external-job-wait-restart"))
-                .await.expect("external job wait restart exceeded its deadline");
+            tokio::time::timeout(
+                Duration::from_secs(33),
+                binary_journey("external-job-wait-restart"),
+            )
+            .await
+            .expect("external job wait restart exceeded its deadline");
+        });
+        return;
+    }
+    if mode == "compacted-wait-probe" {
+        assert!(
+            !namespace_host::assert_unavailable_view(),
+            "compacted waits need the real command namespace"
+        );
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            for (scenario, action) in [
+                ("question-compaction", "answer"),
+                ("command-wait-compaction", "command-wait"),
+            ] {
+                tokio::time::timeout(Duration::from_secs(35), controls(scenario, action))
+                    .await
+                    .unwrap_or_else(|_| panic!("{scenario} exceeded its deadline"));
+            }
         });
         return;
     }
     if mode == "command-wait-probe" || mode == "command-wait-restart-probe" {
-        assert!(!namespace_host::assert_unavailable_view(), "command wait needs the real command namespace");
+        assert!(
+            !namespace_host::assert_unavailable_view(),
+            "command wait needs the real command namespace"
+        );
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             if mode == "command-wait-restart-probe" {
                 tokio::time::timeout(Duration::from_secs(40), binary_journey("command-restart-wait"))
@@ -6027,41 +7702,75 @@ fn main() {
         return;
     }
     if mode == "coordinator-prompt-language-probe" {
-        assert!(!namespace_host::assert_unavailable_view(), "the prompt language probe needs the real plan-admission namespace");
+        assert!(
+            !namespace_host::assert_unavailable_view(),
+            "the prompt language probe needs the real plan-admission namespace"
+        );
         assert_coordinator_prompt_language(&tokio::runtime::Runtime::new().unwrap());
         return;
     }
 
     if mode == "coordinator-worker-stop-probe" {
-        assert!(!namespace_host::assert_unavailable_view(), "the stop fixture needs the real plan-admission namespace");
+        assert!(
+            !namespace_host::assert_unavailable_view(),
+            "the stop fixture needs the real plan-admission namespace"
+        );
         coordinator_worker_stop_probe();
         return;
     }
     // Unlike the generic task controls, this journey needs a worker ID and
     // reason bound to the exact live assignment.
     if mode == "control-probe=stop-siblings:worker_stop" {
-        assert!(!namespace_host::assert_unavailable_view(), "the owner stop fixture needs the real plan-admission namespace");
+        assert!(
+            !namespace_host::assert_unavailable_view(),
+            "the owner stop fixture needs the real plan-admission namespace"
+        );
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            tokio::time::timeout(Duration::from_secs(30), positive_owner_control("worker_stop"))
-                .await.expect("owner worker stop journey timed out");
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                positive_owner_control("worker_stop"),
+            )
+            .await
+            .expect("owner worker stop journey timed out");
         });
         println!("Owner worker stop: exact worker exited and independent sibling finished");
         return;
     }
     if mode == "active-steering-journey-probe" {
-        assert!(!namespace_host::assert_unavailable_view(), "the steering journey needs the real plan-admission namespace");
+        assert!(
+            !namespace_host::assert_unavailable_view(),
+            "the steering journey needs the real plan-admission namespace"
+        );
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             tokio::time::timeout(Duration::from_secs(60), active_steering_journey())
-                .await.expect("active steering journey timed out");
+                .await
+                .expect("active steering journey timed out");
+        });
+        return;
+    }
+
+    if mode == "stage-steering-restart-probe" {
+        assert!(
+            !namespace_host::assert_unavailable_view(),
+            "the stage steering journey needs the real plan-admission namespace"
+        );
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(60), stage_steering_restart::run())
+                .await
+                .expect("stage steering restart journey timed out");
         });
         return;
     }
 
     if mode == "active-steering-regression-probe" {
-        assert!(!namespace_host::assert_unavailable_view(), "the explicit steering probe needs the real plan-admission namespace");
+        assert!(
+            !namespace_host::assert_unavailable_view(),
+            "the explicit steering probe needs the real plan-admission namespace"
+        );
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             tokio::time::timeout(Duration::from_secs(60), active_steering_regressions())
-                .await.expect("active steering regressions timed out");
+                .await
+                .expect("active steering regressions timed out");
         });
         return;
     }
@@ -6096,19 +7805,33 @@ fn main() {
         if mode == "relocated-worktree-attachments-probe" {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
                 tokio::time::timeout(Duration::from_secs(60), bound_worktree_journey(Some(&root)))
-                    .await.expect("relocated worktree attachment journey timed out");
+                    .await
+                    .expect("relocated worktree attachment journey timed out");
             });
-            println!("{} channel: two linked checkouts received only their own task's attachments", workspace_protocol::channel::current().name);
+            println!(
+                "{} channel: two linked checkouts received only their own task's attachments",
+                workspace_protocol::channel::current().name
+            );
             return;
         }
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            for placement in [AttachmentPlacement::FreshHome, AttachmentPlacement::Migrated, AttachmentPlacement::Returned] {
-                tokio::time::timeout(Duration::from_secs(60), attachments_journey(Some((&root, placement))))
-                    .await
-                    .unwrap_or_else(|_| panic!("attachment journey timed out for {placement:?}"));
+            for placement in [
+                AttachmentPlacement::FreshHome,
+                AttachmentPlacement::Migrated,
+                AttachmentPlacement::Returned,
+            ] {
+                tokio::time::timeout(
+                    Duration::from_secs(60),
+                    attachments_journey(Some((&root, placement))),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("attachment journey timed out for {placement:?}"));
             }
         });
-        println!("{} channel: draft and follow-up attachments delivered from fresh, migrated, and returned stores", workspace_protocol::channel::current().name);
+        println!(
+            "{} channel: draft and follow-up attachments delivered from fresh, migrated, and returned stores",
+            workspace_protocol::channel::current().name
+        );
         return;
     }
     if mode.is_empty() || mode == "prompt-usage-refusal" {
@@ -6197,9 +7920,12 @@ fn main() {
     }
     if mode == "task-settings-probe" {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            tokio::time::timeout(Duration::from_secs(30), positive_owner_control("task_settings"))
-                .await
-                .expect("running-task settings timeout");
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                positive_owner_control("task_settings"),
+            )
+            .await
+            .expect("running-task settings timeout");
         });
         println!("running task settings: recorded for the next use without waiting for the turn");
         return;
@@ -6209,15 +7935,24 @@ fn main() {
         .block_on(maintenance_admission());
     let namespace_restricted = namespace_host::assert_unavailable_view();
     if namespace_restricted {
-        assert_ne!(mode, "active-steering-probe", "the explicit steering probe needs the real plan-admission namespace");
-        assert_ne!(mode, "verification-command-stop-probe", "the explicit stop probe needs the real plan-admission namespace");
+        assert_ne!(
+            mode, "active-steering-probe",
+            "the explicit steering probe needs the real plan-admission namespace"
+        );
+        assert_ne!(
+            mode, "verification-command-stop-probe",
+            "the explicit stop probe needs the real plan-admission namespace"
+        );
         return;
     }
     if mode == "verification-command-stop-probe" {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            tokio::time::timeout(Duration::from_secs(30), positive_owner_control("command_stop"))
-                .await
-                .expect("positive control timeout");
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                positive_owner_control("command_stop"),
+            )
+            .await
+            .expect("positive control timeout");
         });
         println!("Verification command and its owner rerun stopped");
         return;
@@ -6229,18 +7964,29 @@ fn main() {
     if mode.is_empty() || mode == "active-steering-probe" {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             tokio::time::timeout(Duration::from_secs(45), active_steering_journey())
-                .await.expect("active steering journey timeout");
+                .await
+                .expect("active steering journey timeout");
         });
-        println!("active steering: ordered replies, accepted plan amendment, exact-attempt guidance and the last-worker race");
-        if mode == "active-steering-probe" { return; }
+        println!(
+            "active steering: ordered replies, accepted plan amendment, exact-attempt guidance and the last-worker race"
+        );
+        if mode == "active-steering-probe" {
+            return;
+        }
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             tokio::time::timeout(Duration::from_secs(60), active_steering_regressions())
-                .await.expect("active steering regressions timed out");
+                .await
+                .expect("active steering regressions timed out");
         });
     }
     if mode == "binary_journey" {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            for scenario in ["paused-checkpoint", "hold", "hold-ambiguous", "command-restart-lost"] {
+            for scenario in [
+                "paused-checkpoint",
+                "hold",
+                "hold-ambiguous",
+                "command-restart-lost",
+            ] {
                 tokio::time::timeout(Duration::from_secs(90), binary_journey(scenario))
                     .await
                     .unwrap_or_else(|_| panic!("binary journey timed out: {scenario}"));
@@ -6413,11 +8159,13 @@ fn main() {
             ("pending-end-turn", "pending-end-turn"),
             ("command-wait-project", "command-wait"),
             ("command-wait-outside", "command-wait"),
+            ("command-wait-compaction", "command-wait"),
             ("external-job-wait-success", "external-job-wait"),
             ("hold", "pause"),
             ("hold", "stop"),
             ("hold", "prompt"),
             ("question", "answer"),
+            ("question-compaction", "answer"),
             ("question", "pause_resume_question"),
             ("reconcile-question", "pause_resume_question"),
             ("rolling", "rolling"),
@@ -6650,7 +8398,9 @@ enum AttachmentPlacement {
     Returned,
 }
 
-async fn attachments_journey(placement: Option<(&cortex_core::store::StoreRoot, AttachmentPlacement)>) {
+async fn attachments_journey(
+    placement: Option<(&cortex_core::store::StoreRoot, AttachmentPlacement)>,
+) {
     let f = Fixture::new();
     // The coordinator plans; its worker holds until the follow-up message is recorded.
     std::fs::write(f.0.join("project/scenario.txt"), "hold").unwrap();
@@ -6668,14 +8418,20 @@ async fn attachments_journey(placement: Option<(&cortex_core::store::StoreRoot, 
     let key = placement.map(|(root, placement)| {
         use cortex_core::store::{administration, migration};
         let key = root.project_key(f.0.join("project")).unwrap();
-        if matches!(placement, AttachmentPlacement::Migrated | AttachmentPlacement::Returned) {
+        if matches!(
+            placement,
+            AttachmentPlacement::Migrated | AttachmentPlacement::Returned
+        ) {
             let local = cortex_core::ProjectKey::new(key.root(), key.channel()).unwrap();
             drop(Store::open(local, OpenMode::Initialize).unwrap());
         }
         if matches!(placement, AttachmentPlacement::Returned) {
             drop(Store::open(key.clone(), OpenMode::Initialize).unwrap());
-            let entry = administration::list(root).unwrap().into_iter()
-                .find(|entry| entry.project_root == key.root()).unwrap();
+            let entry = administration::list(root)
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.project_root == key.root())
+                .unwrap();
             migration::return_to_project(&key, &entry.store_id, true).unwrap();
         }
         key
@@ -7106,8 +8862,13 @@ fn fixture_defaults(mut call: Value) -> Value {
     }
     match name.as_str() {
         "plan_submit" if arguments["plan"]["outcomes"].is_null() => {
-            arguments["plan"]["outcomes"] = json!([{"id":"goal","statement":"The requested work is done"}]);
-            for task in arguments["plan"]["tasks"].as_array_mut().into_iter().flatten() {
+            arguments["plan"]["outcomes"] =
+                json!([{"id":"goal","statement":"The requested work is done"}]);
+            for task in arguments["plan"]["tasks"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+            {
                 if task["delivers"].is_null() {
                     task["delivers"] = json!(["goal"]);
                 }
@@ -7116,11 +8877,15 @@ fn fixture_defaults(mut call: Value) -> Value {
         "synthesis_submit" | "answer_submit" if arguments["outcomes"].is_null() => {
             arguments["outcomes"] = json!([{"id":"goal","status":"done","evidence":"fixture"}]);
         }
-        "result_submit" if arguments["verdict"].is_null() && arguments["objective_status"].is_null() => {
+        "result_submit"
+            if arguments["verdict"].is_null() && arguments["objective_status"].is_null() =>
+        {
             arguments["objective_status"] = json!("complete");
         }
         "result_submit"
-            if arguments["verdict"].as_str().is_some_and(|v| v.eq_ignore_ascii_case("APPROVE"))
+            if arguments["verdict"]
+                .as_str()
+                .is_some_and(|v| v.eq_ignore_ascii_case("APPROVE"))
                 && arguments["goal_coverage"].is_null() =>
         {
             arguments["goal_coverage"] = json!([{"id":"goal","delivered":true}]);
@@ -7128,4 +8893,176 @@ fn fixture_defaults(mut call: Value) -> Value {
         _ => {}
     }
     call
+}
+
+async fn peer_checkout_yield_gateway() -> CoreResult<()> {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("project");
+    std::fs::write(root.join("scenario.txt"), "peer-yield")?;
+    let service = Service::bind_native(fixture.config(), Arc::new(Routes)).await?;
+    let id = service.register(&root, "Peer checkout").await?["projectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    service.activate(&id).await?;
+    let runner = tokio::spawn(service.clone().serve());
+    for (n, title) in ["Yield holder", "Yield claimant"].into_iter().enumerate() {
+        let created = service
+            .workspace(command(
+                &id,
+                "tasks.create",
+                json!(id),
+                &format!("yield-create-{n}"),
+                json!({"description":title,"checkout":{"kind":"main"}}),
+            ))
+            .await?;
+        let started = service
+            .workspace(command(
+                &id,
+                "tasks.start",
+                created["target"].clone(),
+                &format!("yield-start-{n}"),
+                json!({}),
+            ))
+            .await?;
+        assert_eq!(started["outcome"], "recorded");
+        eprintln!("yield fixture admitted {title}");
+        if n == 0 {
+            while !root.join(".git/yield-holder-entered").exists() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            eprintln!("yield fixture holder entered");
+        }
+    }
+    let store = fixture.store();
+    let observed = |sql: &str| {
+        store
+            .read(|db| Ok(db.query_row(sql, [], |row| row.get::<_, bool>(0))?))
+            .unwrap()
+    };
+    while !observed(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_WRITE_CONFLICT_WAITING')",
+    ) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    eprintln!("yield fixture claimant waiting");
+    std::fs::write(root.join(".git/yield-claimant-waiting"), "ready")?;
+    while !observed("SELECT EXISTS(SELECT 1 FROM peer_yields WHERE status='accepted')") {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    eprintln!("yield fixture offer accepted");
+    assert!(!root.join(".git/yield-claimant-entered").exists());
+    std::fs::write(root.join(".git/yield-let-holder-finish"), "ready")?;
+    while !root.join(".git/yield-claimant-entered").exists() {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    eprintln!("yield fixture claimant entered");
+    assert!(observed(
+        "SELECT EXISTS(SELECT 1 FROM peer_yields WHERE status='running')"
+    ));
+    std::fs::write(root.join(".git/yield-let-claimant-finish"), "ready")?;
+    while !observed(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='PEER_YIELD_CHANGED'
+        AND json_extract(payload_json,'$.status')='finished')",
+    ) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    while !observed(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events f JOIN runtime_tasks t USING(task_id)
+        WHERE f.type='PEER_YIELD_CHANGED' AND json_extract(f.payload_json,'$.status')='finished'
+          AND t.state IN ('REVIEWING','VERIFYING','RECONCILING','ANSWER_READY','COMPLETED'))",
+    ) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!observed(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type IN ('OWNER_TASK_PAUSED','OWNER_TASK_RESUMED','USER_STEERING'))"
+    ));
+    assert!(observed(
+        "SELECT (SELECT count(*) FROM runtime_nodes WHERE stage='execution' AND status='completed')=2"
+    ));
+    service.stop().await?;
+    runner.abort();
+    Ok(())
+}
+
+async fn peer_owner_wait_gateway() -> CoreResult<()> {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("project");
+    std::fs::write(root.join("scenario.txt"), "peer-owner-wait")?;
+    let service = Service::bind_native(fixture.config(), Arc::new(Routes)).await?;
+    let id = service.register(&root, "Peer owner checkpoint").await?["projectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    service.activate(&id).await?;
+    let runner = tokio::spawn(service.clone().serve());
+    let mut execution = String::new();
+    for (n, title, node) in [
+        (0, "Owner wait target", "work"),
+        (1, "Owner wait source", "second"),
+    ] {
+        let created = service
+            .workspace(command(
+                &id,
+                "tasks.create",
+                json!(id),
+                &format!("owner-wait-create-{n}"),
+                json!({"description":title,"checkout":{"kind":"main"}}),
+            ))
+            .await?;
+        let started = service
+            .workspace(command(
+                &id,
+                "tasks.start",
+                created["target"].clone(),
+                &format!("owner-wait-start-{n}"),
+                json!({}),
+            ))
+            .await?;
+        assert_eq!(started["outcome"], "recorded");
+        execution = started["target"].as_str().unwrap().to_owned();
+        while !root
+            .join(format!(".git/owner-wait-entered-{node}"))
+            .exists()
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    let store = fixture.store();
+    let observed = |sql: &str| {
+        store
+            .read(|db| Ok(db.query_row(sql, [], |row| row.get::<_, bool>(0))?))
+            .unwrap()
+    };
+    service
+        .prompt_execution(
+            &id,
+            &execution,
+            "Wait for successful completion of Owner wait target.",
+            Some("owner-peer-wait-fixture"),
+            json!([]),
+        )
+        .await?;
+    while !observed("SELECT EXISTS(SELECT 1 FROM peer_task_waits)") {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    std::fs::write(root.join(".git/owner-wait-release-second"), "ready")?;
+    while !observed(
+        "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE node_id='second' AND status='completed')",
+    ) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(observed("SELECT EXISTS(SELECT 1 FROM peer_task_waits)"));
+    assert!(!root.join(".git/owner-wait-entered-third").exists());
+    std::fs::write(root.join(".git/owner-wait-release-work"), "ready")?;
+    while !root.join(".git/owner-wait-entered-third").exists() {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(observed(
+        "SELECT count(*)=1 FROM runtime_events WHERE type='PEER_TASK_WAIT_SATISFIED'"
+    ));
+    assert!(!observed("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type IN ('OWNER_TASK_PAUSED','OWNER_TASK_RESUMED'))"));
+    service.stop().await?;
+    runner.abort();
+    Ok(())
 }

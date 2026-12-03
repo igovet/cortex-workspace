@@ -102,6 +102,12 @@ pub fn request_external_job_tx(
         .assignment
         .as_deref()
         .ok_or(CoreError::Refused("worker_required"))?;
+    let passive_observer = identity.stage.as_deref() == Some("execution")
+        && (identity.read_only
+            || crate::scheduler::policy::read_only(
+                identity.profile.as_deref().unwrap_or(""),
+                "execution",
+            ));
     let (_, revision) = domain::task_tx(db, task)?;
     let node: String = db.query_row(
         "SELECT node_id FROM runtime_nodes WHERE task_id=? AND revision=? AND assignment_ref=?",
@@ -129,6 +135,13 @@ pub fn request_external_job_tx(
                 old["kind"] == "external_job"
                     && old["channel_id"] == channel
                     && old["job"] == wait["job"]
+                    // A deadline ends one observation window. Once delivery
+                    // is claimed, this live channel can open the next window
+                    // for the same job. Replaying the old key still returns
+                    // the earlier receipt.
+                    && !(passive_observer
+                        && old["external_job_outcome"]["state"] == "deadline"
+                        && matches!(old["status"].as_str(), Some("resuming" | "resumed")))
             }) {
                 return refuse("external_job_wait_already_requested");
             }
@@ -289,8 +302,8 @@ mod tests {
         db
     }
 
-    fn request(db: &Transaction<'_>, path: &str, run: &str, key: &str) -> CoreResult<Value> {
-        let worker = Identity {
+    fn worker(read_only: bool) -> Identity {
+        Identity {
             task: "t".into(),
             attempt: "attempt".into(),
             principal: "thread".into(),
@@ -298,11 +311,14 @@ mod tests {
             role: "worker".into(),
             profile: Some("worker-backend-dev".into()),
             stage: Some("execution".into()),
-            read_only: false,
+            read_only,
             assignment: Some("a".into()),
             session: Some("session".into()),
-        };
-        request_external_job_tx(db, &worker, "channel", "session", path, run, key, 5)
+        }
+    }
+
+    fn request(db: &Transaction<'_>, path: &str, run: &str, key: &str) -> CoreResult<Value> {
+        request_external_job_tx(db, &worker(true), "channel", "session", path, run, key, 5)
     }
 
     #[test]
@@ -415,6 +431,34 @@ mod tests {
             .unwrap()
             .is_none());
         let id = delivery["wait"]["delivery_id"].as_str().unwrap();
+        let writer = request_external_job_tx(
+            &db,
+            &worker(false),
+            "channel",
+            "session",
+            "ci/status.jsonl",
+            "run-41",
+            "writer-window",
+            5,
+        );
+        assert_eq!(
+            writer.unwrap_err().code(),
+            "external_job_wait_already_requested"
+        );
+        let next = request(&db, "ci/status.jsonl", "run-41", "next-window").unwrap();
+        assert_eq!(next["state"], "waiting");
+        assert_eq!(next["job"], original["job"]);
+        assert_ne!(next["wait_id"], original["wait_id"]);
+        assert_eq!(
+            request(&db, "ci/status.jsonl", "run-41", "key").unwrap()["state"],
+            "deadline"
+        );
+        assert_eq!(
+            request(&db, "ci/status.jsonl", "run-41", "duplicate")
+                .unwrap_err()
+                .code(),
+            "external_job_wait_already_requested"
+        );
         assert!(super::super::finish_tx(&db, "t", wait_id, id, None).unwrap());
         assert!(!super::super::finish_tx(&db, "t", wait_id, id, None).unwrap());
     }

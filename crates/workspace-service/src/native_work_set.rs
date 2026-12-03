@@ -10,10 +10,7 @@
 //! with an unchanged digest, and no later write of that assignment outside the set,
 //! verifies the pass as `revision_binding: {kind: "work_set"}`. Files outside the
 //! set (another task's concurrent work) may differ; that is the binding's limit.
-use cortex_core::{
-    lifecycle::worker_checks, scheduler::policy, CoreError,
-    CoreResult, Store,
-};
+use cortex_core::{lifecycle::worker_checks, scheduler::policy, CoreError, CoreResult, Store};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -128,8 +125,21 @@ pub(crate) fn state(root: &Path, path: &str, budget: &mut u64) -> Option<String>
         hasher.update(&buffer[..n]);
     }
     let unchanged = |observed: &std::fs::Metadata| {
-        (observed.dev(), observed.ino(), observed.mode(), observed.len(), observed.ctime(), observed.ctime_nsec())
-            == (meta.dev(), meta.ino(), meta.mode(), meta.len(), meta.ctime(), meta.ctime_nsec())
+        (
+            observed.dev(),
+            observed.ino(),
+            observed.mode(),
+            observed.len(),
+            observed.ctime(),
+            observed.ctime_nsec(),
+        ) == (
+            meta.dev(),
+            meta.ino(),
+            meta.mode(),
+            meta.len(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
     };
     if read > *budget
         || !unchanged(&reader.get_ref().metadata().ok()?)
@@ -176,6 +186,11 @@ pub(crate) fn digest(root: &Path, work_set: &[String]) -> Option<String> {
         let state = state(root, &path, &mut budget)?;
         states.insert(path, state);
     }
+    Some(digest_states(work_set, &states))
+}
+
+/// Use the same byte representation for already-recorded path fingerprints.
+pub(crate) fn digest_states(work_set: &[String], states: &BTreeMap<String, String>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"cortex-work-set-v1\n");
     for entry in work_set {
@@ -183,13 +198,13 @@ pub(crate) fn digest(root: &Path, work_set: &[String]) -> Option<String> {
         hasher.update(b"\n");
     }
     hasher.update(b"\0");
-    for (path, state) in &states {
+    for (path, state) in states {
         hasher.update(path.as_bytes());
         hasher.update(b"\0");
         hasher.update(state.as_bytes());
         hasher.update(b"\n");
     }
-    Some(format!("{:x}", hasher.finalize()))
+    format!("{:x}", hasher.finalize())
 }
 pub(crate) async fn observe(root: PathBuf, work_set: Vec<String>) -> Option<String> {
     tokio::task::spawn_blocking(move || digest(&root, &work_set))
@@ -222,15 +237,24 @@ pub(crate) fn binding_at_submission(
         return Ok(None);
     }
     let root = match record.get("checkout") {
-        Some(binding) if crate::native_project::retained_checkout_matches(store, task, binding)? => {
-            let Some(root) = binding["root"].as_str() else { return Ok(None); };
+        Some(binding)
+            if crate::native_project::retained_checkout_matches(store, task, binding)? =>
+        {
+            let Some(root) = binding["root"].as_str() else {
+                return Ok(None);
+            };
             PathBuf::from(root)
         }
         Some(_) => return Ok(None),
         None => {
             let root = store.key().checkout_root();
-            if store.read(|db| Ok(crate::native_project::task_root(db, task)? != root
-                || cortex_core::workspace::worktrees::assignments::root_on(db, task, assignment)?.is_some()))? {
+            if store.read(|db| {
+                Ok(crate::native_project::task_root(db, task)? != root
+                    || cortex_core::workspace::worktrees::assignments::root_on(
+                        db, task, assignment,
+                    )?
+                    .is_some())
+            })? {
                 return Ok(None);
             }
             root.to_path_buf()

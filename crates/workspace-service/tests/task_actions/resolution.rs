@@ -169,7 +169,10 @@ async fn file_resolution_matches_real_git() {
             assert_eq!(reply["code"], "git_failed");
             let message = reply["message"].as_str().unwrap();
             assert!(message.starts_with("Git refused this operation. Inspect the checkout in Git; no automatic retry was made."), "{message}");
-            assert!(message.contains("(git ls-files: fatal: not a git repository"), "{message}");
+            assert!(
+                message.contains("(git ls-files: fatal: not a git repository"),
+                "{message}"
+            );
             assert_eq!(case["expected"]["code"], "git_failed");
         } else {
             assert_eq!(reply, case["expected"], "{} reply", case["name"]);

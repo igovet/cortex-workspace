@@ -223,6 +223,17 @@ impl Input {
         self.button(false)
     }
 
+    pub fn right_click_at(&self, x: f64, y: f64) -> Res<()> {
+        self.move_to(x, y)?;
+        sleep_ms(100);
+        if self.backend == "x11" {
+            return Self::xdotool(&["click", "3"]);
+        }
+        self.notify("NotifyPointerButton", Arg::IntBool(0x111, true))?;
+        sleep_ms(60);
+        self.notify("NotifyPointerButton", Arg::IntBool(0x111, false))
+    }
+
     pub fn key(&self, name: &str) -> Res<()> {
         if self.backend == "x11" {
             return Self::xdotool(&["key", "--clearmodifiers", name]);
@@ -437,28 +448,27 @@ impl Input {
     /// parents), and only if no other showing button anywhere has that name, so a stale match elsewhere never counts.
     pub fn find_in(&self, region: &str, name: &str) -> Res<Option<Node>> {
         let nodes = self.nodes()?;
-        let Some(area) = nodes
-            .iter()
-            .find(|n| n.name == region && n.w > 0 && n.h > 0)
-        else {
-            return Ok(None);
-        };
         let buttons: Vec<&Node> = nodes
             .iter()
             .filter(|n| {
                 n.name == name && DEFAULT_ROLES.contains(&n.role.as_str()) && n.w > 0 && n.h > 0
             })
             .collect();
-        let inside = |n: &Node| {
-            n.x >= area.x
-                && n.y >= area.y
-                && n.x + n.w <= area.x + area.w
-                && n.y + n.h <= area.y + area.h
+        let [only] = buttons.as_slice() else {
+            return Ok(None);
         };
-        Ok(match buttons.as_slice() {
-            [only] if inside(only) => Some((*only).clone()),
-            _ => None,
-        })
+        // A tab can share its label with the region it opens. Match the panel
+        // by containment so a same-name tab cannot shadow it.
+        let mut containers = nodes.iter().filter(|area| {
+            area.name == region
+                && area.w > 0
+                && area.h > 0
+                && only.x >= area.x
+                && only.y >= area.y
+                && only.x + only.w <= area.x + area.w
+                && only.y + only.h <= area.y + area.h
+        });
+        Ok((containers.next().is_some() && containers.next().is_none()).then(|| (*only).clone()))
     }
 
     pub fn has_in(&self, region: &str, name: &str) -> Res<bool> {

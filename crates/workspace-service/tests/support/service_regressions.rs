@@ -243,10 +243,14 @@ pub(super) async fn planning_no_progress() {
     let store = f.store();
 
     // Observe the old failure immediately if a third prompt was dispatched.
-    until("one runtime question or a redundant third dispatch", || async {
-        (state(&store, &execution).0 == "WAITING_USER" || engine_prompts(&f).len() >= 3)
-            .then_some(())
-    }).await;
+    until(
+        "one runtime question or a redundant third dispatch",
+        || async {
+            (state(&store, &execution).0 == "WAITING_USER" || engine_prompts(&f).len() >= 3)
+                .then_some(())
+        },
+    )
+    .await;
     let prompts = engine_prompts(&f);
     assert_eq!(
         (state(&store, &execution).0.as_str(), prompts.len()),
@@ -254,31 +258,47 @@ pub(super) async fn planning_no_progress() {
         "distinct fake ACP prompts, not conversation replay"
     );
     let questions = open_questions(&service, &project, &execution, 1).await;
-    assert!(questions[0]["prompt"].as_str().unwrap().contains("still incomplete"));
+    assert!(questions[0]["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("still incomplete"));
     let requested = events(&store, &execution, "USER_QUESTION_REQUESTED");
     assert_eq!(requested.len(), 1);
-    assert_eq!(requested[0]["option_ids"], json!(["retry_now", "other_approach", "retry_later"]));
+    assert_eq!(
+        requested[0]["option_ids"],
+        json!(["retry_now", "other_approach", "retry_later"])
+    );
     assert_eq!(events(&store, &execution, "PLAN_ACCEPTED").len(), 0);
     assert_eq!(events(&store, &execution, "NATIVE_TURN_SETTLED").len(), 2);
     assert!(events(&store, &execution, "NATIVE_DRIVER_STOPPED").is_empty());
 
-    let (draft,): (String,) = store.read(|db| {
-        Ok(db.query_row(
-            "SELECT task_id FROM workspace_executions WHERE execution_id=?",
-            [&execution], |row| Ok((row.get(0)?,)),
-        )?)
-    }).unwrap();
+    let (draft,): (String,) = store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT task_id FROM workspace_executions WHERE execution_id=?",
+                [&execution],
+                |row| Ok((row.get(0)?,)),
+            )?)
+        })
+        .unwrap();
     let history = || async {
         // A new connection on each read exercises client reconnect independently
         // of a new dispatch to the engine.
-        let mut stream = workspace_service::connect(service.socket_path()).await.unwrap();
-        workspace_service::write_frame(&mut stream, &json!({
-            "jsonrpc":"2.0","id":1,"method":"native.query","params":{
-                "protocol":{"major":2,"mapping":2},"requestId":"planning-history",
-                "projectId":project,"operation":"history.page",
-                "payload":{"target":draft,"cursor":null,"limit":100}
-            }
-        })).await.unwrap();
+        let mut stream = workspace_service::connect(service.socket_path())
+            .await
+            .unwrap();
+        workspace_service::write_frame(
+            &mut stream,
+            &json!({
+                "jsonrpc":"2.0","id":1,"method":"native.query","params":{
+                    "protocol":{"major":2,"mapping":2},"requestId":"planning-history",
+                    "projectId":project,"operation":"history.page",
+                    "payload":{"target":draft,"cursor":null,"limit":100}
+                }
+            }),
+        )
+        .await
+        .unwrap();
         let reply = workspace_service::read_frame(&mut stream).await.unwrap();
         assert!(reply.get("error").is_none(), "{reply}");
         let page = reply["result"]["data"]["value"].clone();
@@ -286,15 +306,29 @@ pub(super) async fn planning_no_progress() {
         page
     };
     let before = history().await;
-    let text = before["items"].as_array().unwrap().iter()
-        .filter_map(|row| row["text"].as_str()).collect::<Vec<_>>();
-    for message in ["No fixture measurement is available.", "The fixture evidence is still missing."] {
-        assert_eq!(text.iter().filter(|row| row.contains(message)).count(), 1, "{text:?}");
+    let text = before["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["text"].as_str())
+        .collect::<Vec<_>>();
+    for message in [
+        "No fixture measurement is available.",
+        "The fixture evidence is still missing.",
+    ] {
+        assert_eq!(
+            text.iter().filter(|row| row.contains(message)).count(),
+            1,
+            "{text:?}"
+        );
     }
     tokio::time::sleep(Duration::from_millis(650)).await;
     assert_eq!(history().await, before);
     assert_eq!(engine_prompts(&f).len(), 2);
-    assert_eq!(events(&store, &execution, "USER_QUESTION_REQUESTED").len(), 1);
+    assert_eq!(
+        events(&store, &execution, "USER_QUESTION_REQUESTED").len(),
+        1
+    );
     assert!(events(&store, &execution, "ANSWER_SUBMITTED").is_empty());
 
     // A real service restart must not turn this durable decision into recovery
@@ -302,13 +336,18 @@ pub(super) async fn planning_no_progress() {
     service.stop().await.unwrap();
     runner.await.unwrap().unwrap();
     drop(service);
-    let service = Service::bind_native(f.config(), Arc::new(Routes)).await.unwrap();
+    let service = Service::bind_native(f.config(), Arc::new(Routes))
+        .await
+        .unwrap();
     service.activate(&project).await.unwrap();
     let runner = tokio::spawn(service.clone().serve());
     let restored = open_questions(&service, &project, &execution, 1).await;
     assert_eq!(restored[0]["questionId"], questions[0]["questionId"]);
     assert_eq!(engine_prompts(&f).len(), 2);
-    assert_eq!(events(&store, &execution, "USER_QUESTION_REQUESTED").len(), 1);
+    assert_eq!(
+        events(&store, &execution, "USER_QUESTION_REQUESTED").len(),
+        1
+    );
 
     answer(
         &service,
@@ -339,7 +378,9 @@ pub(super) async fn planning_correction() {
     assert!(events(&store, &execution, "USER_QUESTION_REQUESTED").is_empty());
     service.stop().await.unwrap();
     runner.await.unwrap().unwrap();
-    println!("planning correction: second prompt published one valid answer, without an owner question");
+    println!(
+        "planning correction: second prompt published one valid answer, without an owner question"
+    );
 }
 
 pub(super) async fn verification() {
@@ -426,7 +467,10 @@ pub(super) async fn batch() {
             .await,
         ],
     ];
-    answer(&service, &project, &execution, &open, None, &ANSWERS, &files).await;
+    answer(
+        &service, &project, &execution, &open, None, &ANSWERS, &files,
+    )
+    .await;
     completed(&store, &execution).await;
     let settled = decisions(&service, &project, &execution).await;
     assert_question_batch(&settled);
@@ -615,7 +659,10 @@ pub(super) async fn peer() {
                 let recovered = body.contains(NEW_EVIDENCE)
                     || (scenario == CORRECTION && body.contains("Do not repeat its prose."));
                 if matches!(scenario.as_str(), NO_PROGRESS | CORRECTION) && !recovered {
-                    let count = std::fs::read_to_string("prompt-log.jsonl").unwrap().lines().count();
+                    let count = std::fs::read_to_string("prompt-log.jsonl")
+                        .unwrap()
+                        .lines()
+                        .count();
                     let text = match count {
                         1 => "No fixture measurement is available.",
                         2 => "The fixture evidence is still missing.",
@@ -628,9 +675,14 @@ pub(super) async fn peer() {
                             }
                         }
                     })).await.unwrap();
-                    wire::write_frame(&mut output, &json!({
-                        "jsonrpc":"2.0","id":frame["id"],"result":{"stopReason":"end_turn"}
-                    })).await.unwrap();
+                    wire::write_frame(
+                        &mut output,
+                        &json!({
+                            "jsonrpc":"2.0","id":frame["id"],"result":{"stopReason":"end_turn"}
+                        }),
+                    )
+                    .await
+                    .unwrap();
                     continue;
                 }
                 let call = if matches!(scenario.as_str(), NO_PROGRESS | CORRECTION) {

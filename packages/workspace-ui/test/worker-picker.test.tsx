@@ -33,37 +33,21 @@ it("clips a long brief to one clean line and keeps the whole text behind Full br
   expect(briefLine("  two\n\nlines  ")).toBe("two lines");
 });
 
-it("lists workers in a sheet, not a native select, with no raw brief outside the expand", async () => {
+it("opens the selected worker in the dock and returns keyboard focus to its directory row", async () => {
   await mount();
-  expect(document.querySelector(".ws-worker-picker select")).toBeNull();
-  const trigger = document.querySelector<HTMLButtonElement>(".ws-worker-picker-btn")!;
-  expect(trigger.getAttribute("aria-haspopup")).toBe("dialog");
-  const pop = document.querySelector<HTMLElement>(".ws-worker-pop")!;
-  expect(pop.getAttribute("aria-label")).toBe("Choose a worker");
-  const lines = [...pop.querySelectorAll(".wp-line")].map(e => e.textContent ?? "");
-  expect(lines.length).toBeGreaterThan(0);
-  expect(lines.every(l => l.length <= 80)).toBe(true);
-  // The full brief is only in the collapsed details element of the long worker.
-  expect(pop.querySelectorAll("details.wp-brief")).toHaveLength(1);
-  expect(pop.querySelector("details.wp-brief")!.hasAttribute("open")).toBe(false);
-  expect(pop.querySelector(".wp-close, [aria-label='Close workers']")).not.toBeNull();
-});
-
-it("brings the current worker's row into view when the sheet opens", async () => {
-  await mount();
-  const pop = document.querySelector<HTMLElement>(".ws-worker-pop")!;
-  const current = pop.querySelector<HTMLElement>("[aria-current]")!;
-  expect(current.getAttribute("data-worker")).toBe("w");
-  let scrolled = 0;
-  current.scrollIntoView = () => { scrolled++; };
-  const ev = new Event("toggle"); Object.assign(ev, { newState: "open" });
-  pop.dispatchEvent(ev);
-  expect(scrolled).toBe(1);
-});
-
-it("opens a worker's activity from its row", async () => {
-  await mount();
-  document.querySelector<HTMLButtonElement>('.ws-worker-pop [data-worker="v"]')!.click();
-  await settle();
+  expect(document.querySelector(".livepane .d-title")?.textContent).toContain("Frontend dev");
+  expect(document.querySelector(".work-dock [popover].ws-worker-pop")).toBeNull();
+  document.querySelector<HTMLButtonElement>(".dock-worker-back")!.click(); await settle();
+  const list = document.querySelector(".work-dock .dock-worker-directory")!;
+  expect(list.querySelector(".wlist")?.contains(document.activeElement)).toBe(true);
+  expect(document.activeElement?.getAttribute("data-worker")).toBe("w");
+  list.querySelector<HTMLAnchorElement>('[data-worker="v"]')!.click(); await settle();
   expect(location.pathname).toContain("/workers/v");
+  expect(document.activeElement).toBe(document.querySelector(".dock-worker-back"));
+  document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await settle();
+  expect(document.activeElement?.getAttribute("data-worker")).toBe("v");
+  document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await settle();
+  expect(document.activeElement).toBe(document.querySelector(".work-dock-roster-open"));
 });

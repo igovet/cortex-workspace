@@ -7,20 +7,43 @@ const at = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 const html = readFileSync(at("../index.html"), "utf8");
 const boot = readFileSync(at("../public/boot.css"), "utf8");
 const tokens = readFileSync(at("../../../packages/workspace-ui/src/mockup-styles.css"), "utf8");
+const native = readFileSync(at("../src-tauri/src/desktop.rs"), "utf8");
 const sha = (path: string) => createHash("sha256").update(readFileSync(at(path))).digest("hex");
 
-it("paints the real logo on the theme surface before any script runs", () => {
-  expect(html).toMatch(/<div id="boot"><img src="\/cortex-256\.png" alt="" width="96" height="96"/);
-  expect(html.indexOf('id="boot"')).toBeLessThan(html.indexOf('id="root"'));
-  // A stylesheet link in the head blocks the first paint, so the boot surface is drawn before the logo.
-  expect(html.indexOf('<link rel="stylesheet" href="/boot.css">')).toBeGreaterThan(-1);
-  expect(html.indexOf('href="/boot.css"')).toBeLessThan(html.indexOf("</head>"));
+it.each(["desktop", "android"])("paints the real logo and the selected theme before %s loads", platform => {
+  const entry = readFileSync(at(`../../cortex-workspace-${platform}/index.html`), "utf8");
+  expect(entry).toMatch(/<div id="boot"><img src="\/cortex-256\.png" alt="" width="72" height="72"[^>]*><span>Cortex Workspace<\/span>/);
+  expect(entry.indexOf('id="boot"')).toBeLessThan(entry.indexOf('id="root"'));
+  const theme = entry.indexOf('<script src="/theme-boot.js"></script>');
+  const stylesheet = entry.indexOf('<link rel="stylesheet" href="/boot.css">');
+  expect(theme).toBeGreaterThan(-1);
+  expect(stylesheet).toBeGreaterThan(theme);
+  expect(stylesheet).toBeLessThan(entry.indexOf("</head>"));
   expect(sha("../public/cortex-256.png")).toBe(sha("../../../packaging/icons/cortex-256.png"));
-  // The page cannot read the stylesheet before it loads, so the two surfaces are written out and must stay the tokens' values.
-  const canvas = [...tokens.matchAll(/--bg-canvas: (#[0-9a-f]+)/g)].map(m => m[1]);
-  expect(canvas.length).toBe(2);
-  expect(boot).toContain(`html,body{margin:0;background:${canvas[0]}}`);
-  expect(boot).toContain(`html[data-theme="light"] body{background:${canvas[1].replace("#ffffff", "#fff")}}`);
+  for (const [mode, selector] of [
+    ["dark", "html,body"],
+    ["light", 'html[data-theme="light"],html[data-theme="light"] body'],
+  ]) {
+    const palette = tokens.split(`[data-theme="${mode}"] {`)[1].split("}")[0];
+    const paint = boot.split(`${selector}{`)[1].split("}")[0];
+    for (const [property, token] of [["background", "bg-canvas"], ["color", "fg"]]) {
+      const value = new RegExp(`--${token}:\\s*(#[0-9a-f]{6});`, "i").exec(palette)?.[1];
+      expect(value).toBeDefined();
+      expect(paint.split(";")).toContain(`${property}:${value}`);
+    }
+  }
+});
+
+it("uses the same canvas for the native window and the embedded startup page", () => {
+  for (const mode of ["dark", "light"]) {
+    const palette = tokens.split(`[data-theme="${mode}"] {`)[1].split("}")[0];
+    const canvas = /--bg-canvas:\s*#([0-9a-f]{6});/i.exec(palette)?.[1];
+    expect(canvas).toBeDefined();
+    const setup = new RegExp(`SURFACE_${mode.toUpperCase()}: Color = Color\\(([^)]+)\\);`).exec(native)?.[1];
+    expect(setup?.split(", ").map(Number)).toEqual([
+      ...canvas!.match(/../g)!.map(channel => parseInt(channel, 16)), 255,
+    ]);
+  }
 });
 
 it("has no inline style element, so the code editor and terminal keep their styles", () => {

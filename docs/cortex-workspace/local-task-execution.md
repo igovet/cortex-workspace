@@ -7,7 +7,7 @@ See the [protocol](protocol.md#local-desktop-slice-built) for the current local 
 For update, native/API-key connection, voice-settings and command-control behavior,
 see [desktop maintenance and controls](maintenance-and-controls.md).
 
-The pinned Workers panel shows each plan revision and its completion count once. Each step shows its status and role above the objective. Long objectives open in place with **Show full objective**.
+The pinned Workers panel shows each plan revision and its completion count once. Each step shows its status and role above the objective. Selecting a step in Work details or the conversation opens its full objective in a dialog. Closing it returns focus to the selected step.
 
 ## Registered linked Git worktrees
 
@@ -27,6 +27,10 @@ a touch screen, swipe from left to right to open it. A right-to-left swipe in
 the open drawer, a tap outside it, or **Close menu** dismisses it. Android
 Back also closes an open drawer before leaving the page.
 
+When the right panel button is available, swipe from right to left across the
+page to open Work details or the inspector. Swipe right inside that panel to
+close it. The two panel buttons in the top bar use mirrored icons.
+
 A table or other horizontal scroller that can still scroll in the gesture's
 direction takes priority for that whole swipe. A swipe started on a surface
 that handles its own horizontal touch movement, such as the sprint graph,
@@ -34,6 +38,10 @@ stays with that surface. Vertical scrolling, editors, active text selections
 and the system back-gesture edges keep their native behavior. Close any
 blocking dialog first. Opening the drawer does not change the sidebar
 preference for wide desktop windows.
+
+Closing a sidebar removes its rendered contents. Reopening navigation refreshes the project list and read marks. Opening Work details refreshes the selected task. Side chat reads its history on opening and polls running replies while visible. A closed panel keeps its saved width.
+
+Workspace keeps the current chat and up to two recently visited panes ready for quick switching. After five minutes of inactivity, a periodic check releases eligible panes. Their tabs remain available. Returning to a released chat loads its history again. An editor or terminal with protected work can keep its pane mounted.
 
 ## Sidebar read status
 
@@ -56,15 +64,28 @@ to an older service without the feature retain the local-only behavior.
 ## Waiting for files and other work
 
 A task waiting for another task to release files shows an hourglass in its
-status surfaces, including the sidebar and task header. The notice identifies
-the holder when available. It clears when the wait ends; the task can then show
-its current work again. A worker waiting for an owner decision, provider
-capacity or an external service is labelled separately from a sibling still
-working. An open wait does not mean every parallel branch has stopped.
-Work details lists each recorded waiting branch, its plan revision and assignment,
-reason, next actor, resume condition and any recorded recheck time. Automatic and dependency waits do not
-occupy the conversation header; questions and other actions needing the owner
-remain in the conversation.
+status surfaces, including the sidebar and task header. Its wait appears at the
+bottom of the conversation timeline, without a top banner. It says the holder
+task is working on the same files and that this task will continue automatically
+when they are available. The holder title links to its task; if it is unavailable,
+the status says **Another task**. The first path is visible immediately. When
+there are more paths, the remaining count expands to show them. An exact file
+confirmed in the waiting task's checkout opens in Code and offers the standard
+file actions. A wait covering the entire project names the project folder
+and shows its path. A write scope, glob or unconfirmed path is shown as text. The
+status clears when the wait ends. Owner code-edit waits remain a plain bottom status. Other resource waits
+are projected there, while **Waiting for you** is reserved for an open owner
+decision, which takes priority over background wait text. An open wait does not
+mean every parallel branch has stopped.
+Work details shows assigned workers and their current status. Questions and other
+owner actions remain in the conversation.
+
+## Command outcome no longer observable
+
+When Cortex cannot observe a command after a restart, the Automatic task shows
+**Needs you** with the recorded reason. **Close as is…** asks for confirmation;
+closing preserves the unknown command outcome and records the task as not
+verified. A command that can still be observed remains a runtime wait.
 
 ## Waiting for memory
 
@@ -80,8 +101,9 @@ for the defaults and machine settings.
 ## Conversation loading and order
 
 On desktop and phone, opening a started task shows a skeleton until a bounded
-window of the newest history and its decision set are ready. The conversation
-opens at the bottom. Scroll up to load older history without losing your place.
+window of the newest history and its decision set are ready. Worker and result
+facts load separately; their controls wait for that read without delaying the
+confirmed conversation. The conversation opens at the bottom. Scroll up to load older history without losing your place.
 If the first window cuts through the only reply, Workspace reads farther back
 within the opening budget. If the reply still doesn't fit, it points to earlier
 history rather than showing the reply with its beginning missing.
@@ -920,10 +942,12 @@ A COMPLETED native result is presented with the same review actions as Python's
 `result_projection`: `reviewActions` and `acceptanceAvailable` come from the
 report, review and runtime-verification evidence, and the result identity
 (`sourceVersion`, digest) is the one Accept and owner check reruns validate. Native
-verification records the native verifier's digest of the project folder, so the
-evidence is bound in that domain, never in the Python `capture_revision` domain.
+verification records a native observation of the project folder for drift checks.
+An ordinary command's live-checkout exit does not identify its source inputs.
+[Offline container verification](../project/shared-verification.md) can retain an
+exact source digest backed by a read-only mount.
 Runtime verification and independent review decide acceptance: once the runtime's
-own verification of the current version passed on the unchanged folder, a
+own verification of the current version passed and the folder still matches the recorded observation, a
 worker's or reviewer's self-reported check that is only `unverified` (for example
 `revision_mismatch`, run before the last edit, or `trivial_command`) or `not_run`
 is shown on the result card as a note ("The runtime's own verification of this
@@ -1008,7 +1032,10 @@ reads, searches, Git and engine tools) from the same retained display rows and
 `Workspace step` selection the task timeline uses
 (`cortex_core::projections::tool_step`), bound to the worker by its attempt; its
 Cortex commands and writes are not repeated as steps unless refused. Rows carry
-their recorded time and are ordered by it. A worker read returns the newest 200
+their recorded time and are ordered by it. The Conversation records a worker at
+its first prompt dispatch and a runtime verification run at its first command
+start. Worker checks link to command output only when the runtime verified the
+receipt for that exact attempt. A worker read returns the newest 200
 rows; a cut sets `activityPartial` and an `activityCursor` (`na1.<time>.<sequence>`,
 or `na2…` when the worker's queued messages continue separately), and a read of
 that worker with the cursor returns the next older rows (and older queued
@@ -1036,6 +1063,8 @@ role recorded for its assignment) and reads "Asked by <Role name>" (`code-review
 reads "Asked by Code reviewer"). The result and
 review entries come from the task's results, and the coordinator's own tool calls
 that start, wait for or stop a worker stay coordinator rows.
+A recorded edit opens inline. Its display can read a historical patch in pages of up to 100 lines and 24 KiB from the private write receipt. A truncated older receipt can still identify exact ordered replacements through the SHA-256 digest of the successful edit arguments. These replacements preserve their order and have no inferred file line numbers. Large text writes retain up to 2 MiB of changed lines for display. A bounded line or patch is marked partial. A separate action reads the current checkout’s Git changes.
+
 A command run through the broker (`command_run` or the approved `outside_command` route) is
 linked to its retained output without putting the output in history. The broker records, in the
 Workspace-only display history, a small start and settlement marker holding status, identity and a
@@ -1243,9 +1272,9 @@ confirmed** otherwise. The worker card, the worker page and the inspector's
 Selected worker section show only the worker's own route. The inspector's
 Route and access section labels the task's route **Coordinator model**.
 
-Task and project freshness uses recorded task/question/history timestamps, never the time a poll completed. Task freshness uses that task rather than an unrelated project refresh. Elapsed durations use one whole-second formatter: seconds, minutes plus seconds, then hours/minutes/seconds. An unreported time is omitted.
+Task and project freshness uses recorded task/question/history timestamps, never the time a poll completed. A coordinator message uses the time on its first stored chunk, including when its beginning arrives with an older history page. Task freshness uses that task rather than an unrelated project refresh. Elapsed durations use one whole-second formatter: seconds, minutes plus seconds, then hours/minutes/seconds. An unreported time is omitted.
 
-A worker can ask while the runtime remains EXECUTING for other workers. Its actionable pending question still appears in the task conversation, Inbox and sidebar; it does not imply that the entire runtime is paused. Questions asked together are answered in one form and sent by its one Send answers action as one batch answer, bound to the question versions on view; nothing waits in the app between questions. A batch that gained, lost or closed a question since is refused as a whole, and the form keeps every answer the owner gave with the reason. The answer form has no model or effort control, because the answer continues the existing session. The native window can notify outside the open task/sprint; see [notification behavior](maintenance-and-controls.md). All work lists sprint planning with an Open planning link before it has materialized tasks, rather than implying there is no work.
+A worker can ask while the runtime remains EXECUTING for other workers. Its actionable pending question still appears in the task conversation, Inbox and sidebar; it does not imply that the entire runtime is paused. Each question can carry a separate Markdown description below its heading, with the evidence and file links needed before answering. Questions asked together are answered in one form and sent by its one Send answers action as one batch answer, bound to the question versions on view; nothing waits in the app between questions. A batch that gained, lost or closed a question since is refused as a whole, and the form keeps every answer the owner gave with the reason. The answer form has no model or effort control, because the answer continues the existing session. The native window can notify outside the open task/sprint; see [notification behavior](maintenance-and-controls.md). All work lists sprint planning with an Open planning link before it has materialized tasks, rather than implying there is no work.
 
 Weekly Claude/Codex usage comes from the runtime quota reader used by route selection. Packaged Claude discovery can use the verified SDK CLI when no global `claude` is on PATH. Claude uses named weekly windows; Codex uses the reported 10080-minute duration in either primary or secondary, never the slot name alone. Missing Codex duration stays unknown. Multiple scopes/connections use the highest reported percentage, not their sum or the last entry. Unknown usage/observation time remains unknown; OpenCode and five-hour windows are omitted. These source and fixture checks do not qualify live account availability.
 
@@ -1283,11 +1312,18 @@ A sprint saved with the former `automatic` value (the queue and acceptance behav
 | Runtime | A route, quota or sign-in blocker, a conflict being resolved, a sprint task that could not be read, a session of a task that is still being stopped, a verified result in a folder without Git (it reaches Done by itself, like already landed work), or a held task with a command whose outcome is not yet confirmed (the hold reads "Waiting for an unconfirmed command of this task to settle"; the runtime settles such command receipts by itself once nothing can still run them, and the hold is decided again then; there is no time limit and the owner is not asked) | The service rechecks on every pass and continues by itself. The conversation shows one quiet line and asks nothing. |
 | Owner | [Owner decisions](#owner-decisions) | The task's conversation pins a decision card above the message box as soon as the hold arrives, even before the result details load. It states the reason, lists in plain words what Cortex asks you to allow, and offers the primary action that grants it, then the separate **Close as is…** with its own confirmation. The task header's **See what is needed** brings the card into view. |
 
+If a paused task later reaches a result while a command receipt is still
+unconfirmed, Automatic drops the old Resume decision. It keeps waiting while
+the command can still be observed. If recovery identifies the exact command
+but has no process or producer that can confirm it, the owner can select
+**Close as is…**. Cortex records the outcome as unknown and closes the result
+as unverified. It does not rerun the command.
+
 #### Owner decisions
 
 The owner acts when the repairs are used up, a restricted check was not run, an effect's outcome is
-unknown and the runtime cannot settle it (a write, an edit or a call, or a command still unsettled after
-30 minutes; see below), an acceptance the finish cannot use (saved without the revision it accepted, or
+unknown and the runtime cannot settle it (a write, an edit, a call or a command
+that recovery can no longer observe), an acceptance the finish cannot use (saved without the revision it accepted, or
 made by hand), you paused or stopped the task, a process of the task did not confirm that it stopped and
 Cortex cannot yet confirm it by itself (only **Close as is…**; Cortex keeps checking and the hold lifts by
 itself once it confirms; see unconfirmed task state above), a prerequisite was cancelled, a different
@@ -1311,8 +1347,8 @@ For **Allow Automatic to finish…**, the named branch must be checked out in th
 
 **Unknown effects on a held task.** Before any hold is saved, the service checks the task's dispatched
 actions whose outcome is still unknown (the same receipts that refuse an agent repair, more attempts and
-an automatic close), for every hold code. While only commands are unsettled, the runtime acts next, as
-above. Otherwise the hold states in plain words that an action never confirmed whether it finished and
+an automatic close), for every hold code. If any command is still awaiting
+runtime evidence, the runtime acts next. Otherwise the hold states in plain words that an action never confirmed whether it finished and
 that Cortex cannot find out by itself, and it offers only actions the service accepts in that state: **I
 checked it, continue**, **Resume**, **Try again**, **Review and confirm integration…**, **Open the
 conflict** and **Open sprint settings**, when the hold had them, and always **Close as is…**. **Let the
@@ -1333,7 +1369,18 @@ The sidebar keeps the task title visible during recovery. A short status appears
 
 The current result card replaces the final coordinator reply in the conversation, including when the coordinator phrased the result differently. The recorded reply remains available when the card is held.
 
+For planned work the card shows the original request verbatim and lists available
+plan criteria under **Tracked criteria**, alongside remaining checks and limitations.
+**Reported done** identifies a reported outcome with evidence. **Closed as is by
+owner, unfinished** requires the recorded finish decision for that result and an
+outcome explicitly left unfinished. Other criteria remain open or unassessed. The card states that coverage
+of any untracked part of the original request is unassessed there. If some
+historical criteria could not be included, it says so. Accepted-result and
+automated-check counts remain separate; the full result summary stays visible.
+
 **Close as is** lets you end a blocked review in the task itself. The confirmation shows reported outstanding checks. Closing preserves the result and pending files in the shared folder, marks unaccepted work **Not verified**, and creates no commit. The scheduler rechecks the saved pause and can start the next ready member. A policy-restricted check cannot be launched from the result card. An unrequested paid qualification recorded only as a skipped report observation stays visible after current runtime verification. It does not add an obligation to the verification plan or count as a successful check.
+
+A coordinator can also offer **Close task as is** and **Continue working** in a question. Choosing the first option ends the task and records your decision with its verification limits. An ordinary question about closing a file or tab is answered normally. For older conversations, the task menu offers **Close as is** directly.
 
 **Continuations: the no-stop policy.** Every task, in any run mode, keeps working until it finishes: the runtime never pauses a task for you because of its own failures, and there are no attempt caps. When a process stop ends a task (a driver stop, a session that fails to start, a lost worker, a failed or unobserved check after its direct repairs, a blocking or stalled review, a degenerate model turn, an interrupted service), the runtime records a continuation with its reason and evidence and resumes planning without asking you, on the next rung of the strategy ladder ([no-stop policy](../features/task-lifecycle/index.md#no-stop-policy-and-the-strategy-ladder)):
 
@@ -1500,7 +1547,7 @@ The Settings machine catalogue retains every connection-selectable route identit
 efforts for the chosen model. Unsupported or withdrawn routes are not silently
 replaced. A failed dispatch remains unknown and is not replayed automatically.
 
-A plain project folder opens and runs in place even when Git is not installed. Git-only actions such as initializing a repository still require Git. The **Separate worktree** choice is disabled with an explanation in a non-Git project. The service refuses Start for a saved worktree choice without a Git repository, without a first commit, or when Git is unavailable. It explains the problem and how to fix it or switch the saved task to **Project folder**. The socket reply carries the stable reason in `error.data.reason` (`worktree_git_required`, `worktree_head_unborn`, or `worktree_git_unavailable`). It neither initializes Git nor falls back to **Project folder**. Tasks, results, review and acceptance do not depend on Git. Code can read/save project files, while Changes explains that a Git diff is unavailable. Accepted work reaches Ready to merge; the owner can close it as-is without Git, or explicitly initialize Git before using Git integration. Closing as-is a result that already reached Ready to merge through acceptance (manual or automatic) keeps it checked, and so does a result that an earlier build marked `automaticReady` (`notVerifiedByCortex` stays false); closing any other result as-is still records the lasting Not verified warning.
+A plain project folder opens and runs in place even when Git is not installed. Git-only actions such as initializing a repository still require Git. A non-Git project uses the project folder directly. The project’s **Git** tab offers initialization. The service refuses Start for a saved worktree choice without a Git repository, without a first commit, or when Git is unavailable. It explains the problem and how to fix it or switch the saved task to **Project folder**. The socket reply carries the stable reason in `error.data.reason` (`worktree_git_required`, `worktree_head_unborn`, or `worktree_git_unavailable`). It neither initializes Git nor falls back to **Project folder**. Tasks, results, review and acceptance do not depend on Git. Code can read and save project files, and the task hides its Git Changes tab. Accepted work reaches Ready to merge; the owner can close it as-is without Git, or explicitly initialize Git before using Git integration. Closing as-is a result that already reached Ready to merge through acceptance (manual or automatic) keeps it checked, and so does a result that an earlier build marked `automaticReady` (`notVerifiedByCortex` stays false); closing any other result as-is still records the lasting Not verified warning.
 
 ### Separate worktrees
 
@@ -1513,10 +1560,25 @@ in a wide window. It stays below the composer in smaller windows. The wide
 inspector retains its earlier contents under **Machine details**. Worktree
 creation still happens on Start. **Save draft** saves the selected mode.
 
+For a task outside a sprint, **Working branch** defaults to the branch open in the
+project folder. A different available local branch opens in its own worktree.
+**New task branch** explicitly requests a new branch. **Merge into** separately
+defaults to the repository's default branch. Branches checked out in other
+folders are unavailable for a new worktree. A detached HEAD uses the project
+folder by default. Sprints and earlier services keep their checkout controls.
+
+When a draft saves the project folder with a named working branch, Start checks
+that the folder is still on that branch. If it changed, reopen the saved branch
+in Git or edit the draft and save it with the current branch. Older drafts
+without a saved working branch still follow the project folder. Start also
+refuses a chosen worktree branch that has disappeared or become occupied. The
+usual worktree cleanup controls keep an existing branch ref.
+
 **Start** creates the worktree under the machine's configured root, at
 `<root>/<repository-id>/<slug>-<12-character-suffix>`, with branch
-`cw/<slug>-<12-character-suffix>`. It starts from the project's committed HEAD,
-not its staged, unstaged or untracked files. Invalid roots and path or branch
+`cw/<slug>-<12-character-suffix>` for **New task branch**. A new task branch starts from
+the project's committed HEAD. An existing branch starts from its committed tip.
+Staged, unstaged and untracked files in the project folder stay there. Invalid roots and path or branch
 collisions refuse Start instead of using another folder. Existing saved
 branches and checkout paths remain unchanged, including legacy names and after a
 default-root change. The default root is
@@ -1603,30 +1665,38 @@ or `Jenkinsfile:12` becomes a link only when the checkout lists the exact file.
 Bare HTTP(S) links leave trailing prose punctuation and unmatched closing
 brackets outside the link, while keeping matching pairs within the URL.
 
-Double-click a word or triple-click a paragraph on a desktop text link to select it. A plain mouse click opens the link after the desktop’s configured double-click interval (400 ms in browser-only shells). Keyboard activation is immediate. Drag with the mouse to select link text, starting on the link or on nearby
-text. On touch screens, press and hold. If the engine reports a touch context
-menu without selecting the link, Workspace selects the whole label and offers
-**Copy link text**; native selection handles depend on the engine. Copy uses
-the visible text, not the link destination. A selection gesture does not open
-the link; a normal click, tap or keyboard activation does.
+Right-click a link, press Shift+F10 or the Context Menu key, or press and hold
+on a touch screen to see its actions. File links offer **Copy path**, **Open in
+Code**, the available external editor or default app, and **Show in file
+manager** where supported. Code uses the relevant checkout and line. The file
+manager selects the file when the desktop supports selection. Otherwise it opens
+the containing folder. A file outside the checkout can use the local handoff
+when the path is absolute and supported. Phone and paired-machine views use
+Code for available checkout files and allow copying the path. Explicit links
+in a Markdown file preview offer these actions from the context menu. A
+preview's relative file links use the document folder inside its checkout.
 
-On the local desktop, a Markdown video or subtitle file link opens a path popup.
-Select **Open in default app** to hand the file to the operating system, or
-**Copy path** to open it yourself. Relative paths use the task's checkout, not
-the app's working directory. If the checkout path has not arrived, the popup
-shows the relative path while it waits and updates in place when the checkout
-is confirmed. If it cannot confirm the checkout promptly, it offers **Retry**.
-A worktree task never falls back to the main project folder. The opener does
-not load the file into Code or change the task's route. Missing files, refused targets and immediate opener
-failures are shown in the popup; the task stays usable. The operating system
-chooses the app, and a successful handoff does not confirm playback. A worktree
-under an external `.cortex/worktrees` folder is not refused just because of
-its name. Paths through `.git` or marked Cortex stores are refused, including
-aliases into them. Ordinary source references still open in Code when the
-file is in the checkout.
+Double-click a word or triple-click a paragraph on a desktop text link to select
+it. A plain mouse click on drawn link text opens the link after the desktop’s
+configured double-click interval (400 ms in browser-only shells). A click on a
+link’s non-text area opens it immediately when text hit testing is available.
+Keyboard activation is immediate. Drag to select text from a link or nearby
+text. Touch selection keeps native handles when the engine supplies them.
+Copying a selection uses the visible text. Copying an address or path from the
+menu uses the destination.
 
-HTTP(S) and mail links hand off to the system on activation without replacing
-the task window. Unsupported schemes such as `file:` and executable schemes
+On the local desktop, activating a Markdown video or subtitle file link opens
+its actions. Select **Open in default app** to play it externally. Relative
+paths use the task checkout. If its path has not arrived, the popup updates
+when the checkout is confirmed and offers **Retry** if confirmation times
+out. Worktree links use their own checkout even when the main checkout is
+available. Parent-relative source paths show the original parent segments
+for copying, since symlinks can change their meaning. For a failed handoff,
+the menu keeps the path and shows the reason. The operating system chooses the
+app and a successful handoff does not confirm playback.
+
+HTTP(S) and mail links offer **Open link** and **Copy address**. Opening them
+hands off to the system and keeps the task window in place. Unsupported schemes such as `file:` and executable schemes
 remain text. See the [desktop trust boundary](security.md#local-slice-trust-boundary-built).
 
 ## Integration and conflicts
@@ -1757,6 +1827,10 @@ unique dependencies that name only keys of the whole plan, no cycles, non-empty 
 512 KiB of UTF-8 JSON for the whole plan. A refusal names the failing item
 (1-based index over the whole plan, and key) and rule so the coordinator corrects
 it in the same turn. A plan identical to the previous assembled plan is refused.
+An accepted part renews the coordinator's continuation budget when the draft reaches
+a new item count. Starting over with the same or a shorter draft, replaying a tool
+call, or receiving a refusal leaves the budget unchanged. A newly submitted complete
+plan renews the budget and starts a fresh draft history for the next version.
 Owner edits use the same content and graph validation. An edit adds one version
 to the retained history and is refused if another edit published that version first.
 The review receives the whole assembled plan. Every recorded
@@ -1969,6 +2043,15 @@ one, historical matches must not predate the write receipt. Missing/incomplete r
 deletions or links, content beyond the lookup budget and ambiguous edits remain unknown, not a positive
 assertion. Older tasks are evaluated on refresh with the evidence already retained; no rerun or data
 repair is needed.
+
+An owner-confirmed supervised command in the main checkout can also supply
+the same-branch path list. Its complete before-release observation must
+match the complete, non-overlapping worker turn and name only literal paths
+in that worker's scope. Every path must be attributed to that node in the
+current approved review and carry the verified file hash. Those hashes must
+match a stable check of the exact paths before the worker's turn ended. Automatic rechecks
+a saved content hold using this evidence and stages only those reviewed
+paths. A pause requested by the owner stays in effect.
 
 Pending recorded files offer **Commit to <branch>…**, with owner confirmation and the existing
 acceptance/evidence gates. Only those exact files are staged and committed; another staged file is
@@ -2414,7 +2497,13 @@ are read when the owner opens it. Click an available chip in a composer, edit
 form, or conversation to open the full-screen viewer. An image starts fitted
 to the viewport, without enlargement or distortion. Use the wheel or zoom
 buttons to zoom, drag or use the arrow keys to pan, and press Esc or the corner
-X to close and return to the chip. An edit stays open underneath. **Save a copy**
+X to close and return to the chip. An edit stays open underneath. Markdown uses
+the conversation's formatter, and plain UTF-8 text keeps its original line
+breaks. **Next part** continues a long file in sections of 20,000 characters.
+HTML files up to 256 KiB open as static pages with local layout, colors, inline
+styles and responsive rules. The preview omits scripts, usable links, forms and
+external resources. Recognized filename extensions also work for saved files
+with a generic content type. **Save a copy**
 is available where the client offers the system's save dialog; the owner picks
 the destination. A chip with only a name cannot be opened: worker-guidance records carry
 names, and an older recorded copy may have kept only the name. A file whose saved
@@ -2479,7 +2568,8 @@ A large pasted text is the exception: plain text of more than 4,000 characters (
 in `attachments.ts`) is not inserted into the field but attached as a plain-text file
 (`pasted-text-1.txt`, then `pasted-text-2.txt`, with the paste as the file body), through the
 same upload as any other file, so the engine receives its text as a resource. Its chip shows
-the name and size, opens a preview of the first 20,000 characters, and has a remove button.
+the name and size, opens the text preview with **Next part** for longer files,
+and has a remove button.
 When the field is empty a one-line note ("See the attached file pasted-text-1.txt.") is put in it,
 because a message needs some text; text already written is kept. A paste shorter than the
 threshold, a paste where files cannot be added, and a paste that would not fit beside the
@@ -2520,7 +2610,10 @@ stay visible with answering disabled, and runtime access reconciliation is held.
 Resume restores the saved state without interrupting or replanning; a question
 wait still requires the original answer and stays answerable after Resume. Work
 interrupted by Pause continues through the driver's own lost-worker retry or
-coordinator recovery rather than replaying the interrupted prompt. The hold survives service restart, and only
+coordinator recovery rather than replaying the interrupted prompt. If a command
+already has a recorded exit when Pause interrupts its delivery, the affected
+branch continues in the same revision with that outcome, even when the exit
+code is nonzero. Resume does not rerun the command. The hold survives service restart, and only
 an explicit owner Resume reconstructs the exact recorded session metadata. Resume
 refuses a stale display version or changed owner. Stop is urgent intent for the
 exact execution and does not require the background progress version to remain
@@ -2576,10 +2669,14 @@ No promise of reviving a lost engine or undoing an external side effect is made.
 
 ## Worker reports and older activity
 
-Open report reads only a published report referenced by a retained worker result
-in this project. Pages have a verified immutable digest, identity-bound cursor,
-4,000-character maximum and explicit partial/end labels. The view uses plain text,
-not executable HTML, and never opens private runtime paths.
+Report links in result text, evidence rows, the conversation and worker cards
+open the published report in the current project. They use its title when
+available and open a dialog at the current reading position. Closing the
+dialog returns focus to the link. Pages have a verified immutable digest,
+identity-bound cursor and a 4,000-character maximum. The dialog shows the
+complete report after all pages arrive, and shows an error when the report
+cannot be read. Markdown renders as text and known elements, with no executable
+HTML or access to private runtime paths.
 
 Older activity uses one continuation for both task events and command-control/guidance
 rows, bound to the project, task, worker and attempt. Both event positions advance
@@ -2606,8 +2703,11 @@ channel. Russian is the default; message language does not change recognition.
 The setting cannot change during recording or download and applies to the next recording. Partial recognition appears live inside that composer; stopping leaves
 a preview, never a message. Cancel discards only the recording. Insert appends the
 final transcript to the editable draft. Insert and send is a separate explicit
-action where that composer supports sending (including the answer inside a question card); new-task
-dictation never creates or starts a task.
+action where that composer offers it. Each question in a batch has its own **+**
+file picker and microphone. **Insert** appends the final words to that question’s
+draft. **Send answer** or **Send answers** becomes available once all recordings
+have been inserted or cancelled and all required answers are ready.
+New-task dictation leaves the task in draft.
 
 The service captures the default desktop source through PulseAudio's parec
 (including PipeWire's PulseAudio compatibility server), not Web Speech or a cloud

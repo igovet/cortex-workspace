@@ -15,7 +15,16 @@ const CHECKOUT_ROOTS: &str = "CREATE TABLE IF NOT EXISTS workspace_checkout_root
 /// open creates a missing one inside its install transaction, so an existing store gains it on its next
 /// open without a format change, and an older build reading a store that has it sees one more index.
 /// - `host_transcript_by_message`: one worker's narration (`{attempt}:` message identities) of a session.
-pub const READ_INDEXES: &str = "CREATE INDEX IF NOT EXISTS host_transcript_by_message ON host_transcript(session_id, kind, message_id);";
+pub const READ_INDEXES: &str = "CREATE INDEX IF NOT EXISTS host_transcript_by_message ON host_transcript(session_id, kind, message_id);
+CREATE INDEX IF NOT EXISTS trusted_channels_by_worker_attempt ON trusted_channels(task_id,attempt_id,assignment_id,role,channel_id);
+CREATE INDEX IF NOT EXISTS runtime_events_configured_channel ON runtime_events(task_id,json_extract(payload_json,'$.channel_id'),id) WHERE type='NATIVE_SESSION_CONFIGURED' AND json_valid(payload_json);";
+// Optional format-12 data for native output persisted by newer services.
+pub const LARGE_OUTPUT_BLOCKS: &str = "CREATE TABLE IF NOT EXISTS large_output_blocks (
+ output_id TEXT NOT NULL REFERENCES large_outputs(id) ON DELETE CASCADE,
+ block_index INTEGER NOT NULL CHECK(block_index >= -1),
+ digest BLOB NOT NULL CHECK(length(digest) = CASE WHEN block_index = -1 THEN 64 ELSE 32 END),
+ PRIMARY KEY(output_id, block_index)
+) WITHOUT ROWID;";
 pub fn tables(db: &Connection) -> CoreResult<BTreeSet<String>> {
     Ok(db
         .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
@@ -32,7 +41,9 @@ pub fn validate_groups(db: &Connection) -> CoreResult<()> {
     use std::os::unix::fs::MetadataExt;
     let fingerprint = db.path().filter(|p| !p.is_empty()).and_then(|path| {
         let meta = std::fs::metadata(path).ok()?;
-        let cookie = db.pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0)).ok()?;
+        let cookie = db
+            .pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0))
+            .ok()?;
         Some((path.to_owned(), meta.dev(), meta.ino(), cookie))
     });
     if let Some(known) = &fingerprint {
@@ -259,6 +270,7 @@ pub fn install(db: &Connection) -> CoreResult<()> {
         (SELECT attempt_id FROM attempt_process_registry WHERE terminated_at IS NOT NULL AND termination_reason IS NOT 'timeout_alive')))",[])?;
     legacy_requirements(db)?;
     db.execute_batch(READ_INDEXES)?;
+    db.execute_batch(LARGE_OUTPUT_BLOCKS)?;
     // Setting a pragma rewrites the database header even to the same value, which turns every
     // initializing open of an installed store into a synced write transaction: write only a change.
     let current = |name: &str| db.pragma_query_value(None, name, |r| r.get::<_, i64>(0));

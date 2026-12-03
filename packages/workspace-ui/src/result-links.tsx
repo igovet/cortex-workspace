@@ -1,13 +1,15 @@
-import { createContext, createEffect, createMemo, createSignal, onCleanup, onMount, Show, useContext, type JSX } from "solid-js";
-import { Portal } from "solid-js/web";
+import { createContext, createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount, For, Show, useContext, type JSX } from "solid-js";
+import { Dynamic, Portal } from "solid-js/web";
+import type { WorkspaceCommand } from "@cortex/workspace-domain";
 import { WsContext, type Ws } from "./ctx";
 import { keepInside, place, placeFocus, Pop } from "./kit";
 import { selectManualField, writeClipboard } from "./message-copy";
 import { suppressSelectionClick } from "./link-selection";
 import { checkoutFiles, repoOf, taskCheckout } from "./review-model";
 
-export type ResultTarget = { kind: "url"; url: string } | { kind: "file"; path: string; line?: number; column?: number };
-export const ResultScope = createContext<() => { projectId: string; taskId?: string; projectCode?: boolean }>();
+export type ResultTarget = { kind: "url"; url: string } | { kind: "file"; path: string; line?: number; column?: number } | { kind: "reveal"; path: string };
+type LinkScope = { projectId: string; taskId?: string; checkoutId?: string; projectCode?: boolean };
+export const ResultScope = createContext<() => LinkScope | undefined>();
 
 type FileReference = { path: string; line?: number; column?: number; /** Ambiguous prose: a link only if the checkout lists the exact file. */ tentative?: boolean };
 const controls = /[\u0000-\u001f\u007f]/;
@@ -18,7 +20,7 @@ export function fileReference(value: string, explicit = false): FileReference | 
   const match = /^(.+?)(?::(\d+)(?::(\d+))?|#L(\d+))?$/.exec(value);
   if (!match) return;
   const [, path, line, column, fragment] = match;
-  if (scheme.test(path) || path.startsWith("//") || path.endsWith("/") || controls.test(path) || /[\\<>]/.test(path)) return;
+  if (!path || scheme.test(path) || path.startsWith("//") || path.endsWith("/") || controls.test(path) || /[\\<>]/.test(path)) return;
   const evidence = explicit ? "sure" : proseReference(path, !!(line || fragment));
   if (!evidence) return;
   const positive = (n?: string) => n && Number.isSafeInteger(Number(n)) && Number(n) > 0 ? Number(n) : undefined;
@@ -72,14 +74,9 @@ export function bareFileReference(value: string): FileReference | undefined {
   return { path: value, tentative: true };
 }
 
-/** Ubuntu checkout paths are POSIX paths. This only classifies a target; the service still owns Code's file access. */
-function absolutePath(root: string, path: string) {
-  const parts: string[] = [];
-  for (const part of (path.startsWith("/") ? path : `${root}/${path}`).split("/")) {
-    if (part === "..") parts.pop();
-    else if (part && part !== ".") parts.push(part);
-  }
-  return "/" + parts.join("/");
+/** Strip only no-op segments. Resolving a parent lexically can change the target of a symlink. */
+function tidyPath(path: string) {
+  return (path.startsWith("/") ? "/" : "") + path.split("/").filter(part => part && part !== ".").join("/");
 }
 
 export function goToCode(ws: Ws, projectId: string, checkoutId: string, taskId?: string, file?: string, line?: number) {
@@ -90,13 +87,16 @@ export function goToCode(ws: Ws, projectId: string, checkoutId: string, taskId?:
 
 // Match the desktop opener's artifact types; these are opened as files, not read into Code.
 const mediaArtifact = /\.(?:mp4|m4v|webm|ogv|mov|mkv|avi|srt|vtt|ass|ssa)$/i;
-const ARTIFACT_CHECKOUT_WAIT_MS = 5000;
-type PathInfo = { path: string; notice?: string; artifact?: boolean; resolving?: boolean };
-function PathPopover(props: { trigger: HTMLAnchorElement; info: PathInfo; open?: () => Promise<void>; retry?: () => void; openLabel: string; close: () => void }) {
+const CHECKOUT_WAIT_MS = 5000;
+type PathInfo = { path: string; codeAvailable?: boolean; notice?: string; artifact?: boolean; resolving?: boolean; address?: boolean };
+type LinkAction = { label: string; run: () => Promise<boolean | void> };
+function PathPopover(props: { id: string; trigger: HTMLElement; info: PathInfo; actions: LinkAction[]; retry?: () => void; close: () => void; point?: { x: number; y: number } }) {
   let panel!: HTMLDivElement;
   let copyButton!: HTMLButtonElement;
   const [status, setStatus] = createSignal("");
-  const [opening, setOpening] = createSignal(false);
+  const [opening, setOpening] = createSignal<LinkAction>();
+  const openingReasonId = createUniqueId();
+  const openingReason = () => opening() ? "Waiting for the selected action to finish." : undefined;
   const [manualPath, setManualPath] = createSignal<string | null>(null);
   let manualField: HTMLTextAreaElement | undefined;
   let attempt = 0;
@@ -106,32 +106,36 @@ function PathPopover(props: { trigger: HTMLAnchorElement; info: PathInfo; open?:
     const copied = await writeClipboard(path);
     if (id !== attempt || path !== props.info.path) return;
     setManualPath(copied ? null : path);
-    setStatus(copied ? "Path copied." : "Could not copy the path. Select and copy it above.");
+    setStatus(copied ? (props.info.address ? "Address copied." : "Path copied.") : "Could not copy. Select and copy the text above.");
     if (!copied) { manualField?.focus({ preventScroll: true }); manualField?.select(); }
   };
-  const open = async () => {
-    if (!props.open || opening()) return;
-    setOpening(true);
+  const run = async (action: LinkAction) => {
+    if (opening()) return;
+    setOpening(action);
     setStatus("");
-    try { await props.open(); props.close(); }
-    catch (error) { setStatus(typeof error === "string" || error instanceof Error ? String(error) : "Could not open the file."); }
-    finally { setOpening(false); }
+    try { if (await action.run() !== false) props.close(); }
+    catch (error) { setStatus(typeof error === "string" || error instanceof Error ? String(error) : "Could not complete the action."); }
+    finally { setOpening(undefined); }
   };
   const position = () => {
-    place(panel, props.trigger, "left");
+    if (props.point) Object.assign(panel.style, { inset: "auto", left: `${props.point.x}px`, top: `${props.point.y}px` });
+    else place(panel, props.trigger, "left");
     keepInside(panel);
   };
   onMount(() => {
     const toggle = (e: Event) => { if ((e as ToggleEvent).newState === "closed") props.close(); };
-    const outside = (e: PointerEvent) => {
+    const outside = (e: Event) => {
       if (e.target instanceof Node && !panel.contains(e.target) && !props.trigger.contains(e.target)) props.close();
     };
     panel.addEventListener("toggle", toggle);
-    if (!panel.showPopover) document.addEventListener("pointerdown", outside);
+    // A native auto popover can light-dismiss on the release that opened it.
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("focusin", outside);
     window.addEventListener("resize", position);
     onCleanup(() => {
       panel.removeEventListener("toggle", toggle);
-      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("focusin", outside);
       window.removeEventListener("resize", position);
     });
     panel.showPopover?.();
@@ -139,17 +143,17 @@ function PathPopover(props: { trigger: HTMLAnchorElement; info: PathInfo; open?:
   });
   createEffect(() => {
     // The same dialog grows or shrinks as its path and actions arrive.
-    props.info.path; props.info.notice; props.open; props.retry; status();
+    props.info.path; props.info.notice; props.actions; props.retry; props.point; status(); openingReason();
     position();
   });
-  return <Portal><Pop id={`${props.trigger.id}-details`} class="ws-path-pop" role="dialog" label="File path" ref={el => { panel = el; }}>
+  return <Portal><Pop manual id={props.id} class="ws-path-pop" role="dialog" label={props.info.address ? "Link actions" : "File path"} ref={el => { panel = el; }}>
     <div onKeyDown={e => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); props.close(); } }}>
       <Show when={manualPath() === props.info.path} fallback={<div class="mono ws-path-value">{props.info.path}</div>}>
-        <textarea class="inp mono" ref={manualField} aria-label="File path" readonly value={props.info.path} onMouseDown={e => { if (e.button === 0) { e.preventDefault(); selectManualField(e.currentTarget); } }} onClick={e => selectManualField(e.currentTarget)} />
+        <textarea class="inp mono" ref={manualField} aria-label={props.info.address ? "Link address" : "File path"} readonly value={props.info.path} onMouseDown={e => { if (e.button === 0) { e.preventDefault(); selectManualField(e.currentTarget); } }} onClick={e => selectManualField(e.currentTarget)} />
       </Show>
       <Show when={props.info.notice}><div class="muted" aria-live="polite">{props.info.notice}</div></Show>
       <div class="ws-path-actions">
-        <button ref={el => { copyButton = el; }} class="btn btn-sm" type="button" onClick={() => void copy()}>Copy path</button>
+        <button ref={el => { copyButton = el; }} class="btn btn-sm" type="button" onClick={() => void copy()}>{props.info.address ? "Copy address" : "Copy path"}</button>
         <Show when={props.retry}>{retry => {
           let button!: HTMLButtonElement;
           onCleanup(() => {
@@ -157,111 +161,100 @@ function PathPopover(props: { trigger: HTMLAnchorElement; info: PathInfo; open?:
           });
           return <button ref={el => { button = el; }} class="btn btn-sm" type="button" onClick={() => retry()()}>Retry</button>;
         }}</Show>
-        <Show when={props.open}><button class="btn btn-sm" type="button" aria-disabled={opening() || undefined} data-why={opening() ? "Waiting for the external app." : undefined} onClick={() => void open()}>{opening() ? "Opening…" : props.openLabel}</button></Show>
+        <For each={props.actions}>{action => <button class="btn btn-sm" type="button" aria-disabled={!!opening() || undefined} aria-describedby={opening() ? openingReasonId : undefined} data-why={openingReason()} onClick={() => void run(action)}>{action.label}</button>}</For>
       </div>
+      <Show when={openingReason()}>{reason => <div id={openingReasonId} role="status">{reason()}</div>}</Show>
       <Show when={status()}><div role="status">{status()}</div></Show>
     </div>
   </Pop></Portal>;
 }
 
 /** No model-written URL is used as a webview navigation. Hand off only from a direct activation. */
-export function ResultLink(props: { href: string; reference?: FileReference; class?: string; inert?: boolean; children: JSX.Element }) {
+export function ResultLink(props: { href: string; reference?: FileReference; class?: string; inert?: boolean; contextOnly?: boolean; children: JSX.Element }) {
   const ws = useContext(WsContext), scope = useContext(ResultScope);
   const [info, setInfo] = createSignal<PathInfo>();
-  const [relativeArtifact, setRelativeArtifact] = createSignal<{ path: string; projectId: string; taskId?: string }>();
+  const [relativePath, setRelativePath] = createSignal<{ path: string; artifact?: boolean } & LinkScope>();
   const [checkoutTimedOut, setCheckoutTimedOut] = createSignal(false);
+  const [point, setPoint] = createSignal<{ x: number; y: number }>();
+  const address = () => /^(https?:\/\/|mailto:)/i.test(props.href);
   const [busy, setBusy] = createSignal(false);
   const [status, setStatus] = createSignal("");
   let active = true;
-  let trigger!: HTMLAnchorElement;
-  const id = () => ws?.unique();
+  let element!: HTMLElement;
+  const [menuTrigger, setMenuTrigger] = createSignal<HTMLElement>();
   // A link and its popover keep one shared identity for the life of the link.
-  const linkId = ws && scope && props.reference ? `result-path-${id()}` : undefined;
+  const linkId = ws && (props.reference || address()) ? `result-path-${createUniqueId()}` : undefined;
   onCleanup(() => { active = false; });
   const artifactInfo = (path: string): PathInfo => ({
     path, artifact: true, notice: !ws?.openResultTarget || !ws.can("workspace.open_editor") ? "Opening in a desktop app is unavailable." : undefined,
   });
-  const resolvedArtifactPath = createMemo(() => {
-    const request = relativeArtifact();
-    if (!ws || !request) return;
-    const { path, projectId, taskId } = request, state = ws.store.state();
+  const checkoutForScope = () => {
+    const source = scope?.();
+    if (!source || !ws) return;
+    const state = ws.store.state();
+    const { taskId, projectId, checkoutId } = source;
     const task = state.tasks.find(t => t.id === taskId && t.projectId === projectId);
-    const checkout = task ? taskCheckout(state, task) : !taskId ? repoOf(state, projectId)?.checkouts.find(c => c.kind === "main") : undefined;
-    const root = checkout?.path ?? (!taskId || task?.checkout.kind === "main" ? state.projects.find(p => p.id === projectId)?.repository : undefined);
+    const repo = repoOf(state, projectId);
+    if (checkoutId) return repo?.checkouts.find(c => c.id === checkoutId);
+    return taskId ? task && taskCheckout(state, task) : repo?.checkouts.find(c => c.kind === "main");
+  };
+  const resolvedRelativePath = createMemo(() => {
+    const request = relativePath();
+    if (!ws || !request) return;
+    const { path, projectId, taskId, checkoutId } = request, state = ws.store.state();
+    const task = state.tasks.find(t => t.id === taskId && t.projectId === projectId);
+    const checkout = checkoutForScope();
+    const root = checkout?.path ?? (!checkoutId && (!taskId || task?.checkout.kind === "main") ? state.projects.find(p => p.id === projectId)?.repository : undefined);
     // Preserve parent segments: symlinks affect which file they name. Never use the main root for a worktree.
     if (root?.startsWith("/")) return `${root.replace(/\/$/, "")}/${path}`;
   });
   const pathInfo = createMemo((): PathInfo | undefined => {
-    const request = relativeArtifact();
-    if (!request) return info();
-    const path = resolvedArtifactPath();
-    if (path) return artifactInfo(path);
+    const fallback = info();
+    if (fallback) return fallback;
+    const request = relativePath();
+    if (!request) return;
+    const path = resolvedRelativePath();
+    if (path) return request.artifact ? artifactInfo(path) : { path };
     const timedOut = checkoutTimedOut();
-    return { path: request.path, artifact: true, resolving: !timedOut,
+    return { path: request.path, artifact: request.artifact, resolving: !timedOut,
       notice: timedOut ? "Could not confirm the checkout path." : "Finding the checkout path…" };
   });
   createEffect(() => {
-    if (!relativeArtifact() || resolvedArtifactPath()) return;
-    const timer = setTimeout(() => setCheckoutTimedOut(true), ARTIFACT_CHECKOUT_WAIT_MS);
+    if (!relativePath() || resolvedRelativePath()) return;
+    const timer = setTimeout(() => setCheckoutTimedOut(true), CHECKOUT_WAIT_MS);
     onCleanup(() => clearTimeout(timer));
   });
-  const resolveArtifact = (request: NonNullable<ReturnType<typeof relativeArtifact>>) => {
+  const resolvePath = (request: NonNullable<ReturnType<typeof relativePath>>) => {
     setCheckoutTimedOut(false);
-    setRelativeArtifact({ ...request });
+    setRelativePath({ ...request });
     // Registry reads can return before the repository publishes its verified checkout.
-    if (!resolvedArtifactPath()) void ws?.store.refreshProjectFacts(request.projectId);
+    if (!resolvedRelativePath()) void ws?.store.refreshProjectFacts(request.projectId);
   };
   const retry = () => {
-    const request = relativeArtifact();
-    if (request) resolveArtifact(request);
+    const request = relativePath();
+    if (request) resolvePath(request);
   };
   const close = () => {
     setInfo(undefined);
-    setRelativeArtifact(undefined);
-    if (document.activeElement === document.body || document.activeElement?.closest(".ws-path-pop")) trigger.focus({ preventScroll: true });
+    setRelativePath(undefined);
+    setPoint(undefined);
+    if (document.activeElement === document.body || document.activeElement?.closest(".ws-path-pop")) (menuTrigger() ?? element).focus({ preventScroll: true });
   };
-  const activate = async (event: MouseEvent) => {
-    event.preventDefault();
-    event.stopPropagation();
-    if (props.inert || !ws) return;
-    if (/^(https?:\/\/|mailto:)/i.test(props.href)) {
-      if (busy()) return;
-      try {
-        setStatus("");
-        setBusy(true);
-        if (ws.openResultTarget) await ws.openResultTarget({ kind: "url", url: props.href });
-        else window.open(props.href, "_blank", "noopener,noreferrer");
-      } catch { setStatus("Could not open this link in another app."); }
-      finally { setBusy(false); }
-      return;
-    }
-    if (props.href.startsWith("#") && !props.reference) {
-      const slug = (s: string) => s.toLowerCase().replace(/[^\p{L}\d\s_-]/gu, "").trim().replace(/\s+/g, "-");
-      const heading = [...(trigger.closest(".ws-result-copy")?.querySelectorAll("h1,h2,h3,h4,h5,h6") ?? [])].find(el => slug(el.textContent ?? "") === props.href.slice(1));
-      if (heading) heading.scrollIntoView?.({ block: "nearest" });
-      else setStatus("Could not find this heading.");
-      return;
-    }
+  const openAddress = async () => {
+    if (ws?.openResultTarget) await ws.openResultTarget({ kind: "url", url: props.href });
+    else window.open(props.href, "_blank", "noopener,noreferrer");
+  };
+  const fileInCheckout = (path: string, root: string) => {
+    const prefix = tidyPath(root).replace(/\/$/, "") + "/";
+    const full = tidyPath(path);
+    if (!full.startsWith(prefix) || full.split("/").includes("..")) return;
+    return full.slice(prefix.length) || undefined;
+  };
+  const openCode = async () => {
     const ref = props.reference, source = scope?.();
-    if (!ref || !source) { setStatus("Could not open this link."); return; }
-    if (busy()) return;
-    if (pathInfo()) { close(); return; }
-    setStatus("");
-    // A home-relative path cannot be expanded here: show it as written rather than looking for it under the checkout.
-    if (ref.path.startsWith("~/")) { setInfo({ path: ref.path }); return; }
-    const artifact = !props.href.startsWith("#") && ws.machine().kind === "local" && mediaArtifact.test(ref.path);
-    if (artifact) {
-      // Only the explicit second action reaches the native opener.
-      if (ref.path.startsWith("/")) setInfo(artifactInfo(ref.path));
-      else resolveArtifact({ path: ref.path, projectId: source.projectId, taskId: source.taskId });
-      return;
-    }
-    const { projectId, taskId, projectCode } = source;
+    if (!ws || !ref || !source || busy()) return false;
+    const { projectId, taskId, checkoutId, projectCode } = source;
     const state = ws.store.state;
-    const checkoutForScope = () => {
-      const task = taskId ? state().tasks.find(t => t.id === taskId && t.projectId === projectId) : undefined;
-      return taskId ? task && taskCheckout(state(), task) : repoOf(state(), projectId)?.checkouts.find(c => c.kind === "main");
-    };
     setBusy(true);
     let full = ref.path;
     try {
@@ -270,13 +263,12 @@ export function ResultLink(props: { href: string; reference?: FileReference; cla
       const checkout = checkoutForScope(), repo = repoOf(state(), projectId);
       const project = state().projects.find(p => p.id === projectId);
       const task = taskId ? state().tasks.find(t => t.id === taskId) : undefined;
-      const root = checkout?.path ?? (!taskId || task?.checkout.kind === "main" ? project?.repository : undefined);
-      if (root?.startsWith("/") || ref.path.startsWith("/")) full = absolutePath(root ?? "/", ref.path);
-      if (!root?.startsWith("/")) { setInfo({ path: full, notice: "Checkout is unavailable. Reconnect and try again." }); return; }
-      const prefix = absolutePath("/", root).replace(/\/$/, "") + "/";
-      if (!full.startsWith(prefix)) { setInfo({ path: full }); return; }
-      if (!checkout || !repo) { setInfo({ path: full, notice: "Checkout is unavailable. Reconnect and try again." }); return; }
-      const file = full.slice(prefix.length);
+      const root = checkout?.path ?? (!checkoutId && (!taskId || task?.checkout.kind === "main") ? project?.repository : undefined);
+      if (root?.startsWith("/") && !ref.path.startsWith("/")) full = tidyPath(`${root}/${ref.path}`);
+      if (!root?.startsWith("/")) { setInfo({ path: full, codeAvailable: false, notice: "Checkout is unavailable. Reconnect and try again." }); return false; }
+      const file = fileInCheckout(full, root);
+      if (!file) { setInfo({ path: full }); return false; }
+      if (!checkout || !repo) { setInfo({ path: full, codeAvailable: false, notice: "Checkout is unavailable. Reconnect and try again." }); return false; }
       // Code combines the snapshot with checkout changes and bounded on-demand directory listings.
       const files = checkoutFiles(state(), repo, checkout);
       const diff = files.diffs.find(d => d.path === file);
@@ -289,16 +281,95 @@ export function ResultLink(props: { href: string; reference?: FileReference; cla
         const folder = page.folders.find(f => f.dir === dir);
         found = !!folder && "entries" in folder && folder.entries.some(e => e.name === name && !e.dir);
         if (!found && folder && ("entries" in folder ? !folder.exact || folder.more > 0 : folder.code !== "folder_missing")) {
-          setInfo({ path: full, notice: "Could not confirm this file in the checkout. Refresh and try again." });
-          return;
+          setInfo({ path: full, codeAvailable: false, notice: "Could not confirm this file in the checkout. Refresh and try again." });
+          return false;
         }
       }
-      if (!found) { setInfo({ path: full, notice: "File not found in this checkout" }); return; }
+      if (!found) { setInfo({ path: full, codeAvailable: false, notice: "File not found in this checkout" }); return false; }
       if (ws.store.canEdit()) await ws.buffers.open(projectId, checkout.id, file);
       if (active) goToCode(ws, projectId, checkout.id, projectCode ? undefined : taskId, file, ref.line);
+      return true;
     } catch {
-      if (active) setInfo({ path: full, notice: "Could not confirm this file in the checkout. Refresh and try again." });
+      if (active) setInfo({ path: full, codeAvailable: false, notice: "Could not confirm this file in the checkout. Refresh and try again." });
+      return false;
     } finally { if (active) setBusy(false); }
+  };
+  const artifact = () => !!props.reference && !props.href.startsWith("#") && ws?.machine().kind === "local" && mediaArtifact.test(props.reference.path);
+  const showActions = (position?: { x: number; y: number }, target?: EventTarget | null) => {
+    const ref = props.reference, source = scope?.();
+    if (!ws || (!address() && (!ref || !source))) return false;
+    setStatus("");
+    setInfo(undefined);
+    setRelativePath(undefined);
+    setMenuTrigger(target instanceof Element ? target.closest<HTMLElement>("button, a, [tabindex]") ?? element : element);
+    setPoint(position);
+    if (address()) setInfo({ path: props.href, address: true });
+    else if (ref && source) {
+      if (ref.path.startsWith("/") || ref.path.startsWith("~/")) {
+        setInfo(artifact() ? artifactInfo(ref.path) : { path: ref.path });
+        if (!artifact() && ref.path.startsWith("/") && !checkoutForScope()) void ws.store.refreshProjectFacts(source.projectId);
+      } else resolvePath({ ...source, path: ref.path, artifact: artifact() });
+    }
+    return true;
+  };
+  const activate = async (event: MouseEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (props.inert || !ws || busy()) return;
+    if (pathInfo()) { close(); return; }
+    setStatus("");
+    if (address()) {
+      setBusy(true);
+      try { await openAddress(); }
+      catch { setStatus("Could not open this link in another app."); }
+      finally { setBusy(false); }
+    } else if (props.href.startsWith("#") && !props.reference) {
+      const slug = (s: string) => s.toLowerCase().replace(/[^\p{L}\d\s_-]/gu, "").trim().replace(/\s+/g, "-");
+      const heading = [...(element.closest(".ws-result-copy")?.querySelectorAll("h1,h2,h3,h4,h5,h6") ?? [])].find(el => slug(el.textContent ?? "") === props.href.slice(1));
+      if (heading) heading.scrollIntoView?.({ block: "nearest" });
+      else setStatus("Could not find this heading.");
+    } else if (!props.reference || !scope?.()) setStatus("Could not open this link.");
+    else if (artifact() || props.reference.path.startsWith("~/")) showActions();
+    else await openCode();
+  };
+  const commands = (command: WorkspaceCommand) => async () => {
+    const receipt = await ws!.run(command);
+    if (!receipt.ok) throw receipt.message;
+  };
+  const actions = createMemo((): LinkAction[] => {
+    const path = pathInfo(), source = scope?.();
+    if (!ws || !path) return [];
+    if (path.address) return [{ label: "Open link", run: openAddress }];
+    if (!source || !path.path.startsWith("/") || path.resolving) return [];
+    const checkout = checkoutForScope();
+    const file = checkout && fileInCheckout(path.path, checkout.path);
+    const list: LinkAction[] = [];
+    if (file && path.codeAvailable !== false) list.push({ label: "Open in Code", run: openCode });
+    if (ws.machine().kind !== "local" || ws.shell?.kind === "phone") return list;
+    const opener = ws.openResultTarget;
+    const fileTarget = (): ResultTarget => ({ path: path.path, line: props.reference?.line, column: props.reference?.column, kind: "file" });
+    if (file && checkout && path.codeAvailable !== false) {
+      const params = { projectId: source.projectId, checkoutId: checkout.id, file };
+      if (ws.can("workspace.open_editor")) list.push({ label: ws.externalLabel(), run: commands({ type: "open_editor", ...params, line: props.reference?.line, column: props.reference?.column }) });
+      if (ws.can("workspace.reveal_file")) list.push({ label: "Show in file manager", run: commands({ type: "reveal_file", ...params }) });
+    } else if (!file && checkout && !tidyPath(path.path).split("/").includes("..") && opener) {
+      if (!path.artifact && ws.can("workspace.open_editor")) list.push({ label: ws.externalLabel(), run: () => opener(fileTarget()) });
+      if (ws.can("workspace.reveal_file")) list.push({ label: "Show in file manager", run: () => opener({ kind: "reveal", path: path.path }) });
+    }
+    if (path.artifact && opener && ws.can("workspace.open_editor")) list.push({ label: "Open in default app", run: () => opener(fileTarget()) });
+    return list;
+  });
+  const reason = () => {
+    const path = pathInfo();
+    if (!path || path.address) return;
+    if (path.notice) return path.notice;
+    if (path.path.startsWith("~/")) return "Copy this path to open it from your home folder.";
+    if (tidyPath(path.path).split("/").includes("..") && !path.artifact) return "A parent-relative path cannot be opened here. Copy the path or use an absolute file link.";
+    if (ws?.machine().kind !== "local" || ws?.shell?.kind === "phone") return "The editor and file manager are available on the local desktop.";
+    const checkout = checkoutForScope();
+    if (!checkout && !path.artifact) return "The checkout could not be confirmed.";
+    if (!actions().some(action => action.label !== "Open in Code")) return "No desktop file opener is available.";
+    if (checkout && !fileInCheckout(path.path, checkout.path) && !path.artifact) return "This file is outside the checkout, so Code cannot open it.";
   };
   const present = createMemo(() => {
     if (!props.reference?.tentative) return true;
@@ -311,13 +382,33 @@ export function ResultLink(props: { href: string; reference?: FileReference; cla
     const files = checkoutFiles(state, repo, checkout), path = props.reference.path;
     return files.tree.includes(path) && files.diffs.find(d => d.path === path)?.status !== "D";
   });
-  const fileOpener = () => ws?.openResultTarget && ws.machine().kind === "local" && ws.can("workspace.open_editor") && pathInfo()?.path.startsWith("/") ? ws.openResultTarget : undefined;
-  return <Show when={present()} fallback={props.children}><a id={linkId} ref={el => { trigger = el; }} class={props.class} href={props.href} rel="noreferrer" draggable={false}
-    aria-busy={busy() || pathInfo()?.resolving || undefined} aria-haspopup={pathInfo() ? "dialog" : undefined} aria-expanded={pathInfo() ? true : undefined}
+  const hasActions = () => !!ws && (address() || (!!scope && !!props.reference));
+  return <Show when={present()} fallback={props.children}><Dynamic component={props.contextOnly ? "span" : "a"} id={linkId} ref={(el: HTMLElement) => { element = el; }}
+    class={props.contextOnly ? "ws-file-context" : props.class} href={props.contextOnly ? undefined : props.href} rel={props.contextOnly ? undefined : "noreferrer"} draggable={props.contextOnly ? undefined : false}
+    data-link-actions={hasActions() ? "" : undefined}
+    aria-busy={busy() || pathInfo()?.resolving || undefined} aria-haspopup={hasActions() ? "dialog" : undefined} aria-expanded={hasActions() ? !!pathInfo() : undefined}
     aria-controls={pathInfo() && linkId ? `${linkId}-details` : undefined}
-    onClick={e => { if (!suppressSelectionClick(e, e.currentTarget)) void activate(e); }} onAuxClick={e => { e.preventDefault(); e.stopPropagation(); }}>{props.children}</a>
+    on:contextmenu={(e: MouseEvent) => {
+      if (e.defaultPrevented || !showActions(e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : undefined, e.target)) return;
+      e.preventDefault();
+      e.stopPropagation();
+    }}
+    on:keydown={(e: KeyboardEvent) => {
+      if ((e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) && showActions(undefined, e.target)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }}
+    onClick={props.contextOnly ? undefined : (e: MouseEvent) => { if (!suppressSelectionClick(e, element as HTMLAnchorElement)) void activate(e); }}
+    onAuxClick={props.contextOnly ? undefined : (e: MouseEvent) => { e.preventDefault(); e.stopPropagation(); }}>{props.children}</Dynamic>
     <Show when={status()}><span role="status"> {status()}</span></Show>
-    <Show when={pathInfo()}>{path => <PathPopover trigger={trigger} info={path()} openLabel={path().artifact ? "Open in default app" : ws!.externalLabel()} close={close}
-      retry={checkoutTimedOut() && relativeArtifact() && !resolvedArtifactPath() ? retry : undefined}
-      open={fileOpener() ? () => fileOpener()!({ path: path().path, line: props.reference?.line, column: props.reference?.column, kind: "file" }) : undefined} />}</Show></Show>;
+    <Show when={pathInfo()}>{path => <PathPopover id={`${linkId}-details`} trigger={menuTrigger() ?? element} info={{ ...path(), notice: reason() }} point={point()} actions={actions()} close={close}
+      retry={checkoutTimedOut() && relativePath() && !resolvedRelativePath() ? retry : undefined} />}</Show></Show>;
+}
+
+/** Add the same actions to a control that already has button, tab or tree semantics. */
+export function FileContext(props: { path: string; source: () => LinkScope | undefined; children: JSX.Element }) {
+  return <ResultScope.Provider value={props.source}>
+    <ResultLink href={props.path} reference={fileReference(props.path, true)} contextOnly>{props.children}</ResultLink>
+  </ResultScope.Provider>;
 }

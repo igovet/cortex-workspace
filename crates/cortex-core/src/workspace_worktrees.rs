@@ -4,12 +4,12 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::Path;
 
-#[path = "workspace_worktree_git.rs"]
-mod checkout;
 #[path = "workspace_worktrees/assignments.rs"]
 pub mod assignments;
+#[path = "workspace_worktree_git.rs"]
+mod checkout;
 pub use checkout::Worktree;
-pub(crate) use checkout::{plan, Witness};
+pub(crate) use checkout::{check_project_branch, plan, plan_existing, Witness};
 
 pub(crate) const SCHEMA: &str = r#"
 -- Separate additive format-12 authority. No task FK: the exact provision
@@ -41,9 +41,11 @@ pub struct ExecutionCheckout {
 }
 impl ExecutionCheckout {
     pub fn evidence(&self, epoch: i64) -> Option<Value> {
-        self.worktree.as_ref().map(|w| json!({
-            "checkout":receipt_binding(w, self.logical.checkout_root(), epoch), "cwd":w.path
-        }))
+        self.worktree.as_ref().map(|w| {
+            json!({
+                "checkout":receipt_binding(w, self.logical.checkout_root(), epoch), "cwd":w.path
+            })
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -54,7 +56,10 @@ impl ExecutionCheckout {
 }
 
 pub(crate) enum Reservation {
-    New(String),
+    New {
+        title: String,
+        existing_branch: Option<String>,
+    },
     Replay(Value),
     Observed(Worktree, Witness),
     Refused(&'static str),
@@ -67,6 +72,9 @@ fn recorded_error(code: &str) -> &'static str {
         "worktree_git_unavailable" => "worktree_git_unavailable",
         "unsafe_worktree_root" => "unsafe_worktree_root",
         "worktree_collision" => "worktree_collision",
+        "worktree_branch_unavailable" => "worktree_branch_unavailable",
+        "worktree_branch_occupied" => "worktree_branch_occupied",
+        "worktree_branch_sprint_conflict" => "worktree_branch_sprint_conflict",
         "worktree_git_failed" => "worktree_git_failed",
         "worktree_git_timeout" => "worktree_git_timeout",
         "worktree_git_metadata_unsafe" => "worktree_git_metadata_unsafe",
@@ -153,7 +161,10 @@ pub(crate) fn reserve(
              VALUES (?,?,?,?,?,?,1,'pending')",
             (project, actor, request, draft, version, digest),
         )?;
-        Ok(Reservation::New(title))
+        Ok(Reservation::New {
+            title,
+            existing_branch: options["checkout"]["existingBranch"].as_str().map(str::to_owned),
+        })
     })
 }
 
@@ -318,7 +329,8 @@ pub(super) fn rework_checkout(
                 let (tree, witness) = old.as_ref().unwrap();
                 let cleanup: String = db.query_row(
                     "SELECT close_cleanup FROM native_worktree_starts WHERE runtime_task_id=?",
-                    [&binding.task], |r| r.get(0),
+                    [&binding.task],
+                    |r| r.get(0),
                 )?;
                 let cleanup: Value = serde_json::from_str(&cleanup)?;
                 if cleanup["status"] == "retained" && tree.verify(root, witness).is_ok() {
@@ -331,8 +343,11 @@ pub(super) fn rework_checkout(
                     return refuse("worktree_unavailable");
                 }
                 retained = Some((
-                    tree, witness,
-                    cleanup["retainedHead"].as_str().map(str::to_owned)
+                    tree,
+                    witness,
+                    cleanup["retainedHead"]
+                        .as_str()
+                        .map(str::to_owned)
                         .ok_or(CoreError::Refused("worktree_unavailable"))?,
                 ));
             }
@@ -350,7 +365,12 @@ pub(super) fn rework_checkout(
     };
     if old.is_some() {
         let mut worktree = checkout::plan_at(
-            root, machine, project, generation, &binding.goal, Some(&base),
+            root,
+            machine,
+            project,
+            generation,
+            &binding.goal,
+            Some(&base),
         )?;
         if let Some((old, witness, head)) = retained {
             worktree = worktree.restore_branch(root, old, witness, &head)?;
@@ -459,7 +479,9 @@ pub fn owned(store: &Store, project: &str, draft: &str) -> CoreResult<Option<Wor
 }
 
 pub fn owned_on(db: &Connection, project: &str, draft: &str) -> CoreResult<Option<Worktree>> {
-    let Some(task) = runtime(db, project, draft)? else { return Ok(None); };
+    let Some(task) = runtime(db, project, draft)? else {
+        return Ok(None);
+    };
     Ok(rows(db, &task)?.map(|(plan, _)| plan))
 }
 
@@ -472,30 +494,43 @@ pub fn desktop_checkout_on(
     draft: Option<&str>,
     execution: Option<&str>,
 ) -> CoreResult<Option<ExecutionCheckout>> {
-    if draft.is_none() && execution.is_none() { return refuse("worktree_binding_invalid"); }
-    let row: Option<(String, String, i64)> = db.query_row(
-        "SELECT e.runtime_task_id,o.owner_ref,e.owner_epoch FROM workspace_tasks t
+    if draft.is_none() && execution.is_none() {
+        return refuse("worktree_binding_invalid");
+    }
+    let row: Option<(String, String, i64)> = db
+        .query_row(
+            "SELECT e.runtime_task_id,o.owner_ref,e.owner_epoch FROM workspace_tasks t
          JOIN workspace_executions e ON e.task_id=t.task_id AND e.execution_id=t.execution_id
          JOIN task_owners o ON o.task_id=e.runtime_task_id
          WHERE t.project_id=? AND (? IS NULL OR t.task_id=?) AND (? IS NULL OR e.execution_id=?)",
-        (project,draft,draft,execution,execution), |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
-    ).optional()?;
-    row.map(|(task,owner,epoch)| resolve_on(db,key,&task,&OwnerEpoch { owner,epoch })).transpose()
+            (project, draft, draft, execution, execution),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(task, owner, epoch)| resolve_on(db, key, &task, &OwnerEpoch { owner, epoch }))
+        .transpose()
 }
 
 pub fn desktop_draft_for_checkout(
-    db: &Connection, project: &str, checkout: &str,
+    db: &Connection,
+    project: &str,
+    checkout: &str,
 ) -> CoreResult<Option<String>> {
-    if !installed(db)? { return Ok(None); }
-    Ok(db.query_row(
-        "SELECT draft_id FROM native_worktree_starts p WHERE project_id=? AND state='bound'
+    if !installed(db)? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT draft_id FROM native_worktree_starts p WHERE project_id=? AND state='bound'
          AND coalesce((SELECT json_extract(e.payload_json,'$.worktree.id')
              FROM runtime_events e WHERE e.task_id=p.runtime_task_id AND e.type='TASK_REOPENED'
              AND json_extract(e.payload_json,'$.origin')='owner_rework'
              AND json_type(e.payload_json,'$.worktree')='object' ORDER BY id DESC LIMIT 1),
              json_extract(p.plan_json,'$.id'))=?",
-        (project,checkout), |r| r.get(0),
-    ).optional()?)
+            (project, checkout),
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 pub fn receipt_binding(worktree: &Worktree, logical: &Path, epoch: i64) -> Value {
@@ -511,10 +546,14 @@ pub fn bind_outside_receipt(db: &Connection, task: &str, receipt: &mut Value) ->
     if !receipt["checkout"].is_null() {
         return Ok(());
     }
-    let Some((worktree, _)) = rows(db, task)? else { return Ok(()); };
+    let Some((worktree, _)) = rows(db, task)? else {
+        return Ok(());
+    };
     let inside = receipt["cwd"].as_str().map(Path::new).is_some_and(|cwd| {
-        cwd.strip_prefix(&worktree.path)
-            .is_ok_and(|tail| tail.components().all(|c| matches!(c, std::path::Component::Normal(_))))
+        cwd.strip_prefix(&worktree.path).is_ok_and(|tail| {
+            tail.components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        })
     });
     if !inside {
         return Ok(());
@@ -530,19 +569,32 @@ pub fn bind_outside_receipt(db: &Connection, task: &str, receipt: &mut Value) ->
 /// Compare retained evidence to immutable authority. The caller separately binds
 /// the task via the request/event row and observes the live checkout.
 pub fn receipt_matches(
-    db: &Connection, task: &str, receipt: &Value, exact_root: bool,
+    db: &Connection,
+    task: &str,
+    receipt: &Value,
+    exact_root: bool,
 ) -> CoreResult<bool> {
-    let Some((worktree, _)) = rows(db, task)? else { return Ok(receipt.get("checkout").is_none()); };
+    let Some((worktree, _)) = rows(db, task)? else {
+        return Ok(receipt.get("checkout").is_none());
+    };
     let (logical, epoch): (String, i64) = db.query_row(
         "SELECT t.project_root,o.epoch FROM tasks t JOIN task_owners o ON o.task_id=t.id WHERE t.id=?",
         [task], |r| Ok((r.get(0)?,r.get(1)?)),
     )?;
     let cwd = receipt["cwd"].as_str().map(Path::new);
-    Ok(receipt["checkout"] == receipt_binding(&worktree, Path::new(&logical), epoch)
-        && cwd.is_some_and(|cwd| if exact_root { cwd == worktree.path } else {
-            cwd.strip_prefix(&worktree.path).is_ok_and(|tail| tail.components().all(|c|
-                matches!(c, std::path::Component::Normal(_))))
-        }))
+    Ok(
+        receipt["checkout"] == receipt_binding(&worktree, Path::new(&logical), epoch)
+            && cwd.is_some_and(|cwd| {
+                if exact_root {
+                    cwd == worktree.path
+                } else {
+                    cwd.strip_prefix(&worktree.path).is_ok_and(|tail| {
+                        tail.components()
+                            .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    })
+                }
+            }),
+    )
 }
 
 pub(crate) fn queue_purge_tx(
@@ -592,20 +644,40 @@ const RETRYABLE_CLOSE_CLEANUP: &str = "json_extract(close_cleanup,'$.status')='r
 
 /// Read-only hint for a fresh owner confirmation, not a usable task checkout.
 pub fn close_cleanup_retry_ready_on(
-    db: &Connection, key: &ProjectKey, project: &str, draft: &str, can_check: bool,
+    db: &Connection,
+    key: &ProjectKey,
+    project: &str,
+    draft: &str,
+    can_check: bool,
 ) -> CoreResult<Option<bool>> {
-    let Some(task) = runtime(db, project, draft)? else { return Ok(None); };
-    let retained: Option<bool> = db.query_row(&format!(
-        "SELECT COALESCE(({RETRYABLE_CLOSE_CLEANUP}), 0) FROM native_worktree_starts
+    let Some(task) = runtime(db, project, draft)? else {
+        return Ok(None);
+    };
+    let retained: Option<bool> = db
+        .query_row(
+            &format!(
+                "SELECT COALESCE(({RETRYABLE_CLOSE_CLEANUP}), 0) FROM native_worktree_starts
          WHERE project_id=? AND draft_id=? AND runtime_task_id=? AND state='bound'
          AND close_cleanup IS NOT NULL"
-    ), (project, draft, &task), |r| r.get(0)).optional()?;
-    let Some(retained) = retained else { return Ok(None); };
-    if !can_check || !retained { return Ok(Some(false)); }
-    let Some((plan, witness)) = rows(db, &task)? else { return Ok(Some(false)); };
-    Ok(Some(crate::store::require_quiet_workspace_task(db, &task).is_ok()
-        && crate::lifecycle::automatic::require_settled_execution(db, &task).is_ok()
-        && plan.check_remove(key.checkout_root(), &witness).is_ok()))
+            ),
+            (project, draft, &task),
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(retained) = retained else {
+        return Ok(None);
+    };
+    if !can_check || !retained {
+        return Ok(Some(false));
+    }
+    let Some((plan, witness)) = rows(db, &task)? else {
+        return Ok(Some(false));
+    };
+    Ok(Some(
+        crate::store::require_quiet_workspace_task(db, &task).is_ok()
+            && crate::lifecycle::automatic::require_settled_execution(db, &task).is_ok()
+            && plan.check_remove(key.checkout_root(), &witness).is_ok(),
+    ))
 }
 
 /// Called within the same owner action that persists close, before any Git.
@@ -617,7 +689,12 @@ pub fn queue_merge_cleanup_tx(db: &Connection, project: &str, draft: &str) -> Co
     queue_checkout_cleanup_tx(db, project, draft, true)
 }
 
-fn queue_checkout_cleanup_tx(db: &Connection, project: &str, draft: &str, after_merge: bool) -> CoreResult<()> {
+fn queue_checkout_cleanup_tx(
+    db: &Connection,
+    project: &str,
+    draft: &str,
+    after_merge: bool,
+) -> CoreResult<()> {
     let task = runtime(db, project, draft)?.ok_or(CoreError::Refused("worktree_not_owned"))?;
     if rows(db, &task)?.is_none() {
         return refuse("worktree_not_owned");
@@ -625,15 +702,19 @@ fn queue_checkout_cleanup_tx(db: &Connection, project: &str, draft: &str, after_
     crate::store::require_quiet_workspace_task(db, &task)?;
     crate::lifecycle::automatic::require_settled_execution(db, &task)?;
     let mut pending = json!({"status":"pending"});
-    if after_merge { pending["afterMerge"] = json!(true); }
+    if after_merge {
+        pending["afterMerge"] = json!(true);
+    }
     // Only a newly confirmed explicit close may retry a known obstruction.
     // Other failures may have occurred during Git removal; do not requeue them.
     one(db.execute(
-        &format!("UPDATE native_worktree_starts SET close_cleanup=CASE
+        &format!(
+            "UPDATE native_worktree_starts SET close_cleanup=CASE
            WHEN close_cleanup IS NULL OR (? AND {RETRYABLE_CLOSE_CLEANUP})
              THEN ?
            ELSE close_cleanup END
-         WHERE project_id=? AND draft_id=? AND runtime_task_id=?"),
+         WHERE project_id=? AND draft_id=? AND runtime_task_id=?"
+        ),
         (!after_merge, pending.to_string(), project, draft, &task),
     )?)
 }
@@ -660,7 +741,8 @@ pub fn cleanup_outcome(
                 |r| r.get(0),
             )
             .optional()?;
-        let mut parsed: Option<Value> = value.map(|json| serde_json::from_str(&json)).transpose()?;
+        let mut parsed: Option<Value> =
+            value.map(|json| serde_json::from_str(&json)).transpose()?;
         if let Some(fields) = parsed.as_mut().and_then(Value::as_object_mut) {
             fields.remove("plan");
             fields.remove("witness");
@@ -703,12 +785,18 @@ pub fn finish_cleanup(
         return cleanup_outcome(store, project, draft, kind);
     }
     let (plan, witness): (Worktree, Witness) = if saved["plan"].is_object() {
-        (serde_json::from_value(saved["plan"].clone())?, serde_json::from_value(saved["witness"].clone())?)
+        (
+            serde_json::from_value(saved["plan"].clone())?,
+            serde_json::from_value(saved["witness"].clone())?,
+        )
     } else if let Some(binding) = store.read(|db| rows(db, &task))? {
         binding
     } else {
         // Previously queued purge intents already removed the runtime row.
-        (serde_json::from_str(&plan)?, serde_json::from_str(&witness)?)
+        (
+            serde_json::from_str(&plan)?,
+            serde_json::from_str(&witness)?,
+        )
     };
     let settled = store.read(|db| match kind {
         Cleanup::Close => Ok(runtime(db, project, draft)?.as_deref() == Some(&task)
@@ -718,21 +806,32 @@ pub fn finish_cleanup(
     })?;
     let shared = store.read(|db| shared_in_use(db, project, draft, &plan.path))?;
     let removed = if settled {
-        if shared { refuse("worktree_shared") } else {
-        plan.remove_with_head(
-            store.key().checkout_root(), &witness, matches!(kind, Cleanup::Close),
-        )
+        if shared {
+            refuse("worktree_shared")
+        } else {
+            plan.remove_with_head(
+                store.key().checkout_root(),
+                &witness,
+                matches!(kind, Cleanup::Close),
+            )
         }
     } else {
         refuse("worktree_occupied")
     };
     let (mut outcome, retained_head) = match removed {
-        Err(e) => (json!({"status":"retained","path":plan.path,"reason":e.code()}), None),
+        Err(e) => (
+            json!({"status":"retained","path":plan.path,"reason":e.code()}),
+            None,
+        ),
         Ok(head) => (json!({"status":"removed","path":plan.path}), head),
     };
-    if saved["afterMerge"] == true { outcome["afterMerge"] = json!(true); }
+    if saved["afterMerge"] == true {
+        outcome["afterMerge"] = json!(true);
+    }
     let mut stored = outcome.clone();
-    if let Some(head) = retained_head { stored["retainedHead"] = json!(head); }
+    if let Some(head) = retained_head {
+        stored["retainedHead"] = json!(head);
+    }
     store.write(|db| one(db.execute(&format!(
         "UPDATE native_worktree_starts SET {}=? WHERE project_id=? AND draft_id=? AND runtime_task_id=?
          AND json_extract({},'$.status')='pending'", kind.column(),kind.column()),
@@ -748,13 +847,20 @@ pub fn resolve(store: &Store, task: &str, owner: &OwnerEpoch) -> CoreResult<Exec
 }
 
 pub fn resolve_for_assignment(
-    store: &Store, task: &str, owner: &OwnerEpoch, assignment: Option<&str>,
+    store: &Store,
+    task: &str,
+    owner: &OwnerEpoch,
+    assignment: Option<&str>,
 ) -> CoreResult<ExecutionCheckout> {
     store.read(|db| resolve_for_assignment_on(db, store.key(), task, owner, assignment))
 }
 
 pub fn resolve_for_assignment_on(
-    db: &Connection, key: &ProjectKey, task: &str, owner: &OwnerEpoch, assignment: Option<&str>,
+    db: &Connection,
+    key: &ProjectKey,
+    task: &str,
+    owner: &OwnerEpoch,
+    assignment: Option<&str>,
 ) -> CoreResult<ExecutionCheckout> {
     if let Some(assignment) = assignment {
         if let Some(checkout) = assignments::resolve_on(key, db, task, owner, assignment)? {
@@ -778,9 +884,12 @@ pub fn resolve_on(
             "SELECT EXISTS(SELECT 1 FROM tasks t JOIN task_owners o ON o.task_id=t.id
              WHERE t.id=? AND t.project_root=? AND o.owner_ref=? AND o.epoch=?
              AND NOT EXISTS(SELECT 1 FROM pending_deletions d WHERE d.task_id=t.id))",
-            (task, root.to_str(), &owner.owner, owner.epoch), |r| r.get(0),
+            (task, root.to_str(), &owner.owner, owner.epoch),
+            |r| r.get(0),
         )?;
-        if !valid { return refuse("stale_owner"); }
+        if !valid {
+            return refuse("stale_owner");
+        }
         let data = rows(db, task)?;
         if data.is_some() && db.query_row(
             "SELECT EXISTS(SELECT 1 FROM native_worktree_starts WHERE runtime_task_id=? AND close_cleanup IS NOT NULL
@@ -790,11 +899,17 @@ pub fn resolve_on(
         // A task with no per-task worktree start at all keeps its earlier recorded
         // workspace (a legacy checkout); only a task that has a worktree start but no
         // bound, matching row must fail closed instead of falling back to the main folder.
-        if data.is_none() && installed(db)? && db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM task_workspaces WHERE task_id=? AND workspace_root<>?)
+        if data.is_none()
+            && installed(db)?
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_workspaces WHERE task_id=? AND workspace_root<>?)
              AND EXISTS(SELECT 1 FROM native_worktree_starts WHERE runtime_task_id=?)",
-            (task, root.to_str(), task), |r| r.get::<_,bool>(0),
-        )? { return refuse("worktree_binding_invalid"); }
+                (task, root.to_str(), task),
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return refuse("worktree_binding_invalid");
+        }
         data
     };
     if let Some((worktree, witness)) = data {
@@ -812,14 +927,29 @@ pub fn resolve_on(
 
 /// The sprint a draft shares one worktree with, and the title its branch is named
 /// after. Saved by the host at materialization; absent for per-task worktrees.
-pub(crate) fn shared_marker(store: &Store, project: &str, draft: &str) -> CoreResult<Option<(String, String)>> {
-    store.read(|db| Ok(db.query_row(
-        "SELECT json_extract(o.options_json,'$.sprintWorktree.sprintId'),
+pub(crate) fn shared_marker(
+    store: &Store,
+    project: &str,
+    draft: &str,
+) -> CoreResult<Option<(String, String)>> {
+    store.read(|db| {
+        Ok(db
+            .query_row(
+                "SELECT json_extract(o.options_json,'$.sprintWorktree.sprintId'),
                 json_extract(o.options_json,'$.sprintWorktree.title')
          FROM workspace_tasks t JOIN workspace_task_options o USING(task_id)
          WHERE t.project_id=? AND t.task_id=?",
-        (project, draft), |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
-    ).optional()?.and_then(|(id, title)| id.map(|id| (id, title.unwrap_or_else(|| "sprint".into()))))))
+                (project, draft),
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .optional()?
+            .and_then(|(id, title)| id.map(|id| (id, title.unwrap_or_else(|| "sprint".into())))))
+    })
 }
 
 /// The still-used worktree an earlier member of the same sprint provisioned.
@@ -833,18 +963,26 @@ pub(crate) fn shared_binding(
         if !installed(db)? {
             return Ok(None);
         }
-        let row: Option<(String, String)> = db.query_row(
-            "SELECT s.plan_json,s.witness_json FROM native_worktree_starts s
+        let row: Option<(String, String)> = db
+            .query_row(
+                "SELECT s.plan_json,s.witness_json FROM native_worktree_starts s
              JOIN workspace_task_options o ON o.task_id=s.draft_id
              WHERE s.project_id=? AND s.state='bound' AND s.draft_id<>?
               AND json_extract(o.options_json,'$.sprintWorktree.sprintId')=?
               AND COALESCE(json_extract(s.close_cleanup,'$.status'),'')<>'removed'
               AND COALESCE(json_extract(s.purge_cleanup,'$.status'),'')<>'removed'
              ORDER BY s.rowid LIMIT 1",
-            (project, draft, sprint), |r| Ok((r.get(0)?, r.get(1)?)),
-        ).optional()?;
-        row.map(|(plan, witness)| Ok((serde_json::from_str(&plan)?, serde_json::from_str(&witness)?)))
-            .transpose()
+                (project, draft, sprint),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(plan, witness)| {
+            Ok((
+                serde_json::from_str(&plan)?,
+                serde_json::from_str(&witness)?,
+            ))
+        })
+        .transpose()
     })
 }
 
@@ -857,6 +995,7 @@ fn shared_in_use(db: &Connection, project: &str, draft: &str, path: &Path) -> Co
           AND json_extract(o.options_json,'$.sprintWorktree.sprintId') IS NOT NULL
           AND json_extract(s.plan_json,'$.path')=?
           AND s.close_cleanup IS NULL AND s.purge_cleanup IS NULL)",
-        (project, draft, path.to_str()), |r| r.get(0),
+        (project, draft, path.to_str()),
+        |r| r.get(0),
     )?)
 }

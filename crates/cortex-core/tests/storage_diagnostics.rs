@@ -290,7 +290,12 @@ fn a_waiting_read_outlasts_an_exclusive_access_lock_and_then_completes() {
     // A reader opened before the lock was taken waits on each read too.
     let holder = hold(2600);
     let started = Instant::now();
-    assert_eq!(reader.read(|db| Ok(db.query_row("SELECT 7", [], |r| r.get::<_, i64>(0))?)).unwrap(), 7);
+    assert_eq!(
+        reader
+            .read(|db| Ok(db.query_row("SELECT 7", [], |r| r.get::<_, i64>(0))?))
+            .unwrap(),
+        7
+    );
     assert!(started.elapsed() >= Duration::from_millis(2500));
     holder.join().unwrap();
     // The ordinary open still reports busy for the same holder.

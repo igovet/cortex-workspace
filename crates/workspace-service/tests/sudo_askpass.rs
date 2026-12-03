@@ -2,7 +2,10 @@
 //! No real sudo runs and no real password exists.
 use std::{
     ffi::OsStr,
-    os::{fd::AsRawFd, unix::{ffi::OsStrExt, fs::PermissionsExt}},
+    os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::PermissionsExt},
+    },
     path::{Path, PathBuf},
     process::Command,
 };
@@ -93,7 +96,11 @@ fn the_helper_fails_closed_without_its_route() {
     // A procfs alias keeps sun_path short even with a deeply nested TMPDIR.
     // Keep the directory descriptor alive while the helper connects.
     let dir = std::fs::File::open(base).unwrap();
-    let socket = PathBuf::from(format!("/proc/{}/fd/{}/s", std::process::id(), dir.as_raw_fd()));
+    let socket = PathBuf::from(format!(
+        "/proc/{}/fd/{}/s",
+        std::process::id(),
+        dir.as_raw_fd()
+    ));
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let server = std::thread::spawn(move || {
         use std::io::Write;

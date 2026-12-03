@@ -41,7 +41,10 @@ fn linked_worktree_git_dirs_are_read_from_the_common_git_files() {
     let dirs = policy::parsed_git_dirs(&linked).unwrap();
     assert_eq!(
         dirs,
-        vec![admin.canonicalize().unwrap(), main.join(".git").canonicalize().unwrap()]
+        vec![
+            admin.canonicalize().unwrap(),
+            main.join(".git").canonicalize().unwrap()
+        ]
     );
     fs::write(linked.join(".git"), "not a pointer").unwrap();
     assert!(policy::parsed_git_dirs(&linked).is_err());

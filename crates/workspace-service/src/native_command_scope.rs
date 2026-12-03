@@ -30,9 +30,13 @@ fn mem_total() -> Option<u64> {
 /// The `systemd-run` arguments (before `--`) for one command scope.
 pub(crate) fn scope_args(mem_total: u64, service_unit: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = [
-        "--user", "--scope", "--collect", "--quiet",
+        "--user",
+        "--scope",
+        "--collect",
+        "--quiet",
         // The supervisor must survive its payload being OOM-killed to report it.
-        "-p", "OOMPolicy=continue",
+        "-p",
+        "OOMPolicy=continue",
     ]
     .map(String::from)
     .to_vec();
@@ -56,7 +60,9 @@ pub(crate) fn scope_args(mem_total: u64, service_unit: Option<&str>) -> Vec<Stri
 
 fn own_cgroup() -> Option<String> {
     let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    text.lines().find_map(|l| l.strip_prefix("0::")).map(str::to_owned)
+    text.lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .map(str::to_owned)
 }
 
 fn service_unit() -> Option<String> {
@@ -71,7 +77,14 @@ fn available() -> bool {
         Path::new(SYSTEMD_RUN).exists()
             && std::env::var_os("XDG_RUNTIME_DIR").is_some()
             && Command::new(SYSTEMD_RUN)
-                .args(["--user", "--scope", "--collect", "--quiet", "--", "/bin/true"])
+                .args([
+                    "--user",
+                    "--scope",
+                    "--collect",
+                    "--quiet",
+                    "--",
+                    "/bin/true",
+                ])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -111,7 +124,10 @@ fn launcher_inner(exe: &Path, memory: Option<u64>, unit: Option<String>) -> Comm
     match memory {
         Some(total) => {
             let mut command = Command::new(SYSTEMD_RUN);
-            command.args(scope_args(total, unit.as_deref())).arg("--").arg(exe);
+            command
+                .args(scope_args(total, unit.as_deref()))
+                .arg("--")
+                .arg(exe);
             command
         }
         None => Command::new(exe),
@@ -138,7 +154,10 @@ pub(crate) fn oom_killed() -> Option<u64> {
     let peak = std::fs::read_to_string(dir.join("memory.peak"))
         .ok()
         .and_then(|t| t.trim().parse::<u64>().ok());
-    Some(peak.or_else(|| mem_total().map(|t| t / 100 * MAX_PERCENT)).unwrap_or(0))
+    Some(
+        peak.or_else(|| mem_total().map(|t| t / 100 * MAX_PERCENT))
+            .unwrap_or(0),
+    )
 }
 
 pub(crate) fn oom_message(bytes: u64) -> String {
@@ -169,7 +188,10 @@ mod tests {
         let exe = Path::new("/usr/bin/cortex-workspace-service");
         let scoped = launcher_with(exe, Some(1 << 33), None);
         assert_eq!(scoped.get_program(), SYSTEMD_RUN);
-        let args: Vec<_> = scoped.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let args: Vec<_> = scoped
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
         assert_eq!(args.last().map(String::as_str), exe.to_str());
         assert!(args.iter().any(|a| a == "--"));
         let direct = launcher_with(exe, None, None);

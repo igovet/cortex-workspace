@@ -29,7 +29,10 @@ pub(crate) fn read_report_content(
     let explicit = args["project_id"].as_str();
     let projects = crate::local::read_registry(&state.join("projects.json"))?;
     let mut found: Option<(String, Value)> = None;
-    for project in projects.iter().filter(|p| explicit.is_none_or(|id| id == p.project_id)) {
+    for project in projects
+        .iter()
+        .filter(|p| explicit.is_none_or(|id| id == p.project_id))
+    {
         crate::local::canonical_directory(&project.canonical_root)?;
         let key = crate::native_runtime::key(&project.canonical_root)?;
         if key.channel() != store.key().channel() {
@@ -47,9 +50,12 @@ pub(crate) fn read_report_content(
         };
         let source = other.as_ref().unwrap_or(store);
         let root = project.canonical_root.to_str().ok_or(UNAVAILABLE)?;
-        let opened: Option<(String, String)> = source.read(|db| Ok(db.query_row(
+        let opened: Option<(String, String)> =
+            source.read(|db| {
+                Ok(db.query_row(
             "SELECT project_root,activated_by FROM workspace_projects WHERE project_id=?",
-            [&project.project_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?))?;
+            [&project.project_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+            })?;
         match opened {
             Some((path, actor)) if path == root && actor == crate::actor() => {}
             Some(_) => return Err(UNAVAILABLE),
@@ -59,26 +65,16 @@ pub(crate) fn read_report_content(
             "SELECT r.task_id FROM reports r JOIN tasks t ON t.id=r.task_id WHERE r.id=? AND t.project_root=? AND r.kind IN ('report','pipeline')",
             (&report_id,root), |r| r.get(0)).optional()?))?;
         let Some(task) = task else { continue };
-        let publisher = Publisher::new(source);
-        let count = args["limit"].as_u64().unwrap_or(4000) as usize;
-        let page = if let Some(start) = args["start"].as_u64() {
-            publisher.immutable_report_from(&task, &report_id, start, count)?
-        } else {
-            publisher.read_report(&task, &report_id, args["cursor"].as_str(), count)?
-        };
-        let metadata = source.read(|db| Ok(db.query_row(
-            "SELECT e.title,e.summary,e.author,r.kind,e.size_bytes,coalesce(p.source_revision,0),coalesce(p.artifacts,'[]'),r.created_at,e.updated_at
-             FROM reports r JOIN editions e ON e.report_id=r.id LEFT JOIN report_provenance p ON p.edition_sequence=e.sequence
-             WHERE r.id=? AND r.task_id=? ORDER BY e.sequence DESC LIMIT 1",
-            (&report_id, &task), |r| Ok(json!({
-                "title":r.get::<_,String>(0)?,"summary":r.get::<_,String>(1)?,"author":r.get::<_,String>(2)?,
-                "kind":r.get::<_,String>(3)?,"size_bytes":r.get::<_,i64>(4)?,"source_revision":r.get::<_,i64>(5)?,
-                "artifacts":r.get::<_,String>(6)?,"created_at":r.get::<_,String>(7)?,"updated_at":r.get::<_,String>(8)?
-            })))?))?;
-        let mut value = json!({"report_id":report_id,"task_id":task,"markdown":page.markdown,"sha256":page.sha256,
-            "total_characters":page.total_characters,"next_cursor":page.next_cursor});
-        for (k,v) in metadata.as_object().unwrap() { value[k] = v.clone(); }
-        value["artifacts"] = serde_json::from_str(metadata["artifacts"].as_str().unwrap_or("[]"))?;
+        let (page, sequence) = Publisher::new(source).committed_report_page(
+            &task,
+            &report_id,
+            args["cursor"].as_str(),
+            args["start"].as_u64(),
+            args["limit"].as_u64().unwrap_or(4000) as usize,
+        )?;
+        let mut value = crate::native_documents::published_report_value(
+            source, &task, &report_id, page, sequence,
+        )?;
         value["source_attachments"] = json!([]);
         if found.is_some() {
             return Err(CoreError::Refused("report_project_required"));
@@ -86,11 +82,18 @@ pub(crate) fn read_report_content(
         found = Some((project.project_id.clone(), value));
     }
     let final_projects = crate::local::read_registry(&state.join("projects.json"))?;
-    if projects.iter().map(|p| (&p.project_id, &p.canonical_root)).ne(
-        final_projects.iter().map(|p| (&p.project_id, &p.canonical_root))) {
+    if projects
+        .iter()
+        .map(|p| (&p.project_id, &p.canonical_root))
+        .ne(final_projects
+            .iter()
+            .map(|p| (&p.project_id, &p.canonical_root)))
+    {
         return Err(CoreError::Refused("related_registry_changed"));
     }
-    found.map(|(_, value)| value).ok_or(CoreError::Refused("not_found"))
+    found
+        .map(|(_, value)| value)
+        .ok_or(CoreError::Refused("not_found"))
 }
 
 fn id_char(c: char) -> bool {
@@ -183,9 +186,14 @@ fn workspace_task(
                 let execution: Option<String> = r.get(5)?;
                 let epoch: Option<i64> = r.get(6)?;
                 let options: Option<String> = r.get(7)?;
-                let marker = options.as_deref().and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                    .and_then(|value| value["startedRenameMarker"].as_i64()).unwrap_or(0);
-                execution.zip(epoch).map(|(execution, epoch)| cortex_core::workspace::edits::started_rename_version(&execution, epoch, marker))
+                let marker = options
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .and_then(|value| value["startedRenameMarker"].as_i64())
+                    .unwrap_or(0);
+                execution.zip(epoch).map(|(execution, epoch)| {
+                    cortex_core::workspace::edits::started_rename_version(&execution, epoch, marker)
+                })
             },
         })
     })?;
@@ -680,6 +688,160 @@ mod tests {
     }
 
     #[test]
+    fn cross_task_and_registered_report_pages_preserve_pending_publication_cleanup() {
+        use cortex_core::channels::{self, Principal};
+
+        let mut fixture = Fixture::new();
+        let reader = fixture.open("wp_reader");
+        let remote = fixture.open("wp_reports");
+        let owner = TaskMachine::new(&reader)
+            .create("t_reader", "Read published material", "fixture")
+            .unwrap();
+        let (credential, identity) = reader
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t_reader'",
+                    [],
+                )?;
+                let credential =
+                    channels::issue_tx(db, "t_reader", &owner, Principal::Coordinator)?;
+                channels::bind_session_tx(db, &credential, "fixture-session")?;
+                let identity =
+                    channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
+                Ok((credential, identity))
+            })
+            .unwrap();
+        let offered = cortex_engine::schema::catalogue(
+            &identity.role,
+            identity.profile.as_deref(),
+            identity.stage.as_deref(),
+        )
+        .unwrap();
+
+        for (source, project) in [(&reader, None), (&remote, Some("wp_reports"))] {
+            let task = "t_producer";
+            create(source, task, "Publish evidence");
+            let (id, body) = publish(source, task, "report");
+            let sha256 = format!("{:x}", Sha256::digest(body.as_bytes()));
+            let (draft, path): (String, String) = source
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT id,path FROM drafts WHERE published_report_id=?",
+                        [&id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?)
+                })
+                .unwrap();
+            // Recreate the durable state after the edition commits and before
+            // reconciliation unlinks the draft and clears its deletion intent.
+            use std::{io::Write, os::unix::fs::OpenOptionsExt};
+            fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap()
+                .write_all(body.as_bytes())
+                .unwrap();
+            source
+                .write(|db| {
+                    db.execute(
+                        "INSERT INTO pending_source_deletions VALUES (?,?,?,?)",
+                        (task, &draft, &path, &sha256),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let published_path = source.key().directory().join(task).join(format!("{id}.md"));
+            let persisted = || {
+                source
+                    .read(|db| {
+                        Ok(db.query_row(
+                "SELECT d.published_report_id,d.published_digest,p.path,p.digest,e.sequence,e.digest
+                 FROM drafts d JOIN pending_source_deletions p ON p.draft_id=d.id
+                 JOIN editions e ON e.report_id=d.published_report_id WHERE d.id=?",
+                [&draft], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?, row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?, row.get::<_, String>(5)?)),
+            )?)
+                    })
+                    .unwrap()
+            };
+            let before = persisted();
+            let direct = |args: &Value| {
+                crate::native_documents::workspace_read_tool(
+                    &reader,
+                    Some(&fixture.root),
+                    &credential,
+                    &identity,
+                    "read_report",
+                    args,
+                )
+            };
+            let batch = |args: &Value| json!({"calls":[{"id":"report","tool":"read_report","arguments":args}]});
+
+            let mut first = json!({"report_id":id,"limit":7,"start":1});
+            if let Some(project) = project {
+                first["project_id"] = json!(project);
+            }
+            for batched in [false, true] {
+                let mut args = first.clone();
+                let mut read = String::new();
+                loop {
+                    if batched {
+                        crate::native_batch::preflight(&offered, &batch(&args)).unwrap();
+                    }
+                    // Batch dispatch uses the same workspace read route after preflight.
+                    let (page, receipt) = direct(&args).unwrap();
+                    assert!(receipt.is_none());
+                    assert_eq!(page["sha256"], sha256);
+                    read.push_str(page["markdown"].as_str().unwrap());
+                    let Some(cursor) = page["next_cursor"].as_str() else {
+                        break;
+                    };
+                    args.as_object_mut().unwrap().remove("start");
+                    args.as_object_mut().unwrap().remove("report_id");
+                    args["cursor"] = json!(cursor);
+                }
+                assert_eq!(read, body.chars().skip(1).collect::<String>());
+            }
+            assert_eq!(fs::read_to_string(path).unwrap(), body);
+            assert_eq!(fs::read_to_string(published_path).unwrap(), body);
+            assert_eq!(persisted(), before);
+        }
+    }
+
+    #[test]
+    fn positioned_report_read_contract_is_shared_by_direct_and_batched_calls() {
+        let offered = cortex_engine::schema::catalogue("coordinator", None, None).unwrap();
+        let report = offered
+            .iter()
+            .find(|tool| tool["name"] == "read_report")
+            .unwrap();
+        for project in [None, Some("wp_foreign")] {
+            let mut args = json!({"report_id":"r_0123456789ab","start":0,"cursor":"cursor"});
+            if let Some(project) = project {
+                args["project_id"] = json!(project);
+            }
+            let batch = |args: &Value| json!({"calls":[{"id":"report","tool":"read_report","arguments":args}]});
+            let direct =
+                cortex_engine::schema::validate(&report["inputSchema"], &args).unwrap_err();
+            let cortex_engine::Error::InvalidField { reason, .. } = direct else {
+                panic!("unexpected direct error: {direct:?}");
+            };
+            assert_eq!(reason, "excluded_value");
+            let invalid_batch = batch(&args);
+            let (code, _, member) =
+                crate::native_batch::preflight(&offered, &invalid_batch).unwrap_err();
+            assert_eq!(code, "invalid_arguments");
+            assert_eq!(member, Some(("read_report", reason)));
+            args.as_object_mut().unwrap().remove("start");
+            cortex_engine::schema::validate(&report["inputSchema"], &args).unwrap();
+            crate::native_batch::preflight(&offered, &batch(&args)).unwrap();
+        }
+    }
+
+    #[test]
     fn published_pages_and_catalogues_do_not_write_or_transfer_authority() {
         let mut fixture = Fixture::new();
         let source = fixture.open("wp_source");
@@ -713,13 +875,22 @@ mod tests {
         loop {
             let page = read_report_content(&source, &fixture.root, &worker, &remote_args).unwrap();
             remote_body.push_str(page["markdown"].as_str().unwrap());
-            if page["next_cursor"].is_null() { break; }
+            if page["next_cursor"].is_null() {
+                break;
+            }
             remote_args["cursor"] = page["next_cursor"].clone();
         }
         assert_eq!(body, remote_body);
         let args = json!({"project_id":"wp_target","report_id":older,"limit":7});
-        assert_eq!(source.read(|db| Ok(db.query_row(
-            "SELECT count(*) FROM deliveries", [], |r| r.get::<_, i64>(0))?)).unwrap(), 0);
+        assert_eq!(
+            source
+                .read(
+                    |db| Ok(db.query_row("SELECT count(*) FROM deliveries", [], |r| r
+                        .get::<_, i64>(0))?)
+                )
+                .unwrap(),
+            0
+        );
         let mut another = worker;
         another.attempt = "replacement".into();
         assert_eq!(

@@ -206,15 +206,20 @@ fn failure(update: &Value, cortex: bool) -> Option<String> {
             .filter_map(|v| v.as_str()),
     );
     let reason = |v: &Value| {
-        v["message"].as_str()
+        v["message"]
+            .as_str()
             .or_else(|| v["hint"].as_str())
             .or_else(|| cortex.then(|| command_failure_hint(v)).flatten())
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
     };
-    let structured = [&raw["structuredContent"], &raw["result"]["structuredContent"], raw]
-        .into_iter()
-        .find_map(reason);
+    let structured = [
+        &raw["structuredContent"],
+        &raw["result"]["structuredContent"],
+        raw,
+    ]
+    .into_iter()
+    .find_map(reason);
     let message = structured
         .or_else(|| {
             texts.iter().find_map(|t| {
@@ -234,7 +239,9 @@ fn failure(update: &Value, cortex: bool) -> Option<String> {
 /// for known terminal receipts instead of dumping the raw result into the error.
 fn command_failure_hint(v: &Value) -> Option<&'static str> {
     if v["settled"] != true
-        || !v["tool_call_ref"].as_str().is_some_and(|r| r.starts_with("native-command:"))
+        || !v["tool_call_ref"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("native-command:"))
     {
         return None;
     }
@@ -253,7 +260,8 @@ fn failure_detail(update: &Value, prior: &Value, cortex: bool) -> Value {
     fn code(v: &Value) -> Option<&str> {
         v.as_str().filter(|s| {
             (1..=64).contains(&s.len())
-                && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
                 && !crate::machine::secret_name(s)
                 && redacted(s, 64) == *s
         })
@@ -261,26 +269,42 @@ fn failure_detail(update: &Value, prior: &Value, cortex: bool) -> Value {
 
     let raw = &update["rawOutput"];
     let result = &raw["result"];
-    let parsed = cortex.then(|| {
-        output_text(raw, 0)
-            .or_else(|| output_text(&update["content"], 0))
-            .filter(|text| text.len() <= TEXT_LIMIT)
-            .and_then(|text| serde_json::from_str::<Value>(unfenced(&text)).ok())
-    }).flatten().unwrap_or(Value::Null);
-    let envelope = [&result["structuredContent"], &raw["structuredContent"], &parsed, raw];
-    let reported = cortex.then(|| {
-        [&raw["error"]["data"]["code"], &raw["error"]["code"]]
-            .into_iter()
-            .chain(envelope.iter().map(|v| &v["code"]))
-            .chain(envelope.iter().map(|v| &v["error"]))
-            .chain(envelope.iter().map(|v| &v["failure"]))
-            .find_map(code)
-    }).flatten();
+    let parsed = cortex
+        .then(|| {
+            output_text(raw, 0)
+                .or_else(|| output_text(&update["content"], 0))
+                .filter(|text| text.len() <= TEXT_LIMIT)
+                .and_then(|text| serde_json::from_str::<Value>(unfenced(&text)).ok())
+        })
+        .flatten()
+        .unwrap_or(Value::Null);
+    let envelope = [
+        &result["structuredContent"],
+        &raw["structuredContent"],
+        &parsed,
+        raw,
+    ];
+    let reported = cortex
+        .then(|| {
+            [&raw["error"]["data"]["code"], &raw["error"]["code"]]
+                .into_iter()
+                .chain(envelope.iter().map(|v| &v["code"]))
+                .chain(envelope.iter().map(|v| &v["error"]))
+                .chain(envelope.iter().map(|v| &v["failure"]))
+                .find_map(code)
+        })
+        .flatten();
     let kind = update["kind"].as_str().or_else(|| prior["kind"].as_str());
-    let exit = [&raw["exitCode"], &raw["exit_code"], &result["exit_code"],
-        &result["structuredContent"]["exit_code"], &raw["structuredContent"]["exit_code"],
-        &parsed["exit_code"]]
-        .into_iter().find_map(Value::as_i64);
+    let exit = [
+        &raw["exitCode"],
+        &raw["exit_code"],
+        &result["exit_code"],
+        &result["structuredContent"]["exit_code"],
+        &raw["structuredContent"]["exit_code"],
+        &parsed["exit_code"],
+    ]
+    .into_iter()
+    .find_map(Value::as_i64);
     let (code, reason) = if let Some(code) = reported {
         (code, "tool_reported_code")
     } else if exit.is_some_and(|exit| exit != 0) {
@@ -288,12 +312,15 @@ fn failure_detail(update: &Value, prior: &Value, cortex: bool) -> Value {
     } else if raw["error"]["code"].is_number() {
         ("tool_rpc_failed", "rpc_error_without_tool_code")
     } else {
-        (match (cortex, kind) {
-            (true, _) => "cortex_tool_failed",
-            (_, Some("edit")) => "native_edit_failed",
-            (_, Some("execute")) => "native_command_failed",
-            _ => "native_tool_failed",
-        }, "engine_reported_failure_without_code")
+        (
+            match (cortex, kind) {
+                (true, _) => "cortex_tool_failed",
+                (_, Some("edit")) => "native_edit_failed",
+                (_, Some("execute")) => "native_command_failed",
+                _ => "native_tool_failed",
+            },
+            "engine_reported_failure_without_code",
+        )
     };
     json!({"code":code,"reason":reason,"exit_code":exit})
 }
@@ -306,64 +333,104 @@ fn batch_display(update: &Value, safe: &mut Value) -> bool {
         return false; // Keep the engine's transport refusal.
     }
     let parsed;
-    let envelope = [&raw["result"]["structuredContent"], &raw["structuredContent"], raw]
-        .into_iter()
-        .find(|v| v.is_object() && (v["results"].is_array() || v["code"].is_string()));
+    let envelope = [
+        &raw["result"]["structuredContent"],
+        &raw["structuredContent"],
+        raw,
+    ]
+    .into_iter()
+    .find(|v| v.is_object() && (v["results"].is_array() || v["code"].is_string()));
     let envelope = match envelope {
         Some(value) => value,
         None => {
-            let Some(text) = output_text(raw, 0)
-                .or_else(|| output_text(&update["content"], 0)) else { return false };
-            let Ok(value) = serde_json::from_str::<Value>(unfenced(&text)) else { return false };
+            let Some(text) = output_text(raw, 0).or_else(|| output_text(&update["content"], 0))
+            else {
+                return false;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(unfenced(&text)) else {
+                return false;
+            };
             parsed = value;
             &parsed
         }
     };
     if let (Some(code), Some(field), Some(tool), Some(reason)) = (
-        envelope["code"].as_str(), envelope["field"].as_str(),
-        envelope["tool"].as_str(), envelope["reason"].as_str(),
+        envelope["code"].as_str(),
+        envelope["field"].as_str(),
+        envelope["tool"].as_str(),
+        envelope["reason"].as_str(),
     ) {
         if code == "invalid_arguments" {
             safe["failure"] = json!(redacted(
-                &format!("No reads ran. {tool}: {field} ({reason})."), 1000));
+                &format!("No reads ran. {tool}: {field} ({reason})."),
+                1000
+            ));
             return true;
         }
     }
-    let Some(items) = envelope["results"].as_array().filter(|a| (1..=8).contains(&a.len()))
-        else { return false };
+    let Some(items) = envelope["results"]
+        .as_array()
+        .filter(|a| (1..=8).contains(&a.len()))
+    else {
+        return false;
+    };
     let (mut paged, mut deferred, mut images, mut errors, mut unrun) =
         (0, 0, 0, Vec::new(), Vec::new());
+    let mut members = Vec::with_capacity(items.len());
     for item in items {
-        let (Some(id), Some(tool)) = (item["id"].as_str(), item["tool"].as_str())
-            else { return false };
-        match item["status"].as_str() {
+        let (Some(id), Some(tool)) = (item["id"].as_str(), item["tool"].as_str()) else {
+            return false;
+        };
+        let status = match item["status"].as_str() {
             Some("ok") => {
                 let page = &item["result"];
-                if ["next_cursor", "next_offset", "next_column", "next_answered_after"]
-                    .iter().any(|key| page[*key].is_string() || page[*key].is_number())
+                if [
+                    "next_cursor",
+                    "next_offset",
+                    "next_column",
+                    "next_answered_after",
+                ]
+                .iter()
+                .any(|key| page[*key].is_string() || page[*key].is_number())
                 {
                     paged += 1;
+                    "paged"
+                } else {
+                    "ok"
                 }
             }
-            Some("deferred") if item["reason"] == "image_requires_individual_read" => images += 1,
-            Some("deferred") => deferred += 1,
+            Some("deferred") if item["reason"] == "image_requires_individual_read" => {
+                images += 1;
+                "image_deferred"
+            }
+            Some("deferred") => {
+                deferred += 1;
+                "deferred"
+            }
             Some("error") => {
                 let code = item["error"]["code"].as_str().unwrap_or("tool_error");
                 errors.push(format!("{id} ({tool}: {code})"));
+                "error"
             }
             Some("not_run") => {
                 let reason = item["reason"].as_str().unwrap_or("not_run");
                 unrun.push(format!("{id} ({tool}: {reason})"));
+                "not_run"
             }
             _ => return false,
-        }
+        };
+        members.push(json!({"id":redacted(id, 64),"tool":redacted(tool, 64),"status":status}));
     }
+    // Keep individual outcomes identifiable even when a read body clips the display text.
+    safe["batchResults"] = json!(members);
     let mut notices = Vec::new();
     if paged > 0 {
         notices.push(format!("More pages to read ({paged})."));
     }
     if deferred > 0 {
-        notices.push(format!("Results retained for a separate read ({deferred})."));
+        notices.push(format!(
+            "Results retained for a separate read ({deferred})."
+        ));
     }
     if images > 0 {
         notices.push(format!("Images require an individual read ({images})."));
@@ -380,8 +447,10 @@ fn batch_display(update: &Value, safe: &mut Value) -> bool {
     }
     if problems.is_empty() {
         // Don't hide a transport failure or an unexplained incomplete envelope.
-        return envelope["outcome"] == "complete" && safe["status"] != "failed"
-            && raw["isError"] != true && raw["result"]["isError"] != true;
+        return envelope["outcome"] == "complete"
+            && safe["status"] != "failed"
+            && raw["isError"] != true
+            && raw["result"]["isError"] != true;
     }
     safe["failure"] = json!(redacted(&problems.join(" "), 1000));
     true
@@ -391,7 +460,10 @@ fn batch_display(update: &Value, safe: &mut Value) -> bool {
 /// reply for this exact tool and a settled bound receipt can correct the display
 /// status. Opaque engine failures and contradictory RPC errors stay failed.
 fn observed_command_wait(update: &Value, title: Option<&str>) -> bool {
-    if !matches!(title, Some("mcp__cortex__command_wait" | "mcp.cortex.command_wait")) {
+    if !matches!(
+        title,
+        Some("mcp__cortex__command_wait" | "mcp.cortex.command_wait")
+    ) {
         return false;
     }
     let raw = &update["rawOutput"];
@@ -402,8 +474,13 @@ fn observed_command_wait(update: &Value, title: Option<&str>) -> bool {
         let v = &reply["structuredContent"];
         reply["isError"] == false
             && v["settled"] == true
-            && v["tool_call_ref"].as_str().is_some_and(|r| r.starts_with("native-command:"))
-            && matches!(v["operation"].as_str(), Some("command_run" | "outside_command"))
+            && v["tool_call_ref"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("native-command:"))
+            && matches!(
+                v["operation"].as_str(),
+                Some("command_run" | "outside_command")
+            )
             && match v["state"].as_str() {
                 Some("exited") => v["complete"] == true && v["exit_code"].as_i64().is_some(),
                 Some("incomplete") => v["complete"] == false,
@@ -424,9 +501,14 @@ fn selected(update: &Value, safe: &mut Value, prior: &Value, role: &str) {
     }
     let title = update["title"].as_str().or_else(|| prior["title"].as_str());
     let cortex = title.is_some_and(|t| t.contains("mcp__cortex__") || t.contains("mcp.cortex."));
-    let batch = title.is_some_and(|t| t.ends_with("mcp__cortex__read_batch") || t.ends_with("mcp.cortex.read_batch"));
+    let batch = title.is_some_and(|t| {
+        t.ends_with("mcp__cortex__read_batch") || t.ends_with("mcp.cortex.read_batch")
+    });
     let tool = update["title"].as_str().or_else(|| {
-        prior["title"].as_str()?.strip_prefix(role)?.strip_prefix(": ")
+        prior["title"]
+            .as_str()?
+            .strip_prefix(role)?
+            .strip_prefix(": ")
     });
     if safe["status"] == "failed" && observed_command_wait(update, tool) {
         safe["status"] = json!("completed");
@@ -535,7 +617,11 @@ fn display(
             if let Some(notice) = update["_meta"].get("cortexMcpServerStatus") {
                 safe["_meta"]["cortexMcpServerStatus"] = notice.clone();
             }
-            if let Some(failure) = safe.get_mut("_meta").and_then(|meta| meta.get_mut("cortexToolFailure")).and_then(Value::as_object_mut) {
+            if let Some(failure) = safe
+                .get_mut("_meta")
+                .and_then(|meta| meta.get_mut("cortexToolFailure"))
+                .and_then(Value::as_object_mut)
+            {
                 failure.insert("role".into(), json!(role));
             }
             Some(Display::Update(safe))
@@ -561,7 +647,9 @@ fn prior_call(
     attempt: &str,
     update: &Value,
 ) -> CoreResult<Value> {
-    let selectable = ["rawInput", "content", "rawOutput"].iter().any(|k| !update[*k].is_null());
+    let selectable = ["rawInput", "content", "rawOutput"]
+        .iter()
+        .any(|k| !update[*k].is_null());
     let failed = update["status"] == "failed";
     let call = update["toolCallId"]
         .as_str()
@@ -611,19 +699,31 @@ pub(crate) async fn record(
     engine: cortex_engine::environment::EngineKind,
     params: Value,
 ) -> CoreResult<()> {
+    record_in_turn(executor, credential, engine_session, engine, params, None).await
+}
+
+pub(crate) async fn record_in_turn(
+    executor: &Arc<StoreExecutor>,
+    credential: &Credential,
+    engine_session: &str,
+    engine: cortex_engine::environment::EngineKind,
+    params: Value,
+    reply_turn: Option<&str>,
+) -> CoreResult<()> {
     let credential = credential.clone();
     let engine_session = engine_session.to_owned();
     // Classification needs no store: an update with no display row writes nothing.
     match display(&params, &engine_session, "", "", &json!({}))? {
         None => Ok(()),
         Some(Display::Message(text, engine_id)) => {
+            let reply_turn = reply_turn.map(str::to_owned);
             executor.write_deferred(move |db| {
                 record_tx(
                     db,
                     &credential,
                     &engine_session,
                     &Value::Null,
-                    Some((text, engine_id)),
+                    Some((text, engine_id, reply_turn)),
                     None,
                 )
                 .map(|_| ())
@@ -632,7 +732,15 @@ pub(crate) async fn record(
         }
         Some(Display::Update(_)) => executor
             .write(move |db| {
-                record_tx(db, &credential, &engine_session, &params, None, Some(engine)).map(|_| ())
+                record_tx(
+                    db,
+                    &credential,
+                    &engine_session,
+                    &params,
+                    None,
+                    Some(engine),
+                )
+                .map(|_| ())
             })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))?,
@@ -646,6 +754,7 @@ pub(crate) async fn record_steering_reply(
     engine_session: &str,
     handoff: i64,
     params: &Value,
+    reply_turn: Option<&str>,
 ) -> CoreResult<Option<i64>> {
     let Some(Display::Message(text, engine_id)) =
         display(params, engine_session, "", "", &json!({}))?
@@ -657,10 +766,11 @@ pub(crate) async fn record_steering_reply(
     }
     let credential = credential.clone();
     let engine_session = engine_session.to_owned();
+    let reply_turn = reply_turn.map(str::to_owned);
     executor.write(move |db| {
         let identity = cortex_core::channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
         let Some((session, seq)) = record_tx(
-            db, &credential, &engine_session, &Value::Null, Some((text, engine_id)), None,
+            db, &credential, &engine_session, &Value::Null, Some((text, engine_id, reply_turn)), None,
         )? else {
             return Ok(None);
         };
@@ -670,6 +780,22 @@ pub(crate) async fn record_steering_reply(
     })?.await.map_err(|_| CoreError::Refused("native_host_closed"))?
 }
 
+/// Append the Workspace-only display boundary in the same writer transaction as turn settlement.
+pub(crate) fn close_reply_tx(db: &rusqlite::Connection, task: &str, turn: &str) -> CoreResult<()> {
+    db.execute(
+        "INSERT INTO host_updates(session_id,seq,update_json,created_at)
+         SELECT s.session_id,
+                max(coalesce((SELECT max(seq) FROM host_transcript WHERE session_id=s.session_id),-1),
+                    coalesce((SELECT max(seq) FROM host_updates WHERE session_id=s.session_id),-1))+1,
+                ?2, ?3
+         FROM acp_host_sessions s WHERE s.task_id=?1 AND s.client_info=?4",
+        (task, json!({"sessionUpdate":"workspace_reply_closed","replyTurn":turn,
+            "toolCallId":format!("workspace-reply-closed:{turn}")}).to_string(),
+            cortex_core::now(), r#"{"name":"cortex-native"}"#),
+    )?;
+    Ok(())
+}
+
 /// One display row in every display session of the bound task: `message` is a
 /// streamed message's text and engine identity; otherwise `params` is the update.
 fn record_tx(
@@ -677,7 +803,7 @@ fn record_tx(
     credential: &Credential,
     engine_session: &str,
     params: &Value,
-    message: Option<(String, Option<String>)>,
+    message: Option<(String, Option<String>, Option<String>)>,
     engine: Option<cortex_engine::environment::EngineKind>,
 ) -> CoreResult<Option<(String, i64)>> {
     // Final updates may arrive after result_submit revoked the channel. Bind
@@ -703,15 +829,20 @@ fn record_tx(
         return Err(CoreError::Refused("native_activity_binding_invalid"));
     }
     let (task, attempt, role) = &rows[0];
+    let reply_turn = message.as_ref().and_then(|(_, _, turn)| turn.clone());
     let item = match message {
-        Some((text, engine_id)) => Display::Message(text, engine_id),
+        Some((text, engine_id, _)) => Display::Message(text, engine_id),
         None => {
             let prior = prior_call(db, task, attempt, &params["update"])?;
             let Some(mut item) = display(params, engine_session, attempt, role, &prior)? else {
                 return Ok(None);
             };
             if let (Display::Update(update), Some(engine)) = (&mut item, engine) {
-                if let Some(failure) = update.get_mut("_meta").and_then(|meta| meta.get_mut("cortexToolFailure")).and_then(Value::as_object_mut) {
+                if let Some(failure) = update
+                    .get_mut("_meta")
+                    .and_then(|meta| meta.get_mut("cortexToolFailure"))
+                    .and_then(Value::as_object_mut)
+                {
                     failure.insert("engine".into(), json!(engine.name()));
                 }
             }
@@ -721,9 +852,9 @@ fn record_tx(
     // Every chunk the engine emits is recorded in every display session (the
     // Workspace `cortex-native` and the incoming ACP `cortex-rust-acp`), also
     // after the coordinator's question commit: a message is never cut short.
-    let sessions = db.prepare("SELECT s.session_id FROM acp_host_sessions s
-            WHERE s.task_id=? AND (s.client_info=? OR json_extract(s.client_info,'$.name')='cortex-rust-acp')")?
-            .query_map((task,r#"{"name":"cortex-native"}"#),|r|r.get::<_,String>(0))?
+    let sessions = db.prepare("SELECT s.session_id,s.client_info=?2 FROM acp_host_sessions s
+            WHERE s.task_id=?1 AND (s.client_info=?2 OR json_extract(s.client_info,'$.name')='cortex-rust-acp')")?
+            .query_map((task,r#"{"name":"cortex-native"}"#),|r| Ok((r.get::<_,String>(0)?, r.get::<_,bool>(1)?)))?
             .collect::<Result<Vec<_>,_>>()?;
     if sessions.len() > 2 {
         return Err(CoreError::Refused("native_activity_binding_ambiguous"));
@@ -734,14 +865,8 @@ fn record_tx(
     let workspace_only =
         matches!(&item, Display::Update(u) if u["sessionUpdate"] == "compaction_update");
     let mut receipt = None;
-    for session in &sessions {
-        if workspace_only
-            && !db.query_row(
-                "SELECT client_info=? FROM acp_host_sessions WHERE session_id=?",
-                (r#"{"name":"cortex-native"}"#, session),
-                |r| r.get::<_, bool>(0),
-            )?
-        {
+    for (session, is_workspace) in &sessions {
+        if workspace_only && !*is_workspace {
             continue;
         }
         let seq: i64 = db.query_row(
@@ -754,12 +879,25 @@ fn record_tx(
             Display::Message(text, engine_id) => {
                 // One streamed message is one identity: chunks that follow each
                 // other directly in this attempt share the first chunk's id.
-                let own = format!("{attempt}:");
+                let mut own = format!("{attempt}:");
+                if let Some(turn) = reply_turn.as_ref().filter(|_| *is_workspace) {
+                    use cortex_core::projections::WORKSPACE_REPLY_PREFIX;
+                    own.push_str(WORKSPACE_REPLY_PREFIX);
+                    own.push_str(turn);
+                    own.push(':');
+                }
                 // A chunk continues the previous message only within the same engine
                 // turn: a turn this channel settled after that chunk starts a new one.
-                let previous: Option<Option<String>> = db.query_row(
-                    PREVIOUS_MESSAGE_SQL,
-                    (session, seq - 1, task, &credential.channel_id), |r| r.get(0)).optional()?;
+                let previous: Option<Option<String>> = db
+                    .query_row(
+                        PREVIOUS_MESSAGE_SQL,
+                        (session, seq - 1, task, &credential.channel_id),
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let engine_id = engine_id
+                    .as_ref()
+                    .filter(|id| !id.starts_with(cortex_core::projections::WORKSPACE_REPLY_PREFIX));
                 let message_id = match (engine_id, previous.flatten()) {
                     (Some(id), _) => format!("{own}{id}"),
                     (None, Some(id)) if id.starts_with(&own) => id,
@@ -827,20 +965,34 @@ mod tests {
                     for seq in 0..=5 {
                         let query = |sql| -> Option<Option<String>> {
                             db.query_row(sql, ("s", seq, task, &channel), |r| r.get(0))
-                                .optional().unwrap()
+                                .optional()
+                                .unwrap()
                         };
-                        assert_eq!(query(PREVIOUS_MESSAGE_SQL), query(original), "{task}/{channel}/{seq}");
+                        assert_eq!(
+                            query(PREVIOUS_MESSAGE_SQL),
+                            query(original),
+                            "{task}/{channel}/{seq}"
+                        );
                     }
                 }
             }
         };
-        let plan = db.prepare(&format!("EXPLAIN QUERY PLAN {PREVIOUS_MESSAGE_SQL}")).unwrap()
-            .query_map(("s", 1, "t", "c1"), |r| r.get::<_, String>(3)).unwrap()
-            .collect::<Result<Vec<_>, _>>().unwrap();
-        assert!(plan.iter().any(|row| row.contains("runtime_events_settled_channel_time")
-            && row.contains("task_id=? AND <expr>=?")), "{plan:?}");
+        let plan = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {PREVIOUS_MESSAGE_SQL}"))
+            .unwrap()
+            .query_map(("s", 1, "t", "c1"), |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|row| row.contains("runtime_events_settled_channel_time")
+                    && row.contains("task_id=? AND <expr>=?")),
+            "{plan:?}"
+        );
         assert_equivalent();
-        db.execute_batch("DROP INDEX runtime_events_settled_channel_time").unwrap();
+        db.execute_batch("DROP INDEX runtime_events_settled_channel_time")
+            .unwrap();
         assert_equivalent();
     }
     /// The next chunk number is two indexed maxima; it equals the former scan of both tables.
@@ -864,7 +1016,8 @@ mod tests {
             db.execute("INSERT INTO host_transcript(session_id,seq,kind,text,created_at) VALUES ('s',?,'agent_message','x','t')", [n]).unwrap();
         }
         assert_eq!(next("s"), (5, 5));
-        db.execute("INSERT INTO host_updates VALUES ('s',9,'{}','t')", []).unwrap();
+        db.execute("INSERT INTO host_updates VALUES ('s',9,'{}','t')", [])
+            .unwrap();
         db.execute("INSERT INTO host_transcript(session_id,seq,kind,text,created_at) VALUES ('other',40,'agent_message','x','t')", []).unwrap();
         assert_eq!(next("s"), (10, 10));
         assert_eq!(next("other"), (41, 41));
@@ -922,16 +1075,28 @@ mod tests {
         async fn chunk(&self, text: &str) {
             let update = json!({"sessionId":"wire","update":{"sessionUpdate":"agent_message_chunk",
                 "content":{"type":"text","text":text}}});
-            record(self.executor(), &self.credential, "wire", cortex_engine::environment::EngineKind::Claude, update)
-                .await
-                .unwrap();
+            record(
+                self.executor(),
+                &self.credential,
+                "wire",
+                cortex_engine::environment::EngineKind::Claude,
+                update,
+            )
+            .await
+            .unwrap();
         }
         async fn tool(&self, call: &str) {
             let update = json!({"sessionId":"wire","update":{"sessionUpdate":"tool_call",
                 "toolCallId":call,"title":"Read","status":"pending"}});
-            record(self.executor(), &self.credential, "wire", cortex_engine::environment::EngineKind::Claude, update)
-                .await
-                .unwrap();
+            record(
+                self.executor(),
+                &self.credential,
+                "wire",
+                cortex_engine::environment::EngineKind::Claude,
+                update,
+            )
+            .await
+            .unwrap();
         }
         /// Every display row, read by an ordinary writer job: deferred rows commit first.
         async fn rows(&self) -> Vec<(i64, String, Option<String>)> {
@@ -960,6 +1125,42 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.root);
         }
     }
+    #[tokio::test]
+    async fn native_streamed_messages_and_the_first_steering_reply_are_history_changes() {
+        let s = Streaming::new();
+        let root = s.root.to_string_lossy().into_owned();
+        s.executor().write(move |db| {
+            db.execute("INSERT INTO workspace_projects VALUES ('p',?,'owner','now',1)", [&root])?;
+            db.execute("INSERT INTO workspace_tasks(task_id,project_id,description,execution_id,created_at)
+                VALUES ('draft','p','goal','execution','now')", [])?;
+            db.execute("INSERT INTO workspace_executions VALUES ('execution','draft','t','display',1,1,'now')", [])?;
+            Ok(())
+        }).unwrap().await.unwrap().unwrap();
+        s.chunk("ordinary").await;
+        // Commit the ordinary chunk separately. The writer may otherwise batch
+        // it with the steering reply and coalesce their transcript invalidations.
+        let rows = s.rows().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "ordinary");
+        let reply = json!({"sessionId":"wire","update":{"sessionUpdate":"agent_message_chunk",
+            "content":{"type":"text","text":"steered"}}});
+        assert!(
+            record_steering_reply(s.executor(), &s.credential, "wire", 1, &reply, None)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let marks = s.executor().read(|db| {
+            let count = db.query_row("SELECT count(*) FROM host_transcript WHERE session_id='display'", [], |row| row.get::<_,i64>(0))?;
+            let paired = db.prepare("SELECT kind FROM workspace_outbox WHERE entity_id='execution' ORDER BY sequence")?
+                .query_map([], |row| row.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+            Ok((count, paired))
+        }).unwrap().await.unwrap().unwrap();
+        assert_eq!(marks.0, 2);
+        // The steering reply has a durable runtime receipt as well as a display insert.
+        assert_eq!(marks.1, ["execution_history"; 3]);
+    }
+
     /// Streamed chunks no longer commit one by one: they wait in deferred writes that
     /// commit together, still one row per chunk with the identity a chunk committed at
     /// once would get, and every later ordinary write (here a tool update) finds them
@@ -996,6 +1197,43 @@ mod tests {
     }
     /// The settle event of a turn is an ordinary write: the turn's streamed text commits
     /// before it, so the next turn's first chunk starts a new message.
+    #[tokio::test]
+    async fn workspace_reply_boundary_follows_deferred_chunks_without_touching_acp_history() {
+        let s = Streaming::new();
+        let root = s.root.to_string_lossy().into_owned();
+        s.executor().write(move |db| {
+            db.execute("INSERT INTO acp_host_sessions(session_id,project_root,task_id,client_info,client_capabilities,mcp_servers,created_at)
+                VALUES ('client',?,'t','{\"name\":\"cortex-rust-acp\"}','{}','[]',?)", (root, cortex_core::now()))?;
+            Ok(())
+        }).unwrap().await.unwrap().unwrap();
+        let turn = "bbbbbbbbbbbbbbbbbbbbbbbb";
+        for text in ["Hello ", "world."] {
+            record_in_turn(
+                s.executor(), &s.credential, "wire", cortex_engine::environment::EngineKind::Claude,
+                json!({"sessionId":"wire","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}),
+                Some(turn),
+            ).await.unwrap();
+        }
+        let channel = s.credential.channel_id.clone();
+        s.executor().write(move |db| {
+            lifecycle::event_tx(db, "t", "NATIVE_TURN_SETTLED", json!({"channel_id":channel,"stop_reason":"end_turn"}))?;
+            close_reply_tx(db, "t", turn)?;
+            let rows = db.prepare("SELECT session_id,seq,message_id,text FROM host_transcript ORDER BY session_id,seq")?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(rows.len(), 4);
+            assert_eq!((&rows[0].3[..], &rows[1].3[..]), ("Hello ", "world."));
+            assert!(!rows[0].2.contains(turn) && !rows[1].2.contains(turn));
+            assert!(rows[2].2.contains(turn) && rows[2].2 == rows[3].2);
+            let marker: (String, i64, String) = db.query_row(
+                "SELECT session_id,seq,json_extract(update_json,'$.replyTurn') FROM host_updates
+                 WHERE json_extract(update_json,'$.sessionUpdate')='workspace_reply_closed'",
+                [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            assert_eq!(marker, ("display".into(), 2, turn.into()));
+            Ok(())
+        }).unwrap().await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn a_settled_turn_ends_the_streamed_message_and_its_text_commits_first() {
         let s = Streaming::new();
@@ -1047,24 +1285,47 @@ mod tests {
         assert!(convert(invalid, EngineKind::Claude, "ru").is_none());
         let safe = convert(raw, EngineKind::Claude, "ru").unwrap();
         assert!(!safe.to_string().contains("/mcp"));
-        record(f.executor(), &f.credential, "wire", EngineKind::Claude, safe).await.unwrap();
-        f.executor().write(|db| {
-            let count: i64 = db.query_row("SELECT count(*) FROM host_transcript", [], |r| r.get(0))?;
-            assert_eq!(count, 0);
-            let (seq, raw): (i64, String) = db.query_row(
-                "SELECT seq,update_json FROM host_updates WHERE session_id='display'", [],
-                |r| Ok((r.get(0)?, r.get(1)?)))?;
-            let update: Value = serde_json::from_str(&raw)?;
-            assert_eq!(update["sessionUpdate"], "tool_call");
-            assert_eq!(update["_meta"]["cortexMcpServerStatus"], json!({"server":"fixture","status":"failed"}));
-            assert!(update["toolCallId"].as_str().unwrap().ends_with(":mcp-server-status:fixture"));
-            let (text, status) = cortex_core::projections::tool_step(db, "display", seq, &raw)?.unwrap();
-            assert_eq!(status.as_deref(), Some("failed"));
-            assert!(text.contains("Не удалось запустить сервер MCP"), "{text}");
-            assert!(text.contains("mcpServerStatus"), "{text}");
-            assert!(!text.contains("/mcp"), "{text}");
-            Ok(())
-        }).unwrap().await.unwrap().unwrap();
+        record(
+            f.executor(),
+            &f.credential,
+            "wire",
+            EngineKind::Claude,
+            safe,
+        )
+        .await
+        .unwrap();
+        f.executor()
+            .write(|db| {
+                let count: i64 =
+                    db.query_row("SELECT count(*) FROM host_transcript", [], |r| r.get(0))?;
+                assert_eq!(count, 0);
+                let (seq, raw): (i64, String) = db.query_row(
+                    "SELECT seq,update_json FROM host_updates WHERE session_id='display'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let update: Value = serde_json::from_str(&raw)?;
+                assert_eq!(update["sessionUpdate"], "tool_call");
+                assert_eq!(
+                    update["_meta"]["cortexMcpServerStatus"],
+                    json!({"server":"fixture","status":"failed"})
+                );
+                assert!(update["toolCallId"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(":mcp-server-status:fixture"));
+                let (text, status) =
+                    cortex_core::projections::tool_step(db, "display", seq, &raw)?.unwrap();
+                assert_eq!(status.as_deref(), Some("failed"));
+                assert!(text.contains("Не удалось запустить сервер MCP"), "{text}");
+                assert!(text.contains("mcpServerStatus"), "{text}");
+                assert!(!text.contains("/mcp"), "{text}");
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
@@ -1082,8 +1343,15 @@ mod tests {
                 "status":"failed","rawOutput":{"isError":false,"structuredContent":body}});
             let project = |update: &Value, prior: &Value| {
                 let Some(Display::Update(row)) = display(
-                    &json!({"sessionId":"wire","update":update}), "wire","attempt","worker",prior,
-                ).unwrap() else { panic!("missing tool row") };
+                    &json!({"sessionId":"wire","update":update}),
+                    "wire",
+                    "attempt",
+                    "worker",
+                    prior,
+                )
+                .unwrap() else {
+                    panic!("missing tool row")
+                };
                 row
             };
             let row = project(&update, &prior);
@@ -1091,18 +1359,30 @@ mod tests {
             assert!(row["_meta"]["cortexToolFailure"].is_null());
             assert!(row["failure"].is_null());
             assert!(row["rawOutput"].as_str().unwrap().contains(state));
-            let shell = project(&update, &json!({"title":"worker: mcp__cortex__command_run"}));
+            let shell = project(
+                &update,
+                &json!({"title":"worker: mcp__cortex__command_run"}),
+            );
             assert_eq!(shell["status"], "failed");
             if let Some(code) = failure {
                 assert_eq!(shell["_meta"]["cortexToolFailure"]["code"], code);
-                assert!(shell["failure"].as_str().unwrap().contains("retained output"));
+                assert!(shell["failure"]
+                    .as_str()
+                    .unwrap()
+                    .contains("retained output"));
             } else {
-                assert_eq!(shell["_meta"]["cortexToolFailure"]["code"], "command_exit_nonzero");
+                assert_eq!(
+                    shell["_meta"]["cortexToolFailure"]["code"],
+                    "command_exit_nonzero"
+                );
             }
             update["rawOutput"]["isError"] = json!(true);
-            assert_eq!(project(&update,&prior)["status"],"failed");
-            update["rawOutput"].as_object_mut().unwrap().remove("isError");
-            assert_eq!(project(&update,&prior)["status"],"failed");
+            assert_eq!(project(&update, &prior)["status"], "failed");
+            update["rawOutput"]
+                .as_object_mut()
+                .unwrap()
+                .remove("isError");
+            assert_eq!(project(&update, &prior)["status"], "failed");
         }
     }
 
@@ -1118,8 +1398,15 @@ mod tests {
             json!({"sessionUpdate":"tool_call_update","toolCallId":"wait","status":"failed",
                 "content":[{"type":"content","content":{"type":"text","text":format!("```\n{reply}\n```")}}]}),
         ] {
-            record(f.executor(), &f.credential, "wire", EngineKind::Claude,
-                json!({"sessionId":"wire","update":update})).await.unwrap();
+            record(
+                f.executor(),
+                &f.credential,
+                "wire",
+                EngineKind::Claude,
+                json!({"sessionId":"wire","update":update}),
+            )
+            .await
+            .unwrap();
         }
         f.executor().read(|db| {
             let rows: Vec<String> = db.prepare("SELECT update_json FROM host_updates
@@ -1522,22 +1809,32 @@ mod tests {
     fn batch_timeline_distinguishes_pages_deferred_items_and_errors_before_clipping() {
         let title = json!({"title":"mcp.cortex.read_batch"});
         let mut complete = json!({"outcome":"complete","executed_count":2,"returned_count":1,"deferred_count":1,
-            "results":[
-                {"id":"page","tool":"read_large_output","status":"ok","result":{"complete":false,"large_output_id":"lo_page","next_offset":42}},
-                {"id":"later","tool":"read_report","status":"deferred","large_output_id":"lo_example"}
-            ]});
-        let shown = displayed_after(json!({"sessionUpdate":"tool_call_update","toolCallId":"ok",
-            "status":"completed","rawOutput":{"result":{"structuredContent":complete,"isError":false}}}), &title);
+        "results":[
+            {"id":"page","tool":"read_large_output","status":"ok","result":{"complete":false,"large_output_id":"lo_page","next_offset":42}},
+            {"id":"later","tool":"read_report","status":"deferred","large_output_id":"lo_example"}
+        ]});
+        let shown = displayed_after(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"ok",
+            "status":"completed","rawOutput":{"result":{"structuredContent":complete,"isError":false}}}),
+            &title,
+        );
         assert!(shown["failure"].is_null());
-        assert_eq!(shown["batchNotice"], "More pages to read (1). Results retained for a separate read (1).");
+        assert_eq!(
+            shown["batchNotice"],
+            "More pages to read (1). Results retained for a separate read (1)."
+        );
         let mut retained = shown.clone();
         retained["title"] = title["title"].clone();
         let db = rusqlite::Connection::open_in_memory().unwrap();
         let raw = retained.to_string();
         let call = retained["toolCallId"].as_str().unwrap();
-        let (step, _) = cortex_core::projections::tool_step_from(&db, "s", 1, &raw, call, &[raw.clone()])
-            .unwrap().unwrap();
+        let (step, _) =
+            cortex_core::projections::tool_step_from(&db, "s", 1, &raw, call, &[raw.clone()])
+                .unwrap()
+                .unwrap();
         assert!(step.contains("More pages to read (1)."), "{step}");
+        assert!(step.contains(r#""status":"paged""#), "{step}");
+        assert!(step.contains(r#""status":"deferred""#), "{step}");
         assert!(step.contains(r#""status":"completed""#), "{step}");
 
         complete["outcome"] = json!("incomplete");
@@ -1546,18 +1843,36 @@ mod tests {
             json!({"id":"missing","tool":"read_report","status":"error","error":{"code":"not_found"}}),
             json!({"id":"unrun","tool":"list_reports","status":"not_run","reason":"batch_budget_exhausted"}),
         ]);
-        let shown = displayed_after(json!({"sessionUpdate":"tool_call_update","toolCallId":"mixed",
-            "status":"failed","content":[{"type":"content","content":{"type":"text","text":format!("\x60\x60\x60\n{complete}\n\x60\x60\x60")}}]}), &title);
-        assert_eq!(shown["batchNotice"], "More pages to read (1). Results retained for a separate read (1).");
+        let shown = displayed_after(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"mixed",
+            "status":"failed","content":[{"type":"content","content":{"type":"text","text":format!("\x60\x60\x60\n{complete}\n\x60\x60\x60")}}]}),
+            &title,
+        );
+        assert_eq!(
+            shown["batchNotice"],
+            "More pages to read (1). Results retained for a separate read (1)."
+        );
         assert_eq!(shown["failure"], "Failed: missing (read_report: not_found). Did not run: unrun (list_reports: batch_budget_exhausted).");
-        assert!(shown["rawOutput"].as_str().unwrap().ends_with("[Content clipped]"));
+        assert!(shown["rawOutput"]
+            .as_str()
+            .unwrap()
+            .ends_with("[Content clipped]"));
 
         let invalid = crate::native_tool_errors::batch_member_arguments(
-            "calls[4].arguments.limit", "read_report", "number_out_of_bounds");
-        let shown = displayed_after(json!({"sessionUpdate":"tool_call_update","toolCallId":"invalid",
-            "status":"failed","rawOutput":{"result":invalid}}), &title);
+            "calls[4].arguments.limit",
+            "read_report",
+            "number_out_of_bounds",
+        );
+        let shown = displayed_after(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"invalid",
+            "status":"failed","rawOutput":{"result":invalid}}),
+            &title,
+        );
         assert!(shown["batchNotice"].is_null());
-        assert_eq!(shown["failure"], "No reads ran. read_report: calls[4].arguments.limit (number_out_of_bounds).");
+        assert_eq!(
+            shown["failure"],
+            "No reads ran. read_report: calls[4].arguments.limit (number_out_of_bounds)."
+        );
     }
 
     /// The retained rows read back through the Workspace history projection as

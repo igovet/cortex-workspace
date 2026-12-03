@@ -267,14 +267,18 @@ pub(super) async fn automatic(
 /// the saved sprint and its membership agree. This keeps malformed legacy task
 /// checkouts on the existing fail-closed path.
 fn separate_worktree_sprint_member(saved: &Value, task: &str, sprint_id: &Value) -> bool {
-    saved["sprints"].as_array().into_iter().flatten().any(|sprint| {
-        sprint["id"] == *sprint_id
-            && sprint["checkout"]["kind"] == "worktree"
-            && sprint["checkout"]["shared"] == false
-            && sprint["taskIds"]
-                .as_array()
-                .is_some_and(|ids| ids.iter().any(|id| id == task))
-    })
+    saved["sprints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|sprint| {
+            sprint["id"] == *sprint_id
+                && sprint["checkout"]["kind"] == "worktree"
+                && sprint["checkout"]["shared"] == false
+                && sprint["taskIds"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id == task))
+        })
 }
 
 fn automatic_member(saved: &Value, task: &str, expected_sprint: &Value, recheck: &Value) -> bool {
@@ -319,9 +323,12 @@ fn automatic_member(saved: &Value, task: &str, expected_sprint: &Value, recheck:
 fn finish_target_unchanged(saved: &Value, record: &Value, sprint_id: &Value, target: &str) -> bool {
     use super::task_review::{finish_branch, finish_sprint};
     finish_branch(&record["targetBranch"]).is_none_or(|branch| branch == target)
-        && sprint_id.as_str().and_then(|id| finish_sprint(saved, id)).is_some_and(|sprint| {
-            finish_branch(&sprint["targetBranch"]).is_none_or(|branch| branch == target)
-        })
+        && sprint_id
+            .as_str()
+            .and_then(|id| finish_sprint(saved, id))
+            .is_some_and(|sprint| {
+                finish_branch(&sprint["targetBranch"]).is_none_or(|branch| branch == target)
+            })
 }
 
 /// Automatic finish in a folder without Git, or in a repository without any
@@ -392,13 +399,22 @@ fn finish_no_changes(
     if context::shared_member(root, project, task)? {
         return Ok(json!({"done":true,"noFileChanges":true,"worktreeCleanup":"shared"}));
     }
-    use cortex_core::{workspace::worktrees::{self, Cleanup}, OpenMode};
+    use cortex_core::{
+        workspace::worktrees::{self, Cleanup},
+        OpenMode,
+    };
     let cleanup = (|| {
-        let store = context::open(root, OpenMode::RuntimeValidate)?.ok_or_else(|| context::core(cortex_core::CoreError::Refused("worktree_not_owned")))?;
-        store.write(|db| worktrees::queue_merge_cleanup_tx(db, project, task)).map_err(context::core)?;
+        let store = context::open(root, OpenMode::RuntimeValidate)?
+            .ok_or_else(|| context::core(cortex_core::CoreError::Refused("worktree_not_owned")))?;
+        store
+            .write(|db| worktrees::queue_merge_cleanup_tx(db, project, task))
+            .map_err(context::core)?;
         worktrees::finish_cleanup(&store, project, task, Cleanup::Close).map_err(context::core)
     })();
-    let status = match cleanup { Ok(Some(v)) => v["status"].clone(), _ => json!("retained") };
+    let status = match cleanup {
+        Ok(Some(v)) => v["status"].clone(),
+        _ => json!("retained"),
+    };
     Ok(json!({"done":true,"noFileChanges":true,"worktreeCleanup":status}))
 }
 
@@ -550,15 +566,22 @@ async fn integrate(
     let no_file_changes = binding.is_some()
         && facts["noChanges"] == true
         && facts["alreadyInTarget"] == true
-        && facts["pendingPaths"].as_array().is_some_and(|p| p.is_empty());
+        && facts["pendingPaths"]
+            .as_array()
+            .is_some_and(|p| p.is_empty());
     if contained && !no_file_changes && !record["acceptance"]["committedDigest"].is_string() {
         return already_in_target();
     }
-    let external_commit = if automatic && record["acceptance"]["automatic"] == true
-        && binding.is_none() && record["checkout"]["kind"] == "main"
+    let external_commit = if automatic
+        && record["acceptance"]["automatic"] == true
+        && binding.is_none()
+        && record["checkout"]["kind"] == "main"
     {
         match facts["targetBranch"].as_str() {
-            Some(target) => git.prove_external_accepted_commit(root, record, target).await,
+            Some(target) => {
+                git.prove_external_accepted_commit(root, record, target)
+                    .await
+            }
             None => None,
         }
     } else {
@@ -582,13 +605,17 @@ async fn integrate(
         automatic,
     )
     .await?;
-    let path = match &binding { Some(w) => w.path.clone(), None => super::retention::task_path(root, record, git).await? };
+    let path = match &binding {
+        Some(w) => w.path.clone(),
+        None => super::retention::task_path(root, record, git).await?,
+    };
     if record["requiresFreshResult"]
         == serde_json::json!({"resultId":verified["resultId"],"version":verified["version"]})
     {
         return Err(refuse("review_required", "The source changed after this result. Run fresh checks and review the new result before integration."));
     }
-    if truth(&record["acceptedRevision"]) && external_commit.is_none()
+    if truth(&record["acceptedRevision"])
+        && external_commit.is_none()
         && !(binding.is_some() && record["acceptance"]["committedDigest"].is_string())
     {
         let current = super::legacy_source::capture(&path).map_err(context::core)?;
@@ -602,7 +629,16 @@ async fn integrate(
         }
     }
     if no_file_changes {
-        return finish_no_changes(root, project, state, task, record, scheduler_sprint, recheck, automatic);
+        return finish_no_changes(
+            root,
+            project,
+            state,
+            task,
+            record,
+            scheduler_sprint,
+            recheck,
+            automatic,
+        );
     }
     if automatic
         && record["checkout"]["kind"] == "worktree"
@@ -722,7 +758,8 @@ async fn integrate(
         && !attributed_landed
         && facts["commitAvailable"] != true
         && !facts["repairPaths"].is_array()
-        && accepted_without_pending_effects(root, &path, project, task, target, record, git).await?;
+        && accepted_without_pending_effects(root, &path, project, task, target, record, git)
+            .await?;
     let already_landed = attributed_landed || verified_no_effect || external_commit.is_some();
     if source == target {
         if method != "commit" {
@@ -754,13 +791,30 @@ async fn integrate(
         ));
     }
     if binding.is_some() && method == "squash" {
-        if params.get("deleteWorktree").is_some_and(|value| !value.is_boolean()) {
+        if params
+            .get("deleteWorktree")
+            .is_some_and(|value| !value.is_boolean())
+        {
             return Err(malformed());
         }
         if !git.clean(&path).await? || !git.operation(&path).await?.is_null() {
-            return Err(refuse("dirty_checkout", "Commit the task work first. Squash only changes the target checkout."));
+            return Err(refuse(
+                "dirty_checkout",
+                "Commit the task work first. Squash only changes the target checkout.",
+            ));
         }
-        if !git.success(&path, &["merge-base", "--is-ancestor", &format!("refs/heads/{target}"), "HEAD"]).await? {
+        if !git
+            .success(
+                &path,
+                &[
+                    "merge-base",
+                    "--is-ancestor",
+                    &format!("refs/heads/{target}"),
+                    "HEAD",
+                ],
+            )
+            .await?
+        {
             return Err(refuse("review_required", "Update the task branch from the target, then run fresh checks and review it before squash."));
         }
     }
@@ -779,7 +833,10 @@ async fn integrate(
         if binding.is_some() && method == "squash" {
             context::require_idle_checkout(root, project, tree)?;
             if !git.operation(tree).await?.is_null() {
-                return Err(refuse("operation_in_progress", "Finish or abort the target checkout's Git operation first."));
+                return Err(refuse(
+                    "operation_in_progress",
+                    "Finish or abort the target checkout's Git operation first.",
+                ));
             }
         }
         if !git.clean(tree).await? {

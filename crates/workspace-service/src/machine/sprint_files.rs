@@ -23,11 +23,23 @@ pub(crate) fn references(product: &Value, sprint: &Value) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let planner = sprint["planningTaskId"].as_str().unwrap_or("");
     let lists = std::iter::once(&sprint["attachments"])
-        .chain(sprint["conversation"].as_array().into_iter().flatten().map(|c| &c["attachments"]))
-        .chain(std::iter::once(&product["answerFiles"][planner]["attachments"]));
+        .chain(
+            sprint["conversation"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| &c["attachments"]),
+        )
+        .chain(std::iter::once(
+            &product["answerFiles"][planner]["attachments"],
+        ));
     for list in lists {
         for item in list.as_array().into_iter().flatten() {
-            let same = |o: &Value| o["name"] == item["name"] && o["sha256"] == item["sha256"] && o["data"] == item["data"];
+            let same = |o: &Value| {
+                o["name"] == item["name"]
+                    && o["sha256"] == item["sha256"]
+                    && o["data"] == item["data"]
+            };
             if item["name"].is_string() && !out.iter().any(same) {
                 out.push(item.clone());
             }
@@ -52,7 +64,9 @@ pub(crate) fn wire(state: &Path, refs: &[Value]) -> Vec<Value> {
 }
 
 fn has(files: &[Value], f: &Value) -> bool {
-    files.iter().any(|o| o["name"] == f["name"] && o["data"] == f["data"])
+    files
+        .iter()
+        .any(|o| o["name"] == f["name"] && o["data"] == f["data"])
 }
 
 /// Bring every member of `sprint_id` up to date. Called with machine.lock held;
@@ -64,7 +78,11 @@ pub(crate) fn backfill(
     product: &mut Value,
     sprint_id: &str,
 ) -> Result<bool> {
-    let Some(sprint) = product["sprints"].as_array().and_then(|s| s.iter().find(|s| s["id"] == sprint_id)).cloned() else {
+    let Some(sprint) = product["sprints"]
+        .as_array()
+        .and_then(|s| s.iter().find(|s| s["id"] == sprint_id))
+        .cloned()
+    else {
         return Ok(false);
     };
     let refs = references(product, &sprint);
@@ -96,9 +114,14 @@ pub(crate) fn backfill(
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
-                let Some((encoded, execution, state)) = row else { continue };
+                let Some((encoded, execution, state)) = row else {
+                    continue;
+                };
                 let mut options: Value = serde_json::from_str(&encoded)?;
-                let mut have: Vec<Value> = options["attachments"].as_array().cloned().unwrap_or_default();
+                let mut have: Vec<Value> = options["attachments"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
                 let missing: Vec<&Value> = files.iter().filter(|f| !has(&have, f)).collect();
                 if missing.is_empty() {
                     continue;
@@ -113,7 +136,10 @@ pub(crate) fn backfill(
                         "UPDATE workspace_task_options SET options_json=? WHERE task_id=?",
                         (serde_json::to_string(&options)?, task),
                     )?;
-                } else if !matches!(state.as_deref(), Some("COMPLETED" | "FAILED" | "CANCELLED") | None) {
+                } else if !matches!(
+                    state.as_deref(),
+                    Some("COMPLETED" | "FAILED" | "CANCELLED") | None
+                ) {
                     running.push(task.clone());
                 }
             }
@@ -128,7 +154,11 @@ pub(crate) fn backfill(
             h.update(f["name"].as_str().unwrap_or("").as_bytes());
             h.update(f["data"].as_str().unwrap_or("").as_bytes());
         }
-        h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect::<String>()
+        h.finalize()
+            .iter()
+            .take(6)
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
     };
     let queued: Vec<Value> = refs.iter().filter(|r| is_reference(r)).cloned().collect();
     if queued.is_empty() {

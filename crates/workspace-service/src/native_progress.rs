@@ -41,8 +41,8 @@ const TOKEN_FIELDS: [&str; 6] = [
     "thoughtTokens",
     "totalTokens",
 ];
-/// The event types this module reads; everything else is left in the store.
-const READ: &[&str] = &[
+/// Events that affect the working task's next deadline.
+const CLOCK_EVENTS: &[&str] = &[
     "TASK_PROGRESS",
     "PLAN_ACCEPTED",
     "WORKER_COMPLETED",
@@ -57,6 +57,10 @@ const READ: &[&str] = &[
     "NATIVE_RECOVERY_RESUMED",
     "NATIVE_TASK_CONTINUED",
     "AUTOMATIC_RESUMED",
+];
+
+/// Additional events needed for spend and obstacle summaries.
+const SPEND_EVENTS: &[&str] = &[
     "WORKER_FAILED",
     "WORKER_RESULT_REFUSED",
     "VERIFICATION_FAILED",
@@ -146,12 +150,14 @@ pub(crate) fn last_progress(events: &[Event]) -> Option<i64> {
         .map(|e| e.at)
         .max()
 }
+fn progress_or_resume(events: &[Event]) -> Option<i64> {
+    let resume = events.iter().filter(|e| resumed(e)).map(|e| e.at).max();
+    last_progress(events).max(resume)
+}
+
 /// Where the no-progress clock starts: the newest progress or (re)start of work.
 pub(crate) fn stalled_since(events: &[Event]) -> Option<i64> {
-    let resume = events.iter().filter(|e| resumed(e)).map(|e| e.at).max();
-    last_progress(events)
-        .max(resume)
-        .or_else(|| events.iter().map(|e| e.at).min())
+    progress_or_resume(events).or_else(|| events.iter().map(|e| e.at).min())
 }
 /// Milliseconds spent in a working state, and since when it works now (if it does).
 pub(crate) fn working_ms(events: &[Event], now: i64) -> (i64, Option<i64>) {
@@ -559,8 +565,18 @@ pub(crate) fn compute_with_open(
         }
     }
     let stalled_since = if working { stalled_since(events) } else { None };
-    let retry_not_before = events.iter().rev()
-        .take_while(|e| !matches!(e.kind.as_str(), "NATIVE_ROUTE_SELECTED" | "PLAN_ACCEPTED" | "TASK_STATE_CHANGED" | "AUTOMATIC_RESUMED"))
+    let retry_not_before = events
+        .iter()
+        .rev()
+        .take_while(|e| {
+            !matches!(
+                e.kind.as_str(),
+                "NATIVE_ROUTE_SELECTED"
+                    | "PLAN_ACCEPTED"
+                    | "TASK_STATE_CHANGED"
+                    | "AUTOMATIC_RESUMED"
+            )
+        })
         .find(|e| e.kind == "ASSIGNMENT_RETRIED")
         .filter(|e| working && e.payload["infrastructure_wait"] == true)
         .and_then(|e| e.payload["retry_not_before"].as_f64())
@@ -581,8 +597,14 @@ pub(crate) fn compute_with_open(
         let engine = route["engine"].as_str()?.to_owned();
         Some(AuthIncident {
             engine,
-            model: route["observed_model"].as_str().or_else(|| route["model"].as_str()).map(str::to_owned),
-            connection_id: route["connection_id"].as_str().or_else(|| route["connection"].as_str()).map(str::to_owned),
+            model: route["observed_model"]
+                .as_str()
+                .or_else(|| route["model"].as_str())
+                .map(str::to_owned),
+            connection_id: route["connection_id"]
+                .as_str()
+                .or_else(|| route["connection"].as_str())
+                .map(str::to_owned),
             at: e.at,
         })
     });
@@ -611,8 +633,9 @@ pub(crate) fn read(db: &Connection, task: &str, now: i64) -> CoreResult<Spend> {
             |r| r.get(0),
         )
         .unwrap_or_default();
-    let kinds = READ
+    let kinds = CLOCK_EVENTS
         .iter()
+        .chain(SPEND_EVENTS)
         .map(|k| format!("'{k}'"))
         .collect::<Vec<_>>()
         .join(",");
@@ -697,30 +720,33 @@ pub(crate) struct Working {
     pub runtime: String,
     pub spend: Spend,
 }
-/// The project's working tasks with their spend.
-pub(crate) fn working_tasks(db: &Connection, now: i64) -> CoreResult<Vec<Working>> {
-    let states = WORKING
-        .iter()
-        .map(|s| format!("'{s}'"))
-        .collect::<Vec<_>>()
-        .join(",");
+/// Read just the events that can affect a working execution's deadline.
+pub(crate) fn deadline_since(db: &Connection, runtime: &str) -> CoreResult<Option<i64>> {
+    let clock_kinds = CLOCK_EVENTS.join("','");
     let mut statement = db.prepare(&format!(
-        "SELECT t.task_id,e.runtime_task_id FROM workspace_tasks t JOIN workspace_executions e ON e.execution_id=t.execution_id
-         JOIN runtime_tasks r ON r.task_id=e.runtime_task_id WHERE r.state IN ({states}) ORDER BY t.sequence LIMIT 200"
+        "SELECT type,payload_json,{AT_MS} FROM runtime_events
+         WHERE task_id=? AND type IN ('{clock_kinds}')"
     ))?;
-    let rows = statement
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    rows.into_iter()
-        .map(|(task, runtime)| {
-            let spend = read(db, &runtime, now)?;
-            Ok(Working {
-                task,
-                runtime,
-                spend,
+    let events = statement
+        .query_map([runtime], |r| {
+            Ok(Event {
+                kind: r.get(0)?,
+                payload: serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or(Value::Null),
+                at: r.get::<_, Option<i64>>(2)?.unwrap_or(0),
             })
-        })
-        .collect()
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(since) = progress_or_resume(&events) {
+        return Ok(Some(since));
+    }
+    // Old stores may have spend events but no progress or (re)start marker.
+    let spend_kinds = SPEND_EVENTS.join("','");
+    let spend_start: Option<i64> = db.query_row(
+        &format!("SELECT min(coalesce({AT_MS},0)) FROM runtime_events WHERE task_id=? AND type IN ('{spend_kinds}')"),
+        [runtime],
+        |row| row.get(0),
+    )?;
+    Ok(events.iter().map(|event| event.at).chain(spend_start).min())
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -804,6 +830,28 @@ mod tests {
     }
 
     #[test]
+    fn legacy_deadline_uses_the_oldest_spend_event_until_recorded_progress() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_events(task_id TEXT,type TEXT,payload_json TEXT,created_at TEXT);
+             INSERT INTO runtime_events VALUES
+              ('a','WORKER_FAILED','{}','1970-01-01 01:00:00'),
+              ('a','TASK_STATE_CHANGED','{}','1970-01-01 02:00:00'),
+              ('b','WORKER_FAILED','{}','1970-01-01 03:00:00');",
+        )
+        .unwrap();
+        assert_eq!(deadline_since(&db, "a").unwrap(), Some(H));
+        assert_eq!(deadline_since(&db, "b").unwrap(), Some(3 * H));
+        db.execute(
+            "INSERT INTO runtime_events VALUES ('a','TASK_PROGRESS','{}','1970-01-01 04:00:00')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(deadline_since(&db, "a").unwrap(), Some(4 * H));
+        assert_eq!(deadline_since(&db, "missing").unwrap(), None);
+    }
+
+    #[test]
     fn progress_comes_from_the_earlier_events_until_task_progress_is_recorded() {
         let mut events = vec![
             state("CREATED", "PLANNING", 0),
@@ -869,23 +917,37 @@ mod tests {
             42,
         )];
         let spend = compute("REVIEWING", &events, &[], 50);
-        assert_eq!(spend.auth_incident, Some(AuthIncident {
-            engine: "claude-agent-acp".into(),
-            model: Some("sonnet".into()),
-            connection_id: Some("cn_claude".into()),
-            at: 42,
-        }));
+        assert_eq!(
+            spend.auth_incident,
+            Some(AuthIncident {
+                engine: "claude-agent-acp".into(),
+                model: Some("sonnet".into()),
+                connection_id: Some("cn_claude".into()),
+                at: 42,
+            })
+        );
         assert_eq!(spend.json()["authIncident"]["connectionId"], "cn_claude");
     }
 
     #[test]
     fn route_unavailable_auth_incident_is_newer_than_an_older_retry() {
         let events = vec![
-            ev("ROUTE_UNAVAILABLE", json!({"connection_id":"old","engine":"claude-agent-acp","reason":"engine_authentication_required"}), 10),
-            ev("ROUTE_UNAVAILABLE", json!({"connection_id":"new","engine":"codex-acp","reason":"engine_authentication_required"}), 20),
+            ev(
+                "ROUTE_UNAVAILABLE",
+                json!({"connection_id":"old","engine":"claude-agent-acp","reason":"engine_authentication_required"}),
+                10,
+            ),
+            ev(
+                "ROUTE_UNAVAILABLE",
+                json!({"connection_id":"new","engine":"codex-acp","reason":"engine_authentication_required"}),
+                20,
+            ),
         ];
         let spend = compute("EXECUTING", &events, &[], 30);
-        assert_eq!(spend.auth_incident.unwrap().connection_id.as_deref(), Some("new"));
+        assert_eq!(
+            spend.auth_incident.unwrap().connection_id.as_deref(),
+            Some("new")
+        );
     }
 
     #[test]

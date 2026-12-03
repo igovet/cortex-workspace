@@ -76,7 +76,11 @@ fn recorded_writes(
         if handoff {
             let operation = v["operation"].as_str().unwrap_or_default();
             if kind == "NATIVE_PROJECT_CHANGED" && operation != "project_delete"
-                || kind == "TOOL_COMPLETED" && !matches!(operation, "project_write" | "project_edit" | "project_delete")
+                || kind == "TOOL_COMPLETED"
+                    && !matches!(
+                        operation,
+                        "project_write" | "project_edit" | "project_delete"
+                    )
             {
                 continue;
             }
@@ -90,13 +94,21 @@ fn recorded_writes(
             };
             let channel = v["channel_id"].as_str().unwrap_or_default();
             let key = v["request_key"].as_str().unwrap_or_default();
-            let mut matchable = kind != "TOOL_COMPLETED" && !key.is_empty()
-                && matches!(operation, "project_write" | "project_edit" | "project_delete")
-                && handoff_cycle.as_ref().is_some_and(|(revision, reopened, _)| {
-                    v["revision"] == *revision && id > *reopened
-                });
+            let mut matchable = kind != "TOOL_COMPLETED"
+                && !key.is_empty()
+                && matches!(
+                    operation,
+                    "project_write" | "project_edit" | "project_delete"
+                )
+                && handoff_cycle
+                    .as_ref()
+                    .is_some_and(|(revision, reopened, _)| {
+                        v["revision"] == *revision && id > *reopened
+                    });
             if matchable {
-                if let Some(previous) = handoff_keys.insert((channel.to_owned(), key.to_owned()), path.to_owned()) {
+                if let Some(previous) =
+                    handoff_keys.insert((channel.to_owned(), key.to_owned()), path.to_owned())
+                {
                     content.insert(previous, (None, at));
                     matchable = false;
                 }
@@ -107,25 +119,44 @@ fn recorded_writes(
             } else {
                 None
             };
-            let receipt = receipt.map(|raw| serde_json::from_str::<Value>(&raw)).transpose()?;
+            let receipt = receipt
+                .map(|raw| serde_json::from_str::<Value>(&raw))
+                .transpose()?;
             let checkout = if v["checkout"].is_null() {
-                handoff_cycle.as_ref().is_some_and(|(_, _, kind)| kind == "main")
-                    && cortex_core::workspace::worktrees::receipt_matches(db, &runtime, &json!({}), true)?
+                handoff_cycle
+                    .as_ref()
+                    .is_some_and(|(_, _, kind)| kind == "main")
+                    && cortex_core::workspace::worktrees::receipt_matches(
+                        db,
+                        &runtime,
+                        &json!({}),
+                        true,
+                    )?
             } else {
-                cortex_core::workspace::worktrees::receipt_matches(db, &runtime,
-                    &json!({"checkout":v["checkout"],"cwd":v["checkout"]["root"]}), true)?
+                cortex_core::workspace::worktrees::receipt_matches(
+                    db,
+                    &runtime,
+                    &json!({"checkout":v["checkout"],"cwd":v["checkout"]["root"]}),
+                    true,
+                )?
             };
-            let confirmed = checkout && receipt.is_some_and(|receipt| {
-                let reply = &receipt["reply"]["structuredContent"];
-                receipt["complete"] == true && receipt["checkout"] == v["checkout"]
-                    && receipt["revision"] == v["revision"]
-                    && reply["path"] == path && match expected {
-                        Some(DELETED) => reply["deleted"] == true,
-                        Some(sha) => reply["sha256"] == sha,
-                        None => false,
-                    }
-            });
-            content.insert(path.to_owned(), (expected.filter(|_| confirmed).map(str::to_owned), at));
+            let confirmed = checkout
+                && receipt.is_some_and(|receipt| {
+                    let reply = &receipt["reply"]["structuredContent"];
+                    receipt["complete"] == true
+                        && receipt["checkout"] == v["checkout"]
+                        && receipt["revision"] == v["revision"]
+                        && reply["path"] == path
+                        && match expected {
+                            Some(DELETED) => reply["deleted"] == true,
+                            Some(sha) => reply["sha256"] == sha,
+                            None => false,
+                        }
+                });
+            content.insert(
+                path.to_owned(),
+                (expected.filter(|_| confirmed).map(str::to_owned), at),
+            );
             continue;
         }
         // A deletion through the native project_delete tool is the path's latest
@@ -201,12 +232,216 @@ fn recorded_writes(
     }
     if !handoff {
         reviewed_content(db, &runtime, &written, &mut content)?;
+        reviewed_outside_writes(db, task, &runtime, &written, &mut content)?;
     }
     Ok(if content.len() > 100 {
         None
     } else {
         Some(content)
     })
+}
+
+/// Attribute only a bounded, owner-confirmed command whose complete
+/// observation agrees with its writer turn and the accepted review bytes.
+fn reviewed_outside_writes(
+    db: &rusqlite::Connection,
+    task: &str,
+    runtime: &str,
+    written: &std::collections::HashMap<String, i64>,
+    content: &mut RecordedContent,
+) -> cortex_core::CoreResult<()> {
+    let review: Option<(i64, String, String)> = db.query_row(
+        "SELECT p.id,p.payload_json,json_extract(v.payload_json,'$.reviewed_task_files')
+         FROM runtime_tasks t
+         JOIN runtime_nodes n ON n.task_id=t.task_id AND n.revision=t.revision
+         JOIN runtime_events p ON p.task_id=t.task_id AND p.type='REVIEW_PACKET'
+           AND json_extract(p.payload_json,'$.assignment_ref')=n.assignment_ref
+         JOIN runtime_events a ON a.task_id=t.task_id AND a.type='WORKER_COMPLETED' AND a.id>p.id
+           AND json_extract(a.payload_json,'$.assignment_ref')=n.assignment_ref
+           AND json_extract(a.payload_json,'$.result.review_digest')=json_extract(n.result_json,'$.review_digest')
+         JOIN runtime_events v ON v.task_id=t.task_id AND v.type='VERIFICATION_PASSED' AND v.id>a.id
+           AND json_extract(v.payload_json,'$.revision')=t.revision
+           AND json_extract(v.payload_json,'$.review_event')=a.id
+           AND json_extract(v.payload_json,'$.revision_digest')=json_extract(n.result_json,'$.review_digest')
+         WHERE t.task_id=? AND t.state='COMPLETED' AND n.stage='review' AND n.status='completed'
+           AND json_extract(n.result_json,'$.verdict')='APPROVE'
+           AND json_extract(n.result_json,'$.review_binding')='task_files'
+           AND json_extract(p.payload_json,'$.packet.changed_files.attribution_complete')=1
+           AND json_type(v.payload_json,'$.reviewed_task_files')='object'
+           AND EXISTS(SELECT 1 FROM runtime_requests r WHERE r.task_id=t.task_id AND r.operation='outside_command')
+         ORDER BY v.id DESC,p.id DESC LIMIT 1",
+        [runtime], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional()?;
+    let Some((review_id, packet, verified)) = review else {
+        return Ok(());
+    };
+    let packet: Value = serde_json::from_str(&packet)?;
+    let verified: Value = serde_json::from_str(&verified)?;
+    let Some(files) = packet["packet"]["changed_files"]["files"].as_array() else {
+        return Ok(());
+    };
+    let mut statement = db.prepare(
+        "SELECT n.node_id,n.scope_json,f.id,cast(strftime('%s',f.created_at) as integer),
+                json_extract(f.payload_json,'$.receipt.observation.changed_paths'),
+                json_extract(q.payload_json,'$.work_set'),json_extract(q.payload_json,'$.start_digest')
+         FROM runtime_tasks t JOIN tasks base ON base.id=t.task_id JOIN task_owners o USING(task_id)
+         JOIN runtime_nodes n ON n.task_id=t.task_id AND n.revision=t.revision
+         JOIN trusted_channels c ON c.task_id=t.task_id AND c.assignment_id=n.assignment_ref
+           AND c.owner_epoch=o.epoch AND c.role='worker' AND c.revoked_at IS NOT NULL
+         JOIN delegation_provisioning d ON d.task_id=c.task_id AND d.channel_id=c.channel_id
+           AND d.attempt_id=c.attempt_id AND d.idempotency_key=n.assignment_ref AND d.owner_epoch=c.owner_epoch
+           AND d.role_id=n.role
+         JOIN runtime_requests r ON r.task_id=c.task_id AND r.actor=c.channel_id AND r.operation='outside_command'
+         JOIN runtime_events s ON s.task_id=c.task_id AND s.type='NATIVE_COMMAND_STARTED'
+           AND json_extract(s.payload_json,'$.channel_id')=c.channel_id
+           AND json_extract(s.payload_json,'$.ref')=json_extract(r.result_json,'$.tool_call_ref')
+           AND json_extract(s.payload_json,'$.argv')=json_extract(r.result_json,'$.argv')
+         JOIN runtime_events f ON f.task_id=s.task_id AND f.type='NATIVE_COMMAND_FINISHED' AND f.id>s.id
+           AND json_extract(f.payload_json,'$.receipt.tool_call_ref')=json_extract(s.payload_json,'$.ref')
+         JOIN runtime_events w ON w.task_id=c.task_id AND w.type='NATIVE_WRITER_TURN_STARTED'
+           AND json_extract(w.payload_json,'$.channel_id')=c.channel_id AND w.id<s.id
+         JOIN runtime_events x ON x.task_id=w.task_id AND x.type='NATIVE_WRITER_TURN_CHANGES'
+           AND json_extract(x.payload_json,'$.channel_id')=c.channel_id
+           AND json_extract(x.payload_json,'$.turn')=json_extract(w.payload_json,'$.turn')
+           AND x.id>f.id AND x.id<?3
+         JOIN runtime_events q ON q.task_id=c.task_id AND q.type='NATIVE_CHECK_WORK_SET'
+           AND q.id>f.id AND q.id<x.id
+           AND json_extract(q.payload_json,'$.assignment_ref')=c.assignment_id
+           AND json_extract(q.payload_json,'$.stable')=1
+           AND json_extract(q.payload_json,'$.start_digest')=json_extract(q.payload_json,'$.end_digest')
+           AND json_type(q.payload_json,'$.work_set')='array'
+           AND json_type(q.payload_json,'$.checkout') IS NULL
+         JOIN runtime_events qs ON qs.task_id=c.task_id AND qs.type='NATIVE_COMMAND_STARTED'
+           AND qs.id=json_extract(q.payload_json,'$.started_event') AND qs.id>f.id AND qs.id<q.id
+           AND json_extract(qs.payload_json,'$.channel_id')=c.channel_id
+           AND json_extract(qs.payload_json,'$.ref')=json_extract(q.payload_json,'$.ref')
+         JOIN runtime_requests qr ON qr.task_id=c.task_id AND qr.actor=c.channel_id AND qr.operation='command_run'
+           AND json_extract(qr.result_json,'$.tool_call_ref')=json_extract(q.payload_json,'$.ref')
+           AND json_extract(qr.result_json,'$.cwd')=base.project_root
+           AND json_extract(qr.result_json,'$.complete')=1 AND json_extract(qr.result_json,'$.settled')=1
+           AND json_extract(qr.result_json,'$.exit_code')=0
+         JOIN runtime_events qe ON qe.task_id=c.task_id AND qe.type='NATIVE_COMMAND_FINISHED'
+           AND qe.id>qs.id AND qe.id<q.id
+           AND json_extract(qe.payload_json,'$.receipt.tool_call_ref')=json_extract(q.payload_json,'$.ref')
+           AND json_extract(qe.payload_json,'$.receipt.observation.cwd')=base.project_root
+           AND json_extract(qe.payload_json,'$.receipt.observation.complete')=1
+           AND json_extract(qe.payload_json,'$.receipt.observation.settled')=1
+           AND json_extract(qe.payload_json,'$.receipt.observation.exit_code')=0
+           AND json_extract(qe.payload_json,'$.receipt.observation.changed_paths_complete')=1
+           AND json_array_length(qe.payload_json,'$.receipt.observation.changed_paths')=0
+         LEFT JOIN workspace_task_options opt ON opt.task_id=?1
+         WHERE t.task_id=?2 AND t.state='COMPLETED' AND n.stage='execution' AND n.status='completed'
+           AND d.status='terminated' AND coalesce(json_extract(opt.options_json,'$.checkout.kind'),'main')='main'
+           AND EXISTS(SELECT 1 FROM json_each(n.result_json,'$.checks') ch
+             WHERE json_extract(ch.value,'$.outcome')='passed'
+             AND json_extract(ch.value,'$.evidence_strength')='verified'
+             AND json_extract(ch.value,'$.tool_call_ref')=json_extract(q.payload_json,'$.ref'))
+           AND json_extract(r.result_json,'$.cwd')=base.project_root
+           AND json_type(r.result_json,'$.checkout') IS NULL
+           AND json_extract(r.result_json,'$.profile')='outside_confirmed'
+           AND json_extract(r.result_json,'$.complete')=1 AND json_extract(r.result_json,'$.settled')=1
+           AND json_extract(r.result_json,'$.launched')=1 AND json_extract(r.result_json,'$.exit_code')=0
+           AND json_extract(f.payload_json,'$.receipt.observation.tool_call_ref')=json_extract(r.result_json,'$.tool_call_ref')
+           AND json_extract(f.payload_json,'$.receipt.observation.argv')=json_extract(r.result_json,'$.argv')
+           AND json_extract(f.payload_json,'$.receipt.observation.cwd')=base.project_root
+           AND json_extract(f.payload_json,'$.receipt.observation.large_output_id')=json_extract(r.result_json,'$.large_output_id')
+           AND json_extract(f.payload_json,'$.receipt.observation.profile')='outside_confirmed'
+           AND json_extract(f.payload_json,'$.receipt.observation.complete')=1
+           AND json_extract(f.payload_json,'$.receipt.observation.settled')=1
+           AND json_extract(f.payload_json,'$.receipt.observation.launched')=1
+           AND json_extract(f.payload_json,'$.receipt.observation.exit_code')=0
+           AND json_extract(f.payload_json,'$.receipt.observation.before_observation')='before_release'
+           AND json_extract(f.payload_json,'$.receipt.observation.changed_paths_complete')=1
+           AND json_extract(f.payload_json,'$.receipt.observation.changed_paths_source')='listing'
+           AND json_type(f.payload_json,'$.receipt.observation.changed_paths')='array'
+           AND json_type(w.payload_json,'$.checkout') IS NULL AND json_type(x.payload_json,'$.checkout') IS NULL
+           AND json_extract(x.payload_json,'$.changed_paths_complete')=1
+           AND json_extract(x.payload_json,'$.changed_paths')=json_extract(f.payload_json,'$.receipt.observation.changed_paths')
+           AND NOT EXISTS(SELECT 1 FROM runtime_events y WHERE y.task_id=w.task_id AND y.id>w.id AND y.id<x.id
+             AND y.type='NATIVE_WRITER_TURN_STARTED' AND json_extract(y.payload_json,'$.channel_id')=c.channel_id)
+           AND NOT EXISTS(SELECT 1 FROM runtime_events y JOIN tasks other ON other.id=y.task_id
+             WHERE other.project_root=base.project_root AND y.type='NATIVE_WRITER_TURN_STARTED'
+               AND y.id<>w.id AND y.id<x.id AND json_type(y.payload_json,'$.checkout') IS NULL
+               AND NOT EXISTS(SELECT 1 FROM runtime_events z WHERE z.task_id=y.task_id
+                 AND z.type='NATIVE_WRITER_TURN_CHANGES' AND z.id>y.id AND z.id<w.id
+                 AND json_extract(z.payload_json,'$.channel_id')=json_extract(y.payload_json,'$.channel_id')
+                 AND json_extract(z.payload_json,'$.turn')=json_extract(y.payload_json,'$.turn')))
+           AND EXISTS(SELECT 1 FROM runtime_events y WHERE y.task_id=s.task_id AND y.id>s.id AND y.id<f.id
+             AND y.type='NATIVE_COMMAND_PROCESS' AND json_extract(y.payload_json,'$.supervised')=1
+             AND json_extract(y.payload_json,'$.ref')=json_extract(s.payload_json,'$.ref'))
+           AND EXISTS(SELECT 1 FROM runtime_events y WHERE y.task_id=s.task_id AND y.id>f.id AND y.id<x.id
+             AND y.type='NATIVE_OUTSIDE_SETTLED' AND json_extract(y.payload_json,'$.allowed')=1
+             AND json_extract(y.payload_json,'$.operation')='outside_command'
+             AND json_extract(y.payload_json,'$.rule')='outside_command'
+             AND json_extract(y.payload_json,'$.decider')='owner'
+             AND json_extract(y.payload_json,'$.channel_id')=c.channel_id
+             AND json_extract(y.payload_json,'$.request_key')=r.request_key)
+           AND EXISTS(SELECT 1 FROM runtime_events y WHERE y.task_id=x.task_id AND y.id>x.id AND y.id<?3
+             AND y.type='NATIVE_TURN_SETTLED' AND json_extract(y.payload_json,'$.stop_reason')='end_turn'
+             AND json_extract(y.payload_json,'$.writer')=1 AND json_extract(y.payload_json,'$.channel_id')=c.channel_id)
+         ORDER BY f.id LIMIT 101",
+    )?;
+    let rows = statement
+        .query_map((task, runtime, review_id), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if rows.len() > 100 {
+        return Ok(());
+    }
+    for (node, scope, id, at, paths, work_set, digest) in rows {
+        let scope: Vec<String> = serde_json::from_str(&scope)?;
+        let paths: Vec<String> = serde_json::from_str(&paths)?;
+        let work_set: Vec<String> = serde_json::from_str(&work_set)?;
+        if paths.is_empty()
+            || work_set != paths
+            || paths
+                .iter()
+                .any(|path| relative(path).is_err() || !scope.contains(path))
+        {
+            continue;
+        }
+        let hashes: Option<Vec<_>> = paths
+            .iter()
+            .map(|path| {
+                let file = files.iter().find(|f| {
+                    f["path"] == path.as_str()
+                        && f["required"] == true
+                        && f["by"]
+                            .as_array()
+                            .is_some_and(|nodes| nodes.len() == 1 && nodes[0] == node.as_str())
+                })?;
+                let sha = file["current_sha256"].as_str()?;
+                let observed = verified[path].as_str()?;
+                let suffix = observed.strip_prefix("file:")?.split_once(':')?.1;
+                (sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()) && suffix == sha)
+                    .then(|| (path.clone(), (sha.to_owned(), observed.to_owned())))
+            })
+            .collect();
+        if let Some(hashes) = hashes {
+            let states = hashes
+                .iter()
+                .map(|(path, (_, state))| (path.clone(), state.clone()))
+                .collect();
+            if crate::native_work_set::digest_states(&work_set, &states) != digest {
+                continue;
+            }
+            for (path, (sha, _)) in hashes {
+                if written.get(&path).is_none_or(|written| *written < id) {
+                    content.insert(path, (Some(sha), at));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Bytes the task's final approved review read and its verification then passed
@@ -306,11 +541,15 @@ pub(super) fn sprint_availability(
 
 pub async fn read(root: &Path, record: &Value, task: &str, git: &mut Git) -> Result<Value> {
     let mut facts = read_for_finish(root, record, task, git).await?;
-    if let (Some(id), Some(store)) = (record["checkout"]["id"].as_str(), context::open(root, OpenMode::LiveReadOnly)?) {
-        if let Some(project) = id.split_once(":wt:").map(|(project,_)| project) {
+    if let (Some(id), Some(store)) = (
+        record["checkout"]["id"].as_str(),
+        context::open(root, OpenMode::LiveReadOnly)?,
+    ) {
+        if let Some(project) = id.split_once(":wt:").map(|(project, _)| project) {
             use cortex_core::workspace::worktrees;
             if let Err(error) = worktrees::cleanup_preflight(&store, project, task) {
-                facts["deleteWorktree"] = json!({"available":false,"default":true,"reason":error.code()});
+                facts["deleteWorktree"] =
+                    json!({"available":false,"default":true,"reason":error.code()});
             } else {
                 facts["deleteWorktree"] = json!({"available":true,"default":true});
             }
@@ -487,7 +726,9 @@ fn answered_without_changes(
     // it unknown.
     let roles = db
         .prepare("SELECT role,stage FROM runtime_nodes WHERE task_id=?")?
-        .query_map([&runtime], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .query_map([&runtime], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     if !roles
         .iter()
@@ -1046,7 +1287,11 @@ mod reviewed_content_tests {
     fn packet(db: &rusqlite::Connection, id: i64, files: Value) {
         db.execute(
             "INSERT INTO runtime_events VALUES (?,'t','REVIEW_PACKET',?)",
-            rusqlite::params![id, json!({"assignment_ref":"ar","packet":{"changed_files":{"files":files}}}).to_string()],
+            rusqlite::params![
+                id,
+                json!({"assignment_ref":"ar","packet":{"changed_files":{"files":files}}})
+                    .to_string()
+            ],
         )
         .unwrap();
     }
@@ -1075,8 +1320,12 @@ mod reviewed_content_tests {
             ("unlisted.rs".to_owned(), 5),
         ]);
         let db = db();
-        packet(&db, 10, json!([{"path":"merged.rs","current_sha256":reviewed},
-            {"path":"later.rs","current_sha256":reviewed}]));
+        packet(
+            &db,
+            10,
+            json!([{"path":"merged.rs","current_sha256":reviewed},
+            {"path":"later.rs","current_sha256":reviewed}]),
+        );
         // Without a passed verification after the review nothing changes.
         reviewed_content(&db, "t", &written, &mut content).unwrap();
         assert_eq!(content["merged.rs"].0.as_deref(), Some(a.as_str()));
@@ -1088,8 +1337,16 @@ mod reviewed_content_tests {
         assert_eq!(content["unlisted.rs"].0.as_deref(), Some(a.as_str()));
         // A review that requested changes is never adopted.
         let db = self::db();
-        db.execute("UPDATE runtime_nodes SET result_json='{\"verdict\":\"REQUEST_CHANGES\"}'", []).unwrap();
-        packet(&db, 10, json!([{"path":"merged.rs","current_sha256":reviewed}]));
+        db.execute(
+            "UPDATE runtime_nodes SET result_json='{\"verdict\":\"REQUEST_CHANGES\"}'",
+            [],
+        )
+        .unwrap();
+        packet(
+            &db,
+            10,
+            json!([{"path":"merged.rs","current_sha256":reviewed}]),
+        );
         verified(&db, 11);
         let mut fresh: RecordedContent =
             BTreeMap::from([("merged.rs".to_owned(), (Some(a.clone()), None))]);

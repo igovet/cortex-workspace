@@ -3,7 +3,11 @@ use rusqlite::OptionalExtension;
 
 pub(super) async fn run(replan: bool, automatic: bool) -> CoreResult<()> {
     let fixture = Fixture::new();
-    let scenario = if automatic { "typed-deliverables-auto" } else { "typed-deliverables" };
+    let scenario = if automatic {
+        "typed-deliverables-auto"
+    } else {
+        "typed-deliverables"
+    };
     std::fs::write(fixture.0.join("project/scenario.txt"), scenario)?;
     if automatic {
         let root = fixture.0.join("project");
@@ -15,7 +19,10 @@ pub(super) async fn run(replan: bool, automatic: bool) -> CoreResult<()> {
             &["commit", "-qm", "Fixture baseline"],
         ] {
             assert!(std::process::Command::new("/usr/bin/git")
-                .current_dir(&root).args(args).status()?.success());
+                .current_dir(&root)
+                .args(args)
+                .status()?
+                .success());
         }
     }
     let service = Service::bind_native(fixture.config(), Arc::new(Routes))
@@ -127,21 +134,26 @@ pub(super) async fn run(replan: bool, automatic: bool) -> CoreResult<()> {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?)
         })?;
-        let closed = service.control_execution(json!({
-            "projectId":project,"executionId":execution,"expectedVersion":version.to_string(),
-            "requestId":"a-administrative-close","action":"close_task","confirmed":true
-        })).await?;
+        let closed = service
+            .control_execution(json!({
+                "projectId":project,"executionId":execution,"expectedVersion":version.to_string(),
+                "requestId":"a-administrative-close","action":"close_task","confirmed":true
+            }))
+            .await?;
         assert_eq!(closed["state"], "COMPLETED");
         let closure: bool = store.read(|db| {
             Ok(db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?
                  AND type='OWNER_TASK_RESOLVED' AND json_type(payload_json,'$.certified')='true')",
-                [&a_runtime], |r| r.get(0),
+                [&a_runtime],
+                |r| r.get(0),
             )?)
         })?;
         assert!(closure);
         assert_eq!(
-            store.read(|db| cortex_core::deliverables::ready(&store, db, &project, b))?.unwrap(),
+            store
+                .read(|db| cortex_core::deliverables::ready(&store, db, &project, b))?
+                .unwrap(),
             vec![requirement.clone()],
         );
     }
@@ -231,14 +243,20 @@ pub(super) async fn run(replan: bool, automatic: bool) -> CoreResult<()> {
         )?)
     })?;
     let reworked = cortex_core::workspace::control::rework(
-        &store, &project, &actor,
+        &store,
+        &project,
+        &actor,
         &json!({"projectId":project,"action":"rework","taskId":a,"executionId":execution,
             "expectedVersion":version.to_string(),"ownerEpoch":epoch.to_string(),
             "requestId":"a-rework","text":"Produce the next version of the sample."}),
         None,
         cortex_core::workspace::control::ReworkDisposition {
-            archived: false, closed: true, integrated: false, target: None,
-            history: json!({}), worktree_root: &fixture.0,
+            archived: false,
+            closed: true,
+            integrated: false,
+            target: None,
+            history: json!({}),
+            worktree_root: &fixture.0,
         },
     )?;
     assert_eq!(reworked["state"], "PLANNING");
@@ -266,9 +284,15 @@ async fn automatic_start(
     producer: &str,
     consumer: &str,
 ) -> CoreResult<()> {
-    machine(service, "product.sprint", project, json!({
-        "action":"patch","sprintId":sprint,"patch":{"queueState":"running"}
-    })).await;
+    machine(
+        service,
+        "product.sprint",
+        project,
+        json!({
+            "action":"patch","sprintId":sprint,"patch":{"queueState":"running"}
+        }),
+    )
+    .await;
     let admitted = tokio::time::timeout(Duration::from_secs(70), async {
         loop {
             let binding = store.read(|db| {
@@ -292,7 +316,13 @@ async fn automatic_start(
     let (runtime, binding) = match admitted {
         Ok(binding) => binding,
         Err(_) => {
-            let graph = machine(service, "product.sprint", project, json!({"action":"live_graph","sprintId":sprint})).await;
+            let graph = machine(
+                service,
+                "product.sprint",
+                project,
+                json!({"action":"live_graph","sprintId":sprint}),
+            )
+            .await;
             let events = store.read(|db| {
                 let mut query = db.prepare("SELECT e.type, coalesce(json_extract(e.payload_json,'$.state'),
                     json_extract(e.payload_json,'$.reason'),json_extract(e.payload_json,'$.revision'),'')
@@ -429,10 +459,13 @@ async fn renewal(
         // `SPRINT_OUTPUT_REQUIRED` replan.
         let late_required: i64 = db.query_row(
             "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='SPRINT_OUTPUT_REQUIRED'",
-            [a_runtime], |row| row.get(0),
+            [a_runtime],
+            |row| row.get(0),
         )?;
         assert_eq!(late_required, 0);
-        assert!(renewed["revision"].as_i64().is_some_and(|revision| revision > start));
+        assert!(renewed["revision"]
+            .as_i64()
+            .is_some_and(|revision| revision > start));
         Ok(())
     })?;
     assert_eq!(

@@ -13,7 +13,11 @@ continuation. Preserve exact source quotations and data, and follow the required
 
 /// A fresh runtime directive included in every coordinator prompt.
 pub(crate) fn coordinator_language_directive(language: &str) -> String {
-    let selected = if language == "ru" { "Russian" } else { "English" };
+    let selected = if language == "ru" {
+        "Russian"
+    } else {
+        "English"
+    };
     format!("Owner-selected response language: {language}. Use {selected} only for your prose in the owner’s coordinator chat feed: \
 messages and progress, result clarifications, questions and their topics and choices, and final answers and any unresolved verification descriptions. \
 Write that prose directly in {selected} on every turn, even after reading material in another language. Summarize evidence in {selected} \
@@ -30,7 +34,11 @@ pub(crate) const CHAT_LANGUAGE_CORRECTION: &str = "Cortex chat-language correcti
 /// prose that was withheld from the owner's feed because it was not written in the
 /// selected language. It is never shown to the owner.
 pub(crate) fn chat_language_correction(language: &str, withheld: &str) -> String {
-    let selected = if language == "ru" { "Russian" } else { "English" };
+    let selected = if language == "ru" {
+        "Russian"
+    } else {
+        "English"
+    };
     format!("{CHAT_LANGUAGE_CORRECTION} Owner-selected response language: {language}. Part of your last chat message was not shown \
 to the owner because it was not written in {selected}. Restate that content now for the owner as one chat message written entirely \
 in {selected}. Keep exact quotations, commands, paths and identifiers verbatim and mark quotations as quotations. Do not call tools, \
@@ -62,8 +70,8 @@ fn bundle() -> &'static Bundle {
     })
 }
 fn profile(name: &str) -> CoreResult<&'static Profile> {
-    let canonical = cortex_core::lifecycle::plan::legacy_profile(name)
-        .map_or(name, |(profile, _)| profile);
+    let canonical =
+        cortex_core::lifecycle::plan::legacy_profile(name).map_or(name, |(profile, _)| profile);
     bundle()
         .profiles
         .get(canonical)
@@ -81,8 +89,14 @@ pub(crate) fn is_profile(name: &str) -> bool {
 }
 /// One capability filter shared by the gateway and instruction renderer.
 pub(crate) fn supports(stage: Option<&str>, name: &str) -> bool {
+    if stage == Some("peer_coordination") {
+        return matches!(name, "peer_coordination" | "tools_discover");
+    }
     if stage == Some(cortex_core::lifecycle::steering::ACTIVE_STAGE) {
-        return matches!(name, "steer_plan" | "steer_worker" | "steer_worker_stop") || schema::active_steering_read(name);
+        return matches!(
+            name,
+            "steer_plan" | "steer_worker" | "steer_worker_stop" | "peer_coordination"
+        ) || schema::active_steering_read(name);
     }
     if stage == Some(cortex_core::lifecycle::obstacles::DECISION_STAGE) {
         return matches!(name, "owner_decision_retry" | "user_question_request")
@@ -102,6 +116,7 @@ pub(crate) fn supports(stage: Option<&str>, name: &str) -> bool {
         | "handoff_retry"
         | "list_route_options"
         | "synthesis_submit"
+        | "peer_coordination"
         | "verification_submit"
         | "replan_request"
         | "scope_request"
@@ -147,7 +162,8 @@ pub(crate) fn read_skill(name: &str, skill: &str) -> CoreResult<&'static str> {
 }
 /// Whether `skill` is a Cortex shared/reference id or a profile id of any role.
 pub(crate) fn is_bundled(skill: &str) -> bool {
-    bundle().skills.contains_key(skill) || bundle().profiles.contains_key(skill)
+    bundle().skills.contains_key(skill)
+        || bundle().profiles.contains_key(skill)
         || cortex_core::lifecycle::plan::legacy_profile(skill).is_some()
 }
 /// Cortex skill ids readable by this profile, for precise refusals.
@@ -167,12 +183,11 @@ Nobody reads that text as part of your work; the runtime records any text you ge
 Put everything you need to communicate into tool arguments: findings, decisions, assumptions, risks and the report go into the structured result \
 (`result_submit` or an owned report draft), and a genuine owner question goes through `ask_question`. \
 Wherever the instructions below say to explain, state, describe, say or report something, they mean the content of those tool arguments, never assistant text. \
-The only exception is the supporting detail the `ask_question` description tells you to write right before that call. \
 After the final tool call, end the turn without text, or with at most one short sentence; it never replaces the structured result.\n\n";
 /// Closing restatement of [`TOOL_CALLS_ONLY`], the last text of the prompt.
 pub(crate) const TOOL_CALLS_ONLY_AGAIN: &str = "\n# Output rule: tool calls only (repeated)\n\n\
 While work remains, respond only with tool calls: no plan, announcement, progress update, finding or summary as assistant text before, between or after tool calls. \
-Everything goes into tool arguments; the only text before a call is the detail `ask_question` asks for. \
+Everything goes into tool arguments. \
 After the final tool call, end without text, or with one short sentence at most.\n";
 /// Adds a later prompt part before a closing [`TOOL_CALLS_ONLY_AGAIN`], which
 /// stays the last text; without one, `part` is appended.
@@ -199,6 +214,8 @@ pub(crate) fn append_competencies(text: &mut String, ids: &[String]) -> CoreResu
     }
     Ok(assembled)
 }
+const CODE_MODE_SHEET_BUDGET: usize = 7_850;
+
 /// The role/stage comes from Core's authenticated channel, not an engine request.
 /// Only the tools actually served on that channel appear in the Codex supplement.
 pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> CoreResult<String> {
@@ -230,8 +247,22 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
     if tools.iter().any(|tool| tool["name"] == "outside_command") {
         text.push_str("\nFor an in-scope host operation that needs outside_command, request it through this channel. In Workspace Auto this includes writing probes and installing dependencies in a linked checkout for any role. Use the tool directly without asking the owner to authorize ordinary writes. The runtime evaluates each request under the current access mode. Report an access blocker with the actual refusal and respect a denial.\n");
     }
+    if tools.iter().any(|tool| {
+        matches!(
+            tool["name"].as_str(),
+            Some(
+                "plan_submit"
+                    | "sprint_plan_submit"
+                    | "sprint_revision_submit"
+                    | "steer_plan"
+                    | "handoff_retry"
+            )
+        )
+    }) {
+        text.push_str("\nIf an existing external operation is still making progress, keep its identity and completed evidence in the next plan or handoff. Give the observer the exact run identity and a verified status source that updates while the observer is idle. When observation needs only reads, plan it as read-only and keep notes in the private report, without writing a checkout log. This lets independent review run during the wait. Keep a compatible wait on its existing assignment. If no compatible publisher is available, make that an explicit prerequisite or use a supported producer notification. Reassign monitoring only when the observation route or required work has changed.\n");
+    }
     if tools.iter().any(|tool| tool["name"] == "external_job_wait") {
-        text.push_str("\nFor a supported status file of an existing external job, use external_job_wait to hand the observation back to Cortex. End the turn when Cortex confirms the wait so unrelated work can continue. Treat the producer's status as an observation when you verify the result.\n");
+        text.push_str("\nWhen the only remaining work is to observe an existing external operation, check whether its producer already updates a supported status artifact independently of this worker. Use external_job_wait for the verified source and exact run, then end the turn when Cortex confirms the wait. After a deadline, a read-only observer can continue waiting for that same run in the current assignment. If the available evidence is an unsupported snapshot or needs this worker to keep polling, preserve the observations and request a revised observation route when that tool is offered. In-progress status by itself is not a failure or work for another role. Treat the producer's status as an observation when you verify the result.\n");
     }
     let discovery = if engine == EngineKind::Claude {
         "`mcp__cortex__tools_discover`"
@@ -248,7 +279,7 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
     ));
     if engine == EngineKind::Codex {
         let start = text.len();
-        text.push_str("\n# Cortex tool cheat sheet (code mode)\n\nDerived from this channel's served schemas. Use actual arguments, not placeholders. Call tools as `await tools.mcp__cortex__<name>({...})`.\n");
+        text.push_str("\n# Cortex tool cheat sheet (code mode)\n\nDerived from this channel's served schemas. Use actual arguments, not placeholders. Call tools as `await tools.mcp__cortex__<name>({...})`. Use tools_discover for entries without signatures.\n\n");
         let mut tools = tools;
         let priority = [
             "tools_discover",
@@ -268,30 +299,34 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
                 .position(|n| t["name"] == *n)
                 .unwrap_or(priority.len())
         });
+        // Reserve one line for every served name before budgeting any details.
+        let name_bytes: usize = tools
+            .iter()
+            .map(|tool| "- \n".len() + tool["name"].as_str().unwrap().len())
+            .sum();
+        let mut detail_budget = CODE_MODE_SHEET_BUDGET
+            .checked_sub(text.len() - start + name_bytes)
+            .ok_or(CoreError::Refused("native_instructions_unavailable"))?;
         for tool in tools {
-            let mut entry = format!(
-                "\n- {}: {}\n",
-                tool["name"].as_str().unwrap(),
-                signature(&tool["inputSchema"])
-            );
+            let name = tool["name"].as_str().unwrap();
+            let mut details = format!(": {}", signature(&tool["inputSchema"]));
             let member_guidance = &tool["inputSchema"]["properties"]["calls"]["items"]
                 ["properties"]["arguments"]["description"];
-            if tool["name"] == "read_batch" {
+            if name == "read_batch" {
                 if let Some(guidance) = member_guidance.as_str() {
-                    entry.push_str(&format!("  {guidance}\n"));
+                    details.push_str(&format!("\n  {guidance}"));
                 }
             }
             if let Some(example) = tool["inputSchema"]["examples"].get(0) {
-                entry.push_str(&format!(
-                    "  await tools.mcp__cortex__{}({example})\n",
-                    tool["name"].as_str().unwrap()
-                ));
+                details.push_str(&format!("\n  await tools.mcp__cortex__{name}({example})"));
             }
-            if text.len() - start + entry.len() > 7850 {
-                text.push_str("Further signatures are available through tools_discover.\n");
-                break;
+            text.push_str("- ");
+            text.push_str(name);
+            if details.len() <= detail_budget {
+                detail_budget -= details.len();
+                text.push_str(&details);
             }
-            text.push_str(&entry);
+            text.push('\n');
         }
     }
     if silent {
@@ -356,8 +391,8 @@ mod tests {
     use super::*;
     #[test]
     fn question_option_details_are_derived_from_the_worker_tool_schema() {
-        let tools = schema::catalogue("worker", Some("worker-backend-dev"), Some("execution"))
-            .unwrap();
+        let tools =
+            schema::catalogue("worker", Some("worker-backend-dev"), Some("execution")).unwrap();
         let tool = tools.iter().find(|t| t["name"] == "ask_question").unwrap();
         let signature = signature(&tool["inputSchema"]);
         assert!(signature.contains("recommended?=integer 1..8"));
@@ -370,11 +405,35 @@ mod tests {
         );
     }
     #[test]
+    fn external_observation_guidance_follows_the_served_catalogue() {
+        for engine in [EngineKind::Claude, EngineKind::Codex] {
+            let coordinator = compose("orchestrator", None, engine).unwrap();
+            assert!(coordinator
+                .contains("verified status source that updates while the observer is idle"));
+            assert!(
+                coordinator.contains("plan it as read-only and keep notes in the private report")
+            );
+            assert!(coordinator.contains("Keep a compatible wait on its existing assignment"));
+            assert!(!coordinator.contains("Use external_job_wait for the verified source"));
+            let worker = compose("worker-general", Some("execution"), engine).unwrap();
+            assert!(worker.contains("Use external_job_wait for the verified source"));
+            assert!(worker.contains("unsupported snapshot"));
+            let consultant =
+                compose("worker-senior-consultant", Some("execution"), engine).unwrap();
+            assert!(!consultant.contains("Use external_job_wait for the verified source"));
+        }
+    }
+
+    #[test]
     fn host_command_guidance_follows_the_served_catalogue() {
         for engine in [EngineKind::Claude, EngineKind::Codex] {
             for (name, stage, offered) in [
                 ("worker-devops-engineer", Some("execution"), true),
-                ("orchestrator", Some(cortex_core::lifecycle::steering::ACTIVE_STAGE), false),
+                (
+                    "orchestrator",
+                    Some(cortex_core::lifecycle::steering::ACTIVE_STAGE),
+                    false,
+                ),
             ] {
                 let instructions = compose(name, stage, engine).unwrap();
                 assert_eq!(instructions.contains("needs outside_command"), offered);
@@ -389,7 +448,10 @@ mod tests {
             assert!(text.starts_with(p.body.trim()));
             assert!(!text.contains("END OF COMPLETE CORTEX"));
             if name.starts_with("worker-") {
-                assert!(text.contains("authored communication in English, including visible"), "{name}");
+                assert!(
+                    text.contains("authored communication in English, including visible"),
+                    "{name}"
+                );
                 assert!(!text.contains("user_question_language"), "{name}");
             }
             for skill in &p.skills {
@@ -409,8 +471,16 @@ mod tests {
         for engine in [EngineKind::Claude, EngineKind::Codex, EngineKind::OpenCode] {
             for name in bundle().profiles.keys() {
                 let text = compose(name, Some("execution"), engine).unwrap();
-                assert!(text.contains("Apply this judgment while writing or revising human-facing content"), "{name} {engine:?}");
-                assert!(text.contains("In review-only work, give located, actionable findings"), "{name} {engine:?}");
+                assert!(
+                    text.contains(
+                        "Apply this judgment while writing or revising human-facing content"
+                    ),
+                    "{name} {engine:?}"
+                );
+                assert!(
+                    text.contains("In review-only work, give located, actionable findings"),
+                    "{name} {engine:?}"
+                );
                 assert!(read_skill(name, "editorial-self-check").is_ok(), "{name}");
             }
         }
@@ -419,7 +489,14 @@ mod tests {
     #[test]
     fn competency_sources_match_plan_validation_and_preserve_the_closing_directive() {
         let ids = cortex_core::lifecycle::plan::COMPETENCIES;
-        assert_eq!(bundle().competencies.keys().map(String::as_str).collect::<Vec<_>>(), ids);
+        assert_eq!(
+            bundle()
+                .competencies
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ids
+        );
         let mut text = compose("worker-explorer", Some("execution"), EngineKind::Claude).unwrap();
         append_competencies(&mut text, &["database".to_owned()]).unwrap();
         assert!(text.contains("## Competency: database"));
@@ -431,15 +508,23 @@ mod tests {
     #[test]
     fn skill_selection_guidance_uses_checkout_catalogue_and_role_boundary() {
         for engine in [EngineKind::Claude, EngineKind::Codex, EngineKind::OpenCode] {
-            for (name, stage) in [("orchestrator", None), ("worker-general", Some("execution"))] {
+            for (name, stage) in [
+                ("orchestrator", None),
+                ("worker-general", Some("execution")),
+            ] {
                 let instructions = compose(name, stage, engine).unwrap();
-                assert!(instructions.contains("Project skills catalogue for this execution checkout"));
+                assert!(
+                    instructions.contains("Project skills catalogue for this execution checkout")
+                );
                 assert!(instructions.contains("Never search for skills in the checkout, HOME"));
                 assert!(instructions.contains("ask one focused owner question"));
                 assert!(instructions.contains("explicitly selected bundled skill"));
             }
-            let consultant = compose("worker-senior-consultant", Some("execution"), engine).unwrap();
-            assert!(consultant.contains("Use only the bundled skill entries available to this role"));
+            let consultant =
+                compose("worker-senior-consultant", Some("execution"), engine).unwrap();
+            assert!(
+                consultant.contains("Use only the bundled skill entries available to this role")
+            );
             assert!(!consultant.contains("Project skills catalogue for this execution checkout"));
         }
     }
@@ -478,9 +563,11 @@ mod tests {
     #[test]
     fn russian_chat_directive_keeps_publications_english_without_owner_approval() {
         let directive = coordinator_language_directive("ru");
-        assert!(directive.contains("Use Russian only for your prose in the owner’s coordinator chat feed"));
+        assert!(directive
+            .contains("Use Russian only for your prose in the owner’s coordinator chat feed"));
         assert!(directive.contains("Write everything outside the feed in English"));
-        assert!(directive.contains("English publication is mandatory: do not ask the owner to approve it."));
+        assert!(directive
+            .contains("English publication is mandatory: do not ask the owner to approve it."));
     }
 
     #[test]
@@ -524,10 +611,18 @@ mod tests {
             // First and last text of the prompt, nowhere else.
             assert_eq!(text.starts_with(TOOL_CALLS_ONLY), expected, "{label}");
             assert_eq!(text.ends_with(TOOL_CALLS_ONLY_AGAIN), expected, "{label}");
-            assert_eq!(text.matches("# Output rule: tool calls only").count(), if expected { 2 } else { 0 }, "{label}");
+            assert_eq!(
+                text.matches("# Output rule: tool calls only").count(),
+                if expected { 2 } else { 0 },
+                "{label}"
+            );
             // No retained instruction asks a silent worker for interim progress text.
             assert!(!expected || !text.contains("English: progress,"), "{label}");
-            for preset in ["give short updates", "Brief is good", "say in a sentence what you're about to do"] {
+            for preset in [
+                "give short updates",
+                "Brief is good",
+                "say in a sentence what you're about to do",
+            ] {
                 assert!(!text.contains(preset), "{label}: {preset}");
             }
             // Parts the session adds later keep the closing rule last.
@@ -608,20 +703,38 @@ mod tests {
         assert!(!sheet.contains("- result_submit:"));
         assert!(!sheet.contains("- command_run:"));
         let live = compose(
-            "orchestrator", Some(cortex_core::lifecycle::steering::ACTIVE_STAGE), EngineKind::Codex,
-        ).unwrap();
+            "orchestrator",
+            Some(cortex_core::lifecycle::steering::ACTIVE_STAGE),
+            EngineKind::Codex,
+        )
+        .unwrap();
         let live = live.split("# Cortex tool cheat sheet").nth(1).unwrap();
         assert!(live.contains("- steer_plan:") && live.contains("- steer_worker:"));
         assert!(!live.contains("- plan_submit:") && !live.contains("- replan_request:"));
         assert!(!live.contains("- command_run:") && !live.contains("- answer_submit:"));
         assert!(!live.contains("- release_verification_set:"));
-        assert!(live.contains("upsert_tasks") && live.contains("cancel_tasks") && live.contains("add_outcomes"));
+        assert!(
+            live.contains("upsert_tasks")
+                && live.contains("cancel_tasks")
+                && live.contains("add_outcomes")
+        );
         let worker = compose("worker-general", Some("execution"), EngineKind::Codex).unwrap();
         assert!(worker.contains("- result_submit:"));
         assert!(worker.contains("- external_job_wait:"));
+        let mobile = compose("worker-mobile-dev", Some("execution"), EngineKind::Codex).unwrap();
+        let marker = "\n# Cortex tool cheat sheet (code mode)";
+        let (_, mobile) = mobile.split_once(marker).unwrap();
+        assert!(marker.len() + mobile.len() <= CODE_MODE_SHEET_BUDGET);
+        assert!(mobile
+            .lines()
+            .any(|line| line == "- write_report" || line.starts_with("- write_report: ")));
         assert!(!coordinator.contains("external_job_wait"));
-        let consultant = compose("worker-senior-consultant", Some("execution"), EngineKind::Codex)
-            .unwrap();
+        let consultant = compose(
+            "worker-senior-consultant",
+            Some("execution"),
+            EngineKind::Codex,
+        )
+        .unwrap();
         assert!(!consultant.contains("external_job_wait"));
         assert!(!compose("worker-general", None, EngineKind::Claude)
             .unwrap()

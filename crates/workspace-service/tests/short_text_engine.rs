@@ -197,26 +197,81 @@ async fn scenarios() {
     let skill = include_str!("../../../skills/editorial-self-check/SKILL.md");
     let body = skill.split_once("\n---\n").unwrap().1.trim();
     for engine in [EngineKind::Claude, EngineKind::Codex] {
-        let spec = || if engine == EngineKind::Codex { codex_launch(&home) } else { launch(engine, &home) };
-        let short = complete(spec(), "fixture-model", &low, "echo-instructions", Duration::from_secs(20)).await.unwrap();
+        let spec = || {
+            if engine == EngineKind::Codex {
+                codex_launch(&home)
+            } else {
+                launch(engine, &home)
+            }
+        };
+        let short = complete(
+            spec(),
+            "fixture-model",
+            &low,
+            "echo-instructions",
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
         assert!(short.contains(body));
         assert!(short.contains("Respond with text only."));
-        assert!(short.contains("output format and length limits; those requirements take precedence"));
+        assert!(
+            short.contains("output format and length limits; those requirements take precedence")
+        );
         for prompt in [
             "Write a title: at most 8 words; reply with the title only.",
             "Draft a commit subject at most 72 characters, then a blank line and body.",
             "Draft a PR title and body; preserve `cargo test --locked --offline`.",
         ] {
             // The fake echoes the actual request body, without altering it.
-            assert_eq!(complete(spec(), "fixture-model", &low, prompt, Duration::from_secs(20)).await.as_deref(), Ok(prompt));
+            assert_eq!(
+                complete(
+                    spec(),
+                    "fixture-model",
+                    &low,
+                    prompt,
+                    Duration::from_secs(20)
+                )
+                .await
+                .as_deref(),
+                Ok(prompt)
+            );
         }
         let custom = "Answer in French; preserve the exact 50-character limit.";
-        let side = side_answer(spec(), "fixture-model", &low, custom, "echo-instructions", Duration::from_secs(20), &home).await.unwrap();
+        let side = side_answer(
+            spec(),
+            "fixture-model",
+            &low,
+            custom,
+            "echo-instructions",
+            Duration::from_secs(20),
+            &home,
+        )
+        .await
+        .unwrap();
         assert!(side.contains(custom));
         assert!(side.contains(body));
-        let result = workspace_service::short_text_engine::side_result_answer(spec(), "fixture-model", &low, custom, "echo-instructions", Duration::from_secs(20)).await.unwrap();
+        let result = workspace_service::short_text_engine::side_result_answer(
+            spec(),
+            "fixture-model",
+            &low,
+            custom,
+            "echo-instructions",
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
         assert!(result.contains(custom) && result.contains(body));
-        let machine = workspace_service::short_text_engine::result_answer(spec(), "fixture-model", &low, custom, "echo-instructions", Duration::from_secs(20)).await.unwrap();
+        let machine = workspace_service::short_text_engine::result_answer(
+            spec(),
+            "fixture-model",
+            &low,
+            custom,
+            "echo-instructions",
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
         assert_eq!(machine, custom);
     }
     side_chat(&home).await;
@@ -248,7 +303,10 @@ async fn side_chat(home: &std::path::Path) {
     };
     // The session and the engine process both work in the task's checkout.
     let folder = checkout.display().to_string();
-    assert_eq!(ask("working-folder").await, Ok(format!("{folder}|{folder}")));
+    assert_eq!(
+        ask("working-folder").await,
+        Ok(format!("{folder}|{folder}"))
+    );
     // A short text never does: it works in its own scratch directory.
     let short = complete(
         launch(EngineKind::Claude, home),
@@ -283,9 +341,21 @@ async fn side_chat(home: &std::path::Path) {
         "Read must stay available"
     );
     // Read and search calls are accepted; any other tool call drops the answer.
-    assert_eq!(ask("tool-kind:read").await.as_deref(), Ok("Answered after a tool."));
-    assert_eq!(ask("tool-kind:search").await.as_deref(), Ok("Answered after a tool."));
-    for kind in ["tool-kind:edit", "tool-kind:execute", "tool-kind:delete", "tool-kind:fetch", "tool-kind:none"] {
+    assert_eq!(
+        ask("tool-kind:read").await.as_deref(),
+        Ok("Answered after a tool.")
+    );
+    assert_eq!(
+        ask("tool-kind:search").await.as_deref(),
+        Ok("Answered after a tool.")
+    );
+    for kind in [
+        "tool-kind:edit",
+        "tool-kind:execute",
+        "tool-kind:delete",
+        "tool-kind:fetch",
+        "tool-kind:none",
+    ] {
         assert_eq!(ask(kind).await, Err("tool_call"), "{kind}");
     }
     // A short text accepts no tool call at all, not even a read.
@@ -302,7 +372,10 @@ async fn side_chat(home: &std::path::Path) {
     // answered no, and the model answers without it.
     assert_eq!(ask("permission").await.as_deref(), Ok("denied"));
     // No file of the checkout changed.
-    assert_eq!(std::fs::read_to_string(checkout.join("kept.txt")).unwrap(), "unchanged");
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("kept.txt")).unwrap(),
+        "unchanged"
+    );
     assert_eq!(std::fs::read_dir(&checkout).unwrap().count(), 1);
     // A missing checkout, an unhardened Codex and an unsupported engine are refused before any start.
     let missing = side_answer(
@@ -327,10 +400,18 @@ async fn side_chat(home: &std::path::Path) {
     )
     .await;
     assert_eq!(codex, Err("codex_hardening_unavailable"));
-    assert!(workspace_service::short_text_engine::side_chat_reads_files(EngineKind::Claude));
-    assert!(workspace_service::short_text_engine::side_chat_reads_files(EngineKind::Codex));
+    assert!(workspace_service::short_text_engine::side_chat_reads_files(
+        EngineKind::Claude
+    ));
+    assert!(workspace_service::short_text_engine::side_chat_reads_files(
+        EngineKind::Codex
+    ));
     codex_side_chat(home, &checkout).await;
-    assert!(children().is_empty(), "engine left running: {:?}", children());
+    assert!(
+        children().is_empty(),
+        "engine left running: {:?}",
+        children()
+    );
     std::fs::remove_dir_all(&checkout).unwrap();
 }
 
@@ -372,7 +453,9 @@ fn codex_launch(home: &std::path::Path) -> LaunchSpec {
     let marker = home.join("codex-launcher");
     std::fs::write(&marker, "#!/bin/false\n").unwrap();
     let mut launch = launch(EngineKind::Codex, home);
-    launch.codex_launcher = Some(cortex_engine::environment::CodexLauncher::new(move || Ok(marker.clone())));
+    launch.codex_launcher = Some(cortex_engine::environment::CodexLauncher::new(move || {
+        Ok(marker.clone())
+    }));
     launch
 }
 
@@ -386,46 +469,114 @@ async fn codex_side_chat(home: &std::path::Path, checkout: &std::path::Path) {
     let ask = |prompt: String| {
         let (launch, checkout) = (codex_launch(home), checkout.to_owned());
         async move {
-            side_answer(launch, "fixture-model", &BTreeMap::new(), "Side chat instructions.", &prompt, Duration::from_secs(20), &checkout).await
+            side_answer(
+                launch,
+                "fixture-model",
+                &BTreeMap::new(),
+                "Side chat instructions.",
+                &prompt,
+                Duration::from_secs(20),
+                &checkout,
+            )
+            .await
         }
     };
     let read = |path: &str| format!("mcp-read:read_file:{{\"path\":\"{path}\"}}");
     // A read inside the checkout succeeds, and the server's tool call is accepted.
     let answer = ask(read("kept.txt")).await.unwrap();
-    assert!(answer.contains("unchanged") && answer.starts_with("kept.txt: lines 1-1"), "{answer}");
+    assert!(
+        answer.contains("unchanged") && answer.starts_with("kept.txt: lines 1-1"),
+        "{answer}"
+    );
     // Code mode lists no MCP tool in any description: the Codex side chat's instructions say where the tools are.
     let told = ask("echo-instructions".into()).await.unwrap();
     assert!(told.starts_with("Side chat instructions."), "{told}");
     for name in ["read_file", "list_directory", "search_files"] {
-        assert!(told.contains(&format!("tools.mcp__project_files__{name}(")), "{told}");
+        assert!(
+            told.contains(&format!("tools.mcp__project_files__{name}(")),
+            "{told}"
+        );
     }
-    let listing = ask("mcp-read:list_directory:{\"path\":\".\"}".into()).await.unwrap();
+    let listing = ask("mcp-read:list_directory:{\"path\":\".\"}".into())
+        .await
+        .unwrap();
     assert_eq!(listing, "kept.txt");
     // The same read on an engine with the grouped (permission profile) mode list.
     let mut profiled = codex_launch(home);
     profiled.args = vec!["short-text-peer-profiled".into()];
-    let answer = side_answer(profiled, "fixture-model", &BTreeMap::new(), "Side chat instructions.", &read("kept.txt"), Duration::from_secs(20), checkout).await.unwrap();
+    let answer = side_answer(
+        profiled,
+        "fixture-model",
+        &BTreeMap::new(),
+        "Side chat instructions.",
+        &read("kept.txt"),
+        Duration::from_secs(20),
+        checkout,
+    )
+    .await
+    .unwrap();
     assert!(answer.contains("unchanged"), "{answer}");
-    let found = ask("mcp-read:search_files:{\"pattern\":\"unchanged\"}".into()).await.unwrap();
+    let found = ask("mcp-read:search_files:{\"pattern\":\"unchanged\"}".into())
+        .await
+        .unwrap();
     assert_eq!(found, "kept.txt:1: unchanged");
     // Escapes, private state, credentials and every write are refused by the server.
-    for path in ["../outside.txt", "/etc/hostname", ".env", ".cortex/cortex.sqlite3", ".git/config"] {
+    for path in [
+        "../outside.txt",
+        "/etc/hostname",
+        ".env",
+        ".cortex/cortex.sqlite3",
+        ".git/config",
+    ] {
         let answer = ask(read(path)).await.unwrap();
         assert!(answer.starts_with("error:Refused:"), "{path}: {answer}");
     }
     for tool in ["write_file", "edit_file", "run_command"] {
-        let answer = ask(format!("mcp-read:{tool}:{{\"path\":\"kept.txt\",\"content\":\"x\"}}")).await.unwrap();
-        assert!(answer.starts_with("error:Refused: unknown_tool"), "{tool}: {answer}");
+        let answer = ask(format!(
+            "mcp-read:{tool}:{{\"path\":\"kept.txt\",\"content\":\"x\"}}"
+        ))
+        .await
+        .unwrap();
+        assert!(
+            answer.starts_with("error:Refused: unknown_tool"),
+            "{tool}: {answer}"
+        );
     }
-    assert_eq!(std::fs::read_to_string(checkout.join("kept.txt")).unwrap(), "unchanged");
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("kept.txt")).unwrap(),
+        "unchanged"
+    );
     // The Codex side chat itself works in a private scratch directory, not the checkout.
     let folder = ask("working-folder".into()).await.unwrap();
-    assert!(!folder.contains(&checkout.display().to_string()), "{folder}");
+    assert!(
+        !folder.contains(&checkout.display().to_string()),
+        "{folder}"
+    );
     // Only side-chat sessions get the server: never a short text, never Claude.
-    let short = complete(codex_launch(home), "fixture-model", &BTreeMap::new(), &read("kept.txt"), Duration::from_secs(20)).await;
+    let short = complete(
+        codex_launch(home),
+        "fixture-model",
+        &BTreeMap::new(),
+        &read("kept.txt"),
+        Duration::from_secs(20),
+    )
+    .await;
     assert_eq!(short.as_deref(), Ok("no-mcp"));
-    let claude = side_answer(launch(EngineKind::Claude, home), "fixture-model", &BTreeMap::new(), "x", &read("kept.txt"), Duration::from_secs(20), checkout).await;
+    let claude = side_answer(
+        launch(EngineKind::Claude, home),
+        "fixture-model",
+        &BTreeMap::new(),
+        "x",
+        &read("kept.txt"),
+        Duration::from_secs(20),
+        checkout,
+    )
+    .await;
     assert_eq!(claude.as_deref(), Ok("no-mcp"));
-    assert!(children().is_empty(), "engine left running: {:?}", children());
+    assert!(
+        children().is_empty(),
+        "engine left running: {:?}",
+        children()
+    );
     std::fs::remove_file(checkout.parent().unwrap().join("outside.txt")).unwrap();
 }

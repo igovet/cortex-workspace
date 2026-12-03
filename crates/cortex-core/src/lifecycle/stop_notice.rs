@@ -631,8 +631,8 @@ pub fn explain_tx(db: &Transaction<'_>, task: &str, blocker: &str, ru: bool) -> 
         "coordinator_no_progress_limit" => {
             recommended = None;
             l(
-                "The coordinator ended three turns in a row without a plan, a result or a question.",
-                "Координатор трижды подряд завершил ход без плана, результата или вопроса.",
+                "The coordinator reached the continuation limit without making progress.",
+                "Координатор достиг предела числа продолжений без продвижения.",
             )
         }
         "native_turn_degenerate" => {

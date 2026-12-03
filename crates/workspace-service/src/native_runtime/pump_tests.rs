@@ -13,6 +13,88 @@ async fn poll_pending(mut wait: std::pin::Pin<&mut impl std::future::Future>) {
 }
 
 #[tokio::test]
+async fn retry_backoff_skips_manifest_scans_and_wakes_for_ready_work_or_cancel() {
+    let root = std::env::temp_dir().join(format!("retry-wait-{}", crate::identity().unwrap()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.clone();
+    let runtime = tokio::task::spawn_blocking(move || {
+        Runtime::open(&path, "project", Arc::new(UnqualifiedRoutes))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let deadline = cortex_core::scheduler::policy::NativePolicy::default().now_seconds + 60.0;
+    let owner = runtime.host.executor.publication(move |store| {
+        let owner = cortex_core::lifecycle::TaskMachine::new(store).create("retry", "Retry", "owner")?;
+        store.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING', revision=1 WHERE task_id='retry'", [])?;
+            db.execute_batch("INSERT INTO runtime_nodes VALUES
+                ('retry',1,'later','worker-explorer','Later','[]','[]','execution','pending',NULL,NULL),
+                ('retry',1,'sooner','worker-explorer','Sooner','[]','[]','execution','pending',NULL,NULL);")?;
+            for (node, due) in [("later", deadline + 60.0), ("sooner", deadline)] {
+                cortex_core::lifecycle::event_tx(db, "retry", "ASSIGNMENT_RETRIED",
+                    json!({"revision":1,"node":node,"retry_not_before":due}))?;
+            }
+            Ok(())
+        })?;
+        Ok(owner)
+    }).unwrap().await.unwrap().unwrap();
+    crate::native_effects::MANIFEST_OBSERVATIONS.scope(std::cell::Cell::new(0), async {
+        let step = runtime.host.advance("retry".into(), owner.clone()).await.unwrap();
+        assert_eq!(step["retryNotBefore"], json!(deadline));
+        assert_eq!(step["assignments"], json!([]));
+        let cancelled = async {
+            let (cancel, receiver) = watch::channel(false);
+            let driver = runtime.progress("retry", &owner, receiver);
+            let request = async {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                assert_eq!(crate::native_effects::MANIFEST_OBSERVATIONS.with(std::cell::Cell::get), 0);
+                cancel.send_replace(true);
+            };
+            let (result, ()) = tokio::join!(driver, request);
+            result
+        };
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), cancelled).await.unwrap()
+                .unwrap_err().code(),
+            "native_service_stopped"
+        );
+        let (cancel, receiver) = watch::channel(false);
+        let driver = runtime.progress("retry", &owner, receiver);
+        let new_work = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            runtime.host.executor.write(|db| {
+                db.execute("INSERT INTO runtime_nodes VALUES
+                    ('retry',1,'ready','worker-explorer','Ready','[]','[]','execution','pending',NULL,NULL)", [])?;
+                Ok(())
+            }).unwrap().await.unwrap().unwrap();
+            runtime.wake.notify_waiters();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if runtime.host.executor.read(|db| {
+                        Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events
+                            WHERE task_id='retry' AND type='ASSIGNMENT_CREATED'
+                              AND json_extract(payload_json,'$.node')='ready')",
+                            [], |row| row.get::<_, bool>(0))?)
+                    }).unwrap().await.unwrap().unwrap() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("ready sibling did not wake the retry wait");
+            cancel.send_replace(true);
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(driver, new_work)
+        }).await.expect("driver did not settle after the ready sibling was claimed");
+        assert_eq!(crate::native_effects::MANIFEST_OBSERVATIONS.with(std::cell::Cell::get), 0);
+    }).await;
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn driver_reconciliation_leaves_a_queued_control_lock_on_shutdown() {
     let root = std::env::temp_dir().join(format!("stop-controls-{}", crate::identity().unwrap()));
     std::fs::create_dir(&root).unwrap();
@@ -30,7 +112,8 @@ async fn driver_reconciliation_leaves_a_queued_control_lock_on_shutdown() {
         let mut reconcile = Box::pin(runtime.reconcile_after_merge_driver("t"));
         poll_pending(reconcile.as_mut()).await;
         runtime.stop.send_replace(true);
-        tokio::time::timeout(Duration::from_millis(250), reconcile).await
+        tokio::time::timeout(Duration::from_millis(250), reconcile)
+            .await
             .expect("reconciliation still needs the control lock after stop");
     }
     runtime.shutdown().await;
@@ -93,8 +176,7 @@ async fn installing_a_pump_cancels_and_awaits_the_prior_driver() {
     let (cancel2, _cancelled2) = watch::channel(false);
     let (_done2, finished2) = watch::channel(false);
     let r = runtime.clone();
-    let second =
-        tokio::spawn(async move { r.install_pump("t".into(), cancel2, finished2).await });
+    let second = tokio::spawn(async move { r.install_pump("t".into(), cancel2, finished2).await });
     cancelled1.changed().await.unwrap();
     assert!(*cancelled1.borrow());
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -177,7 +259,10 @@ async fn a_step_held_by_another_tasks_writer_waits_until_the_holding_ends() {
     // Observe the real SQLite event rather than guessing how long the executor takes.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while count(runtime.clone()).await != "1:holder" {
-        assert!(std::time::Instant::now() < deadline, "holder event not recorded");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "holder event not recorded"
+        );
     }
     runtime
         .host
@@ -234,12 +319,26 @@ async fn a_step_held_by_another_tasks_writer_waits_until_the_holding_ends() {
         .await
         .unwrap());
     // Simulate reopening after the holder released while this driver was down.
-    runtime.host.executor.write(|db| {
-        cortex_core::lifecycle::event_tx(db, "waiting", "NATIVE_WRITE_CONFLICT_WAITING",
-            json!({"node":"reset","holder_task":"holder","paths":["test"]}))?;
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
-    assert!(!runtime.wait_for_write_holding("waiting", &owner, &cancelled).await.unwrap());
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            cortex_core::lifecycle::event_tx(
+                db,
+                "waiting",
+                "NATIVE_WRITE_CONFLICT_WAITING",
+                json!({"node":"reset","holder_task":"holder","paths":["test"]}),
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!runtime
+        .wait_for_write_holding("waiting", &owner, &cancelled)
+        .await
+        .unwrap());
     let ended = runtime.host.executor.read(|db| Ok(db.query_row(
         "SELECT count(*) FROM runtime_events WHERE task_id='waiting' AND type='NATIVE_WRITE_CONFLICT_WAIT_ENDED'",
         [], |r| r.get::<_, i64>(0))?)).unwrap().await.unwrap().unwrap();
@@ -254,9 +353,14 @@ async fn owner_file_lease_wait_is_visible_and_rechecks_release_and_expiry() {
     let root = std::env::temp_dir().join(format!("lease-wait-{}", crate::identity().unwrap()));
     std::fs::create_dir(&root).unwrap();
     let path = root.clone();
-    let runtime = Arc::new(tokio::task::spawn_blocking(move || {
-        Runtime::open(&path, "project", Arc::new(UnqualifiedRoutes))
-    }).await.unwrap().unwrap());
+    let runtime = Arc::new(
+        tokio::task::spawn_blocking(move || {
+            Runtime::open(&path, "project", Arc::new(UnqualifiedRoutes))
+        })
+        .await
+        .unwrap()
+        .unwrap(),
+    );
     for (task, expire) in [("release", false), ("expire", true)] {
         let (owner, epoch, checkout, file, token) = runtime.host.executor.publication(move |store| {
             let checkout = leases::Checkout::identify(store.key().root())?;
@@ -288,15 +392,25 @@ async fn owner_file_lease_wait_is_visible_and_rechecks_release_and_expiry() {
                 if observed { break; }
             }
         }).await.expect("owner lease wait was not visible");
-        runtime.host.executor.write(move |db| {
-            if expire {
-                db.execute("UPDATE code_owner_file_leases SET expires_at=0", [])?;
-            } else {
-                let editor = leases::Editor { epoch: &epoch, session: "fixture-owner" };
-                leases::release_tx(db, editor, &checkout, &file, token.expose())?;
-            }
-            Ok(())
-        }).unwrap().await.unwrap().unwrap();
+        runtime
+            .host
+            .executor
+            .write(move |db| {
+                if expire {
+                    db.execute("UPDATE code_owner_file_leases SET expires_at=0", [])?;
+                } else {
+                    let editor = leases::Editor {
+                        epoch: &epoch,
+                        session: "fixture-owner",
+                    };
+                    leases::release_tx(db, editor, &checkout, &file, token.expose())?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
         // The SQL write above completed after the initial conflict write. Register
         // the waiter before sending a release wake or advancing the expiry poll.
         if expire {
@@ -313,14 +427,32 @@ async fn owner_file_lease_wait_is_visible_and_rechecks_release_and_expiry() {
             .await
             .unwrap()
             .unwrap());
-        runtime.host.executor.write(move |db| {
-            let claimed = cortex_core::scheduler::claim_ready_tx(db, task, &owner, "fixture",
-                &cortex_core::scheduler::policy::NativePolicy::default())?;
-            assert_eq!(claimed.len(), 1);
-            db.execute("UPDATE runtime_tasks SET state='CANCELLED' WHERE task_id=?", [task])?;
-            db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id=?", [task])?;
-            Ok(())
-        }).unwrap().await.unwrap().unwrap();
+        runtime
+            .host
+            .executor
+            .write(move |db| {
+                let claimed = cortex_core::scheduler::claim_ready_tx(
+                    db,
+                    task,
+                    &owner,
+                    "fixture",
+                    &cortex_core::scheduler::policy::NativePolicy::default(),
+                )?;
+                assert_eq!(claimed.len(), 1);
+                db.execute(
+                    "UPDATE runtime_tasks SET state='CANCELLED' WHERE task_id=?",
+                    [task],
+                )?;
+                db.execute(
+                    "UPDATE runtime_nodes SET status='completed' WHERE task_id=?",
+                    [task],
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
     }
     runtime.shutdown().await;
     drop(runtime);

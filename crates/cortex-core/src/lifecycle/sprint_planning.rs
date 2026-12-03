@@ -20,15 +20,23 @@ pub const HISTORY_HEADER: &str = "\n\nEarlier sprint conversation:\n";
 /// The admitted goal for planning includes a long runtime-authored preamble.
 /// Resolve its language from the selection or owner description, including older drafts.
 pub(super) fn prompt_language(goal: &str) -> Option<&'static str> {
-    let (instructions, body) = goal.strip_prefix(PROMPT_PREFIX)?.split_once(DESCRIPTION_HEADER)?;
+    let (instructions, body) = goal
+        .strip_prefix(PROMPT_PREFIX)?
+        .split_once(DESCRIPTION_HEADER)?;
     for line in instructions.lines() {
         match line.trim() {
-            "- Write in Russian." | "- Use Russian only for coordinator chat." => return Some("ru"),
-            "- Write in English." | "- Use English only for coordinator chat." => return Some("en"),
+            "- Write in Russian." | "- Use Russian only for coordinator chat." => {
+                return Some("ru")
+            }
+            "- Write in English." | "- Use English only for coordinator chat." => {
+                return Some("en")
+            }
             _ => {}
         }
     }
-    let description = body.split_once(HISTORY_HEADER).map_or(body, |(text, _)| text);
+    let description = body
+        .split_once(HISTORY_HEADER)
+        .map_or(body, |(text, _)| text);
     Some(domain::infer_language(description))
 }
 
@@ -36,11 +44,23 @@ pub(super) fn prompt_language(goal: &str) -> Option<&'static str> {
 #[test]
 fn sprint_prompt_language_preserves_explicit_and_automatic_selections() {
     for (instruction, description, expected) in [
-        ("- Use Russian only for coordinator chat.", "Plan the migration.", "ru"),
-        ("- Use English only for coordinator chat.", "План проверки.", "en"),
+        (
+            "- Use Russian only for coordinator chat.",
+            "Plan the migration.",
+            "ru",
+        ),
+        (
+            "- Use English only for coordinator chat.",
+            "План проверки.",
+            "en",
+        ),
         ("- Write in Russian.", "Plan the migration.", "ru"),
         ("- Write in English.", "План проверки.", "en"),
-        ("- Use the language of the description only for coordinator chat.", "План проверки.", "ru"),
+        (
+            "- Use the language of the description only for coordinator chat.",
+            "План проверки.",
+            "ru",
+        ),
     ] {
         let goal = format!("{PROMPT_PREFIX}\n{instruction}{DESCRIPTION_HEADER}{description}");
         assert_eq!(prompt_language(&goal), Some(expected));
@@ -103,7 +123,11 @@ const REVIEW: &str = "_plan_review_";
 /// A sprint revision review (`sprint_impact`) is a plan review too: it reviews a
 /// proposed graph, never the task's own changes.
 pub fn is_plan_review(node: &str) -> bool {
-    node.starts_with(REVIEW) || super::sprint_impact::is_revision_review(node)
+    is_submitted_plan_review(node) || super::sprint_impact::is_revision_review(node)
+}
+
+pub(super) fn is_submitted_plan_review(node: &str) -> bool {
+    node.starts_with(REVIEW)
 }
 /// What the independent reviewer of a plan checks. The plan itself follows.
 const REVIEW_OBJECTIVE: &str = "Independently review the submitted sprint plan below against the sprint request \
@@ -113,20 +137,8 @@ dependencies are needed and sane; nothing contradicts the project or the evidenc
 project only. Report each concrete problem as a finding naming the plan item key and the fix; APPROVE only a plan \
 you checked completely.";
 
-/// Plan review rounds that may return the plan for changes; later rounds only record notes.
-pub const MAX_PLAN_CHANGE_ROUNDS: i64 = 2;
-
 /// The objective of a re-review after earlier change requests: a delta review.
 const DELTA_OBJECTIVE: &str = "This is a DELTA re-review of a revised plan, not a fresh review. Check only that the findings of the previous review (listed below) are resolved, and that the revision introduced no blocking defect. Do not open new lines of criticism: any other new concern that is not blocking is reported as a note (a finding marked non-blocking) and must not change your verdict. APPROVE when the previous findings are resolved and nothing blocking was introduced.";
-
-/// Change requests already made on this task's plan.
-pub(super) fn change_rounds_tx(db: &Connection, task: &str) -> CoreResult<i64> {
-    Ok(db.query_row(
-        "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='SPRINT_PLAN_CHANGES_REQUESTED'",
-        [task],
-        |r| r.get(0),
-    )?)
-}
 
 /// Record the coordinator's validated sprint plan and schedule its mandatory
 /// independent review. Only the coordinator of a bound task, at a coordinator turn
@@ -331,9 +343,8 @@ pub(super) fn fewer_findings_tx(db: &Connection, task: &str, result: &Value) -> 
     Ok(now > 0 && previous.is_some_and(|previous| now < previous))
 }
 
-/// Review findings on a plan: the coordinator revises it. Past the coordinator's
-/// bounded returns the task stops the run-mode way, like any blocked review.
-pub(super) fn return_for_revision_tx(
+/// Retain the actual findings for the next coordinator turn and delta review.
+pub(super) fn record_changes_tx(
     db: &Transaction<'_>,
     task: &str,
     review: &str,
@@ -346,6 +357,17 @@ pub(super) fn return_for_revision_tx(
         json!({"review":review,"verdict":result["verdict"],"report_ref":result["report_ref"],
             "findings":result["findings"]}),
     )?;
+    Ok(())
+}
+
+/// Review findings on a plan return it to the coordinator within its budget.
+pub(super) fn return_for_revision_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    review: &str,
+    result: &Value,
+) -> CoreResult<()> {
+    record_changes_tx(db, task, review, result)?;
     if !domain::return_to_coordinator_tx(db, task, "plan_review_requested_changes")? {
         domain::stop_tx(db, task, "review_blocked")?;
     }
@@ -367,47 +389,56 @@ pub fn uses_runtime_verification(db: &Connection, task: &str) -> CoreResult<bool
     Ok(plan["verification"].as_array().is_none_or(Vec::is_empty))
 }
 
-/// The runtime verification of a bound task whose plan names no commands: the
-/// deliverable is the plan, already validated by the runtime at submission. It
-/// passes only for the newest plan, approved by its own independent review; with no
-/// such plan nothing is verified and the task returns to its coordinator's turn,
-/// where completion still refuses without a verified plan.
+/// Identify the plan bound by an exact completed approval on the current revision.
+pub(super) fn approved_plan_event(
+    db: &Connection,
+    task: &str,
+    review_event: i64,
+) -> CoreResult<Option<i64>> {
+    Ok(db.query_row(
+        "SELECT p.id FROM runtime_events p
+         JOIN runtime_events s ON s.task_id=p.task_id AND s.type='SPRINT_PLAN_REVIEW_SCHEDULED'
+              AND s.actor='runtime' AND s.id>p.id AND json_extract(s.payload_json,'$.plan_event')=p.id
+         JOIN runtime_tasks t ON t.task_id=p.task_id
+         JOIN runtime_nodes n ON n.task_id=t.task_id AND n.revision=t.revision
+              AND n.node_id=json_extract(s.payload_json,'$.node') AND n.stage='review'
+              AND n.role='worker-code-reviewer' AND n.status='completed'
+         JOIN runtime_events e ON e.task_id=n.task_id AND e.type='WORKER_COMPLETED'
+              AND e.actor='runtime' AND e.id>s.id
+              AND json_extract(e.payload_json,'$.assignment_ref')=n.assignment_ref
+              AND json_extract(e.payload_json,'$.result.report_ref')=json_extract(n.result_json,'$.report_ref')
+              AND coalesce(json_extract(e.payload_json,'$.result.review_digest'),
+                           json_extract(e.payload_json,'$.result.project_digest'))
+                  =coalesce(json_extract(n.result_json,'$.review_digest'),
+                            json_extract(n.result_json,'$.project_digest'))
+         WHERE p.task_id=?1 AND p.type='SPRINT_PLAN_SUBMITTED' AND p.actor='runtime'
+              AND json_extract(p.payload_json,'$.revision')=t.revision
+              AND json_extract(s.payload_json,'$.revision')=t.revision
+              AND substr(n.node_id,1,length(?3))=?3
+              AND json_extract(n.result_json,'$.verdict')='APPROVE'
+              AND json_extract(e.payload_json,'$.result.verdict')='APPROVE'
+              AND e.id=?2 AND p.id=(SELECT max(id) FROM runtime_events
+                   WHERE task_id=?1 AND type='SPRINT_PLAN_SUBMITTED' AND actor='runtime')
+         ORDER BY s.id DESC LIMIT 1",
+        (task, review_event, REVIEW),
+        |r| r.get(0),
+    ).optional()?)
+}
+
+/// Verify a submitted plan with no auxiliary commands from its exact approval.
 pub fn verify_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
     let (state, revision) = domain::task_tx(db, task)?;
-    if state != TaskState::Verifying || !enabled(db, task)? {
+    if state != TaskState::Verifying || !uses_runtime_verification(db, task)? {
         return refuse("verification_not_expected");
     }
     let (review_event, reviewed) = super::completion::review_binding_tx(db, task)?;
-    let review: Option<String> = db
-        .query_row(
-            "SELECT CASE WHEN status='completed' AND json_extract(result_json,'$.verdict')='APPROVE'
-                    THEN node_id ELSE NULL END
-             FROM runtime_nodes WHERE task_id=? AND revision=? AND stage='review'
-             ORDER BY rowid DESC LIMIT 1",
-            (task, revision),
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    let plan = latest(db, task)?.map(|(id, _)| id);
-    let scheduled: Option<i64> = match &review {
-        Some(node) => db
-            .query_row(
-                "SELECT json_extract(payload_json,'$.plan_event') FROM runtime_events WHERE task_id=?
-                 AND type='SPRINT_PLAN_REVIEW_SCHEDULED' AND json_extract(payload_json,'$.node')=?
-                 AND json_extract(payload_json,'$.revision')=? ORDER BY id DESC LIMIT 1",
-                (task, node, revision),
-                |r| r.get(0),
-            )
-            .optional()?,
-        None => None,
-    };
-    if plan.is_none() || scheduled != plan {
+    let plan = approved_plan_event(db, task, review_event)?;
+    if plan.is_none() {
         event_tx(
             db,
             task,
             "SPRINT_PLAN_PENDING",
-            json!({"revision":revision,"plan_event":plan}),
+            json!({"revision":revision,"plan_event":latest(db, task)?.map(|(id, _)| id)}),
         )?;
         domain::state_tx(db, task, TaskState::Reconciling, None)?;
         return Ok(false);
@@ -421,6 +452,37 @@ pub fn verify_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
     )?;
     domain::state_tx(db, task, TaskState::Reconciling, None)?;
     Ok(true)
+}
+
+/// A study may pass its own verification while the sprint plan remains due.
+pub(super) fn completion_ready(db: &Connection, task: &str) -> CoreResult<bool> {
+    if !enabled(db, task)? {
+        return Ok(true);
+    }
+    let (_, revision) = domain::task_tx(db, task)?;
+    let pass: Option<(i64, String, String)> = db.query_row(
+        "SELECT id,type,payload_json FROM runtime_events WHERE task_id=? AND actor='runtime'
+         AND (type IN ('VERIFICATION_PASSED','VERIFICATION_FAILED')
+              OR type='VERIFICATION_REVISED' AND json_extract(payload_json,'$.accepted_unverified') IS NOT NULL)
+         ORDER BY id DESC LIMIT 1",
+        [task],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional()?;
+    let Some((id, kind, raw)) = pass else {
+        return Ok(false);
+    };
+    let pass: Value = serde_json::from_str(&raw)?;
+    let Some((review, plan)) = pass["review_event"]
+        .as_i64()
+        .zip(pass["plan_event"].as_i64())
+    else {
+        return Ok(false);
+    };
+    Ok(kind == "VERIFICATION_PASSED"
+        && pass["runtime"] == "sprint_plan"
+        && pass["revision"] == revision
+        && id > review
+        && approved_plan_event(db, task, review)? == Some(plan))
 }
 
 /// The newest submitted plan: its event id and tasks.

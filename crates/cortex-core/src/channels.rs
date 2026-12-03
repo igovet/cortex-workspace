@@ -33,6 +33,7 @@ pub struct Identity {
 pub enum Principal<'a> {
     Coordinator,
     ActiveSteering,
+    PeerCoordination { through: i64 },
     OwnerDecision { obstacle: &'a str },
     Handoff { node: &'a str },
     Worker { assignment: &'a str },
@@ -48,6 +49,10 @@ pub fn issue_tx(
     ownership::check_tx(db, task, owner)?;
     let (state, revision) = domain::task_tx(db, task)?;
     let steering = matches!(who, Principal::ActiveSteering);
+    let peer = match who {
+        Principal::PeerCoordination { through } => Some(through),
+        _ => None,
+    };
     let decision = match who {
         Principal::OwnerDecision { obstacle } => Some(obstacle),
         _ => None,
@@ -68,6 +73,15 @@ pub fn issue_tx(
                 || crate::lifecycle::steering::pending(db, task)?.is_empty()
             {
                 return refuse("coordinator_not_expected");
+            }
+            ("coordinator", "orchestrator".to_owned(), None)
+        }
+        Principal::PeerCoordination { through } => {
+            if state != TaskState::Executing
+                || crate::scheduler::policy::peer_pending_turn(db, task)? != Some(through)
+                || !crate::lifecycle::steering::pending(db, task)?.is_empty()
+            {
+                return refuse("peer_coordination_not_current");
             }
             ("coordinator", "orchestrator".to_owned(), None)
         }
@@ -126,19 +140,39 @@ pub fn issue_tx(
         VALUES (?,?,?,?,'starting','starting',?,?,?,?)",
         (provisioning, task, attempt, profile, &channel_id, owner.epoch, crate::now(), crate::now()))?;
     if steering {
-        crate::lifecycle::event_tx(db, task, "NATIVE_ACTIVE_STEER_CHANNEL",
-            serde_json::json!({"channel_id":channel_id,"revision":revision}))?;
+        crate::lifecycle::event_tx(
+            db,
+            task,
+            "NATIVE_ACTIVE_STEER_CHANNEL",
+            serde_json::json!({"channel_id":channel_id,"revision":revision}),
+        )?;
+    }
+    if let Some(through) = peer {
+        crate::lifecycle::event_tx(
+            db,
+            task,
+            "PEER_COORDINATOR_STARTED",
+            serde_json::json!({"channel_id":channel_id,"revision":revision,"through":through}),
+        )?;
     }
     if let Some(obstacle) = decision {
-        crate::lifecycle::event_tx(db, task, "OWNER_DECISION_COORDINATOR_STARTED",
-            serde_json::json!({"channel_id":channel_id,"obstacle":obstacle,"revision":revision}))?;
+        crate::lifecycle::event_tx(
+            db,
+            task,
+            "OWNER_DECISION_COORDINATOR_STARTED",
+            serde_json::json!({"channel_id":channel_id,"obstacle":obstacle,"revision":revision}),
+        )?;
     }
     if let Some(node) = handoff {
         let assignment: Option<String> = db.query_row(
             "SELECT assignment_ref FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?",
             (task, revision, node), |r| r.get(0)).optional()?;
-        crate::lifecycle::event_tx(db, task, "HANDOFF_COORDINATOR_STARTED",
-            serde_json::json!({"channel_id":channel_id,"node":node,"assignment_ref":assignment,"revision":revision}))?;
+        crate::lifecycle::event_tx(
+            db,
+            task,
+            "HANDOFF_COORDINATOR_STARTED",
+            serde_json::json!({"channel_id":channel_id,"node":node,"assignment_ref":assignment,"revision":revision}),
+        )?;
     }
     Ok(Credential { channel_id, secret })
 }
@@ -158,6 +192,10 @@ pub fn authenticate(
         CASE WHEN c.role='coordinator' AND EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=c.task_id
                  AND e.type='NATIVE_ACTIVE_STEER_CHANNEL' AND json_extract(e.payload_json,'$.channel_id')=c.channel_id)
              THEN 'active_steering'
+             WHEN c.role='coordinator' AND EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=c.task_id
+                 AND e.type='PEER_COORDINATOR_STARTED' AND json_extract(e.payload_json,'$.channel_id')=c.channel_id
+                 AND json_extract(e.payload_json,'$.revision')=t.revision)
+             THEN 'peer_coordination'
              WHEN c.role='coordinator' AND EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=c.task_id
                  AND e.type='OWNER_DECISION_COORDINATOR_STARTED' AND json_extract(e.payload_json,'$.channel_id')=c.channel_id)
              THEN 'owner_decision'
@@ -189,11 +227,16 @@ pub fn authenticate(
         return refuse("channel_authority_refused");
     }
     let state: TaskState = state.parse().map_err(CoreError::Refused)?;
-    let permitted = if matches!(identity.stage.as_deref(), Some("handoff")) {
+    let permitted = if matches!(
+        identity.stage.as_deref(),
+        Some("handoff" | "peer_coordination")
+    ) {
         state == TaskState::Executing
     } else if matches!(
         identity.stage.as_deref(),
-        Some(crate::lifecycle::steering::ACTIVE_STAGE | crate::lifecycle::obstacles::DECISION_STAGE)
+        Some(
+            crate::lifecycle::steering::ACTIVE_STAGE | crate::lifecycle::obstacles::DECISION_STAGE
+        )
     ) {
         state == TaskState::Executing
     } else if identity.role == "coordinator" {

@@ -1,5 +1,10 @@
 //! Native sprint planning and queue execution.
-use crate::{actor, machine::sprint_live::{self, Snapshot}, native_runtime::Runtime, Service};
+use crate::{
+    actor,
+    machine::sprint_live::{self, Snapshot},
+    native_runtime::Runtime,
+    Service,
+};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -10,15 +15,15 @@ use std::{
 
 const PASS_EVERY: Duration = Duration::from_secs(2);
 mod planning;
-pub(crate) use planning::{
-    check_deliverables, check_tasks, planning_fact, planning_request, planning_step, PlanError, PlanningFailure,
-    PlanningStep, MAX_PART_BYTES,
-};
-use planning::{planning_files, planning_start_reason};
 #[cfg(test)]
 pub(super) use planning::validate_tasks;
+pub(crate) use planning::{
+    check_deliverables, check_tasks, planning_fact, planning_request, planning_step, PlanError,
+    PlanningFailure, PlanningStep, MAX_PART_BYTES,
+};
 #[cfg(test)]
 use planning::{finalize_items, PlanningFact};
+use planning::{planning_files, planning_start_reason};
 
 /// Background jobs of a pass; dropping the pass aborts them. Planning itself is
 /// an ordinary runtime task, so no planner job runs here.
@@ -52,17 +57,18 @@ const UNSETTLED: &str = "A result has missing or unsuccessful checks.";
 /// The disposition a sprint member is settled by: its saved one, or, for a task the
 /// owner finished through the runtime alone (Finish on its stop question) with none
 /// saved, the owner's close as is, read from the same projection rule the board uses.
-pub(crate) fn member_disposition(
-    record: &Value,
-    task: Option<&Value>,
-) -> (String, Option<String>) {
+pub(crate) fn member_disposition(record: &Value, task: Option<&Value>) -> (String, Option<String>) {
     if task.is_some_and(|t| warned(t, "owner_closed_unconfirmed")) {
         return ("done".into(), Some("unconfirmed".into()));
     }
-    if record["archive"].is_null() && task.is_some_and(|t| {
-        t["phase"] == "stopped" && t["runtimeState"] == "CANCELLED"
-            && warned(t, "owner_completed_externally") && !warned(t, "contradictory_evidence")
-    }) {
+    if record["archive"].is_null()
+        && task.is_some_and(|t| {
+            t["phase"] == "stopped"
+                && t["runtimeState"] == "CANCELLED"
+                && warned(t, "owner_completed_externally")
+                && !warned(t, "contradictory_evidence")
+        })
+    {
         return ("done".into(), Some("external".into()));
     }
     let status = record["status"].as_str().unwrap_or("").to_owned();
@@ -156,7 +162,8 @@ mod hold_tests {
     /// settle text proves nothing: earlier versions wrote it over the owner's pause.
     #[test]
     fn an_owner_pause_is_never_a_system_hold_whatever_its_text() {
-        let paused = |reason: &str| json!({"runMode":"hybrid","queueState":"paused","pauseReason":reason});
+        let paused =
+            |reason: &str| json!({"runMode":"hybrid","queueState":"paused","pauseReason":reason});
         for reason in [
             "Paused by you",
             "Build could not be accepted automatically: the check stopped before it finished.",
@@ -365,6 +372,7 @@ pub(super) struct HoldFacts {
     pub finish: bool,
     /// Hybrid: the owner's acceptance is all that is asked; merging stays theirs.
     pub accept_only: bool,
+    pub russian: bool,
     /// Concrete items the owner is asked to allow, in plain language.
     pub asks: Vec<String>,
 }
@@ -409,11 +417,10 @@ pub(super) fn hold_decision(
         }
         ("start_refused", _) => (BY_OWNER, close(vec!["retry"])),
         // A missing record or a conflict being resolved: rechecked on every pass.
-        ("settlement_blocked", "task_missing" | "conflict_resolving" | "queue_blocked")
-            if code != "queue_blocked" || task.is_none() =>
-        {
-            (BY_RUNTIME, vec![])
-        }
+        (
+            "settlement_blocked",
+            "task_missing" | "conflict_resolving" | "queue_blocked" | TASK_EFFECTS_UNSETTLED,
+        ) if code != "queue_blocked" || task.is_none() => (BY_RUNTIME, vec![]),
         // An acceptance the finish cannot use (saved without its accepted revision,
         // or made by hand) is never re-accepted by the runtime: the owner decides.
         ("settlement_blocked", "automatic_acceptance_required") => (BY_OWNER, close(repair())),
@@ -485,10 +492,15 @@ pub(super) fn finish_offered(sprint: &Value, record: &Value, code: &str, unsure:
     let actions = &record["reviewActions"];
     code == "automatic_acceptance_blocked"
         && !unsure
-        && (sprint["runMode"] == "hybrid" || record["checkout"]["kind"] == "main" || record["checkout"]["shared"] == true)
+        && (sprint["runMode"] == "hybrid"
+            || record["checkout"]["kind"] == "main"
+            || record["checkout"]["shared"] == true)
         && record["conflict"].as_str().is_none_or(|c| c == "none")
         && record["integration"].is_null()
-        && (actions["accept"] == true || actions["acknowledgeOpenChecks"] == true)
+        // Acknowledgement can accompany other open checks. Only the review
+        // decision with no further unblock action permits finishing as recorded.
+        && (actions["accept"] == true
+            || (actions["acknowledgeOpenChecks"] == true && actions["unblockAction"].is_null()))
 }
 
 /// The owner's plain-language request for the primary action, when the hold
@@ -520,7 +532,18 @@ pub(super) fn automatic_hold(
     let asks: Vec<String> = if actor != BY_OWNER {
         vec![]
     } else if facts.asks.is_empty() {
-        vec![default_ask(actions.first().copied().unwrap_or("close_as_is")).to_owned()]
+        let action = actions.first().copied().unwrap_or("close_as_is");
+        let ask = if facts.russian && code == "automatic_acceptance_blocked" {
+            match action {
+                "allow_finish" => "Разрешите Cortex завершить задачу с текущими результатами проверок.",
+                "accept_result" => "Примите результат с текущими проверками. Очередь продолжится, решение о слиянии останется за вами.",
+                "allow_repair" => "Разрешите агенту доработать результат. Cortex повторно проверит его перед завершением задачи.",
+                _ => "Закройте задачу как есть, чтобы очередь перешла к следующей задаче.",
+            }
+        } else {
+            default_ask(action)
+        };
+        vec![ask.to_owned()]
     } else {
         facts.asks.iter().take(10).cloned().collect()
     };
@@ -532,12 +555,16 @@ pub(super) fn automatic_hold(
 /// receipts `require_known_effects` refuses on: supervised commands only, which
 /// the runtime settles by itself, or any other effect it can never confirm.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Unsettled {
+pub(crate) enum Unsettled {
     Commands,
+    UnobservableCommand,
     Effects,
 }
 pub(super) const SETTLING_REASON: &str = "Waiting for an unconfirmed command of this task to settle. Automatic continues by itself once it has.";
+const TASK_EFFECTS_UNSETTLED: &str = "task_effects_unsettled";
 pub(super) const UNSETTLED_REASON: &str = "An action of this task never confirmed whether it finished, and Cortex cannot find out by itself.";
+const UNOBSERVABLE_COMMAND_REASON: &str =
+    "Cortex can no longer observe a command from before the restart. Its outcome is unknown.";
 pub(super) const UNSETTLED_CLOSE_ASK: &str = "Check the project folder, then close the task as is. Nothing is repeated, and the unconfirmed action stays recorded as unknown, never as done.";
 /// The owner actions whose handlers accept a task with an unknown effect. Allow a
 /// repair, more attempts, and a finish or acceptance are refused or unsafe until
@@ -584,6 +611,13 @@ pub(super) fn settling_hold(
     let waiting = unsettled == Unsettled::Commands;
     let (actor, reason, actions, asks) = if waiting {
         (BY_RUNTIME, SETTLING_REASON, vec![], vec![])
+    } else if unsettled == Unsettled::UnobservableCommand {
+        (
+            BY_OWNER,
+            UNOBSERVABLE_COMMAND_REASON,
+            vec!["close_as_is"],
+            vec![UNSETTLED_CLOSE_ASK.to_owned()],
+        )
     } else {
         let mut actions: Vec<&str> = original["ownerActions"]
             .as_array()
@@ -621,6 +655,7 @@ fn rederived(kind: &str, code: &str) -> bool {
                         | "task_recovery"
                         | "task_stopped"
                         | "task_paused"
+                        | TASK_EFFECTS_UNSETTLED
                         | "task_state_unknown"
                         | "dependencies_blocked"
                         | "task_missing"
@@ -632,7 +667,6 @@ fn rederived(kind: &str, code: &str) -> bool {
                         | "workspace_drift"
                         | "task_files_changed"
                         | "review_required"
-                        | "automatic_acceptance_blocked"
                 ))
 }
 
@@ -661,31 +695,42 @@ pub(super) async fn unsettled_effects(
         let Some(runtime) = runtime else {
             return Ok(None);
         };
-        Ok(db.query_row(
-            "SELECT max(operation NOT IN ('command_run','outside_command'))
-             FROM runtime_requests WHERE task_id=?
-                AND operation IN ('outside_command','outside_write','command_run','project_write','project_edit',
+        unsettled_task_effects(db, &runtime)
+    });
+    match read.ok()?.await {
+        Ok(Ok(unsettled)) => unsettled,
+        _ => None,
+    }
+}
+
+pub(crate) fn unsettled_task_effects(
+    db: &rusqlite::Connection,
+    task: &str,
+) -> cortex_core::CoreResult<Option<Unsettled>> {
+    let (pending, unobservable) = crate::native_command_handles::unsettled_commands(db, task)?;
+    if pending {
+        return Ok(Some(Unsettled::Commands));
+    }
+    if unobservable {
+        return Ok(Some(Unsettled::UnobservableCommand));
+    }
+    let effects: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=?
+                AND operation IN ('outside_write','project_write','project_edit',
                     'project_mkdir','project_delete','project_skill_link','draft_write','external_call')
                 AND json_extract(result_json,'$.complete') IS NOT 1
                 AND json_extract(result_json,'$.status') IS NOT 'complete'
-                AND json_extract(result_json,'$.settled') IS NOT 1",
-            [&runtime],
-            |row| row.get::<_, Option<bool>>(0),
-        )?)
-    });
-    match read.ok()?.await {
-        Ok(Ok(Some(true))) => Some(Unsettled::Effects),
-        Ok(Ok(Some(false))) => Some(Unsettled::Commands),
-        _ => None,
-    }
+                AND json_extract(result_json,'$.settled') IS NOT 1)",
+        [task],
+        |row| row.get(0),
+    )?;
+    Ok(effects.then_some(Unsettled::Effects))
 }
 
 /// The same hold with its decision recomputed. A saved hold from an earlier
 /// version (no `nextActor`) is rewritten on the next pass.
 fn hold_current(prior: &Value) -> bool {
-    prior["nextActor"].is_string()
-        && prior["ownerActions"].is_array()
-        && prior["asks"].is_array()
+    prior["nextActor"].is_string() && prior["ownerActions"].is_array() && prior["asks"].is_array()
 }
 
 fn continuation_hold(task: &str, t: &Value) -> Option<Value> {
@@ -713,9 +758,8 @@ fn automatic_skip(record: &Value, disposition: Option<&(String, Option<String>)>
     record["purged"] == true
         || !record["archive"].is_null()
         || !record["archiveHold"].is_null()
-        || disposition.is_some_and(|(_, closed)| {
-            matches!(closed.as_deref(), Some("cancel" | "unconfirmed"))
-        })
+        || disposition
+            .is_some_and(|(_, closed)| matches!(closed.as_deref(), Some("cancel" | "unconfirmed")))
 }
 
 /// Whether the runtime's task projection carries this warning.
@@ -861,9 +905,10 @@ fn owner_merge_handoff_requires_explicit_checks_in_both_queue_modes() {
 }
 
 fn awaiting_owner_merge_checks(record: &Value) -> bool {
-    matches!(record["merge"]["freshChecks"]["state"].as_str(),
-        Some("not_requested" | "request_unknown"))
-        && record["reviewActions"]["accept"] != true
+    matches!(
+        record["merge"]["freshChecks"]["state"].as_str(),
+        Some("not_requested" | "request_unknown")
+    ) && record["reviewActions"]["accept"] != true
 }
 
 type Disposition = HashMap<String, (String, Option<String>)>;
@@ -888,8 +933,11 @@ fn dependencies_ready(record: &Value, done: impl Fn(&str) -> bool) -> bool {
 
 #[cfg(test)]
 fn automatic_queue_step<'a>(
-    members: &'a [String], tasks: &HashMap<String, Value>, records: &Value,
-    disposition: &Disposition, hybrid: bool,
+    members: &'a [String],
+    tasks: &HashMap<String, Value>,
+    records: &Value,
+    disposition: &Disposition,
+    hybrid: bool,
 ) -> QueueStep<'a> {
     queue_step_in_order(members, members, tasks, records, disposition, hybrid, None)
 }
@@ -922,8 +970,10 @@ fn queue_step_in_order<'a>(
             ));
         };
         let record = &records[id];
-        if matches!(record["merge"]["handoff"]["state"].as_str(), Some("unknown" | "dispatch_unknown"))
-            || record["merge"]["gitState"] == "unknown"
+        if matches!(
+            record["merge"]["handoff"]["state"].as_str(),
+            Some("unknown" | "dispatch_unknown")
+        ) || record["merge"]["gitState"] == "unknown"
         {
             return QueueStep::Hold(automatic_hold(
                 "settlement_blocked", Some(id), "task_conflict",
@@ -931,11 +981,16 @@ fn queue_step_in_order<'a>(
                 &none,
             ));
         }
-        if awaiting_owner_merge_checks(record) && matches!(
-            task["phase"].as_str(), Some("result" | "failed" | "paused" | "stopped")
-        ) {
+        if awaiting_owner_merge_checks(record)
+            && matches!(
+                task["phase"].as_str(),
+                Some("result" | "failed" | "paused" | "stopped")
+            )
+        {
             return QueueStep::Hold(automatic_hold(
-                "settlement_blocked", Some(id), "task_conflict",
+                "settlement_blocked",
+                Some(id),
+                "task_conflict",
                 "This merge needs a request for fresh independent review and verification.",
                 &none,
             ));
@@ -1024,13 +1079,16 @@ fn queue_step_in_order<'a>(
     if isolated_slots == Some(0) {
         return QueueStep::Wait;
     }
-    let eligible: BTreeSet<_> = pending.iter().copied()
+    let eligible: BTreeSet<_> = pending
+        .iter()
+        .copied()
         .filter(|id| !held(id) && tasks[*id]["phase"] == "not_started")
         .collect();
-    if let Some(id) = priority.iter().map(String::as_str)
-        .find(|id| eligible.contains(id) && records[*id]["deliverableBlocker"].is_null()
-            && dependencies_ready(&records[*id], done))
-    {
+    if let Some(id) = priority.iter().map(String::as_str).find(|id| {
+        eligible.contains(id)
+            && records[*id]["deliverableBlocker"].is_null()
+            && dependencies_ready(&records[*id], done)
+    }) {
         return QueueStep::Start(id);
     }
     if waiting || pending.iter().any(|id| held(id)) {
@@ -1043,14 +1101,19 @@ fn queue_step_in_order<'a>(
         let input = &blocker["requirement"];
         let name = input["name"].as_str().unwrap_or("required output");
         let version = input["version"].as_str().unwrap_or("");
-        let producer = input["from"].as_str().and_then(|producer| records[producer]["title"].as_str())
+        let producer = input["from"]
+            .as_str()
+            .and_then(|producer| records[producer]["title"].as_str())
             .unwrap_or("the prerequisite");
         let reason = format!(
             "This task requires {name} {version} from {producer}. The matching reviewed, verified output is unavailable."
         );
         return QueueStep::Hold(automatic_hold(
-            "settlement_blocked", Some(id), blocker["code"].as_str().unwrap_or("deliverable_missing"),
-            &reason, &HoldFacts::default(),
+            "settlement_blocked",
+            Some(id),
+            blocker["code"].as_str().unwrap_or("deliverable_missing"),
+            &reason,
+            &HoldFacts::default(),
         ));
     }
     // Name the task that is actually stuck: one whose unfinished prerequisite this
@@ -1094,9 +1157,7 @@ fn queue_step_in_order<'a>(
             || records[d]["closedAs"] == "cancel"
     });
     let reason = if cancelled {
-        format!(
-            "This task depends on {name}, which was cancelled, so it cannot start by itself."
-        )
+        format!("This task depends on {name}, which was cancelled, so it cannot start by itself.")
     } else {
         format!("This task depends on {name}, which is not finished and cannot be finished by this queue.")
     };
@@ -1115,17 +1176,23 @@ fn queue_step_in_order<'a>(
     ))
 }
 fn queue_disposition(snapshot: &Snapshot) -> Disposition {
-    snapshot.roster.iter().map(|id| {
-        let fact = snapshot.tasks.get(id);
-        let mut disposition = member_disposition(&snapshot.records[id], fact);
-        // Neither a missing binding nor a contradictory Core result proves settlement.
-        if snapshot.projection_member(id).is_some_and(|(_, _, status, _)| status != "confirmed")
-            && !matches!(disposition.1.as_deref(), Some("cancel" | "unconfirmed"))
-        {
-            disposition.0.clear();
-        }
-        (id.clone(), disposition)
-    }).collect()
+    snapshot
+        .roster
+        .iter()
+        .map(|id| {
+            let fact = snapshot.tasks.get(id);
+            let mut disposition = member_disposition(&snapshot.records[id], fact);
+            // Neither a missing binding nor a contradictory Core result proves settlement.
+            if snapshot
+                .projection_member(id)
+                .is_some_and(|(_, _, status, _)| status != "confirmed")
+                && !matches!(disposition.1.as_deref(), Some("cancel" | "unconfirmed"))
+            {
+                disposition.0.clear();
+            }
+            (id.clone(), disposition)
+        })
+        .collect()
 }
 
 fn automatic_checkout_unavailable(sprint: &Value) -> bool {
@@ -1135,12 +1202,19 @@ fn automatic_checkout_unavailable(sprint: &Value) -> bool {
 }
 
 fn working_for_parallel_start(phase: &Value) -> bool {
-    matches!(phase.as_str(), Some("planning" | "execution" | "review" | "verification" | "finalizing"))
+    matches!(
+        phase.as_str(),
+        Some("planning" | "execution" | "review" | "verification" | "finalizing")
+    )
 }
 
 fn staged_for_owner(snapshot: &Snapshot, id: &str) -> bool {
-    snapshot.isolated_worktree_sprint() && snapshot.isolated_checkout(id)
-        && snapshot.tasks.get(id).is_some_and(|task| task["phase"] == "result")
+    snapshot.isolated_worktree_sprint()
+        && snapshot.isolated_checkout(id)
+        && snapshot
+            .tasks
+            .get(id)
+            .is_some_and(|task| task["phase"] == "result")
         && snapshot.records[id]["status"] == "ready_to_merge"
         && snapshot.records[id]["acceptance"].is_object()
         && snapshot.records[id]["integration"].is_null()
@@ -1174,32 +1248,60 @@ fn isolated_slots(snapshot: &Snapshot, disposition: &Disposition, limit: usize) 
 }
 
 fn observed_step_with_limit<'a>(
-    snapshot: &'a Snapshot, disposition: &Disposition, hybrid: bool, limit: usize,
+    snapshot: &'a Snapshot,
+    disposition: &Disposition,
+    hybrid: bool,
+    limit: usize,
 ) -> QueueStep<'a> {
-    queue_step_in_order(&snapshot.roster, &snapshot.priority, &snapshot.tasks,
-        &snapshot.records, disposition, hybrid,
-        if hybrid { None } else { isolated_slots(snapshot, disposition, limit) })
+    queue_step_in_order(
+        &snapshot.roster,
+        &snapshot.priority,
+        &snapshot.tasks,
+        &snapshot.records,
+        disposition,
+        hybrid,
+        if hybrid {
+            None
+        } else {
+            isolated_slots(snapshot, disposition, limit)
+        },
+    )
 }
 
-fn observed_step<'a>(snapshot: &'a Snapshot, disposition: &Disposition, hybrid: bool) -> QueueStep<'a> {
-    let limit = if snapshot.isolated_worktree_sprint() { crate::native_resources::sprint_task_limit() } else { 1 };
+fn observed_step<'a>(
+    snapshot: &'a Snapshot,
+    disposition: &Disposition,
+    hybrid: bool,
+) -> QueueStep<'a> {
+    let limit = if snapshot.isolated_worktree_sprint() {
+        crate::native_resources::sprint_task_limit()
+    } else {
+        1
+    };
     observed_step_with_limit(snapshot, disposition, hybrid, limit)
 }
 
 pub(crate) fn selected_now<'a>(snapshot: &'a Snapshot) -> Option<&'a str> {
     let sprint = &snapshot.sprint;
-    if sprint["queueState"] != "running" || !crate::machine::queue_driven_mode(sprint)
+    if sprint["queueState"] != "running"
+        || !crate::machine::queue_driven_mode(sprint)
         || (!sprint["deleting"].is_null() && sprint["deleting"] != false)
     {
         return None;
     }
     let hybrid = sprint["runMode"] == "hybrid";
     let disposition = queue_disposition(snapshot);
-    if !hybrid && (automatic_checkout_unavailable(sprint) || snapshot.roster.iter().any(|id| {
-        !automatic_skip(&snapshot.records[id], disposition.get(id))
-            && !dependency_settled(id, &snapshot.records, &disposition, false)
-            && snapshot.tasks.get(id).is_some_and(|t| continuation_hold(id, t).is_some())
-    })) {
+    if !hybrid
+        && (automatic_checkout_unavailable(sprint)
+            || snapshot.roster.iter().any(|id| {
+                !automatic_skip(&snapshot.records[id], disposition.get(id))
+                    && !dependency_settled(id, &snapshot.records, &disposition, false)
+                    && snapshot
+                        .tasks
+                        .get(id)
+                        .is_some_and(|t| continuation_hold(id, t).is_some())
+            }))
+    {
         return None;
     }
     match observed_step(snapshot, &disposition, hybrid) {
@@ -1212,8 +1314,14 @@ pub(crate) fn selected_now<'a>(snapshot: &'a Snapshot) -> Option<&'a str> {
 /// successful settlement and never skip a current hold to promise a launch.
 pub(crate) fn live_execution_order(snapshot: &Snapshot) -> Value {
     let sprint = &snapshot.sprint;
-    let mode = sprint["runMode"].as_str().filter(|m| matches!(*m, "hybrid" | "automatic")).unwrap_or("manual");
-    let queue = sprint["queueState"].as_str().filter(|s| matches!(*s, "idle" | "running" | "paused" | "complete")).unwrap_or("idle");
+    let mode = sprint["runMode"]
+        .as_str()
+        .filter(|m| matches!(*m, "hybrid" | "automatic"))
+        .unwrap_or("manual");
+    let queue = sprint["queueState"]
+        .as_str()
+        .filter(|s| matches!(*s, "idle" | "running" | "paused" | "complete"))
+        .unwrap_or("idle");
     let closed = !sprint["archivedAt"].is_null()
         || (!sprint["deleting"].is_null() && sprint["deleting"] != false);
     let hybrid_settlement = mode != "automatic";
@@ -1234,21 +1342,46 @@ pub(crate) fn live_execution_order(snapshot: &Snapshot) -> Value {
             continue;
         }
         if status != "confirmed" || phase == Some("unknown") {
-            unranked.insert(id.as_str(), if status == "missing" { "task_missing" } else { "task_state_unknown" });
+            unranked.insert(
+                id.as_str(),
+                if status == "missing" {
+                    "task_missing"
+                } else {
+                    "task_state_unknown"
+                },
+            );
             continue;
         }
-        if matches!(phase, Some("planning" | "execution" | "review" | "verification" | "finalizing")) {
+        if matches!(
+            phase,
+            Some("planning" | "execution" | "review" | "verification" | "finalizing")
+        ) {
             working.push((claim, id.as_str()));
         }
         if draft && record["revisionPending"] == true {
             unranked.insert(id.as_str(), "sprint_revision_pending");
         } else if draft && record["deliverableBlocker"].is_object() {
-            unranked.insert(id.as_str(), record["deliverableBlocker"]["code"].as_str().unwrap_or("deliverable_missing"));
+            unranked.insert(
+                id.as_str(),
+                record["deliverableBlocker"]["code"]
+                    .as_str()
+                    .unwrap_or("deliverable_missing"),
+            );
         } else if draft {
             pending.insert(id.as_str());
         } else if fact.is_some_and(|t| t["executionId"].is_string())
-            && matches!(phase, Some("planning" | "execution" | "review" | "verification" | "finalizing" |
-                "waiting" | "result"))
+            && matches!(
+                phase,
+                Some(
+                    "planning"
+                        | "execution"
+                        | "review"
+                        | "verification"
+                        | "finalizing"
+                        | "waiting"
+                        | "result"
+                )
+            )
         {
             // The queue might get a successfully settled result before it can
             // start a draft. A failure, cancellation or hold is not assumed away.
@@ -1256,20 +1389,27 @@ pub(crate) fn live_execution_order(snapshot: &Snapshot) -> Value {
         }
     }
     working.sort_by_key(|&(claim, id)| (claim.is_none(), claim, id));
-    let working: Vec<_> = working.into_iter().map(|(ordinal, id)| {
-        json!({"taskId":id,"startOrder":ordinal.map(|x| x.to_string())})
-    }).collect();
+    let working: Vec<_> = working
+        .into_iter()
+        .map(|(ordinal, id)| json!({"taskId":id,"startOrder":ordinal.map(|x| x.to_string())}))
+        .collect();
     let next_candidate = selected_now(snapshot);
     let step = observed_step(snapshot, &disposition, hybrid_settlement);
     let hold_code = if closed {
         Some("sprint_closed")
     } else if mode != "manual" && queue == "paused" {
-        Some(if system_hold(sprint) { "queue_held" } else { "queue_paused" })
+        Some(if system_hold(sprint) {
+            "queue_held"
+        } else {
+            "queue_paused"
+        })
     } else if mode == "automatic" && automatic_checkout_unavailable(sprint) {
         Some("native_worktree_unavailable")
     } else if mode != "manual" && queue == "complete" {
         Some("queue_complete")
-    } else if mode != "manual" && matches!(&step, QueueStep::Hold(hold) if hold["code"] != "dependencies_blocked") {
+    } else if mode != "manual"
+        && matches!(&step, QueueStep::Hold(hold) if hold["code"] != "dependencies_blocked")
+    {
         Some("queue_blocked")
     } else {
         None
@@ -1283,13 +1423,22 @@ pub(crate) fn live_execution_order(snapshot: &Snapshot) -> Value {
             next_candidate
         } else {
             snapshot.priority.iter().map(String::as_str).find(|id| {
-                pending.contains(id) && dependencies_ready(&snapshot.records[*id], |d| simulated.contains(d))
+                pending.contains(id)
+                    && dependencies_ready(&snapshot.records[*id], |d| simulated.contains(d))
             })
         };
-        let Some(id) = candidate else { break; };
-        if !pending.contains(id) { break; }
-        if mode == "automatic" && snapshot.sprint["checkout"]["shared"] != true && !snapshot.isolated_worktree_sprint()
-            && snapshot.projection_member(id).is_some_and(|(_, _, _, checkout)| checkout == Some("worktree"))
+        let Some(id) = candidate else {
+            break;
+        };
+        if !pending.contains(id) {
+            break;
+        }
+        if mode == "automatic"
+            && snapshot.sprint["checkout"]["shared"] != true
+            && !snapshot.isolated_worktree_sprint()
+            && snapshot
+                .projection_member(id)
+                .is_some_and(|(_, _, _, checkout)| checkout == Some("worktree"))
         {
             unranked.insert(id, "native_worktree_unavailable");
             pending.remove(id);
@@ -1304,10 +1453,14 @@ pub(crate) fn live_execution_order(snapshot: &Snapshot) -> Value {
     }
     for id in &snapshot.priority {
         let reason = unranked.get(id.as_str()).copied().or_else(|| {
-            pending.contains(id.as_str()).then_some(stop.unwrap_or("dependencies_blocked"))
+            pending
+                .contains(id.as_str())
+                .then_some(stop.unwrap_or("dependencies_blocked"))
         });
         if let Some(reason) = reason {
-            not_started.push(json!({"taskId":id,"rank":null,"reason":reason,"next":false,"conditional":false}));
+            not_started.push(
+                json!({"taskId":id,"rank":null,"reason":reason,"next":false,"conditional":false}),
+            );
         }
     }
     json!({"mode":mode,"queueState":queue,"working":working,"notStarted":not_started})
@@ -1592,13 +1745,7 @@ impl Service {
     }
     /// One automatic settle. Never an error for the pass: a settle that could not
     /// finish is `Failed` with an owner-readable reason for that task only.
-    async fn settle(
-        &self,
-        project: &str,
-        task: &str,
-        record: &Value,
-        unattended: bool,
-    ) -> Settle {
+    async fn settle(&self, project: &str, task: &str, record: &Value, unattended: bool) -> Settle {
         let title = record["title"]
             .as_str()
             .filter(|t| !t.trim().is_empty())
@@ -1624,7 +1771,10 @@ impl Service {
             Ok(r) if r["accepted"] == true => Settle::Accepted,
             Ok(r) if r["deferred"] == true => Settle::Deferred,
             Ok(r) if r["failed"] == "workspace_unobservable" => Settle::Unobservable(
-                r["reason"].as_str().unwrap_or("The project folder could not be read.").to_owned(),
+                r["reason"]
+                    .as_str()
+                    .unwrap_or("The project folder could not be read.")
+                    .to_owned(),
             ),
             Ok(r) if r["failed"].is_string() => failed(
                 r["reason"]
@@ -1684,17 +1834,42 @@ impl Service {
                 code,
                 "stale_result" | "workspace_drift" | "task_files_changed" | "review_required"
             );
+        let russian = if code == "automatic_acceptance_blocked" {
+            let execution = execution.to_owned();
+            let language = runtime.host.executor.read(move |db| {
+                let task: String = db.query_row(
+                    "SELECT runtime_task_id FROM workspace_executions WHERE execution_id=?",
+                    [&execution],
+                    |row| row.get(0),
+                )?;
+                Ok(cortex_core::lifecycle::domain::task_language_tx(db, &task)? == "ru")
+            });
+            match language {
+                Ok(read) => matches!(read.await, Ok(Ok(true))),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
         let mut facts = HoldFacts {
             finish: finish_offered(sprint, record, code, partial || stale),
+            russian,
             ..HoldFacts::default()
         };
         if facts.finish {
-            facts.asks = repair::finish_asks(checks);
+            facts.asks = repair::finish_asks(checks, russian);
         }
         if partial || actions["requestChanges"] != true {
             return Ok(Repair::Declined(facts));
         }
         let hold = &sprint["automaticQueue"];
+        // A saved acceptance hold has already reached its owner decision. Recheck
+        // the evidence and refresh the offer, but don't reopen the work without
+        // consent. A running queue still makes its initial agent-first decision.
+        let held_acceptance = sprint["queueState"] == "paused"
+            && hold["kind"] == "settlement_blocked"
+            && hold["taskId"] == task
+            && hold["code"] == "automatic_acceptance_blocked";
         let consent = (sprint["queueState"] == "paused"
             && hold["taskId"] == task
             && hold["code"] == code
@@ -1713,7 +1888,7 @@ impl Service {
         let owner_plan = |consent: &str| repair::owner_plan(&context, checks, stale, consent);
         let plan = match consent.as_deref() {
             Some(consent) => owner_plan(consent),
-            None if automatic => match changed_paths {
+            None if automatic && !held_acceptance => match changed_paths {
                 Some(paths) => repair::reconcile_files(paths),
                 None => repair::plan(
                     actions,
@@ -1753,8 +1928,7 @@ impl Service {
         } else {
             // An acceptance the owner made by hand is never replaced by an agent repair.
             facts.repair = owner_plan("offer").is_some()
-                && !(record["acceptance"].is_object()
-                    && record["acceptance"]["automatic"] != true);
+                && !(record["acceptance"].is_object() && record["acceptance"]["automatic"] != true);
         }
         Ok(Repair::Declined(facts))
     }
@@ -1779,10 +1953,8 @@ impl Service {
             && hold["nextActor"] == BY_OWNER)
             .then(|| hold["allowedAt"].as_i64())
             .flatten();
-        let mut plan = crate::machine::task_auto_repair::failed_plan(
-            fact["waitReason"].as_str(),
-            execution,
-        );
+        let mut plan =
+            crate::machine::task_auto_repair::failed_plan(fact["waitReason"].as_str(), execution);
         if let Some(at) = consent {
             plan.fingerprint = format!("owner:{at}:{}", plan.fingerprint);
         }
@@ -1847,7 +2019,9 @@ impl Service {
                     Repair::Declined(facts) => {
                         let reason = hold["reason"].as_str().unwrap_or_default().to_owned();
                         return self
-                            .observed_pause(project, observed,
+                            .observed_pause(
+                                project,
+                                observed,
                                 automatic_hold(
                                     "settlement_blocked",
                                     Some(id),
@@ -2030,7 +2204,9 @@ impl Service {
                 *count += 1;
                 if *count == WARNING_THRESHOLD
                     && sprint["planningWarning"].is_null()
-                    && !self.update_planning_warning(project, id, Some(*count)).await
+                    && !self
+                        .update_planning_warning(project, id, Some(*count))
+                        .await
                 {
                     // Not saved: stay just below the threshold so the next failed
                     // pass of this streak tries again. The writer adds its event only
@@ -2140,10 +2316,12 @@ impl Service {
             return match planning_step(sprint, &fact) {
                 PlanningStep::Wait => Ok(()),
                 PlanningStep::Ready { items, run } => {
-                    self.publish_planning_state(project, id, expected, "ready", Some(items), run).await
+                    self.publish_planning_state(project, id, expected, "ready", Some(items), run)
+                        .await
                 }
                 PlanningStep::Keep { run } => {
-                    self.publish_planning_state(project, id, expected, "ready", None, run).await
+                    self.publish_planning_state(project, id, expected, "ready", None, run)
+                        .await
                 }
                 PlanningStep::Correct { text, run } | PlanningStep::Continue { text, run } => {
                     let execution = fact.execution.clone().unwrap_or_default();
@@ -2153,12 +2331,15 @@ impl Service {
                         run["handled"]
                     );
                     let sent = runtime
-                        .control_planning_prompt(project.to_owned(), json!({"projectId":project,"executionId":execution,
+                        .control_planning_prompt(
+                            project.to_owned(),
+                            json!({"projectId":project,"executionId":execution,
                             "action":"prompt","text":text,"attachments":[],"requestId":request}),
                             crate::machine::task_rework::SprintPlanningPrompt {
                                 observed: expected.clone(),
                                 run: run.clone(),
-                            })
+                            },
+                        )
                         .await;
                     match sent {
                         Ok(reply) if reply["outcome"] == "recorded" => {
@@ -2200,7 +2381,10 @@ impl Service {
                 PlanningStep::Replace { retry } => {
                     // Linking the new planner also retires the previous one.
                     self.sprint_note(
-                        project, id, "event", "Planning continues in a new planning task.",
+                        project,
+                        id,
+                        "event",
+                        "Planning continues in a new planning task.",
                     )
                     .await?;
                     self.start_planning(project, runtime, sprint, retry).await
@@ -2251,7 +2435,14 @@ impl Service {
     ) -> io::Result<()> {
         let text = format!("{reason} Resume planning to try again.");
         self.record_planning_failure(
-            project, id, text, "start", code, None, Some(task.into()), None,
+            project,
+            id,
+            text,
+            "start",
+            code,
+            None,
+            Some(task.into()),
+            None,
         )
         .await
     }
@@ -2427,17 +2618,23 @@ impl Service {
     }
     // Effect outcomes (including uncertain Git effects) retain their existing
     // durable hold handling; the queue-only decisions use a fresh-facts fence.
-    async fn automatic_pause(
-        &self,
-        project: &str,
-        sprint: &Value,
-        pause: Value,
-    ) -> io::Result<()> {
+    async fn automatic_pause(&self, project: &str, sprint: &Value, pause: Value) -> io::Result<()> {
         self.save_pause(project, sprint, pause, None).await
     }
 
-    async fn observed_pause(&self, project: &str, observed: &Snapshot, pause: Value) -> io::Result<()> {
-        self.save_pause(project, &observed.sprint, pause, Some(&observed.queue_revision)).await
+    async fn observed_pause(
+        &self,
+        project: &str,
+        observed: &Snapshot,
+        pause: Value,
+    ) -> io::Result<()> {
+        self.save_pause(
+            project,
+            &observed.sprint,
+            pause,
+            Some(&observed.queue_revision),
+        )
+        .await
     }
 
     async fn save_pause(
@@ -2489,7 +2686,12 @@ impl Service {
         observed: &Snapshot,
         disposition: &Disposition,
     ) -> io::Result<bool> {
-        let (sprint, tasks, records, members) = (&observed.sprint, &observed.tasks, &observed.records, &observed.roster);
+        let (sprint, tasks, records, members) = (
+            &observed.sprint,
+            &observed.tasks,
+            &observed.records,
+            &observed.roster,
+        );
         let settled = |task: &str| {
             automatic_skip(&records[task], disposition.get(task))
                 || disposition
@@ -2501,8 +2703,7 @@ impl Service {
             let kind = prior["kind"].as_str().unwrap_or_default();
             let code = prior["code"].as_str().unwrap_or_default();
             let task = prior["taskId"].as_str();
-            if task.is_some_and(|id| !members.iter().any(|member| member == id) || settled(id))
-            {
+            if task.is_some_and(|id| !members.iter().any(|member| member == id) || settled(id)) {
                 self.observed_pause(project, observed, Value::Null).await?;
                 return Ok(true);
             }
@@ -2538,10 +2739,24 @@ impl Service {
                     Some(id) => unsettled_effects(runtime, project, id).await,
                     None => None,
                 };
-                let next = if unsettled.is_none() && rederived(kind, code) {
-                    Value::Null
-                } else {
-                    original
+                let next = match (task, unsettled) {
+                    (_, None) if rederived(kind, code) => Value::Null,
+                    (Some(id), Some(_))
+                        if kind == "settlement_blocked"
+                            && code == "task_paused"
+                            && tasks.get(id).is_some_and(|t| t["phase"] == "result") =>
+                    {
+                        // The completed task cannot be resumed. Keep the independent
+                        // unknown effect hold without retaining an obsolete action.
+                        automatic_hold(
+                            "settlement_blocked",
+                            Some(id),
+                            TASK_EFFECTS_UNSETTLED,
+                            "An action of this task still has an unconfirmed outcome.",
+                            &HoldFacts::default(),
+                        )
+                    }
+                    _ => original,
                 };
                 self.observed_pause(project, observed, next).await?;
                 return Ok(true);
@@ -2552,7 +2767,9 @@ impl Service {
                     // Rechecked against the task as read now: a continuation that no
                     // longer pauses (or no longer exists) releases its hold.
                     if let Some(t) = tasks.get(id) {
-                        self.observed_pause(project, observed,
+                        self.observed_pause(
+                            project,
+                            observed,
                             continuation_hold(id, t).unwrap_or(Value::Null),
                         )
                         .await?;
@@ -2574,25 +2791,35 @@ impl Service {
                     )
                     .await?;
                 }
-                ("settlement_blocked", code, _) if deliverable_hold(code) || matches!(
-                    code,
-                    "queue_blocked" | "dependencies_blocked" | "archived_task" | "task_missing"
-                    | "conflict_resolving" | "task_conflict" | "task_paused" | "task_blocked"
-                    | "task_recovery" | "task_failed" | "task_stopped" | "task_state_unknown"
-                ) => {
+                ("settlement_blocked", code, _)
+                    if deliverable_hold(code)
+                        || matches!(
+                            code,
+                            "queue_blocked"
+                                | "dependencies_blocked"
+                                | "archived_task"
+                                | "task_missing"
+                                | "conflict_resolving"
+                                | "task_conflict"
+                                | "task_paused"
+                                | "task_blocked"
+                                | "task_recovery"
+                                | "task_failed"
+                                | "task_stopped"
+                                | "task_state_unknown"
+                        ) =>
+                {
                     // A typed-input hold belongs to a draft that has no result
                     // to settle. Re-evaluate it using the same rule that saved it.
                     let hold = members
                         .iter()
                         .filter(|id| !settled(id))
                         .find_map(|id| tasks.get(id).and_then(|t| continuation_hold(id, t)));
-                    let next = hold.unwrap_or_else(|| {
-                        match observed_step(observed, disposition, false)
-                        {
+                    let next =
+                        hold.unwrap_or_else(|| match observed_step(observed, disposition, false) {
                             QueueStep::Hold(hold) => hold,
                             _ => Value::Null,
-                        }
-                    });
+                        });
                     if next["code"] == "task_failed" {
                         // A failed run held for the owner keeps its decision until the
                         // owner allows a repair or the run changes.
@@ -2605,7 +2832,11 @@ impl Service {
                         self.observed_pause(project, observed, next).await?;
                     }
                 }
-                ("settlement_blocked", "automatic_acceptance_blocked" | "workspace_unobservable", Some(id)) => {
+                (
+                    "settlement_blocked",
+                    "automatic_acceptance_blocked" | "workspace_unobservable",
+                    Some(id),
+                ) => {
                     match tasks.get(id).and_then(|t| t["phase"].as_str()) {
                         Some("result")
                             if records[id]["conflict"].as_str().is_none_or(|c| {
@@ -2638,7 +2869,8 @@ impl Service {
                                     }
                                     Settle::Deferred => return Ok(true),
                                     Settle::Unobservable(reason) => {
-                                        self.observation_blocked(project, observed, id, &reason).await?
+                                        self.observation_blocked(project, observed, id, &reason)
+                                            .await?
                                     }
                                     Settle::Waiting(reason) | Settle::Failed(reason) => {
                                         self.acceptance_blocked(
@@ -2689,7 +2921,9 @@ impl Service {
                             )
                             .await?
                         {
-                            self.observed_pause(project, observed,
+                            self.observed_pause(
+                                project,
+                                observed,
                                 automatic_hold(kind, Some(id), code, &reason, &facts),
                             )
                             .await?;
@@ -2701,7 +2935,9 @@ impl Service {
             return Ok(true);
         }
         if automatic_checkout_unavailable(sprint) {
-            self.observed_pause(project, observed,
+            self.observed_pause(
+                project,
+                observed,
                 automatic_hold(
                     "start_refused",
                     None,
@@ -2743,7 +2979,8 @@ impl Service {
                 Settle::Accepted => None,
                 Settle::Deferred => return Ok(true),
                 Settle::Unobservable(reason) => {
-                    self.observation_blocked(project, observed, task, &reason).await?;
+                    self.observation_blocked(project, observed, task, &reason)
+                        .await?;
                     return Ok(true);
                 }
                 Settle::Waiting(reason) | Settle::Failed(reason) => Some(reason),
@@ -2934,7 +3171,9 @@ impl Service {
         {
             Repair::Started | Repair::Later => Ok(()),
             Repair::Declined(facts) => {
-                self.observed_pause(project, observed,
+                self.observed_pause(
+                    project,
+                    observed,
                     automatic_hold("settlement_blocked", Some(task), code, reason, &facts),
                 )
                 .await
@@ -2950,8 +3189,12 @@ impl Service {
         runtime: &Arc<Runtime>,
         sprint: &Value,
     ) -> io::Result<()> {
-        let Some(id) = sprint["id"].as_str() else { return Ok(()); };
-        let observed = runtime.sprint_queue_snapshot(project.to_owned(), id.to_owned()).await?;
+        let Some(id) = sprint["id"].as_str() else {
+            return Ok(());
+        };
+        let observed = runtime
+            .sprint_queue_snapshot(project.to_owned(), id.to_owned())
+            .await?;
         let sprint = &observed.sprint;
         if !sprint["archivedAt"].is_null()
             || (!sprint["deleting"].is_null() && sprint["deleting"] != false)
@@ -2962,31 +3205,60 @@ impl Service {
         let disposition = queue_disposition(&observed);
         match sprint["runMode"].as_str() {
             Some("automatic") => {
-                if self.automatic_pass(project, runtime, &observed, &disposition).await? {
+                if self
+                    .automatic_pass(project, runtime, &observed, &disposition)
+                    .await?
+                {
                     return Ok(());
                 }
                 match observed_step(&observed, &disposition, false) {
-                    QueueStep::Hold(hold) => self.hold_or_repair(project, runtime, &observed, hold).await,
+                    QueueStep::Hold(hold) => {
+                        self.hold_or_repair(project, runtime, &observed, hold).await
+                    }
                     QueueStep::Complete => self.complete_queue(project, &observed).await,
                     QueueStep::Wait => {
                         // Wait for independent draft admissions and active work before
                         // promoting a staged result into the single owner queue hold.
                         let running = observed.roster.iter().any(|id| {
-                            observed.tasks.get(id).is_some_and(|task| working_for_parallel_start(&task["phase"]))
+                            observed
+                                .tasks
+                                .get(id)
+                                .is_some_and(|task| working_for_parallel_start(&task["phase"]))
                         });
-                        if !running && !matches!(observed_step_with_limit(&observed, &disposition, false, 1), QueueStep::Start(_)) {
-                            if let Some(task) = observed.priority.iter().find(|id| staged_for_owner(&observed, id)) {
-                                self.automatic_finish(project, runtime, sprint, task,
-                                    &observed.tasks[task]["executionId"], false).await?;
+                        if !running
+                            && !matches!(
+                                observed_step_with_limit(&observed, &disposition, false, 1),
+                                QueueStep::Start(_)
+                            )
+                        {
+                            if let Some(task) = observed
+                                .priority
+                                .iter()
+                                .find(|id| staged_for_owner(&observed, id))
+                            {
+                                self.automatic_finish(
+                                    project,
+                                    runtime,
+                                    sprint,
+                                    task,
+                                    &observed.tasks[task]["executionId"],
+                                    false,
+                                )
+                                .await?;
                             }
                         }
                         Ok(())
                     }
-                    QueueStep::Start(task) =>
-                        self.start_queue_task(project, runtime, &observed, task, true).await,
+                    QueueStep::Start(task) => {
+                        self.start_queue_task(project, runtime, &observed, task, true)
+                            .await
+                    }
                 }
             }
-            Some("hybrid") => self.hybrid_pass(project, runtime, &observed, disposition).await,
+            Some("hybrid") => {
+                self.hybrid_pass(project, runtime, &observed, disposition)
+                    .await
+            }
             _ => self.queue_transition(project, &observed, true).await,
         }
     }
@@ -3015,13 +3287,29 @@ impl Service {
         self.queue_transition(project, observed, false).await
     }
 
-    async fn queue_transition(&self, project: &str, observed: &Snapshot, pause_manual: bool) -> io::Result<()> {
-        let reply = self.automatic_sprint_action(project, "automatic.queue", json!({
-            "expected":observed.sprint,"queueRevision":observed.queue_revision,
-            "complete":!pause_manual,"pauseManual":pause_manual,
-        })).await?;
+    async fn queue_transition(
+        &self,
+        project: &str,
+        observed: &Snapshot,
+        pause_manual: bool,
+    ) -> io::Result<()> {
+        let reply = self
+            .automatic_sprint_action(
+                project,
+                "automatic.queue",
+                json!({
+                    "expected":observed.sprint,"queueRevision":observed.queue_revision,
+                    "complete":!pause_manual,"pauseManual":pause_manual,
+                }),
+            )
+            .await?;
         if reply["ok"] != true {
-            return Err(other(reply["code"].as_str().unwrap_or("automatic_queue_unavailable").to_owned()));
+            return Err(other(
+                reply["code"]
+                    .as_str()
+                    .unwrap_or("automatic_queue_unavailable")
+                    .to_owned(),
+            ));
         }
         Ok(())
     }
@@ -3035,7 +3323,12 @@ impl Service {
         observed: &Snapshot,
         disposition: Disposition,
     ) -> io::Result<()> {
-        let (sprint, tasks, records, members) = (&observed.sprint, &observed.tasks, &observed.records, &observed.roster);
+        let (sprint, tasks, records, members) = (
+            &observed.sprint,
+            &observed.tasks,
+            &observed.records,
+            &observed.roster,
+        );
         let paused = sprint["queueState"] == "paused";
         if paused && !system_hold(sprint) {
             return Ok(());
@@ -3079,7 +3372,9 @@ impl Service {
                 }
                 Settle::Deferred => return Ok(()),
                 Settle::Unobservable(reason) => {
-                    return self.observation_blocked(project, observed, task, &reason).await;
+                    return self
+                        .observation_blocked(project, observed, task, &reason)
+                        .await;
                 }
                 Settle::Waiting(reason) | Settle::Failed(reason) => {
                     let code = "automatic_acceptance_blocked";
@@ -3101,7 +3396,9 @@ impl Service {
                         Repair::Declined(mut facts) => {
                             facts.accept_only = true;
                             return self
-                                .observed_pause(project, observed,
+                                .observed_pause(
+                                    project,
+                                    observed,
                                     automatic_hold(
                                         "settlement_blocked",
                                         Some(task),
@@ -3122,13 +3419,9 @@ impl Service {
                 if hold["code"] == "task_failed" && same && !prior["allowedAt"].is_i64() {
                     return Ok(());
                 }
-                self.hold_or_repair(project, runtime, observed, hold)
-                    .await
+                self.hold_or_repair(project, runtime, observed, hold).await
             }
-            QueueStep::Complete => {
-                self.complete_queue(project, observed)
-                .await
-            }
+            QueueStep::Complete => self.complete_queue(project, observed).await,
             // A cleared system hold resumes the queue by itself.
             QueueStep::Wait | QueueStep::Start(_) if paused => {
                 self.observed_pause(project, observed, Value::Null).await
@@ -3154,7 +3447,14 @@ impl Service {
             "requestId":format!("sprint-start-{task}-{}",version.as_str().unwrap_or("0")),
             "projectId":project,"actorId":actor(),"operation":"tasks.start","target":task,
             "expectedVersion":version,"ownerEpoch":null,"payload":{}});
-        let start = runtime.start_queued(project.to_owned(), request, automatic, observed.expectation()).await;
+        let start = runtime
+            .start_queued(
+                project.to_owned(),
+                request,
+                automatic,
+                observed.expectation(),
+            )
+            .await;
         let code = match &start {
             Ok(receipt) if receipt["outcome"] == "recorded" => return Ok(()),
             Ok(receipt) => receipt["outcome"].as_str().unwrap_or("refused").to_owned(),
@@ -3164,14 +3464,26 @@ impl Service {
             self.sprint_wake.project(project);
             return Ok(());
         }
-        if matches!(code.as_str(), "git_in_progress" | "native_capacity_unavailable") {
+        if matches!(
+            code.as_str(),
+            "git_in_progress" | "native_capacity_unavailable"
+        ) {
             // Both are refused before Start's durable intent. Reconsider them
             // on the next queue tick without pausing for an owner decision.
             return Ok(());
         }
         let reason = start_reason(&code);
-        self.observed_pause(project, observed, automatic_hold(
-            "start_refused", Some(task), &code, &reason, &HoldFacts::default(),
-        )).await
+        self.observed_pause(
+            project,
+            observed,
+            automatic_hold(
+                "start_refused",
+                Some(task),
+                &code,
+                &reason,
+                &HoldFacts::default(),
+            ),
+        )
+        .await
     }
 }

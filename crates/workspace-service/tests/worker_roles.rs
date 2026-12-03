@@ -9,14 +9,14 @@
 //! PASS (the current contract holds), FAIL (it does not; the run fails), or
 //! NOT_RUN (not executable with the no-model peer, with the reason). Nothing that
 //! was not observed is reported as a pass.
+#[allow(unused_imports)]
+#[path = "../../../tests/fixtures/plan-choice-defaults.rs"]
+mod fixture_choices;
 #[path = "support/hermetic.rs"]
 mod hermetic;
 #[allow(dead_code, unused_imports)]
 #[path = "support/namespace_host.rs"]
 mod namespace_host;
-#[allow(unused_imports)]
-#[path = "../../../tests/fixtures/plan-choice-defaults.rs"]
-mod fixture_choices;
 
 use namespace_host::native_effects;
 #[allow(unused_imports)]
@@ -539,8 +539,13 @@ fn call(name: &str, mut arguments: Value) -> Value {
     }
     match name {
         "plan_submit" if arguments["plan"]["outcomes"].is_null() => {
-            arguments["plan"]["outcomes"] = json!([{"id":"goal","statement":"The requested work is done"}]);
-            for task in arguments["plan"]["tasks"].as_array_mut().into_iter().flatten() {
+            arguments["plan"]["outcomes"] =
+                json!([{"id":"goal","statement":"The requested work is done"}]);
+            for task in arguments["plan"]["tasks"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+            {
                 if task["delivers"].is_null() {
                     task["delivers"] = json!(["goal"]);
                 }
@@ -549,11 +554,15 @@ fn call(name: &str, mut arguments: Value) -> Value {
         "synthesis_submit" | "answer_submit" if arguments["outcomes"].is_null() => {
             arguments["outcomes"] = json!([{"id":"goal","status":"done","evidence":"fixture"}]);
         }
-        "result_submit" if arguments["verdict"].is_null() && arguments["objective_status"].is_null() => {
+        "result_submit"
+            if arguments["verdict"].is_null() && arguments["objective_status"].is_null() =>
+        {
             arguments["objective_status"] = json!("complete");
         }
         "result_submit"
-            if arguments["verdict"].as_str().is_some_and(|v| v.eq_ignore_ascii_case("APPROVE"))
+            if arguments["verdict"]
+                .as_str()
+                .is_some_and(|v| v.eq_ignore_ascii_case("APPROVE"))
                 && arguments["goal_coverage"].is_null() =>
         {
             arguments["goal_coverage"] = json!([{"id":"goal","delivered":true}]);
@@ -766,18 +775,20 @@ async fn battery(
         system.contains(FIXTURE_INSTRUCTIONS),
         "",
     );
-    let cheat = system.contains("# Cortex tool cheat sheet (code mode)");
+    let cheat = system.split_once("# Cortex tool cheat sheet (code mode)");
     if engine == EngineKind::Codex {
+        let listed: BTreeSet<_> = cheat
+            .into_iter()
+            .flat_map(|(_, sheet)| sheet.lines())
+            .filter_map(|line| line.strip_prefix("- "))
+            .map(|entry| entry.split_once(':').map_or(entry, |(tool, _)| tool))
+            .collect();
         let missing: Vec<_> = expected
             .iter()
-            .filter(|t| {
-                !system.contains(&format!("\n{t}:"))
-                    && !system.contains(&format!("- {t}"))
-                    && !system.contains(&format!("`{t}`"))
-            })
+            .filter(|name| !listed.contains(name.as_str()))
             .cloned()
             .collect();
-        ledger.check(role, "codex cheat sheet", cheat, "");
+        ledger.check(role, "codex cheat sheet", cheat.is_some(), "");
         ledger.check(
             role,
             "cheat sheet names every served tool",
@@ -785,7 +796,7 @@ async fn battery(
             format!("{missing:?}"),
         );
     } else {
-        ledger.check(role, "no cheat sheet off codex", !cheat, "");
+        ledger.check(role, "no cheat sheet off codex", cheat.is_none(), "");
     }
     let project_skills = served("project_read");
     ledger.check(
@@ -1504,7 +1515,10 @@ async fn battery(
     // coordinator target is malformed. The runtime must reject the unsafe
     // mapping without publishing a review or starting a repair, then accept the
     // exact valid finding on the next turn.
-    if verdict.as_ref().is_some_and(|(v, _)| *v == "REQUEST_CHANGES") {
+    if verdict
+        .as_ref()
+        .is_some_and(|(v, _)| *v == "REQUEST_CHANGES")
+    {
         let mut malformed = args.clone();
         malformed["request_key"] = json!(format!("invalid-findings-{}", w.node));
         malformed["findings"] = json!([{
@@ -1521,7 +1535,7 @@ async fn battery(
                     role,
                     "malformed review target is correctable in place",
                     reply["result"]["isError"] == true
-                        && sc["code"] == "review_findings_scope"
+                        && sc["code"] == "review_findings_reference"
                         && sc["recorded"] == false,
                     compact(reply),
                 );
@@ -1985,23 +1999,38 @@ async fn all_planned_roles(ledger: &mut Ledger) {
         tasks.push(json!({"id":role,"role":role,"objective":objective_for(role),"dependencies":["explorer"],
             "scope":scope_for(role),"model":"auto"}));
     }
-    let plan = call("plan_submit", json!({"plan":{
-        "tasks":tasks,"verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]
-    }}))["arguments"]["plan"].clone();
+    let plan = call(
+        "plan_submit",
+        json!({"plan":{
+            "tasks":tasks,"verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]
+        }}),
+    )["arguments"]["plan"]
+        .clone();
     let legacy = p.store().write(|db| {
         cortex_core::lifecycle::plan::accept_tx(db, task, "fixture", "retained-plan", &plan)?;
-        let raw: String = db.query_row("SELECT plan_json FROM runtime_tasks WHERE task_id=?", [task], |row| row.get(0))?;
+        let raw: String = db.query_row(
+            "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
+            [task],
+            |row| row.get(0),
+        )?;
         let mut stored: Value = serde_json::from_str(&raw)?;
         for node in stored["tasks"].as_array_mut().unwrap() {
             let node = node.as_object_mut().unwrap();
             node.remove("competencies");
             node.remove("base_sufficiency_reason");
         }
-        db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id=?", (stored.to_string(), task))?;
+        db.execute(
+            "UPDATE runtime_tasks SET plan_json=? WHERE task_id=?",
+            (stored.to_string(), task),
+        )?;
         Ok(())
     });
-    ledger.check("runtime", "retained plan fixture", legacy.is_ok(),
-        legacy.as_ref().err().map(|e| e.code()).unwrap_or(""));
+    ledger.check(
+        "runtime",
+        "retained plan fixture",
+        legacy.is_ok(),
+        legacy.as_ref().err().map(|e| e.code()).unwrap_or(""),
+    );
     if legacy.is_err() {
         close(h).await;
         return;
@@ -2365,7 +2394,10 @@ async fn consultant(ledger: &mut Ledger) {
         "worker-senior-consultant",
         "escalation committed once for this attempt",
         durable == (1, 1),
-        format!("bound receipts {}, accepted events {}", durable.0, durable.1),
+        format!(
+            "bound receipts {}, accepted events {}",
+            durable.0, durable.1
+        ),
     );
     match t.replies.as_slice() {
         [reply] => {
@@ -2682,7 +2714,10 @@ fn main() {
                 .arg(scenario)
                 .output()
                 .expect("launch bounded worker_roles probe");
-            print!("worker_roles probe {scenario}:\n{}", String::from_utf8_lossy(&output.stdout));
+            print!(
+                "worker_roles probe {scenario}:\n{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
             eprint!("{}", String::from_utf8_lossy(&output.stderr));
             if !output.status.success() {
                 eprintln!("worker_roles probe {scenario} failed: {output:?}");
@@ -2691,7 +2726,10 @@ fn main() {
         }
         return;
     }
-    if !matches!(mode.as_str(), "planned" | "reviews" | "consultant" | "build" | "structure") {
+    if !matches!(
+        mode.as_str(),
+        "planned" | "reviews" | "consultant" | "build" | "structure"
+    ) {
         eprintln!("unknown worker_roles scenario: {mode}");
         std::process::exit(2);
     }

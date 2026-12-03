@@ -1,6 +1,6 @@
 //! Per-channel store roots injected by the host, and project-side relocation anchors.
-use super::{OpenMode, ProjectKey, StoreChannel, ignore_in_git, locks, schema};
-use crate::{CoreError, CoreResult, error::refuse};
+use super::{ignore_in_git, locks, schema, OpenMode, ProjectKey, StoreChannel};
+use crate::{error::refuse, CoreError, CoreResult};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -195,7 +195,7 @@ impl Binding {
     pub(crate) fn validate(&self, key: &ProjectKey, home: &Path) -> CoreResult<()> {
         self.validate_address(key, home)?;
         if self.root_identity != identity(key.root())?
-            || self.git_identity.is_some() && self.git_identity != git_identity(key.root())?
+            || !git_binding_matches(self.git_identity, git_identity(key.root())?)
         {
             return refuse("project_storage_mismatch");
         }
@@ -214,7 +214,55 @@ impl Binding {
 
     fn can_reattach(&self) -> CoreResult<bool> {
         Ok(self.root_identity == identity(&self.project_root)?
-            && self.git_identity == git_identity(&self.project_root)?)
+            && git_reattach_matches(self.git_identity, git_identity(&self.project_root)?))
+    }
+}
+
+/// A store is anchored to the canonical project directory. Git metadata is an
+/// additional identity check while it exists, but its absence is a supported
+/// state: owners may remove Git from an existing project or add it later. If
+/// both the saved and current metadata exist, a different `.git` directory is
+/// still refused so a store cannot be attached to another checkout at the same
+/// path.
+fn git_binding_matches(saved: Option<(u64, u64)>, current: Option<(u64, u64)>) -> bool {
+    match (saved, current) {
+        (Some(expected), Some(observed)) => expected == observed,
+        _ => true,
+    }
+}
+
+fn git_reattach_matches(saved: Option<(u64, u64)>, current: Option<(u64, u64)>) -> bool {
+    match (saved, current) {
+        // A missing Git directory may be removed after the store was bound.
+        (Some(_), None) => true,
+        // Reattaching a previously non-Git store after Git appeared is
+        // ambiguous, so require the normal writable open instead.
+        (None, Some(_)) => false,
+        (Some(expected), Some(observed)) => expected == observed,
+        (None, None) => true,
+    }
+}
+
+#[cfg(test)]
+mod git_binding_tests {
+    use super::git_binding_matches;
+
+    #[test]
+    fn removing_or_adding_git_keeps_the_same_project_binding() {
+        assert!(git_binding_matches(Some((1, 2)), None));
+        assert!(git_binding_matches(None, Some((3, 4))));
+    }
+
+    #[test]
+    fn replacing_existing_git_metadata_is_still_refused() {
+        assert!(!git_binding_matches(Some((1, 2)), Some((3, 4))));
+        assert!(git_binding_matches(Some((1, 2)), Some((1, 2))));
+    }
+
+    #[test]
+    fn reattach_allows_removed_git_but_not_new_git_metadata() {
+        assert!(super::git_reattach_matches(Some((1, 2)), None));
+        assert!(!super::git_reattach_matches(None, Some((3, 4))));
     }
 }
 
@@ -363,7 +411,13 @@ fn read_pre_database_routing(source: &Path) -> CoreResult<Option<Vec<u8>>> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(source)?;
     let identity = |metadata: fs::Metadata| {
-        (metadata.dev(), metadata.ino(), metadata.len(), metadata.ctime(), metadata.ctime_nsec())
+        (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.len(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        )
     };
     let before = identity(input.metadata()?);
     let mut bytes = Vec::new();

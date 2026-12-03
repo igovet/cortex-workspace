@@ -1,5 +1,5 @@
 import { validate } from "@cortex/workspace-contract";
-import type { NativeHistoryHead, NativeTaskDelta } from "@cortex/workspace-domain";
+import type { NativeHistoryHead, NativeTaskDelta, NativeTaskDeltaScope } from "@cortex/workspace-domain";
 
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 export function nativeVersion(v: unknown): v is string {
@@ -25,6 +25,19 @@ function historyHeads(raw: unknown, changes: NativeTaskDelta["batch"]["changes"]
   }
   return result;
 }
+function taskChanges(raw: unknown, changes: NativeTaskDelta["batch"]["changes"]): NativeTaskDeltaScope[] | undefined {
+  if (!Array.isArray(raw) || raw.length !== changes.length) return undefined;
+  const ids = new Set(changes.filter(change => change.kind === "task").map(change => change.id));
+  const result: NativeTaskDeltaScope[] = [];
+  for (const scope of raw) {
+    if (!record(scope) || typeof scope.taskId !== "string" || !ids.delete(scope.taskId)
+      || typeof scope.history !== "boolean" || (scope.historyReset !== undefined && typeof scope.historyReset !== "boolean") || typeof scope.card !== "boolean"
+      || typeof scope.decisions !== "boolean" || typeof scope.result !== "boolean") return undefined;
+    result.push({ taskId:scope.taskId, history:scope.history, historyReset:scope.historyReset === true, card:scope.card, decisions:scope.decisions, result:scope.result });
+  }
+  return ids.size ? undefined : result;
+}
+
 /** The Rust bridge and JS transport independently check selected DTOs; raw runtime events are never accepted. */
 export function nativeDelta(raw: unknown): NativeTaskDelta | null {
   try {
@@ -47,6 +60,7 @@ export function nativeDelta(raw: unknown): NativeTaskDelta | null {
     }
     const batch = b as unknown as NativeTaskDelta["batch"];
     const heads = historyHeads(raw.historyHeads, batch.changes);
-    return heads ? { projectId: raw.projectId, batch, historyHeads: heads } : { projectId: raw.projectId, batch };
+    const scopes = taskChanges(raw.taskChanges, batch.changes);
+    return { projectId: raw.projectId, batch, ...(heads && {historyHeads:heads}), ...(scopes && {taskChanges:scopes}) };
   } catch { return null; }
 }

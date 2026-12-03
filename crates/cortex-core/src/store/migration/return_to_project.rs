@@ -2,16 +2,17 @@
 use super::{
     checkpoint, create, digest,
     relocation::{
-        INTENT as FORWARD_PENDING, check_space, children, copy_tree, entries, fence, fingerprint,
-        present, rename_new, retained_identity, rewrite_paths, sql, top_service_file, verify_files,
+        check_space, children, copy_tree, entries, fence, fingerprint, present, rename_new,
+        retained_identity, rewrite_paths, sql, top_service_file, verify_files,
+        INTENT as FORWARD_PENDING,
     },
     verify,
 };
 use crate::{
-    CoreError, CoreResult,
     error::refuse,
     ownership::{ProjectOwner, SchedulerOwner},
-    store::{ProjectKey, location, locks, schema},
+    store::{location, locks, schema, ProjectKey},
+    CoreError, CoreResult,
 };
 use rusqlite::backup::Backup;
 use serde::{Deserialize, Serialize};
@@ -474,7 +475,7 @@ pub fn return_to_project(key: &ProjectKey, store_id: &str, confirmed: bool) -> C
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{OpenMode, Store, StoreChannel, store::StoreRoot};
+    use crate::{store::StoreRoot, OpenMode, Store, StoreChannel};
 
     struct Fixture {
         base: PathBuf,
@@ -668,14 +669,12 @@ mod tests {
                 .code(),
             "store_return_conflict"
         );
-        assert!(
-            fixture
-                .key
-                .home_directory()
-                .unwrap()
-                .join(DATABASE)
-                .is_file()
-        );
+        assert!(fixture
+            .key
+            .home_directory()
+            .unwrap()
+            .join(DATABASE)
+            .is_file());
         assert!(anchor.join(PENDING).is_file());
     }
 
@@ -701,13 +700,11 @@ mod tests {
                 .code(),
             "store_return_conflict"
         );
-        assert!(
-            fixture
-                .key
-                .home_directory()
-                .unwrap()
-                .join(DATABASE)
-                .is_file()
-        );
+        assert!(fixture
+            .key
+            .home_directory()
+            .unwrap()
+            .join(DATABASE)
+            .is_file());
     }
 }

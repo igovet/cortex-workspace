@@ -171,7 +171,12 @@ pub fn classify(request: &Value, facts: &Facts<'_>) -> Verdict {
     let auto = facts.access == "auto";
     // The live store files are never written natively: a write from outside
     // the runtime can corrupt the running store or drop its locks.
-    if !read && targets.paths.iter().any(|(_, c)| *c == PathClass::LiveStore) {
+    if !read
+        && targets
+            .paths
+            .iter()
+            .any(|(_, c)| *c == PathClass::LiveStore)
+    {
         return verdict(refuse, "cortex_live_store");
     }
     // Read-only channels never write, delete or execute natively. A web
@@ -317,7 +322,9 @@ fn skill_discovery(tool: &str, input: &Value, targets: &Targets) -> bool {
     // Grep's pattern is source text. Only its filename filter or directory
     // indicates discovery. Inspecting one named skill file is ordinary work.
     if tool == "Grep"
-        && Path::new(scope).file_name().is_some_and(|name| name == "SKILL.md")
+        && Path::new(scope)
+            .file_name()
+            .is_some_and(|name| name == "SKILL.md")
         && !scope.contains(['*', '?', '[', '{'])
     {
         return false;
@@ -426,7 +433,9 @@ pub fn ask_reason(rule: &str, ru: bool) -> &'static str {
         return match rule {
             "cortex_private" => "запрос затрагивает служебные данные Cortex (.cortex)",
             "credential" => "запрос затрагивает учётные данные или ключи",
-            "control_target" => "запрос изменяет служебные файлы Git или настройки движка или Cortex",
+            "control_target" => {
+                "запрос изменяет служебные файлы Git или настройки движка или Cortex"
+            }
             "unclassified_path" => "не удалось определить точный путь",
             "outside_read" => "запрос читает данные за пределами проекта",
             "outside_write" => "запрос записывает данные за пределами проекта",
@@ -503,7 +512,9 @@ pub fn command_line(request: &Value) -> Option<String> {
 }
 /// The working directory a native command request names.
 pub fn cwd(request: &Value) -> Option<String> {
-    request["toolCall"]["rawInput"]["cwd"].as_str().map(str::to_owned)
+    request["toolCall"]["rawInput"]["cwd"]
+        .as_str()
+        .map(str::to_owned)
 }
 /// The exact paths (or URL) a native request names, as the engine declared them.
 pub fn paths(request: &Value) -> Vec<String> {
@@ -534,11 +545,19 @@ pub fn owner_card(request: &Value, role: &str, rule: &str, ru: bool) -> Value {
         let mut card = request.clone();
         let call = &request["toolCall"];
         let paths = paths(request);
-        let command_subject = (operation(request) == "run").then(|| command_line(request)).flatten();
+        let command_subject = (operation(request) == "run")
+            .then(|| command_line(request))
+            .flatten();
         let subject = if let Some(c) = command_subject {
             let c: String = c.chars().take(200).collect();
             match cwd(request) {
-                Some(d) => if ru { format!("{c} (в {d})") } else { format!("{c} (in {d})") },
+                Some(d) => {
+                    if ru {
+                        format!("{c} (в {d})")
+                    } else {
+                        format!("{c} (in {d})")
+                    }
+                }
                 None => c,
             }
         } else if paths.is_empty() {
@@ -726,7 +745,11 @@ pub fn one_shot_options(ru: bool) -> Value {
 /// The owner card for a deletion: the declared command (or tool title) leads.
 fn deletion_card(request: &Value, ru: bool) -> Value {
     let mut card = request.clone();
-    let prefix = if ru { "Удаление требует подтверждения: " } else { DELETION_TITLE };
+    let prefix = if ru {
+        "Удаление требует подтверждения: "
+    } else {
+        DELETION_TITLE
+    };
     let command = command_text(&request["toolCall"]);
     let command = command.trim();
     let title = if command.is_empty() {
@@ -734,16 +757,17 @@ fn deletion_card(request: &Value, ru: bool) -> Value {
         format!(
             "{prefix}{}",
             if title.is_empty() {
-                if ru { "файл" } else { "file" }
+                if ru {
+                    "файл"
+                } else {
+                    "file"
+                }
             } else {
                 title
             }
         )
     } else {
-        format!(
-            "{prefix}{}",
-            command.chars().take(300).collect::<String>()
-        )
+        format!("{prefix}{}", command.chars().take(300).collect::<String>())
     };
     card["toolCall"]["title"] = json!(title);
     card
@@ -887,9 +911,12 @@ mod tests {
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::create_dir_all(home.join(".ssh")).unwrap();
         let class = |p: &Path| {
-            if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("cortex.sqlite3")) {
+            if p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("cortex.sqlite3"))
+            {
                 PathClass::LiveStore
-            } else if p.starts_with(root.join(".cortex")) || p.starts_with(root.join(".cortex-dev")) {
+            } else if p.starts_with(root.join(".cortex")) || p.starts_with(root.join(".cortex-dev"))
+            {
                 PathClass::Private
             } else if p.starts_with(home.join(".ssh")) || p.to_string_lossy().ends_with(".pem") {
                 PathClass::Credential
@@ -982,7 +1009,11 @@ mod tests {
             ),
             (
                 read(&root.join(".agents/skills/example/SKILL.md")),
-                [(allow, "native_read"), (allow, "native_read"), (allow, "auto")],
+                [
+                    (allow, "native_read"),
+                    (allow, "native_read"),
+                    (allow, "auto"),
+                ],
             ),
             (
                 read(Path::new("~/notes.txt")),
@@ -1191,8 +1222,16 @@ mod tests {
         let card = owner_card(&request, "worker-explorer", "outside_read", false);
         assert_eq!(card["toolCall"]["title"],
             "Owner decision: worker-explorer wants to read /etc/hosts because it reads outside the project");
-        let private = owner_card(&edit(&root.join(".cortex/x")), "worker-backend-dev", "cortex_private", false);
-        assert!(private["toolCall"]["title"].as_str().unwrap().ends_with("because it reaches Cortex private state (.cortex)"));
+        let private = owner_card(
+            &edit(&root.join(".cortex/x")),
+            "worker-backend-dev",
+            "cortex_private",
+            false,
+        );
+        assert!(private["toolCall"]["title"]
+            .as_str()
+            .unwrap()
+            .ends_with("because it reaches Cortex private state (.cortex)"));
         assert_eq!(reason_code("cortex_private"), "private_state");
         assert_eq!(card["options"].as_array().unwrap().len(), 2);
         std::fs::remove_dir_all(&base).unwrap();
@@ -1214,7 +1253,10 @@ mod tests {
         assert_eq!(ru["toolCall"]["title"],
             "Требуется ваше решение: worker-explorer запрашивает разрешение прочитать /tmp/exact path. Причина: запрос читает данные за пределами проекта.");
         assert_eq!(ru["toolCall"]["locations"], en["toolCall"]["locations"]);
-        for (card, labels) in [(&en, ["Allow once", "Deny"]), (&ru, ["Разрешить один раз", "Отклонить"])] {
+        for (card, labels) in [
+            (&en, ["Allow once", "Deny"]),
+            (&ru, ["Разрешить один раз", "Отклонить"]),
+        ] {
             assert_eq!(card["options"].as_array().unwrap().len(), 2);
             assert_eq!(card["options"][0]["name"], labels[0]);
             assert_eq!(card["options"][1]["name"], labels[1]);
@@ -1244,7 +1286,10 @@ mod tests {
                 && !offered_allow(&request, "r")
                 && !offered_allow(&request, "x")
         );
-        let card = deletion_card(&json!({"toolCall":{"title":"t","rawInput":{"command":"rm a"}}}), false);
+        let card = deletion_card(
+            &json!({"toolCall":{"title":"t","rawInput":{"command":"rm a"}}}),
+            false,
+        );
         assert_eq!(
             card["toolCall"]["title"],
             "Removal blocked pending confirmation: rm a"
@@ -1262,7 +1307,13 @@ mod command_card_tests {
         assert!(line.starts_with("mariadb -e 'select 1"));
         assert!(!line.contains("hunter2abc"));
         assert_eq!(cwd(&request).as_deref(), Some("/p"));
-        let title = owner_card(&request, "worker-x", "outside_command", false)["toolCall"]["title"].as_str().unwrap().to_owned();
-        assert!(title.contains("mariadb -e") && title.contains("(in /p)"), "{title}");
+        let title = owner_card(&request, "worker-x", "outside_command", false)["toolCall"]["title"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            title.contains("mariadb -e") && title.contains("(in /p)"),
+            "{title}"
+        );
     }
 }

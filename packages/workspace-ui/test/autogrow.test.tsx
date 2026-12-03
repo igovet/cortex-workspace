@@ -161,9 +161,11 @@ describe("the fields that grow", () => {
     const field = root.querySelector("textarea")!; field.setSelectionRange(field.value.length, field.value.length);
     const event = new Event("paste", { bubbles: true, cancelable: true });
     Object.defineProperty(event, "clipboardData", { value: { types: ["text/plain"], getData: () => long } });
-    field.dispatchEvent(event); await tick(); await tick();
-    [...root.querySelectorAll("button")].find(b => b.textContent?.includes("save the pasted text to this checkout"))!.click();
-    await tick(); await tick();
+    field.dispatchEvent(event);
+    const saveButton = () => [...root.querySelectorAll("button")].find(b => b.textContent?.includes("save the pasted text to this checkout"));
+    await vi.waitFor(() => expect(saveButton()).toBeDefined());
+    saveButton()!.click();
+    await vi.waitFor(() => expect(dialog).toBeDefined());
     expect(dialog?.note).toContain(`cortex-pasted-text/${digest}.txt`);
     expect(dialog?.note).toContain("/project");
     expect(save).not.toHaveBeenCalled();

@@ -97,7 +97,7 @@ export const readableCheckReason = (reason: string) => {
     // A written reason keeps its words; a known code inside it reads as what it means, and anything else (a path, a name) stays as written.
     : text.replace(CODE, word => codeWords(word)?.[1] ?? word));
 };
-const mapCheck = (check: WireCheck): Check => ({ name: check.name, outcome: mapCheckOutcome(check.outcome), detail: typeof check.detail === "string" && check.detail ? readableCheckReason(check.detail) : check.evidenceRef ? "Recorded evidence available" : "", source: "runtime", kind: check.kind === "manual" || check.kind === "policy" ? check.kind : "automated", command: Array.isArray(check.command) ? check.command.filter((s): s is string => typeof s === "string") : undefined, cwd: typeof check.cwd === "string" ? check.cwd : undefined, rerunnable: check.rerunnable === true, output: typeof check.output === "string" ? check.output : undefined, exitCode: typeof check.exitCode === "number" ? check.exitCode : undefined, technicalReason: typeof check.technicalReason === "string" ? readableCheckReason(check.technicalReason) : undefined });
+const mapCheck = (check: WireCheck): Check => ({ name: check.name, outcome: mapCheckOutcome(check.outcome), detail: typeof check.detail === "string" && check.detail ? readableCheckReason(check.detail) : check.evidenceRef ? "Recorded evidence available" : "", source: "runtime", kind: check.kind === "manual" || check.kind === "policy" ? check.kind : "automated", blocking: typeof check.blocking === "boolean" ? check.blocking : undefined, command: Array.isArray(check.command) ? check.command.filter((s): s is string => typeof s === "string") : undefined, cwd: typeof check.cwd === "string" ? check.cwd : undefined, rerunnable: check.rerunnable === true, output: typeof check.output === "string" ? check.output : undefined, exitCode: typeof check.exitCode === "number" ? check.exitCode : undefined, technicalReason: typeof check.technicalReason === "string" ? readableCheckReason(check.technicalReason) : undefined });
 
 const wholeNumber = (decimal: string) => { const n = Number(decimal); return Number.isSafeInteger(n) ? n : 0; };
 export function mapResult(result: WireResult): Result {
@@ -113,12 +113,13 @@ export function mapDecision(decision: WireDecision): Decision {
   // Only a pending decision that still allows an answer can be answered. Anything else, known or not, stays closed.
   const open = decision.status === "pending" && decision.allowedOperations.includes("decisions.answer");
   return {
-    // A worker's question is answered in the task's Conversation; `askedBy` names the worker role that asked, a coordinator's has none.
-    id: decision.decisionId, kind: permission ? "permission" : "question", from: typeof decision.askedBy === "string" ? decision.askedBy : "", workerId: null, batchId: decision.batchId, at: typeof decision.createdAt === "string" ? lastConfirmed(decision.createdAt) : null, text: decision.prompt,
+    // The opening records the coordinator, runtime, or worker role. Older unattributed questions have no label.
+    id: decision.decisionId, kind: permission ? "permission" : "question", from: typeof decision.askedBy === "string" ? decision.askedBy : "", workerId: typeof decision.scope === "string" && decision.scope !== "task" ? decision.scope : null, batchId: decision.batchId, at: typeof decision.createdAt === "string" ? lastConfirmed(decision.createdAt) : null, text: decision.prompt,
     draftBinding: { executionId: decision.executionId, sessionId: decision.acpSessionId, ownerEpoch: decision.ownerEpoch, requirementRevision: decision.requirementRevision },
     // The runtime's stop question says what each answer does and which one it recommends.
     options: decision.options.map(option => ({ label: option.label, optionId:option.optionId, ...(typeof option.detail === "string" && option.detail ? { sub: option.detail } : {}), ...(option.recommended === true ? { recommended: true as const } : {}) })), answer: decision.status === "answered" ? { text: typeof decision.answerText === "string" ? decision.answerText : "Answered", at: typeof decision.answeredAt === "string" ? lastConfirmed(decision.answeredAt) : null, ...answerFiles(decision.answerAttachments) } : null, withdrawn: !open && decision.status !== "answered" && decision.status !== "pending", suspended:decision.status === "pending" && !open,
     ...(decision.language === "ru" || decision.language === "en" ? { language: decision.language } : {}),
+    ...(typeof decision.description === "string" && decision.description ? { description: decision.description } : {}),
     ...(decision.optionsOnly === true ? { optionsOnly: true as const } : {}),
     ...(typeof decision.headline === "string" && decision.headline ? { headline: decision.headline } : {}),
     // A batch member's short subject label, when the asker gave one.

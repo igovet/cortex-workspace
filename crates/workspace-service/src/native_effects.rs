@@ -5,7 +5,7 @@ use crate::{
 };
 use cortex_core::{
     lifecycle::completion::{test_fast_failure_line, EvidenceSnapshot},
-    lifecycle::release_qualification::{MAX_RUST_FAILURES, RUST_FAILURE_PREFIX, RustFailure},
+    lifecycle::release_qualification::{RustFailure, MAX_RUST_FAILURES, RUST_FAILURE_PREFIX},
     CoreError, CoreResult,
 };
 use serde_json::{json, Value};
@@ -114,11 +114,13 @@ impl TestFastFailures {
                             self.records.push_str(line);
                             self.records.push('\n');
                             self.count += 1;
-                        } else if let Some(failure) = line.strip_prefix(RUST_FAILURE_PREFIX)
+                        } else if let Some(failure) = line
+                            .strip_prefix(RUST_FAILURE_PREFIX)
                             .and_then(|json| serde_json::from_str::<RustFailure>(json).ok())
                             .filter(RustFailure::valid)
                         {
-                            if self.rust.len() < MAX_RUST_FAILURES && !self.rust.contains(&failure) {
+                            if self.rust.len() < MAX_RUST_FAILURES && !self.rust.contains(&failure)
+                            {
                                 self.rust.push(failure);
                             }
                         }
@@ -137,6 +139,14 @@ async fn capture(
 ) -> CoreResult<Output> {
     capture_limited(cmd, deadline, cancel, OUTPUT, false).await
 }
+#[cfg(test)]
+type ProcessSpawnObserver = Box<dyn Fn(&std::process::Command) + Send + Sync>;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static PROCESS_SPAWN_OBSERVER: ProcessSpawnObserver;
+}
+
 /// `capture` keeping at most `limit` bytes of each stream (the rest is drained and
 /// the output marked truncated, so incomplete).
 pub(super) async fn capture_limited(
@@ -159,6 +169,8 @@ pub(super) async fn capture_limited(
         }
     })?;
     let pid = child.id().ok_or_else(refused)?;
+    #[cfg(test)]
+    let _ = PROCESS_SPAWN_OBSERVER.try_with(|observe| observe(cmd.as_std()));
     let out = tokio::spawn(drain(child.stdout.take().unwrap(), limit, false));
     let err = tokio::spawn(drain(
         child.stderr.take().unwrap(),
@@ -261,12 +273,18 @@ pub(super) async fn verify_cancelled(
     verify_in(root, argv, cancel, None).await
 }
 pub(super) async fn verify_worktree(
-    root: PathBuf, logical: PathBuf, argv: &[String], cancel: tokio::sync::watch::Receiver<bool>,
+    root: PathBuf,
+    logical: PathBuf,
+    argv: &[String],
+    cancel: tokio::sync::watch::Receiver<bool>,
 ) -> CoreResult<Value> {
     let r = root.clone();
-    let sandbox = tokio::task::spawn_blocking(move || crate::native_command_sandbox::Sandbox::prepare_worktree(&r, &logical, &[]))
-        .await.map_err(|_| refused())?
-        .map_err(|_| CoreError::Refused("native_verification_sandbox_unavailable"))?;
+    let sandbox = tokio::task::spawn_blocking(move || {
+        crate::native_command_sandbox::Sandbox::prepare_worktree(&r, &logical, &[])
+    })
+    .await
+    .map_err(|_| refused())?
+    .map_err(|_| CoreError::Refused("native_verification_sandbox_unavailable"))?;
     let command = verifier_command(&sandbox, argv, None)?;
     run_verifier(command, root, argv, cancel, VERIFICATION_DEADLINE).await
 }
@@ -287,12 +305,21 @@ pub(super) async fn verify_cargo(
             false,
         )),
         None => {
-            let writes = if rebuild { Vec::new() } else { ignored_directories(&physical)? };
+            let writes = if rebuild {
+                Vec::new()
+            } else {
+                ignored_directories(&physical)?
+            };
             let granted = writes.iter().any(|path| path == &physical.join("target"));
-            Ok((Sandbox::prepare(&physical, Profile::ReadOnly, &writes, &[], false)?, granted))
+            Ok((
+                Sandbox::prepare(&physical, Profile::ReadOnly, &writes, &[], false)?,
+                granted,
+            ))
         }
-    }).await.map_err(|_| refused())?
-        .map_err(|_| CoreError::Refused("native_verification_sandbox_unavailable"))?;
+    })
+    .await
+    .map_err(|_| refused())?
+    .map_err(|_| CoreError::Refused("native_verification_sandbox_unavailable"))?;
     let private_target = cargo_target_private(worktree, rebuild, target_granted);
     let target = if private_target {
         let target = sandbox.scratch().join("target");
@@ -310,14 +337,24 @@ pub(super) async fn verify_cargo(
             return Err(CoreError::Refused("cargo_build_tool_changed"));
         }
         return run_verifier(
-            Command::from(sandbox.command(argv)?), root, argv, cancel, VERIFICATION_DEADLINE,
-        ).await;
+            Command::from(sandbox.command(argv)?),
+            root,
+            argv,
+            cancel,
+            VERIFICATION_DEADLINE,
+        )
+        .await;
     }
     let started = std::time::Instant::now();
     let build = selection.build_only(argv);
     let compiled = run_verifier(
-        Command::from(sandbox.command(&build)?), root.clone(), argv, cancel.clone(), VERIFICATION_DEADLINE,
-    ).await?;
+        Command::from(sandbox.command(&build)?),
+        root.clone(),
+        argv,
+        cancel.clone(),
+        VERIFICATION_DEADLINE,
+    )
+    .await?;
     if compiled["observation"]["complete"] != true || compiled["observation"]["exit_code"] != 0 {
         return Ok(compiled);
     }
@@ -326,25 +363,40 @@ pub(super) async fn verify_cargo(
         (root.clone(), target.clone(), selection.clone());
     let before = tokio::task::spawn_blocking(move || {
         crate::native_cargo::artifact(&compiled, &compiled_root, &compiled_target, &selected)
-    }).await.ok().flatten();
+    })
+    .await
+    .ok()
+    .flatten();
     if *cancel.borrow() {
         return Err(CoreError::Refused("owner_stopped"));
     }
-    let remaining = VERIFICATION_DEADLINE.checked_sub(started.elapsed())
+    let remaining = VERIFICATION_DEADLINE
+        .checked_sub(started.elapsed())
         .ok_or(CoreError::Refused("command_timeout"))?;
     let mut receipt = run_verifier(
-        Command::from(command), root.clone(), argv, cancel, remaining,
-    ).await?;
+        Command::from(command),
+        root.clone(),
+        argv,
+        cancel,
+        remaining,
+    )
+    .await?;
     let (output, actual_target, selected) = (receipt.clone(), target.clone(), selection.clone());
     let after = tokio::task::spawn_blocking(move || {
         crate::native_cargo::artifact(&output, &root, &actual_target, &selected)
-    }).await.ok().flatten();
+    })
+    .await
+    .ok()
+    .flatten();
     if let Some(mut built) = before {
-        if after.as_ref().is_some_and(|artifact| artifact["fresh"] == true
-            && artifact["binary_path"] == built["binary_path"]
-            && crate::native_cargo::same_artifact(artifact, &built)
-            && crate::native_cargo::launched_harness(&receipt, &target, artifact, argv, selection))
-        {
+        if after.as_ref().is_some_and(|artifact| {
+            artifact["fresh"] == true
+                && artifact["binary_path"] == built["binary_path"]
+                && crate::native_cargo::same_artifact(artifact, &built)
+                && crate::native_cargo::launched_harness(
+                    &receipt, &target, artifact, argv, selection,
+                )
+        }) {
             built["private_target"] = json!(private_target);
             built["build_ref"] = build_ref;
             built["build_exit"] = json!(0);
@@ -354,10 +406,13 @@ pub(super) async fn verify_cargo(
     // Cargo's verbose command lines can include local compiler or runner
     // arguments. The receipt keeps the selected digests and ordinary diagnostics.
     if let Some(stderr) = receipt["observation"]["stderr"].as_str() {
-        receipt["observation"]["stderr"] = json!(stderr.split_inclusive('\n')
-            .filter(|line| !line.trim_start().starts_with("Running `")).collect::<String>());
+        receipt["observation"]["stderr"] = json!(stderr
+            .split_inclusive('\n')
+            .filter(|line| !line.trim_start().starts_with("Running `"))
+            .collect::<String>());
     }
-    if rebuild && receipt["observation"]["complete"] == true
+    if rebuild
+        && receipt["observation"]["complete"] == true
         && receipt["observation"]["exit_code"] == 0
         && receipt["cargo_artifact"]["fresh"] != false
     {
@@ -371,10 +426,16 @@ fn cargo_target_private(worktree: bool, rebuild: bool, target_granted: bool) -> 
     worktree || rebuild || !target_granted
 }
 /// Repository wrappers must use a target the verifier can actually write.
-fn verifier_command(sandbox: &Sandbox, argv: &[String], checkout_target: Option<PathBuf>) -> CoreResult<Command> {
+fn verifier_command(
+    sandbox: &Sandbox,
+    argv: &[String],
+    checkout_target: Option<PathBuf>,
+) -> CoreResult<Command> {
     let target = checkout_target.unwrap_or_else(|| sandbox.scratch().join("target"));
     let mut command = Command::from(sandbox.command(argv)?);
-    command.env("CORTEX_BUILD_MOUNT", "").env("CARGO_TARGET_DIR", target);
+    command
+        .env("CORTEX_BUILD_MOUNT", "")
+        .env("CARGO_TARGET_DIR", target);
     Ok(command)
 }
 
@@ -408,7 +469,8 @@ async fn verify_with_deadline(
         // recursively enumerate its ignored directories or secret index before
         // entering the read-only system profile. That scan is both unnecessary
         // for this profile and can fail or become very expensive on a large HOME.
-        let home_is_root = environment.get(std::ffi::OsStr::new("HOME"))
+        let home_is_root = environment
+            .get(std::ffi::OsStr::new("HOME"))
             .and_then(|home| std::path::Path::new(home).canonicalize().ok())
             .is_some_and(|home| home == r.canonicalize().unwrap_or_else(|_| r.clone()));
         if home_is_root {
@@ -417,18 +479,38 @@ async fn verify_with_deadline(
             let ignored = ignored_directories(&r)?;
             let target = r.join("target");
             let writable_target = ignored.contains(&target).then_some(target);
-            Ok((Sandbox::with_environment(&r, Profile::ReadOnly, &ignored, &[], false, environment)?, writable_target))
+            Ok((
+                Sandbox::with_environment(
+                    &r,
+                    Profile::ReadOnly,
+                    &ignored,
+                    &[],
+                    false,
+                    environment,
+                )?,
+                writable_target,
+            ))
         }
     })
     .await
     .map_err(|_| refused())?
     .map_err(|_| CoreError::Refused("native_verification_sandbox_unavailable"))?;
-    run_verifier(verifier_command(&sandbox, argv, target)?, root, argv, cancel, deadline).await
+    run_verifier(
+        verifier_command(&sandbox, argv, target)?,
+        root,
+        argv,
+        cancel,
+        deadline,
+    )
+    .await
 }
 
 pub(super) async fn run_verifier(
-    command: Command, root: PathBuf, argv: &[String],
-    cancel: tokio::sync::watch::Receiver<bool>, deadline: Duration,
+    command: Command,
+    root: PathBuf,
+    argv: &[String],
+    cancel: tokio::sync::watch::Receiver<bool>,
+    deadline: Duration,
 ) -> CoreResult<Value> {
     let result = capture_limited(command, deadline, cancel, OUTPUT, is_test_fast(argv)).await;
     let receipt = match result {
@@ -486,7 +568,9 @@ pub(crate) async fn git_with_limit(
 }
 /// Availability probe is not retained as verification evidence.
 pub(super) async fn plan_preflight(
-    root: PathBuf, logical: Option<PathBuf>, plan: &Value,
+    root: PathBuf,
+    logical: Option<PathBuf>,
+    plan: &Value,
 ) -> CoreResult<()> {
     let canonical = cortex_core::lifecycle::plan::validate(plan)?;
     let tasks = canonical["tasks"].as_array().unwrap();
@@ -536,11 +620,17 @@ pub(super) async fn plan_preflight(
 /// Probe executables in the sparse worktree command namespace, not the broader
 /// main-folder verifier. A successful probe counts only as availability.
 pub(super) async fn checkout_preflight(
-    root: PathBuf, logical: Option<PathBuf>, verification: &Value,
+    root: PathBuf,
+    logical: Option<PathBuf>,
+    verification: &Value,
 ) -> CoreResult<()> {
-    let Some(logical) = logical else { return verification_preflight(root, verification).await; };
+    let Some(logical) = logical else {
+        return verification_preflight(root, verification).await;
+    };
     let commands = cortex_core::lifecycle::plan::verification(verification)?;
-    if commands.is_empty() { return Ok(()); }
+    if commands.is_empty() {
+        return Ok(());
+    }
     for argv in &commands {
         if let Some(spec) = crate::native_shared_verification::selection(argv)? {
             crate::native_shared_verification::preflight(&spec).await?;
@@ -650,7 +740,10 @@ async fn cargo_target_preflight(
         None => {
             let writes = ignored_directories(&physical)?;
             let granted = writes.iter().any(|path| path == &physical.join("target"));
-            Ok((Sandbox::prepare(&physical, Profile::ReadOnly, &writes, &[], false)?, granted))
+            Ok((
+                Sandbox::prepare(&physical, Profile::ReadOnly, &writes, &[], false)?,
+                granted,
+            ))
         }
     })
     .await
@@ -687,8 +780,12 @@ async fn cargo_target_preflight(
 }
 
 fn cargo_target_check(argv: &[String]) -> bool {
-    let Some((program, args)) = argv.split_first() else { return false };
-    let name = Path::new(program).file_name().and_then(|name| name.to_str());
+    let Some((program, args)) = argv.split_first() else {
+        return false;
+    };
+    let name = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str());
     match name {
         Some("cargo" | "cortex-xtask.sh") => true,
         Some("with-build-storage.sh") => {
@@ -697,7 +794,8 @@ fn cargo_target_check(argv: &[String]) -> bool {
             } else {
                 args
             };
-            args.first().and_then(|arg| Path::new(arg).file_name())
+            args.first()
+                .and_then(|arg| Path::new(arg).file_name())
                 .is_some_and(|name| name == "cargo" || name == "cortex-xtask.sh")
         }
         _ => false,
@@ -745,7 +843,9 @@ async fn verification_program_available(
             )
             .await?;
             if probe["observation"]["failure"] == "native_verification_sandbox_unavailable" {
-                return Err(CoreError::Refused("native_verification_sandbox_unavailable"));
+                return Err(CoreError::Refused(
+                    "native_verification_sandbox_unavailable",
+                ));
             }
             let executable_confirmed =
                 probe["observation"]["complete"] == true && probe["observation"]["exit_code"] == 0;
@@ -939,6 +1039,7 @@ pub(super) async fn observe(root: PathBuf) -> CoreResult<EvidenceSnapshot> {
 #[cfg(test)]
 tokio::task_local! {
     pub(super) static DIGEST_OBSERVATION_FAILURE: &'static str;
+    pub(super) static MANIFEST_OBSERVATIONS: std::cell::Cell<usize>;
 }
 /// `observe`'s project digest alone, for presentation reads that compare a result with
 /// the folder. Ignored files feed only the ignored digest and completeness flags, so
@@ -983,6 +1084,8 @@ pub(super) async fn observe_manifest(
     EvidenceSnapshot,
     Option<std::collections::BTreeMap<String, String>>,
 )> {
+    #[cfg(test)]
+    let _ = MANIFEST_OBSERVATIONS.try_with(|count| count.set(count.get() + 1));
     let (snapshot, manifest, _) = observe_with(root, ManifestMode::Identity).await?;
     let usable = !(snapshot.incomplete || snapshot.metadata_only || snapshot.cap_reached);
     Ok((snapshot, usable.then_some(manifest)))
@@ -1475,10 +1578,30 @@ mod tests {
 
     #[test]
     fn cargo_target_preflight_covers_direct_and_wrapped_checks_only() {
-        assert!(cargo_target_check(&["cargo".into(), "test".into(), "--locked".into(), "--offline".into(), "-p".into(), "fixture".into(), "--lib".into()]));
-        assert!(cargo_target_check(&["scripts/cortex-xtask.sh".into(), "test-fast".into()]));
-        assert!(cargo_target_check(&["scripts/with-build-storage.sh".into(), "--worktree".into(), "~/.cargo/bin/cargo".into(), "test".into()]));
-        assert!(!cargo_target_check(&["npm".into(), "run".into(), "verify".into()]));
+        assert!(cargo_target_check(&[
+            "cargo".into(),
+            "test".into(),
+            "--locked".into(),
+            "--offline".into(),
+            "-p".into(),
+            "fixture".into(),
+            "--lib".into()
+        ]));
+        assert!(cargo_target_check(&[
+            "scripts/cortex-xtask.sh".into(),
+            "test-fast".into()
+        ]));
+        assert!(cargo_target_check(&[
+            "scripts/with-build-storage.sh".into(),
+            "--worktree".into(),
+            "~/.cargo/bin/cargo".into(),
+            "test".into()
+        ]));
+        assert!(!cargo_target_check(&[
+            "npm".into(),
+            "run".into(),
+            "verify".into()
+        ]));
     }
 
     #[test]
@@ -2354,9 +2477,15 @@ mod tests {
         let scratch = Path::new(stdout.trim_end());
         assert!(scratch.is_absolute());
         assert!(!scratch.exists(), "private scratch survived");
-        assert!(!Path::new(&argv[5]).exists(), "private /var/tmp write reached host");
+        assert!(
+            !Path::new(&argv[5]).exists(),
+            "private /var/tmp write reached host"
+        );
         assert!(!host_input.with_file_name("unapproved").exists());
-        assert_eq!(std::fs::read_to_string(host_input).unwrap(), "benign host input\n");
+        assert_eq!(
+            std::fs::read_to_string(host_input).unwrap(),
+            "benign host input\n"
+        );
         assert_eq!(
             std::fs::read_to_string(root.join("outputs/marker")).unwrap(),
             "retained\n"
@@ -2403,11 +2532,18 @@ mod tests {
         let mut stages = TestFastFailures::default();
         stages.push(br#"test-fast: rust-failure {"kind":"test","name":"module::"#);
         stages.push(b"fails\",\"harness\":\"test_bin\"}\n");
-        stages.push(b"cargo output: test-fast: rust-failure {\"kind\":\"test\",\"name\":\"spoof\"}\n");
+        stages.push(
+            b"cargo output: test-fast: rust-failure {\"kind\":\"test\",\"name\":\"spoof\"}\n",
+        );
         stages.push(b"test-fast: rust-failure {\"kind\":\"test\",\"name\":\"/home/user/token\"}\n");
         stages.push(b"test-fast: rust-failure {\"kind\":\"test\",\"name\":\"module::fails\",\"harness\":\"test_bin\"}\n");
         for i in 0..64 {
-            stages.push(format!("test-fast: rust-failure {{\"kind\":\"harness\",\"name\":\"suite-{i}\"}}\n").as_bytes());
+            stages.push(
+                format!(
+                    "test-fast: rust-failure {{\"kind\":\"harness\",\"name\":\"suite-{i}\"}}\n"
+                )
+                .as_bytes(),
+            );
         }
         assert_eq!(stages.rust.len(), MAX_RUST_FAILURES);
         assert_eq!(stages.rust[0].name, "module::fails");
@@ -2623,17 +2759,26 @@ mod tests {
         ]);
         let receipt = verify_in(
             f.0.clone(),
-            &["/bin/grep".into(), "-q".into(), "owner-readable".into(), "ordinary-0600.txt".into()],
+            &[
+                "/bin/grep".into(),
+                "-q".into(),
+                "owner-readable".into(),
+                "ordinary-0600.txt".into(),
+            ],
             tokio::sync::watch::channel(false).1,
             Some(environment.clone()),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         assert_eq!(receipt["observation"]["complete"], true);
         assert_eq!(receipt["observation"]["exit_code"], 0);
         verification_preflight_in(
             f.0.clone(),
             &json!([["grep", "-q", "owner-readable", "ordinary-0600.txt"]]),
             environment,
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
     }
     /// No-paid host check: run the unchanged UI stage through the production
     /// verifier. Supply the observed toolchain HOME without changing test HOME.
@@ -2668,15 +2813,23 @@ mod tests {
         let (_cancel, receiver) = tokio::sync::watch::channel(false);
         let versions = verify_in(
             root.clone(),
-            &["/bin/sh".into(), "-ec".into(),
-                "node --version; npm --version; npx --version".into()],
+            &[
+                "/bin/sh".into(),
+                "-ec".into(),
+                "node --version; npm --version; npx --version".into(),
+            ],
             receiver,
             Some(environment.clone()),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         let stdout = versions["observation"]["stdout"].as_str().unwrap();
         assert!(clean_verifier_receipt(&versions, stdout), "{versions}");
         assert_eq!(stdout.lines().count(), 3, "{versions}");
-        println!("Verifier Node versions {}: {stdout}", versions["tool_call_ref"]);
+        println!(
+            "Verifier Node versions {}: {stdout}",
+            versions["tool_call_ref"]
+        );
 
         let argv = ["scripts/cortex-xtask.sh", "test-fast", "--only", "ui"].map(str::to_owned);
         let (_cancel, receiver) = tokio::sync::watch::channel(false);
@@ -2715,14 +2868,20 @@ mod tests {
                 .find_map(|line| line.trim_start().strip_prefix(label)?.strip_prefix(' '))
                 .unwrap_or_else(|| panic!("missing {label} summary"));
             let mut words = row.split_whitespace();
-            assert!(words.next().and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n > 0));
+            assert!(words
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n > 0));
             assert_eq!(words.next(), Some("passed"), "{label}: {row}");
             println!("{label} {}", row.trim());
         }
         println!(
             "Verifier {}: complete=true exit=0 output_truncated=false; {}",
             receipt["tool_call_ref"],
-            plain.lines().find(|line| line.starts_with("Step 1: exit=0")).unwrap()
+            plain
+                .lines()
+                .find(|line| line.starts_with("Step 1: exit=0"))
+                .unwrap()
         );
     }
 
@@ -2861,6 +3020,17 @@ fn openat2(dir: i32, name: &std::ffi::CStr, flags: i32, resolve: u64) -> std::io
         Ok(unsafe { File::from_raw_fd(fd as i32) })
     }
 }
+/// Open one snapshot input without resolving a swapped parent or file symlink.
+pub(super) fn open_snapshot_path(root: &File, name: &str) -> CoreResult<File> {
+    let path = std::ffi::CString::new(name.trim_end_matches('/')).map_err(|_| refused())?;
+    Ok(openat2(
+        root.as_raw_fd(),
+        &path,
+        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        0x08 | 0x04,
+    )?)
+}
+
 /// Resolve `name` below `root` (beneath, no symlinks in any parent) and describe
 /// the final component without following it. A symlink is recorded by its target
 /// string; a directory is a gitlink or nested repository; `open` also opens a

@@ -1,7 +1,7 @@
 //! Task-bound source reads matching the retained source-ref and byte-page contracts.
 use base64::Engine;
 use cortex_core::{channels::Identity, CoreError, CoreResult, Store};
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
@@ -14,60 +14,107 @@ pub(super) fn reply(v: Value) -> Value {
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
-fn questions(store: &Store, i: &Identity) -> CoreResult<Vec<Value>> {
-    store.read(|db|{
-        let mut records=db.prepare("SELECT id,text,answer_text,answer_source,created_at,answered_at,options_json,assignment_ref,dedup_key FROM pending_questions WHERE task_id=? AND status='answered' AND answer_source IN ('text','elicitation') AND answer_text IS NOT NULL ORDER BY created_at,id")?
-            .query_map([&i.task],|r|{
+const ANSWER_FILTER: &str =
+    "task_id=?1 AND status='answered' AND answer_source IN ('text','elicitation')
+    AND answer_text IS NOT NULL AND dedup_key NOT GLOB 'native_permission:*'";
+const INDEX_LIMIT: u64 = 8;
+const SOURCE_ANSWER_PREVIEW_LIMIT: i64 = 200;
+
+fn questions(
+    db: &Connection,
+    i: &Identity,
+    id: Option<&str>,
+    limit: i64,
+) -> CoreResult<Vec<Value>> {
+    let selection = if id.is_some() {
+        "AND id=?2"
+    } else {
+        "AND ?2 IS NULL"
+    };
+    let question_text = cortex_core::lifecycle::waits::question_text_sql();
+    let text_columns = if id.is_some() {
+        format!("{question_text},answer_text")
+    } else {
+        format!("substr({question_text},1,1000),substr(answer_text,1,1000)")
+    };
+    let mut records=db.prepare(&format!("SELECT id,{text_columns},answer_source,created_at,answered_at,options_json,assignment_ref,dedup_key,
+            length({question_text})>1000,length(answer_text)>1000 FROM pending_questions WHERE {ANSWER_FILTER} {selection} ORDER BY created_at,id LIMIT ?3"))?
+            .query_map((&i.task,id,limit),|r|{
                 let id:String=r.get(0)?;let assignment:Option<String>=r.get(7)?;let dedup:String=r.get(8)?;
                 let options = r.get::<_,Option<String>>(6)?
                     .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
                     .map(|options| options.iter().filter_map(cortex_core::lifecycle::waits::option_label).map(str::to_owned).collect::<Vec<_>>());
-                Ok(json!({"source_ref":format!("{id}:answer"),"question_id":id,"kind":"question_answer",
+                Ok(json!({"source_ref":format!("{id}:answer"),"question_source_ref":format!("{id}:question"),"question_id":id,"kind":"question_answer",
                     "question_text":r.get::<_,String>(1)?,"answer_text":r.get::<_,String>(2)?,"answer_source":r.get::<_,String>(3)?,
+                    "question_text_truncated":r.get::<_,bool>(9)?,"answer_text_truncated":r.get::<_,bool>(10)?,
                     "asked_at":r.get::<_,String>(4)?,"answered_at":r.get::<_,Option<String>>(5)?,"options":options,
                     "assignment_ref":assignment,"asked_by":if dedup.starts_with("runtime:stop:"){"runtime"}else if assignment.is_some(){"worker"}else{"coordinator"},
                     "trust_label":"user_direct","session_id":null,"origin":null,"session_binding":"unavailable","session_binding_reason":"answer_session_not_recorded"}))
             })?.collect::<Result<Vec<_>,_>>()?;
-        for record in &mut records{
-            let id=record["question_id"].as_str().unwrap().to_owned();
-            let dedup:String=db.query_row("SELECT dedup_key FROM pending_questions WHERE id=?",[&id],|r|r.get(0))?;
-            if dedup.starts_with("obstacle:") {
-                let actor: Option<String> = db.query_row(
+    for record in &mut records {
+        let id = record["question_id"].as_str().unwrap().to_owned();
+        let dedup: String = db.query_row(
+            "SELECT dedup_key FROM pending_questions WHERE task_id=? AND id=?",
+            (&i.task, &id),
+            |r| r.get(0),
+        )?;
+        if dedup.starts_with("obstacle:") {
+            let actor: Option<String> = db.query_row(
                     "SELECT json_extract(payload_json,'$.asked_by') FROM runtime_events
                      WHERE task_id=? AND type='USER_QUESTION_REQUESTED' AND json_extract(payload_json,'$.question_id')=?
                      ORDER BY id DESC LIMIT 1",
                     (&i.task,&id), |r|r.get::<_, Option<String>>(0),
                 ).optional()?.flatten();
-                if let Some(actor)=actor {
-                    record["asked_by"]=json!(actor);
-                }
+            if let Some(actor) = actor {
+                record["asked_by"] = json!(actor);
             }
-            if let Some(rest)=dedup.strip_prefix("runtime:").filter(|r|!r.starts_with("stop:")) {
-                let channel=rest.split(':').next().unwrap_or("");
-                let role:Option<String>=db.query_row("SELECT role FROM trusted_channels WHERE channel_id=? AND task_id=?",(channel,&i.task),|r|r.get(0)).optional()?;
-                record["asked_by"]=json!(role.filter(|r|r=="worker"||r=="coordinator").unwrap_or("unknown".into()));
-            }
-            let raw:Option<String>=db.query_row("SELECT payload_json FROM task_events WHERE task_id=? AND dedup_key=? AND event_type='progress' AND origin='runtime'",
+        }
+        if let Some(rest) = dedup
+            .strip_prefix("runtime:")
+            .filter(|r| !r.starts_with("stop:"))
+        {
+            let channel = rest.split(':').next().unwrap_or("");
+            let role: Option<String> = db
+                .query_row(
+                    "SELECT role FROM trusted_channels WHERE channel_id=? AND task_id=?",
+                    (channel, &i.task),
+                    |r| r.get(0),
+                )
+                .optional()?;
+            record["asked_by"] = json!(role
+                .filter(|r| r == "worker" || r == "coordinator")
+                .unwrap_or("unknown".into()));
+        }
+        let raw:Option<String>=db.query_row("SELECT payload_json FROM task_events WHERE task_id=? AND dedup_key=? AND event_type='progress' AND origin='runtime'",
                 (&i.task,format!("question_answered:{id}")),|r|r.get(0)).optional()?;
-            let session=raw.and_then(|s|serde_json::from_str::<Value>(&s).ok()).and_then(|v|v["session_id"].as_str().map(str::to_owned));
-            let mut session=session;
-            if session.is_none(){
-                let raw:Option<String>=db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=? AND type='NATIVE_QUESTION_ANSWERED' AND json_extract(payload_json,'$.question_id')=? ORDER BY id LIMIT 1",(&i.task,&id),|r|r.get(0)).optional()?;
-                session=raw.and_then(|s|serde_json::from_str::<Value>(&s).ok()).and_then(|v|v["session_id"].as_str().map(str::to_owned));
-            }
-            if session.is_none(){
-                for prefix in ["elicitation_answer","cortex_answer"]{
-                    let origin:Option<String>=db.query_row("SELECT origin FROM task_events WHERE task_id=? AND dedup_key=? AND event_type='user_message'",
+        let session = raw
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v["session_id"].as_str().map(str::to_owned));
+        let mut session = session;
+        if session.is_none() {
+            let raw:Option<String>=db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=? AND type='NATIVE_QUESTION_ANSWERED' AND json_extract(payload_json,'$.question_id')=? ORDER BY id LIMIT 1",(&i.task,&id),|r|r.get(0)).optional()?;
+            session = raw
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v["session_id"].as_str().map(str::to_owned));
+        }
+        if session.is_none() {
+            for prefix in ["elicitation_answer", "cortex_answer"] {
+                let origin:Option<String>=db.query_row("SELECT origin FROM task_events WHERE task_id=? AND dedup_key=? AND event_type='user_message'",
                         (&i.task,format!("{prefix}:{id}")),|r|r.get(0)).optional()?;
-                    if origin.is_some(){session=origin;break;}
+                if origin.is_some() {
+                    session = origin;
+                    break;
                 }
             }
-            if let Some(session)=session.filter(|s|!s.is_empty()){
-                record["session_id"]=json!(session);record["origin"]=json!(format!("acp:{session}"));
-                record["session_binding"]=json!("recorded");record["session_binding_reason"]=Value::Null;
-            }
-        }Ok(records)
-    })
+        }
+        if let Some(session) = session.filter(|s| !s.is_empty()) {
+            record["session_id"] = json!(session);
+            record["origin"] = json!(format!("acp:{session}"));
+            record["session_binding"] = json!("recorded");
+            record["session_binding_reason"] = Value::Null;
+        }
+    }
+    Ok(records)
 }
 fn provenance(store: &Store, i: &Identity, report: &str) -> CoreResult<(Value, Value)> {
     let message: Option<String> = store.read(|db| {
@@ -83,26 +130,31 @@ fn provenance(store: &Store, i: &Identity, report: &str) -> CoreResult<(Value, V
         .and_then(|s| s.rsplit_once(':').map(|(a, b)| (json!(a), json!(b))))
         .unwrap_or((Value::Null, Value::Null)))
 }
-fn page(mut meta: Value, bytes: &[u8], offset: usize, limit: usize, lossy: bool) -> Value {
+pub(super) fn encode_chunk(bytes: &[u8]) -> (String, &'static str) {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => (text.to_owned(), "utf-8"),
+        Err(_) => (
+            base64::engine::general_purpose::STANDARD.encode(bytes),
+            "base64",
+        ),
+    }
+}
+
+fn page(meta: Value, bytes: &[u8], offset: usize, limit: usize) -> Value {
     let start = offset.min(bytes.len());
     let end = offset.saturating_add(limit).min(bytes.len());
     let window = &bytes[start..end];
-    let (chunk, encoding) = if lossy {
-        (String::from_utf8_lossy(window).into_owned(), "utf-8")
-    } else {
-        match std::str::from_utf8(window) {
-            Ok(s) => (s.to_owned(), "utf-8"),
-            Err(_) => (
-                base64::engine::general_purpose::STANDARD.encode(window),
-                "base64",
-            ),
-        }
-    };
+    byte_page(meta, window, offset, bytes.len() as u64)
+}
+
+fn byte_page(mut meta: Value, bytes: &[u8], offset: usize, total_size: u64) -> Value {
+    let (chunk, encoding) = encode_chunk(bytes);
+    let end = offset.saturating_add(bytes.len());
     meta["chunk"] = json!(chunk);
     meta["encoding"] = json!(encoding);
-    meta["total_size"] = json!(bytes.len());
+    meta["total_size"] = json!(total_size);
     meta["offset"] = json!(offset);
-    meta["next_offset"] = if end < bytes.len() {
+    meta["next_offset"] = if (end as u64) < total_size {
         json!(end)
     } else {
         Value::Null
@@ -124,29 +176,85 @@ fn expired(
     meta["next_offset"] = Value::Null;
     Ok(reply(meta))
 }
-pub(super) fn execute(store: &Store, i: &Identity, channel: &str, name: &str, args: &Value, batched: bool) -> CoreResult<Value> {
+
+fn answer_index(store: &Store, i: &Identity, after: i64, limit: u64) -> CoreResult<Value> {
+    let limit = limit.min(INDEX_LIMIT) as usize;
+    store.read(|db| {
+        let mut stmt = db.prepare(&format!("SELECT rowid,id,substr(text,1,80) FROM pending_questions
+            WHERE {ANSWER_FILTER} AND rowid>?2 ORDER BY rowid LIMIT ?3"))?;
+        let rows = stmt.query_map((&i.task,after,limit as i64+1), |r| {
+            let id:String=r.get(1)?;
+            Ok((r.get::<_,i64>(0)?,json!({"question_id":id,"preview":r.get::<_,String>(2)?,
+                "question_source_ref":format!("{id}:question"),"source_ref":format!("{id}:answer")})))
+        })?.collect::<Result<Vec<_>,_>>()?;
+        Ok(reply(json!({"answered_questions":rows.iter().take(limit).map(|r| &r.1).collect::<Vec<_>>(),
+            "next_answered_after":(rows.len()>limit).then(||rows[limit-1].0)})))
+    })
+}
+
+fn constraint_index(store: &Store, i: &Identity, after: &str, limit: u64) -> CoreResult<Value> {
+    // IDs can collide across the event tables. Include their origin in the sort key.
+    let (id, steering) = if after == "0" {
+        (0, false)
+    } else {
+        let id = after
+            .strip_suffix(":constraint")
+            .ok_or(CoreError::Refused("invalid_source_ref"))?;
+        constraint_id(id)?
+    };
+    let limit = limit.min(INDEX_LIMIT) as usize;
+    store.read(|db| {
+        let mut stmt = db.prepare("SELECT id,steering,kind FROM (
+            SELECT id,0 AS steering,event_type AS kind FROM task_events
+            WHERE task_id=?1 AND id>=?2
+                AND event_type IN ('user_message','coordinator_clarification','coordinator_decision')
+            UNION ALL
+            SELECT id,1,'owner_steering' FROM runtime_events
+            WHERE task_id=?1 AND id>=?2 AND type='USER_STEERING'
+        ) WHERE (id,steering)>(?2,?3) ORDER BY id,steering LIMIT ?4")?;
+        let rows = stmt.query_map((&i.task,id,steering,limit as i64+1), |r| {
+            let id = r.get::<_, i64>(0)?;
+            let event_id = if r.get::<_, bool>(1)? {json!(format!("steering:{id}"))} else {json!(id)};
+            let prefix = event_id.as_str().map_or_else(||id.to_string(), str::to_owned);
+            Ok(json!({"source_ref":format!("{prefix}:constraint"),"event_id":event_id,
+                "event_type":r.get::<_,String>(2)?}))
+        })?.collect::<Result<Vec<_>,_>>()?;
+        Ok(reply(json!({"constraints":rows.iter().take(limit).collect::<Vec<_>>(),
+            "next_constraint_after":(rows.len()>limit).then(||&rows[limit-1]["source_ref"])})))
+    })
+}
+
+fn constraint_id(id: &str) -> CoreResult<(i64, bool)> {
+    let steering = id.strip_prefix("steering:");
+    let event_id = steering
+        .unwrap_or(id)
+        .parse::<i64>()
+        .map_err(|_| CoreError::Refused("invalid_source_ref"))?;
+    Ok((event_id, steering.is_some()))
+}
+
+pub(super) fn execute(
+    store: &Store,
+    i: &Identity,
+    channel: &str,
+    name: &str,
+    args: &Value,
+    batched: bool,
+) -> CoreResult<Value> {
     let decision = i.stage.as_deref() == Some(cortex_core::lifecycle::obstacles::DECISION_STAGE);
-    if decision && name == "list_sources" {
-        if let Some(after) = args["answered_after"].as_i64() {
-            // A separate keyset cursor: source revisions and question rows are independent.
-            let limit = args["limit"].as_u64().unwrap_or(8).min(8) as usize;
-            return store.read(|db| {
-                let mut stmt = db.prepare("SELECT rowid,id,substr(text,1,80) FROM pending_questions
-                    WHERE task_id=? AND rowid>? AND status='answered' AND answer_source IN ('text','elicitation')
-                    AND answer_text IS NOT NULL AND dedup_key NOT LIKE 'native_permission:%' ORDER BY rowid LIMIT ?")?;
-                let rows = stmt.query_map((&i.task,after,(limit+1) as i64), |r| {
-                    let id:String=r.get(1)?;
-                    Ok((r.get::<_,i64>(0)?,json!({"question_id":id,"preview":r.get::<_,String>(2)?,
-                        "question_source_ref":format!("{id}:question"),"source_ref":format!("{id}:answer")})))
-                })?.collect::<Result<Vec<_>,_>>()?;
-                Ok(reply(json!({"answered_questions":rows.iter().take(limit).map(|r| &r.1).collect::<Vec<_>>(),
-                    "next_answered_after":(rows.len()>limit).then(||rows[limit-1].0)})))
-            });
-        }
-    }
     if name == "list_sources" {
+        let limit = args["limit"].as_u64().unwrap_or(50);
+        if let Some(after) = args.get("answered_after") {
+            let after = after
+                .as_i64()
+                .ok_or(CoreError::Refused("invalid_arguments"))?;
+            return answer_index(store, i, after, limit);
+        }
+        if let Some(after) = args["constraint_after"].as_str() {
+            return constraint_index(store, i, after, limit);
+        }
         let after = args["after"].as_i64().unwrap_or(0);
-        let limit = args["limit"].as_u64().unwrap_or(50) as usize;
+        let limit = limit as usize;
         let rows=store.read(|db|Ok(db.prepare("SELECT sr.revision,sr.report_id,sr.message_id,e.updated_at FROM source_revisions sr JOIN editions e ON e.report_id=sr.report_id WHERE sr.task_id=? AND sr.revision>? ORDER BY sr.revision LIMIT ?")?
             .query_map(rusqlite::params![i.task,after,(limit+1) as i64],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect::<Result<Vec<_>,_>>()?))?;
         let mut entries = Vec::new();
@@ -162,22 +270,22 @@ pub(super) fn execute(store: &Store, i: &Identity, channel: &str, name: &str, ar
                     "availability":r.get::<_,String>(5)?,"reason":r.get::<_,Option<String>>(6)?,"trust_label":r.get::<_,String>(7)?,"sha256":r.get::<_,Option<String>>(8)?,"size_bytes":r.get::<_,Option<i64>>(9)?,"created_at":r.get::<_,String>(10)?})))?.collect::<Result<Vec<_>,_>>()?))?;
             entries.extend(blocks);
         }
-        let answered = questions(store, i)?;
-        let total = answered.len();
-        let mut answers = answered.into_iter().take(200).collect::<Vec<_>>();
-        for q in &mut answers {
-            for field in ["question_text", "answer_text"] {
-                let text = q[field].as_str().unwrap().to_owned();
-                q[format!("{field}_truncated")] = json!(text.chars().count() > 1000);
-                q[field] = json!(text.chars().take(1000).collect::<String>());
-            }
-        }
-        return Ok(reply(crate::native_commands::defer_json(
-            store,
-            i,
-            json!({"entries":entries,"next_cursor":if rows.len()>limit{rows[limit-1].0}else{after},
-            "answered_questions":answers,"answered_questions_total":total,"answered_questions_complete":total<=200}),
-        )?));
+        let (answers, total) = store.read(|db| {
+            let answers = questions(db, i, None, SOURCE_ANSWER_PREVIEW_LIMIT)?;
+            let total: i64 = db.query_row(
+                &format!("SELECT count(*) FROM pending_questions WHERE {ANSWER_FILTER}"),
+                [&i.task],
+                |r| r.get(0),
+            )?;
+            Ok((answers, total))
+        })?;
+        let result = json!({"entries":entries,"next_cursor":if rows.len()>limit{rows[limit-1].0}else{after},
+            "answered_questions":answers,"answered_questions_total":total,"answered_questions_complete":total<=answers.len() as i64});
+        return Ok(reply(if batched {
+            result
+        } else {
+            crate::native_commands::defer_json(store, i, result)?
+        }));
     }
     let reference = args["source_ref"]
         .as_str()
@@ -186,18 +294,17 @@ pub(super) fn execute(store: &Store, i: &Identity, channel: &str, name: &str, ar
     let limit = args["limit"].as_u64().unwrap_or(65536) as usize;
     if decision {
         if let Some((id, field @ ("answer" | "question"))) = reference.rsplit_once(':') {
+            let question_text = cortex_core::lifecycle::waits::question_text_sql();
             return store.write(|db| {
-                let text:String = db.query_row("SELECT CASE ? WHEN 'answer' THEN answer_text ELSE text END
-                    FROM pending_questions WHERE task_id=? AND id=? AND status='answered'
-                    AND answer_source IN ('text','elicitation') AND answer_text IS NOT NULL
-                    AND dedup_key NOT LIKE 'native_permission:%'", (field,&i.task,id), |r|r.get(0))
+                let text:String = db.query_row(&format!("SELECT CASE ?3 WHEN 'answer' THEN answer_text ELSE {question_text} END
+                    FROM pending_questions WHERE {ANSWER_FILTER} AND id=?2"), (&i.task,id,field), |r|r.get(0))
                     .optional()?.ok_or(CoreError::Refused("unknown_source_ref"))?;
                 let digest = hash(text.as_bytes());
                 let meta = json!({"source_ref":reference,"question_id":id,"kind":field,"availability":"stored",
                     "sha256":digest,"trust_label":if field=="answer" {"user_direct"} else {"runtime_recorded"}});
                 // Keep individual responses small and preserve split UTF-8 bytes losslessly.
                 let limit = limit.min(2048);
-                let result = page(meta,text.as_bytes(),offset,limit,false);
+                let result = page(meta,text.as_bytes(),offset,limit);
                 if !batched && offset <= text.len() {
                     cortex_core::recovery_context::decision_source_page_tx(db,&i.task,channel,reference,&digest,
                         offset,offset.saturating_add(limit).min(text.len()))?;
@@ -206,25 +313,43 @@ pub(super) fn execute(store: &Store, i: &Identity, channel: &str, name: &str, ar
             });
         }
     }
-    if reference.starts_with("pq_") && reference.ends_with(":answer") {
-        let mut q = questions(store, i)?
-            .into_iter()
-            .find(|q| q["source_ref"] == reference)
+    if let Some((id, field @ ("answer" | "question"))) = reference.rsplit_once(':') {
+        let mut q = store
+            .read(|db| questions(db, i, Some(id), 1))?
+            .pop()
             .ok_or(CoreError::Refused("unknown_source_ref"))?;
-        let bytes = q["answer_text"].as_str().unwrap().as_bytes().to_vec();
+        let Value::Object(ref mut metadata) = q else {
+            unreachable!("question record is an object")
+        };
+        let answer = metadata.remove("answer_text").unwrap();
+        let question = metadata.remove("question_text").unwrap();
+        metadata.remove("answer_text_truncated");
+        metadata.remove("question_text_truncated");
+        metadata.remove("options");
+        let bytes = if field == "answer" {
+            &answer
+        } else {
+            &question
+        }
+        .as_str()
+        .unwrap()
+        .as_bytes();
+        q["source_ref"] = json!(reference);
+        if field == "question" {
+            q["kind"] = json!("question");
+            q["trust_label"] = json!("runtime_recorded");
+        }
         q["block_index"] = Value::Null;
         q["availability"] = json!("stored");
         q["reason"] = Value::Null;
-        q["sha256"] = json!(hash(&bytes));
-        return Ok(reply(page(q, &bytes, offset, limit, true)));
+        q["sha256"] = json!(hash(bytes));
+        return Ok(reply(page(q, bytes, offset, limit)));
     }
     // A constraint omitted from a recovery capsule stays readable in full.
     if let Some(id) = reference.strip_suffix(":constraint") {
         // Capsule IDs namespace runtime steering events separately from task events.
-        let steering = id.strip_prefix("steering:");
-        let event_id = steering.unwrap_or(id).parse::<i64>()
-            .map_err(|_| CoreError::Refused("invalid_source_ref"))?;
-        let query = if steering.is_some() {
+        let (event_id, steering) = constraint_id(id)?;
+        let query = if steering {
             "SELECT 'owner_steering',json_object('text',json_extract(payload_json,'$.text')),
                     created_at,'owner' FROM runtime_events
              WHERE task_id=? AND id=? AND type='USER_STEERING'"
@@ -234,8 +359,10 @@ pub(super) fn execute(store: &Store, i: &Identity, channel: &str, name: &str, ar
              AND event_type IN ('user_message','coordinator_clarification','coordinator_decision')"
         };
         let row: Option<(String, String, String, String)> = store.read(|db| {
-            Ok(db.query_row(query, (&i.task, event_id),
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            Ok(db
+                .query_row(query, (&i.task, event_id), |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
                 .optional()?)
         })?;
         let (kind, payload, created, origin) =
@@ -246,10 +373,10 @@ pub(super) fn execute(store: &Store, i: &Identity, channel: &str, name: &str, ar
             None => payload.to_string().into_bytes(),
         };
         let meta = json!({"source_ref":reference,"block_index":null,"kind":"constraint","event_type":kind,
-            "event_id":if steering.is_some(){json!(id)}else{json!(event_id)},"origin":origin,"created_at":created,
+            "event_id":if steering{json!(id)}else{json!(event_id)},"origin":origin,"created_at":created,
             "trust_label":if matches!(kind.as_str(),"user_message" | "owner_steering"){"user_direct"}else{"runtime_recorded"},
             "availability":"stored","reason":null,"sha256":hash(&bytes)});
-        return Ok(reply(page(meta, &bytes, offset, limit, false)));
+        return Ok(reply(page(meta, &bytes, offset, limit)));
     }
     let (report, index) = reference
         .rsplit_once(':')
@@ -277,12 +404,9 @@ pub(super) fn execute(store: &Store, i: &Identity, channel: &str, name: &str, ar
         file.seek(SeekFrom::Start(offset as u64))?;
         let mut bytes = Vec::new();
         file.take(limit as u64).read_to_end(&mut bytes)?;
-        let next = offset.saturating_add(bytes.len());
-        return Ok(reply(
-            json!({"source_ref":reference,"block_index":-1,"origin":origin,"event_id":event,"kind":"text","trust_label":"user_direct","availability":"stored","reason":null,"sha256":expected,
-            "chunk":String::from_utf8_lossy(&bytes),"encoding":"utf-8","total_size":count,"offset":offset,
-            "next_offset":if (next as u64)<count{json!(next)}else{Value::Null}}),
-        ));
+        let meta = json!({"source_ref":reference,"block_index":-1,"origin":origin,"event_id":event,
+            "kind":"text","trust_label":"user_direct","availability":"stored","reason":null,"sha256":expected});
+        return Ok(reply(byte_page(meta, &bytes, offset, count)));
     }
     let (mut meta,body)=store.read(|db|Ok(db.query_row("SELECT kind,mime,name,uri,sha256,size_bytes,availability,reason,trust_label,body_ref FROM source_blocks WHERE task_id=? AND report_id=? AND block_index=?",
         rusqlite::params![i.task,report,index],|r|Ok((json!({"source_ref":reference,"block_index":index,"origin":origin,"event_id":event,"kind":r.get::<_,String>(0)?,
@@ -347,5 +471,42 @@ pub(super) fn execute(store: &Store, i: &Identity, channel: &str, name: &str, ar
         result["content"].as_array_mut().unwrap().push(json!({"type":"image","mimeType":meta["mime"],"data":base64::engine::general_purpose::STANDARD.encode(bytes)}));
         return Ok(result);
     }
-    Ok(reply(page(meta, &bytes, offset, limit, false)))
+    Ok(reply(page(meta, &bytes, offset, limit)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_utf8_split_preserves_source_digest() {
+        let body = "Русский текст 🧪🙂\n".as_bytes();
+        let digest = hash(body);
+        for limit in 1..=body.len() {
+            let mut offset = 0;
+            let mut recovered = Vec::new();
+            loop {
+                let result = page(json!({"sha256":digest}), body, offset, limit);
+                let chunk = result["chunk"].as_str().unwrap();
+                match result["encoding"].as_str().unwrap() {
+                    "utf-8" => recovered.extend_from_slice(chunk.as_bytes()),
+                    "base64" => recovered.extend(
+                        base64::engine::general_purpose::STANDARD
+                            .decode(chunk)
+                            .unwrap(),
+                    ),
+                    encoding => panic!("unexpected source encoding {encoding}"),
+                }
+                assert_eq!(result["offset"], offset);
+                assert_eq!(result["total_size"], body.len());
+                if let Some(next) = result["next_offset"].as_u64() {
+                    assert_eq!(next as usize, recovered.len());
+                    offset = next as usize;
+                } else {
+                    break;
+                }
+            }
+            assert_eq!(hash(&recovered), digest);
+        }
+    }
 }

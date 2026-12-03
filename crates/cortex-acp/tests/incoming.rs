@@ -899,14 +899,26 @@ async fn completed_session_refuses_rebinding() {
 /// across actual coordinator and worker prompts sent to the outgoing ACP peer.
 async fn incoming_orchestration_language() {
     for (client, language, goal) in [
-        ("scripted-client", "en", "Сохрани точную цитату Альфа в отчёте."),
-        ("paseo", "ru", "Keep the source quotation Точная цитата Альфа."),
+        (
+            "scripted-client",
+            "en",
+            "Сохрани точную цитату Альфа в отчёте.",
+        ),
+        (
+            "paseo",
+            "ru",
+            "Keep the source quotation Точная цитата Альфа.",
+        ),
     ] {
         let f = Fixture::new("orchestration-language");
         // Keep the fixture's prompt trace out of the real review packet.
         std::fs::write(f.0.join(".git/info/exclude"), "/prompt-log.jsonl\n").unwrap();
         std::fs::write(f.0.join("record-prompts"), "").unwrap();
-        std::fs::write(f.0.join("scenario.txt"), format!("incoming-language-{language}")).unwrap();
+        std::fs::write(
+            f.0.join("scenario.txt"),
+            format!("incoming-language-{language}"),
+        )
+        .unwrap();
         let mut c = Client::new();
         let sid = c.open_as(&f.0, client).await;
         c.send(
@@ -923,7 +935,10 @@ async fn incoming_orchestration_language() {
             .find(|option| option["id"] == "language")
             .unwrap();
         assert_eq!(option["currentValue"], language);
-        assert_eq!(option["category"], if client == "paseo" { "mode" } else { "other" });
+        assert_eq!(
+            option["category"],
+            if client == "paseo" { "mode" } else { "other" }
+        );
         if client == "paseo" {
             assert_eq!(option["name"], "Coordinator language");
         }
@@ -958,27 +973,44 @@ async fn incoming_orchestration_language() {
         let directive = format!("Owner-selected response language: {language}.");
         for line in log.lines() {
             let row: Value = serde_json::from_str(line).unwrap();
-            let texts = row["prompt"].as_array().unwrap().iter()
+            let texts = row["prompt"]
+                .as_array()
+                .unwrap()
+                .iter()
                 .filter_map(|block| block["text"].as_str())
-                .collect::<Vec<_>>().join("\n");
+                .collect::<Vec<_>>()
+                .join("\n");
             match row["mode"].as_str() {
                 Some("desktop-coordinator") => {
                     coordinators += 1;
-                    assert!(texts.contains(&directive), "{client}: coordinator directive missing");
+                    assert!(
+                        texts.contains(&directive),
+                        "{client}: coordinator directive missing"
+                    );
                     assert!(!texts.contains("Worker communication language: English."));
                 }
                 Some("desktop-worker") => {
                     workers += 1;
-                    assert!(texts.contains("Worker communication language: English."),
-                        "{client}: English worker directive missing");
-                    assert!(!texts.contains("Owner-selected response language:"),
-                        "{client}: owner language leaked into the worker prompt");
-                    assert!(texts.contains("Альфа"), "{client}: owner quotation lost from data");
+                    assert!(
+                        texts.contains("Worker communication language: English."),
+                        "{client}: English worker directive missing"
+                    );
+                    assert!(
+                        !texts.contains("Owner-selected response language:"),
+                        "{client}: owner language leaked into the worker prompt"
+                    );
+                    assert!(
+                        texts.contains("Альфа"),
+                        "{client}: owner quotation lost from data"
+                    );
                 }
                 _ => panic!("{client}: unexpected recorded peer mode {}", row["mode"]),
             }
         }
-        assert!(coordinators >= 2, "{client}: planning and final reconciliation must both be observed");
+        assert!(
+            coordinators >= 2,
+            "{client}: planning and final reconciliation must both be observed"
+        );
         assert!(workers >= 1, "{client}: no real worker prompt was observed");
 
         let store = cortex_core::Store::open(f.key(), cortex_core::OpenMode::LiveReadOnly).unwrap();
@@ -1065,13 +1097,19 @@ async fn language_journey(correction: &str) {
         .any(|f| f["params"]["update"]["sessionUpdate"] == "agent_message_chunk"));
     let live = tool_activity(&c.updates[..], &sid);
     let prose = |updates: &[Value]| -> String {
-        updates.iter().filter(|f| f["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
-            .filter_map(|f| f["params"]["update"]["content"]["text"].as_str()).collect()
+        updates
+            .iter()
+            .filter(|f| f["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+            .filter_map(|f| f["params"]["update"]["content"]["text"].as_str())
+            .collect()
     };
     let live_prose = prose(&c.updates);
     let match_visible_language = |text: &str| {
         assert!(!text.contains("Часть сообщения скрыта"), "{text}");
-        assert!(text.contains("Проверка завершена, и отчёт готов. `report.json`"), "{text}");
+        assert!(
+            text.contains("Проверка завершена, и отчёт готов. `report.json`"),
+            "{text}"
+        );
         if correction.is_empty() {
             assert!(!text.contains("The import was"), "{text}");
             assert!(!text.contains("checks finished"), "{text}");
@@ -1084,7 +1122,11 @@ async fn language_journey(correction: &str) {
         assert!(!text.contains("Part of the message was withheld"), "{text}");
         // The withheld English prose reaches the feed as the coordinator's Russian
         // restatement; the runtime's correction prompt itself is never shown.
-        assert_eq!(text.contains("Импорт запланирован после завершения проверок, и панель готова."), correction.is_empty(), "{text}");
+        assert_eq!(
+            text.contains("Импорт запланирован после завершения проверок, и панель готова."),
+            correction.is_empty(),
+            "{text}"
+        );
         assert!(!text.contains("chat-language correction"), "{text}");
         assert!(!text.contains("Withheld text"), "{text}");
     };
@@ -1092,26 +1134,56 @@ async fn language_journey(correction: &str) {
     // One correction prompt per affected coordinator turn, in the same engine session,
     // carrying the exact withheld prose.
     let corrections = std::fs::read_to_string(f.0.join(".git/language-correction")).unwrap();
-    assert!(corrections.contains("Owner-selected response language: ru."), "{corrections}");
+    assert!(
+        corrections.contains("Owner-selected response language: ru."),
+        "{corrections}"
+    );
     assert!(corrections.contains("\n\nWithheld text:\nThe import was scheduled after the checks finished and the dashboard is ready.\n"),
         "{corrections}");
-    assert!(!corrections.contains("Проверка завершена, и отчёт готов"), "{corrections}");
-    let requested = f.query("SELECT count(*) FROM runtime_events WHERE type='NATIVE_CHAT_LANGUAGE_CORRECTION'");
+    assert!(
+        !corrections.contains("Проверка завершена, и отчёт готов"),
+        "{corrections}"
+    );
+    let requested =
+        f.query("SELECT count(*) FROM runtime_events WHERE type='NATIVE_CHAT_LANGUAGE_CORRECTION'");
     assert!(requested >= 1);
     assert_eq!(corrections.matches("\n---\n").count() as i64, requested);
-    assert_eq!(f.query("SELECT count(*) FROM host_transcript WHERE kind='agent_message'
-        AND text LIKE '%Импорт запланирован после завершения проверок%'") > 0, correction.is_empty());
+    assert_eq!(
+        f.query(
+            "SELECT count(*) FROM host_transcript WHERE kind='agent_message'
+        AND text LIKE '%Импорт запланирован после завершения проверок%'"
+        ) > 0,
+        correction.is_empty()
+    );
     if !correction.is_empty() {
-        let reason = if correction == "echo" { "end_turn" } else { correction };
-        assert_eq!(f.query(&format!("SELECT count(*) FROM usage_records WHERE failed=1 AND stop_reason='{reason}'")), requested);
+        let reason = if correction == "echo" {
+            "end_turn"
+        } else {
+            correction
+        };
+        assert_eq!(
+            f.query(&format!(
+                "SELECT count(*) FROM usage_records WHERE failed=1 AND stop_reason='{reason}'"
+            )),
+            requested
+        );
         assert_eq!(f.query("SELECT count(*) FROM runtime_events e JOIN usage_records u
             ON u.id=json_extract(e.payload_json,'$.usage_id') WHERE e.type='NATIVE_TURN_SETTLED' AND u.failed=1"), 0);
     }
-    assert_eq!(f.query("SELECT count(*) FROM host_transcript WHERE text LIKE '%chat-language correction%'"), 0);
+    assert_eq!(
+        f.query(
+            "SELECT count(*) FROM host_transcript WHERE text LIKE '%chat-language correction%'"
+        ),
+        0
+    );
     assert_eq!(f.query("SELECT count(*) FROM host_transcript WHERE kind='agent_message'
         AND (text LIKE '%Part of the message was withheld%' OR text LIKE '%Часть сообщения скрыта%')"), 0);
-    assert!(f.query("SELECT count(*) FROM host_transcript WHERE kind='agent_message'
-        AND text LIKE '%The fixture passed its check and recorded the result%'") > 0);
+    assert!(
+        f.query(
+            "SELECT count(*) FROM host_transcript WHERE kind='agent_message'
+        AND text LIKE '%The fixture passed its check and recorded the result%'"
+        ) > 0
+    );
     assert_eq!(f.query("SELECT count(*) FROM host_transcript WHERE kind='agent_message'
         AND (text LIKE '%Проверка завер' OR text LIKE '%полученные данные%' OR text LIKE '%опубликованном отчёте%')"), 0);
     c.send(
@@ -1244,7 +1316,10 @@ fn tool_activity(frames: &[Value], sid: &str) -> Vec<Value> {
         let seen = calls.entry(id).or_default();
         if kind == "tool_call" {
             assert!(seen.is_empty(), "a card is created once, first: {update}");
-            assert_eq!(keys, ["rawInput", "sessionUpdate", "status", "title", "toolCallId"]);
+            assert_eq!(
+                keys,
+                ["rawInput", "sessionUpdate", "status", "title", "toolCallId"]
+            );
             // The owner sees each call's arguments; secret-named values stay masked.
             assert_eq!(update["rawInput"]["path"], "fixture.txt", "{update}");
             let title = update["title"].as_str().unwrap();
@@ -1337,7 +1412,11 @@ async fn task_commands(language: &str) {
     c.send(4, "session/prompt", prompt(&kill)).await;
     assert_eq!(c.response(4).await["result"]["stopReason"], "end_turn");
     let reply = command_reply(&c, &sid, 4);
-    let refusal = if ru { "Остановка команды отклонена: " } else { "Command stop refused: " };
+    let refusal = if ru {
+        "Остановка команды отклонена: "
+    } else {
+        "Command stop refused: "
+    };
     assert_eq!(reply, format!("{refusal}native_command_not_live."));
     for (id, text, message) in [
         (
@@ -1395,21 +1474,62 @@ async fn task_commands(language: &str) {
     let status = command_reply(&c, &sid, 13);
     if ru {
         assert!(status.starts_with("Настройки Cortex:"), "{status}");
-        assert!(status.contains("- language: Русский Язык ответов координатора"), "{status}");
+        assert!(
+            status.contains("- language: Русский Язык ответов координатора"),
+            "{status}"
+        );
         assert!(status.contains("- access_mode: "), "{status}");
         for english in ["Language for the coordinator", "Workers ", " mode "] {
             assert!(!status.contains(english), "{english}: {status}");
         }
     } else {
-        assert!(status.starts_with("Cortex configuration status:"), "{status}");
+        assert!(
+            status.starts_with("Cortex configuration status:"),
+            "{status}"
+        );
         assert!(status.contains("- language: English Language for the coordinator's user-facing replies and Cortex status text. Automatic detects the initial task message. Workers communicate in English."), "{status}");
-        assert!(status.contains("- access_mode: ") && status.contains(" mode Workers "), "{status}");
+        assert!(
+            status.contains("- access_mode: ") && status.contains(" mode Workers "),
+            "{status}"
+        );
     }
     for (id, text, reply) in [
-        (8, "/cortex-answer 1 yes", if ru { "Сейчас нет открытых вопросов для ответа." } else { "There is no open question to answer right now." }),
-        (11, "/cortex-language xx", if ru { "Использование: /cortex-language auto|en|ru" } else { "Usage: /cortex-language auto|en|ru" }),
-        (12, "/cortex-new-task", if ru { "Использование: /cortex-new-task <task text>" } else { "Usage: /cortex-new-task <task text>" }),
-        (9, "/cortex-finish", if ru { "Задача закрыта по вашему запросу. Активная работа отменена. Незавершённые ревью, проверка и подготовка итогов не считаются успешно пройденными." } else { "Closed this task at your request. Active work was cancelled; unfinished review, verification, and synthesis are not certified as passed." }),
+        (
+            8,
+            "/cortex-answer 1 yes",
+            if ru {
+                "Сейчас нет открытых вопросов для ответа."
+            } else {
+                "There is no open question to answer right now."
+            },
+        ),
+        (
+            11,
+            "/cortex-language xx",
+            if ru {
+                "Использование: /cortex-language auto|en|ru"
+            } else {
+                "Usage: /cortex-language auto|en|ru"
+            },
+        ),
+        (
+            12,
+            "/cortex-new-task",
+            if ru {
+                "Использование: /cortex-new-task <task text>"
+            } else {
+                "Usage: /cortex-new-task <task text>"
+            },
+        ),
+        (
+            9,
+            "/cortex-finish",
+            if ru {
+                "Задача закрыта по вашему запросу. Активная работа отменена. Незавершённые ревью, проверка и подготовка итогов не считаются успешно пройденными."
+            } else {
+                "Closed this task at your request. Active work was cancelled; unfinished review, verification, and synthesis are not certified as passed."
+            },
+        ),
     ] {
         c.send(id, "session/prompt", prompt(text)).await;
         assert_eq!(c.response(id).await["result"]["stopReason"], "end_turn");
@@ -1444,9 +1564,15 @@ async fn task_commands(language: &str) {
     let reply = command_reply(&c, &sid, 3);
     // The coordinator's streamed text, then the separate task's identity.
     let (prefix, suffix) = if ru {
-        ("Создана отдельная задача (t_", "); активная задача не изменилась.")
+        (
+            "Создана отдельная задача (t_",
+            "); активная задача не изменилась.",
+        )
     } else {
-        ("Started a new, separate task (t_", "); the active task is unaffected.")
+        (
+            "Started a new, separate task (t_",
+            "); the active task is unaffected.",
+        )
     };
     assert!(reply.contains(prefix) && reply.ends_with(suffix), "{reply}");
     assert_eq!(
@@ -1739,7 +1865,10 @@ async fn permission() {
             .await;
         loop {
             let frame = c.recv().await;
-            assert_ne!(frame["params"]["update"]["content"]["text"], reply, "{frame}");
+            assert_ne!(
+                frame["params"]["update"]["content"]["text"], reply,
+                "{frame}"
+            );
             if frame["id"] == 3 {
                 assert_eq!(frame["result"]["stopReason"], "cancelled", "{frame}");
                 break;
@@ -1934,15 +2063,23 @@ async fn skill_proposals() {
                 let frame = c.recv().await;
                 if frame["method"] == "session/request_permission" {
                     assert_eq!(frame["params"]["_meta"]["cortexQuestion"], true);
-                    let question = frame["params"]["toolCall"]["rawInput"]["questionId"].as_str().unwrap();
-                    let store = cortex_core::Store::open(f.key(), cortex_core::OpenMode::LiveReadOnly).unwrap();
-                    let matching: i64 = store.read(|db| Ok(db.query_row(
+                    let question = frame["params"]["toolCall"]["rawInput"]["questionId"]
+                        .as_str()
+                        .unwrap();
+                    let store =
+                        cortex_core::Store::open(f.key(), cortex_core::OpenMode::LiveReadOnly)
+                            .unwrap();
+                    let matching: i64 = store
+                        .read(|db| {
+                            Ok(db.query_row(
                         "SELECT COUNT(*) FROM runtime_events WHERE type='AUTOMATIC_CONTINUATION'
                          AND json_extract(payload_json,'$.owner_question')=?
                          AND json_extract(payload_json,'$.initial_planning')=1
                          AND json_extract(payload_json,'$.settled_turns')=2",
                         [question], |row| row.get(0),
-                    )?)).unwrap();
+                    )?)
+                        })
+                        .unwrap();
                     assert_eq!(matching, 1, "unexpected permission card while cancelling");
                 }
                 if frame["id"] == 3 {
@@ -2914,9 +3051,7 @@ async fn legacy_project_open() {
         assert_eq!(f.query("SELECT count(*) FROM runtime_events WHERE task_id='held' AND type='CHECK_EXECUTION_STARTED'"), 1);
         assert_eq!(f.query("SELECT count(*) FROM workspace_projects"), 1);
         assert_eq!(
-            f.query(
-                "SELECT count(*) FROM workspace_tasks WHERE project_id='wp_historical'"
-            ),
+            f.query("SELECT count(*) FROM workspace_tasks WHERE project_id='wp_historical'"),
             1
         );
         c.close().await;
@@ -3009,15 +3144,17 @@ fn main() {
         });
         std::process::exit(0);
     }
-    if arg.is_empty() || matches!(
-        arg.as_str(),
-        "python-era"
-            | "python-era-controls"
-            | "python-era-store-11"
-            | "python-era-store-12"
-            | "python-era-acp-11"
-            | "python-era-acp-12"
-    ) {
+    if arg.is_empty()
+        || matches!(
+            arg.as_str(),
+            "python-era"
+                | "python-era-controls"
+                | "python-era-store-11"
+                | "python-era-store-12"
+                | "python-era-acp-11"
+                | "python-era-acp-12"
+        )
+    {
         rt.block_on(python_era::run(&arg));
         if !arg.is_empty() {
             return;
@@ -3029,17 +3166,22 @@ fn main() {
             conflicting_project_registration_is_refused().await;
             legacy_project_open().await;
         });
-        println!("incoming ACP: storage diagnostics, legacy task recovery and format-11 opens passed");
+        println!(
+            "incoming ACP: storage diagnostics, legacy task recovery and format-11 opens passed"
+        );
         if arg == "legacy-open" {
             return;
         }
     }
     if arg == "orchestration-language" {
-        assert!(!namespace_host::assert_unavailable_view(),
-            "incoming language regression needs the executable plan-admission namespace");
+        assert!(
+            !namespace_host::assert_unavailable_view(),
+            "incoming language regression needs the executable plan-admission namespace"
+        );
         rt.block_on(async {
             tokio::time::timeout(Duration::from_secs(55), incoming_orchestration_language())
-                .await.expect("incoming language regression exceeded its deadline");
+                .await
+                .expect("incoming language regression exceeded its deadline");
         });
         return;
     }
@@ -3116,7 +3258,7 @@ fn main() {
         journey().await;
         cancel().await;
         task_commands("en").await;
-            task_commands("ru").await;
+        task_commands("ru").await;
         permission().await;
         stale_permission_and_eof().await;
         skill_proposals().await;

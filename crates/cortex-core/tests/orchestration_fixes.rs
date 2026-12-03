@@ -191,7 +191,12 @@ fn review_and_fix_nodes_are_routed_with_stored_fields_not_defaults() {
             [],
         )?;
         let packet = cortex_core::lifecycle::reconciliation::review_packet_tx(
-            db, "t", "_review_2", None, None, &Default::default(),
+            db,
+            "t",
+            "_review_2",
+            None,
+            None,
+            &Default::default(),
         )?;
         let decisions = packet["competency_decisions"].as_array().unwrap();
         assert_eq!(decisions.len(), 1);
@@ -200,7 +205,8 @@ fn review_and_fix_nodes_are_routed_with_stored_fields_not_defaults() {
         assert_eq!(decisions[0]["competencies"], json!(["backend"]));
         assert_eq!(decisions[0]["source"], "runtime_review_repair");
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 #[test]
@@ -235,7 +241,7 @@ fn an_approval_or_explicit_failure_citing_a_failed_check_still_fails_the_review(
     for result in [
         json!({"report_ref":"review","summary":"ok","verdict":"APPROVE","checks":[{"name":"tests","outcome":"failed","tool_call_ref":"x"}]}),
         json!({"report_ref":"review","summary":"broken","verdict":"REQUEST_CHANGES","assignment_outcome":"failed","checks":[],
-            "blocker":{"kind":"tool_unavailable","detail":"The project's test runner is not installed on this host."}}),
+            "blocker":{"kind":"tool_unavailable","capability":"project test runner","detail":"The project's test runner is not installed on this host."}}),
     ] {
         let (_p, s, mut e, _o) = executed();
         submit_review(&s, &mut e, result).unwrap();
@@ -420,7 +426,7 @@ fn a_stopped_workers_open_question_is_closed_visibly_and_none_survives_the_retur
         db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,attempt_id,owner_epoch,issued_at)
             VALUES ('cb','fixture','t','thread','worker','xb',1,'now')", [])?;
         cortex_core::lifecycle::waits::request_tx_bound(db, "t", "cb", "q", &[cortex_core::lifecycle::waits::QuestionForm {
-            question: "Which way?".into(), options: vec!["A".into(), "B".into()] }])?;
+            question: "Which way?".into(), description: None, options: vec!["A".into(), "B".into()] }])?;
         Ok(())
     })
     .unwrap();
@@ -529,7 +535,7 @@ fn reconciling(
 #[test]
 fn runtime_synthesis_quotes_execution_summaries_lists_changed_files_and_records_its_event() {
     let (_p, s, current) = reconciling(
-        "Fixed   the *parser*\n`bug`",
+        "Fixed   the *parser*\n`bug`. Live inputs were unavailable.",
         &[("src/a.rs", "9"), ("README.md", "2"), ("src/new.rs", "3")],
     );
     let text = s
@@ -545,11 +551,9 @@ fn runtime_synthesis_quotes_execution_summaries_lists_changed_files_and_records_
         .unwrap();
     // Review prose is not quoted; whitespace is flattened and Markdown escaped.
     assert!(
-        text.starts_with("The work is done.\n\nWork summaries"),
-        "{text}"
-    );
-    assert!(
-        text.contains("- Fixed the \\*parser\\* \\`bug\\`"),
+        text.starts_with(
+            "- Fixed the \\*parser\\* \\`bug\\`. Live inputs were unavailable.\n\nChanged files:\n"
+        ),
         "{text}"
     );
     assert!(!text.contains("\nok\n"));
@@ -602,8 +606,10 @@ fn runtime_synthesis_uses_effective_language() {
         (Some("auto"), "Fix the check", false),
         (None, "Исправить проверку", true),
     ] {
-        let (_p, s, current) =
-            reconciling("Exact worker wording", &[("src/a.rs", "9"), ("README.md", "2")]);
+        let (_p, s, current) = reconciling(
+            "Exact worker wording",
+            &[("src/a.rs", "9"), ("README.md", "2")],
+        );
         s.write(|db| {
             lifecycle::event_tx(db, "t", "NATIVE_START_ADMITTED", json!({"goal":goal}))?;
             if let Some(language) = setting {
@@ -631,9 +637,9 @@ fn runtime_synthesis_uses_effective_language() {
         assert_eq!(
             body,
             if expected {
-                "Работа выполнена.\n\nСводки работы (как их передали исполнители):\n- Exact worker wording\n\nИзменённые файлы:\n- `src/a.rs`"
+                "- Exact worker wording\n\nИзменённые файлы:\n- `src/a.rs`"
             } else {
-                "The work is done.\n\nWork summaries (as submitted by the workers):\n- Exact worker wording\n\nChanged files:\n- `src/a.rs`"
+                "- Exact worker wording\n\nChanged files:\n- `src/a.rs`"
             },
             "{setting:?}: {goal}",
         );
@@ -662,7 +668,7 @@ fn runtime_synthesis_labels_follow_the_chat_language() {
         .unwrap()
         .unwrap();
     assert!(
-        text.starts_with("Работа выполнена.") && text.contains("Изменённые файлы:"),
+        text.starts_with("- Готово\n\nИзменённые файлы:\n"),
         "{text}"
     );
 }
@@ -1043,11 +1049,23 @@ fn attributed_review_with(
 }
 #[test]
 fn review_packet_retains_only_still_outstanding_verification_commands() {
-    let (_, _, _, _, packet) = attributed_review_with(generated(), &[
-        ("VERIFICATION_FAILED", json!({"unresolved_commands":[["make","test"],["make","lint"]]})),
-        ("VERIFICATION_PASSED", json!({"checks":[{"argv":["make","lint"],"complete":true,"exit_code":0}]})),
-    ]);
-    assert_eq!(packet["outstanding_verification_commands"], json!([["make","test"]]));
+    let (_, _, _, _, packet) = attributed_review_with(
+        generated(),
+        &[
+            (
+                "VERIFICATION_FAILED",
+                json!({"unresolved_commands":[["make","test"],["make","lint"]]}),
+            ),
+            (
+                "VERIFICATION_PASSED",
+                json!({"checks":[{"argv":["make","lint"],"complete":true,"exit_code":0}]}),
+            ),
+        ],
+    );
+    assert_eq!(
+        packet["outstanding_verification_commands"],
+        json!([["make", "test"]])
+    );
 }
 
 fn generated() -> Value {
@@ -1152,6 +1170,24 @@ fn an_unrelated_change_never_rebinds_or_invalidates_a_task_file_review() {
             review_changed_checkout_tx(db, "t", &e).unwrap_err().code(),
             "verification_revision_unchanged"
         );
+        let receipt = json!({
+            "tool_call_ref":"fake-executor:1",
+            "source_evidence":{
+                "kind":"live_checkout",
+                "preflight_checkout_digest":"8".repeat(64),
+                "after_checkout_digest":"8".repeat(64),
+            },
+            "observation":{"complete":true,"exit_code":0},
+        });
+        lifecycle::request_tx(
+            db,
+            "t",
+            "native-verifier-output",
+            "check",
+            "native_command_output",
+            &receipt,
+            || Ok(receipt.clone()),
+        )?;
         retain_check_tx(
             db,
             "t",
@@ -1181,8 +1217,19 @@ fn an_unrelated_change_never_rebinds_or_invalidates_a_task_file_review() {
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(verified["checkout_digest"], "9".repeat(64));
-    assert_ne!(verified["revision_digest"], verified["checkout_digest"]);
+    assert_eq!(verified["observed_checkout_digest"], "9".repeat(64));
+    assert_ne!(
+        verified["revision_digest"],
+        verified["observed_checkout_digest"]
+    );
+    assert_eq!(verified["source_evidence"]["kind"], "live_checkout");
+    let source = &verified["checks"][0]["source_evidence"];
+    assert_eq!(
+        source["preflight_checkout_digest"],
+        source["after_checkout_digest"]
+    );
+    assert!(source.get("source_digest").is_none());
+    assert!(verified["source_evidence"].get("source_digest").is_none());
 }
 
 /// A change to a file the task wrote still re-binds a running review and
@@ -1237,11 +1284,8 @@ fn a_task_file_binding_without_the_files_states_is_unavailable() {
     assert_eq!(bindings(&s).len(), 1);
 }
 
-/// Owner store 2026-11-21: one writer turn with an unknown outcome made all 197
-/// changed files of a dirty checkout required (92 of them other actors' work), and
-/// reviews were refused `review_file_coverage_required` again and again. An
-/// incomplete record keeps the required set to the task's own recorded changes,
-/// binds only those files, and is disclosed as an unverified limit.
+/// Incomplete attribution preserves the known coverage requirements and uses a
+/// checkout fingerprint to protect changes whose exact paths are unknown.
 #[test]
 fn incomplete_command_attribution_still_requires_only_the_tasks_own_changes() {
     for (record, reason) in [
@@ -1266,14 +1310,17 @@ fn incomplete_command_attribution_still_requires_only_the_tasks_own_changes() {
         assert_eq!(readme["required"], false, "{reason}");
         assert_eq!(
             packet["review_binding"],
-            json!({"kind":"task_files","paths":["src/lib.rs"]})
+            json!({"kind":"checkout","reason":reason})
         );
-        assert_eq!(bindings(&s)[0]["binding"], "task_files");
+        assert_eq!(bindings(&s)[0]["binding"], "checkout");
         read_task_files(&s);
         assert!(missing_paths(&s).is_empty(), "{reason}");
-        // Another actor's change does not make the review stale.
         e.project_digest = Some("c".repeat(64));
-        assert_eq!(preflight(&s, "k0", &e), None, "{reason}");
+        assert_eq!(
+            preflight(&s, "k0", &e).as_deref(),
+            Some("review_project_revision_changed"),
+            "{reason}"
+        );
     }
 }
 
@@ -1355,7 +1402,10 @@ fn a_writing_turns_changes_are_the_tasks_and_an_unrecorded_turn_falls_back() {
         let (_p, _s, _e, _o, packet) = attributed_review_with(generated(), &events);
         assert_eq!(packet["changed_files"]["attribution"]["reason"], reason);
         assert_eq!(packet["changed_files"]["required"], 2, "{reason}");
-        assert_eq!(packet["review_binding"]["kind"], "task_files");
+        assert_eq!(
+            packet["review_binding"],
+            json!({"kind":"checkout","reason":reason})
+        );
     }
 }
 
@@ -1435,10 +1485,14 @@ fn a_later_review_round_skips_files_an_earlier_review_read_at_the_same_bytes() {
     let mut packet = json!({"changed_files":{"files":[
         {"path":"SECURITY.md","current_sha256":same},
         {"path":"src/a.rs","current_sha256":now_changed}]}});
-    s.read(|db| cortex_core::lifecycle::completion::mark_reviewed_before(db, "t", "ar", &mut packet))
-        .unwrap();
+    s.read(|db| {
+        cortex_core::lifecycle::completion::mark_reviewed_before(db, "t", "ar", &mut packet)
+    })
+    .unwrap();
     assert_eq!(packet["changed_files"]["files"][0]["reviewed_before"], true);
-    assert!(packet["changed_files"]["files"][1].get("reviewed_before").is_none());
+    assert!(packet["changed_files"]["files"][1]
+        .get("reviewed_before")
+        .is_none());
     assert!(packet["changed_files"]["reviewed_before_guidance"].is_string());
     read_completely(&s, "src/a.rs", &now_changed);
     approve(&s, &e).unwrap();
@@ -1462,11 +1516,18 @@ fn an_investigation_only_plan_keeps_the_coordinator() {
     .unwrap();
     let text = s
         .write(|db| {
-            reconciliation::compose_runtime_synthesis_tx(db, "t", Some(&current), Some(&"i".repeat(64)))
+            reconciliation::compose_runtime_synthesis_tx(
+                db,
+                "t",
+                Some(&current),
+                Some(&"i".repeat(64)),
+            )
         })
         .unwrap();
     assert_eq!(text, None);
-    let only = s.read(|db| reconciliation::investigation_only(db, "t")).unwrap();
+    let only = s
+        .read(|db| reconciliation::investigation_only(db, "t"))
+        .unwrap();
     assert!(only);
     // A writing worker in the plan restores the clean runtime path.
     s.write(|db| {
@@ -1477,7 +1538,9 @@ fn an_investigation_only_plan_keeps_the_coordinator() {
         Ok(())
     })
     .unwrap();
-    assert!(!s.read(|db| reconciliation::investigation_only(db, "t")).unwrap());
+    assert!(!s
+        .read(|db| reconciliation::investigation_only(db, "t"))
+        .unwrap());
 }
 
 #[test]
@@ -1521,17 +1584,41 @@ fn sixty_four_steps_complete_review_rework_rereview_and_verification() {
     let mut fixed = 0;
     while fixed < 64 {
         let assignments = scheduler::claim_ready(&s, "t", &owner, "fixture", &AllowClaims).unwrap();
-        assert!(!assignments.is_empty(), "scheduler stopped before all fixes were claimed: fixed={fixed}");
+        assert!(
+            !assignments.is_empty(),
+            "scheduler stopped before all fixes were claimed: fixed={fixed}"
+        );
         for assignment in assignments {
-            let node: String = s.read(|db| Ok(db.query_row("SELECT node_id FROM runtime_nodes WHERE task_id='t' AND assignment_ref=?", [&assignment], |r| r.get(0))?)).unwrap();
+            let node: String = s
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT node_id FROM runtime_nodes WHERE task_id='t' AND assignment_ref=?",
+                        [&assignment],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
             let report = format!("fix-report-{fixed}");
             e.artifacts.insert(report.clone(), "f".repeat(64));
             s.write(|db| {
-                bind(db, &node, &assignment, &format!("fix-attempt-{fixed}"), &format!("fix-channel-{fixed}"))?;
+                bind(
+                    db,
+                    &node,
+                    &assignment,
+                    &format!("fix-attempt-{fixed}"),
+                    &format!("fix-channel-{fixed}"),
+                )?;
                 publish(db, &assignment, &report)?;
-                record_result_tx(db, "t", &assignment, &json!({"report_ref":report,"summary":"fixed","checks":[]}), &e)?;
+                record_result_tx(
+                    db,
+                    "t",
+                    &assignment,
+                    &json!({"report_ref":report,"summary":"fixed","checks":[]}),
+                    &e,
+                )?;
                 release_worker(db, &assignment)
-            }).unwrap();
+            })
+            .unwrap();
             fixed += 1;
         }
     }
@@ -1543,15 +1630,40 @@ fn sixty_four_steps_complete_review_rework_rereview_and_verification() {
     let review_assignment = claimed[0].clone();
     e.artifacts.insert("review-2".into(), "d".repeat(64));
     s.write(|db| {
-        bind(db, "_review_2", &review_assignment, "review-attempt-2", "review-channel-2")?;
+        bind(
+            db,
+            "_review_2",
+            &review_assignment,
+            "review-attempt-2",
+            "review-channel-2",
+        )?;
         start_review_tx(db, "t", &review_assignment, &e)?;
         publish(db, &review_assignment, "review-2")?;
-        record_result_tx(db, "t", &review_assignment, &json!({"report_ref":"review-2","summary":"approved","verdict":"APPROVE","checks":[]}), &e)?;
+        record_result_tx(
+            db,
+            "t",
+            &review_assignment,
+            &json!({"report_ref":"review-2","summary":"approved","verdict":"APPROVE","checks":[]}),
+            &e,
+        )?;
         release_worker(db, &review_assignment)?;
         review::advance_tx(db, "t")?;
-        retain_check_tx(db, "t", &owner, "verify-1", &["cargo".into(),"test".into()], &CommandObservation { complete:true, exit_code:Some(0), receipt_ref:"receipt-1".into() }, &e)?;
+        retain_check_tx(
+            db,
+            "t",
+            &owner,
+            "verify-1",
+            &["cargo".into(), "test".into()],
+            &CommandObservation {
+                complete: true,
+                exit_code: Some(0),
+                receipt_ref: "receipt-1".into(),
+            },
+            &e,
+        )?;
         assert!(record_verification_tx(db, "t", &["verify-1".into()], &e)?);
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(state(&s), "RECONCILING");
 }

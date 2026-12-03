@@ -152,10 +152,10 @@ export const COPY = {
   noFileCopy: "No copy of this file is available",
   partialFile: "Only the changed lines of this file are available.",
   noCode: "No checkout is connected for this project.",
-  noCodeWithoutGit: "The Code view reads files through Git. This project has no repository yet; you can create one in the Git tab.",
+  noCodeWithoutGit: "The machine has not supplied a file listing for this project folder.",
   changesWithoutGit: "Changes were applied in the project folder. This project has no Git repository, so there is no diff to show here.",
   confirmStop: "Confirm stop",
-  questionRecommended: "Recommended",
+  questionRecommended: "suggested",
   discardTextDraft: "Discard text draft",
   discardAnswerDraft: "Discard answer draft",
   textDraftStorageUnavailable: "The local draft could not be updated on this device.",
@@ -339,8 +339,8 @@ export const COPY = {
 export type CopyKey = keyof typeof COPY;
 
 /**
- * Product chrome is English everywhere. The coordinator reply language, the browser locale and a question's language
- * never change it; only conversation content (user text, model text, option labels) keeps its own language.
+ * The shared copy catalogue supplies English product chrome. Conversation content keeps its original language.
+ * The new task working-branch selector has its own device-locale copy.
  * The second argument is accepted for call-site compatibility and ignored.
  */
 export function workspaceCopy(key: CopyKey, _locale?: string): string {
@@ -349,24 +349,29 @@ export function workspaceCopy(key: CopyKey, _locale?: string): string {
 
 const QUESTION_EN = {
   question: "Question",
+  fallbackHeading: "How should we proceed?",
   count: (n: number) => `${n} questions`,
   position: (n: number, total: number) => `Question ${n} of ${total}`,
-  askedBy: (from: string) => `Asked by ${from}`,
-  coordinator: "coordinator",
-  askedAutomatically: "Asked automatically",
+  questionFrom: (role: string) => `Question from ${role}`,
+  unknownQuestionSource: "Question · author unavailable",
+  coordinatorQuestion: "Question from the coordinator",
+  runtimeQuestion: "System question",
   answer: "Answer:",
   notChosen: "not chosen yet",
+  wordsOnly: "your words only",
+  optionalWords: "Add your own words (optional) — or answer in text only",
+  clearChoice: "Clear choice",
   choices: (n?: number) => n === undefined ? "Answers" : `Answers to question ${n}`,
   answerLabel: (n?: number) => n === undefined ? "Your answer" : `Your answer to question ${n}`,
   write: (files: boolean): string => files ? "Write your answer, tag @files…" : "Write your answer…",
   own: (files: boolean): string => files ? "Or write your own answer, tag @files…" : "Or write your own answer…",
-  add: (files: boolean): string => files ? "Add to your answer, tag @files…" : "Add to your answer…",
   send: "Send answer",
   sendAll: "Send answers",
   sending: (many: boolean): string => many ? "Sending the answers…" : "Sending the answer…",
   attachments: "Attachments are still loading",
+  finishDictation: "Insert or cancel dictation before sending.",
   incomplete: (n: number, total: number) => `Answer every question first: ${n} of ${total} answered`,
-  choose: "Choose or write an answer first",
+  choose: "Choose an option or write an answer first.",
   progress: (n: number, total: number) => `${n} of ${total} answered`,
   failure: "The answers were not sent.",
   retained: "Your answers are kept; send them again when ready.",
@@ -406,4 +411,42 @@ export function draftNotice(text: { source: "model" | "template" | "fallback"; r
   if (hasText && (text?.source === "model" || text?.source === "template")) return written;
   const reason = (text?.reason && Object.hasOwn(draftReasons, text.reason) ? draftReasons[text.reason] : undefined) ?? "Couldn’t generate a draft.";
   return `${reason} ${hasText ? "You can edit the fallback draft." : "You can enter the text manually."}`;
+}
+
+/** Accessible names for the two recording and attachment controls in an answer follow the device locale. */
+export function answerInputCopy(locale: string) {
+  return /^ru(?:-|$)/i.test(locale)
+    ? { attach: "Прикрепить файлы", voice: "Голосовой ввод" }
+    : { attach: "Attach files", voice: "Voice input" };
+}
+
+/** The working-branch selector follows the device locale independently of model language. */
+export function workingBranchCopy(locale: string) {
+  return /^ru(?:-|$)/i.test(locale) ? {
+    label: "Рабочая ветка",
+    projectFolder: "папка проекта",
+    detached: "Папка проекта (HEAD без ветки)",
+    checkedOut: "открыта в другой папке",
+    unavailable: "недоступна",
+    newBranch: "Новая ветка задачи",
+    loading: "Читаем локальные ветки…",
+    readFailed: "Не удалось обновить список локальных веток.",
+    retry: "Повторить",
+    separate: "При запуске эта ветка откроется в отдельной рабочей папке.",
+    branchUnavailable: "Выбранная локальная ветка недоступна.",
+    branchOccupied: "Выбранная ветка уже открыта. Выберите свободную ветку или создайте новую.",
+  } : {
+    label: "Working branch",
+    projectFolder: "project folder",
+    detached: "Project folder (detached HEAD)",
+    checkedOut: "checked out elsewhere",
+    unavailable: "unavailable",
+    newBranch: "New task branch",
+    loading: "Reading local branches…",
+    readFailed: "Could not refresh local branches.",
+    retry: "Retry",
+    separate: "Start opens this branch in a separate working folder.",
+    branchUnavailable: "The selected local branch is unavailable.",
+    branchOccupied: "The selected branch is already checked out. Choose a free branch or a new task branch.",
+  };
 }

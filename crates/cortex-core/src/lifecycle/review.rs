@@ -12,6 +12,8 @@ use rusqlite::{OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod private_handoff;
+
 pub fn escalate_for_observed_risk_tx(
     db: &Transaction<'_>,
     task: &str,
@@ -19,11 +21,16 @@ pub fn escalate_for_observed_risk_tx(
 ) -> CoreResult<()> {
     use crate::strategy::{self, Mode, Risk};
     if risk == Risk::High && strategy::current_mode(db, task)?.is_some_and(|m| m < Mode::Deep) {
-        event_tx(db, task, "STRATEGY_ESCALATED", json!({
-            "revision":domain::task_tx(db,task)?.1,
-            "strategy":{"mode":Mode::Deep.name()},
-            "reason":"observed_review_risk"
-        }))?;
+        event_tx(
+            db,
+            task,
+            "STRATEGY_ESCALATED",
+            json!({
+                "revision":domain::task_tx(db,task)?.1,
+                "strategy":{"mode":Mode::Deep.name()},
+                "reason":"observed_review_risk"
+            }),
+        )?;
     }
     Ok(())
 }
@@ -57,7 +64,7 @@ pub fn preflight_result_tx(
         return Ok(None);
     }
     // What the review binds: its task files' bytes, or the whole checkout for a
-    // packet recorded before task-file bindings or one with too many task files
+    // packet with unknown scope or one recorded before task-file bindings
     // (`completion::review_bound_files`).
     // An unrelated file another actor changes never re-binds a task-file binding.
     let (d, _) = super::completion::review_digest_tx(db, task, assignment, e).map_err(|e| {
@@ -94,7 +101,8 @@ pub fn preflight_result_tx(
         ));
     }
     if bindings.last().unwrap()["revision_digest"] == d
-        && crate::workspace::worktrees::receipt_matches(db, task, bindings.last().unwrap(), true)? {
+        && crate::workspace::worktrees::receipt_matches(db, task, bindings.last().unwrap(), true)?
+    {
         return Ok(None);
     }
     // A change by another actor outside the task's own files (a whole-checkout
@@ -151,9 +159,12 @@ pub fn preflight_result_tx(
         db,
         task,
         "REVIEW_STARTED",
-        tag(super::completion::tag_checkout(json!({"assignment_ref":assignment,"revision_digest":d,
+        tag(super::completion::tag_checkout(
+            json!({"assignment_ref":assignment,"revision_digest":d,
         "rebound_from":bindings.last().unwrap()["revision_digest"],"rebind":bindings.len(),"refused_request_key":key,
-        "after_unstable":bindings.len() > MAX_REVIEW_REBINDS}), e)),
+        "after_unstable":bindings.len() > MAX_REVIEW_REBINDS}),
+            e,
+        )),
     )?;
     Ok(Some(
         json!({"outcome":"refused","error":"review_project_revision_changed"}),
@@ -188,87 +199,435 @@ fn matches(path: &str, scope: &str) -> bool {
     dp[p.len()]
 }
 
-/// Validate the routing references in a review finding before the report is
-/// published. The reviewer can correct one malformed finding in the same
-/// assignment. A cross-cutting finding may name files outside one node, but it
-/// still needs a real plan node and safe relative paths.
+#[derive(Default)]
+pub struct FindingScopeErrors {
+    pub sprint_findings_required: bool,
+    pub references: Vec<String>,
+    pub files: Vec<String>,
+}
+
+/// Validate finding references against the exact graph the reviewer is assigned.
 pub fn finding_scope_errors(
     db: &rusqlite::Connection,
     task: &str,
-    _assignment: &str,
+    assignment: &str,
     findings: &[Value],
-) -> CoreResult<Vec<String>> {
-    let revision: i64 = db.query_row(
-        "SELECT revision FROM runtime_tasks WHERE task_id=?",
-        [task],
-        |r| r.get(0),
+    request_changes: bool,
+) -> CoreResult<FindingScopeErrors> {
+    let (revision, review): (i64, String) = db.query_row(
+        "SELECT n.revision,n.node_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+         WHERE n.task_id=? AND n.assignment_ref=? AND n.revision=t.revision AND n.stage='review'",
+        (task, assignment),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let rows = db
-        .prepare(
-            "SELECT node_id,scope_json,assignment_ref FROM runtime_nodes
-             WHERE task_id=? AND revision=? AND stage='execution'",
-        )?
-        .query_map((task, revision), |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut scopes = BTreeMap::new();
-    for (node, scope, node_assignment) in rows {
-        scopes.insert(
-            node,
-            crate::scheduler::policy::effective_scope_tx(
-                db,
-                task,
-                node_assignment.as_deref(),
-                &scope,
-            )?,
-        );
+    if findings.is_empty() {
+        return Ok(FindingScopeErrors {
+            sprint_findings_required: request_changes
+                && super::sprint_planning::is_plan_review(&review),
+            ..FindingScopeErrors::default()
+        });
     }
-    let mut errors = Vec::new();
+    let plan_keys = plan_finding_keys(db, task, &review)?;
+    let mut scopes = BTreeMap::new();
+    if plan_keys.is_none() {
+        for (node, _, scope, _, assignment) in repair_rows(db, task, revision)?.1 {
+            scopes.insert(
+                node,
+                effective_scope_tx(db, task, assignment.as_deref(), &scope)?,
+            );
+        }
+    }
+    let packet: Option<String> = db.query_row(
+        "SELECT json_extract(payload_json,'$.packet') FROM runtime_events
+         WHERE task_id=? AND type='REVIEW_PACKET' AND json_extract(payload_json,'$.assignment_ref')=?
+         ORDER BY id DESC LIMIT 1",
+        (task, assignment),
+        |r| r.get(0),
+    ).optional()?.flatten();
+    let advertised = packet
+        .as_deref()
+        .map(serde_json::from_str::<Value>)
+        .transpose()?;
+    let historical = advertised.as_ref().map_or_else(BTreeSet::new, |packet| {
+        packet["finding_references"].as_array().map_or_else(
+            || packet_reference_ids(packet),
+            |nodes| {
+                nodes
+                    .iter()
+                    .filter_map(|node| node.as_str().map(str::to_owned))
+                    .collect()
+            },
+        )
+    });
+    let allowed = || match &plan_keys {
+        Some(keys) => keys.iter().cloned().collect::<Vec<_>>().join(", "),
+        None => scopes
+            .keys()
+            .chain(&historical)
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    let mut errors = FindingScopeErrors::default();
     for (index, finding) in findings.iter().enumerate() {
         let label = format!("finding {}", index + 1);
         let Some(node) = finding["node"].as_str().filter(|n| !n.trim().is_empty()) else {
-            errors.push(format!("{label}: node must name one of {}", scopes.keys().cloned().collect::<Vec<_>>().join(", ")));
+            errors
+                .references
+                .push(format!("{label}: node must name one of {}", allowed()));
             continue;
         };
-        let Some(scope) = scopes.get(node) else {
-            errors.push(format!(
-                "{label}: unknown node {node}; allowed plan nodes: {}",
-                scopes.keys().cloned().collect::<Vec<_>>().join(", ")
-            ));
+        let execution_base = match &plan_keys {
+            Some(keys) if keys.contains(node) => None,
+            Some(_) => {
+                errors.references.push(format!(
+                    "{label}: unknown plan item {node}; allowed plan items: {}",
+                    allowed()
+                ));
+                continue;
+            }
+            None => {
+                let base = if scopes.contains_key(node) || historical.contains(node) {
+                    repair_base(db, task, revision, node, &scopes)?
+                } else {
+                    None
+                };
+                let Some(base) = base else {
+                    errors.references.push(format!(
+                        "{label}: unknown node {node}; allowed plan nodes: {}",
+                        allowed()
+                    ));
+                    continue;
+                };
+                Some(base)
+            }
+        };
+        let required = if execution_base.is_some() {
+            "a non-empty array"
+        } else {
+            "an array"
+        };
+        let Some(files) = finding["files"]
+            .as_array()
+            .filter(|files| execution_base.is_none() || !files.is_empty())
+        else {
+            errors
+                .references
+                .push(format!("{label} ({node}): files must be {required}"));
             continue;
         };
-        let Some(files) = finding["files"].as_array() else {
-            errors.push(format!("{label} ({node}): files must be a non-empty array"));
-            continue;
-        };
-        if files.is_empty() {
-            errors.push(format!("{label} ({node}): files must be a non-empty array"));
-            continue;
+        if plan_keys.is_some()
+            && finding["fix"]
+                .as_str()
+                .is_none_or(|fix| fix.trim().is_empty())
+        {
+            errors
+                .references
+                .push(format!("{label} ({node}): describe the required fix"));
         }
         let cross_cutting = finding["cross_cutting"] == true;
+        let scope = execution_base.and_then(|base| {
+            repair_target(base, &scopes, files.iter().filter_map(Value::as_str))
+                .and_then(|target| scopes.get(target))
+        });
+        if execution_base.is_some() && scope.is_none() && !cross_cutting {
+            errors.files.push(format!(
+                "{label} ({node}): its files do not identify a unique current plan scope"
+            ));
+        }
         for file in files {
-            let Some(path) = file.as_str().filter(|p| !p.trim().is_empty()) else {
-                errors.push(format!("{label} ({node}): every file must be a relative path"));
+            let Some(path) = file.as_str().filter(|path| safe_finding_path(path)) else {
+                errors.references.push(format!(
+                    "{label} ({node}): every file must be a safe project-relative path"
+                ));
                 continue;
             };
-            if path.starts_with('/')
-                || path.split('/').any(|part| matches!(part, ".." | ".git" | ".cortex" | ".cortex-dev"))
-            {
-                errors.push(format!("{label} ({node}): unsafe file path {path}"));
-            } else if !cross_cutting && !scope.iter().any(|allowed| matches(path, allowed)) {
-                errors.push(format!(
-                    "{label} ({node}): {path} is outside the effective scope [{}]",
-                    scope.join(", ")
-                ));
+            if let Some(scope) = scope {
+                if !cross_cutting && !scope.iter().any(|allowed| matches(path, allowed)) {
+                    errors.files.push(format!(
+                        "{label} ({node}): {path} is outside the effective scope [{}]",
+                        scope.join(", ")
+                    ));
+                }
             }
         }
     }
     Ok(errors)
+}
+
+pub(super) fn packet_reference_ids(packet: &Value) -> BTreeSet<String> {
+    let files = packet["changed_files"]["files"]
+        .as_array()
+        .into_iter()
+        .flatten();
+    files
+        .clone()
+        .map(|file| &file["last_write"]["node"])
+        .chain(files.flat_map(|file| file["by"].as_array().into_iter().flatten()))
+        .chain(
+            packet["predecessor_reports"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|report| &report["node"]),
+        )
+        .chain(
+            packet["previous_review"]["findings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|finding| &finding["node"]),
+        )
+        .chain(
+            packet["finding_references"]
+                .as_array()
+                .into_iter()
+                .flatten(),
+        )
+        .filter_map(|node| node.as_str().map(str::to_owned))
+        .collect()
+}
+
+pub(super) fn packet_finding_references(
+    db: &rusqlite::Connection,
+    task: &str,
+    revision: i64,
+    packet: &Value,
+) -> CoreResult<BTreeSet<String>> {
+    let active = repair_rows(db, task, revision)?
+        .1
+        .into_iter()
+        .map(|(node, ..)| (node, Vec::new()))
+        .collect::<BTreeMap<_, _>>();
+    let mut ids = active.keys().cloned().collect::<BTreeSet<_>>();
+    for node in packet_reference_ids(packet) {
+        if repair_base(db, task, revision, &node, &active)?.is_some() {
+            ids.insert(node);
+        }
+    }
+    Ok(ids)
+}
+
+fn safe_finding_path(path: &str) -> bool {
+    path == "."
+        || (!path.contains(['\\', '\0'])
+            && !path.trim().is_empty()
+            && path.split('/').all(|part| {
+                !matches!(
+                    part,
+                    "" | "."
+                        | ".."
+                        | ".git"
+                        | ".cortex"
+                        | ".cortex-dev"
+                        | ".cortex-dev-owner.json"
+                        | ".cortex-workspace-dev.json"
+                )
+            }))
+}
+
+fn plan_finding_keys(
+    db: &rusqlite::Connection,
+    task: &str,
+    review: &str,
+) -> CoreResult<Option<BTreeSet<String>>> {
+    if !super::sprint_planning::is_plan_review(review) {
+        return Ok(None);
+    }
+    let revision_review = super::sprint_impact::is_revision_review(review);
+    let (scheduled, submitted, event_field, items) = if revision_review {
+        (
+            "SPRINT_REVISION_REVIEW_SCHEDULED",
+            super::sprint_impact::SUBMITTED,
+            "$.submitted_event",
+            "changes",
+        )
+    } else {
+        (
+            "SPRINT_PLAN_REVIEW_SCHEDULED",
+            super::sprint_planning::SUBMITTED,
+            "$.plan_event",
+            "tasks",
+        )
+    };
+    let payload: String = db.query_row(
+        "SELECT s.payload_json FROM runtime_events r JOIN runtime_events s
+         ON s.id=json_extract(r.payload_json,?1) AND s.task_id=r.task_id AND s.type=?2
+         WHERE r.task_id=?3 AND r.type=?4 AND json_extract(r.payload_json,'$.node')=?5",
+        (event_field, submitted, task, scheduled, review),
+        |r| r.get(0),
+    )?;
+    let payload: Value = serde_json::from_str(&payload)?;
+    Ok(Some(
+        payload[items]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let key = if revision_review && item["op"] != "add" {
+                    "member_id"
+                } else {
+                    "key"
+                };
+                item[key].as_str().map(str::to_owned)
+            })
+            .collect(),
+    ))
+}
+
+/// Return the original branch for a current node or an exact retained reference.
+fn repair_base<'a>(
+    db: &rusqlite::Connection,
+    task: &str,
+    revision: i64,
+    node: &'a str,
+    scopes: &BTreeMap<String, Vec<String>>,
+) -> CoreResult<Option<&'a str>> {
+    if scopes.contains_key(node) {
+        return Ok(Some(node));
+    }
+    let base = base_node(node);
+    if base == "_consultation" {
+        return Ok(None);
+    }
+    let retained: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=? AND node_id=?
+         AND (revision<? OR (revision=? AND ?)) AND stage='execution')",
+        (task, node, revision, revision, base != node),
+        |r| r.get(0),
+    )?;
+    Ok(retained.then_some(base))
+}
+
+fn repair_target<'a, 'path>(
+    base: &str,
+    scopes: &'a BTreeMap<String, Vec<String>>,
+    paths: impl Iterator<Item = &'path str> + Clone,
+) -> Option<&'a str> {
+    if let Some((id, _)) = scopes.get_key_value(base) {
+        return Some(id);
+    }
+    let mut candidates = scopes.iter().filter(|(_, scope)| {
+        paths
+            .clone()
+            .all(|path| scope.iter().any(|allowed| matches(path, allowed)))
+    });
+    let (id, _) = candidates.next()?;
+    candidates.next().is_none().then_some(id)
+}
+
+/// Keep the submitted source bound to its original revision while projecting
+/// the branches whose current scope could receive a repair.
+pub(super) fn finding_routes(
+    db: &rusqlite::Connection,
+    task: &str,
+    source_review_revision: i64,
+    current_revision: i64,
+    findings: &[Value],
+) -> CoreResult<Vec<Value>> {
+    let mut scopes = BTreeMap::new();
+    for (node, _, scope, _, assignment) in repair_rows(db, task, current_revision)?.1 {
+        scopes.insert(
+            node,
+            effective_scope_tx(db, task, assignment.as_deref(), &scope)?,
+        );
+    }
+    let mut routes = Vec::new();
+    for (index, finding) in findings.iter().enumerate() {
+        let Some(node) = finding["node"].as_str() else {
+            continue;
+        };
+        let origin: Option<i64> = db.query_row(
+            "SELECT max(revision) FROM runtime_nodes WHERE task_id=? AND node_id=?
+             AND stage='execution' AND revision<=?",
+            (task, node, source_review_revision),
+            |r| r.get(0),
+        )?;
+        let paths = finding["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(Value::as_str)
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+        let mut current = Vec::new();
+        if origin.is_some() && !paths.is_empty() && paths.iter().all(|path| safe_finding_path(path))
+        {
+            if finding["cross_cutting"] == true {
+                let covers = |path| {
+                    scopes
+                        .values()
+                        .any(|scope| scope.iter().any(|s| matches(path, s)))
+                };
+                if paths.iter().all(|path| covers(path)) {
+                    current.extend(
+                        scopes
+                            .iter()
+                            .filter(|(_, scope)| {
+                                paths
+                                    .iter()
+                                    .any(|path| scope.iter().any(|s| matches(path, s)))
+                            })
+                            .map(|(node, _)| node.as_str()),
+                    );
+                }
+            } else if let Some(target) =
+                repair_target(base_node(node), &scopes, paths.iter().copied())
+            {
+                if paths
+                    .iter()
+                    .all(|path| scopes[target].iter().any(|scope| matches(path, scope)))
+                {
+                    current.push(target);
+                }
+            }
+        }
+        routes.push(
+            json!({"finding_index":index,"source_node":node,"source_revision":origin,
+            "current_plan_nodes":current}),
+        );
+    }
+    Ok(routes)
+}
+
+type RepairRow = (String, String, String, String, Option<String>);
+
+fn repair_rows(
+    db: &rusqlite::Connection,
+    task: &str,
+    revision: i64,
+) -> CoreResult<(Value, Vec<RepairRow>)> {
+    let plan: Option<String> = db.query_row(
+        "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
+        [task],
+        |r| r.get(0),
+    )?;
+    let plan: Value = serde_json::from_str(plan.as_deref().unwrap_or("{}"))?;
+    let planned = plan["tasks"].as_array().map(|nodes| {
+        nodes
+            .iter()
+            .filter_map(|node| node["id"].as_str())
+            .collect::<BTreeSet<_>>()
+    });
+    let rows = db
+        .prepare(
+            "SELECT node_id,role,scope_json,dependencies_json,assignment_ref FROM runtime_nodes
+             WHERE task_id=? AND revision=? AND stage='execution' ORDER BY rowid",
+        )?
+        .query_map((task, revision), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<Result<Vec<RepairRow>, _>>()?
+        .into_iter()
+        .filter(|(id, ..)| {
+            planned.as_ref().map_or(!id.starts_with('_'), |ids| {
+                ids.contains(id.as_str()) && id != "_consultation"
+            })
+        })
+        .collect();
+    Ok((plan, rows))
 }
 fn strings(v: &Value) -> CoreResult<Vec<String>> {
     v.as_array()
@@ -325,6 +684,8 @@ pub fn blocked_items(result: &Value) -> BTreeSet<String> {
         .into_iter()
         .flatten()
         .filter(|gap| valid_blocker(&gap["blocker"]))
+        // A registered manual check never accounts for a file or report read.
+        .filter(|gap| gap.get("check_id").is_none())
         .filter_map(|gap| gap["item"].as_str().map(str::to_owned))
         .collect()
 }
@@ -378,16 +739,21 @@ pub(crate) fn repeat_window_tx(db: &rusqlite::Connection, task: &str) -> CoreRes
 /// A stable loop key: the digest of `kind`, the node without its fix-round prefix
 /// and the normalized subject.
 pub(crate) fn loop_key(kind: &str, node: &str, subject: &str) -> String {
-    let mut base = node;
-    while let Some(rest) = base.strip_prefix("_fix_") {
-        base = rest.split_once('_').map_or(rest, |(_, r)| r);
-    }
+    let base = base_node(node);
     let base = if base.starts_with("_review_") {
         "_review"
     } else {
         base
     };
     crate::digest(format!("{kind}|{base}|{}", normalize_text(subject)).as_bytes())
+}
+
+fn base_node(node: &str) -> &str {
+    let mut base = node;
+    while let Some(rest) = base.strip_prefix("_fix_") {
+        base = rest.split_once('_').map_or(rest, |(_, r)| r);
+    }
+    base
 }
 /// Lowercased text with whitespace collapsed.
 pub(crate) fn normalize_text(text: &str) -> String {
@@ -669,7 +1035,7 @@ fn lineage_reviews_tx(
     task: &str,
     revision: i64,
     review: &str,
-) -> CoreResult<Vec<(i64, Value)>> {
+) -> CoreResult<Vec<(i64, String, Value)>> {
     let plan_review = super::sprint_planning::is_plan_review(review);
     let start = lineage_start_tx(db, task)?;
     let rows = db
@@ -691,11 +1057,62 @@ fn lineage_reviews_tx(
             continue;
         }
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            out.push((rev, v));
+            out.push((rev, node, v));
         }
     }
     Ok(out)
 }
+/// Unchanged bytes can only be evidence of a failed repair after the repairs
+/// for the preceding review actually completed. A supplemental review starts
+/// from the same bytes and fills coverage gaps instead.
+fn completed_review_repairs_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    previous_review: &str,
+    review: &str,
+) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_nodes n
+         JOIN runtime_events started ON started.task_id=n.task_id AND started.type='REVIEW_STARTED'
+             AND started.actor='runtime'
+             AND json_extract(started.payload_json,'$.assignment_ref')=n.assignment_ref
+             AND json_extract(started.payload_json,'$.revision')=n.revision
+         JOIN runtime_events requested ON requested.task_id=n.task_id
+             AND requested.type='REVIEW_CHANGES_REQUESTED' AND requested.actor='runtime'
+             AND json_extract(requested.payload_json,'$.review')=?3
+             AND json_extract(requested.payload_json,'$.revision')=n.revision
+             AND requested.id<started.id
+         WHERE n.task_id=?1 AND n.revision=?2 AND n.node_id=?4 AND n.stage='review'
+           AND NOT EXISTS (SELECT 1 FROM runtime_events earlier
+               WHERE earlier.task_id=n.task_id AND earlier.type='REVIEW_STARTED' AND earlier.actor='runtime'
+                 AND json_extract(earlier.payload_json,'$.assignment_ref')=n.assignment_ref
+                 AND earlier.id<started.id)
+           AND json_type(requested.payload_json,'$.fixes')='array'
+           AND json_array_length(requested.payload_json,'$.fixes')>0
+           AND NOT EXISTS (SELECT 1 FROM runtime_events coverage
+               WHERE coverage.task_id=n.task_id AND coverage.type='REVIEW_RERUN' AND coverage.actor='runtime'
+                 AND coverage.id<started.id
+                 AND json_extract(coverage.payload_json,'$.revision')=n.revision
+                 AND json_extract(coverage.payload_json,'$.review')=?3
+                 AND json_extract(coverage.payload_json,'$.rerun')=n.node_id)
+           AND NOT EXISTS (SELECT 1 FROM json_each(requested.payload_json,'$.fixes') item
+               WHERE NOT EXISTS (SELECT 1 FROM runtime_nodes fix
+                   JOIN runtime_events claimed ON claimed.task_id=fix.task_id AND claimed.type='ASSIGNMENT_CREATED'
+                       AND claimed.actor='runtime' AND claimed.id>requested.id
+                       AND json_extract(claimed.payload_json,'$.revision')=fix.revision
+                       AND json_extract(claimed.payload_json,'$.node')=fix.node_id
+                       AND json_extract(claimed.payload_json,'$.assignment_ref')=fix.assignment_ref
+                   JOIN runtime_events done ON done.task_id=fix.task_id AND done.type='WORKER_COMPLETED'
+                       AND done.actor='runtime' AND done.id>claimed.id AND done.id<started.id
+                       AND json_extract(done.payload_json,'$.assignment_ref')=fix.assignment_ref
+                   WHERE fix.task_id=n.task_id AND fix.revision=n.revision AND fix.node_id=item.value
+                     AND fix.stage='execution' AND fix.status='completed')))",
+        (task, revision, previous_review, review),
+        |row| row.get(0),
+    )?)
+}
+
 /// Whether this review shows no progress over the previous completed review (the one
 /// whose findings the last fixes addressed): within the revision the reviewed bytes
 /// are unchanged, or, in this revision or an earlier one of the task lineage, the same
@@ -711,16 +1128,18 @@ fn no_progress_tx(
     review: &str,
     result: &Value,
 ) -> CoreResult<Option<(&'static str, i64)>> {
-    let Some((previous_revision, previous)) = lineage_reviews_tx(db, task, revision, review)?
-        .into_iter()
-        .next()
+    let Some((previous_revision, previous_review, previous)) =
+        lineage_reviews_tx(db, task, revision, review)?
+            .into_iter()
+            .next()
     else {
         return Ok(None);
     };
-    if !matches!(
-        previous["verdict"].as_str(),
-        Some("REQUEST_CHANGES" | "INCOMPLETE")
-    ) {
+    let plan_review = super::sprint_planning::is_submitted_plan_review(review);
+    let previous_verdict = previous["verdict"].as_str();
+    if !(matches!(previous_verdict, Some("REQUEST_CHANGES" | "INCOMPLETE"))
+        || plan_review && previous_verdict == Some("BLOCK"))
+    {
         return Ok(None);
     }
     if previous_revision != revision {
@@ -743,7 +1162,11 @@ fn no_progress_tx(
             .filter(|d| d.len() == 64)
             .map(str::to_owned)
     };
-    if digest(result).is_some() && digest(result) == digest(&previous) {
+    if !plan_review
+        && digest(result).is_some()
+        && digest(result) == digest(&previous)
+        && completed_review_repairs_tx(db, task, revision, &previous_review, review)?
+    {
         return Ok(Some(("unchanged_files", revision)));
     }
     let keys = |v: &Value| -> BTreeSet<(String, Vec<String>, String)> {
@@ -760,9 +1183,148 @@ fn no_progress_tx(
     }
     Ok(None)
 }
+/// A fresh budget is earned by a verified stage followed by an owner decision
+/// and observed review of work outside that stage's declared execution paths.
+fn owner_stage_review_budget_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    review: &str,
+    result: &Value,
+) -> CoreResult<Option<i64>> {
+    let first = lineage_start_tx(db, task)?;
+    let saved: Option<i64> = db.query_row(
+        "SELECT max(json_extract(payload_json,'$.revision')) FROM runtime_events
+         WHERE task_id=?1 AND type='REVIEW_BUDGET_STARTED' AND actor='runtime'
+           AND json_extract(payload_json,'$.revision') BETWEEN ?2 AND ?3",
+        (task, first, revision),
+        |r| r.get(0),
+    )?;
+    let Some(digest) = result["project_digest"].as_str().filter(|d| d.len() == 64) else {
+        return Ok(saved);
+    };
+    let boundary: Option<(i64, i64, String, String)> = db.query_row(
+        "SELECT v.id,a.id,json_extract(old.payload_json,'$.plan'),packet.payload_json
+         FROM runtime_events v
+         JOIN runtime_events approved ON approved.task_id=v.task_id
+            AND approved.id=json_extract(v.payload_json,'$.review_event')
+            AND approved.type='WORKER_COMPLETED' AND approved.actor='runtime'
+            AND json_extract(approved.payload_json,'$.result.verdict')='APPROVE'
+         JOIN runtime_events old ON old.task_id=v.task_id AND old.id=(
+            SELECT max(id) FROM runtime_events WHERE task_id=v.task_id AND id<approved.id
+              AND type IN ('PLAN_ACCEPTED','PLAN_AMENDED') AND json_extract(payload_json,'$.revision')=?2-1)
+         JOIN runtime_events q ON q.task_id=v.task_id AND q.id>v.id
+            AND q.type='USER_QUESTION_REQUESTED' AND q.actor='runtime'
+            AND json_extract(q.payload_json,'$.revision')=?2-1
+            AND json_extract(q.payload_json,'$.after_verification')=1
+            AND json_extract(q.payload_json,'$.resume_state')='PLANNING'
+            AND json_extract(q.payload_json,'$.coordinator')=1
+            AND json_extract(q.payload_json,'$.batch_id') IS NULL
+            AND json_extract(q.payload_json,'$.skill_proposal') IS NULL
+         JOIN pending_questions answer ON answer.task_id=q.task_id
+            AND answer.id=json_extract(q.payload_json,'$.question_id')
+            AND answer.status='answered' AND answer.answer_source IN ('text','elicitation')
+         JOIN runtime_events a ON a.task_id=q.task_id AND a.id>q.id
+            AND a.type='USER_ANSWER_RECEIVED' AND a.actor='runtime'
+            AND json_extract(a.payload_json,'$.question_id')=answer.id
+            AND json_extract(a.payload_json,'$.answer_source')=answer.answer_source
+         JOIN runtime_events claimed ON claimed.task_id=a.task_id AND claimed.id>a.id
+            AND claimed.type='COORDINATOR_ANSWER_CLAIMED' AND claimed.actor='runtime'
+            AND json_extract(claimed.payload_json,'$.question_id')=answer.id
+         JOIN runtime_events p ON p.task_id=a.task_id AND p.id>claimed.id
+            AND p.type='PLAN_ACCEPTED' AND p.actor='runtime'
+            AND json_extract(p.payload_json,'$.revision')=?2
+         JOIN runtime_events b ON b.task_id=p.task_id AND b.id>p.id
+            AND b.type='EXECUTION_BASELINE' AND b.actor='runtime'
+            AND json_extract(b.payload_json,'$.revision')=?2
+            AND json_extract(b.payload_json,'$.kind')='observed'
+            AND json_extract(b.payload_json,'$.metadata_only')=0
+            AND json_extract(b.payload_json,'$.incomplete')=0
+            AND json_extract(b.payload_json,'$.cap_reached')=0
+         JOIN runtime_nodes n ON n.task_id=p.task_id AND n.revision=?2 AND n.node_id=?3
+         JOIN runtime_events packet ON packet.task_id=n.task_id AND packet.id>b.id
+            AND packet.type='REVIEW_PACKET' AND packet.actor='runtime'
+            AND json_extract(packet.payload_json,'$.assignment_ref')=n.assignment_ref
+         JOIN runtime_events review ON review.task_id=n.task_id AND review.id>packet.id
+            AND review.type='REVIEW_STARTED' AND review.actor='runtime'
+            AND json_extract(review.payload_json,'$.assignment_ref')=n.assignment_ref
+            AND json_extract(review.payload_json,'$.revision_digest')=?4
+         WHERE v.task_id=?1 AND v.type='VERIFICATION_PASSED' AND v.actor='runtime'
+           AND json_extract(v.payload_json,'$.revision')=?2-1
+           AND json_extract(v.payload_json,'$.source_evidence.kind') IN ('live_checkout','immutable_snapshot')
+           AND json_extract(v.payload_json,'$.observed_checkout_digest')=json_extract(v.payload_json,'$.revision_digest')
+           AND json_extract(b.payload_json,'$.revision_digest')=json_extract(v.payload_json,'$.revision_digest')
+           AND json_extract(b.payload_json,'$.revision_digest')<>?4
+           AND approved.id<v.id
+           AND NOT EXISTS (SELECT 1 FROM runtime_events stale WHERE stale.task_id=v.task_id
+                AND stale.id>v.id AND stale.id<p.id AND stale.type IN
+                    ('PLAN_ACCEPTED','PLAN_AMENDED','REPLAN_REQUEST_ACCEPTED','VERIFICATION_FAILED',
+                     'VERIFICATION_REVISED','VERIFICATION_REVISION_CHANGED','USER_STEERING','TASK_REOPENED'))
+         ORDER BY v.id DESC, a.id DESC LIMIT 1",
+        (task, revision, review, digest), |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+    ).optional()?;
+    let Some((verification, owner_answer, previous, packet)) = boundary else {
+        return Ok(saved);
+    };
+    if saved.is_some_and(|start| start >= revision) {
+        return Ok(saved);
+    }
+    let previous: Value = serde_json::from_str(&previous)?;
+    let packet: Value = serde_json::from_str(&packet)?;
+    let Some(tasks) = previous["tasks"]
+        .as_array()
+        .filter(|tasks| !tasks.is_empty())
+    else {
+        return Ok(saved);
+    };
+    let old_paths: Vec<&str> = tasks
+        .iter()
+        .flat_map(|node| {
+            node["scope"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+        })
+        .collect();
+    if old_paths.is_empty()
+        || tasks
+            .iter()
+            .any(|node| node["scope"].as_array().is_none_or(Vec::is_empty))
+    {
+        return Ok(saved);
+    }
+    let has_new_reviewed_path = finding_subjects(result)
+        .iter()
+        .flat_map(|(files, _)| files)
+        .any(|file| {
+            packet["packet"]["changed_files"]["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|entry| entry["required"] == true && entry["path"].as_str() == Some(file))
+                && !old_paths
+                    .iter()
+                    .any(|scope| crate::scheduler::policy::overlaps(scope, file))
+        });
+    if !has_new_reviewed_path {
+        return Ok(saved);
+    }
+    event_tx(
+        db,
+        task,
+        "REVIEW_BUDGET_STARTED",
+        json!({
+            "revision":revision,"verification_event":verification,"owner_answer_event":owner_answer,
+            "review":review,"project_digest":digest,
+        }),
+    )?;
+    Ok(Some(revision))
+}
+
 /// The review-cycle budget of the task lineage. `review_cycle` counts the reviews of
 /// one plan revision (it names review and fix nodes and bounds one revision's
-/// reviews); a new plan revision restarts that count but not this budget. Once
+/// reviews); a new plan revision alone restarts that count but not this budget. Once
 /// [`MAX_REVIEW_CYCLES`] change-requesting reviews were recorded in the lineage
 /// (this one included), a further fix round is granted while this review raises a
 /// finding no earlier review of the lineage raised (same files and normalized fix):
@@ -780,19 +1342,37 @@ fn lineage_budget_exhausted_tx(
     review: &str,
     result: &Value,
 ) -> CoreResult<Option<(usize, usize, usize)>> {
-    let earlier: Vec<Value> = lineage_reviews_tx(db, task, revision, review)?
+    let mut earlier: Vec<_> = lineage_reviews_tx(db, task, revision, review)?
         .into_iter()
-        .map(|(_, v)| v)
-        .filter(requests_changes)
+        .filter_map(|(revision, _, review)| requests_changes(&review).then_some((revision, review)))
         .collect();
+    let current = finding_subjects(result);
+    if !earlier.is_empty() {
+        if let Some(start) = owner_stage_review_budget_tx(db, task, revision, review, result)? {
+            // Continuing an old finding keeps its old budget, including when a
+            // review reports it alongside new work.
+            if !earlier
+                .iter()
+                .filter(|(rev, _)| *rev < start)
+                .flat_map(|(_, review)| finding_subjects(review))
+                .any(|finding| current.contains(&finding))
+            {
+                earlier.retain(|(rev, _)| *rev >= start);
+            }
+        }
+    }
     let rounds = earlier.len() + 1;
     let policy = crate::strategy::review_policy(db, task)?;
     if rounds < policy.cycles {
         return Ok(None);
     }
-    let current = finding_subjects(result);
-    let seen: BTreeSet<_> = earlier.iter().flat_map(finding_subjects).collect();
-    let previous = earlier.first().map_or(0, |p| finding_subjects(p).len());
+    let seen: BTreeSet<_> = earlier
+        .iter()
+        .flat_map(|(_, review)| finding_subjects(review))
+        .collect();
+    let previous = earlier
+        .first()
+        .map_or(0, |(_, review)| finding_subjects(review).len());
     let new_problem = current.iter().any(|f| !seen.contains(f));
     if new_problem && rounds < policy.lineage_cycles {
         return Ok(None);
@@ -826,6 +1406,9 @@ fn disclose_review_limits_tx(
         .map(|b| {
             let item = b["item"].as_str().unwrap_or("an item").chars().take(200).collect::<String>();
             let reason = b["reason"].as_str().unwrap_or("").chars().take(400).collect::<String>();
+            if let Some(binding) = b.get("private_handoff_excluded") {
+                return private_handoff::limit(binding);
+            }
             if b["blocker"] == "owner_decision" || b["owner_accepted"] == true {
                 return json!({"name":format!("Review did not read {item}"),"outcome":"unverified",
                     "blocker":format!("The owner decided that {item} is not reviewed{}; it is not covered by the review.",
@@ -945,11 +1528,21 @@ fn narrow_review_tx(
     for b in blocked {
         objective.push_str(&format!(
             "- {} ({})\n",
-            b["item"].as_str().unwrap_or("unnamed part").chars().take(300).collect::<String>(),
-            b["reason"].as_str().unwrap_or("tool unavailable").chars().take(400).collect::<String>()
+            b["item"]
+                .as_str()
+                .unwrap_or("unnamed part")
+                .chars()
+                .take(300)
+                .collect::<String>(),
+            b["reason"]
+                .as_str()
+                .unwrap_or("tool unavailable")
+                .chars()
+                .take(400)
+                .collect::<String>()
         ));
     }
-    objective.push_str("Cover exactly these parts first, with a different approach than the previous review (other read tools, line ranges, paging, a read-only command); files it read in their current bytes are marked reviewed_before. Then judge the whole work against the original goal in the review packet.");
+    objective.push_str("Cover these parts first using a different approach. Start with read_capsule review coverage and follow its next_cursor for exact paths and current versions. Read each needed file with bounded project_read pages. Keep same-byte prior coverage marked reviewed_before and distinguish historical paths without a current version. Then judge the whole work independently against the original goal in the review packet.");
     let objective: String = objective.chars().take(8000).collect();
     let node = format!("_review_{cycle}");
     db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
@@ -1007,24 +1600,9 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     // The review of a submitted sprint plan (see `sprint_planning`): findings return the
     // plan to its coordinator for a revision within the same bounded rules.
     let plan_review = super::sprint_planning::is_plan_review(&review);
-    // After the allowed change-request rounds a plan proceeds: further findings are
-    // notes (shown to the owner in Hybrid), never another return.
-    let mut verdict = result["verdict"].as_str();
-    if plan_review
-        && matches!(verdict, Some("REQUEST_CHANGES" | "BLOCK"))
-        && result["findings"].as_array().is_some_and(|f| !f.is_empty())
-        && super::sprint_planning::change_rounds_tx(db, task)? >= super::sprint_planning::MAX_PLAN_CHANGE_ROUNDS
-    {
-        event_tx(
-            db,
-            task,
-            "SPRINT_PLAN_REVIEW_NOTES",
-            json!({"review":review,"verdict":result["verdict"],"report_ref":result["report_ref"],
-                "findings":result["findings"]}),
-        )?;
-        verdict = Some("APPROVE");
-    }
-    match verdict {
+    let plan = super::plan::plan_in_force(db, task)?.unwrap_or(Value::Null);
+    let deferred = super::plan::after_verification(&plan);
+    match result["verdict"].as_str() {
         Some("APPROVE") => {
             // The stage is approved, but an outcome of the goal is not delivered: no
             // verification. The coordinator plans the rest; the plan's verification
@@ -1034,6 +1612,15 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             } else {
                 super::completion::undelivered_outcomes(db, task, &result)?
             };
+            let deferred = if deferred.is_empty() {
+                super::plan::legacy_deferred_after_review(db, task, revision, &plan, &undelivered)?
+            } else {
+                deferred
+            };
+            let undelivered: Vec<_> = undelivered
+                .into_iter()
+                .filter(|item| !deferred.iter().any(|outcome| outcome["id"] == item["id"]))
+                .collect();
             if !undelivered.is_empty() {
                 // Only an independent review finding fewer outstanding outcomes
                 // earns another direct return. Plan and node churn is not delivery.
@@ -1064,6 +1651,28 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                 }
                 return Ok(());
             }
+            if !deferred.is_empty() {
+                event_tx(
+                    db,
+                    task,
+                    "OUTCOMES_AWAITING_VERIFICATION",
+                    json!({"revision":revision,"report_ref":result["report_ref"],"outcomes":deferred}),
+                )?;
+            }
+            if let Some(binding) = private_handoff::binding(db, task, revision, &review, &result)? {
+                if private_handoff::decision(db, task, &binding)? == Some(true) {
+                    let mut result = result.clone();
+                    let limit = private_handoff::limit(&binding);
+                    match result["checks"].as_array_mut() {
+                        Some(checks) => checks.push(limit),
+                        None => result["checks"] = json!([limit]),
+                    }
+                    db.execute(
+                        "UPDATE runtime_nodes SET result_json=? WHERE task_id=? AND revision=? AND node_id=?",
+                        (result.to_string(), task, revision, &review),
+                    )?;
+                }
+            }
             event_tx(
                 db,
                 task,
@@ -1081,7 +1690,9 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         }
         // Concrete findings are repaired first; the review after the fix covers the
         // new bytes, including what this one could not reach.
-        Some("INCOMPLETE") if actionable_findings(&result) => {}
+        Some("INCOMPLETE")
+            if actionable_findings(&result)
+                || plan_review && result["findings"].as_array().is_some_and(|f| !f.is_empty()) => {}
         // A reviewer finishes its own review: result_submit refuses a part it can still
         // cover. What remains is a dead end it named with its blocker. Another reviewer
         // of the same bytes would meet the same dead end, so none is scheduled.
@@ -1096,10 +1707,30 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             // no further review can, so the owner decides (close it as is, or how
             // to make it reviewable). The item is routed as an owner decision.
             let narrowed = rerun_of_tx(db, task, revision, &review)?;
+            let excluded = if result["verdict"] == "INCOMPLETE"
+                && uncovered(&result).iter().any(private_handoff::is_check)
+            {
+                if let Some(binding) =
+                    private_handoff::binding(db, task, revision, &review, &result)?
+                {
+                    match private_handoff::decision(db, task, &binding)? {
+                        Some(true) => Some(binding),
+                        Some(false) => None,
+                        None => return private_handoff::ask_tx(db, task, &binding),
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let blocked: Vec<Value> = uncovered(&result)
                 .into_iter()
                 .map(|gap| {
-                    if narrowed && gap["blocker"] == "tool_unavailable" {
+                    if let Some(binding) = excluded.as_ref().filter(|_| private_handoff::is_check(&gap)) {
+                        json!({"item":gap["item"],"blocker":gap["blocker"],"reason":gap["reason"],
+                            "private_handoff_excluded":binding})
+                    } else if narrowed && gap["blocker"] == "tool_unavailable" {
                         json!({"item":gap["item"],"blocker":"owner_decision","reason":format!(
                             "{}. A follow-up review with another approach could not reach it either; the owner decides whether to close it as is, without review, or how to make it reviewable",
                             gap["reason"].as_str().unwrap_or("The reviewer's tools could not reach it").trim_end_matches('.'))})
@@ -1117,7 +1748,12 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             )?;
             // Retry only a review whose actionable blocker is access. Mixed
             // dead ends and concrete findings still take the ordinary route.
-            if blocked.iter().all(|b| matches!(b["blocker"].as_str(), Some("missing_access" | "tool_unavailable"))) {
+            if blocked.iter().all(|b| {
+                matches!(
+                    b["blocker"].as_str(),
+                    Some("missing_access" | "tool_unavailable")
+                )
+            }) {
                 if let Some(b) = blocked.iter().find(|b| b["blocker"] == "missing_access") {
                     let assignment: Option<String> = db.query_row(
                         "SELECT assignment_ref FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?",
@@ -1125,11 +1761,22 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                     )?;
                     let found = super::obstacles::classify(&super::obstacles::Signals {
                         blocker_kind: Some("missing_access".into()),
-                        blocker_detail: Some(format!("{}: {}", b["item"].as_str().unwrap_or(""), b["reason"].as_str().unwrap_or(""))),
+                        blocker_detail: Some(format!(
+                            "{}: {}",
+                            b["item"].as_str().unwrap_or(""),
+                            b["reason"].as_str().unwrap_or("")
+                        )),
                         ..Default::default()
                     });
                     if let Some(assignment) = assignment {
-                        if super::obstacles::park_review_access_tx(db, task, &review, &assignment, revision, found)? {
+                        if super::obstacles::park_review_access_tx(
+                            db,
+                            task,
+                            &review,
+                            &assignment,
+                            revision,
+                            found,
+                        )? {
                             return Ok(());
                         }
                     }
@@ -1148,6 +1795,9 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             let mut decided = Vec::new();
             let mut blocked = blocked;
             for b in &mut blocked {
+                if b.get("private_handoff_excluded").is_some() {
+                    continue;
+                }
                 if accepted {
                     b["owner_accepted"] = json!(true);
                     continue;
@@ -1167,7 +1817,12 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                     None => reachable = false,
                 }
             }
-            if !plan_review && result["verdict"] == "INCOMPLETE" && reachable {
+            if !plan_review
+                && deferred.is_empty()
+                && !super::plan::verified_outcomes_pending(db, task)?
+                && result["verdict"] == "INCOMPLETE"
+                && reachable
+            {
                 for (b, answer) in &decided {
                     let item = b["item"].as_str().unwrap_or_default();
                     event_tx(
@@ -1187,14 +1842,19 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             // owner already decided about are not reviewed again.
             let unreachable: Vec<Value> = blocked
                 .iter()
-                .filter(|b| !decided.iter().any(|(d, _)| d == *b))
+                .filter(|b| {
+                    b.get("private_handoff_excluded").is_none()
+                        && !decided.iter().any(|(d, _)| d == *b)
+                })
                 .cloned()
                 .collect();
             if !plan_review
                 && result["verdict"] == "INCOMPLETE"
                 && !narrowed
                 && !unreachable.is_empty()
-                && unreachable.iter().all(|b| b["blocker"] == "tool_unavailable")
+                && unreachable
+                    .iter()
+                    .all(|b| b["blocker"] == "tool_unavailable")
                 && narrow_review_tx(db, task, revision, &review, &result, &unreachable)?
             {
                 return Ok(());
@@ -1212,7 +1872,6 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     // A plan review sees unchanged project files by design; the plan itself changed
     // (an unchanged plan is refused at submission), so only repeated findings count.
     if let Some((reason, previous_revision)) = no_progress_tx(db, task, revision, &review, &result)?
-        .filter(|(reason, _)| !(plan_review && *reason == "unchanged_files"))
     {
         let key = findings_key(&result);
         event_tx(
@@ -1226,7 +1885,7 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         if reason == "repeated_findings" {
             let count = 1 + lineage_reviews_tx(db, task, revision, &review)?
                 .iter()
-                .filter(|(_, v)| findings_key(v) == key)
+                .filter(|(_, _, v)| findings_key(v) == key)
                 .count();
             event_tx(
                 db,
@@ -1270,47 +1929,16 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         crate::strategy::review_policy(db, task)?.cycles
     };
     if cycle >= max_cycles as i64 && !converging {
+        if plan_review {
+            super::sprint_planning::record_changes_tx(db, task, &review, &result)?;
+        }
         domain::stop_tx(db, task, "review_cycle_limit")?;
         return Ok(());
     }
     if plan_review {
         return super::sprint_planning::return_for_revision_tx(db, task, &review, &result);
     }
-    let plan: Option<String> = db.query_row(
-        "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
-        [task],
-        |r| r.get(0),
-    )?;
-    let plan: Value = serde_json::from_str(plan.as_deref().unwrap_or("{}"))?;
-    let planned = plan["tasks"].as_array().map(|nodes| {
-        nodes
-            .iter()
-            .filter_map(|n| n["id"].as_str().map(str::to_owned))
-            .collect::<BTreeSet<_>>()
-    });
-    let rows = db
-        .prepare(
-            "SELECT node_id,role,scope_json,dependencies_json,assignment_ref FROM runtime_nodes
-        WHERE task_id=? AND revision=? AND stage='execution' ORDER BY rowid",
-        )?
-        .query_map((task, revision), |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let rows = rows
-        .into_iter()
-        .filter(|n| {
-            planned.as_ref().map_or(!n.0.starts_with('_'), |p| {
-                p.contains(&n.0) && n.0 != "_consultation"
-            })
-        })
-        .collect::<Vec<_>>();
+    let (plan, rows) = repair_rows(db, task, revision)?;
     if rows.is_empty() {
         return refuse("execution_nodes_missing");
     }
@@ -1344,19 +1972,25 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     };
     if let Some(findings) = findings {
         for f in findings {
-            let node = f["node"].as_str().unwrap_or("");
-            let cross_cutting = f["cross_cutting"] == true;
-            let Some(scope) = scopes.get(node) else {
+            let Some(base) = repair_base(
+                db,
+                task,
+                revision,
+                f["node"].as_str().unwrap_or(""),
+                &scopes,
+            )?
+            else {
                 fallback = Some("unknown_node");
                 break;
             };
             let files = strings(&f["files"])?;
+            let cross_cutting = f["cross_cutting"] == true;
+            let node = repair_target(base, &scopes, files.iter().map(String::as_str));
             if files.is_empty()
                 || files.iter().any(|p| {
-                    p.starts_with('/')
-                        || p.split('/')
-                            .any(|s| ["..", ".git", ".cortex", ".cortex-dev"].contains(&s))
-                        || (!cross_cutting && !scope.iter().any(|s| matches(p, s)))
+                    !safe_finding_path(p)
+                        || (!cross_cutting
+                            && node.is_none_or(|node| !scopes[node].iter().any(|s| matches(p, s))))
                 })
             {
                 fallback = Some("files_outside_scope");
@@ -1370,10 +2004,20 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                 // stable while enabling precise A+B repairs in larger plans.
                 let affected: Vec<String> = scopes
                     .iter()
-                    .filter(|(_, candidate)| files.iter().any(|file| candidate.iter().any(|allowed| matches(file, allowed))))
+                    .filter(|(_, candidate)| {
+                        files
+                            .iter()
+                            .any(|file| candidate.iter().any(|allowed| matches(file, allowed)))
+                    })
                     .map(|(id, _)| id.clone())
                     .collect();
-                if affected.is_empty() || files.iter().any(|file| !scopes.values().any(|candidate| candidate.iter().any(|allowed| matches(file, allowed)))) {
+                if affected.is_empty()
+                    || files.iter().any(|file| {
+                        !scopes
+                            .values()
+                            .any(|candidate| candidate.iter().any(|allowed| matches(file, allowed)))
+                    })
+                {
                     fallback = Some("cross_cutting_unassigned");
                     break;
                 }
@@ -1384,7 +2028,7 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                 for id in affected {
                     grouped.entry(id).or_default().push(f);
                 }
-            } else {
+            } else if let Some(node) = node {
                 grouped.entry(node.into()).or_default().push(f);
             }
         }
@@ -1403,6 +2047,9 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                     item["fix"].as_str().unwrap_or("")
                 );
             }
+            objective.push_str(
+                "\nUse the review report to identify the cause and fix it. In this assignment, inspect nearby files in your assigned scope that use the same mechanism. Fix instances of the same defect together. Leave unrelated issues alone and report any required changes outside your scope or changes to the goal or dependencies. In your report, list every changed project-relative path, which sibling locations you checked, your verification, and any findings that remain open.\n",
+            );
             if result["verdict"] == "INCOMPLETE" {
                 let left = uncovered(&result);
                 if !left.is_empty() {
@@ -1434,7 +2081,11 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         };
         let mut files = Vec::new();
         for item in &items {
-            files.extend(strings(&item["files"])?);
+            files.extend(
+                strings(&item["files"])?
+                    .into_iter()
+                    .filter(|path| safe_finding_path(path)),
+            );
         }
         Ok(files)
     };
@@ -1524,11 +2175,34 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         super::plan::record_node_routing_tx(db, task, &fix, &inherited)?;
         fixes.push(fix);
     }
+    let mut routes = finding_routes(
+        db,
+        task,
+        revision,
+        revision,
+        findings.map_or(&[], Vec::as_slice),
+    )?;
+    for route in &mut routes {
+        let scheduled: Vec<String> = if fallback.is_none() {
+            route["current_plan_nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|node| format!("_fix_{cycle}_{node}"))
+                .filter(|node| fixes.contains(node))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        route["repair_nodes"] = json!(scheduled);
+    }
     event_tx(
         db,
         task,
         "REVIEW_CHANGES_REQUESTED",
-        json!({"review":review,"fixes":fixes,"targeted":fallback.is_none(),"fallback":fallback}),
+        json!({"review":review,"revision":revision,"fixes":fixes,"targeted":fallback.is_none(),"fallback":fallback,
+            "findings":result["findings"],"finding_routes":routes}),
     )?;
     domain::state_tx(db, task, TaskState::Executing, None)
 }

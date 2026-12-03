@@ -17,6 +17,11 @@ impl J {
     /// The independently runnable baseline does not qualify the unrelated screens
     /// and follow-up actions of the full lifecycle. Use the same Start/question path.
     fn baseline_lifecycle(&mut self) -> Res<()> {
+        self.draft_to_question()?;
+        self.close_window()
+    }
+
+    fn draft_to_question(&mut self) -> Res<PathBuf> {
         let project = self.home.join("journey");
         self.launch("dark")?;
         self.loaded()?;
@@ -43,7 +48,184 @@ impl J {
         )?;
         self.open_task("baseline_draft_link", DRAFT_TITLE)?;
         self.start_and_question(Some(&db))?;
+        Ok(db)
+    }
+
+    fn conversation_workers(&mut self) -> Res<()> {
+        let db = self.draft_to_question()?;
+        self.wait_js("coordinator_question_author", 20, "return [...document.querySelectorAll('.ws-dc-from')].some(e => e.textContent.trim().toLowerCase() === 'question from the coordinator') ? 'yes' : ''")?;
+        self.fill("Your answer", "Explain the result, please.")?;
+        self.click_pointer("Send answer")?;
+        let saved_answer = "SELECT count(*) FROM runtime_events WHERE type='USER_ANSWER_RECEIVED'";
+        self.wait("one owner answer in fixture history", 60, |_| {
+            Ok(crate::installed::native::count(&db, saved_answer)? == 1)
+        })?;
+        let project = self.home.join("journey");
+        self.wait("settled real task with worker history", 90, |j| {
+            Ok(j.task_state(&project)?.as_deref() == Some("COMPLETED")
+                && j.text_seen("Owner decision explained."))
+        })?;
+        require(
+            crate::installed::native::count(
+                &db,
+                "SELECT count(*) FROM runtime_requests
+                 WHERE operation='project_write' AND request_key='conversation-edited-fixture'
+                   AND json_extract(result_json,'$.complete')=1
+                   AND json_extract(result_json,'$.reply.structuredContent.path')='work.txt'
+                   AND instr(json_extract(result_json,'$.reply.structuredContent.diff'),'after inline diff fixture')>0",
+            )? == 1,
+            "fixture has no exact completed edit and recorded diff",
+        )?;
+        let sql = "SELECT json_group_array(json_object(
+            'worker',worker,'attempt',attempt,'sequence',id,'at',delivered))
+            FROM (SELECT e.id,
+               json_extract(e.payload_json,'$.assignment_ref') AS worker,
+               json_extract(e.payload_json,'$.attempt') AS attempt,
+               json_extract(e.payload_json,'$.delivered_at') AS delivered
+            FROM runtime_events e
+            WHERE e.type='NATIVE_ATTEMPT_DELIVERY'
+              AND json_extract(e.payload_json,'$.first')=1
+              AND json_extract(e.payload_json,'$.role')='worker'
+              AND e.task_id = (SELECT e.runtime_task_id FROM workspace_tasks t
+                  JOIN workspace_executions e ON e.execution_id=t.execution_id
+                  ORDER BY t.rowid DESC LIMIT 1)
+            ORDER BY e.id)";
+        let history = crate::json::parse(&crate::installed::native::query(&db, sql)?)?;
+        let attempts = history
+            .as_arr()
+            .ok_or("worker delivery history unavailable")?;
+        require(
+            attempts.len() == 2,
+            "expected two distinct worker deliveries",
+        )?;
+        let first = text(&attempts[0], "worker");
+        let second = text(&attempts[1], "worker");
+        require(
+            !first.is_empty()
+                && !second.is_empty()
+                && first != second
+                && num(&attempts[0], "sequence") < num(&attempts[1], "sequence")
+                && text(&attempts[0], "at") <= text(&attempts[1], "at"),
+            "worker delivery order unavailable",
+        )?;
+        let task_path = self.path()?;
+        let id_list = crate::json::quote(&format!("{first},{second}"), true);
+        self.wait_js(
+            "conversation worker order matches retained delivery sequence",
+            30,
+            &format!("const rows = [...document.querySelectorAll('.task-conversation .conversation-attempt[data-worker-id]')]; return rows.map(el => el.dataset.workerId).join(',') === {id_list} ? 'yes' : '';"),
+        )?;
+        self.document_control_point(".task-conversation .timeline")?;
+        let scroll = capture(
+            std::process::Command::new("xdotool")
+                .args(["click", "--repeat", "7", "--delay", "45", "4"]),
+            std::time::Duration::from_secs(8),
+        )?;
+        require(
+            scroll.code == 0,
+            "could not scroll the native conversation up",
+        )?;
+        sleep_ms(500);
+        self.conversation_edited_path(first, &task_path)?;
+        for id in [first, second] {
+            let key = crate::json::quote(id, true);
+            let prefix = crate::json::quote(&format!("{task_path}/workers/"), true);
+            let selector = format!(".task-conversation .conversation-attempt[data-worker-id={key}] a.attempt-worker-link");
+            let link = crate::json::quote(&selector, true);
+            self.click_document_control(&selector)?;
+            self.wait_js(
+                "selected worker route and panel both bind the clicked assignment",
+                20,
+                &format!("const pane = document.querySelector('.work-dock:not([hidden]) .dock-worker-detail'), link = document.querySelector({link}), path = location.pathname; return link?.pathname === path && path.startsWith({prefix}) && decodeURIComponent(path.slice({prefix}.length)) === {key} && pane?.dataset.workerId === {key} && document.querySelector('.task-conversation:not([hidden])') ? 'yes' : '';"),
+            )?;
+            self.close_work_panel(&task_path)?;
+        }
+        self.step(
+            "conversation_worker_identity_and_delivery_order",
+            vec![("deliveries", history)],
+        );
+        self.streaming_preference()?;
         self.close_window()
+    }
+
+    fn streaming_preference(&mut self) -> Res<()> {
+        const CHECKBOX: &str = "Stream replies Show coordinator replies as they arrive. Turn off to read the recorded text when the reply ends. Stream replies";
+        let open_appearance = |j: &mut J| -> Res<()> {
+            j.click_pointer("Settings")?;
+            j.click_pointer("Appearance")?;
+            j.wait_found("native streaming checkbox", 20, CHECKBOX)?;
+            Ok(())
+        };
+        let state = |enabled| {
+            format!(
+            "const boxes = [...document.querySelectorAll('input[type=checkbox][aria-labelledby]')]; const matching = boxes.filter(box=>document.getElementById(box.getAttribute('aria-labelledby'))?.textContent.trim()==='Stream replies'); return matching.length === 1 && matching[0].checked === {enabled} ? 'yes' : '';",
+        )
+        };
+        open_appearance(self)?;
+        self.wait_js("streaming default enabled", 10, &state(true))?;
+        self.click_pointer(CHECKBOX)?;
+        self.wait_js("streaming disabled after physical click", 10, &state(false))?;
+        self.close_window()?;
+        self.relaunch("dark", "new window for persisted streaming setting")?;
+        open_appearance(self)?;
+        self.wait_js(
+            "streaming stays disabled across native relaunch",
+            10,
+            &state(false),
+        )?;
+        self.step("streaming_preference_survives_native_relaunch", vec![]);
+        Ok(())
+    }
+
+    fn conversation_edited_path(&mut self, worker: &str, task_path: &str) -> Res<()> {
+        let worker = crate::json::quote(worker, true);
+        let scope = format!(".task-conversation .conversation-attempt[data-worker-id={worker}]");
+        let disclosure = crate::json::quote(&format!("{scope} .attempt-toggle"), true);
+        let label = self.js(&format!("const target = document.querySelector({disclosure}); target?.scrollIntoView({{block: 'center'}}); return target?.getAttribute('aria-label') ?? '';"))?;
+        require(
+            label.starts_with("Show activity for "),
+            "expected closed exact worker disclosure",
+        )?;
+        self.click_document_control(&format!("{scope} .attempt-toggle"))?;
+        self.wait_js("clicked worker disclosure expands", 10, &format!("return document.querySelector({disclosure})?.getAttribute('aria-expanded') === 'true' ? 'yes' : '';"))?;
+        let edit = format!("{scope} .ws-file-context > button.ev-toggle");
+        let edit_selector = crate::json::quote(&edit, true);
+        self.wait_js(
+            "exact recorded Edited work.txt row in worker attempt",
+            20,
+            &format!("const rows = [...document.querySelectorAll({edit_selector})]; return rows.length === 1 && rows[0].querySelector('.step-l')?.textContent.trim() === 'Edited' && rows[0].querySelector('.step-t')?.textContent.trim().split('/').at(-1) === 'work.txt' && rows[0].getAttribute('aria-expanded') === 'false' ? 'yes' : '';"),
+        )?;
+        self.click_document_control(&edit)?;
+        let task = crate::json::quote(task_path, true);
+        self.wait_js(
+            "physical left click opens committed diff inline and stays in conversation",
+            20,
+            &format!("const row = document.querySelector({edit_selector}), detail = document.getElementById(row?.getAttribute('aria-controls') ?? ''); return location.pathname === {task} && row?.getAttribute('aria-expanded') === 'true' && detail?.querySelector('.diff')?.textContent.includes('after inline diff fixture') ? 'yes' : '';"),
+        )?;
+        self.right_click_document_control(&edit)?;
+        self.wait_js(
+            "physical right click opens the same file's context actions",
+            20,
+            "const m = document.querySelector('.ws-path-pop:popover-open'); return m?.querySelector('.ws-path-value')?.textContent.trim().endsWith('/work.txt') && [...m.querySelectorAll('button')].some(b=>b.textContent.trim()==='Open in Code') ? 'yes' : '';",
+        )?;
+        let position = self.js("return String([...document.querySelector('.ws-path-pop:popover-open .ws-path-actions').children].findIndex(b => b.textContent.trim() === 'Open in Code') + 1);")?;
+        let index = position
+            .parse::<usize>()
+            .map_err(|_| "invalid file menu index")?;
+        require(index > 0, "missing Open in Code context action")?;
+        self.click_document_control(&format!(
+            ".ws-path-pop:popover-open .ws-path-actions > button:nth-child({index})"
+        ))?;
+        self.wait_js(
+            "Code opens the actual edited file only through context action",
+            20,
+            &format!("return location.pathname === {task} + '/code' && new URLSearchParams(location.search).get('file') === 'work.txt' ? 'yes' : '';"),
+        )?;
+        self.step(
+            "conversation_recorded_edit_inline_and_context_code",
+            vec![("file", s("work.txt"))],
+        );
+        self.close_work_panel(task_path)
     }
 
     fn start_and_question(&mut self, baseline_db: Option<&Path>) -> Res<()> {
@@ -153,7 +335,10 @@ impl J {
         ];
         let ok = needed.iter().all(|k| flag(&engine, k))
             && num(&engine, "scrollbar") == 11.0
-            && num(&engine, "cyrillicDesign") != num(&engine, "cyrillicSans")
+            && flag(&engine, "fonts.bundledValid")
+            && ["sansCyrillic", "serifCyrillic", "monoCyrillic"]
+                .iter()
+                .all(|key| flag(&engine, &format!("fonts.{key}.valid")))
             && flag(&engine, "pageMenu")
             && text(&engine, "linkDrag") == "none";
         if ok {
@@ -192,6 +377,7 @@ impl J {
         self.bundled_window()?;
         self.loaded()?;
         self.audit("home at launch", "dark")?;
+        native_surface(&mut self.run, &mut self.st)?;
         self.engine_features()?;
         if self.st.wayland {
             let native = self.q("@native")?;
@@ -210,14 +396,7 @@ impl J {
         self.popovers("home no project")?;
         self.close_button()?;
         self.relaunch("light", "light_window")?;
-        let surface = self.q("@native")?;
-        let white = (0..3).all(|i| num(&surface, &format!("background.{i}")) == 255.0);
-        if !white {
-            self.fail(
-                "window_background_is_not_the_surface",
-                vec![("native", surface)],
-            );
-        }
+        native_surface(&mut self.run, &mut self.st)?;
         self.common_screens("no project", "light")?;
         self.popovers("home no project light")?;
         self.close_window()
@@ -226,31 +405,39 @@ impl J {
     /// What the page says about the project-folder choices of the task form, and whether a separate worktree is offered.
     pub fn worktree_choice(&mut self, project: &PathBuf) -> Res<()> {
         let radios = self.q("return JSON.stringify([...document.querySelectorAll('label.rc')].map(l => { const i = l.querySelector('input'); return {label: l.textContent.trim().replace(/\\s+/g, ' ').slice(0, 160), disabled: !!i?.disabled, title: l.title || i?.title || ''}; }));")?;
-        let separate = radios
-            .as_arr()
-            .unwrap_or(&[])
-            .iter()
-            .find(|r| text(r, "label").contains("Separate worktree"))
-            .cloned();
-        match separate {
-            Some(radio) if !flag(&radio, "disabled") => self.step(
+        let branches = self.q("return JSON.stringify([...document.querySelectorAll('select')].find(select => ['Working branch','Рабочая ветка'].includes(select.getAttribute('aria-label')))?.querySelectorAll('option').length > 1 || false);")?;
+        if branches == Value::Bool(true) {
+            self.step(
                 "task_worktree_choice_and_helper_exclusion",
-                vec![("choices", radios)],
-            ),
-            Some(radio) => {
-                let words = text(&radio, "label").to_string();
-                let title = text(&radio, "title").to_string();
-                self.not_applicable(
+                vec![("workingBranch", branches)],
+            );
+        } else {
+            let separate = radios
+                .as_arr()
+                .unwrap_or(&[])
+                .iter()
+                .find(|r| text(r, "label").contains("Separate worktree"))
+                .cloned();
+            match separate {
+                Some(radio) if !flag(&radio, "disabled") => self.step(
+                    "task_worktree_choice_and_helper_exclusion",
+                    vec![("choices", radios)],
+                ),
+                Some(radio) => {
+                    let words = text(&radio, "label").to_string();
+                    let title = text(&radio, "title").to_string();
+                    self.not_applicable(
+                        "task_worktree_choice",
+                        "the native host reports task worktrees unavailable",
+                        obj(vec![("label", s(words)), ("title", s(title))]),
+                    );
+                }
+                None => self.not_applicable(
                     "task_worktree_choice",
-                    "the native host reports task worktrees unavailable",
-                    obj(vec![("label", s(words)), ("title", s(title))]),
-                );
+                    "the task form offers no separate-worktree choice on this host",
+                    obj(vec![("choices", radios)]),
+                ),
             }
-            None => self.not_applicable(
-                "task_worktree_choice",
-                "the task form offers no separate-worktree choice on this host",
-                obj(vec![("choices", radios)]),
-            ),
         }
         let status = capture(
             std::process::Command::new("git")
@@ -282,6 +469,31 @@ pub(super) fn drive(j: &mut J) -> Res<()> {
     if wanted("common") {
         j.no_project_screens()?;
     }
+    if only.as_deref() == Some("typography") {
+        j.launch("dark")?;
+        j.bundled_window()?;
+        j.loaded()?;
+        let engine = j.st.query(ENGINE, 15)?;
+        let fonts = engine.req("fonts")?.clone();
+        let observed = [
+            "sansLatin",
+            "sansCyrillic",
+            "serifLatin",
+            "serifCyrillic",
+            "monoLatin",
+            "monoCyrillic",
+        ];
+        let ok = flag(&fonts, "bundledValid")
+            && observed
+                .iter()
+                .all(|key| flag(&fonts, &format!("{key}.valid")));
+        j.check(
+            "workspace_font_order_and_fallbacks",
+            ok,
+            vec![("fonts", fonts)],
+        );
+        return j.close_window();
+    }
     // The owner controls on their own, to iterate on them without the whole journey.
     if only.as_deref() == Some("controls") {
         let project = j.home.join("journey");
@@ -297,6 +509,9 @@ pub(super) fn drive(j: &mut J) -> Res<()> {
     }
     if only.as_deref() == Some("baseline") {
         return j.baseline_lifecycle();
+    }
+    if only.as_deref() == Some("conversation-workers") {
+        return j.conversation_workers();
     }
     if wanted("lifecycle") {
         j.lifecycle()?;
@@ -478,7 +693,7 @@ impl J {
         self.open_task("task_link", DRAFT_TITLE)?;
         sleep_ms(300);
         self.audit("task session draft", "dark")?;
-        self.inspector_open("task session draft")?;
+        self.work_panel_closed("task session draft")?;
         self.start_and_question(None)?;
         self.audit("task session question", "dark")?;
         self.popovers("task session question")?;
@@ -515,20 +730,23 @@ impl J {
         })?;
         self.step("runtime_owned_result", vec![]);
         self.audit("task session result", "light")?;
-        self.inspector_open("task session result")?;
+        self.work_panel_closed("task session result")?;
         let task_at = self.path()?;
-        for href in self.follow("a.td-link")? {
+        self.click("Work panel")?;
+        self.work_panel_open()?;
+        for href in self.follow(".work-dock:not([hidden]) .work-dock-tab:not([aria-current])")? {
             self.open_link(&href)?;
             sleep_ms(200);
+            self.work_panel_open()?;
             self.audit(
                 &format!("result tab {}", href.rsplit('/').next().unwrap_or("")),
                 "light",
             )?;
         }
-        self.go(&task_at)?;
-        sleep_ms(300);
+        self.close_work_panel(&task_at)?;
         // A finished worker's stream is its whole history, read-only, with its result at the end.
-        let finished = self.follow("a.wins")?;
+        self.worker_roster(&task_at)?;
+        let finished = self.follow(".work-dock-overview .wg:last-of-type ~ a.wcard")?;
         self.open_link(&finished[0])?;
         sleep_ms(300);
         let history = self.yes("return document.querySelector('.livepane .stream .stream-in') && !document.querySelector('.livepane .dock-w textarea:not([disabled])') ? 'yes' : '';")?;
@@ -590,7 +808,7 @@ impl J {
         let executing = self.task_state(&project)?.as_deref() == Some("EXECUTING");
         self.check("streaming_survives_window_close", executing, vec![]);
         self.audit("task session streaming", "dark")?;
-        self.inspector_open("task session streaming")?;
+        self.work_panel_closed("task session streaming")?;
         // Saved on the machine but not delivered; Edit restores the composer without starting a turn.
         self.fill("Message", "Queued from the audit")?;
         self.click("Queue")?;
@@ -608,6 +826,7 @@ impl J {
         self.wait_text("durable_queue_restored", 30, "Queued from the audit")?;
         let lost = self.text_seen("may be lost if the app closes");
         self.check("queue_survives_window_close", !lost, vec![]);
+        self.click("Actions for queued message 1")?;
         self.click("Edit")?;
         self.wait_js("edit_returns_to_the_field", 15, "return !document.querySelector('.queue') && document.querySelector('[aria-label=\"Message\"]').value === 'Queued from the audit' ? 'yes' : ''")?;
         self.step("queue_and_edit", vec![]);
@@ -633,24 +852,21 @@ impl J {
             vec![("through", s("service, native peer, port and screen"))],
         );
         self.audit("task session with workers", "dark")?;
-        self.inspector_open("task session with workers")?;
-        let tabs = self.follow("a.td-link")?;
-        for href in &tabs {
-            self.open_link(href)?;
+        self.work_panel_closed("task session with workers")?;
+        self.click("Work panel")?;
+        self.work_panel_open()?;
+        for href in self.follow(".work-dock:not([hidden]) .work-dock-tab:not([aria-current])")? {
+            self.open_link(&href)?;
             sleep_ms(200);
+            self.work_panel_open()?;
             self.audit(
                 &format!("task tab {}", href.rsplit('/').next().unwrap_or("")),
                 "dark",
             )?;
         }
-        let workers_tab = tabs
-            .iter()
-            .find(|h| h.ends_with("/workers"))
-            .cloned()
-            .ok_or("no_workers_tab")?;
-        self.open_link(&workers_tab)?;
-        sleep_ms(200);
-        for href in self.follow(".wlist a.wcard")? {
+        self.close_work_panel(&hold_at)?;
+        self.worker_roster(&hold_at)?;
+        for href in self.follow(".work-dock-overview a.wcard")? {
             self.open_link(&href)?;
             sleep_ms(200);
             self.audit(
@@ -658,8 +874,9 @@ impl J {
                 "dark",
             )?;
             self.popovers(&format!("worker {}", href.rsplit('/').next().unwrap_or("")))?;
+            self.worker_roster(&hold_at)?;
         }
-        let live = self.q("return JSON.stringify([...document.querySelectorAll('a.wcard')].filter(a => a.textContent.includes('Working')).map(a => a.getAttribute('href')));")?;
+        let live = self.q("return JSON.stringify([...document.querySelectorAll('.work-dock-overview a.wcard')].filter(a => a.textContent.includes('Working')).map(a => a.getAttribute('href')));")?;
         let live_href = live
             .as_arr()
             .and_then(|a| a.first())
@@ -668,8 +885,7 @@ impl J {
             .to_string();
         self.open_link(&live_href)?;
         sleep_ms(300);
-        // The worker's card is the way to its live view: there is no intermediate pane or Full view switch, so the opened page itself
-        // holds the running worker's heading, its activity stream and its message composer.
+        // The dock holds the worker's activity and composer beside the task conversation.
         let live_view = self.yes("return location.pathname.includes('/workers/') && document.querySelector('.livepane .d-h .d-title') && document.querySelector('.livepane .stream .stream-in') && document.querySelector('.livepane .dock-w textarea') ? 'yes' : '';")?;
         self.check("worker_live_view", live_view, vec![]);
         self.audit("worker live view", "dark")?;
@@ -697,7 +913,7 @@ impl J {
             vec![("heading", s(first_line))],
         );
         self.audit("task session result after hold", "dark")?;
-        self.inspector_open("task session result after hold")?;
+        self.work_panel_closed("task session result after hold")?;
         let guidance_url = self.worker_controls(&project)?;
         self.project_views(&guidance_url)?;
         self.offline_screens(&guidance_url)

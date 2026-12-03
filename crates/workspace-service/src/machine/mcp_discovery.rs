@@ -71,7 +71,10 @@ fn configuration(
     registry: Option<&std::path::Path>,
 ) -> Fallible<Spec> {
     let folder = project_config::owner_folder(config).map_err(|_| "PortableError")?;
-    let file = registry.map_or_else(|| folder.join("mcp-servers.json"), std::path::Path::to_path_buf);
+    let file = registry.map_or_else(
+        || folder.join("mcp-servers.json"),
+        std::path::Path::to_path_buf,
+    );
     let saved = project_config::read_plain(&file, true)
         .map_err(|_| "PortableError")?
         .map(|b| serde_json::from_slice::<Value>(&b).map_err(|_| "PortableError"))
@@ -481,17 +484,16 @@ async fn discover_with_registry(
 
 /// Marketplace uses only a resolved and loader-validated entry. In particular,
 /// it never reads or inherits stored env values or the registry's default mode.
-pub(super) async fn marketplace(
-    entry: &Value,
-    deadline: std::time::Instant,
-) -> Result<Vec<Value>> {
+pub(super) async fn marketplace(entry: &Value, deadline: std::time::Instant) -> Result<Vec<Value>> {
     let spec = Spec {
         name: String::new(),
         command: text(&entry["command"]).map_err(|_| marketplace_failed())?,
         args: strings(&entry["args"]).map_err(|_| marketplace_failed())?,
         env: serde_json::from_value(entry["env"].clone()).map_err(|_| marketplace_failed())?,
-        reads: serde_json::from_value(entry["read_paths"].clone()).map_err(|_| marketplace_failed())?,
-        writes: serde_json::from_value(entry["write_paths"].clone()).map_err(|_| marketplace_failed())?,
+        reads: serde_json::from_value(entry["read_paths"].clone())
+            .map_err(|_| marketplace_failed())?,
+        writes: serde_json::from_value(entry["write_paths"].clone())
+            .map_err(|_| marketplace_failed())?,
         runtime_env: vec![],
         network: false,
         env_order: vec![],
@@ -511,14 +513,20 @@ pub(super) async fn marketplace(
             _ => marketplace_failed(),
         })?;
     if rows.is_empty() {
-        return Err(refuse("mcp_marketplace_probe_empty", "The server listed no tools."));
+        return Err(refuse(
+            "mcp_marketplace_probe_empty",
+            "The server listed no tools.",
+        ));
     }
 
     let name = regex::Regex::new(r"^[A-Za-z0-9_.:-]{1,128}$").unwrap();
     let mut seen = std::collections::BTreeSet::new();
     rows.iter()
         .map(|row| {
-            let n = row["name"].as_str().filter(|n| name.is_match(n)).ok_or_else(marketplace_failed)?;
+            let n = row["name"]
+                .as_str()
+                .filter(|n| name.is_match(n))
+                .ok_or_else(marketplace_failed)?;
             // The installed relay rejects listed tools without object schemas.
             if !row["inputSchema"].is_object() {
                 return Err(marketplace_failed());
@@ -526,7 +534,10 @@ pub(super) async fn marketplace(
             // Never return or grant a redacted placeholder. A peer that echoes
             // an environment value in a name cannot produce a usable probe.
             if !seen.insert(n)
-                || spec.env.values().any(|value| !value.is_empty() && n.contains(value))
+                || spec
+                    .env
+                    .values()
+                    .any(|value| !value.is_empty() && n.contains(value))
             {
                 return Err(marketplace_failed());
             }
@@ -544,7 +555,10 @@ pub(super) async fn marketplace(
 }
 
 fn marketplace_failed() -> Refused {
-    refuse("mcp_marketplace_probe_failed", "Could not list tools for the validated draft.")
+    refuse(
+        "mcp_marketplace_probe_failed",
+        "Could not list tools for the validated draft.",
+    )
 }
 
 async fn observe(
@@ -572,23 +586,25 @@ async fn observe(
     let sandbox = if spec.uncontained {
         None
     } else {
-        if spec
-            .reads
-            .iter()
-            .chain(&spec.writes)
-            .any(|p| {
-                if marketplace_deadline.is_some() {
-                    // Cache contents may contain legitimate package symlinks.
-                    // Use the attachment runner's grant checks on the leaf.
-                    !p.is_dir() || crate::native_mcp::guard_grant(p, Path::new(&home)).is_err()
-                } else {
-                    !grant(p, &root)
-                }
-            })
-        {
-            return Err(json!({"ok":false,"code":"path_refused","message":"A sandbox grant is private, missing or a symlink. Correct it before retrying."}));
+        if spec.reads.iter().chain(&spec.writes).any(|p| {
+            if marketplace_deadline.is_some() {
+                // Cache contents may contain legitimate package symlinks.
+                // Use the attachment runner's grant checks on the leaf.
+                !p.is_dir() || crate::native_mcp::guard_grant(p, Path::new(&home)).is_err()
+            } else {
+                !grant(p, &root)
+            }
+        }) {
+            return Err(
+                json!({"ok":false,"code":"path_refused","message":"A sandbox grant is private, missing or a symlink. Correct it before retrying."}),
+            );
         }
-        match crate::native_sandbox::Sandbox::external(&root, Path::new(&home), &runtime, &spec.writes) {
+        match crate::native_sandbox::Sandbox::external(
+            &root,
+            Path::new(&home),
+            &runtime,
+            &spec.writes,
+        ) {
             Ok(s) => Some(s),
             Err(_) => return Err(unsupported("sandbox", "OSError")),
         }

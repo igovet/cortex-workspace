@@ -24,7 +24,7 @@ function fixture() {
   const read = vi.fn(async () => [savedFile]);
   const close = vi.fn();
   let answer = {ok:false,message:"The task changed",requestId:"r",outcome:"stale_version"};
-  const ws = {store:{machineLoaded:() => true,optionsKnown:() => true,overviewLoaded:() => true,overviewIssue:() => null,wantOverview:() => {},state:held,index:() => buildIndex(held(),1),mode:"real",readTaskAttachments:read,receipt:() => null,clock:() => 1,now:1},
+  const ws = {store:{machineLoaded:() => true,optionsKnown:() => true,overviewLoaded:() => true,overviewIssue:() => null,wantOverview:() => {},state:held,index:() => buildIndex(held(),1),mode:"real",repositoryRead:() => undefined,readTaskAttachments:read,receipt:() => null,clock:() => 1,now:1},
     machine:() => machine,can:() => true,gate:() => undefined,needs:() => ({}),
     run:async (command: WorkspaceCommand) => { commands.push(command); return answer; },
     voiceAvailable:() => false,voice:undefined,t:() => "",router:{route:() => ({name:"archive",machine:machine.id})},

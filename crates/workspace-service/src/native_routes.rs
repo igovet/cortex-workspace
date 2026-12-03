@@ -43,7 +43,9 @@ pub(crate) fn is_alias_model(id: &str) -> bool {
 }
 pub(crate) fn is_concrete_effort(id: &str) -> bool {
     let id = id.trim();
-    !id.is_empty() && !id.eq_ignore_ascii_case("default") && !id.eq_ignore_ascii_case("engine_default")
+    !id.is_empty()
+        && !id.eq_ignore_ascii_case("default")
+        && !id.eq_ignore_ascii_case("engine_default")
 }
 
 /// The Cortex-owned launch mode a Codex engine advertises once the worker permission profile is
@@ -52,7 +54,12 @@ pub(crate) fn is_concrete_effort(id: &str) -> bool {
 fn launch_detail(pair: &(String, String)) -> bool {
     pair.0 == "mode" && pair.1 == crate::native_engine_policy::CODEX_WORKER_PROFILE_MODE
 }
-fn route_hash(engine: &Value, connection_id: &Value, model: &Value, pairs: &[(String, String)]) -> String {
+fn route_hash(
+    engine: &Value,
+    connection_id: &Value,
+    model: &Value,
+    pairs: &[(String, String)],
+) -> String {
     let body = json!({
         "engine": engine, "connection_id": connection_id,
         "model": model, "supported_parameters": pairs,
@@ -90,26 +97,41 @@ pub(crate) fn accepted_route_id(
 }
 /// Every id the retained snapshots of one connection ever gave each model, for resolving a saved
 /// id the current catalogue no longer carries. Bounded: the newest snapshots only.
-pub(crate) fn retained_route_ids(state: &Path, connection_id: &str) -> BTreeMap<String, BTreeSet<String>> {
+pub(crate) fn retained_route_ids(
+    state: &Path,
+    connection_id: &str,
+) -> BTreeMap<String, BTreeSet<String>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let directory = state.join("cortex/catalog").join(connection_id);
-    let Ok(read) = std::fs::read_dir(&directory) else { return out };
+    let Ok(read) = std::fs::read_dir(&directory) else {
+        return out;
+    };
     let mut files: Vec<_> = read
         .flatten()
-        .filter(|f| f.file_name().to_str().is_some_and(|s| s.starts_with("cs_") && s.ends_with(".json")))
+        .filter(|f| {
+            f.file_name()
+                .to_str()
+                .is_some_and(|s| s.starts_with("cs_") && s.ends_with(".json"))
+        })
         .collect();
     files.sort_by_key(|f| std::cmp::Reverse(f.metadata().and_then(|m| m.modified()).ok()));
     for file in files.into_iter().take(64) {
-        let Ok(bytes) = std::fs::read(file.path()) else { continue };
+        let Ok(bytes) = std::fs::read(file.path()) else {
+            continue;
+        };
         if bytes.len() as u64 > MAX_JSON {
             continue;
         }
-        let Ok(snapshot) = serde_json::from_slice::<Value>(&bytes) else { continue };
+        let Ok(snapshot) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
         for entry in snapshot["entries"].as_array().into_iter().flatten() {
             let r = &entry["route"];
             if let (Some(model), Some(id)) = (r["model"].as_str(), r["id"].as_str()) {
                 if r["connection_id"] == connection_id {
-                    out.entry(model.to_owned()).or_default().insert(id.to_owned());
+                    out.entry(model.to_owned())
+                        .or_default()
+                        .insert(id.to_owned());
                 }
             }
         }
@@ -175,9 +197,7 @@ pub struct RouteEnvironment {
     pub routing_override: Option<PathBuf>,
 }
 impl RouteEnvironment {
-    pub(crate) fn user_state(
-        var: impl Fn(&str) -> Option<std::ffi::OsString>,
-    ) -> Option<PathBuf> {
+    pub(crate) fn user_state(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
         var("XDG_STATE_HOME")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
@@ -217,10 +237,8 @@ impl RouteEnvironment {
             environment.config = config
                 .launch_config_root()
                 .unwrap_or_else(|| config.state_dir.join("config"));
-            environment.state = Self::workspace_dev_state(
-                &config.state_dir,
-                config.launch.dev_state.as_deref(),
-            );
+            environment.state =
+                Self::workspace_dev_state(&config.state_dir, config.launch.dev_state.as_deref());
             if config.launch.extracted_dev {
                 environment.routing_override = None;
             }
@@ -339,7 +357,8 @@ fn codex_rollout_quota(environment: &RouteEnvironment, connection: &str, home: &
             .fold(f64::NEG_INFINITY, f64::max)
     };
     if private.as_object().is_some_and(|m| !m.is_empty())
-        && (native.as_object().is_none_or(|m| m.is_empty()) || observed(&private) > observed(&native))
+        && (native.as_object().is_none_or(|m| m.is_empty())
+            || observed(&private) > observed(&native))
     {
         private
     } else {
@@ -496,8 +515,12 @@ impl SelectedRoute {
             let environment = self.environment.clone();
             let record = self.candidate.connection.clone();
             launch.codex_launcher = Some(CodexLauncher::new(move || {
-                catalog::codex_session_launcher(&environment, &record)
-                    .map_err(|reason| cortex_engine::Error::InvalidField { field: "codex_launcher".into(), reason })
+                catalog::codex_session_launcher(&environment, &record).map_err(|reason| {
+                    cortex_engine::Error::InvalidField {
+                        field: "codex_launcher".into(),
+                        reason,
+                    }
+                })
             }));
         }
         Ok(launch)
@@ -843,7 +866,10 @@ impl RouteResolver {
             Ok(base) if matches[0].route_id() == base.route_id() => base.parameters.clone(),
             _ => BTreeMap::new(),
         };
-        if let Some(effort) = settings["effort"].as_str().filter(|s| is_concrete_effort(s)) {
+        if let Some(effort) = settings["effort"]
+            .as_str()
+            .filter(|s| is_concrete_effort(s))
+        {
             parameters.insert("thought_level".into(), effort.into());
         }
         self.selected(matches[0], serde_json::to_value(parameters)?, "owner_task")
@@ -862,13 +888,24 @@ impl RouteResolver {
                 continue;
             }
             let history = retained_route_ids(&self.environment.state, c.connection_id());
-            for other in self.candidates.iter().filter(|o| o.connection_id() == c.connection_id()) {
-                if history.get(other.model()).is_some_and(|ids| ids.contains(saved)) {
+            for other in self
+                .candidates
+                .iter()
+                .filter(|o| o.connection_id() == c.connection_id())
+            {
+                if history
+                    .get(other.model())
+                    .is_some_and(|ids| ids.contains(saved))
+                {
                     found.insert(other.route_id().to_owned());
                 }
             }
         }
-        if found.len() == 1 { found.into_iter().next().unwrap() } else { saved.to_owned() }
+        if found.len() == 1 {
+            found.into_iter().next().unwrap()
+        } else {
+            saved.to_owned()
+        }
     }
     /// A coordinator resolved at task start, kept as its exact route identity.
     fn pin(&self, settings: &Value) -> CoreResult<Value> {
@@ -887,7 +924,9 @@ impl RouteResolver {
         let matches: Vec<_> = self
             .candidates
             .iter()
-            .filter(|c| self.allowed(c, false) && c.route_id() == id && self.coordinator_eligible(c))
+            .filter(|c| {
+                self.allowed(c, false) && c.route_id() == id && self.coordinator_eligible(c)
+            })
             .collect();
         if matches.len() != 1 {
             return refuse("native_task_route_unavailable");
@@ -1238,9 +1277,12 @@ impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
             {
                 return Ok(true);
             }
-            selected.parameters.get("thought_level").map_or_else(BTreeMap::new, |effort| {
-                BTreeMap::from([("thought_level".to_owned(), effort.clone())])
-            })
+            selected
+                .parameters
+                .get("thought_level")
+                .map_or_else(BTreeMap::new, |effort| {
+                    BTreeMap::from([("thought_level".to_owned(), effort.clone())])
+                })
         } else {
             selected.parameters.clone()
         };
@@ -1299,8 +1341,7 @@ impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
         plan: &Value,
         evidence: &cortex_core::routing::Evidence,
     ) -> CoreResult<Value> {
-        self.resolver(root)?
-            .previews(plan, evidence)
+        self.resolver(root)?.previews(plan, evidence)
     }
     fn mcp_registry(&self) -> CoreResult<crate::native_mcp::Registry> {
         let bundle = crate::native_mcp::bundled_directory(&self.relay);
@@ -1323,8 +1364,7 @@ impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
         self.resolver(root)?.sprint_route(complexity)
     }
     fn select(&self, root: &Path, settings: &Value, id: &str, value: &str) -> CoreResult<Value> {
-        self.resolver(root)?
-            .select(root, settings, id, value)
+        self.resolver(root)?.select(root, settings, id, value)
     }
     fn listing(&self, root: &Path) -> Vec<Value> {
         self.resolver(root)
@@ -1454,7 +1494,9 @@ fn valid_tiers(v: &Value) -> bool {
 mod route_identity_tests {
     use super::*;
     fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
-        list.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()
+        list.iter()
+            .map(|(k, v)| ((*k).into(), (*v).into()))
+            .collect()
     }
     /// Pairs the Codex engine advertised before and after the worker permission profile existed.
     fn codex(with_profile: bool) -> Vec<(String, String)> {
@@ -1480,7 +1522,12 @@ mod route_identity_tests {
     const GOLDEN: &str = "xr_5f46d413ac842d86e4b25f1a";
     const WITH_PROFILE_BUILD: &str = "xr_03485bd94a43755028acf08a";
     fn id(p: Vec<(String, String)>) -> String {
-        catalog_route_id(&json!("codex-acp"), &json!("cn_8944f22487be"), &json!("gpt-6.2-sol"), p)
+        catalog_route_id(
+            &json!("codex-acp"),
+            &json!("cn_8944f22487be"),
+            &json!("gpt-6.2-sol"),
+            p,
+        )
     }
     #[test]
     fn a_route_id_ignores_the_cortex_launch_profile_mode() {
@@ -1496,14 +1543,27 @@ mod route_identity_tests {
     }
     #[test]
     fn an_id_derived_with_the_profile_mode_is_accepted_and_normalised() {
-        let (e, c, m) = (json!("codex-acp"), json!("cn_8944f22487be"), json!("gpt-6.2-sol"));
+        let (e, c, m) = (
+            json!("codex-acp"),
+            json!("cn_8944f22487be"),
+            json!("gpt-6.2-sol"),
+        );
         for stored in [GOLDEN, WITH_PROFILE_BUILD] {
             assert_eq!(
                 accepted_route_id(&json!(stored), &e, &c, &m, codex(true)).as_deref(),
                 Some(GOLDEN)
             );
         }
-        assert_eq!(accepted_route_id(&json!("xr_000000000000000000000000"), &e, &c, &m, codex(true)), None);
+        assert_eq!(
+            accepted_route_id(
+                &json!("xr_000000000000000000000000"),
+                &e,
+                &c,
+                &m,
+                codex(true)
+            ),
+            None
+        );
     }
     #[test]
     fn retained_snapshots_map_an_old_id_to_its_model() {

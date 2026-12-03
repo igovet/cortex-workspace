@@ -7,7 +7,10 @@
 //! Effects use no-follow directory descriptors. A durable started receipt
 //! precedes each effect, so an uncertain outcome is never repeated.
 use crate::{
-    native_project::{digest, lease_denial, missing_parents, open_project_root, openat, safe, writable_target, WorkerLeaseFence},
+    native_project::{
+        digest, lease_denial, missing_parents, open_project_root, openat, safe, writable_target,
+        WorkerLeaseFence,
+    },
     native_sessions::ClientPermissions,
 };
 use cortex_core::{

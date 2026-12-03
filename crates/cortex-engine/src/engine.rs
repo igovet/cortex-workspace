@@ -37,6 +37,7 @@ pub trait PermissionPolicy: Send + Sync + 'static {
     ) -> FutureResult<'a, PermissionDecision>;
 }
 pub const TERMINAL_PROMPT_GRACE: Duration = Duration::from_secs(10);
+const EVENT_QUEUE_CAPACITY: usize = 256;
 pub enum PermissionDecision {
     Cancelled,
     Selected(String),
@@ -67,14 +68,19 @@ struct PromptActivity {
 impl PromptActivity {
     fn observe(&mut self, update: &Value) {
         match update["sessionUpdate"].as_str() {
-            Some("available_commands_update" | "current_mode_update" | "config_option_update"
-                | "session_info_update") => {}
-            Some("agent_message_chunk") if self.notice.is_none()
-                && update["content"]["type"] == "text" =>
+            Some(
+                "available_commands_update"
+                | "current_mode_update"
+                | "config_option_update"
+                | "session_info_update",
+            ) => {}
+            Some("agent_message_chunk")
+                if self.notice.is_none() && update["content"]["type"] == "text" =>
             {
                 // Some pinned v1 adapters echo their terminal error as one text
                 // update. Retain it in-flight only, never in the decoded error.
-                self.notice = update["content"]["text"].as_str()
+                self.notice = update["content"]["text"]
+                    .as_str()
                     .filter(|s| s.len() <= 4096 && !s.trim().is_empty())
                     .map(|s| s.trim().to_owned());
                 self.work |= self.notice.is_none();
@@ -84,23 +90,30 @@ impl PromptActivity {
     }
 
     fn before_work(&self, error: &Value) -> bool {
-        !self.work && self.notice.as_ref().is_none_or(|text| {
-            // Equality recognizes an echo of this exact RPC error, not a rate
-            // limit from prose. The RPC still needs an allowlisted typed code.
-            [error["message"].as_str(), error["data"]["message"].as_str()]
-                .into_iter().flatten().any(|message| message.trim() == text)
-        })
+        !self.work
+            && self.notice.as_ref().is_none_or(|text| {
+                // Equality recognizes an echo of this exact RPC error, not a rate
+                // limit from prose. The RPC still needs an allowlisted typed code.
+                [error["message"].as_str(), error["data"]["message"].as_str()]
+                    .into_iter()
+                    .flatten()
+                    .any(|message| message.trim() == text)
+            })
     }
 
     fn observe_mcp(&mut self, update: &Value) {
-        let Some(id) = update["toolCallId"].as_str().filter(|id| !id.is_empty() && id.len() <= 256) else {
+        let Some(id) = update["toolCallId"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 256)
+        else {
             return;
         };
         let event = update["sessionUpdate"].as_str();
         let status = update["status"].as_str();
         if let Some(binding) = self.mcp_calls.get_mut(id) {
             if event == Some("tool_call")
-                || (event == Some("tool_call_update") && matches!(status, Some("completed" | "failed" | "cancelled")))
+                || (event == Some("tool_call_update")
+                    && matches!(status, Some("completed" | "failed" | "cancelled")))
             {
                 *binding = None;
             }
@@ -117,9 +130,13 @@ impl PromptActivity {
             && matches!(status, Some("pending" | "in_progress"))
             && input["server"] == "cortex"
         {
-            input["tool"].as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 128
-                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+            input["tool"]
+                .as_str()
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 128
+                        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                })
                 .map(str::to_owned)
         } else {
             None
@@ -130,8 +147,10 @@ impl PromptActivity {
     fn take_mcp(&mut self, params: &Value) -> Option<String> {
         let call = &params["toolCall"];
         if params["_meta"]["is_mcp_tool_approval"] != true
-            || call["kind"] != "execute" || call["status"] != "pending"
-            || call.get("name").is_some() || call.get("rawInput").is_some()
+            || call["kind"] != "execute"
+            || call["status"] != "pending"
+            || call.get("name").is_some()
+            || call.get("rawInput").is_some()
         {
             return None;
         }
@@ -413,7 +432,9 @@ impl Drop for TurnGuard {
 impl Inner {
     fn bind_codex_mcp_approval(&self, session: &str, params: &mut Value) {
         let mut pending = self.pending.lock().unwrap();
-        let prompt = pending.values_mut().filter_map(|p| p.prompt.as_mut())
+        let prompt = pending
+            .values_mut()
+            .filter_map(|p| p.prompt.as_mut())
             .find(|p| p.session == session);
         if let Some(tool) = prompt.and_then(|p| p.take_mcp(params)) {
             params["toolCall"]["name"] = Value::String(format!("mcp__cortex__{tool}"));
@@ -525,7 +546,12 @@ impl Inner {
             let prompt = (method == "session/prompt")
                 .then(|| params["sessionId"].as_str())
                 .flatten()
-                .map(|session| PromptActivity { session: session.to_owned(), notice: None, work: false, mcp_calls: HashMap::new() });
+                .map(|session| PromptActivity {
+                    session: session.to_owned(),
+                    notice: None,
+                    work: false,
+                    mcp_calls: HashMap::new(),
+                });
             p.insert(id, PendingCall { reply: tx, prompt });
         }
         let _guard = PendingGuard {
@@ -592,10 +618,9 @@ impl Engine {
                 .as_ref()
                 .map_or_else(|| path.to_path_buf(), |c| c.view_path(path));
             let mut config: Value =
-                serde_json::from_str(&crate::environment::codex_thread_config())
-                    .map_err(|_| {
-                        crate::environment::invalid("codex_config", "invalid_runtime_config")
-                    })?;
+                serde_json::from_str(&crate::environment::codex_thread_config()).map_err(|_| {
+                    crate::environment::invalid("codex_config", "invalid_runtime_config")
+                })?;
             config["model_instructions_file"] = json!(path);
             env.insert(crate::environment::CODEX_CONFIG.into(), config.to_string());
         }
@@ -683,7 +708,8 @@ impl Engine {
                 });
             }
             process_inner.diagnostics.closed("process_exited");
-            close(&process_inner);
+            // Report the exit immediately. The reader still owns any final
+            // frames in stdout, including a reply behind buffered updates.
             let _ = exited.send(Some(code));
             Ok(code)
         });
@@ -707,17 +733,30 @@ impl Engine {
             while !monitor_inner.closed.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 if draining.is_some() || monitor_policy.authority().await.is_err() {
-                    let pending = monitor_inner.pending.lock().unwrap().iter().find_map(|(id, call)| {
-                        call.prompt.as_ref().map(|prompt| (*id, prompt.session.clone()))
-                    });
+                    let pending =
+                        monitor_inner
+                            .pending
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find_map(|(id, call)| {
+                                call.prompt
+                                    .as_ref()
+                                    .map(|prompt| (*id, prompt.session.clone()))
+                            });
                     if let Some((id, session)) = pending {
-                        let (initial_id, started) = *draining
-                            .get_or_insert_with(|| (id, tokio::time::Instant::now()));
-                        if id == initial_id && started.elapsed() < TERMINAL_PROMPT_GRACE
-                            && matches!(tokio::time::timeout_at(
-                                started + TERMINAL_PROMPT_GRACE,
-                                monitor_policy.completed_prompt(&session),
-                            ).await, Ok(Ok(true)))
+                        let (initial_id, started) =
+                            *draining.get_or_insert_with(|| (id, tokio::time::Instant::now()));
+                        if id == initial_id
+                            && started.elapsed() < TERMINAL_PROMPT_GRACE
+                            && matches!(
+                                tokio::time::timeout_at(
+                                    started + TERMINAL_PROMPT_GRACE,
+                                    monitor_policy.completed_prompt(&session),
+                                )
+                                .await,
+                                Ok(Ok(true))
+                            )
                         {
                             continue;
                         }
@@ -729,19 +768,37 @@ impl Engine {
                 }
             }
         });
-        let (events, event_rx) = mpsc::channel(256);
+        // Keep one slot for the terminal marker so teardown never waits for a
+        // consumer. Data events use the remaining slots in wire order.
+        let (events, event_rx) = mpsc::channel(EVENT_QUEUE_CAPACITY + 1);
+        let terminal = events
+            .clone()
+            .reserve_owned()
+            .await
+            .expect("receiver is alive");
         let reader_inner = inner.clone();
+        let mut reader_stop = inner.shutdown.subscribe();
         let kind = spec.engine;
         let reader = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut permissions = tokio::task::JoinSet::new();
             let mut request_ids = HashSet::new();
-            let reason: &'static str = loop {
-                let message = tokio::select! {
-                    msg=wire::read_frame(&mut reader)=>msg,
-                    Some(_)=permissions.join_next(), if !permissions.is_empty()=>continue,
+            let reason: &'static str = 'read: loop {
+                let message = {
+                    // A permission decision may finish partway through an
+                    // NDJSON frame. Keep that read alive while reaping it.
+                    let frame = wire::read_frame(&mut reader);
+                    tokio::pin!(frame);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = reader_stop.wait_for(|stop| *stop) => break 'read "shutdown",
+                            Some(_) = permissions.join_next(), if !permissions.is_empty() => {},
+                            msg = &mut frame => break msg,
+                        }
+                    }
                 };
-                let v = match message {
+                let mut v = match message {
                     Ok(Some(v)) => v,
                     Ok(None) => break "eof",
                     Err(Error::FrameTooLarge) => break "frame_too_large",
@@ -750,7 +807,7 @@ impl Engine {
                 if v["jsonrpc"] != "2.0" {
                     break "not_jsonrpc_2";
                 }
-                if let Some(method) = v["method"].as_str() {
+                let event = if let Some(method) = v["method"].as_str() {
                     if let Some(id) = v.get("id") {
                         // Do not approve a repeated engine action, including on another session.
                         let valid_id = id.is_string() || id.as_i64().is_some();
@@ -817,33 +874,35 @@ impl Engine {
                             } else {
                                 json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported client request"}})
                             };
-                            if reader_inner.send(response).await.is_err() {
-                                break "write_failed";
-                            }
-                        }
-                    } else {
-                        let event = if method == "session/update" {
-                            let sid = v["params"]["sessionId"].as_str().unwrap_or("");
-                            if !reader_inner.sessions.lock().unwrap().contains_key(sid) {
-                                break "update_for_unknown_session";
-                            }
-                            for call in reader_inner.pending.lock().unwrap().values_mut() {
-                                if let Some(prompt) = &mut call.prompt {
-                                    if prompt.session == sid {
-                                        prompt.observe(&v["params"]["update"]);
-                                        if kind == crate::environment::EngineKind::Codex {
-                                            prompt.observe_mcp(&v["params"]["update"]);
-                                        }
+                            tokio::select! {
+                                biased;
+                                _ = reader_stop.wait_for(|stop| *stop) => break "shutdown",
+                                result = reader_inner.send(response) => {
+                                    if result.is_err() {
+                                        break "write_failed";
                                     }
                                 }
                             }
-                            Event::Update(v["params"].clone())
-                        } else {
-                            Event::UnknownNotification
-                        };
-                        if events.try_send(event).is_err() {
-                            break "event_queue_full";
                         }
+                        continue;
+                    } else if method == "session/update" {
+                        let sid = v["params"]["sessionId"].as_str().unwrap_or("");
+                        if !reader_inner.sessions.lock().unwrap().contains_key(sid) {
+                            break "update_for_unknown_session";
+                        }
+                        for call in reader_inner.pending.lock().unwrap().values_mut() {
+                            if let Some(prompt) = &mut call.prompt {
+                                if prompt.session == sid {
+                                    prompt.observe(&v["params"]["update"]);
+                                    if kind == crate::environment::EngineKind::Codex {
+                                        prompt.observe_mcp(&v["params"]["update"]);
+                                    }
+                                }
+                            }
+                        }
+                        Event::Update(v["params"].take())
+                    } else {
+                        Event::UnknownNotification
                     }
                 } else {
                     let Some(id) = v["id"].as_u64() else {
@@ -856,13 +915,18 @@ impl Engine {
                     if let Some(call) = call {
                         let result = if let Some(e) = v.get("error") {
                             let mut error = Error::from_rpc(kind, e);
-                            if kind == crate::environment::EngineKind::Claude && matches!(error, Error::Rpc(-32000)) {
+                            if kind == crate::environment::EngineKind::Claude
+                                && matches!(error, Error::Rpc(-32000))
+                            {
                                 if let Some(prompt) = &call.prompt {
-                                    error = Error::PromptAuthenticationRequired { before_work: prompt.before_work(e) };
+                                    error = Error::PromptAuthenticationRequired {
+                                        before_work: prompt.before_work(e),
+                                    };
                                 }
                             }
                             if let Error::ProviderLimit { before_work, .. } = &mut error {
-                                *before_work = call.prompt.as_ref().is_some_and(|p| p.before_work(e));
+                                *before_work =
+                                    call.prompt.as_ref().is_some_and(|p| p.before_work(e));
                             }
                             Err(error)
                         } else {
@@ -870,8 +934,17 @@ impl Engine {
                             Ok(v["result"].clone())
                         };
                         let _ = call.reply.send(result);
-                    } else if events.try_send(Event::LateOrDuplicateReply).is_err() {
-                        break "event_queue_full";
+                        continue;
+                    }
+                    Event::LateOrDuplicateReply
+                };
+                tokio::select! {
+                    biased;
+                    _ = reader_stop.wait_for(|stop| *stop) => break "shutdown",
+                    sent = events.send(event) => {
+                        if sent.is_err() {
+                            break "event_receiver_closed";
+                        }
                     }
                 }
             };
@@ -879,8 +952,8 @@ impl Engine {
             permissions.abort_all();
             while permissions.join_next().await.is_some() {}
             close(&reader_inner);
-            let _ = events.try_send(Event::TransportClosed);
-            // EOF/overflow is not process absence: request supervised termination.
+            let _ = terminal.send(Event::TransportClosed);
+            // EOF is not process absence: request supervised termination.
             let _ = reader_inner.shutdown.send(true);
         });
         Ok(Self {
@@ -1246,7 +1319,10 @@ mod mcp_permission_tests {
     fn correlated_mcp_approval_consumes_exact_live_call() {
         let mut p = prompt();
         p.observe_mcp(&start("call-a", "cortex", "steer_worker"));
-        assert_eq!(p.take_mcp(&approval("call-a")).as_deref(), Some("steer_worker"));
+        assert_eq!(
+            p.take_mcp(&approval("call-a")).as_deref(),
+            Some("steer_worker")
+        );
         p.observe_mcp(&start("call-a", "cortex", "steer_worker"));
         assert_eq!(p.take_mcp(&approval("call-a")), None);
     }

@@ -173,7 +173,13 @@ fn metadata_retention_keeps_counter_and_never_reuses_sequences() {
     })
     .unwrap();
 }
-fn insert_rows(s: &Store, task: &str, tag: &str, n: usize, per_write: usize) -> std::time::Duration {
+fn insert_rows(
+    s: &Store,
+    task: &str,
+    tag: &str,
+    n: usize,
+    per_write: usize,
+) -> std::time::Duration {
     let started = std::time::Instant::now();
     let mut done = 0;
     while done < n {
@@ -193,15 +199,26 @@ fn insert_rows(s: &Store, task: &str, tag: &str, n: usize, per_write: usize) -> 
 #[ignore]
 fn bench_hook_write_cost() {
     let (_p, s) = bound();
-    TaskMachine::new(&s).create("unbound", "goal", "owner").unwrap();
+    TaskMachine::new(&s)
+        .create("unbound", "goal", "owner")
+        .unwrap();
     for per_write in [1usize, 50] {
         let bound_time = insert_rows(&s, "runtime", &format!("b{per_write}"), 2000, per_write);
         let free_time = insert_rows(&s, "unbound", &format!("u{per_write}"), 2000, per_write);
-        println!("rows_per_write={per_write} bound={bound_time:?} unbound={free_time:?} ratio={:.2}",
-            bound_time.as_secs_f64() / free_time.as_secs_f64());
+        println!(
+            "rows_per_write={per_write} bound={bound_time:?} unbound={free_time:?} ratio={:.2}",
+            bound_time.as_secs_f64() / free_time.as_secs_f64()
+        );
     }
-    println!("outbox rows={} version={}", count(&s, "workspace_outbox"),
-        s.read(|db| Ok(db.query_row("SELECT version FROM workspace_tasks", [], |r| r.get::<_, i64>(0))?)).unwrap());
+    println!(
+        "outbox rows={} version={}",
+        count(&s, "workspace_outbox"),
+        s.read(|db| Ok(
+            db.query_row("SELECT version FROM workspace_tasks", [], |r| r
+                .get::<_, i64>(0))?
+        ))
+        .unwrap()
+    );
 }
 fn versions(s: &Store) -> (i64, i64, i64) {
     s.read(|db| {
@@ -267,7 +284,11 @@ fn rolled_back_statement_or_transaction_does_not_hide_a_later_invalidation() {
     .unwrap();
     assert_eq!(versions(&s), (2, 2, 2));
     s.read(|db| {
-        assert_eq!(db.query_row("SELECT goal FROM runtime_tasks", [], |r| r.get::<_, String>(0))?, "kept");
+        assert_eq!(
+            db.query_row("SELECT goal FROM runtime_tasks", [], |r| r
+                .get::<_, String>(0))?,
+            "kept"
+        );
         Ok(())
     })
     .unwrap();

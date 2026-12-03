@@ -5,7 +5,7 @@
 //! instead of scheduling another cooldown. `AUTOMATIC_POLICY_BOUND` marks a task
 //! an Automatic sprint started (its finish and file-tool rules); the continuation
 //! itself applies to every task. Events are additive in format 12.
-use super::{domain, event_tx, obstacles, waits};
+use super::{domain, event_tx, obstacles, plan, waits};
 use crate::{CoreError, CoreResult, TaskState};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
@@ -335,23 +335,33 @@ pub fn projection(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
 
 /// Runtime-built input to the same consultant node and packet builder used by
 /// a normal escalation. Pending until that path records CONSULTATION_REQUIRED.
-pub(super) fn consultation(db: &Connection, task: &str, revision: i64) -> CoreResult<Option<(i64, Value)>> {
+pub(super) fn consultation(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+) -> CoreResult<Option<(i64, Value)>> {
     let Some((id, request)) = latest(db, task, "AUTOMATIC_CONSULTATION_REQUESTED")? else {
         return Ok(None);
     };
-    if request["revision"] != revision || super::plan::consultation_consumed(db, task, id, revision)? {
+    if request["revision"] != revision
+        || super::plan::consultation_consumed(db, task, id, revision)?
+    {
         return Ok(None);
     }
     let stop = request["continuation_event"]
         .as_i64()
         .ok_or(CoreError::Refused("automatic_evidence_missing"))?;
-    let raw: String = db.query_row(
-        "SELECT payload_json FROM runtime_events
+    let raw: String = db
+        .query_row(
+            "SELECT payload_json FROM runtime_events
          WHERE task_id=? AND id=? AND id<? AND type='AUTOMATIC_CONTINUATION'
          AND json_extract(payload_json,'$.strategy')='consult'
          AND json_extract(payload_json,'$.revision')=?",
-        (task, stop, id, revision), |r| r.get(0),
-    ).optional()?.ok_or(CoreError::Refused("automatic_evidence_missing"))?;
+            (task, stop, id, revision),
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(CoreError::Refused("automatic_evidence_missing"))?;
     let evidence: Value = serde_json::from_str(&raw)?;
     let reports: Vec<_> = evidence["reports"]
         .as_array()
@@ -360,7 +370,8 @@ pub(super) fn consultation(db: &Connection, task: &str, revision: i64) -> CoreRe
         .filter_map(|r| r["reportId"].as_str())
         .take(16)
         .collect();
-    Ok(Some((id,
+    Ok(Some((
+        id,
         json!({"operation":"escalation_request", "revision":request["revision"], "automatic":true,
         "proposal":{"question":"What should the coordinator change so that the task finishes, given the recorded failures and the approaches already tried, without waiving review, checks or permissions?",
             "reason":format!("Automatic continuation {}: {} (runtime event {stop}; evidence {})",
@@ -377,7 +388,10 @@ pub(super) fn require_failed_checks(
     proposed: &Value,
 ) -> CoreResult<()> {
     let proposed = proposed.as_array().cloned().unwrap_or_default();
-    if owed_failed_checks(db, task)?.iter().any(|argv| !proposed.contains(argv)) {
+    if owed_failed_checks(db, task)?
+        .iter()
+        .any(|argv| !proposed.contains(argv))
+    {
         return crate::error::refuse("automatic_required_check_missing");
     }
     Ok(())
@@ -1208,7 +1222,11 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
         if reason == "native_turn_degenerate" {
             skip.push("repair");
         }
-        let review = if reason == "review_incomplete" {
+        let review = if reason == "review_incomplete"
+            && plan::plan_in_force(db, task)?
+                .is_none_or(|plan| plan::after_verification(&plan).is_empty())
+            && !plan::verified_outcomes_pending(db, task)?
+        {
             disclosable_review(db, task, revision)?
         } else {
             None
@@ -1245,8 +1263,10 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
                 };
                 // A tripped limit first runs the senior consultation and continues
                 // with its advice; the owner is asked only after it was used too.
-                let prefer = if matches!(reason, "coordinator_no_progress_limit" | "review_cycle_limit")
-                    && !h.rungs_used.iter().any(|r| r == "consult")
+                let prefer = if matches!(
+                    reason,
+                    "coordinator_no_progress_limit" | "review_cycle_limit"
+                ) && !h.rungs_used.iter().any(|r| r == "consult")
                     && !skip.contains(&"consult")
                 {
                     Some("consult")
@@ -1254,14 +1274,19 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
                     prefer
                 };
                 match guard::next_rung(&STRATEGIES, h, &skip, prefer) {
-                _ if answered => Verdict::Break { action: "disclose" },
-                Some(_) if silent_coordinator && h.rungs_used.len() >= COORDINATOR_NO_PROGRESS_RUNGS => {
-                    Verdict::Break { action: "ask_owner" }
-                }
-                Some(rung) => Verdict::Continue { rung },
-                None => Verdict::Break {
-                    action: "ask_owner",
-                },
+                    _ if answered => Verdict::Break { action: "disclose" },
+                    Some(_)
+                        if silent_coordinator
+                            && h.rungs_used.len() >= COORDINATOR_NO_PROGRESS_RUNGS =>
+                    {
+                        Verdict::Break {
+                            action: "ask_owner",
+                        }
+                    }
+                    Some(rung) => Verdict::Continue { rung },
+                    None => Verdict::Break {
+                        action: "ask_owner",
+                    },
                 }
             },
         )?;
@@ -1610,14 +1635,9 @@ pub(crate) fn task_name(db: &Connection, task: &str) -> CoreResult<String> {
     Ok(name)
 }
 
-/// Every rung of the ladder was used for one stop fingerprint and the failure cannot
-/// be disclosed: the runtime itself asks the owner one question (no model call),
-/// in the task's language, naming the task, the repeated failure, and how many full
-/// rounds of the ladder were tried, with four answers of fixed id
-/// ([`LOOP_OPTIONS`]). The continuation is recorded (`owner_question`) and the task
-/// waits in WAITING_USER; the runtime applies the answer itself ([`owed`],
-/// [`resume_tx`]). The same fingerprint asks again only after the chosen answer was
-/// tried and every rung was used again; that question names its attempt number.
+/// The loop's recovery budget is exhausted and the failure cannot be disclosed.
+/// The runtime asks the owner using the task language and retained recovery
+/// evidence. It applies the answer itself ([`owed`], [`resume_tx`]).
 fn loop_question_tx(
     db: &Transaction<'_>,
     task: &str,
@@ -1642,20 +1662,47 @@ fn loop_question_tx(
     } else {
         format!(" ({detail})")
     };
-    let text = if reason == "goal_not_met" && ru {
-        format!("Задача «{name}»: {failure}{detail}. Доступные стратегии восстановления исчерпаны. Как продолжить? Попытка {attempt}.")
-    } else if reason == "goal_not_met" {
-        format!("Task \"{name}\": {failure}{detail}. The available recovery strategies are exhausted. How should it continue? Attempt {attempt}.")
+    let strategies = db
+        .prepare(
+            "SELECT json_extract(payload_json,'$.evidence.strategy') FROM runtime_events
+            WHERE task_id=?1 AND type='AUTOMATIC_RESUMED' AND id>?2
+                AND json_extract(payload_json,'$.evidence.loop_key')=?3 ORDER BY id",
+        )?
+        .query_map((task, history.since, &history.key), |row| {
+            row.get::<_, Option<String>>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .filter_map(|strategy| match (strategy.as_str(), ru) {
+            ("repair", false) => Some("repair"),
+            ("escalate_route", false) => Some("stronger model"),
+            ("consult", false) => Some("senior consultation"),
+            ("reassign", false) => Some("reassignment"),
+            ("repair", true) => Some("исправление"),
+            ("escalate_route", true) => Some("более сильная модель"),
+            ("consult", true) => Some("консультация старшего специалиста"),
+            ("reassign", true) => Some("переназначение"),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let recovery = if strategies.is_empty() {
+        String::new()
     } else if ru {
         format!(
-            "{}Задача «{name}»: {failure}{detail} — повторяется без продвижения. Все 4 стратегии (исправление, более сильные модели, старший консультант, другая роль) испробованы полностью {attempt} раз(а). Как продолжить?",
-            if attempt > 1 { format!("Попытка {attempt}. ") } else { String::new() }
+            " Автоматическое восстановление продолжалось со следующими стратегиями: {}.",
+            strategies.join(", ")
         )
     } else {
         format!(
-            "{}Task \"{name}\": {failure}{detail} keeps repeating without progress. All 4 strategies (repair, stronger models, senior consultant, another role) were tried in full {attempt} time(s). How should it continue?",
-            if attempt > 1 { format!("Attempt {attempt}. ") } else { String::new() }
+            " Automatic recovery resumed with these strategies: {}.",
+            strategies.join(", ")
         )
+    };
+    let text = if ru {
+        format!("Задача «{name}»: {failure}{detail}. Лимит восстановления исчерпан.{recovery} Как продолжить? Вопрос №{attempt}.")
+    } else {
+        format!("Task \"{name}\": {failure}{detail}. The recovery limit was reached.{recovery} How should it continue? Question {attempt}.")
     };
     runtime_question_tx(
         db, task, revision, reason, history, items, details, &text, attempt, ru,
@@ -1668,6 +1715,39 @@ pub enum InitialPlanning {
     Proceed,
     CorrectOnce,
     WaitingForOwner,
+}
+
+/// Count continuation turns since the last durable planning advance. A sprint
+/// draft advances only when it grows past its previous size, even if part 1
+/// replaced an abandoned draft. A validated final submission starts a new draft.
+pub fn coordinator_continuations(db: &Connection, task: &str) -> CoreResult<i64> {
+    Ok(db.query_row(
+        "WITH submitted AS (
+            SELECT coalesce(max(id),0) AS id FROM runtime_events
+            WHERE task_id=?1 AND type=?2
+        ), parts AS (
+            SELECT e.id, json_array_length(e.payload_json,'$.tasks') AS items,
+                sum(json_extract(e.payload_json,'$.part')=1) OVER (ORDER BY e.id) AS draft
+            FROM runtime_events e CROSS JOIN submitted s
+            WHERE e.task_id=?1 AND e.type=?3 AND e.id>s.id
+        ), sizes AS (
+            SELECT id, sum(items) OVER (PARTITION BY draft ORDER BY id) AS size
+            FROM parts
+        ), growth AS (
+            SELECT id, size, max(size) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING
+                AND 1 PRECEDING) AS previous_max
+            FROM sizes
+        )
+        SELECT count(*) FROM runtime_events
+        WHERE task_id=?1 AND type='NATIVE_COORDINATOR_CONTINUED' AND id>max(
+            (SELECT id FROM submitted),
+            coalesce((SELECT max(id) FROM growth WHERE size>coalesce(previous_max,0)),0),
+            coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type IN
+                ('PLAN_ACCEPTED','VERIFICATION_PASSED','VERIFICATION_FAILED','REPLAN_REQUEST_ACCEPTED',
+                 'USER_ANSWER_RECEIVED','USER_STEERING','AUTOMATIC_RESUMED','OWNER_TASK_RESUMED')),0))",
+        (task, super::sprint_planning::SUBMITTED, super::sprint_planning::PART),
+        |r| r.get(0),
+    )?)
 }
 
 /// Count actual, clean coordinator settlements, not redispatches, prose, or feed
@@ -1708,9 +1788,16 @@ pub fn initial_planning_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Initi
     let reason = "coordinator_no_progress_limit";
     use super::loop_guard::{self as guard, Verdict};
     let (history, _, _) = guard::observe_tx(
-        db, task, "stop", "", "initial_planning_no_checkpoint",
-        json!({"stop":reason,"settled_turns":turns}), false,
-        |_| Verdict::Break { action: "ask_owner" },
+        db,
+        task,
+        "stop",
+        "",
+        "initial_planning_no_checkpoint",
+        json!({"stop":reason,"settled_turns":turns}),
+        false,
+        |_| Verdict::Break {
+            action: "ask_owner",
+        },
     )?;
     let attempt = question_attempt(db, task, &history.key)?;
     let ru = domain::task_language_tx(db, task)? == "ru";
@@ -1721,10 +1808,17 @@ pub fn initial_planning_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Initi
         format!("Task \"{name}\" is still incomplete: two coordinator turns ended without an accepted plan or result. Automatic retries are paused. Add missing information or choose how to continue.")
     };
     runtime_question_tx(
-        db, task, 0, reason, &history, &[],
+        db,
+        task,
+        0,
+        reason,
+        &history,
+        &[],
         json!({"reason":reason,"revision":0,"initial_planning":true,"settled_turns":turns,
             "loop_key":history.key,"switch_coordinator":false}),
-        &text, attempt, ru,
+        &text,
+        attempt,
+        ru,
     )?;
     Ok(InitialPlanning::WaitingForOwner)
 }
@@ -1747,9 +1841,16 @@ pub(crate) fn replan_limit_question_tx(
         format!("Observed {observed} confirmed failed handoffs in the current chain without an accepted result or check for the blocked node. The runtime has not established that every strategy was tried. Provide new facts or choose how to continue.")
     };
     let state = runtime_question_tx(
-        db, task, revision, "replan_limit_requires_user_input", &history, &[],
+        db,
+        task,
+        revision,
+        "replan_limit_requires_user_input",
+        &history,
+        &[],
         json!({"stop":"replan_limit_requires_user_input","loop":{"kind":"stop","observed":observed}}),
-        &text, observed, ru,
+        &text,
+        observed,
+        ru,
     )?;
     let question_id: String = db.query_row(
         "SELECT id FROM pending_questions WHERE task_id=? AND status='open' ORDER BY rowid DESC LIMIT 1",
@@ -1836,7 +1937,7 @@ pub(crate) fn runtime_question_tx(
         "USER_QUESTION_REQUESTED",
         json!({"question_id":question,"question":text,"options":options,"recommended":stored.iter().position(|o| o["recommended"]==true).map(|i| i+1),"option_ids":option_ids,
             "resume_state":"RECOVERING","revision":revision,"blocker":reason,
-            "runtime_loop":{"key":history.key,"attempt":attempt,"continuation_event":id,"stop":reason}}),
+            "runtime_loop":{"key":history.key,"attempt":attempt,"continuation_event":id,"stop":reason},"asked_by":"runtime"}),
     )?;
     domain::state_tx(db, task, TaskState::WaitingUser, Some(reason))?;
     Ok(TaskState::WaitingUser)
@@ -1944,7 +2045,7 @@ fn apply_loop_answer(evidence: &mut Value, answer: Option<(String, i64)>) -> Vec
         None => ("retry_now", String::new(), unix_now()),
     };
     evidence["owner_choice"] = json!(choice);
-    let round = "The owner was asked after every strategy failed the same way";
+    let round = "The owner was asked when the recovery limit was reached";
     let instruction = match choice {
         _ if initial_planning && !words.is_empty() => {
             evidence["owner_direction"] = json!(words);
@@ -2064,9 +2165,9 @@ fn record_loop_answer_tx(db: &Transaction<'_>, task: &str, evidence: &Value) -> 
         let question = evidence["owner_question"].as_str().unwrap_or("");
         let ru = domain::task_language_tx(db, task)? == "ru";
         let blocker = if ru {
-            format!("Владелец принял повторяющийся сбой без проверки (вопрос {question}): все стратегии дали тот же сбой, результат не проверен.")
+            format!("Владелец принял повторяющийся сбой без проверки после исчерпания лимита восстановления (вопрос {question}).")
         } else {
-            format!("The owner accepted this repeated failure without verification (question {question}) after every strategy of the ladder failed the same way; it is not verified.")
+            format!("The owner accepted this repeated failure without verification after the recovery limit was reached (question {question}).")
         };
         let limit = json!({"name":name.chars().take(200).collect::<String>(),"outcome":"unverified",
             "blocker":blocker,"source":"runtime"});
@@ -2368,7 +2469,12 @@ mod owner_reason_tests {
         let key = "a_%literal";
         db.execute(
             "INSERT INTO pending_questions(task_id,dedup_key) VALUES (?,?), (?,?)",
-            ("task", format!("runtime:loop:{key}:2"), "task", format!("runtime:loop:{key}:5")),
+            (
+                "task",
+                format!("runtime:loop:{key}:2"),
+                "task",
+                format!("runtime:loop:{key}:5"),
+            ),
         )
         .unwrap();
         assert_eq!(question_attempt(&db, "task", key).unwrap(), 6);
@@ -2379,10 +2485,16 @@ mod owner_reason_tests {
         let at = unix_now();
         for choice in ["retry_now", "retry_later", "other_approach"] {
             let mut evidence = json!({"initial_planning": true});
-            let backoff = apply_loop_answer(&mut evidence, Some((format!("{choice}\n\nUse the saved measurement."), at)));
+            let backoff = apply_loop_answer(
+                &mut evidence,
+                Some((format!("{choice}\n\nUse the saved measurement."), at)),
+            );
             assert_eq!(evidence["owner_choice"], choice);
             assert_eq!(evidence["owner_direction"], "Use the saved measurement.");
-            assert!(evidence["instruction"].as_str().unwrap().contains("Use the saved measurement."));
+            assert!(evidence["instruction"]
+                .as_str()
+                .unwrap()
+                .contains("Use the saved measurement."));
             if choice == "retry_later" {
                 assert_eq!(evidence["not_before"], at + RETRY_LATER_SECONDS);
                 assert_eq!(backoff.len(), 1);
@@ -2402,6 +2514,9 @@ mod owner_reason_tests {
         let other = json!({"reason":NO_MODEL_LISTED_FOR_WORK_KIND,
             "worker_route":{"work_kind_block":{"work_kind":"operations"}}});
         assert_eq!(owner_reason(&other), NO_MODEL_LISTED_FOR_WORK_KIND);
-        assert_eq!(owner_reason(&json!({"reason":"engine_unavailable"})), "engine_unavailable");
+        assert_eq!(
+            owner_reason(&json!({"reason":"engine_unavailable"})),
+            "engine_unavailable"
+        );
     }
 }

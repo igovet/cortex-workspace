@@ -203,7 +203,10 @@ pub(in crate::machine) fn append_marketplace(
     let request = json!({"value":[server],"tokens":{"mcp_servers":expected_revision}});
     save_target(config, &request, None, true, |path, bytes| {
         if std::time::Instant::now() >= deadline {
-            return Err(refuse("machine_tool_timeout", "The install deadline expired before saving."));
+            return Err(refuse(
+                "machine_tool_timeout",
+                "The install deadline expired before saving.",
+            ));
         }
         replace(path, bytes)
     })
@@ -228,7 +231,10 @@ fn override_map(v: &Value, errors: &mut Errors) -> std::collections::BTreeMap<St
         return map;
     }
     let Some(entries) = v.as_object() else {
-        errors.add("overrides", "must be an object of server name to true or false");
+        errors.add(
+            "overrides",
+            "must be an object of server name to true or false",
+        );
         return map;
     };
     for (name, on) in entries {
@@ -269,12 +275,21 @@ fn save_target(
         &params["value"]
     })?;
     let mut override_errors = Errors::default();
-    let overrides = project.map(|_| override_map(&params["value"]["overrides"], &mut override_errors));
+    let overrides =
+        project.map(|_| override_map(&params["value"]["overrides"], &mut override_errors));
     override_errors.finish()?;
-    if wanted.iter().any(|server| server["name"].as_str().is_some_and(crate::native_mcp::installed_builtin))
-        || overrides.as_ref().is_some_and(|map| map.keys().any(|name| crate::native_mcp::installed_builtin(name)))
-    {
-        return Err(refuse("built_in_mcp", "This server is built into Cortex Workspace."));
+    if wanted.iter().any(|server| {
+        server["name"]
+            .as_str()
+            .is_some_and(crate::native_mcp::installed_builtin)
+    }) || overrides.as_ref().is_some_and(|map| {
+        map.keys()
+            .any(|name| crate::native_mcp::installed_builtin(name))
+    }) {
+        return Err(refuse(
+            "built_in_mcp",
+            "This server is built into Cortex Workspace.",
+        ));
     }
     // Match the machine editor's implicit removes, then ordered upserts.
     let mut names = BTreeSet::new();
@@ -298,14 +313,19 @@ fn save_target(
         .as_array()
         .unwrap()
         .iter()
-        .filter(|v| !append_marketplace
-            && !v["name"].as_str().is_some_and(crate::native_mcp::installed_builtin)
-            && !names.contains(&v["name"].to_string()))
+        .filter(|v| {
+            !append_marketplace
+                && !v["name"]
+                    .as_str()
+                    .is_some_and(crate::native_mcp::installed_builtin)
+                && !names.contains(&v["name"].to_string())
+        })
         .map(|v| v["name"].as_str().unwrap().to_owned())
         .collect();
     if removed.is_empty()
         && wanted.is_empty()
-        && (project.is_none() || (before.is_none() && overrides.as_ref().is_some_and(|o| o.is_empty())))
+        && (project.is_none()
+            || (before.is_none() && overrides.as_ref().is_some_and(|o| o.is_empty())))
     {
         return Ok(json!({"changed":false}));
     }
@@ -390,7 +410,10 @@ fn save_target(
         };
         let old = value(&servers.1);
         if append_marketplace && old.get(name).is_some() {
-            return Err(refuse("mcp_marketplace_name_taken", "That server name is already configured."));
+            return Err(refuse(
+                "mcp_marketplace_name_taken",
+                "That server name is already configured.",
+            ));
         }
         let mut new = entry(
             server,
@@ -401,7 +424,11 @@ fn save_target(
         )?;
         if append_marketplace {
             // Never let a later edit of the registry default silently opt out.
-            set(&mut new, mcp::CONTAINMENT, Ordered::from_value(&server["containment"]));
+            set(
+                &mut new,
+                mcp::CONTAINMENT,
+                Ordered::from_value(&server["containment"]),
+            );
         }
         if let Some(p) = mcp::problem(name, &value(&new), &path) {
             errors.add(format!("{field}.server"), p["message"].as_str().unwrap());
@@ -435,11 +462,23 @@ fn save_target(
             .find(|(k, _)| k == key)
             .map(|(_, s)| value(s))
             .and_then(|s| s.as_object().cloned())
-            .map(|s| overrides.keys().filter(|n| s.contains_key(*n)).cloned().collect())
+            .map(|s| {
+                overrides
+                    .keys()
+                    .filter(|n| s.contains_key(*n))
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         if !clash.is_empty() {
             let mut e = Errors::default();
-            e.add("overrides", format!("{} also has a project entry; remove one of them", clash.join(", ")));
+            e.add(
+                "overrides",
+                format!(
+                    "{} also has a project entry; remove one of them",
+                    clash.join(", ")
+                ),
+            );
             e.finish()?;
         }
         let m = members(&mut doc);

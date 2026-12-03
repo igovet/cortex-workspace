@@ -146,14 +146,37 @@ const OPEN_SQL: &str = "SELECT r.task_id, r.payload_json, r.created_at,
      AND NOT EXISTS(SELECT 1 FROM runtime_events x WHERE x.task_id=r.task_id
          AND x.type='OWNER_ACTION_RESOLVED'
          AND json_extract(x.payload_json,'$.id')=json_extract(r.payload_json,'$.id'))
-     ORDER BY r.id DESC LIMIT ?";
+     ";
 
 /// The open access actions of one project store, oldest first, one per task and service
 /// (the newest). A malformed payload is skipped, never shown.
 pub(crate) fn open_actions(db: &rusqlite::Connection) -> cortex_core::CoreResult<Vec<Open>> {
-    let mut statement = db.prepare(OPEN_SQL)?;
+    actions(db, None)
+}
+
+pub(crate) fn task_open_actions(
+    db: &rusqlite::Connection,
+    task: &str,
+) -> cortex_core::CoreResult<Vec<Open>> {
+    actions(db, Some(task))
+}
+
+fn actions(db: &rusqlite::Connection, task: Option<&str>) -> cortex_core::CoreResult<Vec<Open>> {
+    let filter = if task.is_some() {
+        " AND r.task_id=(SELECT e.runtime_task_id FROM workspace_tasks wt
+                         JOIN workspace_executions e ON e.execution_id=wt.execution_id
+                         WHERE wt.task_id=?2) AND w.task_id=?2"
+    } else {
+        ""
+    };
+    let mut statement = db.prepare(&format!("{OPEN_SQL}{filter} ORDER BY r.id DESC LIMIT ?1"))?;
+    let limit = LIST_LIMIT as i64 * 2;
+    let params: &[&dyn rusqlite::ToSql] = match &task {
+        Some(task) => &[&limit, task],
+        None => &[&limit],
+    };
     let rows = statement
-        .query_map([LIST_LIMIT as i64 * 2], |r| {
+        .query_map(params, |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -502,11 +525,16 @@ async fn pass_at(places: &[Place], now: i64) -> usize {
         let Ok(opens) = read_open(place).await else {
             continue;
         };
-        let tasks: std::collections::BTreeSet<_> = opens.iter().map(|o| o.runtime_task.clone()).collect();
+        let tasks: std::collections::BTreeSet<_> =
+            opens.iter().map(|o| o.runtime_task.clone()).collect();
         let claimed = match place.executor.write(move |db| {
             let mut claimed = std::collections::BTreeSet::new();
             for task in tasks {
-                claimed.extend(cortex_core::lifecycle::obstacles::claim_environment_rechecks_tx(db, &task, now)?);
+                claimed.extend(
+                    cortex_core::lifecycle::obstacles::claim_environment_rechecks_tx(
+                        db, &task, now,
+                    )?,
+                );
             }
             Ok(claimed)
         }) {
@@ -773,19 +801,31 @@ mod tests {
             ("en", "Sign in to GitHub", "GitHub token"),
             ("ru", "Sign in to GitHub", "GitHub token"),
         ] {
-            f.place.executor.write(move |db| {
-                cortex_core::lifecycle::event_tx(
-                    db, "rt1", "NATIVE_TASK_SETTINGS", json!({"settings":{"language":language}}),
-                )?;
-                Ok(())
-            }).unwrap().await.unwrap().unwrap();
+            f.place
+                .executor
+                .write(move |db| {
+                    cortex_core::lifecycle::event_tx(
+                        db,
+                        "rt1",
+                        "NATIVE_TASK_SETTINGS",
+                        json!({"settings":{"language":language}}),
+                    )?;
+                    Ok(())
+                })
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
             let listed = list(std::slice::from_ref(&f.place)).await;
             let card = &listed["actions"][0];
             assert_eq!(card["title"], title);
             assert_eq!(card["language"], "en");
             assert_eq!(card["token"]["label"], label);
             assert_eq!(card["terminal"]["command"], "gh auth login");
-            assert_eq!(card["detail"], "gh is not logged in, so the pull request cannot be opened.");
+            assert_eq!(
+                card["detail"],
+                "gh is not logged in, so the pull request cannot be opened."
+            );
         }
     }
 
@@ -797,19 +837,30 @@ mod tests {
         require(&f.place, "oa_codex", "codex").await;
         let tasks = [json!({"taskId":"wt_1","executionId":"we_1","phase":"blocked"})];
         let product = json!({"tasks": {}});
-        let decisions = std::collections::HashMap::from([("wt_1".into(), vec![
-            json!({"decisionId":"decision1","status":"pending"})
-        ])]);
+        let decisions = std::collections::HashMap::from([(
+            "wt_1".into(),
+            vec![json!({"decisionId":"decision1","status":"pending"})],
+        )]);
         let mut book = Book::default();
         let enabled = Kind::ALL.into_iter().collect();
         let project = &f.place.project;
         let read = || async {
-            f.place.executor.read(open_actions).unwrap().await.unwrap().unwrap()
+            f.place
+                .executor
+                .read(open_actions)
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap()
         };
         let cards = read().await;
         let found = items(project, &tasks, &product, &decisions, &cards);
         assert_eq!(found.len(), 3);
-        assert!(book.plan(project, found.clone(), None, &enabled, false).len() == 3);
+        assert!(
+            book.plan(project, found.clone(), None, &enabled, false)
+                .len()
+                == 3
+        );
         for (i, item) in found.iter().enumerate() {
             if item.kind == Kind::Stop {
                 assert_eq!(item.target()["kind"], "task");
@@ -818,14 +869,29 @@ mod tests {
             book.raised(item, i as u32 + 1);
         }
         assert!(book.plan(project, found, None, &enabled, false).is_empty());
-        f.place.executor.write(|db| {
-            cortex_core::lifecycle::event_tx(db, "rt1", "OWNER_ACTION_RESOLVED",
-                json!({"id":"oa_github","how":"dismissed"}))?;
-            Ok(())
-        }).unwrap().await.unwrap().unwrap();
+        f.place
+            .executor
+            .write(|db| {
+                cortex_core::lifecycle::event_tx(
+                    db,
+                    "rt1",
+                    "OWNER_ACTION_RESOLVED",
+                    json!({"id":"oa_github","how":"dismissed"}),
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            book.plan(project, items(project, &tasks, &product, &decisions, &read().await),
-                None, &enabled, false),
+            book.plan(
+                project,
+                items(project, &tasks, &product, &decisions, &read().await),
+                None,
+                &enabled,
+                false
+            ),
             vec![Action::Withdraw { id: 1 }]
         );
     }

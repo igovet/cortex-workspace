@@ -122,7 +122,7 @@ async function chromium(port) {
     return values;
   }
   const label = `document.body.innerText.match(/Closed as is, accepted v\\d+/)?.[0]`;
-  const route = `document.querySelector('[aria-label^="Coordinator model:"]')?.getAttribute("aria-label")`;
+  const route = !legacy ? `"Coordinator model: " + document.querySelector("[data-route-model]")?.textContent` : `document.querySelector('[aria-label^="Coordinator model:"]')?.getAttribute("aria-label")`;
   const accepted = n => `Closed as is, accepted v${n}`;
   function only(samples, value) { assert.deepEqual([...new Set(samples)], [value]); }
   const log = { legacy };

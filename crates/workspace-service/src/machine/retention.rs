@@ -184,14 +184,19 @@ async fn purge_impl(
     }
     // Resolve removable checkout and validate the bookkeeping before Core
     // deletion. Post-commit Git failure only retains the checkout.
-    if !product["messages"].is_array() || !product["comments"].is_object()
-        || !product["sprints"].as_array().is_some_and(|s| s.iter().all(|s| s["taskIds"].is_array()))
+    if !product["messages"].is_array()
+        || !product["comments"].is_object()
+        || !product["sprints"]
+            .as_array()
+            .is_some_and(|s| s.iter().all(|s| s["taskIds"].is_array()))
     {
         return Err(invalid());
     }
     let store = if matches!(mode, Purge::Scheduled { .. }) {
-        Some(cortex_core::Store::open_for_workspace_retention(context::key(root)?)
-            .map_err(context::core)?)
+        Some(
+            cortex_core::Store::open_for_workspace_retention(context::key(root)?)
+                .map_err(context::core)?,
+        )
     } else {
         context::open(root, OpenMode::RuntimeValidate)?
     };
@@ -200,9 +205,11 @@ async fn purge_impl(
         let prior = worktrees::cleanup_outcome(store, project, task, Cleanup::Purge)
             .map_err(context::core)?;
         if let Some(binding) = &owned {
-            record["checkout"] = json!({"kind":"worktree","path":binding.path,"branch":binding.branch});
+            record["checkout"] =
+                json!({"kind":"worktree","path":binding.path,"branch":binding.branch});
             if worktrees::cleanup_outcome(store, project, task, Cleanup::Close)
-                .map_err(context::core)?.is_some_and(|r| r["status"] == "removed")
+                .map_err(context::core)?
+                .is_some_and(|r| r["status"] == "removed")
             {
                 record["integration"]["worktreeCleanup"] = json!("removed");
             }
@@ -221,12 +228,18 @@ async fn purge_impl(
             return Ok(());
         }
         if record["checkout"]["kind"] == "worktree"
-            && (!removed || scheduled && record["checkout"]["path"].as_str()
-                .is_none_or(|path| Path::new(path).try_exists().unwrap_or(true)))
+            && (!removed
+                || scheduled
+                    && record["checkout"]["path"]
+                        .as_str()
+                        .is_none_or(|path| Path::new(path).try_exists().unwrap_or(true)))
         {
             let path = task_path(root, &record, git).await?;
             if scheduled && !git.clean(&path).await? {
-                return Err(refuse("dirty_checkout", "A dirty task worktree was retained."));
+                return Err(refuse(
+                    "dirty_checkout",
+                    "A dirty task worktree was retained.",
+                ));
             }
         }
         let discarded = if record["work"] == "discard_confirmed" {
@@ -258,8 +271,14 @@ async fn purge_impl(
     };
     if committed_purge.is_none() {
         if matches!(mode, Purge::Scheduled { .. }) {
-            tokio::time::timeout(Duration::from_secs(2), preflight).await
-                .map_err(|_| refuse("retention_busy", "The checkout could not be confirmed in time."))??;
+            tokio::time::timeout(Duration::from_secs(2), preflight)
+                .await
+                .map_err(|_| {
+                    refuse(
+                        "retention_busy",
+                        "The checkout could not be confirmed in time.",
+                    )
+                })??;
         } else {
             preflight.await?;
         }
@@ -267,7 +286,9 @@ async fn purge_impl(
     let result = if committed_purge.is_some() {
         json!({"deleted":true,"vacuum_status":"not_needed","reclaimed_bytes":0})
     } else if let Purge::Scheduled { at, days } = mode {
-        store.as_ref().ok_or_else(invalid)?
+        store
+            .as_ref()
+            .ok_or_else(invalid)?
             .purge_expired_workspace_archive(project, task, &record, at, days)
             .map_err(context::core)?
     } else if let Some(store) = &store {
@@ -386,10 +407,11 @@ async fn cleanup_at(state: &Path, projects: &Value, git: &mut Git, at: u64) -> R
             } else if archive.get("retentionAt").is_some() {
                 cortex_core::store::expired_closed_archive(&record, at, days)
             } else {
-                archive["at"].as_u64().is_some_and(|a| at.saturating_sub(a) >= days * DAY)
+                archive["at"]
+                    .as_u64()
+                    .is_some_and(|a| at.saturating_sub(a) >= days * DAY)
             };
-            if expired && record["purgeBlocker"].is_null()
-            {
+            if expired && record["purgeBlocker"].is_null() {
                 match purge(root, id, state, &mut product, &task, git).await {
                     Ok(n) => {
                         freed += n;
@@ -421,8 +443,11 @@ async fn cleanup_at(state: &Path, projects: &Value, git: &mut Git, at: u64) -> R
     Ok(run)
 }
 fn archive_done(record: &mut Value, at: u64, settings: &Value) -> bool {
-    if record["status"] != "done" || !record["archive"].is_null()
-        || !settings["autoArchiveDays"].as_u64().filter(|d| (1..=3650).contains(d))
+    if record["status"] != "done"
+        || !record["archive"].is_null()
+        || !settings["autoArchiveDays"]
+            .as_u64()
+            .filter(|d| (1..=3650).contains(d))
             .zip(record["doneAt"].as_u64())
             .is_some_and(|(days, done)| at.saturating_sub(done) >= days * DAY)
     {
@@ -446,17 +471,35 @@ pub(crate) async fn scheduled_project(
 ) -> Result<bool> {
     let state = &config.state_dir;
     crate::project_guard::check(root)?;
-    let Some(_repo) = Lock::try_new(state, &super::git::repo_lock(root))? else { return Ok(false) };
-    let Some(lock) = Lock::try_new(state, "machine.lock")? else { return Ok(false) };
+    let Some(_repo) = Lock::try_new(state, &super::git::repo_lock(root))? else {
+        return Ok(false);
+    };
+    let Some(lock) = Lock::try_new(state, "machine.lock")? else {
+        return Ok(false);
+    };
     let settings = settings::machine(state)?;
     let mut git = Git::for_service(config);
-    let mut product = tokio::time::timeout(Duration::from_secs(2), context::product(root, state, id, &mut git))
-        .await.map_err(|_| refuse("retention_busy", "Project facts were not available for retention."))??;
+    let mut product = tokio::time::timeout(
+        Duration::from_secs(2),
+        context::product(root, state, id, &mut git),
+    )
+    .await
+    .map_err(|_| {
+        refuse(
+            "retention_busy",
+            "Project facts were not available for retention.",
+        )
+    })??;
     if stopping() {
         return Ok(false);
     }
     let path = product_path(state, id)?;
-    let mut ids = product["tasks"].as_object().ok_or_else(invalid)?.keys().cloned().collect::<Vec<_>>();
+    let mut ids = product["tasks"]
+        .as_object()
+        .ok_or_else(invalid)?
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
     ids.sort_unstable();
     let mut changed = false;
     for task in &ids {
@@ -482,7 +525,15 @@ pub(crate) async fn scheduled_project(
                 }
                 *cursor = Some(task.clone());
                 attempted += 1;
-                let result = purge_impl(root, id, &mut product, task, &mut git, Purge::Scheduled { at, days }).await;
+                let result = purge_impl(
+                    root,
+                    id,
+                    &mut product,
+                    task,
+                    &mut git,
+                    Purge::Scheduled { at, days },
+                )
+                .await;
                 if result.is_ok() {
                     settings::write_json(&path, &product)?;
                     changed = true;
@@ -643,13 +694,16 @@ pub async fn delete_sprint(
             }
         }
         let cleanup = store.as_ref().and_then(|store| {
-            worktrees::finish_cleanup(store, project, task, Cleanup::Purge)
-                .unwrap_or_else(|_| Some(json!({"status":"pending","reason":"worktree_cleanup_unconfirmed"})))
+            worktrees::finish_cleanup(store, project, task, Cleanup::Purge).unwrap_or_else(|_| {
+                Some(json!({"status":"pending","reason":"worktree_cleanup_unconfirmed"}))
+            })
         });
         if let Some(path) = &path {
-            if !path.exists() || cleanup.as_ref().is_some_and(|outcome| {
-                outcome["status"] == "removed" && outcome["path"] == json!(path)
-            }) {
+            if !path.exists()
+                || cleanup.as_ref().is_some_and(|outcome| {
+                    outcome["status"] == "removed" && outcome["path"] == json!(path)
+                })
+            {
                 kept.retain(|p| p != &json!(path));
             }
         }
@@ -716,7 +770,10 @@ async fn compact_closed_activity(root: &Path) {
     let Ok(key) = context::key(root) else { return };
     let _ = tokio::task::spawn_blocking(move || {
         let store = cortex_core::Store::open_for_workspace_retention(key)?;
-        store.compact_closed_task_activity(ACTIVITY_COMPACTION_DAYS, cortex_core::store::CompactionBudget::default())
+        store.compact_closed_task_activity(
+            ACTIVITY_COMPACTION_DAYS,
+            cortex_core::store::CompactionBudget::default(),
+        )
     })
     .await;
 }

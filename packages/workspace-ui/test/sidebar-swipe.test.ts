@@ -56,6 +56,20 @@ describe("sidebar touch recognition", () => {
     expect(commit).toHaveBeenCalledOnce();
   });
 
+  it("opens the right drawer leftward, after horizontal content reaches its right end", () => {
+    dispose();
+    dispose = installSidebarSwipe({ side: "right", mode: () => mode, commit });
+    Object.defineProperties(box, { clientWidth: { value: 150 }, scrollWidth: { value: 450 } });
+    swipe(point(290), point(185));
+    box.scrollLeft = 300;
+    swipe(point(290), point(185));
+    mode = "close";
+    swipe(point(120), point(225));
+    box.scrollLeft = 0;
+    swipe(point(120), point(225));
+    expect(commit.mock.calls).toEqual([["open"], ["close"]]);
+  });
+
   it.each(["none", "pan-y pinch-zoom"])("leaves a pan surface with touch-action: %s in charge", action => {
     // jsdom does not model browser touch-action or pointer panning.
     box.style.overflowX = "hidden";

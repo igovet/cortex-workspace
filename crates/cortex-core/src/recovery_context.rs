@@ -42,7 +42,7 @@ const GOAL_CHARS: usize = 32_000;
 /// Budget for the ids of constraints omitted from the capsule.
 const CONSTRAINT_INDEX_BUDGET: usize = 4_000;
 const CONSTRAINT_READ: &str =
-    "For a constraint in this task, call read_source with its exact ID followed by :constraint (numeric event ID, or steering:<n> for owner_steering). omitted_event_ids lists omitted IDs newest first.";
+    "For a constraint in this task, call read_source with its exact ID followed by :constraint (numeric event ID, or steering:<n> for owner_steering). omitted_event_ids lists omitted IDs newest first. If the index is incomplete, call list_sources with constraint_after set to the string 0 and follow next_constraint_after.";
 /// Per-call chatter and routing noise that carries no recovery decision: per-command,
 /// per-permission, per-page and per-external-call records, session configuration and
 /// route selection (`current_nodes` and `attempts` carry the outcome). In-flight
@@ -52,7 +52,7 @@ const NOISE: &str = "('NATIVE_TURN_SETTLED','NATIVE_CONTEXT_DELIVERY','NATIVE_CO
     'NATIVE_GUIDANCE_QUEUED','NATIVE_GUIDANCE_SETTLED','ROUTING_INSTRUCTIONS_SNAPSHOTTED','NATIVE_START_ADMITTED',
     'NATIVE_DOCUMENT_TOOL','NATIVE_PROJECT_WRITTEN','NATIVE_PROJECT_RECONCILED','NATIVE_ATTEMPT_DELIVERY',
     'NATIVE_PERMISSION_REQUESTED','NATIVE_PERMISSION_DECIDED','NATIVE_PERMISSION_AUTO_ALLOWED','NATIVE_PERMISSION_CANCELLED',
-    'OWNER_DECISION_INLINE_ANSWER','OWNER_DECISION_SOURCE_PAGE','REPORT_PAGE_READ','EXTERNAL_TOOL_AUTHORIZED','EXTERNAL_TOOL_RESULT','NATIVE_ACCESS_MODE_CONFIRMED',
+    'OWNER_DECISION_INLINE_ANSWER','OWNER_DECISION_SOURCE_PAGE','OWNER_QUESTION_SCOPE_RECORDED','REPORT_PAGE_READ','EXTERNAL_TOOL_AUTHORIZED','EXTERNAL_TOOL_RESULT','NATIVE_ACCESS_MODE_CONFIRMED',
     'NATIVE_SESSION_CONFIGURED','NATIVE_ROUTE_SELECTED','NATIVE_TURN_DEGENERATE','ENVIRONMENT_PREFLIGHT',
     'TASK_PROGRESS','FAILURE_CLASSIFIED','EXTERNAL_WAIT_RECHECKED','NATIVE_CHAT_LANGUAGE_CORRECTION')";
 // SQLite can seek to the next distinct type using runtime_events_type. Include
@@ -91,8 +91,10 @@ fn fetch(db: &Connection, sql: &str, task: &str, limit: usize) -> CoreResult<Fet
 fn fetch_decisions(db: &Connection, task: &str, limit: usize) -> CoreResult<Fetched> {
     // No type can contribute more than the final limit (including the sentinel).
     // Merge only those candidate ids before reading the selected payloads.
-    fetch(db,
-        &format!("{EVENT_TYPES_SQL}
+    fetch(
+        db,
+        &format!(
+            "{EVENT_TYPES_SQL}
             SELECT json_object('id',id,'type',type,'payload',json(payload_json))
             FROM runtime_events WHERE id IN (
                 SELECT candidate.value FROM event_types t
@@ -101,7 +103,12 @@ fn fetch_decisions(db: &Connection, task: &str, limit: usize) -> CoreResult<Fetc
                     ORDER BY id DESC LIMIT {candidate_limit}
                 ))) candidate WHERE t.type NOT IN {NOISE}
                 ORDER BY candidate.value DESC LIMIT {candidate_limit}
-            ) ORDER BY id DESC", candidate_limit = limit + 1), task, limit)
+            ) ORDER BY id DESC",
+            candidate_limit = limit + 1
+        ),
+        task,
+        limit,
+    )
 }
 fn size(v: &Value) -> usize {
     v.to_string().chars().count() + 1
@@ -377,11 +384,13 @@ fn investigation_only_note(db: &Connection, task: &str) -> CoreResult<Value> {
         [task],
         |r| r.get(0),
     )?;
-    Ok(if reconciling && crate::lifecycle::reconciliation::investigation_only(db, task)? {
-        json!("This revision only investigated: every worker was read-only, so nothing the task may ask to change was changed yet. If the task asks for changes, do not submit a final result: ask the owner the decision the task requires (user_question_request, with the findings as current vs proposed behavior), or replan the implementation (replan_request). Submit a final result only when the task asked for findings alone.")
-    } else {
-        Value::Null
-    })
+    Ok(
+        if reconciling && crate::lifecycle::reconciliation::investigation_only(db, task)? {
+            json!("This revision only investigated: every worker was read-only, so nothing the task may ask to change was changed yet. If the task asks for changes, do not submit a final result: ask the owner the decision the task requires (user_question_request, with the findings as current vs proposed behavior), or replan the implementation (replan_request). Submit a final result only when the task asked for findings alone.")
+        } else {
+            Value::Null
+        },
+    )
 }
 fn verification_failure(db: &Connection, task: &str) -> CoreResult<Value> {
     let latest: Option<(i64, String)> = db
@@ -433,7 +442,10 @@ fn plan_summary(db: &Connection, task: &str, plan: Option<&str>) -> CoreResult<V
     // Statements are never clipped (admission bounds them to 32 x 1,000 characters);
     // only deferral reasons are shortened when the list is unusually long.
     if let Some(outcomes) = crate::lifecycle::plan::stored_outcomes(&plan) {
-        let mut outcomes: Vec<Value> = outcomes.iter().map(crate::lifecycle::plan::verbatim).collect();
+        let mut outcomes: Vec<Value> = outcomes
+            .iter()
+            .map(crate::lifecycle::plan::verbatim)
+            .collect();
         if Value::from(outcomes.clone()).to_string().chars().count() > OUTCOME_BUDGET {
             for o in &mut outcomes {
                 if let Some(reason) = o["deferred"].as_str().map(str::to_owned) {
@@ -443,6 +455,15 @@ fn plan_summary(db: &Connection, task: &str, plan: Option<&str>) -> CoreResult<V
         }
         summary["outcomes"] = json!(outcomes);
         summary["outcomes_note"] = json!(OUTCOMES_NOTE);
+        if let Some(required) = plan.get("verification_requires_outcomes") {
+            summary["verification_requires_outcomes"] = required.clone();
+        }
+        if outcomes
+            .iter()
+            .any(|outcome| outcome["after_verification"] == true)
+        {
+            summary["outcomes_verification_order"] = json!("Keep after_verification=true on those deferred outcomes until the runtime records that the preparation passed verification. Delivery remains pending.");
+        }
     }
     // The verification commands the next plan owes, verbatim (never clipped): a plan that
     // leaves one out gets it appended by the runtime, so reading them is never required.
@@ -457,7 +478,7 @@ fn plan_summary(db: &Connection, task: &str, plan: Option<&str>) -> CoreResult<V
 const OUTCOME_BUDGET: usize = 40_000;
 const OUTCOMES_NOTE: &str = "the goal outcomes of the plan in force, verbatim. A new plan (replan, continuation or steering amendment) keeps every one with the same id: repeat its exact statement, or send only {\"id\":...} (plus deferred when no task delivers it) and the runtime fills the recorded statement. A changed statement is refused (plan_outcome_dropped); add a new outcome instead. deferred_by \"runtime\" marks an outcome the runtime kept after a plan dropped it: like every outcome it is still owed, and the task completes only when a final result reports it done or the owner closes the task as is";
 pub const REQUIRED_VERIFICATION_NOTE: &str = "verification commands (argv, verbatim) that the next plan owes: unresolved failed checks and the commands of a stage whose review approved it but reported the goal unmet, which never ran. Put them in plan.verification with the same argv; a plan that leaves one out is accepted anyway, and the runtime appends the missing ones itself (event PLAN_VERIFICATION_KEPT, reply verification_kept_by_runtime)";
-const RULE_FILE_NOTE: &str = "writes to these project rule files are refused (rule_file_protected) unless the owner's task or message names the path or the owner sends allow-write: <path>; do not plan edits to them, propose rule changes in the result instead";
+const RULE_FILE_NOTE: &str = "project rule files have no default write protection; the runtime approves edits like any other project file. Only an explicit owner deny-write: <path> protects a path; allow-write: <path> lifts that denial. Respect owner_write_denials and do not ask the owner to permit a rule-file edit";
 /// Budget for the host facts recorded at task start.
 const ENVIRONMENT_BUDGET: usize = 2_500;
 /// The newest `ENVIRONMENT_PREFLIGHT` facts the runtime recorded for this task
@@ -480,7 +501,7 @@ fn environment(db: &Connection, task: &str) -> CoreResult<Value> {
     let facts: Value = serde_json::from_str(&raw)?;
     Ok(json!({"recorded":true,"event_id":id,"recorded_at":at,
         "facts":clipped_value(&facts, ENVIRONMENT_BUDGET),
-        "note":"Host facts were observed at task start. The sudo probe checks only sudo -n true. For passwordless installation use the authorized package installer. For other authorized operations that allow a password, run the actual command with ordinary sudo through outside_command and keep SUDO_ASKPASS. Workspace shows a password field while sudo waits. A failed sudo -n probe cannot open that field. Report missing logins to the owner."}))
+        "note":"Host facts were observed at task start. If git.status is not_a_repository, choose a filesystem check for file claims. Recheck repository status if the checkout changes. The sudo probe checks only sudo -n true. For passwordless installation use the authorized package installer. For other authorized operations that allow a password, run the actual command with ordinary sudo through outside_command and keep SUDO_ASKPASS. Workspace shows a password field while sudo waits. A failed sudo -n probe cannot open that field. Report missing logins to the owner."}))
 }
 pub fn snapshot(db: &Connection, task: &str) -> CoreResult<Value> {
     snapshot_for(db, task, None)
@@ -565,10 +586,8 @@ pub fn snapshot_for(
             }
             listed.push(id.clone());
         }
-        notice["index_complete"] = json!(
-            listed.len() == omitted.len()
-                && notice.get("total_is_lower_bound").is_none()
-        );
+        notice["index_complete"] =
+            json!(listed.len() == omitted.len() && notice.get("total_is_lower_bound").is_none());
         notice["omitted_event_ids"] = json!(listed);
     }
     // A long text repeated across sections is carried once; later copies are sha256 references.
@@ -577,9 +596,10 @@ pub fn snapshot_for(
         dedupe(row, &mut seen);
     }
     let qf = "FROM pending_questions WHERE task_id=?";
+    let description = crate::lifecycle::waits::QUESTION_DESCRIPTION_SQL;
     let questions = clip("questions", fetch(db,
-        &format!("SELECT json_object('id',id,'question',text,'options',json(options_json),'status',status,'answer',answer_text,
-        'answer_source',answer_source) {qf} ORDER BY created_at DESC,id DESC"), task, rows_for(QUESTION_BUDGET))?, QUESTION_BUDGET, "older answered questions: read_source with <question_id>:answer", n);
+        &format!("SELECT json_object('id',id,'question',text,'description',{description},'options',json(options_json),'status',status,'answer',answer_text,
+        'answer_source',answer_source) {qf} ORDER BY created_at DESC,id DESC"), task, rows_for(QUESTION_BUDGET))?, QUESTION_BUDGET, "Find older answers with list_sources starting at answered_after 0, then read_source with the exact source_ref.", n);
     let nodes = nodes(db, task, own_assignment, n)?;
     let sf =
         "FROM source_blocks b JOIN source_revisions r ON r.report_id=b.report_id WHERE b.task_id=?";
@@ -637,11 +657,13 @@ pub fn snapshot_for(
         n,
     );
     let command_events: i64 = db.query_row(
-        &format!("{EVENT_TYPES_SQL}
+        &format!(
+            "{EVENT_TYPES_SQL}
             SELECT count(*) FROM (
                 SELECT 1 FROM event_types t CROSS JOIN runtime_events e
                 WHERE t.type LIKE 'NATIVE_COMMAND_%' AND e.type=t.type AND e.task_id=? LIMIT ?
-            )"),
+            )"
+        ),
         (task, COMMAND_EVENT_COUNT_LIMIT + 1),
         |r| r.get(0),
     )?;
@@ -673,7 +695,9 @@ pub fn snapshot_for(
     // digest, and its whole text is the task's first source.
     let mut original_goal = clipped_text(&goal, GOAL_CHARS);
     if original_goal.is_object() {
-        original_goal["how_to_read"] = json!("the complete original request is an owner source: list_sources, then read_source");
+        original_goal["how_to_read"] = json!(
+            "the complete original request is an owner source: list_sources, then read_source"
+        );
     }
     let mut context = json!({"task":task,"owner_epoch":owner,"state":state,"revision":revision,"original_goal":original_goal,
         "owner_decisions_so_far":owner_answers,
@@ -682,7 +706,34 @@ pub fn snapshot_for(
         "plan_summary":plan_summary(db, task, plan.as_deref())?,"current_nodes":nodes,"sources":sources,"attempts":attempts,
         "unresolved_commands":unresolved,"command_events_not_restated":command_events.min(COMMAND_EVENT_COUNT_LIMIT),
         "access_mode":crate::access::current(db,task)?,"clipping":notices});
-    let external_waits = crate::lifecycle::waits::external_job_wait_history(db, task, own_assignment)?;
+    if own_assignment.is_none() {
+        let question: Option<String> = db.query_row(
+            "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='USER_QUESTION_REQUESTED'
+             ORDER BY id DESC LIMIT 1", [task], |r| r.get(0),
+        ).optional()?;
+        if let Some(raw) = question {
+            let question: Value = serde_json::from_str(&raw)?;
+            if let Some(members) = question["batch_members"].as_array() {
+                if let Some(mut answers) =
+                    crate::lifecycle::waits::batch_answers_tx(db, task, members)?
+                {
+                    for entry in &mut answers {
+                        entry["question"] = clipped_text(
+                            entry["question"].as_str().unwrap_or_default(),
+                            OWNER_ANSWER_PREVIEW_CHARS.0,
+                        );
+                        entry["answer"] = clipped_text(
+                            entry["answer"].as_str().unwrap_or_default(),
+                            OWNER_ANSWER_PREVIEW_CHARS.1,
+                        );
+                    }
+                    context["latest_mixed_question_batch"] = json!(answers);
+                }
+            }
+        }
+    }
+    let external_waits =
+        crate::lifecycle::waits::external_job_wait_history(db, task, own_assignment)?;
     if !external_waits.is_empty() {
         context["external_job_wait_history"] = json!({"recent":external_waits,
             "note":"These are earlier observations of an existing external job. Observe that same job if still relevant. A replacement session does not replay the old wait, start the job, or treat its stated status as verification."});
@@ -905,6 +956,13 @@ pub fn record_delivery_tx(
     if !first {
         return Ok(());
     }
+    if let Some(assignment) = &i.assignment {
+        if i.role == "worker" {
+            crate::workspace::record_worker_conversation_dispatch_tx(
+                db, &i.task, assignment, &i.attempt, &at,
+            )?;
+        }
+    }
     db.execute(
         "UPDATE delegation_provisioning SET instruction_delivery=? WHERE task_id=? AND attempt_id=? AND instruction_delivery IS NULL",
         (
@@ -971,12 +1029,13 @@ impl OwnerAnswer {
 /// The owner's answered questions on this task, newest first and bounded to the
 /// same rows the capsule lists. Permission cards are not owner decisions.
 pub fn owner_answers(db: &Connection, task: &str) -> CoreResult<Vec<OwnerAnswer>> {
+    let question_text = crate::lifecycle::waits::question_text_sql();
     Ok(db
         .prepare(
-            "SELECT id,text,coalesce(answer_text,''),CAST(coalesce(answered_at,'') AS TEXT) FROM pending_questions
+            &format!("SELECT id,{question_text},coalesce(answer_text,''),CAST(coalesce(answered_at,'') AS TEXT) FROM pending_questions
              WHERE task_id=? AND status='answered' AND answer_text IS NOT NULL
              AND dedup_key NOT LIKE 'native_permission:%'
-             ORDER BY rowid DESC LIMIT ?",
+             ORDER BY rowid DESC LIMIT ?"),
         )?
         .query_map((task, OWNER_ANSWERS_LISTED as i64), |r| {
             Ok(OwnerAnswer { id: r.get(0)?, question: r.get(1)?, answer: r.get(2)?, answered_at: r.get(3)? })
@@ -993,39 +1052,75 @@ fn decision_generation(db: &Connection, task: &str, channel: &str) -> CoreResult
 }
 
 /// Record bytes offered inline, not a model claim or a deferred batch handle.
-pub fn decision_source_page_tx(db: &Transaction<'_>, task: &str, channel: &str,
-    reference: &str, digest: &str, start: usize, end: usize) -> CoreResult<()> {
+pub fn decision_source_page_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    channel: &str,
+    reference: &str,
+    digest: &str,
+    start: usize,
+    end: usize,
+) -> CoreResult<()> {
     let generation = decision_generation(db, task, channel)?;
-    crate::lifecycle::event_tx(db, task, "OWNER_DECISION_SOURCE_PAGE", json!({
-        "channel":channel,"generation":generation,"source":reference,"sha256":digest,
-        "start":start,"end":end
-    }))?;
+    crate::lifecycle::event_tx(
+        db,
+        task,
+        "OWNER_DECISION_SOURCE_PAGE",
+        json!({
+            "channel":channel,"generation":generation,"source":reference,"sha256":digest,
+            "start":start,"end":end
+        }),
+    )?;
     Ok(())
 }
 
 /// Build and bind the same bounded inline evidence in the decision prompt's
 /// transaction. Never infer delivery by querying the newest eight at retry time.
 pub fn decision_inline(db: &Connection, task: &str) -> CoreResult<Vec<OwnerAnswer>> {
-    Ok(owner_answers(db, task)?.into_iter().filter(OwnerAnswer::delivered_completely).collect())
+    Ok(owner_answers(db, task)?
+        .into_iter()
+        .filter(OwnerAnswer::delivered_completely)
+        .collect())
 }
 
 /// Called with the exact serialized entries when recording prompt transmission.
-pub fn record_decision_inline_tx(db: &Transaction<'_>, task: &str, channel: &str, delivery: &str,
-    entries: &[OwnerAnswer]) -> CoreResult<()> {
+pub fn record_decision_inline_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    channel: &str,
+    delivery: &str,
+    entries: &[OwnerAnswer],
+) -> CoreResult<()> {
     for a in entries {
-        crate::lifecycle::event_tx(db, task, "OWNER_DECISION_INLINE_ANSWER", json!({
-            "channel":channel,"delivery":delivery,"question_id":a.id,
-            "question_sha256":crate::digest(a.question.as_bytes()),"answer_sha256":crate::digest(a.answer.as_bytes())
-        }))?;
+        crate::lifecycle::event_tx(
+            db,
+            task,
+            "OWNER_DECISION_INLINE_ANSWER",
+            json!({
+                "channel":channel,"delivery":delivery,"question_id":a.id,
+                "question_sha256":crate::digest(a.question.as_bytes()),"answer_sha256":crate::digest(a.answer.as_bytes())
+            }),
+        )?;
     }
     Ok(())
 }
 
-pub fn owner_answer_delivered_completely(db: &Connection, task: &str, channel: &str,
-    question: &str) -> CoreResult<bool> {
+pub fn owner_answer_delivered_completely(
+    db: &Connection,
+    task: &str,
+    channel: &str,
+    question: &str,
+) -> CoreResult<bool> {
     let generation = decision_generation(db, task, channel)?;
-    let (q,a): (String,String) = db.query_row("SELECT text,answer_text FROM pending_questions
-        WHERE task_id=? AND id=?", (task,question), |r| Ok((r.get(0)?,r.get(1)?)))?;
+    let question_text = crate::lifecycle::waits::question_text_sql();
+    let (q, a): (String, String) = db.query_row(
+        &format!(
+            "SELECT {question_text},answer_text FROM pending_questions
+        WHERE task_id=? AND id=?"
+        ),
+        (task, question),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     // A built but unsent prompt cannot authorize a retry. Bind the pair of
     // inline digests to the prompt's actual transmission record.
     let inline: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events e JOIN capsule_deliveries d
@@ -1035,21 +1130,35 @@ pub fn owner_answer_delivered_completely(db: &Connection, task: &str, channel: &
         AND json_extract(e.payload_json,'$.channel')=? AND json_extract(e.payload_json,'$.question_id')=?
         AND json_extract(e.payload_json,'$.question_sha256')=? AND json_extract(e.payload_json,'$.answer_sha256')=?)",
         (task,&generation,channel,question,crate::digest(q.as_bytes()),crate::digest(a.as_bytes())), |r|r.get(0))?;
-    if inline { return Ok(true); }
+    if inline {
+        return Ok(true);
+    }
     let mut pages = db.prepare("SELECT json_extract(payload_json,'$.start') AS start,
         json_extract(payload_json,'$.end') FROM runtime_events WHERE task_id=? AND type='OWNER_DECISION_SOURCE_PAGE'
         AND json_extract(payload_json,'$.channel')=? AND json_extract(payload_json,'$.generation')=?
         AND json_extract(payload_json,'$.source')=? AND json_extract(payload_json,'$.sha256')=? ORDER BY start")?;
-    for (suffix,text) in [("question",q),("answer",a)] {
+    for (suffix, text) in [("question", q), ("answer", a)] {
         let mut covered = None;
-        let ranges = pages.query_map((task,channel,&generation,format!("{question}:{suffix}"),crate::digest(text.as_bytes())),
-            |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))?;
+        let ranges = pages.query_map(
+            (
+                task,
+                channel,
+                &generation,
+                format!("{question}:{suffix}"),
+                crate::digest(text.as_bytes()),
+            ),
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )?;
         for range in ranges {
-            let (start,end) = range?;
-            if start > covered.unwrap_or(0) { break; }
+            let (start, end) = range?;
+            if start > covered.unwrap_or(0) {
+                break;
+            }
             covered = Some(end.max(covered.unwrap_or(0)));
         }
-        if covered != Some(text.len() as i64) { return Ok(false); }
+        if covered != Some(text.len() as i64) {
+            return Ok(false);
+        }
     }
     Ok(true)
 }
@@ -1080,7 +1189,7 @@ fn owner_answers_so_far(db: &Connection, task: &str) -> CoreResult<Value> {
         })
         .collect::<Vec<_>>();
     Ok(json!({
-        "note":"The owner already decided these (newest first). Proceed from them; never ask the same or a near-identical question again. An entry with complete:false is a clipped preview: do not act on a condition it may omit; find older or longer answers with list_sources and page both texts in full with read_source before citing them.",
+        "note":"The owner already decided these (newest first). Proceed from an answer when it settles the same decision. An entry with complete:false is a clipped preview: do not act on a condition it may omit; find older or longer answers with list_sources starting at answered_after 0, and page both texts in full with read_source before citing them.",
         "answers":answers}))
 }
 
@@ -1106,7 +1215,8 @@ mod tests {
                 'runtime',json_object('n',n),n
              FROM sample;
              ANALYZE;",
-        ).unwrap();
+        )
+        .unwrap();
         let original = format!(
             "SELECT json_object('id',id,'type',type,'payload',json(payload_json))
              FROM runtime_events WHERE task_id=? AND type NOT IN {NOISE} ORDER BY id DESC"

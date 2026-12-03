@@ -8,7 +8,7 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 #[cfg(target_os = "linux")]
-use tokio::io::{Interest, unix::AsyncFd};
+use tokio::io::{unix::AsyncFd, Interest};
 
 #[cfg(target_os = "linux")]
 pub(super) struct Watch(AsyncFd<OwnedFd>);

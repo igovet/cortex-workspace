@@ -1,8 +1,8 @@
 //! Private committed conversation delivery. The shared event bus carries only
 //! invalidations. Each interested local socket gets its own authorized pages.
-use crate::{Service, failure, write_frame};
+use crate::{failure, write_frame, Service};
 use cortex_core::projections::HistoryFollowRead;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::io;
 use tokio::{
     io::AsyncReadExt,
@@ -62,6 +62,13 @@ fn notice(
             }
             let changes = batch["changes"].as_array().ok_or("history_reset")?;
             if changes.iter().any(|change| change["kind"] == "project") {
+                return Err("history_reset");
+            }
+            if value["taskChanges"].as_array().is_some_and(|scopes| {
+                scopes.iter().any(|scope| {
+                    scope["taskId"] == request.task_id && scope["historyReset"] == true
+                })
+            }) {
                 return Err("history_reset");
             }
             let task_changed = changes

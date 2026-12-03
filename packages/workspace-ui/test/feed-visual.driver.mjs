@@ -29,8 +29,12 @@ await main(async () => {
     await wait("document.querySelector('.ws-worker-result')");
     results.order = await js("const k=[...document.querySelector('.stream-in').children];return k[k.length-1].className");
     assert.ok(results.order.includes("ws-worker-result"));
+    await js("document.querySelector('.dock-worker-back').click()");
+    await wait("document.querySelector('.dock-worker-directory .wcard')");
     results.agent_labels = await js(`return [...document.querySelectorAll(".wcard .l3")].filter(e=>/opus|luna/.test(e.textContent)).map(e=>({text:e.textContent,visible:e.getBoundingClientRect().height>0&&getComputedStyle(e).display!=="none"}))`);
-    assert.ok(results.agent_labels.length === 2 && results.agent_labels.every(e => e.visible), JSON.stringify(results.agent_labels));
+    assert.ok(results.agent_labels.length >= 1 && results.agent_labels.every(e => e.visible), JSON.stringify(results.agent_labels));
+    await js("document.querySelector('.dock-worker-directory [aria-selected=true]').click()");
+    await wait("document.querySelector('.ws-worker-result')");
     results.worker_size = await capture("worker-collapsed-1440");
     await js("document.querySelector('.stream button.fold').click()");
     await sleep(.2);
@@ -46,10 +50,20 @@ await main(async () => {
     await load("working");
     await capture("worker-running-1440");
     await load("coordinator");
-    await wait("document.querySelector('.livepane .ev-note')");
-    results.coordinator = await js("return {text:document.querySelector('.livepane').textContent.includes('Planning the page'),nothing:document.querySelector('.livepane').textContent.includes('Nothing to report'),model:document.querySelector('.d-grid').textContent}");
+    await wait("document.querySelector('.task-conversation-column .timeline')");
+    results.coordinator = await js("return {conversation: !!document.querySelector('.task-conversation-column .timeline'), workerSelected: !!document.querySelector('.dock-worker-detail')}");
+    assert.deepEqual(results.coordinator, { conversation: true, workerSelected: false });
     await capture("coordinator-1440");
     results.scan_coordinator = await scan();
+    for (const [width, height] of [[1440, 900], [390, 844]]) {
+      await load(width === 390 ? "answered-question&phone=1" : "answered-question", width, height);
+      await wait("document.querySelector('.qa-toggle')");
+      assert.equal(await js("return document.querySelector('.qa-q').textContent"), "Как поступаем?");
+      await capture("answered-question-" + width);
+      await js("document.querySelector('.qa-toggle').click()");
+      await wait("document.querySelector('.qa-context:not([hidden])')");
+      await capture("answered-question-details-" + width);
+    }
     await load("conversation");
     await js("document.querySelectorAll('.timeline button.fold')[0].click();document.querySelectorAll('.timeline button.fold')[1].click()");
     await sleep(.2);

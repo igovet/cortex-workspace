@@ -16,7 +16,7 @@ import { writeClipboard } from "./message-copy";
 import { installSidebarSwipe } from "./sidebar-swipe";
 import { workspaceCopy, type CopyKey } from "./copy";
 import { useWs, WsContext, type DemoSlot, type Shell, type WindowChrome, type Ws } from "./ctx";
-import { FrameMenus, Inspector, Nav, PhoneBar, PhoneConnection, PhoneDrawerHead, Terminal, TitleBar } from "./frame";
+import { CompactWebActions, FrameMenus, Inspector, Nav, PhoneBar, PhoneConnection, PhoneDrawerHead, Terminal, TitleBar } from "./frame";
 import { onScreen, ScreenActive, TabRetention, UnsentRegistry } from "./freshness";
 import { Home } from "./home";
 import { archiveBlocked } from "./git-actions-model";
@@ -37,12 +37,13 @@ import { OwnerActions } from "./owner-actions";
 import { Inbox, NotFound } from "./pages";
 import { EmptyUntilRead, projectsPending } from "./skeleton";
 import { Help, Palette } from "./palette";
-import { createPanels } from "./prefs";
+import { createPanels, type createStreamingTextPreference } from "./prefs";
 import { createPress } from "./press";
 import { acceptNeedsTick } from "./review-model";
 import { parseRoute, type Route, type Router } from "./router";
 import { TaskPage } from "./session";
-import { reworkBinding, routeLabel, sessionModel } from "./session-model";
+import { hasTaskPanelDestination } from "./work-dock";
+import { reworkBinding, routeLabel, sessionModel, stopTaskBlocked } from "./session-model";
 import { SettingsPage } from "./settings";
 import { createSettingsState } from "./settings-state";
 import { SprintPage } from "./sprint";
@@ -54,7 +55,8 @@ import { sprintView } from "./selectors";
 import { tabTitle } from "./tabs";
 import { createTheme, type Theme } from "./theme";
 import { dropHover } from "./touch";
-import { createTabs, parkPane, TabStrip } from "./workspace-tabs";
+import { CompactTabs, createTabs, parkPane, TabStrip } from "./workspace-tabs";
+import { MAX_RETAINED_PANES, PANE_RETENTION_TICK_MS, shouldReleasePane } from "./pane-retention";
 import { createUnseen } from "./unseen";
 import type { SidebarPort } from "./sidebar-seen";
 import "./fonts.css";
@@ -62,6 +64,8 @@ import "./mockup-styles.css";
 import "./workspace.css";
 import "./layout.css";
 import "./phone.css";
+import "./page-surfaces.css";
+import "./review-surfaces.css";
 import type { TerminalPort } from "./terminal-client";
 
 const typing = (el: Element | null) => el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement
@@ -156,6 +160,7 @@ export type WorkspaceProps = StoreOptions & { notify?: import("./notification-ta
   shell?: Shell;
   /** A theme the shell already holds, so one choice of theme is applied by one owner. */
   theme?: Theme;
+  streamingText?: ReturnType<typeof createStreamingTextPreference>;
   /** An authenticated native app profile or phone pairing, local to this device. */
   draftNamespace?: readonly string[] };
 /** What a phone never offers, whatever the machine can do: a terminal, editing files, the system folder chooser, programs on the
@@ -198,11 +203,11 @@ function TabBody(props: { make: () => Ws; shown: Accessor<boolean>; unsent: TabC
     const r = ws.router.route();
     const project = r.name === "project" || r.name === "sprint" ? r.project : r.name === "task" ? ws.store.state().tasks.find(t => t.id === r.task)?.projectId : undefined;
     if (!project) return null;
-    const git = (r.name === "project" && ["code", "git", "worktrees"].includes(r.view ?? "")) || (r.name === "task" && (r.tab === "changes" || r.tab === "code"));
+    const git = (r.name === "project" && ["code", "git", "worktrees"].includes(r.view ?? "")) || (r.name === "task" && ws.panels.rightPanelVisible() && (r.tab === "changes" || r.tab === "code"));
     // The task on view (its page, the one previewed on a board, or the task planning the sprint on view) is the only one
     // whose worker rows and conversation are read.
-    const task = r.name === "task" ? r.task : r.name === "project" ? ws.selected() ?? "" : r.name === "sprint" ? sprintPlanningTask(ws.store.state(), r.sprint) ?? "" : "";
-    const conversation = (r.name === "task" && !r.tab) || (r.name === "sprint" && r.tab === "planning");
+    const task = r.name === "task" ? r.task : r.name === "project" && ws.panels.inspectorVisible() ? ws.selected() ?? "" : r.name === "sprint" ? sprintPlanningTask(ws.store.state(), r.sprint) ?? "" : "";
+    const conversation = r.name === "task" || (r.name === "sprint" && r.tab === "planning");
     return `${git ? "git" : "facts"}|${project}|${task}|${conversation}`;
   });
   createEffect(on(interest, key => {
@@ -220,16 +225,16 @@ function TabBody(props: { make: () => Ws; shown: Accessor<boolean>; unsent: TabC
 
 // Keep the view and its DOM for quick switches, but do not retain all visited histories
 // (and their old store snapshots) just because their routes are still in the strip.
-const RECENT_PANES = 3;
 function canReleasePane(r: Route) {
   switch (r.name) {
     case "home": case "board": case "inbox": case "archive": return true;
     case "project": return r.view === "board" || r.view === "list";
-    case "task": return !r.tab || r.tab === "workers" || r.tab === "changes";
+    case "sprint": return true;
+    case "task": return true;
     default: return false;
   }
 }
-function TabPane(props: { id: number; shown: Accessor<boolean>; recent: Accessor<readonly number[]>; mayRelease: () => boolean;
+function TabPane(props: { id: number; shown: Accessor<boolean>; recent: Accessor<readonly number[]>; retention: Accessor<number>; shouldRelease: () => boolean;
   make: () => Ws; unsent: TabCheck; retain: TabCheck; keepFocus: () => boolean; home: () => HTMLElement | undefined }) {
   let pane!: HTMLDivElement, last: HTMLElement | null = null;
   const [mounted, setMounted] = createSignal(untrack(props.shown));
@@ -240,8 +245,8 @@ function TabPane(props: { id: number; shown: Accessor<boolean>; recent: Accessor
       if (props.shown() && pane.isConnected) (last?.isConnected ? last : props.home())?.focus({ preventScroll: true });
     });
   }, { defer: true }));
-  createEffect(on(props.recent, recent => {
-    if (!props.shown() && !recent.includes(props.id) && mounted() && props.mayRelease()) {
+  createEffect(on([props.recent, props.retention], () => {
+    if (!props.shown() && mounted() && props.shouldRelease()) {
       // The pane remains as a route slot, not a reference to the detached screen.
       last = null;
       setMounted(false);
@@ -263,7 +268,10 @@ export function Workspace(props: WorkspaceProps) {
   const port = props.port;
   (port as Partial<FirstViewPort>).declareConversationViews?.();
   const store = createWorkspaceStore(port, { now: props.now, initial: props.initial, track: press.track, ...(phone ? { withhold: PHONE_WITHHELD } : {}) });
-  const tabs = createTabs(props.shell && props.draftNamespace ? JSON.stringify(props.draftNamespace) : undefined);
+  const desktopPanels = createPanels(!!phone, props.streamingText);
+  const tabs = createTabs(props.shell && props.draftNamespace ? JSON.stringify(props.draftNamespace) : undefined, route => {
+    if (route.name === "task" && hasTaskPanelDestination(route, !!store.sideChat)) desktopPanels.setRightPanel(true);
+  });
   // The phone shell marks the root, so its touch sizes apply there and nowhere else.
   if (phone) {
     document.documentElement.dataset.shell = "phone";
@@ -272,17 +280,24 @@ export function Workspace(props: WorkspaceProps) {
   const [drawer, setDrawer] = createSignal(false);
   const router = tabs.active;
   // What is on view in the active tab counts as seen; the sidebar marks every other change until it is opened.
-  const unseen = createUnseen({ index: store.index, ready: store.ready, read: store.readProjects, route: () => router.route(), shared: port.sidebar, settled: store.projectSettled });
   const locals = new Map<number, TabLocal>();
   const localOf = (id: number) => { let held = locals.get(id); if (!held) { held = createTabLocal(); locals.set(id, held); } return held; };
   const [taskWorkspaceDock, setTaskWorkspaceDock] = createSignal<HTMLElement>();
   const narrowQuery = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 819.98px)") : undefined;
   const [narrow, setNarrow] = createSignal(!!narrowQuery?.matches);
   const drawerMode = () => !!phone || narrow();
+  const compactWeb = () => !phone && !props.chrome && narrow();
   const onNarrow = () => { setNarrow(!!narrowQuery?.matches); if (!drawerMode()) setDrawer(false); };
   narrowQuery?.addEventListener("change", onNarrow);
-  const desktopPanels = createPanels();
   const panels = { ...desktopPanels, toggleSidebar: () => drawerMode() ? setDrawer(open => !open) : desktopPanels.toggleSidebar() };
+  const sidebarVisible = () => drawerMode() ? drawer() : panels.sidebarShown();
+  // Local seen accounting follows the ready store even when the drawer is
+  // closed, so opening a row can be acknowledged before the drawer unmounts.
+  // Shared sidebar reads/watchers remain gated by actual sidebar visibility.
+  const unseen = createUnseen({ index: store.index, ready: store.ready, visible: sidebarVisible, read: store.readProjects, route: () => router.route(), shared: port.sidebar, settled: store.projectSettled });
+  createEffect(on(sidebarVisible, visible => {
+    if (visible && store.ready() && store.mode === "real") void store.reload();
+  }, { defer: true }));
   const sidebarOwner = {};
   // Drawer navigation never changes the saved wide-layout sidebar preference.
   createEffect(() => panels.yieldSidebar(sidebarOwner, drawerMode() ? "room" : null));
@@ -339,7 +354,7 @@ export function Workspace(props: WorkspaceProps) {
     return {
       router: tabRouter, machine, go, terminalAvailable,
       toggleTerminal() { if (terminalAvailable()) panels.toggleTerminal(); },
-      inspectable: () => !["sprint", "archive", "settings"].includes(route().name),
+      inspectable: () => !["task", "sprint", "archive", "settings"].includes(route().name),
       selected: () => local().selected(), select: id => local().select(id),
       reworkIntent: () => local().reworkIntent(),
       dismissRework: () => local().setReworkIntent(null),
@@ -366,7 +381,7 @@ export function Workspace(props: WorkspaceProps) {
   const branchCopy = createCopy(() => "");
   const ws: Ws = {
     copyText: text => { void branchCopy.copy(text); },
-    shell: around, keys: hint => phone ? undefined : hint,
+    shell: around, compactControls: () => !!phone || compactWeb(), keys: hint => phone ? undefined : hint,
     ...scopedTo(router, () => localOf(tabs.activeId()), store.state),
     notify: props.notify, openResultTarget: props.openResultTarget, unseen, store, panels, theme, buffers, demo, chrome, drafts, localDrafts, terminal: props.terminal, voice: props.voice, settings, t, gate,
     can: store.can,
@@ -439,6 +454,21 @@ export function Workspace(props: WorkspaceProps) {
   };
   const visibleTaskDock = () => taskWorkspaceVisible() ? taskWorkspaceDock() : undefined;
   const route = () => router.route();
+  const rightPanelOpen = () => route().name === "task" ? panels.rightPanelVisible() : inspectable() && panels.inspectorVisible();
+
+  const inspectorDrawer = () => ws.compactControls?.() && route().name !== "task" && rightPanelOpen();
+  const rightDrawer = () => ws.compactControls?.() && rightPanelOpen();
+  createEffect(on(rightDrawer, (open, wasOpen) => {
+    queueMicrotask(() => {
+      if (drawer() || !shell || !shell.isConnected) return;
+      if (open && rightDrawer()) {
+        const panel = shell.querySelector<HTMLElement>(".ws-pane:not([data-parked]) .work-dock:not([hidden]), .workspace > .inspector");
+        (panel?.querySelector<HTMLElement>(".work-dock-tab[aria-current=page]") ?? panel)?.focus({ preventScroll: true });
+      } else if (wasOpen && !rightDrawer()) {
+        shell.querySelector<HTMLElement>(".titlebar .right-panel-toggle")?.focus({ preventScroll: true });
+      }
+    });
+  }));
 
   // A parked tab keeps the state it last showed, and reads the machine again the moment it is on view.
   const paneWs = (id: number, shown: Accessor<boolean>): Ws => {
@@ -447,7 +477,19 @@ export function Workspace(props: WorkspaceProps) {
     return { ...ws, ...scopedTo(tabs.routerOf(id), () => localOf(id), state), store: { ...store, state, index } };
   };
   const [recentPanes, setRecentPanes] = createSignal([tabs.activeId()]);
-  createEffect(on(tabs.activeId, id => setRecentPanes(held => [id, ...held.filter(v => v !== id).slice(0, RECENT_PANES - 1)])));
+  // The route and tab strip are durable, but mounted screens/history are a bounded
+  // cache. Activity lives outside the pane so releasing a screen cannot lose it.
+  const paneLastActive = new Map<number, number>([[tabs.activeId(), Date.now()]]);
+  let previouslyActive = tabs.activeId();
+  const [retentionTick, setRetentionTick] = createSignal(0);
+  const retentionTimer = setInterval(() => setRetentionTick(tick => tick + 1), PANE_RETENTION_TICK_MS);
+  onCleanup(() => clearInterval(retentionTimer));
+  createEffect(on(tabs.activeId, id => {
+    paneLastActive.set(previouslyActive, Date.now());
+    paneLastActive.set(id, Date.now());
+    previouslyActive = id;
+    setRecentPanes(held => [id, ...held.filter(v => v !== id).slice(0, MAX_RETAINED_PANES - 1)]);
+  }));
   const paneChecks = () => {
     const checks = new Map<number, Set<() => boolean>>();
     return {
@@ -461,6 +503,11 @@ export function Workspace(props: WorkspaceProps) {
   };
   const unsent = paneChecks(), retained = paneChecks();
   const mayRelease = (id: number) => canReleasePane(tabs.routerOf(id).route()) && !unsent.any(id) && !retained.any(id);
+  const shouldRelease = (id: number) => {
+    retentionTick();
+    return shouldReleasePane({ id, activeId: tabs.activeId(), now: Date.now(), lastActive: paneLastActive,
+      recent: recentPanes(), mayRelease: mayRelease(id) });
+  };
   const titleOf = (id: number) => {
     const r = tabs.routerOf(id), index = store.index();
     return tabTitle(parseRoute(r.path(), r.search()), {
@@ -468,7 +515,7 @@ export function Workspace(props: WorkspaceProps) {
       sprint: s => { const found = store.state().sprints.find(x => x.id === s); return found && sprintView(index, found).title; },
     });
   };
-  const closeNow = (id: number) => { tabs.close(id); locals.delete(id); setRecentPanes(held => held.filter(v => v !== id)); };
+  const closeNow = (id: number) => { tabs.close(id); locals.delete(id); paneLastActive.delete(id); setRecentPanes(held => held.filter(v => v !== id)); };
   const askClose = (id: number) => {
     if (!unsent.any(id)) return closeNow(id);
     setDialog({ kind: "confirm", title: `Close ${titleOf(id)}?`, note: "This tab has text you have not sent yet.", action: "Close tab", danger: true, go: () => { closeNow(id); return true; } });
@@ -492,7 +539,11 @@ export function Workspace(props: WorkspaceProps) {
     const act = (run: () => void) => { e.preventDefault(); run(); };
     if (e.altKey && !ctrl && !e.shiftKey && e.key === "ArrowLeft") return act(() => { if (router.canBack()) router.back(); });
     if (e.altKey && !ctrl && !e.shiftKey && e.key === "ArrowRight") return act(() => { if (router.canForward()) router.forward(); });
-    if (ctrl && e.altKey && e.code === "KeyB") return act(() => { if (inspectable()) panels.toggleInspector(); });
+    if (ctrl && e.altKey && e.code === "KeyB") return act(() => {
+      const r = route();
+      if (r.name === "task") panels.setRightPanel(!panels.rightPanelVisible());
+      else if (inspectable()) panels.toggleInspector();
+    });
     if (ctrl && !e.altKey && !e.shiftKey && key === "b") return act(panels.toggleSidebar);
     if (ctrl && !e.altKey && !e.shiftKey && key === "k") return act(ws.openPalette);
     if (ctrl && !e.altKey && !e.shiftKey && key === "j") return act(toggleTerminal);
@@ -502,8 +553,12 @@ export function Workspace(props: WorkspaceProps) {
     if (ctrl && !e.altKey && (e.key === "," || (!e.shiftKey && e.code === "Comma"))) return act(() => go({ name: "settings", section: "appearance", machine: null }));
     if (ctrl && !e.altKey && !e.shiftKey && (e.code === "Period" || (!e.code && e.key === "."))) {
       const r = route();
-      if (r.name === "task" && sessionModel(store.index(), r.task)?.mode === "live") act(() => ws.stopTask(r.task));
+      const view = r.name === "task" && store.index().byId.get(r.task);
+      if (view && !stopTaskBlocked(view) && !ws.gate("stop_task")) act(() => ws.stopTask(view.id));
       return;
+    }
+    if (e.key === "Escape" && rightDrawer() && !drawer() && !document.querySelector("[popover]:popover-open")) {
+      return act(() => panels.setRightPanel(false));
     }
     if (ctrl || e.altKey || typing(document.activeElement)) return;
     if (e.key === "?") return act(ws.openHelp);
@@ -512,7 +567,7 @@ export function Workspace(props: WorkspaceProps) {
       if (field) field.focus(); else onScreen().querySelector<HTMLElement>('.pstrip [aria-label="Filter"]')?.click();
     });
     if (e.key === "Escape" && selected()) return act(() => setSelected(null));
-    if (e.key === "Escape" && !panels.wide() && panels.overlayOpen()) return act(panels.closeOverlay);
+    if (e.key === "Escape" && rightPanelOpen()) return act(() => panels.setRightPanel(false));
   };
   document.addEventListener("keydown", onKey);
   onCleanup(() => document.removeEventListener("keydown", onKey));
@@ -559,12 +614,24 @@ export function Workspace(props: WorkspaceProps) {
     if (open) shell?.querySelector<HTMLElement>(".ws-drawer-h button")?.focus({ preventScroll: true });
     else if (document.activeElement === document.body) shell?.querySelector<HTMLElement>(".ws-phonebar button, .tb-toggle")?.focus({ preventScroll: true });
   }, { defer: true }));
+  const allowsSidebarSwipe = (target: Element) => shell?.contains(target) && !modal()
+    && !document.querySelector("dialog[open], [popover]:popover-open");
   onCleanup(installSidebarSwipe({
     mode: target => {
-      if (!drawerMode() || !shell?.contains(target) || modal() || document.querySelector("dialog[open]")) return null;
+      if (!drawerMode() || (!drawer() && rightDrawer()) || !allowsSidebarSwipe(target)) return null;
       return drawer() ? (target.closest(".ws-drawer-layer") ? "close" : null) : "open";
     },
     commit: mode => setDrawer(mode === "open"),
+  }));
+  onCleanup(installSidebarSwipe({
+    side: "right",
+    mode: target => {
+      if (!ws.compactControls?.() || drawer() || !allowsSidebarSwipe(target)) return null;
+      if (!shell?.querySelector(".ws-phonebar .right-panel-toggle")) return null;
+      if (!rightDrawer()) return "open";
+      return target.closest(".work-dock, .workspace > .inspector, .ws-right-backdrop") ? "close" : null;
+    },
+    commit: mode => panels.setRightPanel(mode === "open"),
   }));
   if (phone) {
     // The page is as tall as what the on-screen keyboard leaves, so the composer stays above it. visualViewport is what the
@@ -595,7 +662,7 @@ export function Workspace(props: WorkspaceProps) {
       return true;
     }
     if (drawer()) { setDrawer(false); return true; }
-    if (panels.overlayOpen()) { panels.closeOverlay(); return true; }
+    if (rightPanelOpen()) { panels.setRightPanel(false); return true; }
     if (router.canBack()) { router.back(); return true; }
     const r = route();
     if (r.name !== "home" && r.name !== "root") { go({ name: "home", machine: machine().id }); return true; }
@@ -620,16 +687,19 @@ export function Workspace(props: WorkspaceProps) {
   const savedProjectIssue = () => savedOnScreen().some(p => !!p.issue);
   // The frame is built whole, in the same update that ends the logo, so no partial interface is ever painted.
   return <WsContext.Provider value={ws}><Show when={framed()} fallback={<StartupScreen logo={props.logo} notice={props.notice} />}>
-    <div class="ws-app" data-shell={phone ? "phone" : undefined} data-drawer={drawerMode() ? (drawer() ? "open" : "closed") : undefined} data-sidebar={panels.sidebarShown() ? "shown" : "hidden"} data-inspector={panels.inspectorHidden() || !inspectable() || !store.ready() ? "hidden" : "shown"}
-      data-overlay={panels.overlayOpen() && inspectable() ? "open" : "closed"} data-terminal={panels.terminalOpen() ? "open" : "closed"} style={{ "--sidebar-w": `${panels.sidebarWidth()}px` }}>
+    <div class="ws-app" data-page={route().name} data-shell={phone ? "phone" : undefined} data-compact-web={compactWeb() ? "" : undefined} data-drawer={drawerMode() ? (drawer() ? "open" : "closed") : undefined} data-sidebar={panels.sidebarShown() ? "shown" : "hidden"} data-inspector={!panels.inspectorVisible() || !inspectable() || !store.ready() ? "hidden" : "shown"}
+      data-overlay={(phone || !panels.wide()) && panels.inspectorVisible() && inspectable() && store.ready() ? "open" : "closed"} data-terminal={panels.terminalOpen() ? "open" : "closed"} style={{ "--sidebar-w": `${panels.sidebarWidth()}px`, "--inspector-w": `${panels.rightWidth()}px` }}>
       <div class="ws-shell" ref={shell}>
-        <Show when={phone} fallback={<TitleBar drawerOpen={drawerMode() ? drawer() : undefined} />}><PhoneBar title={titleOf(tabs.activeId())} drawerOpen={drawer()} openDrawer={() => setDrawer(true)} /></Show>
+        <Show when={phone || compactWeb()} fallback={<TitleBar drawerOpen={drawerMode() ? drawer() : undefined} />}>
+          <PhoneBar title={titleOf(tabs.activeId())} drawerOpen={drawer()} openDrawer={() => setDrawer(true)}
+            webActions={compactWeb() ? <CompactWebActions tabs={<CompactTabs tabs={tabs} title={titleOf} onSelect={selectTab} onClose={askClose} />} /> : undefined} />
+        </Show>
         <div class="workspace" inert={drawer()}>
-          <Show when={!drawerMode()}><Nav /></Show>
-          <main class="main" ref={main} tabindex="-1">
-            <Show when={!phone || syncing()}>
+          <Show when={!drawerMode() && panels.sidebarShown()}><Nav /></Show>
+          <main class="main" ref={main} tabindex="-1" inert={inspectorDrawer()}>
+            <Show when={!phone && !compactWeb() || syncing()}>
               <div class="ws-pane-header">
-                <Show when={!phone}><TabStrip tabs={tabs} title={titleOf} onSelect={selectTab} onClose={askClose} /></Show>
+                <Show when={!phone && !compactWeb()}><TabStrip tabs={tabs} title={titleOf} onSelect={selectTab} onClose={askClose} /></Show>
                 <div class="ws-sync-slot">
                   <Show when={syncing()}>
                     <div class="ws-sync" role="status">Updating confirmed state…</div>
@@ -663,10 +733,11 @@ export function Workspace(props: WorkspaceProps) {
             {/* In a fixed order: moving a mounted pane in the document would lose its scroll positions. */}
             <TaskWorkspaceDock.Provider value={visibleTaskDock}><div class="ws-panes"><For each={[...tabs.ids()].sort((a, b) => a - b)}>{id => {
               const shown = createMemo(() => tabs.activeId() === id);
-              return <TabPane id={id} shown={shown} recent={recentPanes} mayRelease={() => mayRelease(id)} make={() => paneWs(id, shown)} unsent={unsent.add(id)} retain={retained.add(id)} keepFocus={() => keepStripFocus} home={() => main} />;
+              return <TabPane id={id} shown={shown} recent={recentPanes} retention={retentionTick} shouldRelease={() => shouldRelease(id)} make={() => paneWs(id, shown)} unsent={unsent.add(id)} retain={retained.add(id)} keepFocus={() => keepStripFocus} home={() => main} />;
             }}</For></div></TaskWorkspaceDock.Provider>
           </main>
-          <Show when={store.ready()}><Inspector taskWorkspaceDock={setTaskWorkspaceDock} taskWorkspaceVisible={taskWorkspaceVisible()} /></Show>
+          <Show when={inspectorDrawer()}><button type="button" class="ws-right-backdrop" tabindex="-1" aria-label="Dismiss inspector" onClick={() => panels.setRightPanel(false)} /></Show>
+          <Show when={store.ready() && route().name !== "task" && inspectable() && panels.inspectorVisible()}><Inspector taskWorkspaceDock={setTaskWorkspaceDock} taskWorkspaceVisible={taskWorkspaceVisible()} /></Show>
         </div>
         <Show when={drawerMode() && drawer()}>
           <div class="ws-drawer-layer">

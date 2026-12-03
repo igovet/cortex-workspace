@@ -131,10 +131,14 @@ fn reopen_sprint(product: &mut Value, task: &str) {
     }
 }
 
-fn started_dependents(product: &Value, task: &str, started: &BTreeSet<String>) -> bool {
+fn started_dependents(
+    product: &Value,
+    task: &str,
+    mut started: impl FnMut(&str) -> CoreResult<bool>,
+) -> CoreResult<bool> {
     let id = &product["tasks"][task]["sprintId"];
     if id.is_null() {
-        return false;
+        return Ok(false);
     }
     let Some(members) = product["sprints"]
         .as_array()
@@ -143,7 +147,7 @@ fn started_dependents(product: &Value, task: &str, started: &BTreeSet<String>) -
         .find(|s| s["id"] == *id)
         .and_then(|s| s["taskIds"].as_array())
     else {
-        return false;
+        return Ok(false);
     };
     // Walk reverse edges, including transitive dependents, without trusting the
     // saved graph to be acyclic. A task itself is never its own warning.
@@ -156,15 +160,15 @@ fn started_dependents(product: &Value, task: &str, started: &BTreeSet<String>) -
                     .as_array()
                     .is_some_and(|deps| deps.iter().any(|dep| dep == parent))
             {
-                if started.contains(id) {
-                    return true;
+                if started(id)? {
+                    return Ok(true);
                 }
                 reached.insert(id);
                 pending.push(id);
             }
         }
     }
-    false
+    Ok(false)
 }
 
 /// Shared by the board, detailed product read, and changed-task admission.
@@ -175,98 +179,179 @@ pub(super) fn project(
     product: &mut Value,
     decorate: bool,
 ) -> Result<()> {
+    project_scoped(store, project, product, decorate, None)
+}
+
+pub(super) fn project_scoped(
+    store: &Store,
+    project: &str,
+    product: &mut Value,
+    decorate: bool,
+    scope: Option<&str>,
+) -> Result<()> {
     let root = store.key().checkout_root().to_string_lossy();
-    store.read(|db| {
-        let mut query = db.prepare(
-            "SELECT t.task_id,t.version,t.execution_id,e.runtime_task_id,r.state FROM workspace_tasks t
-             JOIN workspace_projects p USING(project_id)
-             LEFT JOIN workspace_executions e ON e.execution_id=t.execution_id AND e.task_id=t.task_id
-             LEFT JOIN runtime_tasks r ON r.task_id=e.runtime_task_id
-             WHERE t.project_id=? AND p.project_root=? AND p.activated_by=?
-             ORDER BY t.sequence LIMIT 10001",
-        )?;
-        let rows = query.query_map((project, &*root, crate::actor()), |r| Ok((
-            r.get::<_, String>(0)?, r.get::<_, i64>(1)?,
-            r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?,
-            r.get::<_, Option<String>>(4)?,
-        )))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        if rows.len() > 10000 { return Err(CoreError::Refused("machine_reply_too_large")); }
-        for (task, _, _, runtime, _) in &rows {
-            if let Some(runtime) = runtime {
-                normalize_on(db, project, product, task, runtime)?;
-            }
+    store
+        .read(|db| project_on_scoped(db, project, &root, product, decorate, scope))
+        .map_err(context::core)
+}
+
+pub(super) fn project_on(
+    db: &rusqlite::Connection,
+    project: &str,
+    root: &str,
+    product: &mut Value,
+    decorate: bool,
+) -> CoreResult<()> {
+    project_on_scoped(db, project, root, product, decorate, None)
+}
+
+fn project_on_scoped(
+    db: &rusqlite::Connection,
+    project: &str,
+    root: &str,
+    product: &mut Value,
+    decorate: bool,
+    scope: Option<&str>,
+) -> CoreResult<()> {
+    let filter = super::task_scope_sql(scope, 4);
+    let mut query = db.prepare(&format!(
+        "SELECT t.task_id,t.version,t.execution_id,e.runtime_task_id,r.state FROM workspace_tasks t
+         JOIN workspace_projects p USING(project_id)
+         LEFT JOIN workspace_executions e ON e.execution_id=t.execution_id AND e.task_id=t.task_id
+         LEFT JOIN runtime_tasks r ON r.task_id=e.runtime_task_id
+         WHERE t.project_id=? AND p.project_root=? AND p.activated_by=?
+         {filter} ORDER BY t.sequence LIMIT 10001",
+    ))?;
+    let rows = query
+        .query_map((project, root, crate::actor(), scope), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.len() > 10000 {
+        return Err(CoreError::Refused("machine_reply_too_large"));
+    }
+    for (task, _, _, runtime, _) in &rows {
+        if let Some(runtime) = runtime {
+            normalize_on(db, project, product, task, runtime)?;
         }
-        if !decorate { return Ok(()); }
-        let started = rows.iter().filter(|r| r.2.is_some()).map(|r| r.0.clone()).collect();
-        for (task, version, execution, runtime, state) in rows {
-            let record = &product["tasks"][&task];
-            let recorded_close = match &execution {
-                Some(execution) => control::unconfirmed_close_current(db, project, &root, &task, execution)?,
-                None => false,
-            };
-            let closed = closed(record) || recorded_close;
-            let resolved = match (&state, &runtime) {
-                (Some(state), Some(runtime)) if state == "COMPLETED" => control::owner_resolution_current(db, runtime)?,
-                _ => false,
-            };
-            if !closed && !resolved && state.as_deref() == Some("COMPLETED") {
-                if let (Some(execution), Some(runtime)) = (&execution, &runtime) {
-                    if !archived(record) && record["purged"] != true && !active_merge(record) {
-                        let promotion = control::rework_binding_for_execution(db, &root, project, &crate::actor(), execution)
-                            .and_then(|b| control::rework_allowed(db, runtime, true, false).map(|_| b.owner.epoch));
-                        if let Ok(epoch) = promotion {
-                            let record = &mut product["tasks"][&task];
-                            record["resultReworkAvailable"] = json!(true);
-                            record["reworkVersion"] = json!(version.to_string());
-                            record["reworkOwnerEpoch"] = json!(epoch.to_string());
-                            record["reworkExecutionId"] = json!(execution);
-                        }
+    }
+    if !decorate {
+        return Ok(());
+    }
+    let started: BTreeSet<_> = rows
+        .iter()
+        .filter(|r| r.2.is_some())
+        .map(|r| r.0.clone())
+        .collect();
+    let mut other_started = db.prepare(
+        "SELECT EXISTS(SELECT 1 FROM workspace_tasks WHERE task_id=? AND project_id=? AND execution_id IS NOT NULL)",
+    )?;
+    for (task, version, execution, runtime, state) in rows {
+        let record = &product["tasks"][&task];
+        let recorded_close = match &execution {
+            Some(execution) => {
+                control::unconfirmed_close_current(db, project, root, &task, execution)?
+            }
+            None => false,
+        };
+        let closed = closed(record) || recorded_close;
+        let resolved = match (&state, &runtime) {
+            (Some(state), Some(runtime)) if state == "COMPLETED" => {
+                control::owner_resolution_current(db, runtime)?
+            }
+            _ => false,
+        };
+        if !closed && !resolved && state.as_deref() == Some("COMPLETED") {
+            if let (Some(execution), Some(runtime)) = (&execution, &runtime) {
+                if !archived(record) && record["purged"] != true && !active_merge(record) {
+                    let promotion = control::rework_binding_for_execution(
+                        db,
+                        root,
+                        project,
+                        &crate::actor(),
+                        execution,
+                    )
+                    .and_then(|b| {
+                        control::rework_allowed(db, runtime, true, false).map(|_| b.owner.epoch)
+                    });
+                    if let Ok(epoch) = promotion {
+                        let record = &mut product["tasks"][&task];
+                        record["resultReworkAvailable"] = json!(true);
+                        record["reworkVersion"] = json!(version.to_string());
+                        record["reworkOwnerEpoch"] = json!(epoch.to_string());
+                        record["reworkExecutionId"] = json!(execution);
                     }
                 }
-                continue;
             }
-            if !closed && !archived(record) && record["reworkEvent"].is_null() && !resolved
-                && !matches!(state.as_deref(), Some("CANCELLED" | "FAILED"))
-            {
-                continue;
-            }
-            let decision = if archived(record) {
-                Err(CoreError::Refused("task_archived"))
-            } else if record["purged"] == true {
-                Err(CoreError::Refused("invalid_task"))
-            } else if active_merge(record) {
-                Err(CoreError::Refused("merge_in_progress"))
-            } else {
-                match (&execution, &runtime) {
-                    (Some(execution), Some(runtime)) =>
-                        control::rework_binding_for_execution(db, &root, project, &crate::actor(), execution)
-                            .and_then(|b| control::rework_allowed(db, runtime, closed, false).map(|_| Some(b.owner.epoch))),
-                    (None, None) if closed => Ok(None),
-                    _ => Err(CoreError::Refused("native_execution_binding_invalid")),
-                }
-            };
-            let warns = decision.is_ok() && started_dependents(product, &task, &started);
-            let record = &mut product["tasks"][&task];
-            record["reworkAvailable"] = json!(decision.is_ok());
-            record["reworkWarnings"] = if warns { json!(["dependents_started"]) } else { json!([]) };
-            match decision {
-                Ok(epoch) => {
-                    record["reworkUnavailableReason"] = Value::Null;
-                    record["reworkVersion"] = json!(version.to_string());
-                    record["reworkOwnerEpoch"] = json!(epoch.map(|n| n.to_string()));
-                    record["reworkExecutionId"] = json!(execution);
-                }
-                Err(CoreError::Refused(code)) => {
-                    record["reworkUnavailableReason"] = json!(code);
-                    for key in ["reworkVersion", "reworkOwnerEpoch", "reworkExecutionId"] {
-                        record.as_object_mut().unwrap().remove(key);
-                    }
-                }
-                Err(e) => return Err(e),
-            }
+            continue;
         }
-        Ok(())
-    }).map_err(context::core)
+        if !closed
+            && !archived(record)
+            && record["reworkEvent"].is_null()
+            && !resolved
+            && !matches!(state.as_deref(), Some("CANCELLED" | "FAILED"))
+        {
+            continue;
+        }
+        let decision = if archived(record) {
+            Err(CoreError::Refused("task_archived"))
+        } else if record["purged"] == true {
+            Err(CoreError::Refused("invalid_task"))
+        } else if active_merge(record) {
+            Err(CoreError::Refused("merge_in_progress"))
+        } else {
+            match (&execution, &runtime) {
+                (Some(execution), Some(runtime)) => control::rework_binding_for_execution(
+                    db,
+                    root,
+                    project,
+                    &crate::actor(),
+                    execution,
+                )
+                .and_then(|b| {
+                    control::rework_allowed(db, runtime, closed, false).map(|_| Some(b.owner.epoch))
+                }),
+                (None, None) if closed => Ok(None),
+                _ => Err(CoreError::Refused("native_execution_binding_invalid")),
+            }
+        };
+        let warns = decision.is_ok()
+            && started_dependents(product, &task, |dependent| {
+                if started.contains(dependent) || scope.is_none() {
+                    return Ok(started.contains(dependent));
+                }
+                Ok(other_started.query_row((dependent, project), |r| r.get(0))?)
+            })?;
+        let record = &mut product["tasks"][&task];
+        record["reworkAvailable"] = json!(decision.is_ok());
+        record["reworkWarnings"] = if warns {
+            json!(["dependents_started"])
+        } else {
+            json!([])
+        };
+        match decision {
+            Ok(epoch) => {
+                record["reworkUnavailableReason"] = Value::Null;
+                record["reworkVersion"] = json!(version.to_string());
+                record["reworkOwnerEpoch"] = json!(epoch.map(|n| n.to_string()));
+                record["reworkExecutionId"] = json!(execution);
+            }
+            Err(CoreError::Refused(code)) => {
+                record["reworkUnavailableReason"] = json!(code);
+                for key in ["reworkVersion", "reworkOwnerEpoch", "reworkExecutionId"] {
+                    record.as_object_mut().unwrap().remove(key);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn open_rework(task: &Value) -> bool {
@@ -295,15 +380,24 @@ pub(super) fn normalize_on(
         // Only a durable replacement branch can leave a confirmed PR behind.
         // An unresolved attempt is never made replayable by rework.
         let attempt = &record["prAttempt"];
-        if reset_changes_base && attempt["state"] == "confirmed"
-            && previous_pr.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).as_ref() == Some(attempt)
-            && attempt["head"].as_str().zip(replacement.as_deref())
+        if reset_changes_base
+            && attempt["state"] == "confirmed"
+            && previous_pr
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .as_ref()
+                == Some(attempt)
+            && attempt["head"]
+                .as_str()
+                .zip(replacement.as_deref())
                 .is_some_and(|(previous, new)| previous != new)
         {
             record.as_object_mut().unwrap().remove("prAttempt");
         }
         if reset_changes_base {
-            record.as_object_mut().unwrap().remove("changesBaseRevision");
+            record
+                .as_object_mut()
+                .unwrap()
+                .remove("changesBaseRevision");
         }
         if let Some(base) = base {
             record["baseRevision"] = json!(base);
@@ -416,7 +510,9 @@ pub(crate) fn with_plain_start_guard(
 }
 
 pub(crate) fn remove_archive_hold(record: &mut Value) -> bool {
-    record.as_object_mut().is_some_and(|record| record.remove("archiveHold").is_some())
+    record
+        .as_object_mut()
+        .is_some_and(|record| record.remove("archiveHold").is_some())
 }
 
 pub(crate) fn preflight(

@@ -36,8 +36,9 @@ pub(super) fn inline(
         return None;
     }
     let delivered = match code {
-        "review_file_coverage_required" | "review_project_revision_changed" =>
-            files(store, c, i, root, scoped, missing),
+        "review_file_coverage_required" | "review_project_revision_changed" => {
+            files(store, c, i, root, scoped, missing)
+        }
         "review_predecessor_reports_required" => reports(store, c, i, missing),
         _ => return None,
     };
@@ -90,7 +91,18 @@ fn files(
             continue;
         };
         items += 1;
-        let _ = read_file(store, c, i, root, scoped, binding.as_ref(), path, &sha, &mut spent, &mut out);
+        let _ = read_file(
+            store,
+            c,
+            i,
+            root,
+            scoped,
+            binding.as_ref(),
+            path,
+            &sha,
+            &mut spent,
+            &mut out,
+        );
     }
     out
 }
@@ -178,8 +190,10 @@ fn reports(store: &Store, c: &Credential, i: &Identity, missing: &[String]) -> V
             };
             spent += markdown.len();
             let next = page["next_cursor"].clone();
-            out.push(json!({"report_id":id,"markdown":markdown,"next_cursor":next,
-                "sha256":page["sha256"],"total_characters":page["total_characters"]}));
+            out.push(
+                json!({"report_id":id,"markdown":markdown,"next_cursor":next,
+                "sha256":page["sha256"],"total_characters":page["total_characters"]}),
+            );
             let Some(cursor) = next.as_str() else {
                 break;
             };
@@ -255,8 +269,12 @@ mod tests {
     #[test]
     fn a_coverage_refusal_delivers_the_missing_files_as_a_recorded_read() {
         let (root, store, i, c) = reviewer();
-        let small: String = (1..=300).map(|n| format!("{n:>4} {}\n", "x".repeat(60))).collect();
-        let big: String = (1..=2500).map(|n| format!("{n:>4} {}\n", "y".repeat(60))).collect();
+        let small: String = (1..=300)
+            .map(|n| format!("{n:>4} {}\n", "x".repeat(60)))
+            .collect();
+        let big: String = (1..=2500)
+            .map(|n| format!("{n:>4} {}\n", "y".repeat(60)))
+            .collect();
         std::fs::write(root.join("small.rs"), &small).unwrap();
         std::fs::write(root.join("big.rs"), &big).unwrap();
         std::fs::write(root.join("secret.rs"), "secret\n").unwrap();
@@ -272,25 +290,64 @@ mod tests {
             "secret.rs (outside reviewer read scope)".to_owned(),
             missing("big.rs"),
         ];
-        let first = inline(&store, &c, &i, &root, false, "review_project_revision_changed", &items)
-            .expect("delivery");
+        let first = inline(
+            &store,
+            &c,
+            &i,
+            &root,
+            false,
+            "review_project_revision_changed",
+            &items,
+        )
+        .expect("delivery");
         assert_eq!(first["delivered_as_read"], true);
-        assert!(first["note"].as_str().unwrap().contains("fresh request key"));
-        let paths: Vec<&str> = first["items"].as_array().unwrap().iter()
-            .map(|p| p["path"].as_str().unwrap()).collect();
+        assert!(first["note"]
+            .as_str()
+            .unwrap()
+            .contains("fresh request key"));
+        let paths: Vec<&str> = first["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["path"].as_str().unwrap())
+            .collect();
         assert!(paths.contains(&"small.rs") && paths.contains(&"big.rs"));
         assert!(!paths.contains(&".env") && !paths.contains(&"secret.rs"));
         assert!(complete("small.rs"), "delivered file counts as read");
         assert!(!complete("big.rs"), "the budget stops a very large file");
-        assert!(crate::native_project::read_state(&store, &i, &c, ".env", None).unwrap().is_none());
-        assert!(crate::native_project::read_state(&store, &i, &c, "secret.rs", None).unwrap().is_none());
+        assert!(
+            crate::native_project::read_state(&store, &i, &c, ".env", None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            crate::native_project::read_state(&store, &i, &c, "secret.rs", None)
+                .unwrap()
+                .is_none()
+        );
         // The next refusal continues after the lines already delivered.
-        let second = inline(&store, &c, &i, &root, false, "review_file_coverage_required", &[missing("big.rs")])
-            .expect("continued delivery");
+        let second = inline(
+            &store,
+            &c,
+            &i,
+            &root,
+            false,
+            "review_file_coverage_required",
+            &[missing("big.rs")],
+        )
+        .expect("continued delivery");
         assert!(second["items"][0]["start_line"].as_u64().unwrap() > 1);
         let mut guard = 0;
         while !complete("big.rs") && guard < 10 {
-            inline(&store, &c, &i, &root, false, "review_file_coverage_required", &[missing("big.rs")]);
+            inline(
+                &store,
+                &c,
+                &i,
+                &root,
+                false,
+                "review_file_coverage_required",
+                &[missing("big.rs")],
+            );
             guard += 1;
         }
         assert!(complete("big.rs"));
@@ -298,7 +355,16 @@ mod tests {
         assert!(inline(&store, &c, &i, &root, false, "open_failed_check", &items).is_none());
         let mut worker = i.clone();
         worker.stage = Some("execution".into());
-        assert!(inline(&store, &c, &worker, &root, false, "review_file_coverage_required", &items).is_none());
+        assert!(inline(
+            &store,
+            &c,
+            &worker,
+            &root,
+            false,
+            "review_file_coverage_required",
+            &items
+        )
+        .is_none());
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -310,20 +376,47 @@ mod tests {
     fn a_predecessor_refusal_delivers_the_report_through_its_final_page() {
         let (root, store, i, c) = reviewer();
         let publisher = Publisher::new(&store);
-        let d = publisher.create_draft("t", "worker", "general", "k").unwrap();
+        let d = publisher
+            .create_draft("t", "worker", "general", "k")
+            .unwrap();
         publisher
-            .write_draft("t", "worker", &d.draft_id,
-                &format!("Cortex draft ID: `{}`\n\n# Round\n\n{}\n", d.draft_id, "x".repeat(9000)))
+            .write_draft(
+                "t",
+                "worker",
+                &d.draft_id,
+                &format!(
+                    "Cortex draft ID: `{}`\n\n# Round\n\n{}\n",
+                    d.draft_id,
+                    "x".repeat(9000)
+                ),
+            )
             .unwrap();
         let id = publisher
-            .publish("t", "worker", &d.draft_id, "k", Publication {
-                title: "Round", summary: "Round report", author: "worker",
-                source_revision: 0, artifacts: json!([]),
-            })
+            .publish(
+                "t",
+                "worker",
+                &d.draft_id,
+                "k",
+                Publication {
+                    title: "Round",
+                    summary: "Round report",
+                    author: "worker",
+                    source_revision: 0,
+                    artifacts: json!([]),
+                },
+            )
             .unwrap()
             .report_id;
-        let delivery = inline(&store, &c, &i, &root, false, "review_predecessor_reports_required", &[id.clone()])
-            .expect("report delivery");
+        let delivery = inline(
+            &store,
+            &c,
+            &i,
+            &root,
+            false,
+            "review_predecessor_reports_required",
+            &[id.clone()],
+        )
+        .expect("report delivery");
         let pages = delivery["items"].as_array().unwrap();
         assert!(pages.len() >= 3 && pages.last().unwrap()["next_cursor"].is_null());
         let read: i64 = store

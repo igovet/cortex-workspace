@@ -7,8 +7,16 @@ for (const row of rows) { const r = row.getBoundingClientRect(), t = row.querySe
   const tr = t.getBoundingClientRect(), er = e.getBoundingClientRect(), g = document.createRange(); g.selectNodeContents(t);
   const lines = new Set([...g.getClientRects()].filter(x => x.width > 1).map(x => Math.round(x.top))).size;
   out.push({row: [R(r.left), R(r.top), R(r.width), R(r.height)], text: [R(tr.left), R(tr.right)], controls: [R(er.left), R(er.right)], lines, cut: t.scrollWidth > t.clientWidth + 1, reachable: t.getAttribute('role') === 'button'});
-  if (Math.abs(r.height - 40) > .5) problems.push(`queued row height ${R(r.height)} != 40`);
-  // One row size: the grip, Edit, Send now and remove share one height, so none reads as a smaller, broken control.
+  if (row.hasAttribute('data-q')) {
+    const style = getComputedStyle(row);
+    const verticalPadding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom) + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
+    const expectedHeight = Math.max(parseFloat(style.minHeight), parseFloat(style.getPropertyValue('--ctl-h')) + verticalPadding);
+    if (Math.abs(r.height - expectedHeight) > .5) problems.push(`queued row height ${R(r.height)} != ${expectedHeight}`);
+    if (e.querySelectorAll('button').length !== 1 || !e.querySelector('button[aria-haspopup="menu"]')) problems.push('queued actions need one menu trigger');
+    const preview = getComputedStyle(t);
+    if (preview.whiteSpace !== 'nowrap' || preview.textOverflow !== 'ellipsis' || preview.overflowX !== 'hidden') problems.push('queued preview must ellipsize on a single line');
+  }
+  // The grip and menu trigger share the row’s control height.
   const heights = [...row.querySelectorAll('.grip, .qrow-end > *')].filter(b => b.getClientRects().length).map(b => R(b.getBoundingClientRect().height));
   if (new Set(heights).size > 1) problems.push(`queued controls differ in height: ${heights.join(', ')}`);
   if (lines !== 1) problems.push(`queued text on ${lines} lines`);

@@ -1,7 +1,7 @@
 import { render } from "solid-js/web";
 import { createSignal, type Setter } from "solid-js";
 import { afterEach, expect, it, vi } from "vitest";
-import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, type Task } from "@cortex/workspace-domain";
+import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, type Task, type WorkspaceState } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
 import type { ResultTarget } from "../src/result-links";
 import { flush, projection, scriptedPort, withTask } from "./support";
@@ -68,7 +68,7 @@ it("renders without Workspace and prevents navigation on every rendered anchor",
 
 const settle = async () => { for (let i = 0; i < 8; i++) await flush(); };
 
-async function mountConversation(text: string, openResultTarget?: (target: ResultTarget) => Promise<void>, resultRead?: () => Promise<never>, pendingFacts?: () => Promise<never>, extraFiles: string[] = []) {
+async function mountConversation(text: string, openResultTarget?: (target: ResultTarget) => Promise<void>, resultRead?: () => Promise<never>, pendingFacts?: () => Promise<never>, extraFiles: string[] = [], onFixture?: (port: ReturnType<typeof scriptedPort>, state: WorkspaceState) => void) {
   const s = withTask(emptyWorkspace(), "Read links");
   Object.assign(s.tasks[0], { status: "working", process: "live", executionId: "e" });
   s.machines[0].connection = "connected";
@@ -84,6 +84,7 @@ async function mountConversation(text: string, openResultTarget?: (target: Resul
   if (!pendingFacts) s.repos = [{ projectId: "p", remote: "", tree: ["README.md", "justfile", "Jenkinsfile", "CHANGELOG", "src/README", "manifest.app", "example.com/docs/real.html", "example.co.uk/docs/real.html", "example.de/docs/real.html", "src/app.ts", "out/video.mp4", "out/sub titles.srt", ...extraFiles], sources: {}, commits: [], branches: [], fetchedAt: null,
     checkouts: [{ id: "p:main", projectId: "p", kind: "main", path: "/fixture", branch: "main", files: [], sources: {}, taskId: null, label: null, base: "main", ahead: 0, behind: 0, behindOf: {}, draft: "", updateConflict: null }] }];
   const p = scriptedPort({ capabilities: { everything: true, operations: [] } });
+  onFixture?.(p, s);
   if (pendingFacts) {
     const query = p.port.query;
     p.port.query = (operation, parameters) => operation === "project.facts" && "fresh" in parameters && parameters.fresh
@@ -124,7 +125,7 @@ it("shows a copyable full path outside the checkout, and requests native open on
   const copy = vi.fn(async (_path: string) => {});
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: copy } });
   const open = vi.fn(async (_target: ResultTarget) => {});
-  const [link] = await mountConversation("Try `../external/notes.txt:12:3`.", open);
+  const [link] = await mountConversation("Try `/external/notes.txt:12:3`.", open);
   clickLink(link); await settle();
   const dialog = document.querySelector(".ws-path-pop")!;
   expect(dialog.textContent).toContain("/external/notes.txt");
@@ -139,6 +140,71 @@ it("shows a copyable full path outside the checkout, and requests native open on
   expect(open).toHaveBeenCalledWith({ kind: "file", path: "/external/notes.txt", line: 12, column: 3 });
   expect(document.querySelector(".ws-path-pop")).toBeNull();
   expect(document.activeElement).toBe(link);
+});
+
+function contextActions(link: HTMLAnchorElement, key?: string) {
+  const event = key
+    ? new KeyboardEvent("keydown", { key, shiftKey: key === "F10", bubbles: true, cancelable: true })
+    : new MouseEvent("contextmenu", { button: 2, bubbles: true, cancelable: true, clientX: 120, clientY: 100 });
+  link.dispatchEvent(event);
+  expect(event.defaultPrevented).toBe(true);
+  return [...document.querySelectorAll<HTMLButtonElement>(".ws-path-actions button")];
+}
+
+it("dispatches the same file and position from pointer and keyboard menus, keeping the task checkout", async () => {
+  let port!: ReturnType<typeof scriptedPort>;
+  const [link] = await mountConversation("See src/app.ts:42:7.", undefined, undefined, undefined, [], (p, state) => {
+    port = p;
+    const binding = { id: "p:task", kind: "worktree" as const, path: "/worktree", branch: "task" };
+    state.tasks[0].checkout = binding;
+    state.repos[0].checkouts.push({ ...state.repos[0].checkouts[0], ...binding, taskId: "t",
+      files: [{ path: "src/app.ts", status: "M", stage: "unstaged", add: 1, del: 1, hunks: [] }] });
+  });
+  const clickAction = (buttons: HTMLButtonElement[], label: string) => buttons.find(button => button.textContent === label)!.click();
+
+  clickAction(contextActions(link), "Open in VS Code");
+  await settle();
+  expect(port.commands.at(-1)?.payload).toEqual({ type: "open_editor", projectId: "p", checkoutId: "p:task", file: "src/app.ts", line: 42, column: 7 });
+  port.receipt(); await settle();
+  expect(document.activeElement).toBe(link);
+
+  clickAction(contextActions(link, "F10"), "Show in file manager");
+  await settle();
+  expect(port.commands.at(-1)?.payload).toEqual({ type: "reveal_file", projectId: "p", checkoutId: "p:task", file: "src/app.ts" });
+  port.receipt(); await settle();
+
+  clickAction(contextActions(link, "ContextMenu"), "Open in Code");
+  await settle();
+  expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/t/code`);
+  expect([...new URLSearchParams(location.search)]).toEqual([["file", "src/app.ts"], ["line", "42"]]);
+});
+
+it("separates web addresses, external absolute files, and unresolved parent traversal", async () => {
+  const open = vi.fn(async (_target: ResultTarget) => {});
+  const [web, external, traversal] = await mountConversation("[Web](https://example.invalid/src/app.ts:9) [External](/outside/file.txt) [Parent](../file.txt)", open);
+  const links = contextActions(web);
+  expect(links.map(button => button.textContent)).toEqual(["Copy address", "Open link"]);
+  links[1].click(); await settle();
+  expect(open).toHaveBeenLastCalledWith({ kind: "url", url: "https://example.invalid/src/app.ts:9" });
+  const files = contextActions(external);
+  expect(files.map(button => button.textContent)).toEqual(["Copy path", "Open in VS Code", "Show in file manager"]);
+  files[2].click(); await settle();
+  expect(open).toHaveBeenLastCalledWith({ kind: "reveal", path: "/outside/file.txt" });
+  expect(contextActions(traversal).map(button => button.textContent)).toEqual(["Copy path"]);
+  expect(document.querySelector(".ws-path-value")?.textContent).toBe("/fixture/../file.txt");
+});
+
+it("keeps local native actions out of menus for files on a paired machine", async () => {
+  const open = vi.fn(async (_target: ResultTarget) => {});
+  const [inside, outside] = await mountConversation("See src/app.ts:42 and /outside/file.txt.", open, undefined, undefined, [], (_port, state) => {
+    state.machines[0].kind = "remote";
+  });
+  const commands = (link: HTMLAnchorElement) => contextActions(link).map(button => button.textContent);
+  expect(commands(inside)).toEqual(["Copy path", "Open in Code"]);
+  expect(document.querySelector(".ws-path-pop")?.textContent).toContain("on the local desktop");
+  document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  expect(commands(outside)).toEqual(["Copy path"]);
+  expect(open).not.toHaveBeenCalled();
 });
 
 it("selects an external path for manual copying when clipboard writes are unavailable", async () => {
@@ -308,7 +374,9 @@ it("opens video and subtitle artifacts without waiting for Code and stays on the
     expect(links[i].hasAttribute("aria-busy")).toBe(false);
     expect(read).not.toHaveBeenCalled();
     expect(open).toHaveBeenCalledTimes(i);
-    const [copyPath, button] = [...dialog.querySelectorAll("button")];
+    const buttons = [...dialog.querySelectorAll("button")];
+    const [copyPath] = buttons;
+    const button = buttons.find(el => el.textContent === "Open in default app")!;
     expect(copyPath.textContent).toBe("Copy path");
     expect(button.textContent).toBe("Open in default app");
     copyPath.click(); await settle();
@@ -316,7 +384,12 @@ it("opens video and subtitle artifacts without waiting for Code and stays on the
     expect(open).toHaveBeenCalledTimes(i);
     button.click(); await settle();
     expect(open).toHaveBeenLastCalledWith({ kind: "file", path });
-    expect(button.textContent).toBe("Opening…");
+    expect(button.textContent).toBe("Open in default app");
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    const reason = document.getElementById(button.getAttribute("aria-describedby")!);
+    expect(reason?.textContent).toBe("Waiting for the selected action to finish.");
+    button.click(); await settle();
+    expect(open).toHaveBeenCalledTimes(i + 1);
     resultCopy.click(); await settle();
     expect(copy).toHaveBeenLastCalledWith(text);
     expect(location.href).toBe(route);

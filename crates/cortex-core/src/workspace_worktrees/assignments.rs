@@ -559,30 +559,42 @@ pub fn integrate(
     })
 }
 
-/// Settle completed isolated nodes before the host observes the next canonical
-/// checkout boundary or releases any dependents.
-pub fn integrate_ready(store: &Store, task: &str, owner: &ownership::OwnerEpoch) -> CoreResult<()> {
-    let ready = store.read(|db| {
-        if !installed(db)? {
-            return Ok(Vec::new());
-        }
-        let mut sql = db.prepare(
-            "SELECT w.assignment_ref FROM assignment_worktrees w
+fn integration_candidates(db: &Connection, task: &str) -> CoreResult<Vec<String>> {
+    if !installed(db)? {
+        return Ok(Vec::new());
+    }
+    let mut sql = db.prepare(
+        "SELECT w.assignment_ref FROM assignment_worktrees w
              JOIN runtime_nodes n ON n.task_id=w.task_id AND n.revision=w.revision
                AND n.assignment_ref=w.assignment_ref
              JOIN runtime_tasks t ON t.task_id=n.task_id AND t.revision=n.revision
              WHERE w.task_id=? AND w.state='bound' AND n.status='completed'
              ORDER BY w.rowid",
-        )?;
-        let rows = sql
-            .query_map([task], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    })?;
+    )?;
+    let rows = sql
+        .query_map([task], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Avoid taking the repository lock when the batch has no completed checkout.
+pub fn has_integration_candidates(db: &Connection, task: &str) -> CoreResult<bool> {
+    Ok(!integration_candidates(db, task)?.is_empty())
+}
+
+/// Recheck process-exit evidence and custody for every completed checkout.
+pub fn integrate_ready(store: &Store, task: &str, owner: &ownership::OwnerEpoch) -> CoreResult<()> {
+    let ready = store.read(|db| integration_candidates(db, task))?;
+    let mut deferred = None;
     for assignment in ready {
-        integrate(store, task, owner, &assignment)?;
+        match integrate(store, task, owner, &assignment) {
+            Err(error) if error.code() == "assignment_worktree_not_settled" => {
+                deferred = Some(error);
+            }
+            result => result?,
+        }
     }
-    Ok(())
+    deferred.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -1013,15 +1025,17 @@ pub(crate) fn beneficial(
     if policy::root_tx(db, task)? != logical {
         return Ok(false);
     }
-    let Some(holder) = policy::review_holder_tx(db, task)? else {
-        return Ok(false);
-    };
     let scope: String = db.query_row(
         "SELECT scope_json FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?",
         (task, revision, node),
         |r| r.get(0),
     )?;
     let scope: Vec<String> = serde_json::from_str(&scope)?;
+    let Some((holder, _)) =
+        policy::review_holder_tx(db, task, &policy::absolute(&logical, &scope))?
+    else {
+        return Ok(false);
+    };
     let root = Path::new(&logical);
     if scope.is_empty()
         || scope.len() > checkout::integration::MAX_FILES

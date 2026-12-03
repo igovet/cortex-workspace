@@ -131,12 +131,29 @@ impl Runtime {
         if client.is_none() {
             let project_id = project.clone();
             let target = request["target"].as_str().unwrap_or("").to_owned();
-            let designation = host.executor.publication(move |store| store.read(|db| {
-                cortex_core::lifecycle::project_release::draft_designation(db, &project_id, &target)
-            })).map_err(err)?.await.map_err(|_| failure("native_host_closed"))?.map_err(err)?;
+            let designation = host
+                .executor
+                .publication(move |store| {
+                    store.read(|db| {
+                        cortex_core::lifecycle::project_release::draft_designation(
+                            db,
+                            &project_id,
+                            &target,
+                        )
+                    })
+                })
+                .map_err(err)?
+                .await
+                .map_err(|_| failure("native_host_closed"))?
+                .map_err(err)?;
             if let Some(designation) = designation {
-                crate::project_release_owner::validate_designation(&host.root, &project, &designation)
-                    .await.map_err(err)?;
+                crate::project_release_owner::validate_designation(
+                    &host.root,
+                    &project,
+                    &designation,
+                )
+                .await
+                .map_err(err)?;
             }
         }
         // Candidate parsing is deliberately not authorization. Refuse before admission/effects.
@@ -163,7 +180,8 @@ impl Runtime {
         let pin_settings = saved
             .clone()
             .or_else(|| client.as_ref().map(|(_, settings, _)| settings.clone()));
-        let (coordinator, pin) = start_coordinator(&*self.routes, &host.root, pin_settings.as_ref()).map_err(err)?;
+        let (coordinator, pin) =
+            start_coordinator(&*self.routes, &host.root, pin_settings.as_ref()).map_err(err)?;
         let mut jobs = self.jobs.lock().await;
         if *self.stop.borrow() {
             return Err(failure("service_stopping"));

@@ -6,7 +6,7 @@ use cortex_core::{
     ports::CommandObservation,
     projections::ProjectionReader,
     workspace::{self, NativeExecutionPolicy},
-    OpenMode, Store, TaskState,
+    CoreResult, OpenMode, Store, TaskState,
 };
 use serde_json::{json, Value};
 use support::Project;
@@ -76,16 +76,21 @@ fn event_count(s: &Store, task: &str, kind: &str) -> i64 {
 #[test]
 fn invalid_session_launch_backs_off_without_a_strategy_rung() {
     let (_project, store, task, _) = start(true);
-    store.write(|db| {
-        assert_eq!(domain::stop_tx(db, &task, automatic::INVALID_SESSION_LAUNCH)?, TaskState::Recovering);
-        let owed = automatic::owed(db, &task)?.unwrap();
-        assert_eq!(owed.evidence["infrastructure"], "invalid_launch_arguments");
-        assert_eq!(owed.evidence["pause_kind"], automatic::INFRASTRUCTURE_PAUSE);
-        assert!(!owed.waiting.is_empty());
-        assert!(!automatic::escalated(db, &task)?);
-        assert!(automatic::resume_tx(db, &task, owed.event)?.is_none());
-        Ok(())
-    }).unwrap();
+    store
+        .write(|db| {
+            assert_eq!(
+                domain::stop_tx(db, &task, automatic::INVALID_SESSION_LAUNCH)?,
+                TaskState::Recovering
+            );
+            let owed = automatic::owed(db, &task)?.unwrap();
+            assert_eq!(owed.evidence["infrastructure"], "invalid_launch_arguments");
+            assert_eq!(owed.evidence["pause_kind"], automatic::INFRASTRUCTURE_PAUSE);
+            assert!(!owed.waiting.is_empty());
+            assert!(!automatic::escalated(db, &task)?);
+            assert!(automatic::resume_tx(db, &task, owed.event)?.is_none());
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(event_count(&store, &task, "AUTOMATIC_CONTINUATION"), 0);
 }
 
@@ -99,7 +104,7 @@ fn review_case(s: &Store, task: &str, verdict: &str) {
         db.execute("INSERT INTO runtime_nodes VALUES (?,?,'review','worker-code-reviewer','Review','[]','[\"src\"]','review','completed',?,?)",
             (task, revision, format!("review-{revision}"), result.to_string()))?;
         lifecycle::event_tx(db, task, "REVIEW_STARTED", json!({"revision":revision}))?;
-        lifecycle::event_tx(db, task, "WORKER_COMPLETED", json!({"result":result}))?;
+        lifecycle::event_tx(db, task, "WORKER_COMPLETED", json!({"assignment_ref":format!("review-{revision}"),"result":result}))?;
         review::advance_tx(db, task)?;
         Ok(revision)
     }).unwrap();
@@ -190,7 +195,13 @@ fn automatic_policy_is_host_admitted_and_bound_to_start_replay() {
     let mut model = test_plan();
     model["executionPolicy"] = json!("manual");
     assert!(s
-        .write(|db| plan::accept_tx(db, &task, "coordinator", "fake-policy", &support::with_goal(&model)))
+        .write(|db| plan::accept_tx(
+            db,
+            &task,
+            "coordinator",
+            "fake-policy",
+            &support::with_goal(&model)
+        ))
         .is_err());
     assert_eq!(event_count(&s, &task, "AUTOMATIC_POLICY_BOUND"), 1);
     drop(s);
@@ -271,20 +282,58 @@ fn blocked_review_and_failed_verification_continue_every_task_without_asking() {
         let mut replacement = test_plan();
         replacement["verification"] = json!([["cargo", "check"]]);
         // A failed check is never dropped from the repair plan: the runtime appends it.
-        let kept = s.write(|db| plan::accept_tx(db, &task, "coordinator", "skip", &support::with_goal(&replacement))).unwrap();
-        assert_eq!(kept["verification_kept_by_runtime"][0]["argv"], json!(["cargo", "test"]));
-        assert_eq!(kept["verification_kept_by_runtime"][0]["reason"], "failed_check");
+        let kept = s
+            .write(|db| {
+                plan::accept_tx(
+                    db,
+                    &task,
+                    "coordinator",
+                    "skip",
+                    &support::with_goal(&replacement),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            kept["verification_kept_by_runtime"][0]["argv"],
+            json!(["cargo", "test"])
+        );
+        assert_eq!(
+            kept["verification_kept_by_runtime"][0]["reason"],
+            "failed_check"
+        );
         assert_eq!(event_count(&s, &task, "PLAN_VERIFICATION_KEPT"), 1);
-        let stored: String = s.read(|db| Ok(db.query_row("SELECT plan_json FROM runtime_tasks WHERE task_id=?", [&task], |r| r.get(0))?)).unwrap();
+        let stored: String = s
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
+                    [&task],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
         let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
-        assert_eq!(stored["verification"], json!([["cargo", "check"], ["cargo", "test"]]));
+        assert_eq!(
+            stored["verification"],
+            json!([["cargo", "check"], ["cargo", "test"]])
+        );
         s.write(|db| {
-            db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?", [&task])?;
+            db.execute(
+                "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?",
+                [&task],
+            )?;
             Ok(())
         })
         .unwrap();
-        s.write(|db| plan::accept_tx(db, &task, "coordinator", "repair", &support::with_goal(&test_plan())))
-            .unwrap();
+        s.write(|db| {
+            plan::accept_tx(
+                db,
+                &task,
+                "coordinator",
+                "repair",
+                &support::with_goal(&test_plan()),
+            )
+        })
+        .unwrap();
         // The resumed rung gets its own direct repairs again before the next change of
         // approach: one more failed check returns to planning, not to a continuation.
         review_case(&s, &task, "APPROVE");
@@ -316,7 +365,12 @@ fn owner_rework_fences_prior_cycle_failed_checks_but_not_current_ones() {
     let (_p, s, task, _) = start(true);
     let failed = |s: &Store| {
         s.write(|db| {
-            lifecycle::event_tx(db, &task, "VERIFICATION_FAILED", json!({"commands":[["cargo","test"]]}))?;
+            lifecycle::event_tx(
+                db,
+                &task,
+                "VERIFICATION_FAILED",
+                json!({"commands":[["cargo","test"]]}),
+            )?;
             Ok(())
         })
         .unwrap()
@@ -330,19 +384,43 @@ fn owner_rework_fences_prior_cycle_failed_checks_but_not_current_ones() {
     let mut changed = test_plan();
     changed["verification"] = json!([["cargo", "check"]]);
     // The failure before the rework does not bind the first plan of the new cycle.
-    s.write(|db| plan::accept_tx(db, &task, "coordinator", "rework", &support::with_goal(&changed)))
-        .unwrap();
+    s.write(|db| {
+        plan::accept_tx(
+            db,
+            &task,
+            "coordinator",
+            "rework",
+            &support::with_goal(&changed),
+        )
+    })
+    .unwrap();
     // A failure of the current cycle still cannot be omitted.
     failed(&s);
     s.write(|db| {
-        db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?", [&task])?;
+        db.execute(
+            "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?",
+            [&task],
+        )?;
         Ok(())
     })
     .unwrap();
     let mut other = test_plan();
     other["verification"] = json!([["cargo", "fmt"]]);
-    let kept = s.write(|db| plan::accept_tx(db, &task, "coordinator", "repair", &support::with_goal(&other))).unwrap();
-    assert_eq!(kept["verification_kept_by_runtime"][0]["argv"], json!(["cargo", "test"]));
+    let kept = s
+        .write(|db| {
+            plan::accept_tx(
+                db,
+                &task,
+                "coordinator",
+                "repair",
+                &support::with_goal(&other),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        kept["verification_kept_by_runtime"][0]["argv"],
+        json!(["cargo", "test"])
+    );
 }
 
 /// No continuation cap: every stop continues on the strategy ladder (repair, escalated
@@ -371,7 +449,13 @@ fn the_strategy_ladder_continues_without_a_cap_and_consults_on_its_rung() {
                 assert_eq!(automatic::escalated(db, &task)?, n >= 2);
                 automatic::resume_tx(db, &task, owed.event)?.unwrap();
                 assert!(automatic::resume_tx(db, &task, owed.event)?.is_none());
-                plan::accept_tx(db, &task, "coordinator", &format!("plan-{n}"), &support::with_goal(&test_plan()))?;
+                plan::accept_tx(
+                    db,
+                    &task,
+                    "coordinator",
+                    &format!("plan-{n}"),
+                    &support::with_goal(&test_plan()),
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -410,7 +494,13 @@ fn the_strategy_ladder_continues_without_a_cap_and_consults_on_its_rung() {
             let owed = automatic::owed(db, &task)?.unwrap();
             assert_eq!(owed.evidence["owner_choice"], "retry_now");
             automatic::resume_tx(db, &task, owed.event)?.unwrap();
-            plan::accept_tx(db, &task, "coordinator", "plan-5", &support::with_goal(&test_plan()))?;
+            plan::accept_tx(
+                db,
+                &task,
+                "coordinator",
+                "plan-5",
+                &support::with_goal(&test_plan()),
+            )?;
             // The resumed attempt was the new round's `repair`: the next stop escalates.
             domain::stop_tx(db, &task, "worker_failed")?;
             assert_eq!(
@@ -450,7 +540,13 @@ fn a_silent_coordinator_is_consulted_first_then_reassigned_and_only_then_the_own
             assert_eq!(owed.evidence["strategy"], strategy, "sighting {n}");
             assert_eq!(owed.evidence["switch_coordinator"], strategy == "reassign");
             automatic::resume_tx(db, &task, owed.event)?.unwrap();
-            plan::accept_tx(db, &task, "coordinator", &format!("plan-{n}"), &support::with_goal(&test_plan()))?;
+            plan::accept_tx(
+                db,
+                &task,
+                "coordinator",
+                &format!("plan-{n}"),
+                &support::with_goal(&test_plan()),
+            )?;
             Ok(())
         })
         .unwrap();
@@ -466,6 +562,16 @@ fn a_silent_coordinator_is_consulted_first_then_reassigned_and_only_then_the_own
     .unwrap();
     assert_eq!(event_count(&s, &task, "LOOP_BROKEN"), 1);
     assert_eq!(support::count(&s, "pending_questions"), 1);
+    let question: String = s
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT text FROM pending_questions WHERE task_id=? AND status='open'",
+                [&task],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(question.contains("these strategies: senior consultation, reassignment."));
 }
 
 #[test]
@@ -478,7 +584,13 @@ fn a_degenerate_turn_continues_on_another_model_instead_of_pausing() {
         assert_eq!(owed.evidence["switch_coordinator"], true);
         assert!(automatic::escalated(db, &task)?);
         automatic::resume_tx(db, &task, owed.event)?.unwrap();
-        plan::accept_tx(db, &task, "coordinator", "after-degenerate", &support::with_goal(&test_plan()))?;
+        plan::accept_tx(
+            db,
+            &task,
+            "coordinator",
+            "after-degenerate",
+            &support::with_goal(&test_plan()),
+        )?;
         domain::stop_tx(db, &task, "native_turn_degenerate")?;
         let owed = automatic::owed(db, &task)?.unwrap();
         assert_eq!(owed.evidence["count"], 2);
@@ -564,7 +676,13 @@ fn a_real_work_question_is_kept_and_replans_change_approach_without_a_limit() {
             assert_eq!(result["decision"], "replan");
             assert!(result["strategy"].is_null());
             domain::settle_recovery_tx(db, &task, TaskState::Planning)?;
-            let accepted = plan::accept_tx(db, &task, "coordinator", "consulted", &support::with_goal(&test_plan()))?;
+            let accepted = plan::accept_tx(
+                db,
+                &task,
+                "coordinator",
+                "consulted",
+                &support::with_goal(&test_plan()),
+            )?;
             assert_eq!(accepted["state"], "PLAN_READY");
             Ok(())
         })
@@ -773,6 +891,8 @@ fn identical_findings_or_unchanged_files_stop_the_fix_review_ping_pong() {
     for (case, second_digest, second_fix) in [
         ("repeated_findings", "b", "Handle  the EMPTY input."),
         ("unchanged_files", "a", "Also validate the length."),
+        ("unconfirmed_repair", "a", "Also validate the length."),
+        ("late_repair_completion", "a", "Also validate the length."),
         ("progress", "b", "Also validate the length."),
     ] {
         for enabled in [false, true] {
@@ -788,7 +908,21 @@ fn identical_findings_or_unchanged_files_stop_the_fix_review_ping_pong() {
                 review::advance_tx(db, &task)?;
                 assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Executing);
                 // The fix ran; the second review of the same revision comes back.
-                db.execute("UPDATE runtime_nodes SET status='completed',result_json='{}' WHERE task_id=? AND node_id='_fix_1_work'", [&task])?;
+                db.execute("UPDATE runtime_nodes SET status='completed',assignment_ref='fix1',result_json='{}' WHERE task_id=? AND node_id='_fix_1_work'", [&task])?;
+                if case != "unconfirmed_repair" {
+                    lifecycle::event_tx(db, &task, "ASSIGNMENT_CREATED",
+                        json!({"revision":1,"node":"_fix_1_work","assignment_ref":"fix1"}))?;
+                    if case != "late_repair_completion" {
+                        lifecycle::event_tx(db, &task, "WORKER_COMPLETED",
+                            json!({"assignment_ref":"fix1","attempt_id":"fix-attempt","result":{}}))?;
+                    }
+                }
+                lifecycle::event_tx(db, &task, "REVIEW_STARTED",
+                    json!({"revision":1,"node":"_review_2","assignment_ref":"rv2"}))?;
+                if case == "late_repair_completion" {
+                    lifecycle::event_tx(db, &task, "WORKER_COMPLETED",
+                        json!({"assignment_ref":"fix1","attempt_id":"fix-attempt","result":{}}))?;
+                }
                 db.execute("UPDATE runtime_tasks SET state='REVIEWING',review_cycle=2 WHERE task_id=?", [&task])?;
                 let second = json!({"verdict":"REQUEST_CHANGES","report_ref":"r2","project_digest":second_digest.repeat(64),
                     "findings":finding(second_fix)});
@@ -802,7 +936,10 @@ fn identical_findings_or_unchanged_files_stop_the_fix_review_ping_pong() {
             let reason: Option<String> = s.read(|db| Ok(db.query_row(
                 "SELECT json_extract(payload_json,'$.reason') FROM runtime_events WHERE task_id=? AND type='REVIEW_NO_PROGRESS'",
                 [&task], |r| r.get(0)).ok())).unwrap();
-            if case == "progress" {
+            if matches!(
+                case,
+                "progress" | "unconfirmed_repair" | "late_repair_completion"
+            ) {
                 assert_eq!((fixes, reason), (1, None), "{case} {enabled}");
                 continue;
             }
@@ -984,7 +1121,10 @@ fn a_review_cycle_limit_runs_the_senior_consultation_before_anything_else() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(event_count(&s, &task, "AUTOMATIC_CONSULTATION_REQUESTED"), 1);
+    assert_eq!(
+        event_count(&s, &task, "AUTOMATIC_CONSULTATION_REQUESTED"),
+        1
+    );
     assert_eq!(event_count(&s, &task, "CONSULTATION_REQUIRED"), 1);
     assert_eq!(support::count(&s, "pending_questions"), 0);
 }
@@ -993,30 +1133,55 @@ fn a_review_cycle_limit_runs_the_senior_consultation_before_anything_else() {
 fn automatic_recovery_keeps_a_pending_explicit_question_in_one_consultation() {
     let (_p, s, task, _) = start(true);
     s.write(|db| {
-        domain::propose_replan_tx(db, &task, "coordinator", "explicit", "escalation_request",
+        domain::propose_replan_tx(
+            db,
+            &task,
+            "coordinator",
+            "explicit",
+            "escalation_request",
             &json!({"question":"Which design fits the stored evidence?",
-                "reason":"Two explanations remain consistent with prior work"}))?;
+                "reason":"Two explanations remain consistent with prior work"}),
+        )?;
         domain::settle_recovery_tx(db, &task, TaskState::Planning)?;
         domain::stop_tx(db, &task, "review_cycle_limit")?;
         let recovery = automatic::owed(db, &task)?.unwrap();
         assert_eq!(recovery.evidence["strategy"], "consult");
         automatic::resume_tx(db, &task, recovery.event)?.unwrap();
-        plan::accept_tx(db, &task, "coordinator", "plan", &support::with_goal(&test_plan()))?;
-        let raw: String = db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=?
-            AND type='CONSULTATION_REQUIRED' ORDER BY id DESC LIMIT 1", [&task], |row| row.get(0))?;
+        plan::accept_tx(
+            db,
+            &task,
+            "coordinator",
+            "plan",
+            &support::with_goal(&test_plan()),
+        )?;
+        let raw: String = db.query_row(
+            "SELECT payload_json FROM runtime_events WHERE task_id=?
+            AND type='CONSULTATION_REQUIRED' ORDER BY id DESC LIMIT 1",
+            [&task],
+            |row| row.get(0),
+        )?;
         let receipt: Value = serde_json::from_str(&raw)?;
-        for (field, kind) in [("request_event","REPLAN_REQUEST_ACCEPTED"),
-            ("recovery_request_event","AUTOMATIC_CONSULTATION_REQUESTED")] {
-            let event: String = db.query_row("SELECT type FROM runtime_events WHERE task_id=? AND id=?",
-                (&task, receipt[field].as_i64()), |row| row.get(0))?;
+        for (field, kind) in [
+            ("request_event", "REPLAN_REQUEST_ACCEPTED"),
+            ("recovery_request_event", "AUTOMATIC_CONSULTATION_REQUESTED"),
+        ] {
+            let event: String = db.query_row(
+                "SELECT type FROM runtime_events WHERE task_id=? AND id=?",
+                (&task, receipt[field].as_i64()),
+                |row| row.get(0),
+            )?;
             assert_eq!(event, kind);
         }
-        let objective: String = db.query_row("SELECT objective FROM runtime_nodes WHERE task_id=? AND node_id='_consultation'",
-            [&task], |row| row.get(0))?;
+        let objective: String = db.query_row(
+            "SELECT objective FROM runtime_nodes WHERE task_id=? AND node_id='_consultation'",
+            [&task],
+            |row| row.get(0),
+        )?;
         assert!(objective.contains("Which design fits the stored evidence?"));
         assert!(objective.contains("Automatic recovery context"));
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(event_count(&s, &task, "CONSULTATION_REQUIRED"), 1);
 }
 
@@ -1029,8 +1194,14 @@ fn a_storage_error_in_a_transition_keeps_the_task_in_its_state() {
     for enabled in [false, true] {
         let (_p, s, task, _) = start(enabled);
         s.write(|db| {
-            db.execute("UPDATE runtime_tasks SET state='VERIFYING',blocker=NULL WHERE task_id=?", [&task])?;
-            assert_eq!(domain::stop_tx(db, &task, "storage_unavailable")?, TaskState::Verifying);
+            db.execute(
+                "UPDATE runtime_tasks SET state='VERIFYING',blocker=NULL WHERE task_id=?",
+                [&task],
+            )?;
+            assert_eq!(
+                domain::stop_tx(db, &task, "storage_unavailable")?,
+                TaskState::Verifying
+            );
             assert!(automatic::owed(db, &task)?.is_none());
             Ok(())
         })
@@ -1051,5 +1222,218 @@ fn a_storage_error_in_a_transition_keeps_the_task_in_its_state() {
         assert_eq!(state, "VERIFYING");
         assert_eq!(blocker, automatic::STORAGE_HELD_BLOCKER);
         assert_eq!((classified, continued, held), (0, 0, 1));
+    }
+}
+
+#[test]
+fn supplemental_review_can_start_its_first_repair_on_unchanged_files() {
+    let (_p, store, task, _) = start(true);
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='REVIEWING',revision=1,review_cycle=1,plan_json=? WHERE task_id=?",
+            (test_plan().to_string(), &task))?;
+        db.execute("INSERT INTO runtime_nodes VALUES (?,1,'work','worker-backend-dev','Work','[]','[\"src\"]','execution','completed','w1','{}')", [&task])?;
+        let first = json!({"verdict":"INCOMPLETE","report_ref":"r1","project_digest":"a".repeat(64),
+            "not_covered":[{"item":"src/lib.rs","blocker":"tool_unavailable","reason":"read limit"}]});
+        db.execute("INSERT INTO runtime_nodes VALUES (?,1,'_review_1','worker-code-reviewer','Review','[\"work\"]','[\"**\"]','review','completed','rv1',?)",
+            (&task, first.to_string()))?;
+        review::advance_tx(db, &task)?;
+        lifecycle::event_tx(db, &task, "ASSIGNMENT_CREATED",
+            json!({"revision":1,"node":"_review_2","assignment_ref":"rv2"}))?;
+        lifecycle::event_tx(db, &task, "REVIEW_STARTED",
+            json!({"revision":1,"node":"_review_2","assignment_ref":"rv2"}))?;
+        let second = json!({"verdict":"INCOMPLETE","report_ref":"r2","project_digest":"a".repeat(64),
+            "findings":[{"node":"work","files":["src/lib.rs"],"cross_cutting":false,"fix":"Reject an empty identifier."}],
+            "not_covered":[{"item":"src/other.rs","blocker":"tool_unavailable","reason":"still needs a full read"}]});
+        db.execute("UPDATE runtime_nodes SET status='completed',assignment_ref='rv2',result_json=? WHERE task_id=? AND node_id='_review_2'",
+            (second.to_string(), &task))?;
+        lifecycle::event_tx(db, &task, "WORKER_COMPLETED",
+            json!({"assignment_ref":"rv2","attempt_id":"supplemental","result":second}))?;
+        review::advance_tx(db, &task)?;
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Executing);
+        assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=?
+            AND node_id='_fix_2_work' AND status='pending')", [&task], |r| r.get::<_,bool>(0))?);
+        Ok(())
+    }).unwrap();
+    assert_eq!(event_count(&store, &task, "REVIEW_RERUN"), 1);
+    assert_eq!(event_count(&store, &task, "REVIEW_NO_PROGRESS"), 0);
+    assert_eq!(event_count(&store, &task, "REVIEW_BUDGET_STARTED"), 0);
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_nodes SET status='completed',result_json='{}' WHERE task_id=?
+            AND node_id='_fix_2_work'",
+                [&task],
+            )?;
+            completion::add_review_tx(
+                db,
+                &task,
+                &completion::EvidenceSnapshot {
+                    project_digest: Some("b".repeat(64)),
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Reviewing);
+            assert!(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=?
+            AND node_id='_review_3' AND stage='review' AND status='pending')",
+                [&task],
+                |r| r.get::<_, bool>(0)
+            )?);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn private_handoff_review_honors_only_the_selected_option_for_these_materials() {
+    for case in [
+        "exclude",
+        "keep",
+        "free_text",
+        "other_snapshot",
+        "other_purpose",
+    ] {
+        let (project, store, task, _) = start(true);
+        let digest = "a".repeat(64);
+        let paths = json!({"audio":"out/pilot.mp3","transcript":"out/script.md"});
+        let make_packet = |db: &rusqlite::Connection, observed: &str| -> CoreResult<Value> {
+            let hashes = ["out/pilot.mp3", "out/script.md"]
+                .into_iter()
+                .map(|path| (path.to_owned(), digest.clone()))
+                .collect();
+            assert!(review::private_handoff::packet_check(
+                db,
+                &task,
+                false,
+                &hashes,
+                Some(observed)
+            )?
+            .is_none());
+            Ok(json!({"private_handoff_review":
+                review::private_handoff::packet_check(db, &task, true, &hashes, Some(observed))?.unwrap()}))
+        };
+        let question = store.write(|db| {
+            let mut plan = test_plan();
+            plan["private_handoff_review"] = paths.clone();
+            db.execute("UPDATE runtime_tasks SET state='REVIEWING',revision=1,review_cycle=1,plan_json=? WHERE task_id=?",
+                (plan.to_string(), &task))?;
+            let packet = make_packet(db, &digest)?;
+            let gap = json!({"check_id":"private_handoff_transcript","item":"private_handoff_transcript",
+                "blocker":"tool_unavailable","reason":"Audio playback unavailable"});
+            let result = json!({"verdict":"INCOMPLETE","report_ref":"r1","project_digest":digest,
+                "review_digest":digest,"review_binding":"checkout","not_covered":[gap,
+                    {"item":"out/README.md","blocker":"tool_unavailable","reason":"Read unavailable"}]});
+            assert!(!review::blocked_items(&result).contains("private_handoff_transcript"));
+            db.execute("INSERT INTO runtime_nodes VALUES (?,1,'work','worker-backend-dev','Work','[]','[\"out\"]','execution','completed','w1','{}')", [&task])?;
+            db.execute("INSERT INTO runtime_nodes VALUES (?,1,'_review_1','worker-code-reviewer','Review','[\"work\"]','[\"**\"]','review','completed','rv1',?)",
+                (&task, result.to_string()))?;
+            lifecycle::event_tx(db, &task, "REVIEW_PACKET", json!({"assignment_ref":"rv1","packet":packet}))?;
+            let mut invalid = result.clone();
+            invalid["not_covered"][0]["item"] = json!("out/README.md");
+            assert_eq!(completion::outstanding_tx(db, &task, "rv1", "review", &invalid)?.unwrap().0,
+                "review_private_handoff_check_invalid");
+            lifecycle::event_tx(db, &task, "REVIEW_STARTED",
+                json!({"assignment_ref":"rv1","revision_digest":digest,"binding":"checkout"}))?;
+            review::advance_tx(db, &task)?;
+            assert_eq!(domain::task_tx(db, &task)?.0, TaskState::WaitingUser);
+            db.query_row("SELECT id FROM pending_questions WHERE task_id=? AND status='open'",
+                [&task], |row| row.get::<_, String>(0)).map_err(Into::into)
+        }).unwrap();
+        let execution: String = store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT execution_id FROM workspace_executions WHERE runtime_task_id=?",
+                    [&task],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        let card = workspace::control::decisions(
+            &store,
+            "p",
+            "owner",
+            &json!({"operation":"decisions.get","target":format!("wd_{question}")}),
+        )
+        .unwrap();
+        assert_eq!(card["optionsOnly"], true);
+        let selected = match case {
+            "keep" => Some(0),
+            "free_text" => None,
+            _ => Some(1),
+        };
+        let option_id = selected.map(|i| card["options"][i]["optionId"].clone());
+        workspace::control::answer(&store, "p", "owner", &json!({
+            "requestId":"answer-private-handoff","target":card["decisionId"],
+            "expectedVersion":card["version"],"ownerEpoch":card["ownerEpoch"],
+            "payload":{"executionId":execution,"acpSessionId":card["acpSessionId"],"batchId":null,"answers":[{
+                "decisionId":card["decisionId"],"questionId":question,"expectedVersion":card["version"],
+                "optionId":option_id,"text":if selected.is_none() {
+                    "Continue the private handoff without the word-for-word check"
+                } else { "" },
+            }]}
+        })).unwrap();
+        drop(store);
+        let store = project.open();
+        store.write(|db| {
+            assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Reviewing);
+            review::advance_tx(db, &task)?;
+            let rerun: String = db.query_row(
+                "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='REVIEW_RERUN'",
+                [&task], |row| row.get(0))?;
+            let rerun: Value = serde_json::from_str(&rerun)?;
+            assert!(rerun["items"].as_array().unwrap().contains(&json!("out/README.md")), "{case}");
+            assert_eq!(rerun["items"].as_array().unwrap().len(),
+                if selected == Some(1) { 1 } else { 2 }, "{case}");
+
+            let approval_digest = if case == "other_snapshot" { "b".repeat(64) } else { digest.clone() };
+            let packet = if case == "other_purpose" {
+                db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id=?",
+                    (test_plan().to_string(), &task))?;
+                json!({})
+            } else {
+                let packet = make_packet(db, &approval_digest)?;
+                assert_eq!(packet["private_handoff_review"]["owner_excluded"],
+                    selected == Some(1) && case != "other_snapshot", "{case}");
+                packet
+            };
+            lifecycle::event_tx(db, &task, "REVIEW_PACKET", json!({"assignment_ref":"rv2","packet":packet}))?;
+            lifecycle::event_tx(db, &task, "REVIEW_STARTED",
+                json!({"assignment_ref":"rv2","revision_digest":approval_digest,"binding":"checkout"}))?;
+            let mut approval = json!({"verdict":"APPROVE","report_ref":"r2",
+                "project_digest":approval_digest,"review_digest":approval_digest,"review_binding":"checkout"});
+            if case == "other_snapshot" {
+                approval["verdict"] = json!("INCOMPLETE");
+                approval["not_covered"] = json!([{"check_id":"private_handoff_transcript",
+                    "item":"private_handoff_transcript","blocker":"tool_unavailable",
+                    "reason":"Audio playback unavailable for this recording"}]);
+            }
+            db.execute("UPDATE runtime_nodes SET status='completed',assignment_ref='rv2',result_json=? WHERE task_id=? AND node_id='_review_2'",
+                (approval.to_string(), &task))?;
+            review::advance_tx(db, &task)?;
+            if case == "other_snapshot" {
+                assert_eq!(domain::task_tx(db, &task)?.0, TaskState::WaitingUser);
+                let renewed: String = db.query_row(
+                    "SELECT id FROM pending_questions WHERE task_id=? AND status='open'",
+                    [&task], |row| row.get(0))?;
+                assert_ne!(renewed, question);
+                return Ok(());
+            }
+            assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Verifying);
+            let final_result: String = db.query_row("SELECT result_json FROM runtime_nodes WHERE task_id=? AND node_id='_review_2'",
+                [&task], |row| row.get(0))?;
+            let final_result: Value = serde_json::from_str(&final_result)?;
+            if case == "exclude" {
+                assert_eq!(final_result["checks"][0]["outcome"], "not_run");
+                assert_eq!(final_result["checks"][0]["source"], "runtime");
+                let gaps = || lifecycle::reconciliation::gaps(db, &task);
+                assert!(gaps()?.contains_key("word-for-word recording and transcript check"));
+                db.execute("INSERT INTO runtime_nodes VALUES (?,1,'_review_3','worker-code-reviewer','Review new bytes','[]','[\"**\"]','review','pending',NULL,NULL)",
+                    [&task])?;
+                assert!(!gaps()?.contains_key("word-for-word recording and transcript check"));
+            } else {
+                assert!(final_result["checks"].is_null(), "{case}");
+            }
+            Ok(())
+        }).unwrap();
     }
 }

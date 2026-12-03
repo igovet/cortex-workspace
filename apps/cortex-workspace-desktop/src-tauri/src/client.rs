@@ -120,7 +120,10 @@ impl Bridge {
         }
     }
     pub(crate) async fn history_socket(&self) -> Result<Stream, &'static str> {
-        self.unix.connect().await.map_err(|_| "history_disconnected")
+        self.unix
+            .connect()
+            .await
+            .map_err(|_| "history_disconnected")
     }
     /// The shared bridge this desktop bridge wraps.
     pub fn shared(&self) -> &workspace_client::Bridge {
@@ -291,9 +294,13 @@ impl Bridge {
                 &root,
                 file.as_deref(),
                 message["line"].as_u64().unwrap_or(1),
+                message["column"].as_u64(),
             );
             opener::launch(&editor, &args, "VS Code could not open this.").await?;
         } else {
+            if let Some(file) = &file {
+                opener::check_default_file(std::path::Path::new(file))?;
+            }
             let (program, args) = opener::system_opener()
                 .ok_or("No external editor or file opener is installed on this machine.")?;
             let mut args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
@@ -606,7 +613,10 @@ mod tests {
             add_reveal_capability(&mut methods, file_manager, system);
             let expected = usize::from(file_manager || system);
             assert_eq!(
-                methods.iter().filter(|m| **m == "native.reveal_file").count(),
+                methods
+                    .iter()
+                    .filter(|m| **m == "native.reveal_file")
+                    .count(),
                 expected
             );
         }

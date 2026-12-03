@@ -237,6 +237,44 @@ it("offers to copy the visible label after a touch hold and does not intercept m
   expect(copyButton.isConnected).toBe(false);
 });
 
+it("opens link actions after a stationary touch hold without swallowing ordinary taps or native selection", () => {
+  vi.useFakeTimers();
+  document.body.innerHTML = '<a href="#destination" data-link-actions="">file.ts</a>';
+  const link = document.querySelector("a")!;
+  const context = vi.fn((event: Event) => event.preventDefault());
+  const activate = vi.fn((event: Event) => event.preventDefault());
+  link.addEventListener("contextmenu", context);
+  link.addEventListener("click", activate);
+  const stop = installLinkSelection(document, async () => true);
+  const touch = (type: string, clientX = 0) => pointer(link, type, { clientX, pointerType: "touch" });
+  try {
+    touch("pointerdown"); touch("pointerup");
+    click(link);
+    expect(activate).toHaveBeenCalledTimes(1);
+
+    touch("pointerdown"); touch("pointermove", 30);
+    vi.advanceTimersByTime(600);
+    expect(context).not.toHaveBeenCalled();
+    touch("pointercancel");
+
+    touch("pointerdown");
+    select(link.firstChild!, 0, link.firstChild!, 4); // Selection supplied by the engine during this hold.
+    vi.advanceTimersByTime(600);
+    expect(context).toHaveBeenCalledTimes(1);
+    expect(String(document.getSelection())).toBe("");
+    touch("pointerup");
+    click(link);
+    expect(activate).toHaveBeenCalledTimes(1);
+
+    select(link.firstChild!, 0, link.firstChild!, 4);
+    touch("pointerdown");
+    vi.advanceTimersByTime(600);
+    expect(touch("contextmenu")).toBe(true);
+    expect(context).toHaveBeenCalledTimes(1);
+    expect(String(document.getSelection())).toBe("file");
+  } finally { stop(); vi.useRealTimers(); }
+});
+
 it("copies the visible selection across a link as plain text and leaves editor and unrelated copies alone", () => {
   const root = document.body.appendChild(document.createElement("p"));
   root.innerHTML = 'before <a href="/destination"><code>visible path</code></a> after';
@@ -292,4 +330,36 @@ it("keeps double and triple mouse presses on the page, with immediate keyboard a
     vi.runAllTimers(); expect(activated).toHaveBeenCalledTimes(3);
     press(1); link.remove(); vi.runAllTimers(); expect(activated).toHaveBeenCalledTimes(3);
   } finally { stop(); Reflect.deleteProperty(document, "caretRangeFromPoint"); vi.useRealTimers(); }
+});
+
+it("opens link padding immediately while preserving text selection and drag suppression", () => {
+  vi.useFakeTimers();
+  document.body.innerHTML = '<a href="#task" class="card-link"><span>Task title</span></a>';
+  const link = document.querySelector("a")!, label = link.querySelector("span")!;
+  const rect = { left: 10, right: 20, top: 10, bottom: 20, width: 10, height: 10 };
+  Object.defineProperty(document, "caretRangeFromPoint", { configurable: true, value: () => {
+    const range = document.createRange(); range.setStart(label.firstChild!, 2); return range;
+  } });
+  const oldRects = Object.getOwnPropertyDescriptor(Range.prototype, "getClientRects");
+  Object.defineProperty(Range.prototype, "getClientRects", { configurable: true, value: () => [rect] });
+  const activated = vi.fn((e: Event) => e.preventDefault());
+  link.addEventListener("click", activated);
+  const stop = installLinkSelection(document, async () => true);
+  const press = (x: number, y: number, detail = 1) => {
+    pointer(label, "pointerdown", { clientX: x, clientY: y });
+    label.dispatchEvent(new MouseEvent("mousedown", { detail, bubbles: true }));
+    pointer(label, "pointerup", { clientX: x, clientY: y });
+    click(label, detail);
+  };
+  try {
+    press(50, 50); expect(activated).toHaveBeenCalledTimes(1); // nearest caret is outside its glyph
+    press(15, 15); expect(activated).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(100); press(15, 15, 2); vi.runAllTimers();
+    expect(activated).toHaveBeenCalledTimes(1);
+    expect(String(document.getSelection())).toBe("Task title");
+    document.getSelection()!.removeAllRanges();
+    pointer(label, "pointerdown", { clientX: 50, clientY: 50 });
+    move(label, 60); pointer(label, "pointerup"); click(label);
+    expect(activated).toHaveBeenCalledTimes(1);
+  } finally { stop(); if (oldRects) Object.defineProperty(Range.prototype, "getClientRects", oldRects); else Reflect.deleteProperty(Range.prototype, "getClientRects"); Reflect.deleteProperty(document, "caretRangeFromPoint"); vi.useRealTimers(); }
 });

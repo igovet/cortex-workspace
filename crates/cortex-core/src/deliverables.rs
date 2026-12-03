@@ -79,18 +79,30 @@ pub fn outputs(record: &Value) -> Option<Vec<Output>> {
 /// binding.  Multi-node plans without explicit ownership are refused before any
 /// assignment can be dispatched.
 pub fn bind_plan_outputs(db: &Connection, runtime: &str, plan: &mut Value) -> CoreResult<()> {
-    let Some(contract) = runtime_contract(db, runtime)? else { return Ok(()) };
-    let Some(declared) = outputs(&contract) else { return refuse("invalid_deliverable_contract") };
-    if declared.is_empty() { return Ok(()) }
+    let Some(contract) = runtime_contract(db, runtime)? else {
+        return Ok(());
+    };
+    let Some(declared) = outputs(&contract) else {
+        return refuse("invalid_deliverable_contract");
+    };
+    if declared.is_empty() {
+        return Ok(());
+    }
     bind_declared_outputs(plan, &declared)
 }
 
 fn bind_declared_outputs(plan: &mut Value, declared: &[Output]) -> CoreResult<()> {
-    let nodes = plan["tasks"].as_array().ok_or(CoreError::Refused("invalid_plan_fields"))?;
+    let nodes = plan["tasks"]
+        .as_array()
+        .ok_or(CoreError::Refused("invalid_plan_fields"))?;
     let mut owners: BTreeMap<Output, String> = BTreeMap::new();
     for node in nodes {
-        let id = node["id"].as_str().ok_or(CoreError::Refused("invalid_plan_node"))?;
-        let Some(raw) = node.get("typed_outputs") else { continue };
+        let id = node["id"]
+            .as_str()
+            .ok_or(CoreError::Refused("invalid_plan_node"))?;
+        let Some(raw) = node.get("typed_outputs") else {
+            continue;
+        };
         let values: Vec<Output> = serde_json::from_value(raw.clone())
             .map_err(|_| CoreError::Refused("invalid_typed_outputs"))?;
         if values.len() > MAX_ITEMS || values.iter().any(|o| !declared.contains(o)) {
@@ -110,8 +122,11 @@ fn bind_declared_outputs(plan: &mut Value, declared: &[Output]) -> CoreResult<()
             for binding in bindings {
                 let output: Output = serde_json::from_value(json!({
                     "name": binding["name"], "version": binding["version"], "kind": binding["kind"]
-                })).map_err(|_| CoreError::Refused("invalid_typed_output_binding"))?;
-                let node = binding["node"].as_str().ok_or(CoreError::Refused("invalid_typed_output_binding"))?;
+                }))
+                .map_err(|_| CoreError::Refused("invalid_typed_output_binding"))?;
+                let node = binding["node"]
+                    .as_str()
+                    .ok_or(CoreError::Refused("invalid_typed_output_binding"))?;
                 if node.starts_with('_') || !nodes.iter().any(|candidate| candidate["id"] == node) {
                     return refuse("deliverable_output_owner_required");
                 }
@@ -121,10 +136,17 @@ fn bind_declared_outputs(plan: &mut Value, declared: &[Output]) -> CoreResult<()
             }
         }
     }
-    let execution_nodes = nodes.iter().filter(|node| !node["id"].as_str().is_some_and(|id| id.starts_with('_'))).collect::<Vec<_>>();
+    let execution_nodes = nodes
+        .iter()
+        .filter(|node| !node["id"].as_str().is_some_and(|id| id.starts_with('_')))
+        .collect::<Vec<_>>();
     if owners.is_empty() && execution_nodes.len() == 1 {
-        let id = execution_nodes[0]["id"].as_str().ok_or(CoreError::Refused("invalid_plan_node"))?;
-        for output in declared { owners.insert(output.clone(), id.to_owned()); }
+        let id = execution_nodes[0]["id"]
+            .as_str()
+            .ok_or(CoreError::Refused("invalid_plan_node"))?;
+        for output in declared {
+            owners.insert(output.clone(), id.to_owned());
+        }
     }
     if declared.iter().any(|output| !owners.contains_key(output)) {
         return refuse("deliverable_output_owner_required");
@@ -185,21 +207,36 @@ struct OutputBinding {
 /// None denotes a retained plan from before per-node ownership, or ordinary
 /// work without a producer contract. An empty list denotes a bound sibling.
 pub fn assigned_outputs(
-    db: &Connection, task: &str, revision: i64, node: &str,
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    node: &str,
 ) -> CoreResult<Option<Vec<Output>>> {
     let raw: Option<String> = db.query_row(
         "SELECT json_extract(plan_json,'$.typed_output_bindings') FROM runtime_tasks
-         WHERE task_id=? AND revision=?", (task, revision), |row| row.get(0),
+         WHERE task_id=? AND revision=?",
+        (task, revision),
+        |row| row.get(0),
     )?;
     let Some(raw) = raw else { return Ok(None) };
     let bindings: Vec<OutputBinding> = serde_json::from_str(&raw)?;
-    Ok(Some(bindings.into_iter().filter(|b| b.node == node).map(|b| b.output).collect()))
+    Ok(Some(
+        bindings
+            .into_iter()
+            .filter(|b| b.node == node)
+            .map(|b| b.output)
+            .collect(),
+    ))
 }
 
 pub fn check_output_set(owned: &[Output], artifacts: &Value, complete: bool) -> CoreResult<()> {
     let mut present = HashSet::new();
-    for entry in artifacts.as_array().ok_or(CoreError::Refused("invalid_deliverable_artifact"))? {
-        if entry.get("kind").is_none() && entry.get("name").is_none() && entry.get("data").is_none() {
+    for entry in artifacts
+        .as_array()
+        .ok_or(CoreError::Refused("invalid_deliverable_artifact"))?
+    {
+        if entry.get("kind").is_none() && entry.get("name").is_none() && entry.get("data").is_none()
+        {
             continue;
         }
         let output = artifact(entry).ok_or(CoreError::Refused("invalid_deliverable_artifact"))?;
@@ -302,7 +339,11 @@ fn resolve(
     let Some((execution, runtime, state, revision)) = execution else {
         return blocked("deliverable_producer_unsettled", Some(input));
     };
-    if if completing { !matches!(state.as_str(), "RECONCILING" | "ANSWER_READY") } else { state != "COMPLETED" } {
+    if if completing {
+        !matches!(state.as_str(), "RECONCILING" | "ANSWER_READY")
+    } else {
+        state != "COMPLETED"
+    } {
         return blocked("deliverable_producer_unsettled", Some(input));
     }
     let since = since(db, &runtime)?;
@@ -356,11 +397,21 @@ fn resolve(
     if !completed || !independent {
         return blocked("deliverable_unverified", Some(input));
     }
-    let publication = match accepted_publication(store, db, &runtime, revision, since, review_event, input)? {
-        Ok(publication) => publication,
-        Err(issue) => return Ok(Err(issue)),
-    };
-    let Publication { assignment, attempt, request, event: publication, result, report, sha256, entry } = publication;
+    let publication =
+        match accepted_publication(store, db, &runtime, revision, since, review_event, input)? {
+            Ok(publication) => publication,
+            Err(issue) => return Ok(Err(issue)),
+        };
+    let Publication {
+        assignment,
+        attempt,
+        request,
+        event: publication,
+        result,
+        report,
+        sha256,
+        entry,
+    } = publication;
     let mut pages = db.prepare(
         "SELECT json_extract(p.payload_json,'$.cursor'), json_extract(p.payload_json,'$.next_cursor')
          FROM runtime_events p JOIN runtime_events r ON r.task_id=p.task_id
@@ -453,10 +504,13 @@ fn accepted_publication(
     if candidates.len() > 1 {
         return blocked("deliverable_ambiguous", Some(input));
     }
-    let Some((assignment, report, sha256, entry, artifacts, node)) = candidates.into_iter().next() else {
+    let Some((assignment, report, sha256, entry, artifacts, node)) = candidates.into_iter().next()
+    else {
         return blocked("deliverable_missing", Some(input));
     };
-    if assigned_outputs(db, runtime, revision, &node)?.is_some_and(|owned| !owned.contains(&input.output())) {
+    if assigned_outputs(db, runtime, revision, &node)?
+        .is_some_and(|owned| !owned.contains(&input.output()))
+    {
         return blocked("deliverable_output_wrong_node", Some(input));
     }
     let entry: Value = serde_json::from_str(&entry)?;
@@ -520,7 +574,16 @@ fn accepted_publication(
     {
         return blocked("deliverable_invalid_evidence", Some(input));
     }
-    Ok(Ok(Publication { assignment, attempt, request, event: publication, result, report, sha256, entry }))
+    Ok(Ok(Publication {
+        assignment,
+        attempt,
+        request,
+        event: publication,
+        result,
+        report,
+        sha256,
+        entry,
+    }))
 }
 
 /// Administrative closure can preserve an already completed result. Any
@@ -563,8 +626,12 @@ pub fn producer_issue(
     runtime: &str,
     completing: bool,
 ) -> CoreResult<Option<Value>> {
-    let Some((project, draft)) = runtime_binding(db, runtime)? else { return Ok(None) };
-    let Some(contract) = contract(db, &project, &draft)? else { return Ok(None) };
+    let Some((project, draft)) = runtime_binding(db, runtime)? else {
+        return Ok(None);
+    };
+    let Some(contract) = contract(db, &project, &draft)? else {
+        return Ok(None);
+    };
     let (Some(sprint), Some(outputs)) = (contract["sprintId"].as_str(), outputs(&contract)) else {
         return Ok(Some(json!({"code":"invalid_deliverable_contract"})));
     };
@@ -575,7 +642,12 @@ pub fn producer_issue(
     let since = since(db, runtime)?;
     let mut issues = Vec::new();
     for output in outputs {
-        let input = Input { from: draft.clone(), name: output.name, version: output.version, kind: output.kind };
+        let input = Input {
+            from: draft.clone(),
+            name: output.name,
+            version: output.version,
+            kind: output.kind,
+        };
         let readiness = if completing {
             resolve(store, db, &project, sprint, &input, true)?.map(|_| ())
         } else {
@@ -673,7 +745,10 @@ pub fn bound_report_for_consumer(
             report_id: report_id.into(),
             sha256: current["sha256"].as_str().ok_or_else(invalid)?.into(),
         };
-        if selected.as_ref().is_some_and(|previous| previous != &report) {
+        if selected
+            .as_ref()
+            .is_some_and(|previous| previous != &report)
+        {
             return Err(invalid());
         }
         selected = Some(report);
@@ -835,14 +910,23 @@ mod completion_gate_tests {
             (13, "OWNER_TASK_RESOLVED", json!({})),
             (14, "OWNER_TASK_RESOLVED", json!({"certified":1})),
             (15, "OWNER_TASK_RESOLVED", json!({"certified":"true"})),
-            (16, "OWNER_TASK_RESOLVED", json!({"certified":true,"disposition":"external"})),
-            (17, "OWNER_TASK_RESOLVED", json!({"certified":true,"processes_unconfirmed":true})),
+            (
+                16,
+                "OWNER_TASK_RESOLVED",
+                json!({"certified":true,"disposition":"external"}),
+            ),
+            (
+                17,
+                "OWNER_TASK_RESOLVED",
+                json!({"certified":true,"processes_unconfirmed":true}),
+            ),
             (18, "USER_FORCE_FINISHED", json!({"certified":true})),
             (8, "OWNER_TASK_RESOLVED", json!({"certified":true})),
         ] {
             add(id, kind, payload);
             assert_eq!(ready(1, 9, false), id == 11, "event {id}");
-            db.execute("DELETE FROM runtime_events WHERE id=?", [id]).unwrap();
+            db.execute("DELETE FROM runtime_events WHERE id=?", [id])
+                .unwrap();
         }
 
         add(11, "OWNER_TASK_RESOLVED", json!({"certified":true}));
@@ -859,7 +943,11 @@ mod typed_output_binding_tests {
     use super::*;
 
     fn declared() -> Vec<Output> {
-        vec![Output { name: "bundle".into(), version: "1.0".into(), kind: Kind::Json }]
+        vec![Output {
+            name: "bundle".into(),
+            version: "1.0".into(),
+            kind: Kind::Json,
+        }]
     }
 
     #[test]
@@ -872,7 +960,12 @@ mod typed_output_binding_tests {
     #[test]
     fn multi_node_plan_must_name_one_owner() {
         let mut plan = json!({"tasks":[{"id":"build"},{"id":"verify"}]});
-        assert_eq!(bind_declared_outputs(&mut plan, &declared()).unwrap_err().code(), "deliverable_output_owner_required");
+        assert_eq!(
+            bind_declared_outputs(&mut plan, &declared())
+                .unwrap_err()
+                .code(),
+            "deliverable_output_owner_required"
+        );
     }
 
     #[test]
@@ -881,6 +974,11 @@ mod typed_output_binding_tests {
             {"id":"build","typed_outputs":[{"name":"bundle","version":"1.0","kind":"json"}]},
             {"id":"verify","typed_outputs":[{"name":"bundle","version":"1.0","kind":"json"}]}
         ]});
-        assert_eq!(bind_declared_outputs(&mut plan, &declared()).unwrap_err().code(), "deliverable_output_multiple_owners");
+        assert_eq!(
+            bind_declared_outputs(&mut plan, &declared())
+                .unwrap_err()
+                .code(),
+            "deliverable_output_multiple_owners"
+        );
     }
 }

@@ -252,9 +252,18 @@ async fn project_config_matches_the_oracle_without_provider_and_never_mutates_au
             );
             assert_eq!(reply["result"]["tokens"]["mcp_servers"], "absent");
             assert_eq!(reply["result"]["value"]["revisions"]["mcp_servers"], 0);
-            reply["result"]["value"].as_object_mut().unwrap().remove("mcp");
-            reply["result"]["value"]["revisions"].as_object_mut().unwrap().remove("mcp_servers");
-            reply["result"]["tokens"].as_object_mut().unwrap().remove("mcp_servers");
+            reply["result"]["value"]
+                .as_object_mut()
+                .unwrap()
+                .remove("mcp");
+            reply["result"]["value"]["revisions"]
+                .as_object_mut()
+                .unwrap()
+                .remove("mcp_servers");
+            reply["result"]["tokens"]
+                .as_object_mut()
+                .unwrap()
+                .remove("mcp_servers");
         }
         assert_eq!(reply, expected, "{}", case["name"]);
         assert_eq!(snapshot(&root), before, "project mutated: {}", case["name"]);

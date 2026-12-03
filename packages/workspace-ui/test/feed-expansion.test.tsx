@@ -4,16 +4,18 @@ import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, type Activity, type Com
 import { KNOWN_CORTEX_TOOL_NAMES } from "@cortex/workspace-domain/tool-presentation";
 import { isHiddenWorkerEvent } from "@cortex/workspace-domain/timeline-visibility";
 import { Workspace } from "../src";
+import { editedPath, inlineToolExample } from "./inline-tool-example";
 import { feedOf, isHiddenActivity, oneRowPerCall, STEP_PREFIX, toolLabel, viewOfActivity, viewOfText } from "../src/tool-names";
-import { flush, projection, scriptedPort, withTask } from "./support";
+import { addPlanningSprint, flush, projection, scriptedPort, withTask } from "./support";
 
 let dispose: (() => void) | undefined;
 afterEach(() => { dispose?.(); document.body.innerHTML = ""; localStorage.clear(); });
 const settle = async () => { for (let i = 0; i < 8; i++) await flush(); };
-async function mount(path: string, state: ReturnType<typeof emptyWorkspace>, readCommandOutput?: WorkspacePort["readCommandOutput"]) {
+async function mount(path: string, state: ReturnType<typeof emptyWorkspace>, readCommandOutput?: WorkspacePort["readCommandOutput"], readReport?: WorkspacePort["readReport"], diffReads?: Pick<WorkspacePort, "readEditDiff" | "readCheckoutFileDiff">) {
   state.machines[0].connection = "connected";
   const p = scriptedPort({ capabilities: { everything: true, operations: [] } });
   p.port.readCommandOutput = readCommandOutput;
+  p.port.readReport = readReport; Object.assign(p.port, diffReads);
   if (path.endsWith("/workers/cortex")) p.port.readWorkerActivity = async () => ({ activity: state.workers[0].activity });
   history.replaceState(null, "", path);
   const root = document.createElement("div"); document.body.append(root);
@@ -224,11 +226,12 @@ it.each(["Conversation", "worker", "coordinator activity"])("shows recorded deta
   state.sessions = [session];
   state.workers = [live(steps.map((d, i) => ({ sequence: i, kind: "tool", text: d.title, args: JSON.stringify(d), at: null })))];
   if (surface === "coordinator activity") {
+    addPlanningSprint(state);
     state.workers[0].id = "cortex";
     state.workers[0].role = "orchestrator";
   }
   const suffix = surface === "Conversation" ? "" : `/workers/${state.workers[0].id}`;
-  await mount(`/m/${LOCAL_MACHINE_ID}/t/t${suffix}`, state);
+  await mount(surface === "coordinator activity" ? `/m/${LOCAL_MACHINE_ID}/p/p/s/sp/workers/cortex` : `/m/${LOCAL_MACHINE_ID}/t/t${suffix}`, state);
   document.querySelector<HTMLButtonElement>("button.fold")!.click(); await settle();
   const rows = [...document.querySelectorAll<HTMLButtonElement>("button.step-row")];
   expect(rows).toHaveLength(7);
@@ -241,20 +244,48 @@ it.each(["Conversation", "worker", "coordinator activity"])("shows recorded deta
   expect(details[2]).toContain("Only a clipped preview");
   expect(details[3]).toContain("No input was recorded.");
   expect(details[4]).toContain("No output was recorded.");
-  // A runtime step or a batch shows its real input and output; only the credential-named argument is masked.
   expect(details[5]).toContain("RESULT RECORDED");
-  expect(details[5]).toContain("Report text");
-  expect(details[5]).toContain("request_key");
-  expect(details[5]).toContain("[REDACTED]");
-  expect(details[5]).not.toContain("tok-1234567890");
-  expect(details[5]).not.toContain("Private or redacted");
-  expect(details[6]).toContain("report_id");
-  expect(details[6]).toContain("\"ok\":true");
-  expect(document.body.textContent).not.toMatch(/Private or redacted|tok-1234567890/);
-  for (const row of rows) {
-    expect(row.parentElement!.querySelector('section[aria-label="Input"]')).not.toBeNull();
-    expect(row.parentElement!.querySelector('section[aria-label="Output"]')).not.toBeNull();
+  expect(details[5]).not.toContain("request_key");
+  expect(details[6]).toContain("Read report");
+  expect(details[6]).not.toContain("r_1");
+  expect(rows[6].parentElement!.querySelector('.ws-member-target [aria-haspopup="dialog"]')).toBeNull();
+  expect(details[6]).toContain("Result unknown");
+  expect(details[6]).not.toContain("report_id");
+  for (const index of [5, 6]) {
+    const button = [...rows[index].parentElement!.querySelectorAll("button")].find(b => b.textContent === "Show recorded data")!;
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    button.click(); await settle();
   }
+  expect(rows[5].parentElement!.textContent).toContain("Report text");
+  expect(rows[5].parentElement!.textContent).toContain("[REDACTED]");
+  expect(rows[6].parentElement!.textContent).toContain('"ok":true');
+  expect(rows[6].parentElement!.querySelector('[aria-label="Copy input (retained text)"]')).not.toBeNull();
+  expect(document.body.textContent).not.toContain("tok-1234567890");
+});
+
+it.each(["Conversation", "worker"])("opens a confirmed batch report in %s and leaves unconfirmed references as text", async surface => {
+  const state = working("Report links"), session = emptySession("t");
+  const available = "r_0123456789ab", missing = "r_fedcba987654";
+  const detail = { title: "mcp.cortex.read_batch", callId: "batch", input: JSON.stringify({ calls: [available, missing].map((id, i) =>
+    ({ tool: "read_report", id: String(i), arguments: { report_id: id } })) }) };
+  session.timeline = [{ id: "h", kind: "fold", text: "Read batch", steps: [STEP_PREFIX + JSON.stringify(detail)] }];
+  state.sessions = [session];
+  state.workers = [live([{ sequence: 1, kind: "tool", text: detail.title, args: JSON.stringify(detail), at: null }])];
+  // The second read returns a mismatched report. Its title cannot appear and its target cannot open.
+  const read = vi.fn<NonNullable<WorkspacePort["readReport"]>>(async () => ({reportId: available, title: "Retry policy review", sha256: "a".repeat(64), markdown: "Reviewed the exact retry policy.", totalCharacters: 32, partial: false, nextCursor: null}));
+  await mount(`/m/${LOCAL_MACHINE_ID}/t/t${surface === "worker" ? "/workers/w" : ""}`, state, undefined, read);
+  document.querySelector<HTMLButtonElement>("button.fold")!.click(); await settle();
+  document.querySelector<HTMLButtonElement>("button.step-row")!.click(); await settle();
+  const members = [...document.querySelectorAll(".ws-batch-steps li")];
+  expect(members).toHaveLength(2);
+  expect(members.map(m => m.textContent?.match(/r_[0-9a-f]{12}/g))).toEqual([null, null]);
+  expect(members[1].querySelector('[aria-haspopup="dialog"]')).toBeNull();
+  const link = members[0].querySelector<HTMLAnchorElement>('[aria-haspopup="dialog"]')!;
+  expect(link.textContent).toBe("Retry policy review");
+  expect(read).toHaveBeenCalledWith("t", available, undefined, 1);
+  link.click(); await settle();
+  expect(read).toHaveBeenCalledWith("t", available, undefined);
+  expect(document.querySelector(".ws-report-reader")?.textContent).toContain("Reviewed the exact retry policy.");
 });
 
 it.each([false, true])("reads command bytes only after expansion (worker: %s)", async worker => {
@@ -374,4 +405,65 @@ it.each([false, true])("keeps an open command stable through refreshed running f
   expect(opened.textContent).toContain("Command passed, exit 0");
   expect(opened.querySelector('[aria-label="Command output"]')?.textContent).toBe("ready");
   expect(row.getAttribute("aria-expanded")).toBe("true");
+});
+
+it.each(["coordinator", "worker"])("opens historical edit and command independently and uses the task checkout for file actions (%s)", async role => {
+  const state = working("Retry handling");
+  inlineToolExample(state, live([]));
+  const path = "/m/" + LOCAL_MACHINE_ID + "/t/t" + (role === "worker" ? "/workers/w" : "");
+  const port = await mount(path, state);
+  const scope = document.querySelector(role === "worker" ? ".stream" : ".timeline")!;
+  scope.querySelector<HTMLButtonElement>("button.fold")!.click(); await settle();
+  const [edit, run] = scope.querySelectorAll<HTMLButtonElement>("button.step-row");
+  const target = edit.querySelector<HTMLElement>(".step-t")!;
+  target.click(); run.click(); await settle();
+  expect(scope.querySelector(".ws-out.diff")?.textContent).toContain("+    self.base_ms * scale");
+  expect(scope.querySelector(".ws-out.diff")?.textContent).not.toContain("checkout version");
+  expect(scope.querySelector('[aria-label="Command output"]')?.textContent).toContain("1 passed");
+  edit.click(); await settle();
+  expect(run.getAttribute("aria-expanded")).toBe("true");
+  expect(edit.getAttribute("aria-expanded")).toBe("false");
+  expect(location.pathname).toBe(path);
+  const action = (label: string) => [...document.querySelectorAll<HTMLButtonElement>(".ws-path-actions button")].find(b => b.textContent === label)!;
+  for (const [label, type] of [["Open in VS Code", "open_editor"], ["Show in file manager", "reveal_file"]]) {
+    target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })); await settle();
+    expect(document.querySelector(".ws-path-pop")?.textContent).toContain("/worktrees/retry/" + editedPath);
+    action(label).click(); await settle();
+    expect(port.commands.at(-1)?.payload).toMatchObject({ type, projectId: "p", checkoutId: "retry", file: editedPath });
+    port.receipt(); await settle();
+  }
+  edit.focus(); edit.dispatchEvent(new KeyboardEvent("keydown", { key: "F10", shiftKey: true, bubbles: true, cancelable: true })); await settle();
+  action("Open in Code").click(); await settle();
+  expect(location.pathname).toBe("/m/" + LOCAL_MACHINE_ID + "/t/t/code");
+  expect(decodeURIComponent(location.search)).toContain(editedPath);
+});
+
+it("loads each historical write only when expanded and shows checkout changes only on request", async () => {
+  const state = working("Recorded edits");
+  inlineToolExample(state, live([]));
+  state.workers[0].runtimeAttemptId = "bound-attempt";
+  state.workers[0].activity = [1,2].map(sequence => ({sequence, at:sequence, kind:"edit", text:"Edited", code:editedPath, diff:{add:3,del:1,lines:[]}}));
+  const history = vi.fn<NonNullable<WorkspacePort["readEditDiff"]>>(async req =>
+    "eventId" in req && req.eventId === 1 ? {kind:"patch",lines:[req.offset ? "+second page" : "-first version"],nextOffset:req.offset ? null : 1,partial:false}
+    : {kind:"unavailable", lines:[], nextOffset:null, partial:false});
+  const current = vi.fn<NonNullable<WorkspacePort["readCheckoutFileDiff"]>>(async () => [{path:editedPath,status:"M",stage:"unstaged",add:1,del:0,hunks:[
+    {header:"@@ latest @@",staged:false,lines:[{kind:"add",text:"latest checkout",old:null,new:1}]}
+  ]}]);
+  await mount("/m/" + LOCAL_MACHINE_ID + "/t/t/workers/w",state,undefined,undefined,{readEditDiff:history,readCheckoutFileDiff:current});
+  const feed=document.querySelector(".stream")!;
+  feed.querySelector<HTMLButtonElement>("button.fold")!.click(); await settle();
+  const [a,b] = feed.querySelectorAll<HTMLButtonElement>("button.step-row");
+  expect(history).not.toHaveBeenCalled(); a.click(); await settle();
+  expect(history).toHaveBeenCalledExactlyOnceWith({projectId:"p",taskId:"t",path:editedPath,eventId:1,attemptId:"bound-attempt",offset:undefined});
+  const btn = (parent: Element,text:string) => [...parent.querySelectorAll("button")].find(b=>b.textContent===text)!;
+  btn(a.closest(".step")!,"Load more changed lines").click(); await settle();
+  expect(a.closest(".step")!.textContent).toContain("+second page");
+  b.click(); await settle();
+  expect(b.closest(".step")!.textContent).toContain("Changed lines were not recorded");
+  expect(current).not.toHaveBeenCalled();
+  btn(b.closest(".step")!,"Show current checkout diff").click(); await settle();
+  expect(current).toHaveBeenCalledExactlyOnceWith("p","retry",editedPath);
+  expect(b.closest(".step")!.textContent).toContain("Current checkout · retry");
+  expect(b.closest(".step")!.textContent).toContain("+latest checkout");
+  expect(a.closest(".step")!.textContent).not.toContain("latest checkout");
 });

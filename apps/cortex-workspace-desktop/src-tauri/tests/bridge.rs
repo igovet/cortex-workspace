@@ -366,13 +366,13 @@ async fn native_editor_uses_only_the_registered_root_with_fake_code() {
     let opened = bridge
         .request(call(
             "native.open_editor",
-            json!({"projectId":project["projectId"],"checkoutId":checkout,"file":"a.txt","line":7}),
+            json!({"projectId":project["projectId"],"checkoutId":checkout,"file":"a.txt","line":7,"column":3}),
         ))
         .await
         .unwrap();
     assert_eq!(opened["outcome"], "opened");
     let receipt = std::fs::read_to_string(std::env::var_os("CW_EDITOR_RECEIPT").unwrap()).unwrap();
-    let target = format!("{}:7", registered.join("a.txt").display());
+    let target = format!("{}:7:3", registered.join("a.txt").display());
     assert_eq!(
         receipt.lines().collect::<Vec<_>>(),
         vec![

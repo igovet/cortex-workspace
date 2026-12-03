@@ -404,7 +404,7 @@ for `project_write`, `project_edit`, `project_mkdir` and `project_delete`, both 
 at the filesystem effect. An entry stored by an earlier runtime that contains `*`, `?` or `[`
 still guards writes: it is matched conservatively as a glob against both the normalized and
 the raw path, and the command sandbox keeps every stored entry that exists when a command starts read-only, wildcard or not. An exact entry naming a path that does not yet exist is not bound for commands, so a command can create that path; the gateway file tools still refuse it (see the `.claude` and `.codex` paragraph in `SECURITY.md`).
-Writer conflicts retry automatically on a bounded 1/2/4-second backoff, then
+Writer conflicts recheck after one second and then at four-second intervals, then
 receive a runtime grant or denial without a user question. Unsafe paths, owner
 deny-write policy and read-only roles receive immediate runtime denials. Retained
 old access cards are cancelled; user text cannot grant or override access.
@@ -727,6 +727,12 @@ masked), so a tool folder and its symlink targets are readable with exactly the
 write access the profile already gives, read-only for read-only roles. The final
 verifier and its program-availability check use this same search order and
 read-only host view, with networking disabled for both.
+
+An approved `outside_command` (including a rerouted `command_run`) supplies the
+owner's validated tool path to the host process and its children. The private
+sudo shim precedes that path when present. A failed exec reports
+`executable_or_interpreter_not_found` or `exec_permission_denied` when the OS
+returns that error. A program that starts and fails retains its actual exit code.
 
 An owner can also request stopping one exact running brokered worker command
 with a reason, through `/cortex-kill`, the Paseo worker-panel control, or the

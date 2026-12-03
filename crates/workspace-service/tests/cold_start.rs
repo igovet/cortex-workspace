@@ -78,11 +78,17 @@ impl Fixture {
         let state_home = self.root.join("state");
         let channel = workspace_protocol::channel::current();
         let (channel, state) = if channel.is_dev() {
-            (StoreChannel::Dev, channel.state_dir(&state_home).join("state"))
+            (
+                StoreChannel::Dev,
+                channel.state_dir(&state_home).join("state"),
+            )
         } else {
             (StoreChannel::Release, state_home)
         };
-        StoreRoot::new(&state, channel).unwrap().project_key(project).unwrap()
+        StoreRoot::new(&state, channel)
+            .unwrap()
+            .project_key(project)
+            .unwrap()
     }
 
     fn socket(&self) -> PathBuf {
@@ -192,7 +198,13 @@ impl Fixture {
             .machine("repo.file", Some(&id), json!({"file":"readme.txt"}))
             .await;
         assert_eq!(file["text"], "native file\n");
-        let lease = self.machine("repo.file.lease.acquire", Some(&id), json!({"file":"readme.txt"})).await;
+        let lease = self
+            .machine(
+                "repo.file.lease.acquire",
+                Some(&id),
+                json!({"file":"readme.txt"}),
+            )
+            .await;
         let saved = self
             .machine(
                 "repo.file.save",
@@ -201,8 +213,13 @@ impl Fixture {
             )
             .await;
         assert_eq!(saved["outcome"], "saved");
-        let released = self.machine("repo.file.lease.release", Some(&id),
-            json!({"file":"readme.txt","leaseToken":lease["leaseToken"]})).await;
+        let released = self
+            .machine(
+                "repo.file.lease.release",
+                Some(&id),
+                json!({"file":"readme.txt","leaseToken":lease["leaseToken"]}),
+            )
+            .await;
         assert_eq!(released["released"], true);
         let git = self.machine("repo.snapshot", Some(&id), json!({})).await;
         assert!(git["checkouts"].is_array(), "{git}");
@@ -419,32 +436,54 @@ async fn assert_observed_relocation(edit: bool) {
     let channel = key.channel();
     let original = ProjectKey::new(&project, channel).unwrap();
     let marker = original.anchor_directory().join("owner.json");
-    let marker_before = if channel == StoreChannel::Dev { Some(fs::read(&marker).unwrap()) } else { None };
+    let marker_before = if channel == StoreChannel::Dev {
+        Some(fs::read(&marker).unwrap())
+    } else {
+        None
+    };
     let local = Store::open(original, OpenMode::Initialize).unwrap();
-    local.write(|db| {
-        db.execute(
-            "INSERT INTO tasks (id, project_root, created_at) VALUES (?, ?, ?)",
-            ("t_fixture", project.to_str().unwrap(), cortex_core::now()),
-        )?;
-        if edit {
-            db.execute_batch(
-                "DROP TABLE code_owner_file_leases;
+    local
+        .write(|db| {
+            db.execute(
+                "INSERT INTO tasks (id, project_root, created_at) VALUES (?, ?, ?)",
+                ("t_fixture", project.to_str().unwrap(), cortex_core::now()),
+            )?;
+            if edit {
+                db.execute_batch(
+                    "DROP TABLE code_owner_file_leases;
                  DROP TABLE code_writer_reservations;
                  DROP TABLE code_editor_epoch;",
-            )?;
-        }
-        Ok(())
-    }).unwrap();
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
     drop(local);
 
     let mut events = connect(&fixture.socket()).await.unwrap();
-    write_frame(&mut events, &json!({"jsonrpc":"2.0","id":1,"method":"service.subscribe","params":{}})).await.unwrap();
-    assert_eq!(read_frame(&mut events).await.unwrap()["result"]["subscribed"], true);
+    write_frame(
+        &mut events,
+        &json!({"jsonrpc":"2.0","id":1,"method":"service.subscribe","params":{}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut events).await.unwrap()["result"]["subscribed"],
+        true
+    );
     if edit {
-        let lease = fixture.machine("repo.file.lease.acquire", Some(&id), json!({"file":"readme.txt"})).await;
+        let lease = fixture
+            .machine(
+                "repo.file.lease.acquire",
+                Some(&id),
+                json!({"file":"readme.txt"}),
+            )
+            .await;
         assert!(lease["leaseToken"].is_string());
     } else {
-        fixture.rpc("projects.activate", json!({"projectId":id})).await;
+        fixture
+            .rpc("projects.activate", json!({"projectId":id}))
+            .await;
     }
     let seen = tokio::time::timeout(Duration::from_secs(5), async {
         let mut flags = Vec::new();
@@ -458,15 +497,23 @@ async fn assert_observed_relocation(edit: bool) {
             }
         }
         flags
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(seen, [true, false]);
-    let status = fixture.rpc("projects.status", json!({"projectId":id})).await;
+    let status = fixture
+        .rpc("projects.status", json!({"projectId":id}))
+        .await;
     assert_eq!(status["ready"], !edit);
     assert!(status.get("movingHistory").is_none());
-    if let Some(bytes) = marker_before { assert_eq!(fs::read(marker).unwrap(), bytes); }
+    if let Some(bytes) = marker_before {
+        assert_eq!(fs::read(marker).unwrap(), bytes);
+    }
     let store = Store::open(key.clone(), OpenMode::LiveReadOnly).unwrap();
     assert_eq!(Some(store.key().directory()), key.home_directory());
-    let history: String = store.read(|db| Ok(db.query_row("SELECT id FROM tasks", [], |row| row.get(0))?)).unwrap();
+    let history: String = store
+        .read(|db| Ok(db.query_row("SELECT id FROM tasks", [], |row| row.get(0))?))
+        .unwrap();
     assert_eq!(history, "t_fixture");
     drop(store);
     fixture.stop().await;
@@ -536,12 +583,17 @@ async fn native_edit_lease_acquires_while_store_is_being_read() {
     let key = f.store_key(&f.root.join("projects/one"));
     f.start().await;
     let id = f.ready_project().await;
-    let created = f.rpc("workspace", json!({
-        "protocol":{"major":1,"minor":8},"projectId":id,"actorId":"forged",
-        "requestId":"edit-while-reading","operation":"tasks.create","target":id,
-        "expectedVersion":"0","ownerEpoch":null,
-        "payload":{"description":"Draft before first edit","checkout":{"kind":"main"}}
-    })).await;
+    let created = f
+        .rpc(
+            "workspace",
+            json!({
+                "protocol":{"major":1,"minor":8},"projectId":id,"actorId":"forged",
+                "requestId":"edit-while-reading","operation":"tasks.create","target":id,
+                "expectedVersion":"0","ownerEpoch":null,
+                "payload":{"description":"Draft before first edit","checkout":{"kind":"main"}}
+            }),
+        )
+        .await;
     assert!(created["target"].is_string(), "{created}");
     let (reading, ready) = tokio::sync::oneshot::channel();
     let (release, finished) = tokio::sync::oneshot::channel::<()>();
@@ -549,13 +601,17 @@ async fn native_edit_lease_acquires_while_store_is_being_read() {
         let store = cortex_core::Store::open(key, cortex_core::OpenMode::LiveReadOnly)?;
         store.read(|db| {
             let before: i64 =
-                db.query_row("SELECT count(*) FROM code_owner_file_leases", [], |r| r.get(0))?;
+                db.query_row("SELECT count(*) FROM code_owner_file_leases", [], |r| {
+                    r.get(0)
+                })?;
             assert_eq!(before, 0);
             reading.send(()).unwrap();
             // Also unblocks when the test panics and drops the sender.
             let _ = finished.blocking_recv();
             let after: i64 =
-                db.query_row("SELECT count(*) FROM code_owner_file_leases", [], |r| r.get(0))?;
+                db.query_row("SELECT count(*) FROM code_owner_file_leases", [], |r| {
+                    r.get(0)
+                })?;
             assert_eq!(after, 0, "the live read keeps its original snapshot");
             Ok(())
         })
@@ -565,7 +621,11 @@ async fn native_edit_lease_acquires_while_store_is_being_read() {
         .unwrap()
         .unwrap();
     let lease = f
-        .machine("repo.file.lease.acquire", Some(&id), json!({"file":"readme.txt"}))
+        .machine(
+            "repo.file.lease.acquire",
+            Some(&id),
+            json!({"file":"readme.txt"}),
+        )
         .await;
     release.send(()).unwrap();
     reader.await.unwrap().unwrap();
@@ -604,11 +664,9 @@ async fn conversation_of_a_run_working_when_the_service_stopped_stays_readable_a
     // While the service is down, the store holds a run that was executing, with a long conversation:
     // a reply in streamed chunks, tool calls in several updates each, and an owner message.
     let root = f.root.join("projects/one");
-    let store = cortex_core::Store::open(
-        f.store_key(&root),
-        cortex_core::OpenMode::RuntimeValidate,
-    )
-    .unwrap();
+    let store =
+        cortex_core::Store::open(f.store_key(&root), cortex_core::OpenMode::RuntimeValidate)
+            .unwrap();
     cortex_core::lifecycle::TaskMachine::new(&store)
         .create("restart-runtime", "Interrupted run", "fixture")
         .unwrap();

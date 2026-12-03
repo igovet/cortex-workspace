@@ -169,31 +169,39 @@ it("Refresh result keeps Active work on confirmed rows while older product facts
 
 it("a project without Git says so calmly and offers an empty repository", async () => {
   const s = world(); s.projects[0].hasGit = false;
-  const p = await mount(s, `/m/${LOCAL_MACHINE_ID}/p/p/git`);
+  const p = await mount(s, `/m/${LOCAL_MACHINE_ID}/p/p/worktrees`);
   expect(text()).toContain("Loading repository…");
   p.emit({ kind: "repository", projectId: "p", read: { status: "not-a-repository", repo: repo({ hasGit: false, checkouts: [] }), openBranch: "main", defaultBranch: "main" } });
   await settle();
   expect(text()).toContain("This project has no Git repository");
+  const tab = (label: string) => [...document.querySelectorAll('[role="tab"]')].find(t => t.textContent === label);
+  expect(tab("Worktrees")).toBeUndefined();
+  expect(tab("Git")?.getAttribute("aria-selected")).toBe("true");
   expect(text()).not.toMatch(/No Git record/);
   button("Create empty repository")!.click(); await settle();
   const confirm = [...document.querySelectorAll<HTMLButtonElement>("dialog .btn-primary")].find(b => b.textContent?.includes("Create repository"))!;
   confirm.click(); await settle();
   const sent = p.commands.find(c => c.operation === "git_init");
-  expect(sent?.payload).toMatchObject({ type: "git_init", projectId: "p" });
+  expect(sent?.payload).toMatchObject({ type: "git_init", projectId: "p", confirmed: true });
+  p.emit({ kind: "repository", projectId: "p", read: { status: "loaded", repo: repo({}), openBranch: "main", defaultBranch: "main" } });
+  await settle();
+  expect(tab("Worktrees")).toBeDefined();
 });
 
-it("review in a project without Git says the changes are in the folder and offers no Git actions", async () => {
+it("review in a project without Git keeps result checks and hides stale Git actions and counts", async () => {
   const s = inReview([{ name: "Focused tests", detail: "", outcome: "passed" }]); s.projects[0].hasGit = false;
   await mount(s, taskPath + "/changes");
-  expect(text()).toContain("Changes were applied in the project folder");
+  expect(text()).toContain("Focused tests");
+  expect(document.querySelector(".titlebar .branch-chip, .task-changes-toggle")).toBeNull();
+  expect(text()).not.toContain("Copy branch");
   expect(button("Commit…")).toBeUndefined();
   expect(button("Merge…")).toBeUndefined();
-  // Comments need a line of a diff: no comment bar, no empty panel, and the folder note once.
-  const panel = document.querySelector('[aria-label="Changes"]')!;
+  // Result review remains available without the diff or its controls.
+  const panel = document.querySelector('.task-panel[aria-label="Result"]')!;
   expect(document.querySelector('[aria-label="Review comments"]')).toBeNull();
   expect(button("Send")).toBeUndefined();
   expect(panel.querySelectorAll(".note-panel")).toHaveLength(0);
-  expect(panel.textContent!.match(/Changes were applied in the project folder/g)).toHaveLength(1);
+  expect(panel.textContent).not.toMatch(/No diff|without Git|Changes were applied in the project folder/i);
 });
 
 it("Request changes keeps Send and reopen a real button, with no words beside it", async () => {
@@ -255,7 +263,7 @@ it("worker activity hides internal steps, names tools plainly and expands to inp
     { sequence: 1, kind: "note", text: "mcp.cortex.project_read", at: 1 },
     { sequence: 2, kind: "note", text: "context 15721/475000", at: 2 },
     { sequence: 3, kind: "command", text: "mcp.cortex.read_skill", code: "mcp.cortex.read_skill", at: 3, command: { state: "native", exit: null, took: null, tail: "", reason: null } },
-    { sequence: 4, kind: "tool", text: "mcp__cortex__project_edit", args: "docs/a.md", output: "Edited 1 file", at: 4 },
+    { sequence: 4, kind: "tool", text: "mcp__cortex__project_edit", args: "docs/a.md", output: JSON.stringify({ summary: "Edited 1 file", revision: "fixture-revision" }), at: 4 },
   ];
   const worker: Worker = { id: "w", taskId: "t", executionId: "e", role: "ux-designer", status: "working", lane: "execution", goal: "Design", now: null, waitsFor: null, scope: [], route: null, attempt: null, elapsedMs: null, runningSince: null, context: null, usage: null, activity, result: null };
   s.workers = [worker];
@@ -273,6 +281,9 @@ it("worker activity hides internal steps, names tools plainly and expands to inp
   expect(edit.getAttribute("aria-expanded")).toBe("true");
   expect(stream.textContent).toContain("docs/a.md");
   expect(stream.textContent).toContain("Edited 1 file");
+  expect(stream.textContent).not.toContain("fixture-revision");
+  [...stream.querySelectorAll("button")].find(b => b.textContent === "Show recorded data")!.click(); await settle();
+  expect(stream.textContent).toContain("fixture-revision");
 });
 
 it("the conversation shows workers once: worker launches stay in the Workers card", () => {

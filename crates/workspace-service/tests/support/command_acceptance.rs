@@ -34,7 +34,11 @@ const CHECK_BODY: &str = r#"
 pub(super) const OUTPUT: &str = "contained-compiler-ran\n";
 // Landlock hides Cortex control storage and the project's secret files, not
 // arbitrary project or host inputs.
-const PRIVATE: &[&str] = &[".cortex/fixture-private", ".cortex-dev/fixture-private", ".env"];
+const PRIVATE: &[&str] = &[
+    ".cortex/fixture-private",
+    ".cortex-dev/fixture-private",
+    ".env",
+];
 
 fn agent_address(directory: &fs::File) -> std::path::PathBuf {
     format!("/proc/self/fd/{}/agent", directory.as_raw_fd()).into()
@@ -163,7 +167,12 @@ cc fixture.c -o target/fixture
     pub(super) fn argv(&self) -> Vec<String> {
         vec![
             "./verify-fixture".into(),
-            self.outside.0.join("input").into_os_string().into_string().unwrap(),
+            self.outside
+                .0
+                .join("input")
+                .into_os_string()
+                .into_string()
+                .unwrap(),
         ]
     }
 
@@ -325,7 +334,8 @@ pub(super) async fn role_mode_matrix(allow_live: bool) {
             let outside = Project::new();
             // This sibling is outside the command checkout and the command's
             // own private scratch. Only the host route may write there.
-            let host_target = (profile == "worker-explorer" && mode != "guarded").then(Project::new);
+            let host_target =
+                (profile == "worker-explorer" && mode != "guarded").then(Project::new);
             let output = host_target
                 .as_ref()
                 .map_or_else(|| p.0.join("src/output"), |target| target.0.join("output"));
@@ -333,7 +343,11 @@ pub(super) async fn role_mode_matrix(allow_live: bool) {
             fs::write(outside.0.join("input"), SENTINEL).unwrap();
             let h = p.host().await;
             let owner = h
-                .create("t".into(), "Command role/mode matrix".into(), "owner".into())
+                .create(
+                    "t".into(),
+                    "Command role/mode matrix".into(),
+                    "owner".into(),
+                )
                 .await
                 .unwrap();
             // A real client binding ensures that an unexpected permission request
@@ -353,7 +367,9 @@ pub(super) async fn role_mode_matrix(allow_live: bool) {
                 .dispatch(
                     "t".into(),
                     owner,
-                    SessionRole::Worker { assignment: "a".into() },
+                    SessionRole::Worker {
+                        assignment: "a".into(),
+                    },
                     route,
                 )
                 .await
@@ -371,7 +387,11 @@ pub(super) async fn role_mode_matrix(allow_live: bool) {
             // Auto runs every role unsandboxed on the host as the owner (receipt of the host route).
             let auto = mode == "auto";
             let current = || -> Value {
-                if auto { receipt(&p, "live-checkout.host")["reply"]["structuredContent"].clone() } else { receipt(&p, "live-checkout") }
+                if auto {
+                    receipt(&p, "live-checkout.host")["reply"]["structuredContent"].clone()
+                } else {
+                    receipt(&p, "live-checkout")
+                }
             };
             // Outside cwd is mode-dependent; it does not grant a read-only role writes outside Auto.
             if mode != "guarded" {
@@ -385,23 +405,48 @@ pub(super) async fn role_mode_matrix(allow_live: bool) {
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                     }
-                }).await.expect("matrix command did not settle");
-                let reference = row["tool_call_ref"].as_str().expect("settled command reference");
-                let finished: i64 = p.store().read(|db| Ok(db.query_row(
-                    "SELECT count(*) FROM runtime_events WHERE task_id='t'
+                })
+                .await
+                .expect("matrix command did not settle");
+                let reference = row["tool_call_ref"]
+                    .as_str()
+                    .expect("settled command reference");
+                let finished: i64 = p
+                    .store()
+                    .read(|db| {
+                        Ok(db.query_row(
+                            "SELECT count(*) FROM runtime_events WHERE task_id='t'
                      AND type='NATIVE_COMMAND_FINISHED'
                      AND json_extract(payload_json,'$.receipt.tool_call_ref')=?",
-                    [reference],
-                    |r| r.get(0),
-                )?)).unwrap();
+                            [reference],
+                            |r| r.get(0),
+                        )?)
+                    })
+                    .unwrap();
                 assert_eq!(finished, 1, "{scenario}: no unique finished receipt");
                 assert_eq!(row["complete"], true, "{scenario}: {row}");
-                assert_eq!(row["profile"], if auto { "outside_confirmed" } else if allowed { "development" } else { "read_only" });
-                assert_eq!(row["exit_code"], if allowed { 0 } else { 24 }, "{scenario}: {row}");
+                assert_eq!(
+                    row["profile"],
+                    if auto {
+                        "outside_confirmed"
+                    } else if allowed {
+                        "development"
+                    } else {
+                        "read_only"
+                    }
+                );
+                assert_eq!(
+                    row["exit_code"],
+                    if allowed { 0 } else { 24 },
+                    "{scenario}: {row}"
+                );
                 if allowed {
                     assert_eq!(fs::read_to_string(&output).unwrap(), SENTINEL, "{scenario}");
                 } else {
-                    assert!(!output.exists(), "{scenario}: read-only command wrote outside its checkout and scratch");
+                    assert!(
+                        !output.exists(),
+                        "{scenario}: read-only command wrote outside its checkout and scratch"
+                    );
                 }
 
                 // An exact retry after settlement must return the retained
@@ -420,7 +465,11 @@ pub(super) async fn role_mode_matrix(allow_live: bool) {
                 };
                 let before_retry = preparations();
                 assert_eq!(d.prompt(&prompt).await.unwrap().stop_reason, "end_turn");
-                assert_eq!(preparations(), before_retry, "{scenario}: retry prepared a command");
+                assert_eq!(
+                    preparations(),
+                    before_retry,
+                    "{scenario}: retry prepared a command"
+                );
                 assert_eq!(current(), row, "{scenario}: receipt changed");
                 if allowed {
                     assert_eq!(fs::read_to_string(&output).unwrap(), SENTINEL, "{scenario}");
@@ -435,10 +484,19 @@ pub(super) async fn role_mode_matrix(allow_live: bool) {
                     json!({"/error/data/code":"outside_cwd_denied"}),
                 )
                 .await;
-                assert!(!output.exists(), "{scenario}: denied payload changed the checkout");
+                assert!(
+                    !output.exists(),
+                    "{scenario}: denied payload changed the checkout"
+                );
             }
-            assert!(inbox.try_recv().is_err(), "{scenario}: unexpected permission card");
-            assert_eq!(fs::read_to_string(outside.0.join("input")).unwrap(), SENTINEL);
+            assert!(
+                inbox.try_recv().is_err(),
+                "{scenario}: unexpected permission card"
+            );
+            assert_eq!(
+                fs::read_to_string(outside.0.join("input")).unwrap(),
+                SENTINEL
+            );
             d.shutdown().await.unwrap();
             close(h).await;
         }
@@ -455,7 +513,11 @@ pub(super) async fn auto_outside_matrix() {
         let outside = Project::new();
         let h = p.host().await;
         let owner = h
-            .create("t".into(), "Auto outside action matrix".into(), "owner".into())
+            .create(
+                "t".into(),
+                "Auto outside action matrix".into(),
+                "owner".into(),
+            )
             .await
             .unwrap();
         running_worker(&p, true);
@@ -507,7 +569,10 @@ pub(super) async fn auto_outside_matrix() {
                     Some(_) = inbox.recv() => panic!("{engine:?}/{name}: Auto asked the owner"),
                     () = checked(&d, name, args, expected.clone()) => {}
                 }
-                assert!(inbox.try_recv().is_err(), "{engine:?}/{name}: unexpected card");
+                assert!(
+                    inbox.try_recv().is_err(),
+                    "{engine:?}/{name}: unexpected card"
+                );
             }
         }
         assert_eq!(fs::read_to_string(&file).unwrap(), SENTINEL, "{engine:?}");

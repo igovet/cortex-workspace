@@ -96,6 +96,10 @@ it("registers, explicitly activates, saves then starts, reopens a question and s
   expect(document.body.textContent).not.toMatch(/accepted by you|reviewed and checked/);
   s.send({type:"connection",state:"disconnected"}); await settle();
   expect(document.body.textContent).toMatch(/Last confirmed.*old/);
-  expect(document.querySelector('nav[aria-label="Task details"]')?.textContent).not.toMatch(/Code|Terminal|Changes/);
+  button("Work panel").click(); await settle();
+  const views = document.querySelector('.work-dock:not([hidden]) nav[aria-label="Work panel views"]');
+  expect(views?.querySelector('a[aria-current="page"]')?.textContent).toBe("Work details");
+  expect(views?.textContent).not.toMatch(/Code|Terminal|Changes/);
+  expect(document.querySelector('.titlebar button[aria-label="Terminal"]')?.classList.contains("ws-hide")).toBe(true);
   expect(s.calls.filter(c => c.operation === "tasks.start")).toHaveLength(1);
 });

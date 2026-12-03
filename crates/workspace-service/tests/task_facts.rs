@@ -596,8 +596,10 @@ async fn stored_oracle_coordinator_pages_match_without_helper_or_activation() {
                     if case["name"] == "large-original-title"
                         && row[0] == "INSERT INTO host_updates VALUES (?,?,?,?)"
                     {
-                        let mut update: Value = serde_json::from_str(row[1][2].as_str().unwrap()).unwrap();
-                        update["title"] = json!("x".repeat(workspace_protocol::TEXT_CHARACTERS + 1));
+                        let mut update: Value =
+                            serde_json::from_str(row[1][2].as_str().unwrap()).unwrap();
+                        update["title"] =
+                            json!("x".repeat(workspace_protocol::TEXT_CHARACTERS + 1));
                         row[1][2] = json!(update.to_string());
                     }
                     let args = row[1]

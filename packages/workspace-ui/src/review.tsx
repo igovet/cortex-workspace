@@ -1,26 +1,27 @@
+import { FileContext } from "./result-links";
+import { Portal } from "solid-js/web";
 import { createEffect, createMemo, createSignal, createUniqueId, For, Match, on, onCleanup, onMount, Show, Switch } from "solid-js";
-import { acceptedVersionSuffix, type Check, type FileDiff, type GitFile } from "@cortex/workspace-domain";
+import { acceptedVersionSuffix, type Check, type FileDiff, type GitFile, type Result } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { REQUESTING, RequestLabel } from "./request-feedback";
 import { Counts, Diff, GitLetter, type HunkActions } from "./diff";
 import { A, I, Keyed, MenuItem, Pop } from "./kit";
-import { ActionBar, Page, Region, Row, SectionHead, Strip, Toolbar, Whole } from "./layout";
+import { ActionBar, Page, Region, Row, SectionHead, Strip, Toolbar, revealWhenCut } from "./layout";
 import type { Route } from "./router";
 import { automaticAcceptanceHold, automaticFinishOffer, automaticStaleResultHold, checkCounts, clock, humanStatus, ownerHold, readyStep, sameBranch } from "./selectors";
 import { acceptBlocked, acceptOffered, changesOffered, checksLine, firstChanged, mergeBlocked, openChecks, reviewFor, sentence, stale, taskCheckout } from "./review-model";
-import { closeBlocked, type SessionModel } from "./session-model";
+import { checkWhy, closeBlocked, type SessionModel } from "./session-model";
 import { CHECK_ICON } from "./worker";
+import { ReportText } from "./report-links";
 import { ResultText } from "./result-text";
 import { CopySource } from "./message-copy";
 
 type TaskRoute = Extract<Route, { name: "task" }>;
 const sourceLabel = (c: Check, none: string) => c.source === "runtime" ? "Recorded by runtime" : c.source === "worker" ? "Reported by worker" : none;
 const OUTCOME_WORD = { passed: "Passed", failed: "Failed", not_run: "Not run", unverified: "Unverified" } as const;
-/** Skipped worker/policy observations are advisory after Automatic already accepted the result. */
-const advisoryAcceptedCheck = (c: Check, automaticAccepted: boolean) => automaticAccepted
-  && c.outcome === "not_run" && c.kind === "policy" &&
-  (c.technicalReason?.trim().toLowerCase() === "paid live check not requested by the owner" || c.detail?.trim().toLowerCase() === "paid live check not requested by the owner");
-const visibleChecks = (checks: Check[], automaticAccepted: boolean) => checks.filter(c => !advisoryAcceptedCheck(c, automaticAccepted));
+/** The runtime identifies observations that do not block this result. */
+const advisoryCheck = (c: Check) => c.blocking === false;
+const visibleChecks = (checks: Check[], _automaticAccepted: boolean) => checks.filter(c => !advisoryCheck(c));
 
 /** One line of counts. Only reported outcomes are named, so absent ones never read as zeros. */
 export function Outcomes(props: { checks: Check[]; automaticAccepted?: boolean }) {
@@ -33,11 +34,11 @@ export function Outcomes(props: { checks: Check[]; automaticAccepted?: boolean }
     {cell(c().unverified, "st-idle", "help", "unverified")}
   </div>;
 }
-function RerunCheck(props: { taskId: string; check: Check }) {
+function RerunCheck(props: { taskId: string; check: Check; readOnly?: boolean }) {
   const ws = useWs();
   const task = () => ws.store.index().byId.get(props.taskId)!.task;
-  const available = () => !stale(task()) && task().reviewActions?.pending !== true && !task().integration && task().conflict === "none" && ["review", "ready_to_merge"].includes(task().status);
-  return <Show when={props.check.running} fallback={<Show when={props.check.outcome !== "passed" && props.check.kind !== "manual" && props.check.kind !== "policy" && props.check.rerunnable === true && !!props.check.command?.length && available()}>
+  const available = () => !props.readOnly && !task().integrationFacts?.alreadyInTarget && !stale(task()) && task().reviewActions?.pending !== true && !task().integration && task().conflict === "none" && ["review", "ready_to_merge"].includes(task().status);
+  return <Show when={props.check.running} fallback={<Show when={props.check.blocking !== false && props.check.outcome !== "passed" && props.check.kind !== "manual" && props.check.kind !== "policy" && props.check.rerunnable === true && !!props.check.command?.length && available()}>
     <button class="btn btn-line btn-sm" aria-label={`Rerun ${props.check.name}`} {...ws.needs("rerun_check")} onClick={() => ws.run({ type: "rerun_check", taskId: props.taskId, digest: task().result!.digest, checkIndex: task().result!.checks.indexOf(props.check) })}>Rerun check</button>
   </Show>}><span role="status">{ws.t("rerunning")}</span></Show>;
 }
@@ -48,48 +49,101 @@ const CommandOutput = (props: { c: Check }) => <Show when={props.c.command?.leng
  * The checks of a result by kind, each under its own heading on the rows' edge: what a person has to judge, what did not pass,
  * and what passed (every one with `all`, else only those with recorded output). A cut name or detail opens with a click.
  */
-export function CheckRows(props: { checks: Check[]; taskId?: string; all?: boolean; onAsk?: (c: Check) => void }) {
+export function CheckRows(props: { checks: Check[]; taskId?: string; all?: boolean; readOnly?: boolean; onAsk?: (c: Check) => void; foldPassed?: boolean }) {
   const ws = useWs();
-  const automaticAccepted = () => {
-    const view = props.taskId ? ws.store.index().byId.get(props.taskId) : undefined;
-    const task = view?.task;
-    return !!task && (task.acceptance?.automatic === true || (task.status === "ready_to_merge" && task.result?.automaticReady === true) || /accepted/i.test(view.automaticFact?.text ?? ""));
-  };
-  const advisory = () => props.checks.filter(c => advisoryAcceptedCheck(c, automaticAccepted()));
-  const manual = () => props.checks.filter(c => c.kind === "manual");
-  const open = () => [...openChecks(props.checks).filter(c => !advisoryAcceptedCheck(c, automaticAccepted()))].sort((a, b) => (a.outcome === "failed" ? 0 : 1) - (b.outcome === "failed" ? 0 : 1));
-  const passed = () => props.checks.filter(c => c.kind !== "manual" && c.outcome === "passed" && (props.all || !!c.output));
+  const advisory = () => props.checks.filter(advisoryCheck);
+  const manual = () => props.checks.filter(c => !advisoryCheck(c) && c.kind === "manual");
+  const open = () => [...openChecks(props.checks)].sort((a, b) => (a.outcome === "failed" ? 0 : 1) - (b.outcome === "failed" ? 0 : 1));
+  const passed = () => props.checks.filter(c => !advisoryCheck(c) && c.kind !== "manual" && c.outcome === "passed" && (props.all || !!c.output));
   // A check has no id: its name, numbered when two share one, names it across reads, so a background read that changes a check
   // updates its row in place and an opened output or detail stays open.
   const keys = createMemo(() => { const seen = new Map<string, number>(); return new Map(props.checks.map(c => { const n = (seen.get(c.name) ?? 0) + 1; seen.set(c.name, n); return [c, n === 1 ? c.name : `${c.name}#${n}`] as const; })); });
   const key = (c: Check) => keys().get(c) ?? c.name;
   const icon = (c: Check) => <I n={CHECK_ICON[c.outcome].icon} s={14} class={CHECK_ICON[c.outcome].tone} />;
-  const detail = (c: Check) => c.detail || c.technicalReason ? <>{c.detail}<Show when={c.technicalReason}>{c.detail ? " " : ""}{c.kind === "policy" ? "Not run: " : "Could not check: "}{c.technicalReason}</Show></> : undefined;
+  const detail = (c: Check) => c.source === "runtime" && c.outcome === "unverified" && /^ev_[a-z0-9_-]+$/i.test(c.detail.trim())
+    ? <ReportText text={checkWhy(c)} /> : c.detail || c.technicalReason ? <><ReportText text={c.detail} /><Show when={c.technicalReason}>{c.detail ? " " : ""}{c.kind === "policy" ? "Not run: " : "Could not check: "}<ReportText text={c.technicalReason} /></Show></> : undefined;
   const source = (c: Check) => `${OUTCOME_WORD[c.outcome]}, ${sourceLabel(c, ws.t("unsourcedCheck")).toLowerCase()}`;
+  const passedRows = () => <Keyed each={passed()} by={key}>{c => <><Row lead={icon(c())} title={<ReportText text={c().name} />} detail={detail(c())} end={<span>{sourceLabel(c(), ws.t("unsourcedCheck"))}</span>} /><CommandOutput c={c()} /></>}</Keyed>;
   return <>
     <Show when={advisory().length > 0}><details class="rv-checks rv-advisory"><summary class="rv-adv-h"><SectionHead lead={<I n="chevron-right" s={12} class="faint rv-adv-chev" />} title="Informational evidence" count={advisory().length} /></summary>
-      <Keyed each={advisory()} by={key}>{c => <Row lead={icon(c())} title={c().name} detail={detail(c()) || "Recorded as advisory evidence; it does not block the accepted result."} end={<span>{source(c())}</span>} />}</Keyed>
+      <Keyed each={advisory()} by={key}>{c => <Row lead={icon(c())} title={<ReportText text={c().name} />} detail={detail(c()) || "Recorded as informational evidence; it does not block this result."} end={<span>{source(c())}</span>} />}</Keyed>
     </details></Show>
     <Show when={manual().length > 0}><section class="rv-checks" aria-label="Check manually"><SectionHead title="Check manually" count={manual().length} />
-      <Keyed each={manual()} by={key}>{c => <Row lead={<I n="eye" s={14} class="faint" />} title={c().name} detail={c().detail || "Needs a person’s judgement. Not counted as passed or failed; does not block Accept."} />}</Keyed>
+      <Keyed each={manual()} by={key}>{c => <Row lead={<I n="eye" s={14} class="faint" />} title={<ReportText text={c().name} />} detail={<ReportText text={c().detail || "Needs a person’s judgement. Not counted as passed or failed; does not block Accept."} />} />}</Keyed>
     </section></Show>
     <Show when={open().length > 0}><section class="rv-checks" aria-label="Not passed"><SectionHead title="Not passed" count={open().length} />
       <Keyed each={open()} by={key}>{c => <>
-        <Row lead={icon(c())} title={c().name} detail={detail(c())} end={<>
-          <Show when={props.taskId}>{id => <RerunCheck taskId={id()} check={c()} />}</Show>
+        <Row lead={icon(c())} title={<ReportText text={c().name} />} detail={detail(c())} end={<>
+          <Show when={props.taskId}>{id => <RerunCheck taskId={id()} check={c()} readOnly={props.readOnly} />}</Show>
           <Show when={c().outcome === "failed" && props.onAsk} fallback={<span>{source(c())}</span>}><button class="btn btn-line btn-sm" {...ws.needs("request_changes")} onClick={() => props.onAsk!(c())}>Ask to fix</button></Show>
         </>} />
         <CommandOutput c={c()} />
       </>}</Keyed>
     </section></Show>
-    <Show when={passed().length > 0}><section class="rv-checks" aria-label="Passed"><SectionHead title="Passed" count={passed().length} />
-      <Keyed each={passed()} by={key}>{c => <><Row lead={icon(c())} title={c().name} detail={c().detail || undefined} end={<span>{sourceLabel(c(), ws.t("unsourcedCheck"))}</span>} /><CommandOutput c={c()} /></>}</Keyed>
-    </section></Show>
+    <Show when={passed().length > 0}><Show when={props.foldPassed} fallback={<section class="rv-checks" aria-label="Passed">
+      <SectionHead title="Passed" count={passed().length} />{passedRows()}
+    </section>}><details class="rv-checks rv-advisory"><summary class="rv-adv-h">
+      <SectionHead lead={<I n="chevron-right" s={12} class="faint rv-adv-chev" />} title="Passed checks" count={passed().length} />
+    </summary>{passedRows()}</details></Show></Show>
   </>;
 }
+/** Only consume the contiguous block emitted by the runtime. Other warnings keep their severity. */
+function verificationNotes(result: Result) {
+  const warnings = result.warnings ?? [];
+  const heading = /^The runtime's own verification of this version passed\. (\d+) self-reported checks? it does not cover (?:is|are) shown for information and (?:does|do) not block acceptance:$/;
+  const start = warnings.findIndex(w => heading.test(w));
+  const count = start < 0 ? 0 : Number(warnings[start].match(heading)![1]);
+  const remaining = result.openChecks ?? [];
+  const attached = new Map<number, string[]>();
+  const extra: string[] = [];
+  let end = start + 1;
+  for (; end <= start + Math.min(count, 10); end++) {
+    const claim = /^(Reviewer|Worker) check “(.+)”: (.+)\.$/s.exec(warnings[end] ?? "");
+    if (!claim) break;
+    const matches = remaining.map((row, i) => row.name === claim[2] ? i : -1).filter(i => i >= 0);
+    if (matches.length !== 1) { extra.push(warnings[end]); continue; }
+    const i = matches[0];
+    const reason = claim[3] + ".";
+    const detail = remaining[i].detail?.trim().replace(/\.$/, "");
+    const note = detail === claim[3] ? claim[1] + " check." : claim[1] + " check: " + reason;
+    attached.set(i, [...(attached.get(i) ?? []), note]);
+  }
+  if (count > 10 && end === start + 11 && warnings[end] === `And ${count - 10} more self-reported check${count === 11 ? "" : "s"}.`) extra.push(warnings[end++]);
+  return { start, end, extra, attached, count };
+}
+
+/** Disclosed limitations remain visible after result acceptance. */
+export function ResultScope(props: { result: Result; machineId: string }) {
+  const notes = createMemo(() => verificationNotes(props.result));
+  const criteria = () => props.result.criteria ?? [];
+  const open = () => criteria().filter(item => item.status === "open");
+  const closed = () => criteria().filter(item => item.status !== "open");
+  const label = { reported_done: "Reported done", open: "Still open or unassessed", owner_closed: "Closed as is by owner, unfinished" } as const;
+  const rows = (items: ReturnType<typeof criteria>) => <For each={items}>{criterion =>
+    <Row title={<ReportText text={criterion.statement} />} detail={criterion.evidence ? <ReportText text={criterion.evidence} /> : undefined} end={<span>{label[criterion.status]}</span>} />
+  }</For>;
+  return <>
+    <Show when={props.result.confirmedHandoffs?.length}><section class="rv-checks" aria-label="Checks handed to another task"><SectionHead title="Checks handed to another task" count={props.result.confirmedHandoffs!.length} />
+      <For each={props.result.confirmedHandoffs}>{handoff => <Row title={handoff.argv.join(" ")} detail="The check failed and was handed to another task. Its outcome is not established here." end={<Show when={handoff.recipientTaskId} fallback={<span>Task {handoff.recipientRuntimeTaskId}</span>}>{id => <A class="lnk" to={{ name: "task", machine: props.machineId, task: id() }}>Open receiving task</A>}</Show>} />}</For>
+    </section></Show>
+    <Show when={props.result.criteriaPartial}><div class="rcard-note cap muted">Some historical criteria could not be included in this view.</div></Show>
+    <Show when={open().length}><section class="rv-checks" aria-label="Open criteria"><SectionHead title="Open criteria" count={open().length} />
+      {rows(open())}
+    </section></Show>
+    <Show when={props.result.openChecks?.length || notes().count}><section class="rv-checks" aria-label="Remaining checks and limitations"><SectionHead title="Remaining checks and limitations" count={props.result.openChecks?.length} />
+      <Show when={notes().count}><p class="rv-verification-note">Runtime verification passed for this version. {notes().count === 1 ? "One self-reported check falls" : notes().count + " self-reported checks fall"} outside its coverage and {notes().count === 1 ? "does" : "do"} not block acceptance.</p></Show>
+      <For each={props.result.openChecks}>{(check, i) => <Row title={<ReportText text={check.name} />} detail={<><Show when={check.detail}>{d => <ReportText text={d()} />}</Show><For each={notes().attached.get(i())}>{note => <div><ReportText text={note} /></div>}</For></>} />}</For>
+      <For each={notes().extra}>{note => <p class="rv-verification-note"><ReportText text={note} /></p>}</For>
+    </section></Show>
+    <Show when={closed().length}><details class="rv-checks rv-advisory"><summary class="rv-adv-h">
+      <SectionHead lead={<I n="chevron-right" s={12} class="faint rv-adv-chev" />} title="Reported and closed criteria" count={closed().length} />
+    </summary>{rows(closed())}</details></Show>
+  </>;
+}
+
 /** The checks a result card lists: what is not proven, before it offers Accept. */
-export function OpenChecks(props: { checks: Check[]; taskId?: string }) {
-  return <CheckRows checks={props.checks} taskId={props.taskId} />;
+export function OpenChecks(props: { checks: Check[]; taskId?: string; readOnly?: boolean }) {
+  return <CheckRows checks={props.checks} taskId={props.taskId} readOnly={props.readOnly} all foldPassed />;
 }
 
 /** Whether the strip that says why Accept is off is on screen, so Accept can point at it. */
@@ -124,13 +178,13 @@ function AcceptBlockerBody(props: { m: SessionModel; id?: string }) {
   const holdReason = () => automaticAcceptanceHold(props.m.view) ? humanStatus(props.m.view.sprint?.automaticQueue?.reason) || null : null;
   const reason = () => holdReason() ?? (acceptStripShown(props.m) ? acceptBlocked(t()) : null);
   const checks = () => t().result?.checks ?? [];
-  const rerunnable = () => checks().filter(c => c.kind !== "manual" && c.kind !== "policy" && c.rerunnable === true && !!c.command?.length && c.outcome !== "passed" && !c.running);
+  const rerunnable = () => checks().filter(c => c.blocking !== false && c.kind !== "manual" && c.kind !== "policy" && c.rerunnable === true && !!c.command?.length && c.outcome !== "passed" && !c.running);
   const canRerun = () => !stale(t()) && t().reviewActions?.pending !== true && !t().integration && t().conflict === "none" && rerunnable().length > 0;
   const rerun = async () => {
     const r = t().result!;
     for (const c of rerunnable()) { const sent = await ws.run({ type: "rerun_check", taskId: t().id, digest: r.digest, checkIndex: r.checks.indexOf(c) }); if (!sent.ok) return; }
   };
-  const repairableChecks = () => checks().filter(c => c.kind !== "manual" && c.kind !== "policy" && c.outcome !== "passed");
+  const repairableChecks = () => checks().filter(c => c.blocking !== false && c.kind !== "manual" && c.kind !== "policy" && c.outcome !== "passed");
   const canRepair = () => (holdReason() || t().reviewActions?.pending !== true) && t().conflict === "none" && !t().integration &&
     (automaticAcceptanceHold(props.m.view) ||
     t().reviewActions?.unblockAction !== "refresh" && (stale(t()) || !checks().length || repairableChecks().length > 0 ||
@@ -191,18 +245,22 @@ export function ReviewBar(props: { m: SessionModel }) {
   const allPassed = () => r().checks.length > 0 && r().checks.every(c => c.outcome === "passed");
   const ready = (): Route => ({ name: "task", machine: props.m.view.machine.id, task: t().id, tab: "changes" });
   const reviewing = () => changesOffered(t());
+  const contained = () => props.m.view.project.hasGit !== false && t().integrationFacts?.alreadyInTarget === true;
   // The same step the header names: a project-folder task (or one without Git) is finished in place, never merged.
   const step = () => readyStep(t(), props.m.view.target, props.m.view.project.hasGit);
-  const hint = () => props.m.view.automaticFact?.text ?? (t().status === "ready_to_merge" ? `${t().acceptance ? `${t().acceptance!.automatic ? "Automatically accepted" : "You accepted"}${acceptedVersionSuffix(t().acceptance)}.` : "Checks passed."} ${step() === "Ready to finish" ? "The task waits for your confirmation." : "The task waits in Ready to merge."}`
+  const hint = () => contained() ? `Already in ${t().integrationFacts!.targetBranch}.` : props.m.view.automaticFact?.text ?? (t().status === "ready_to_merge" ? `${t().acceptance ? `${t().acceptance!.automatic ? "Automatically accepted" : "You accepted"}${acceptedVersionSuffix(t().acceptance)}.` : "Checks passed."} ${step() === "Ready to finish" ? "The task waits for your confirmation." : "The task waits in Ready to merge."}`
      : t().status === "closed_unverified" ? "This task was closed without verification." : t().status === "done" ? "This task is closed." : `Accept moves the task to ${step()}. Request changes reopens it.`);
   const describedBy = () => acceptStripShown(props.m) ? why : undefined;
   return <section class="rv-bar" aria-label="Review this result">
     <ActionBar start={<><I n={t().status === "done" ? "check-circle" : "eye"} s={14} class="faint" /><span class="w500">Result v{r().version}</span>
       <span class={`st ${failed() ? "st-bad" : allPassed() ? "st-ok" : "st-idle"}`}><I n={failed() ? "x-circle" : allPassed() ? "check-circle" : "circle"} s={12} />{checksLine(r().checks)}</span></>} hint={hint()}>
-      <Show when={reviewActionsShown(props.m) && reviewing() && !stale(t()) && t().reviewActions?.pending !== true}><button class="btn btn-line" {...ws.needs("request_changes")} onClick={() => ws.open({ kind: "changes", taskId: t().id })}>Request changes…</button></Show>
-      <Show when={reviewActionsShown(props.m) && !stale(t())}><Show when={t().status === "ready_to_merge"} fallback={<Show when={acceptOffered(t())}><AcceptButton m={props.m} describedBy={describedBy()} /></Show>}><Show when={!t().acceptance}><AcceptButton m={props.m} line describedBy={describedBy()} /></Show><A class="btn btn-primary" to={ready()}>{sameBranch(t(), props.m.view.target) ? "Finish task" : "Open Ready to merge"}</A></Show></Show>
+      <Show when={contained() && t().status === "ready_to_merge"}><A class="btn btn-primary" to={ready()}>Review closure</A></Show>
+      <Show when={!contained() && reviewActionsShown(props.m) && !stale(t())}>
+        <Show when={reviewing() && t().reviewActions?.pending !== true}><button class="btn btn-line" {...ws.needs("request_changes")} onClick={() => ws.open({ kind: "changes", taskId: t().id })}>Request changes…</button></Show>
+        <Show when={t().status === "ready_to_merge"} fallback={<Show when={acceptOffered(t())}><AcceptButton m={props.m} describedBy={describedBy()} /></Show>}><Show when={!t().acceptance}><AcceptButton m={props.m} line describedBy={describedBy()} /></Show><Show when={props.m.view.project.hasGit !== false} fallback={<button class="btn btn-primary" {...ws.needs("close_task")} aria-disabled={closeBlocked(props.m) ? "true" : undefined} data-why={closeBlocked(props.m) ?? undefined} onClick={() => { if (!closeBlocked(props.m)) ws.closeTask(t().id); }}>Close task…</button>}><A class="btn btn-primary" to={ready()}>{sameBranch(t(), props.m.view.target) ? "Finish task" : "Open Ready to merge"}</A></Show></Show>
+      </Show>
     </ActionBar>
-    <AcceptBlocker m={props.m} id={why} />
+    <Show when={!contained()}><AcceptBlocker m={props.m} id={why} /></Show>
   </section>;
 }
 
@@ -215,19 +273,17 @@ export function AcceptButton(props: { m: SessionModel; small?: boolean; line?: b
 
 /** What the result says: the summary, cut to a few lines until asked for the whole, and where its changes are without Git. */
 function ResultSummary(props: { m: SessionModel }) {
-  const ws = useWs();
   const r = () => props.m.view.task.result!;
   const [more, setMore] = createSignal(false);
   const id = createUniqueId();
   return <div class="rv-top-in">
     <div id={id} class={`rv-sum${more() ? " open" : ""}`}><ResultText text={r().summary} /></div>
     <Show when={r().summary.length > 280}><button class="lnk rv-more" aria-controls={id} aria-expanded={more()} onClick={() => setMore(!more())}>{more() ? "Show less" : "Show the whole result"}</button></Show>
-    <Show when={props.m.view.project.hasGit === false}><div class="rv-note"><I n="folder" s={14} class="faint" /><span><strong>No diff without Git.</strong> {ws.t("changesWithoutGit")}</span></div></Show>
   </div>;
 }
 
 /** The result in the conversation. It says what is not proven before it offers Accept. */
-export function ResultCard(props: { m: SessionModel; requestChanges?: () => void; askAboutResult?: () => void }) {
+export function ResultCard(props: { m: SessionModel; reviewInDock?: boolean; actionsMount?: HTMLElement; requestChanges?: () => void; askAboutResult?: () => void }) {
   const ws = useWs();
   const why = createUniqueId();
   const t = () => props.m.view.task;
@@ -236,6 +292,7 @@ export function ResultCard(props: { m: SessionModel; requestChanges?: () => void
   const changes = (): Route => ({ name: "task", machine: props.m.view.machine.id, task: t().id, tab: "changes", sub: "diff" });
   const ready = (): Route => ({ name: "task", machine: props.m.view.machine.id, task: t().id, tab: "changes" });
   const describedBy = () => acceptStripShown(props.m) ? why : undefined;
+  const reviewHere = () => !props.reviewInDock && (props.m.view.project.hasGit === false || !t().integrationFacts?.alreadyInTarget);
   // Cleanup removes the source of the live digest. The recorded merge still identifies its accepted result.
   const mergedAndRemoved = () => {
     const task = t(), result = r();
@@ -246,27 +303,37 @@ export function ResultCard(props: { m: SessionModel; requestChanges?: () => void
       && (result.sourceVersion !== undefined ? task.acceptance.version === result.sourceVersion
         : ws.store.mode === "demo" && task.acceptance.version === result.version);
   };
-  const noteStart = () => t().acceptance?.automatic ? (r().warnings ?? []).findIndex(w => w.startsWith("The runtime's own verification of this version passed.") && w.includes("shown for information")) : -1;
+  const warnings = () => r().warnings ?? [];
+  const verification = createMemo(() => verificationNotes(r()));
+  const informational = (warning: string) => warning === "The reviewer runs on the same model as the work it reviews.";
+  const notes = () => warnings().filter(informational);
+  const actions = () => <ActionBar place="card" class="rv-card-f" label="Result actions" start={<><A class="btn btn-primary rv-review-link" to={changes()}>{props.m.view.project.hasGit === false ? "Review result" : "Review changes"}</A><Show when={props.askAboutResult && !stale(t())}><button type="button" class="lnk" onClick={props.askAboutResult}>{ws.t("askAboutResult")}…</button></Show></>}>
+      <Show when={reviewHere() && reviewActionsShown(props.m) && !stale(t())}>
+        <Show when={changesOffered(t()) && t().reviewActions?.pending !== true}><button class="btn btn-sm" {...ws.needs("request_changes")} onClick={() => props.requestChanges ? props.requestChanges() : ws.open({ kind: "changes", taskId: t().id })}>{ws.t("resultRequestChanges")}…</button></Show>
+        <Show when={!automaticAcceptanceHold(props.m.view)}><Show when={t().status === "ready_to_merge"} fallback={<Show when={acceptOffered(t())}><AcceptButton m={props.m} small describedBy={describedBy()} /></Show>}><Show when={!t().acceptance}><AcceptButton m={props.m} small line describedBy={describedBy()} /></Show><A class="btn btn-primary btn-sm" to={ready()}>{props.m.view.project.hasGit === false || sameBranch(t(), props.m.view.target) ? "Finish task" : "Open Ready to merge"}</A></Show></Show>
+      </Show>
+    </ActionBar>;
   return <div class="rcard">
-    <div class="rcard-h"><I n={t().status === "done" ? "check-circle" : "eye"} s={14} class="faint" />Result v{r().version}<span class="r">{r().at != null ? `${clock(r().at!)}, ` : ""}{t().acceptance ? `accepted ${t().acceptance!.automatic ? "automatically" : "by you"}${t().acceptance!.at != null ? ` ${clock(t().acceptance!.at!)}` : ""}` : ws.store.mode === "real" ? "Runtime result" : "reviewed and checked"}</span><Show when={r().summary}><CopySource text={r().summary} label="Copy the result as Markdown" /></Show></div>
+    <div class="rcard-h"><span class="rv-result-meta">{r().at != null ? `${clock(r().at!)}, ` : ""}{t().acceptance ? `accepted ${t().acceptance!.automatic ? "automatically" : "by you"}${t().acceptance!.at != null ? ` ${clock(t().acceptance!.at!)}` : ""}` : ws.store.mode === "real" ? "Runtime result" : "reviewed and checked"}</span><Show when={props.m.view.project.hasGit !== false && c()}>{x => <span class="cap muted tnum">{x().files} files, <Counts add={x().add} del={x().del} /></span>}</Show><Show when={r().summary}><CopySource text={r().summary} label="Copy the result as Markdown" /></Show></div>
+    <h2 class="rcard-title">Result v{r().version}</h2>
+    <Show when={props.m.view.sprint?.queueState === "paused" && props.m.view.sprint?.automaticQueue?.taskId === t().id}><div class="rcard-note cap st-warn">The task result is available. The sprint queue is paused; its decision is shown below.</div></Show>
     <div class="rcard-b"><ResultText text={r().summary} /></div>
-    <Show when={r().checks.length} fallback={<div class="rcard-note cap muted">No checks reported</div>}><Outcomes checks={r().checks} automaticAccepted={t().acceptance?.automatic === true || (t().status === "ready_to_merge" && r().automaticReady === true) || /accepted/i.test(props.m.view.automaticFact?.text ?? "")} /></Show>
-    <For each={noteStart() < 0 ? r().warnings : r().warnings?.slice(0, noteStart())}>{warning => <div class="rcard-note cap st-warn">{humanStatus(warning)}</div>}</For>
-    <Show when={noteStart() >= 0}><details class="rcard-note cap"><summary>Verification notes</summary><For each={r().warnings?.slice(noteStart())}>{warning => <p>{humanStatus(warning)}</p>}</For></details></Show>
-    <OpenChecks checks={r().checks} taskId={t().id} />
+    <For each={warnings().filter((warning, index) => !informational(warning) && !(index >= verification().start && index < verification().end))}>{warning => <div class="rcard-note cap st-warn"><ReportText text={humanStatus(warning)} /></div>}</For>
+    <Show when={notes().length}><details class="rcard-note cap"><summary>Verification notes</summary><For each={notes()}>{warning => <p><ReportText text={humanStatus(warning)} /></p>}</For></details></Show>
+    <ResultScope result={r()} machineId={props.m.view.machine.id} />
+    <OpenChecks checks={r().checks} taskId={t().id} readOnly={!reviewHere()} />
     <Show when={stale(t()) && !mergedAndRemoved()}><Row class="rv-stale" lead={<I n="alert" s={14} class="st-warn" />} title="Stale result" detail="The worktree has changed since this result was checked." end={<span>Recorded by runtime</span>} /></Show>
-    <Show when={props.m.view.project.hasGit === false}><div class="rcard-note cap muted">{ws.t("changesWithoutGit")}</div></Show>
-    <Show when={!automaticAcceptanceHold(props.m.view)}><AcceptBlocker m={props.m} id={why} /></Show>
-    <ActionBar place="card" class="rv-card-f" label="Result actions" start={<><A class="lnk" to={changes()}>Review changes</A><Show when={props.askAboutResult && !stale(t())}><button type="button" class="lnk" onClick={props.askAboutResult}>{ws.t("askAboutResult")}…</button></Show><Show when={c()}>{x => <span class="cap muted tnum">{x().files} files, <Counts add={x().add} del={x().del} /></span>}</Show></>}>
-      <Show when={reviewActionsShown(props.m) && changesOffered(t()) && !stale(t()) && t().reviewActions?.pending !== true}><button class="btn btn-sm" {...ws.needs("request_changes")} onClick={() => props.requestChanges ? props.requestChanges() : ws.open({ kind: "changes", taskId: t().id })}>{ws.t("resultRequestChanges")}…</button></Show>
-      <Show when={reviewActionsShown(props.m) && !stale(t()) && !automaticAcceptanceHold(props.m.view)}><Show when={t().status === "ready_to_merge"} fallback={<Show when={acceptOffered(t())}><AcceptButton m={props.m} small describedBy={describedBy()} /></Show>}><Show when={!t().acceptance}><AcceptButton m={props.m} small line describedBy={describedBy()} /></Show><A class="btn btn-primary btn-sm" to={ready()}>{sameBranch(t(), props.m.view.target) ? "Finish task" : "Open Ready to merge"}</A></Show></Show>
-    </ActionBar>
+    <Show when={reviewHere() && !automaticAcceptanceHold(props.m.view)}><AcceptBlocker m={props.m} id={why} /></Show>
+    <Show when={props.actionsMount} fallback={actions()}>{mount => <Portal mount={mount()}>{actions()}</Portal>}</Show>
   </div>;
 }
 
 /** A file's head in the diff. Stage and Revert act on uncommitted changes, so a file committed in the result offers neither. */
 function FileHead(props: { file: FileDiff; working: GitFile | null; onOpen: () => void; onStage: () => void; onRevert: () => void }) {
-  return <div class="fhead"><I n="file" s={14} class="faint" /><Whole class="mono fhead-path" text={props.file.path} /><Counts add={props.file.add} del={props.file.del} />
+  const nameAt = () => props.file.path.lastIndexOf("/") + 1;
+  return <div class="fhead"><I n="file" s={14} class="faint" /><span class="mono fhead-path">
+    <span class="fhead-dir" ref={revealWhenCut} data-whole={props.file.path}>{props.file.path.slice(0, nameAt())}</span><span class="fhead-name">{props.file.path.slice(nameAt())}</span>
+  </span><Counts add={props.file.add} del={props.file.del} />
     <span class="r">
       <Show when={props.working} fallback={<span class="cap faint">Committed in this result</span>}>{w => <>
         <button class="btn btn-sm" onClick={() => props.onStage()}>{w().stage === "staged" ? "Unstage" : "Stage"}</button>
@@ -280,8 +347,8 @@ function FileHead(props: { file: FileDiff; working: GitFile | null; onOpen: () =
 function Evidence(props: { m: SessionModel; onAsk: (c: Check) => void }) {
   const t = () => props.m.view.task;
   const checks = () => t().result?.checks ?? [];
-  const counts = () => checkCounts(visibleChecks(checks(), t().acceptance?.automatic === true || (t().status === "ready_to_merge" && t().result?.automaticReady === true) || /accepted/i.test(props.m.view.automaticFact?.text ?? "")));
-  const canAsk = () => reviewActionsShown(props.m) && t().reviewActions?.pending !== true && (t().status === "review" || (t().status === "ready_to_merge" && !t().integration));
+  const counts = () => checkCounts(visibleChecks(checks(), t().acceptance?.automatic === true || (t().status === "ready_to_merge" && t().result?.automaticReady === true)));
+  const canAsk = () => !t().integrationFacts?.alreadyInTarget && reviewActionsShown(props.m) && t().reviewActions?.pending !== true && (t().status === "review" || (t().status === "ready_to_merge" && !t().integration));
   const settled = () => checks().every(c => c.kind !== "manual" && c.outcome === "passed");
   return <details class="evid" open={!settled()}>
     <summary class="evid-h"><I n="chevron-right" s={12} class="faint" /><span class="w500">Evidence</span><span class="grow"></span>
@@ -364,12 +431,12 @@ export function ChangesPanel(props: { m: SessionModel; route: TaskRoute; viewSta
       <button aria-current={layout() === "unified" ? "true" : "false"} onClick={() => setLayout("unified")}>Unified</button>
       <button aria-current={layout() === "split" ? "true" : "false"} onClick={() => setLayout("split")}>Split</button>
     </div>
-    <label class="sw-l"><span class="sw"><input type="checkbox" aria-label="Hide whitespace changes" checked={hideSpace()} onChange={e => setHideSpace(e.currentTarget.checked)} /><i></i></span><span class="l-tight-hide">Hide whitespace</span></label>
+    <label class="sw-l"><span class="sw"><input type="checkbox" aria-label="Hide whitespace changes" checked={hideSpace()} onChange={e => setHideSpace(e.currentTarget.checked)} /><i></i></span><span>Hide whitespace</span></label>
   </>} end={<>
     <span class="tnum">{files().length} file{files().length === 1 ? "" : "s"}, <Counts add={totals().add} del={totals().del} /></span>
     <Show when={review()?.sha}><span class="faint l-compact-hide">Pinned result version</span></Show>
   </>} />;
-  return <section class="task-panel rv-panel" aria-label="Changes" onKeyDown={e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } }}>
+  return <section class="task-panel rv-panel" aria-label={noGit() ? "Result" : "Changes"} onKeyDown={e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } }}>
     <Page class={bounded() ? "l-work" : undefined} scroll={bounded() ? "none" : "vertical"} bodyRef={rememberPageScroll}
       head={<Show when={t().result} fallback={<Show when={automaticAcceptanceHold(props.m.view)}><AcceptBlocker m={props.m} /></Show>}><ReviewBar m={props.m} /></Show>}
       foot={<Show when={!noGit()}><ActionBar class="rv-foot" label="Review comments" start={<>
@@ -388,9 +455,9 @@ export function ChangesPanel(props: { m: SessionModel; route: TaskRoute; viewSta
         <Region class="rv-top">{top()}</Region>
         {tools()}
         <div class="chg-body">
-          <div class="flist" ref={rememberScroll("list")}><Keyed each={files()} by={f => f.path}>{f => <button class="fitem" aria-current={current() === f().path ? "true" : undefined} onClick={() => pick(f().path)}><GitLetter status={f().status} /><span class="trunc">{f().path}</span><span class="r"><Counts add={f().add} del={f().del} /></span></button>}</Keyed></div>
+          <div class="flist" role="region" aria-label="Changed files" tabIndex={0} ref={rememberScroll("list")}><Keyed each={files()} by={f => f.path}>{f => <FileContext path={f().path} source={() => ({ projectId: t().projectId, taskId: t().id, checkoutId: checkout()?.id })}><button class="fitem" aria-current={current() === f().path ? "true" : undefined} onClick={() => pick(f().path)}><GitLetter status={f().status} /><span class="trunc">{f().path}</span><span class="r"><Counts add={f().add} del={f().del} /></span></button></FileContext>}</Keyed></div>
           {/* Keyed by path: a background read that changes one file's diff redraws only that diff, and a comment being written stays. */}
-          <div class="dview" ref={rememberScroll("diff")}><Keyed each={files()} by={f => f.path}>{f => <div id={`diff-${f().path}`}>
+          <div class="dview" role="region" aria-label="File differences" tabIndex={0} ref={rememberScroll("diff")}><Keyed each={files()} by={f => f.path}>{f => <div id={`diff-${f().path}`}>
             <FileHead file={f()} working={working(f().path)} onOpen={() => go(f())} onStage={() => { const c = checkout(), w = working(f().path); if (c && w) ws.run({ type: "git_stage", checkoutId: c.id, path: f().path, staged: w.stage !== "staged" }); }} onRevert={() => { const c = checkout(); if (c) ws.open({ kind: "revert", checkoutId: c.id, path: f().path }); }} />
             <Diff file={f()} layout={layout()} hideSpace={hideSpace()} actions={hunkActions(f().path)} taskId={t().id} comments={review()?.comments.filter(c => c.path === f().path)} />
           </div>}</Keyed></div>

@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, Match, Show, Switch, type JSX } from "solid-js";
+import { createMemo, createSignal, createUniqueId, For, Match, Show, Switch, type JSX } from "solid-js";
 import { TIER_LABELS, TIERS, type Problem, type Tier } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { onScreen } from "./freshness";
@@ -54,6 +54,18 @@ export function Sw(props: { label: string; checked: boolean; onChange: (on: bool
   return <><span class="sw">
     <input type="checkbox" aria-label={props.label} checked={checked()} disabled={!!props.disabled} onChange={e => { const on = e.currentTarget.checked; e.currentTarget.checked = checked(); props.onChange(on); }} /><i></i>
   </span><Show when={props.disabled}>{why => <span class="ws-why">{why()}</span>}</Show></>;
+}
+/** The same presentation choice is available before and after the phone connects to a machine. */
+export function StreamingTextSetting(props: { checked: boolean; onChange: (value: boolean) => void; phone?: boolean }) {
+  const title = createUniqueId(), detail = createUniqueId();
+  return <label class={props.phone ? "ph-row" : "srow"}>
+    <span class={props.phone ? "ph-row-t" : undefined}>
+      <span class={props.phone ? undefined : "t"} id={title}>Stream replies</span>
+      <span class={props.phone ? "cap muted" : "d"} id={detail}>Show coordinator replies as they arrive. Turn off to read the recorded text when the reply ends.</span>
+    </span>
+    <span class="sw"><input type="checkbox" aria-labelledby={title} aria-describedby={detail} checked={props.checked}
+      onChange={e => props.onChange(e.currentTarget.checked)} /><i /></span>
+  </label>;
 }
 export function Stepper(props: { label: string; value: number; suffix?: string; min: number; max: number; onChange: (n: number) => void; disabled?: string }) {
   const step = (by: number) => { const next = props.value + by; if (!props.disabled && next >= props.min && next <= props.max) props.onChange(next); };

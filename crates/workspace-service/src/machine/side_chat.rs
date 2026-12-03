@@ -22,7 +22,7 @@
 //! conversation. Side-chat runs have their own limit, separate from title and
 //! draft jobs.
 mod result_qa;
-pub(crate) use result_qa::{ResultWitness, snapshot as result_snapshot, verify_promotion};
+pub(crate) use result_qa::{snapshot as result_snapshot, verify_promotion, ResultWitness};
 
 use super::{context, git::Git, native::*, settings, short_text};
 use cortex_core::OpenMode;
@@ -61,10 +61,11 @@ pub(super) const MAX_CONTEXT: usize = 40_000;
 
 /// Whether `p` is one of this module's `product.task` actions.
 pub(super) fn handles(p: &Value) -> bool {
-    result_qa::handles(p) || matches!(
-        p["action"].as_str(),
-        Some("side_question" | "side_chat_poll" | "side_chat_history" | "side_chat_clear")
-    )
+    result_qa::handles(p)
+        || matches!(
+            p["action"].as_str(),
+            Some("side_question" | "side_chat_poll" | "side_chat_history" | "side_chat_clear")
+        )
 }
 
 // ---------------------------------------------------------------- history
@@ -99,9 +100,14 @@ fn settled(mut entries: Vec<Value>) -> Vec<Value> {
 pub(super) fn history(state: &Path, project: &str, task: &str) -> Result<Vec<Value>> {
     let saved = settings::read_json(&history_path(state, project, task)?, json!({}))?;
     if !saved.is_object() || (saved.get("task").is_some() && saved["task"] != task) {
-        return Err(refuse("state_unreadable", "The side chat could not be read."));
+        return Err(refuse(
+            "state_unreadable",
+            "The side chat could not be read.",
+        ));
     }
-    Ok(settled(saved["entries"].as_array().cloned().unwrap_or_default()))
+    Ok(settled(
+        saved["entries"].as_array().cloned().unwrap_or_default(),
+    ))
 }
 fn change(
     state: &Path,
@@ -138,8 +144,7 @@ pub(super) struct Chosen {
     pub route: Value,
     /// Instructions, prompt, the checkout and the budget in; the answer or the reason there is none out.
     pub run: Box<
-        dyn FnOnce(&str, &str, &Path, Duration) -> std::result::Result<String, &'static str>
-            + Send,
+        dyn FnOnce(&str, &str, &Path, Duration) -> std::result::Result<String, &'static str> + Send,
     >,
 }
 
@@ -154,7 +159,9 @@ fn choose(
     #[cfg(test)]
     if let Some(chosen) = tests::injected(root, settings) {
         return chosen.map(|mut chosen| {
-            if result_only { chosen.route["fileAccess"] = json!("context_only"); }
+            if result_only {
+                chosen.route["fileAccess"] = json!("context_only");
+            }
             chosen
         });
     }
@@ -162,7 +169,9 @@ fn choose(
     let directory = context::directory(root).map_err(|_| "no_project_store")?;
     let resolver = crate::native_routes::RouteResolver::load(root, &directory, environment)
         .map_err(|_| "no_routing")?;
-    let selected = resolver.task_coordinator(settings).map_err(|_| "no_route")?;
+    let selected = resolver
+        .task_coordinator(settings)
+        .map_err(|_| "no_route")?;
     let launch = selected
         .session_launch(root)
         .map_err(|_| "engine_unavailable")?;
@@ -179,7 +188,12 @@ fn choose(
                 .map_err(|_| "engine_unavailable")?;
             if result_only {
                 return runtime.block_on(crate::short_text_engine::side_result_answer(
-                    launch, &model, &parameters, system, prompt, budget,
+                    launch,
+                    &model,
+                    &parameters,
+                    system,
+                    prompt,
+                    budget,
                 ));
             }
             runtime.block_on(crate::short_text_engine::side_answer(
@@ -299,14 +313,22 @@ fn current_facts(
     )?;
     let past: Vec<String> = stmt
         .query_map([runtime], |r| {
-            let payload: Value = serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or(Value::Null);
+            let payload: Value =
+                serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or(Value::Null);
             let resolved: bool = r.get(3)?;
             Ok(format!(
                 "- {} {}: {} [{}]",
                 r.get::<_, String>(1)?,
                 payload["class"].as_str().unwrap_or("failure"),
-                payload["detail"].as_str().or(payload["stop"].as_str()).unwrap_or("unspecified"),
-                if resolved { "RESOLVED: the task continued afterwards" } else { "no later progress recorded" }
+                payload["detail"]
+                    .as_str()
+                    .or(payload["stop"].as_str())
+                    .unwrap_or("unspecified"),
+                if resolved {
+                    "RESOLVED: the task continued afterwards"
+                } else {
+                    "no later progress recorded"
+                }
             ))
         })?
         .collect::<std::result::Result<_, _>>()?;
@@ -339,7 +361,11 @@ fn runtime_context(root: &Path, project: &str, task: &str, out: &mut String) -> 
         })
         .map_err(context::core)?;
     let Some((runtime, session)) = execution else {
-        section(out, "task_state", "Not started: the task has no runtime run yet.");
+        section(
+            out,
+            "task_state",
+            "Not started: the task has no runtime run yet.",
+        );
         return Ok(());
     };
     let (mut facts, capsule, messages) = store
@@ -388,7 +414,9 @@ fn runtime_context(root: &Path, project: &str, task: &str, out: &mut String) -> 
         })
         .map_err(context::core)?;
     if capsule["open"] == true || capsule.as_object().is_some_and(|m| m.len() > 1) {
-        facts.push_str(&format!("Open obstacles and recent classifications: {capsule}\n"));
+        facts.push_str(&format!(
+            "Open obstacles and recent classifications: {capsule}\n"
+        ));
     }
     section(out, "task_state", &cut(&facts, MAX_FACTS));
     let publisher = Publisher::new(&store);
@@ -406,20 +434,38 @@ fn runtime_context(root: &Path, project: &str, task: &str, out: &mut String) -> 
             if let Ok(page) =
                 publisher.immutable_report_page(&runtime, &newest.report_id, None, MAX_REPORT_BODY)
             {
-                reports.push_str(&format!("\nNewest report, {}:\n{}", newest.title, page.markdown));
+                reports.push_str(&format!(
+                    "\nNewest report, {}:\n{}",
+                    newest.title, page.markdown
+                ));
                 if page.next_cursor.is_some() {
                     reports.push_str("\n[the rest of this report is not included]\n");
                 }
             }
         }
-        section(out, "reports", &cut(&reports, MAX_REPORTS * 800 + MAX_REPORT_BODY + 200));
+        section(
+            out,
+            "reports",
+            &cut(&reports, MAX_REPORTS * 800 + MAX_REPORT_BODY + 200),
+        );
     }
     let mut conversation = String::new();
     for (kind, text) in messages.iter().rev() {
-        let who = if kind == "user_message" { "Owner" } else { "Coordinator" };
-        conversation.push_str(&format!("{who}: {}\n\n", short_text::limited(text, MAX_MESSAGE)));
+        let who = if kind == "user_message" {
+            "Owner"
+        } else {
+            "Coordinator"
+        };
+        conversation.push_str(&format!(
+            "{who}: {}\n\n",
+            short_text::limited(text, MAX_MESSAGE)
+        ));
     }
-    section(out, "recent_conversation", &cut(&conversation, MAX_CONVERSATION));
+    section(
+        out,
+        "recent_conversation",
+        &cut(&conversation, MAX_CONVERSATION),
+    );
     Ok(())
 }
 
@@ -444,7 +490,10 @@ pub(super) async fn assemble(
     if !title.is_empty() {
         head.push_str(&format!("Title: {}\n", short_text::visible(title)));
     }
-    head.push_str(&format!("Description:\n{}\n", short_text::limited(&description, MAX_DESCRIPTION)));
+    head.push_str(&format!(
+        "Description:\n{}\n",
+        short_text::limited(&description, MAX_DESCRIPTION)
+    ));
     section(&mut out, "task", &cut(&head, MAX_DESCRIPTION + 600));
     runtime_context(root, project, task, &mut out)?;
     let worktree = context::owned_checkout(root, project, task).ok().flatten();
@@ -463,7 +512,11 @@ pub(super) async fn assemble(
                     let files = short_text::file_lines(&changes, 60).join("\n");
                     diff.push_str(&format!(
                         "Changed files against the task's base revision:\n{}\n\nDiff excerpts:\n{}",
-                        if files.is_empty() { "(none)".to_owned() } else { files },
+                        if files.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            files
+                        },
                         changes.excerpt()
                     ));
                 }
@@ -525,14 +578,23 @@ pub(super) fn prompt(context: &str, earlier: &[Value], question: &str) -> String
 
 // ---------------------------------------------------------------- job
 
-fn finish(state: &Path, project: &str, task: &str, id: &str, outcome: std::result::Result<String, &'static str>) {
+fn finish(
+    state: &Path,
+    project: &str,
+    task: &str,
+    id: &str,
+    outcome: std::result::Result<String, &'static str>,
+) {
     let _ = change(state, project, task, |entries| {
         if let Some(entry) = entries.iter_mut().find(|e| e["id"] == id) {
             entry["finishedAt"] = json!(now_ms());
             match &outcome {
                 Ok(answer) => {
                     entry["state"] = json!("done");
-                    entry["answer"] = json!(short_text::limited(&short_text::visible(answer), MAX_ANSWER));
+                    entry["answer"] = json!(short_text::limited(
+                        &short_text::visible(answer),
+                        MAX_ANSWER
+                    ));
                 }
                 Err(reason) => {
                     entry["state"] = json!("failed");
@@ -564,16 +626,24 @@ pub(super) fn job(
         .map_err(Refused::from)
         .and_then(|rt| {
             rt.block_on(async {
-                tokio::time::timeout(CONTEXT_BUDGET, assemble(root, state, project, task, &mut git))
-                    .await
-                    .map_err(|_| refuse("context_timeout", "The task context took too long to read."))?
+                tokio::time::timeout(
+                    CONTEXT_BUDGET,
+                    assemble(root, state, project, task, &mut git),
+                )
+                .await
+                .map_err(|_| refuse("context_timeout", "The task context took too long to read."))?
             })
         });
     let earlier = history(state, project, task).unwrap_or_default();
     let earlier: Vec<Value> = earlier.into_iter().filter(|e| e["id"] != id).collect();
     let files = chosen.route["fileAccess"] == "read_tools";
     let outcome = match assembled {
-        Ok(a) => (chosen.run)(&system(files), &prompt(&a.context, &earlier, question), &a.checkout, budget),
+        Ok(a) => (chosen.run)(
+            &system(files),
+            &prompt(&a.context, &earlier, question),
+            &a.checkout,
+            budget,
+        ),
         Err(_) => Err("context_unavailable"),
     };
     let mut fields = chosen.route.clone();
@@ -594,7 +664,10 @@ fn text_param<'a>(p: &'a Value, key: &str) -> Result<Option<&'a str>> {
         Value::String(s) if !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control) => {
             Ok(Some(s))
         }
-        _ => Err(refuse("invalid_request", "Choose an offered model and effort.")),
+        _ => Err(refuse(
+            "invalid_request",
+            "Choose an offered model and effort.",
+        )),
     }
 }
 
@@ -619,20 +692,27 @@ pub(super) async fn run(
             let entry = history(state, project, &task)?
                 .into_iter()
                 .find(|e| e["id"] == id)
-                .ok_or_else(|| refuse("unknown_entry", "This side-chat answer is no longer kept."))?;
+                .ok_or_else(|| {
+                    refuse("unknown_entry", "This side-chat answer is no longer kept.")
+                })?;
             Ok(json!({"entry":entry}))
         }
         "side_chat_clear" => {
             change(state, project, &task, |entries| {
                 let live = running();
-                entries.retain(|e| e["state"] == "running" && live.contains(e["id"].as_str().unwrap_or("")));
+                entries.retain(|e| {
+                    e["state"] == "running" && live.contains(e["id"].as_str().unwrap_or(""))
+                });
             })?;
             Ok(json!({"cleared":true}))
         }
         "side_question" => {
             let question = string(p, "question")?.trim();
             if question.is_empty() || question.chars().count() > MAX_QUESTION {
-                return Err(refuse("invalid_question", format!("Write a question of at most {MAX_QUESTION} characters.")));
+                return Err(refuse(
+                    "invalid_question",
+                    format!("Write a question of at most {MAX_QUESTION} characters."),
+                ));
             }
             let question = short_text::visible(question);
             let (model, effort) = (text_param(p, "model")?, text_param(p, "effort")?);
@@ -662,13 +742,17 @@ pub(super) async fn run(
             {
                 let mut live = running();
                 if live.len() >= MAX_RUNNING {
-                    return Err(refuse("side_chat_busy", "Other side-chat answers are still being written. Try again shortly."));
+                    return Err(refuse(
+                        "side_chat_busy",
+                        "Other side-chat answers are still being written. Try again shortly.",
+                    ));
                 }
                 live.insert(id.clone());
             }
             let entry = json!({"id":id,"question":question,"at":now_ms(),"state":"running",
                 "route":chosen.route});
-            if let Err(error) = change(state, project, &task, |entries| entries.push(entry.clone())) {
+            if let Err(error) = change(state, project, &task, |entries| entries.push(entry.clone()))
+            {
                 running().remove(&id);
                 return Err(error);
             }
@@ -681,30 +765,48 @@ pub(super) async fn run(
                 id.clone(),
             );
             let git = Git::for_service(config).local_draft();
-            let spawned = std::thread::Builder::new().name("side-chat".into()).spawn(move || {
-                // The slot is given back even if the run panics.
-                struct Slot(String);
-                impl Drop for Slot {
-                    fn drop(&mut self) {
-                        running().remove(&self.0);
+            let spawned = std::thread::Builder::new()
+                .name("side-chat".into())
+                .spawn(move || {
+                    // The slot is given back even if the run panics.
+                    struct Slot(String);
+                    impl Drop for Slot {
+                        fn drop(&mut self) {
+                            running().remove(&self.0);
+                        }
                     }
-                }
-                let _slot = Slot(job_id.clone());
-                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    job(&job_root, &job_state, &job_project, &job_task, &job_id, &question, chosen, git, RUN_BUDGET)
-                }));
-                if done.is_err() {
-                    finish(&job_state, &job_project, &job_task, &job_id, Err("failed"));
-                }
-            });
+                    let _slot = Slot(job_id.clone());
+                    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        job(
+                            &job_root,
+                            &job_state,
+                            &job_project,
+                            &job_task,
+                            &job_id,
+                            &question,
+                            chosen,
+                            git,
+                            RUN_BUDGET,
+                        )
+                    }));
+                    if done.is_err() {
+                        finish(&job_state, &job_project, &job_task, &job_id, Err("failed"));
+                    }
+                });
             if spawned.is_err() {
                 running().remove(&id);
                 finish(state, project, &task, &id, Err("failed"));
-                return Err(refuse("machine_busy", "The side-chat answer could not be started."));
+                return Err(refuse(
+                    "machine_busy",
+                    "The side-chat answer could not be started.",
+                ));
             }
             Ok(json!({"entryId":id,"entry":entry}))
         }
-        _ => Err(refuse("unsupported_action", "This machine does not support that yet.")),
+        _ => Err(refuse(
+            "unsupported_action",
+            "This machine does not support that yet.",
+        )),
     }
 }
 

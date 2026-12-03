@@ -129,9 +129,8 @@ it("shows only work decisions and exact integration holds in Automatic attention
 
 it("disables the worktree choice on a non-Git project even on a supporting service", async () => {
   await mount("new?kind=task&project=p", false, true);
-  const input = document.querySelector<HTMLInputElement>('[role="radiogroup"][aria-label="Working folder"] input[type="radio"]')!;
-  expect(input.disabled).toBe(true);
-  expect(input.closest("label")?.textContent).toContain("needs a Git repository");
+  expect(document.querySelector('[aria-label="Working branch"]')).toBeNull();
+  expect(document.body.textContent).not.toContain("needs a Git repository");
 });
 
 it("offers Automatic with separate task worktrees and reserves Hybrid for the shared sprint branch", async () => {
@@ -169,8 +168,12 @@ it("keeps the sprint worktree available with Automatic and Hybrid", async () => 
 it.each([false, true])("selects Project folder when worktrees are unsupported (Git: %s)", async hasGit => {
   await mount("new?kind=sprint&project=p", hasGit, false);
   const inputs = [...document.querySelectorAll<HTMLInputElement>('[role="radiogroup"][aria-label="Working folder"] input[type="radio"]')];
-  expect(inputs[0].disabled).toBe(true);
-  expect(inputs[1].checked).toBe(true);
+  if (hasGit) {
+    expect(inputs[0].disabled).toBe(true);
+    expect(inputs[1].checked).toBe(true);
+  } else {
+    expect(inputs).toHaveLength(0);
+  }
 });
 
 it.each(["planning", "summary"] as const)("shows the saved choice on the sprint %s page and keeps legacy mode unknown", async tab => {
@@ -221,4 +224,12 @@ it("offers the one sprint branch merge once every task of a shared worktree spri
   p.emit(projection("5", state)); await settle();
   expect(merge()).toBeUndefined();
   expect(document.body.textContent).toContain("Merged into main");
+});
+
+it.each(["planning", "summary"])("omits Git controls and keeps sprint navigation in a plain folder on %s", async tab => {
+  await mount(`p/p/s/sp/${tab}`, false);
+  expect(document.querySelector('[aria-label="Sprint checkout"]')).toBeNull();
+  expect(document.querySelector('[aria-label^="Target branch"]')).toBeNull();
+  expect(document.querySelector(".summary-branch")).toBeNull();
+  expect([...document.querySelectorAll('[role="tab"]')].some(el => el.textContent === "Summary")).toBe(true);
 });

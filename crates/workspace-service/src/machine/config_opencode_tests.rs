@@ -201,4 +201,3 @@ fn discovery_reads_the_version_inside_the_sandbox_and_skips_untrusted_candidates
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o770)).unwrap();
     assert!(discover(&home, Some(&path), None).is_none());
 }
-

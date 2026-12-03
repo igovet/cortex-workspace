@@ -61,6 +61,13 @@ export function draftTask(): Task {
 export const withTask = (state: WorkspaceState, title: string): WorkspaceState => ({ ...state, projects: [{ id: "p", machineId: state.machines[0].id, name: "Project", repository: "/p", openBranch: "main", defaultBranch: "main" }], tasks: [{ ...draftTask(), title }] });
 export const projection = (version: string, state: WorkspaceState): ProjectionUpdate => ({ kind: "projection", version, scope: "workspace", state });
 export const initial = () => emptyWorkspace();
+
+/** Make an existing task the planner for a sprint, including its dedicated coordinator activity view. */
+export function addPlanningSprint(state: WorkspaceState, taskId = "t") {
+  state.sprints.push({ id: "sp", projectId: "p", title: "Sprint plan", description: "", planningTaskId: taskId,
+    runMode: "manual", targetBranch: null, planning: "planning", conversation: [], plan: null, materializedVersion: null,
+    taskIds: [], queueState: "idle", pauseReason: null });
+}
 export { applyProjection };
 
 // Existing fixtures without a shared decision revision model a pre-1.12 peer.

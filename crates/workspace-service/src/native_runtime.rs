@@ -2,14 +2,11 @@
 use crate::{
     actor, failure,
     native_sessions::{
-        LaunchTicket, NativeHost, SessionRole, SessionRoute,
-        WorkerLaunch, WorkerLaunchOrder,
+        LaunchTicket, NativeHost, SessionRole, SessionRoute, WorkerLaunch, WorkerLaunchOrder,
     },
     Service,
 };
-use cortex_core::{
-    ownership::OwnerEpoch, CoreError, CoreResult, ProjectKey,
-};
+use cortex_core::{ownership::OwnerEpoch, CoreError, CoreResult, ProjectKey};
 use futures::{stream::FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
 use std::{
@@ -17,6 +14,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 use tokio::sync::{watch, Mutex};
 
@@ -32,7 +30,10 @@ impl ArchiveHold {
         tokio::task::spawn_blocking(move || {
             let mut saved = crate::machine::settings::read_json(&self.path, Value::Null)
                 .map_err(|e| CoreError::Refused(e.code))?;
-            let project = self.path.file_stem().and_then(|stem| stem.to_str())
+            let project = self
+                .path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
                 .ok_or(CoreError::Refused("invalid_project"))?;
             crate::machine::sprint_materialize::resolve_publication(project, &mut saved)
                 .map_err(|e| CoreError::Refused(e.code))?;
@@ -245,7 +246,6 @@ pub fn worker_ending_class(cause: &str, facts: &Value) -> &'static str {
     }
 }
 
-
 mod external_probe;
 pub(crate) use external_probe::probe_external;
 
@@ -272,12 +272,23 @@ pub(crate) fn start_coordinator(
     settings: Option<&Value>,
 ) -> CoreResult<(SessionRoute, Option<Value>)> {
     let stored = match settings {
-        Some(s) => routes.task_route(root, s).and_then(|r| Ok((r, routes.coordinator_pin(root, s)?))),
-        None => routes.route(root, "orchestrator").and_then(|r| Ok((r, routes.coordinator_pin(root, &json!({}))?))),
+        Some(s) => routes
+            .task_route(root, s)
+            .and_then(|r| Ok((r, routes.coordinator_pin(root, s)?))),
+        None => routes
+            .route(root, "orchestrator")
+            .and_then(|r| Ok((r, routes.coordinator_pin(root, &json!({}))?))),
     };
     match stored {
-        Err(e) if matches!(e.code(), "native_task_route_unavailable" | "unsupported_dependent_setting") => {
-            let route = routes.fallback_coordinator(root, settings.unwrap_or(&Value::Null)).map_err(|_| e)?;
+        Err(e)
+            if matches!(
+                e.code(),
+                "native_task_route_unavailable" | "unsupported_dependent_setting"
+            ) =>
+        {
+            let route = routes
+                .fallback_coordinator(root, settings.unwrap_or(&Value::Null))
+                .map_err(|_| e)?;
             Ok((route, routes.coordinator_pin(root, &json!({}))?))
         }
         other => other,
@@ -390,7 +401,11 @@ impl Runtime {
     ) -> CoreResult<Vec<Value>> {
         let mut pause = std::time::Duration::from_millis(50);
         while !*cancelled.borrow() {
-            match self.host.refill_execution(task.into(), owner.clone(), revision).await {
+            match self
+                .host
+                .refill_execution(task.into(), owner.clone(), revision)
+                .await
+            {
                 Err(error) if error.code() == "busy" => {
                     tokio::select! {
                         _ = cancelled.changed() => break,
@@ -435,8 +450,12 @@ impl Runtime {
             return Err(CoreError::Refused("project_context_conflict"));
         }
         let host = match (shared, workspace_state) {
-            (true, None) => NativeHost::open_shared_for_recovery(key, routes.mcp_registry_for(root)?)?,
-            (false, Some(state)) => NativeHost::open_workspace(key, routes.mcp_registry_for(root)?, state)?,
+            (true, None) => {
+                NativeHost::open_shared_for_recovery(key, routes.mcp_registry_for(root)?)?
+            }
+            (false, Some(state)) => {
+                NativeHost::open_workspace(key, routes.mcp_registry_for(root)?, state)?
+            }
             (false, None) => NativeHost::open_for_recovery(key, routes.mcp_registry_for(root)?)?,
             (true, Some(_)) => return Err(CoreError::Refused("invalid_workspace_host")),
         };
@@ -536,29 +555,58 @@ impl Runtime {
             if request["payload"]["checkout"]["kind"] == "worktree" || planning_sprint.is_some() {
                 return Err(failure("project_release_requires_project_checkout"));
             }
-            crate::project_release_owner::validate_designation(&self.host.root, &project, &designation)
-                .await.map_err(err)?;
+            crate::project_release_owner::validate_designation(
+                &self.host.root,
+                &project,
+                &designation,
+            )
+            .await
+            .map_err(err)?;
         }
         let executor = &self.host.executor;
         match planning_sprint {
-            Some(sprint) => executor.publication_wait(move |store| {
-                Ok(workspace::create_sprint_planning_draft(store, &project, &actor(), &request, &sprint)?.receipt)
-            }).await,
-            None => executor.owner_publication(move |store| {
-                Ok(workspace::create_draft(store, &project, &actor(), &request)?.receipt)
-            }).await,
-        }.map_err(err)
+            Some(sprint) => {
+                executor
+                    .publication_wait(move |store| {
+                        Ok(workspace::create_sprint_planning_draft(
+                            store,
+                            &project,
+                            &actor(),
+                            &request,
+                            &sprint,
+                        )?
+                        .receipt)
+                    })
+                    .await
+            }
+            None => {
+                executor
+                    .owner_publication(move |store| {
+                        Ok(workspace::create_draft(store, &project, &actor(), &request)?.receipt)
+                    })
+                    .await
+            }
+        }
+        .map_err(err)
     }
     pub(crate) async fn sprint_queue_snapshot(
         &self,
         project: String,
         sprint: String,
     ) -> io::Result<crate::machine::sprint_live::Snapshot> {
-        let state = self.host.workspace_state.clone().ok_or_else(|| failure("project_inactive"))?;
-        self.host.executor.publication_wait(move |store| {
-            crate::machine::sprint_live::read_snapshot(store, &state, &project, &sprint)
-                .map_err(|e| CoreError::Refused(e.code))
-        }).await.map_err(err)
+        let state = self
+            .host
+            .workspace_state
+            .clone()
+            .ok_or_else(|| failure("project_inactive"))?;
+        self.host
+            .executor
+            .publication_wait(move |store| {
+                crate::machine::sprint_live::read_snapshot(store, &state, &project, &sprint)
+                    .map_err(|e| CoreError::Refused(e.code))
+            })
+            .await
+            .map_err(err)
     }
 
     /// Record why the driver stopped and let the automatic policy decide whether
@@ -578,7 +626,9 @@ impl Runtime {
             if error.code() != cortex_core::lifecycle::automatic::STORAGE_HELD_REASON {
                 break;
             }
-            eprintln!("workspace-service: runtime transition failed in the store, retrying ({error:?})");
+            eprintln!(
+                "workspace-service: runtime transition failed in the store, retrying ({error:?})"
+            );
             let mut stop = self.stop.subscribe();
             let mut cancel = cancelled.clone();
             tokio::select! {
@@ -665,7 +715,8 @@ impl Runtime {
     pub(super) async fn recheck_obstacles(&self, task: &str) -> CoreResult<()> {
         self.recheck_obstacles_at(task, unix_seconds(), |wait| async move {
             probe_external(&wait).await
-        }).await
+        })
+        .await
     }
 
     async fn recheck_obstacles_at<P, F>(&self, task: &str, now: i64, probe: P) -> CoreResult<()>
@@ -704,18 +755,36 @@ impl Runtime {
         }
         if !claimed.is_empty() {
             let t = task.to_owned();
-            let owner = self.host.executor.read(move |db| {
-                Ok(db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&t],
-                    |r| Ok(OwnerEpoch {owner:r.get(0)?,epoch:r.get(1)?}))?)
-            })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
+            let owner = self
+                .host
+                .executor
+                .read(move |db| {
+                    Ok(db.query_row(
+                        "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",
+                        [&t],
+                        |r| {
+                            Ok(OwnerEpoch {
+                                owner: r.get(0)?,
+                                epoch: r.get(1)?,
+                            })
+                        },
+                    )?)
+                })?
+                .await
+                .map_err(|_| CoreError::Refused("native_host_closed"))??;
             let checkout = self.host.execution_checkout(task, &owner).await?;
             let facts = crate::native_preflight::facts(checkout.path()).await;
             let t = task.to_owned();
             self.host
                 .executor
                 .write(move |db| {
-                    cortex_core::lifecycle::obstacles::resolve_environment_actions_tx(db, &t, &facts, Some(&claimed))
-                        .map(|_| ())
+                    cortex_core::lifecycle::obstacles::resolve_environment_actions_tx(
+                        db,
+                        &t,
+                        &facts,
+                        Some(&claimed),
+                    )
+                    .map(|_| ())
                 })?
                 .await
                 .map_err(|_| CoreError::Refused("native_host_closed"))??;
@@ -750,12 +819,15 @@ impl Runtime {
                 cortex_core::ownership::check_tx(db, &t, &o)?;
                 match automatic::initial_planning_tx(db, &t)? {
                     automatic::InitialPlanning::WaitingForOwner => Ok(None),
-                    step => Ok(Some((step, steering::deliver_tx(db, &t)?))),
+                    step => {
+                        steering::apply_pending_tx(db, &t)?;
+                        Ok(Some(step))
+                    }
                 }
             })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
-        let Some((step, messages)) = boundary else {
+        let Some(step) = boundary else {
             crate::native_pipeline::publish(&self.host.executor, task, None).await;
             return Ok(());
         };
@@ -764,22 +836,35 @@ impl Runtime {
             goal.push_str("\n\n");
             goal.push_str(CORRECT_INITIAL_PLANNING);
         }
-        if !messages.is_empty() {
-            goal.push_str("\n\n");
-            goal.push_str(&steering::guidance_prompt(&messages));
-        }
         // The initial (or next) runtime pipeline edition precedes the coordinator turn.
         crate::native_pipeline::publish(&self.host.executor, task, Some(&route)).await;
         let turn = if let Some(request) = merge_handoff.as_deref() {
             // Unlike ordinary continuation prompts, a Git handoff is not a
             // retryable input, even when a provider responds with a refusal.
             self.turn_once_scoped(
-                task, owner, SessionRole::Coordinator, route, &goal, cancelled.clone(), None, Some(request), None,
-            ).await.map(|_| ())
+                task,
+                owner,
+                SessionRole::Coordinator,
+                route,
+                &goal,
+                cancelled.clone(),
+                None,
+                Some(request),
+                None,
+            )
+            .await
+            .map(|_| ())
         } else {
-            self.turn(task, owner, SessionRole::Coordinator, route, &goal, cancelled.clone()).await
+            self.turn(
+                task,
+                owner,
+                SessionRole::Coordinator,
+                route,
+                &goal,
+                cancelled.clone(),
+            )
+            .await
         };
-        self.confirm_messages(task).await?;
         turn?;
         self.progress(task, owner, cancelled).await
     }
@@ -896,15 +981,6 @@ impl Runtime {
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))?
     }
-    /// Record the owner messages a finished coordinator turn's confirmed prompt carried.
-    async fn confirm_messages(&self, task: &str) -> CoreResult<()> {
-        let t = task.to_owned();
-        self.host
-            .executor
-            .write(move |db| cortex_core::lifecycle::steering::confirm_tx(db, &t).map(|_| ()))?
-            .await
-            .map_err(|_| CoreError::Refused("native_host_closed"))?
-    }
     /// Whether an owner message waits for the next coordinator turn.
     pub(super) async fn recover_planning(
         &self,
@@ -925,6 +1001,7 @@ impl Runtime {
     async fn recovery_failure_guidance(&self, task: &str) -> CoreResult<String> {
         let task = task.to_owned();
         self.host.executor.read(move |db| {
+            use rusqlite::OptionalExtension;
             let mut stmt = db.prepare(
                 "SELECT json_extract(result_json,'$.report_ref') FROM runtime_nodes WHERE task_id=?
                  AND status='failed' AND json_type(result_json,'$.report_ref')='text'
@@ -947,6 +1024,32 @@ impl Runtime {
                 error => Err(error),
             })?;
             let mut goal = goal;
+            let handoff: Option<(String, String, String, String)> = db.query_row(
+                "SELECT json_extract(e.payload_json,'$.node'),json_extract(e.payload_json,'$.assignment_ref'),
+                        json_extract(e.payload_json,'$.detail'),json_extract(e.payload_json,'$.needed_scope')
+                 FROM runtime_events e JOIN runtime_tasks t USING(task_id)
+                 WHERE e.task_id=?1 AND e.type='HANDOFF_COORDINATOR_FALLBACK'
+                   AND json_extract(e.payload_json,'$.reason')='repair_requires_different_write_scope'
+                   AND json_extract(e.payload_json,'$.revision')=t.revision
+                   AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='TASK_REOPENED'),0)
+                 ORDER BY e.id DESC LIMIT 1",
+                [&task], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+            ).optional()?;
+            if let Some((node, assignment, reason, paths)) = handoff {
+                goal.push_str(&format!("\nThe scoped handoff for node {node} (failed assignment {assignment}) requires a plan change. Needed write paths: {paths}. Recorded reason: {reason}. Check this against the failed report and retain completed, independent work and applicable evidence."));
+            }
+            let deferred: Option<String> = db.query_row(
+                "SELECT payload_json FROM runtime_events WHERE task_id=?1 AND type='VERIFIED_OUTCOMES_PENDING'
+                 AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
+                   AND type IN ('PLAN_ACCEPTED','PLAN_AMENDED','TASK_REOPENED')),0) ORDER BY id DESC LIMIT 1",
+                [&task], |row| row.get(0),
+            ).or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                error => Err(error),
+            })?;
+            if let Some(deferred) = deferred {
+                goal.push_str(&format!("\nThe preparation passed independent review and its local verification. These outcomes still need delivery: {deferred}. Continue only the outstanding work and retain the evidence for completed preparation. A verification pass grants no permission. Resolve any outstanding owner decision for its exact target before assigning publication, and plan a separate read-only verification of the published result. Keep every accepted outcome in the plan."));
+            }
             if let Some(outputs) = outputs {
                 goal.push_str(&format!("\nRequired sprint output evidence is unresolved for the current revision (runtime facts): {outputs}. Assign each declared output to one worker to publish and submit it in the new revision, then obtain independent review and verification. Keep the previous reports and use their findings to avoid repeating completed work."));
             }
@@ -1036,9 +1139,18 @@ impl Runtime {
                 if *self.stop.borrow() || *cancelled.borrow() {
                     return Err(CoreError::Refused("native_service_stopped"));
                 }
+                // Register before reading the graph, so a change that races the
+                // retry decision can wake the driver immediately.
+                let wake = self.wake.notified();
+                let capacity = self.host.capacity_changed.notified();
+                tokio::pin!(wake, capacity);
+                wake.as_mut().enable();
+                capacity.as_mut().enable();
                 // Messages the owner queued are taken at a boundary, before the step
                 // that could otherwise start a plan or complete past them.
                 self.take_queued(task).await?;
+                self.serve_peer_coordination(task, owner, cancelled.clone())
+                    .await;
                 let step = self
                     .host
                     .advance_step(task.into(), owner.clone(), true)
@@ -1059,7 +1171,10 @@ impl Runtime {
                     }
                     continue;
                 }
-                if step["preservedWait"] == true || step["verificationRunning"] == true {
+                if step["preservedWait"] == true
+                    || step["verificationRunning"] == true
+                    || step["peerYieldHold"] == true
+                {
                     let mut cancelled = cancelled.clone();
                     tokio::select! {
                         _ = self.wake.notified() => {},
@@ -1068,19 +1183,66 @@ impl Runtime {
                     }
                     continue;
                 }
-                if step["obstacleWait"] == true {
-                    if self.serve_owner_decision(task, owner, cancelled.clone()).await? {
+                let retry_at = step["retryNotBefore"].as_f64().map(|deadline| {
+                    let now = cortex_core::scheduler::policy::NativePolicy::default().now_seconds;
+                    tokio::time::Instant::now()
+                        + Duration::from_secs_f64((deadline - now).clamp(0.0, 3600.0))
+                });
+                if (retry_at.is_some() || step["peerTaskWait"] == true)
+                    && step["state"] == "EXECUTING"
+                {
+                    let revision = step["revision"]
+                        .as_i64()
+                        .ok_or(CoreError::Refused("native_revision_missing"))?;
+                    if let Some(through) = self
+                        .active_steering_watermark(task, revision, failed_through)
+                        .await?
+                    {
+                        match self
+                            .steer_running(task, owner, cancelled.clone(), failed_through, through)
+                            .await
+                        {
+                            Ok(TurnOutcome::SteeringConfirmed) => {}
+                            Ok(TurnOutcome::SteeringUnconfirmed | TurnOutcome::Ordinary) => {
+                                failed_through = through;
+                            }
+                            Err(error) => {
+                                failed_through = through;
+                                eprintln!(
+                                    "workspace-service: idle steering did not settle ({})",
+                                    error.code()
+                                );
+                            }
+                        }
                         continue;
                     }
-                    let wake = self.wake.notified();
-                    tokio::pin!(wake);
-                    wake.as_mut().enable();
-                    self.recheck_obstacles(task).await?;
+                }
+                if step["peerTaskWait"] == true {
                     let mut cancelled = cancelled.clone();
                     tokio::select! {
                         _ = &mut wake => {},
                         _ = cancelled.changed() => {},
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                    }
+                    continue;
+                }
+                if step["obstacleWait"] == true {
+                    if self
+                        .serve_owner_decision(task, owner, cancelled.clone())
+                        .await?
+                    {
+                        continue;
+                    }
+                    self.recheck_obstacles(task).await?;
+                    let mut cancelled = cancelled.clone();
+                    let mut stopped = self.stop.subscribe();
+                    let poll_at = tokio::time::Instant::now() + Duration::from_secs(1);
+                    tokio::select! {
+                        _ = &mut wake => {},
+                        _ = &mut capacity => {},
+                        Ok(_) = cancelled.wait_for(|cancelled| *cancelled) => {},
+                        Ok(_) = stopped.wait_for(|stopped| *stopped) => {},
+                        _ = tokio::time::sleep_until(retry_at.map_or(poll_at, |retry| retry.min(poll_at))) => {},
                     }
                     continue;
                 }
@@ -1090,22 +1252,18 @@ impl Runtime {
                 if self.serve_handoff(task, owner, cancelled.clone()).await? {
                     continue;
                 }
-                // A settled replacement waits out its retained retry backoff.
-                // Waiting does not consume the bounded progress/dispatch budget.
-                let t = task.to_owned();
-                let delayed = self.host.executor.read(move |db| {
-                    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                        .map_err(|_|CoreError::Refused("clock_unavailable"))?.as_secs_f64();
-                    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_nodes n
-                        JOIN runtime_tasks t USING(task_id) WHERE n.task_id=? AND n.revision=t.revision
-                        AND n.status='pending' AND EXISTS(SELECT 1 FROM runtime_events e
-                            WHERE e.id=(SELECT max(x.id) FROM runtime_events x WHERE x.task_id=n.task_id
-                                AND x.type='ASSIGNMENT_RETRIED' AND json_extract(x.payload_json,'$.node')=n.node_id
-                                AND json_extract(x.payload_json,'$.revision')=n.revision)
-                            AND json_extract(e.payload_json,'$.retry_not_before')>?))",
-                        (&t,now),|r|r.get::<_,bool>(0))?)
-                })?.await.map_err(|_|CoreError::Refused("native_host_closed"))??;
-                if !delayed {
+                if let Some(deadline) = retry_at {
+                    // Idle retries consume neither a dispatch slot nor the progress budget.
+                    let mut cancelled = cancelled.clone();
+                    let mut stopped = self.stop.subscribe();
+                    tokio::select! {
+                        _ = &mut wake => {},
+                        _ = &mut capacity => {},
+                        Ok(_) = cancelled.wait_for(|cancelled| *cancelled) => {},
+                        Ok(_) = stopped.wait_for(|stopped| *stopped) => {},
+                        _ = tokio::time::sleep_until(deadline) => {},
+                    }
+                } else {
                     // A ready step whose files another task's worker still holds is
                     // queued behind that holding, never stopped as a dead end. The wait is
                     // recorded once per holder; it ends when the holding is released.
@@ -1114,9 +1272,7 @@ impl Runtime {
                     if !waited && step["writeConflict"] != true {
                         break step;
                     }
-                    continue;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             };
             // Each boundary publishes the pipeline edition its durable state calls for.
             crate::native_pipeline::publish(&self.host.executor, task, None).await;
@@ -1141,43 +1297,56 @@ impl Runtime {
                 let route = self.coordinator_route(task, None).await?;
                 let t = task.to_owned();
                 let o = owner.clone();
-                let messages = self.host.executor.write(move|db|{
-                    cortex_core::ownership::check_tx(db,&t,&o)?;
-                    if cortex_core::lifecycle::domain::task_tx(db,&t)?.0==cortex_core::TaskState::Recovering {
-                        cortex_core::lifecycle::domain::settle_recovery_tx(db,&t,cortex_core::TaskState::Planning)?;
-                    }
-                    use cortex_core::lifecycle::automatic::{initial_planning_tx, InitialPlanning};
-                    let initial = initial_planning_tx(db, &t)?;
-                    if initial == InitialPlanning::WaitingForOwner {
-                        return Ok(None);
-                    }
-                    let count:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE task_id=? AND type='NATIVE_COORDINATOR_CONTINUED'
-                        AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=? AND type IN
-                        ('PLAN_ACCEPTED','VERIFICATION_PASSED','VERIFICATION_FAILED','REPLAN_REQUEST_ACCEPTED','USER_ANSWER_RECEIVED','USER_STEERING','AUTOMATIC_RESUMED','OWNER_TASK_RESUMED')),0)",(&t,&t),|r|r.get(0))?;
-                    if count>=3 { return Err(CoreError::Refused("coordinator_no_progress_limit")); }
-                    let messages=cortex_core::lifecycle::steering::deliver_tx(db,&t)?;
-                    let state = cortex_core::lifecycle::domain::task_tx(db,&t)?.0;
-                    cortex_core::lifecycle::event_tx(db,&t,"NATIVE_COORDINATOR_CONTINUED",json!({"state":state}))?;
-                    Ok(Some((messages, state, initial)))
-                })?.await.map_err(|_|CoreError::Refused("native_host_closed"))??;
-                let Some((messages, continuation_state, initial)) = messages else {
+                let messages = self
+                    .host
+                    .executor
+                    .write(move |db| {
+                        cortex_core::ownership::check_tx(db, &t, &o)?;
+                        if cortex_core::lifecycle::domain::task_tx(db, &t)?.0
+                            == cortex_core::TaskState::Recovering
+                        {
+                            cortex_core::lifecycle::domain::settle_recovery_tx(
+                                db,
+                                &t,
+                                cortex_core::TaskState::Planning,
+                            )?;
+                        }
+                        use cortex_core::lifecycle::automatic::{
+                            coordinator_continuations, initial_planning_tx, InitialPlanning,
+                        };
+                        let initial = initial_planning_tx(db, &t)?;
+                        if initial == InitialPlanning::WaitingForOwner {
+                            return Ok(None);
+                        }
+                        if coordinator_continuations(db, &t)? >= 3 {
+                            return Err(CoreError::Refused("coordinator_no_progress_limit"));
+                        }
+                        cortex_core::lifecycle::steering::apply_pending_tx(db, &t)?;
+                        let state = cortex_core::lifecycle::domain::task_tx(db, &t)?.0;
+                        cortex_core::lifecycle::event_tx(
+                            db,
+                            &t,
+                            "NATIVE_COORDINATOR_CONTINUED",
+                            json!({"state":state}),
+                        )?;
+                        Ok(Some((state, initial)))
+                    })?
+                    .await
+                    .map_err(|_| CoreError::Refused("native_host_closed"))??;
+                let Some((continuation_state, initial)) = messages else {
                     crate::native_pipeline::publish(&self.host.executor, task, None).await;
                     return Ok(());
                 };
                 let continuation_state = continuation_state.as_str();
-                let mut prompt = if initial == cortex_core::lifecycle::automatic::InitialPlanning::CorrectOnce {
+                let mut prompt = if initial
+                    == cortex_core::lifecycle::automatic::InitialPlanning::CorrectOnce
+                {
                     format!("Continue from the retained-state capsule. {CORRECT_INITIAL_PLANNING}")
                 } else {
                     coordinator_continuation_prompt(continuation_state)
                 };
                 if continuation_state != "RECONCILING" {
                     prompt.push_str(&self.recovery_failure_guidance(task).await?);
-                }
-                if !messages.is_empty() {
-                    prompt.push_str("\n\n");
-                    prompt.push_str(&cortex_core::lifecycle::steering::guidance_prompt(
-                        &messages,
-                    ));
                 }
                 let turn = self
                     .turn(
@@ -1189,7 +1358,6 @@ impl Runtime {
                         cancelled.clone(),
                     )
                     .await;
-                self.confirm_messages(task).await?;
                 turn?;
                 continue;
             }
@@ -1218,7 +1386,9 @@ impl Runtime {
                     if *stop.borrow() {
                         return Ok(());
                     }
-                    let result = self.run_assignment(task, owner, &assignment, stop, ticket).await;
+                    let result = self
+                        .run_assignment(task, owner, &assignment, stop, ticket)
+                        .await;
                     self.settle_batch_turn(task, result, batch, stale).await
                 }
             };
@@ -1238,6 +1408,8 @@ impl Runtime {
             let mut rechecking = None;
             let mut live_decision = None;
             let mut live_handoff = None;
+            let mut live_peer = None;
+            let mut check_peer = execution;
             let mut check_handoff = execution;
             let mut refill: Option<futures::future::BoxFuture<'_, CoreResult<Vec<Value>>>> = None;
             let mut service_stop = self.stop.subscribe();
@@ -1246,41 +1418,87 @@ impl Runtime {
                 || live_steer.is_some()
                 || live_decision.is_some()
                 || live_handoff.is_some()
+                || live_peer.is_some()
                 || refill.is_some()
             {
                 if *parent.borrow() || *self.stop.borrow() {
                     batch.send_replace(true);
                 }
-                if check_steering && live_steer.is_none() && live_decision.is_none() && !turns.is_empty()
+                if check_steering
+                    && live_steer.is_none()
+                    && live_decision.is_none()
+                    && live_peer.is_none()
+                    && !turns.is_empty()
                     && !*batch_cancelled.borrow()
                 {
                     check_steering = false;
                     steering_read_busy = false;
-                    match self.active_steering_watermark(task, revision, failed_through).await {
+                    match self
+                        .active_steering_watermark(task, revision, failed_through)
+                        .await
+                    {
                         Ok(Some(at)) if at > failed_through => {
                             started_through = at;
                             live_steer = Some(Box::pin(self.steer_running(
-                                task, owner, batch_cancelled.clone(), failed_through, at,
+                                task,
+                                owner,
+                                batch_cancelled.clone(),
+                                failed_through,
+                                at,
                             )));
                         }
-                        Ok(_) => {},
+                        Ok(_) => {}
                         Err(error) if error.code() == "busy" => steering_read_busy = true,
                         Err(error) => {
-                            eprintln!("workspace-service: could not check active steering ({})", error.code());
+                            eprintln!(
+                                "workspace-service: could not check active steering ({})",
+                                error.code()
+                            );
                         }
                     }
                 }
-                if check_decision && live_decision.is_none() && live_steer.is_none()
-                    && !turns.is_empty() && !*batch_cancelled.borrow()
+                if check_decision
+                    && live_decision.is_none()
+                    && live_steer.is_none()
+                    && live_peer.is_none()
+                    && !turns.is_empty()
+                    && !*batch_cancelled.borrow()
                 {
                     check_decision = false;
-                    live_decision = Some(Box::pin(self.serve_owner_decision(task, owner, batch_cancelled.clone())));
+                    live_decision = Some(Box::pin(self.serve_owner_decision(
+                        task,
+                        owner,
+                        batch_cancelled.clone(),
+                    )));
                 }
-                if check_handoff && execution && live_handoff.is_none() && live_steer.is_none()
+                if check_handoff
+                    && execution
+                    && live_handoff.is_none()
+                    && live_steer.is_none()
+                    && live_peer.is_none()
                     && !*batch_cancelled.borrow()
                 {
                     check_handoff = false;
-                    live_handoff = Some(Box::pin(self.serve_handoff(task, owner, batch_cancelled.clone())));
+                    live_handoff = Some(Box::pin(self.serve_handoff(
+                        task,
+                        owner,
+                        batch_cancelled.clone(),
+                    )));
+                }
+                if check_peer
+                    && !turns.is_empty()
+                    && live_peer.is_none()
+                    && live_steer.is_none()
+                    && live_decision.is_none()
+                    && live_handoff.is_none()
+                    && !*batch_cancelled.borrow()
+                {
+                    check_peer = false;
+                    live_peer = Some(Box::pin(self.serve_peer_coordination(
+                        task,
+                        owner,
+                        batch_cancelled.clone(),
+                    )));
                 }
                 let result = tokio::select! {
                     biased;
@@ -1316,6 +1534,10 @@ impl Runtime {
                         }
                         Ok(())
                     },
+                    _ = async { live_peer.as_mut().unwrap().await }, if live_peer.is_some() => {
+                        live_peer = None;
+                        Ok(())
+                    },
                     _ = &mut wake, if execution && !*batch_cancelled.borrow()
                         && !turns.is_empty() && live_steer.is_none() => {
                         wake.set(self.wake.notified());
@@ -1330,6 +1552,7 @@ impl Runtime {
                         check_steering |= steering_read_busy;
                         check_decision = true;
                         check_handoff = true;
+                        check_peer = true;
                         continue;
                     },
                     result = async { rechecking.as_mut().unwrap().await }, if rechecking.is_some() => {
@@ -1369,11 +1592,18 @@ impl Runtime {
                     }
                     batch.send_replace(true);
                 }
-                if execution && !turns.is_empty() && refill.is_none()
-                    && !*batch_cancelled.borrow() && !*parent.borrow() && !*self.stop.borrow()
+                if execution
+                    && !turns.is_empty()
+                    && refill.is_none()
+                    && !*batch_cancelled.borrow()
+                    && !*parent.borrow()
+                    && !*self.stop.borrow()
                 {
                     refill = Some(Box::pin(self.refill_when_available(
-                        task, owner, revision, batch_cancelled.clone(),
+                        task,
+                        owner,
+                        revision,
+                        batch_cancelled.clone(),
                     )));
                 }
             }
@@ -1389,22 +1619,37 @@ impl Runtime {
             }
         }
     }
-    async fn active_steering_watermark(&self, task: &str, revision: i64, after: i64) -> CoreResult<Option<i64>> {
+    async fn active_steering_watermark(
+        &self,
+        task: &str,
+        revision: i64,
+        after: i64,
+    ) -> CoreResult<Option<i64>> {
         let t = task.to_owned();
-        self.host.executor.read(move |db| {
-            let executing: bool = db.query_row("SELECT state='EXECUTING' AND revision=? FROM runtime_tasks WHERE task_id=?",
-                (revision, &t), |r| r.get(0))?;
-            if !executing || cortex_core::lifecycle::automatic::held(db, &t)? {
-                return Ok(None);
-            }
-            cortex_core::lifecycle::steering::active_watermark(db, &t, after)
-        })?.await.map_err(|_| CoreError::Refused("native_host_closed"))?
+        self.host
+            .executor
+            .read(move |db| {
+                let executing: bool = db.query_row(
+                    "SELECT state='EXECUTING' AND revision=? FROM runtime_tasks WHERE task_id=?",
+                    (revision, &t),
+                    |r| r.get(0),
+                )?;
+                if !executing || cortex_core::lifecycle::automatic::held(db, &t)? {
+                    return Ok(None);
+                }
+                cortex_core::lifecycle::steering::active_watermark(db, &t, after)
+            })?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))?
     }
 
     /// Serve the next current trigger, whether workers are still running or
     /// the last one parked. Only channel issuance marks it started durably.
     async fn serve_owner_decision(
-        &self, task: &str, owner: &OwnerEpoch, cancelled: watch::Receiver<bool>,
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
+        cancelled: watch::Receiver<bool>,
     ) -> CoreResult<bool> {
         if *cancelled.borrow() || *self.stop.borrow() {
             return Ok(false);
@@ -1413,73 +1658,169 @@ impl Runtime {
             return Ok(false);
         };
         let Some(prompt) = prompt else {
-            return self.fallback_owner_decision(task, owner, &trigger.obstacle, "interrupted_turn").await;
+            return self
+                .fallback_owner_decision(task, owner, &trigger.obstacle, "interrupted_turn")
+                .await;
         };
         let result = async {
             let mut route = self.coordinator_route(task, None).await?;
-            route.deadline = route.deadline.min(self.routes.owner_decision_timeout(&self.host.root));
-            self.turn_once(task, owner, SessionRole::OwnerDecision { obstacle: trigger.obstacle.clone() },
-                route, &prompt, cancelled.clone(), None).await
-        }.await;
+            route.deadline = route
+                .deadline
+                .min(self.routes.owner_decision_timeout(&self.host.root));
+            self.turn_once(
+                task,
+                owner,
+                SessionRole::OwnerDecision {
+                    obstacle: trigger.obstacle.clone(),
+                },
+                route,
+                &prompt,
+                cancelled.clone(),
+                None,
+            )
+            .await
+        }
+        .await;
         let settled = result.is_ok();
         if !settled && !*cancelled.borrow() && !*self.stop.borrow() {
             // Covers failures before the prompt branch owns a driver (e.g. no
             // route or launch failure) as well as an interrupted settlement.
-            return self.fallback_owner_decision(task, owner, &trigger.obstacle, "turn_failed").await;
+            return self
+                .fallback_owner_decision(task, owner, &trigger.obstacle, "turn_failed")
+                .await;
         }
         Ok(settled)
     }
 
-    async fn serve_handoff(
-        &self, task: &str, owner: &OwnerEpoch, cancelled: watch::Receiver<bool>,
-    ) -> CoreResult<bool> {
-        if *cancelled.borrow() || *self.stop.borrow() { return Ok(false); }
-        let Some(trigger) = self.host.handoff_turn(task).await? else { return Ok(false); };
-        if self.host.handoff_started(task, &trigger.node, &trigger.assignment).await? {
+    async fn serve_peer_coordination(
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
+        cancelled: watch::Receiver<bool>,
+    ) {
+        let result = async {
+            if *cancelled.borrow() || *self.stop.borrow() {
+                return Ok(());
+            }
             let t = task.to_owned();
-            self.host.executor.write(move |db| {
-                cortex_core::lifecycle::event_tx(db, &t, "HANDOFF_COORDINATOR_FALLBACK",
-                    serde_json::json!({"reason":"handoff_recovered_started","revision":trigger.revision,
-                        "node":trigger.node,"assignment_ref":trigger.assignment}))
-            })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
+            let Some(through) = self.host.executor.read(move |db|
+                cortex_core::scheduler::policy::peer_pending_turn(db, &t)
+            )?.await.map_err(|_| CoreError::Refused("native_host_closed"))?? else {
+                return Ok(());
+            };
+            let mut route = self.coordinator_route(task, None).await?;
+            route.deadline = route.deadline.min(Duration::from_secs(30));
+            self.turn_once(task, owner, SessionRole::PeerCoordination { through }, route,
+                "Handle the pending peer task messages supplied by the runtime. Use peer_coordination to respond or act on an exact checkout-yield offer when appropriate. Keep the current plan and roles unchanged. End this coordination turn when done.",
+                cancelled, None).await
+        }.await;
+        if let Err(error) = result {
+            if !matches!(
+                error.code(),
+                "peer_coordination_not_current"
+                    | "session_already_provisioned"
+                    | "native_task_interrupted"
+            ) {
+                eprintln!(
+                    "workspace-service: peer coordination did not settle ({})",
+                    error.code()
+                );
+            }
+        }
+    }
+
+    async fn serve_handoff(
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
+        cancelled: watch::Receiver<bool>,
+    ) -> CoreResult<bool> {
+        if *cancelled.borrow() || *self.stop.borrow() {
             return Ok(false);
         }
-        let node = trigger.node.clone();
-        let prompt = format!("A failed worker needs a scoped handoff. Use handoff_retry for the exact node {}, previous assignment {}, original role {}, objective {}, scope {}, blocker {}. Choose explorer or general only after checking the blocker. Keep the current plan and leave independent nodes running. End the turn after the tool call.", trigger.node, trigger.assignment, trigger.role, trigger.objective, trigger.scope, trigger.blocker);
-        let result = async {
-            let mut route = self.coordinator_route(task, None).await?;
-            route.deadline = route.deadline.min(self.routes.owner_decision_timeout(&self.host.root));
-            self.turn_once(task, owner, SessionRole::Handoff { node }, route, &prompt, cancelled.clone(), None).await
-        }.await;
-        let submitted = self.host.handoff_submitted(task, &trigger.node, &trigger.assignment).await?;
-        if (!result.is_ok() || !submitted) && !*cancelled.borrow() && !*self.stop.borrow() {
+        let Some(trigger) = self.host.handoff_turn(task).await? else {
+            return Ok(false);
+        };
+        if self
+            .host
+            .handoff_started(task, &trigger.node, &trigger.assignment)
+            .await?
+        {
             let t = task.to_owned();
             let o = owner.clone();
             self.host.executor.write(move |db| {
                 cortex_core::ownership::check_tx(db, &t, &o)?;
                 cortex_core::lifecycle::event_tx(db, &t, "HANDOFF_COORDINATOR_FALLBACK",
-                    serde_json::json!({"reason":"handoff_turn_failed","revision":trigger.revision,
+                    serde_json::json!({"reason":"handoff_recovered_started","revision":trigger.revision,
                         "node":trigger.node,"assignment_ref":trigger.assignment}))
             })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
-            return Ok(false);
+            return Ok(true);
         }
-        Ok(result.is_ok())
+        let node = trigger.node.clone();
+        let prompt = format!("A failed worker needs a scoped handoff. Use the advertised tool for node {}, previous assignment {}, original role {}, read-only {}, objective {}, scope {}, blocker {}. Retry only when the necessary work fits the existing authority. When the evidence shows a repair requires writes beyond that authority, record the reason and needed paths for ordinary coordinator recovery. Leave independent work running. End the turn after the tool accepts the decision.", trigger.node, trigger.assignment, trigger.role, trigger.read_only, trigger.objective, trigger.scope, trigger.blocker);
+        let result = async {
+            let mut route = self.coordinator_route(task, None).await?;
+            route.deadline = route
+                .deadline
+                .min(self.routes.owner_decision_timeout(&self.host.root));
+            self.turn_once(
+                task,
+                owner,
+                SessionRole::Handoff { node },
+                route,
+                &prompt,
+                cancelled.clone(),
+                None,
+            )
+            .await
+        }
+        .await;
+        let submitted = self
+            .host
+            .handoff_submitted(task, &trigger.node, &trigger.assignment)
+            .await?;
+        if !submitted && !*cancelled.borrow() && !*self.stop.borrow() {
+            let t = task.to_owned();
+            let o = owner.clone();
+            let failure = result.err().map(|error| error.code());
+            self.host.executor.write(move |db| {
+                cortex_core::ownership::check_tx(db, &t, &o)?;
+                cortex_core::lifecycle::event_tx(db, &t, "HANDOFF_COORDINATOR_FALLBACK",
+                    serde_json::json!({"reason":"handoff_turn_failed","failure":failure,"revision":trigger.revision,
+                        "node":trigger.node,"assignment_ref":trigger.assignment}))
+            })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
+            return Ok(true);
+        }
+        Ok(submitted)
     }
 
     async fn fallback_owner_decision(
-        &self, task: &str, owner: &OwnerEpoch, obstacle: &str, reason: &'static str,
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
+        obstacle: &str,
+        reason: &'static str,
     ) -> CoreResult<bool> {
         let (t, o, id) = (task.to_owned(), owner.clone(), obstacle.to_owned());
-        self.host.executor.write(move |db| {
-            cortex_core::ownership::check_tx(db, &t, &o)?;
-            cortex_core::lifecycle::obstacles::fallback_decision_tx(db, &t, &id, reason)
-        })?.await.map_err(|_| CoreError::Refused("native_host_closed"))?
+        self.host
+            .executor
+            .write(move |db| {
+                cortex_core::ownership::check_tx(db, &t, &o)?;
+                cortex_core::lifecycle::obstacles::fallback_decision_tx(db, &t, &id, reason)
+            })?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))?
     }
 
     /// Run one snapshot with an explicit outcome. Only the prompt is time-boxed;
     /// the batch retains the session through fencing and supervised settlement.
     async fn steer_running(
-        &self, task: &str, owner: &OwnerEpoch, cancelled: watch::Receiver<bool>, after: i64, through: i64,
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
+        cancelled: watch::Receiver<bool>,
+        after: i64,
+        through: i64,
     ) -> CoreResult<TurnOutcome> {
         let route = self.coordinator_route(task, None).await?;
         let input = SteeringSnapshot { after, through };
@@ -1628,7 +1969,10 @@ impl Runtime {
                 return Ok(waited);
             };
             waited = true;
-            let wait = std::time::Duration::from_millis(retry_after_ms.unwrap_or(1000).clamp(1, 1000));
+            self.serve_peer_coordination(task, owner, cancelled.clone())
+                .await;
+            let wait =
+                std::time::Duration::from_millis(retry_after_ms.unwrap_or(1000).clamp(1, 1000));
             tokio::select! {
                 _ = self.wake.notified() => {},
                 _ = tokio::time::sleep(wait) => {},
@@ -1765,11 +2109,24 @@ impl Runtime {
         let a = assignment["assignment_ref"].as_str().unwrap().to_owned();
         let o = owner.clone();
         let state = self.host.workspace_state.clone();
-        let supports_checkout = route.launch.engine != cortex_engine::environment::EngineKind::OpenCode
+        let supports_checkout = route.launch.engine
+            != cortex_engine::environment::EngineKind::OpenCode
             && crate::native_sandbox::abi() >= 1;
-        let ready = self.host.executor.publication(move |store| {
-            crate::machine::prepare_assignment_checkout(store, state.as_deref(), &t, &o, &a, supports_checkout)
-        })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
+        let ready = self
+            .host
+            .executor
+            .publication(move |store| {
+                crate::machine::prepare_assignment_checkout(
+                    store,
+                    state.as_deref(),
+                    &t,
+                    &o,
+                    &a,
+                    supports_checkout,
+                )
+            })?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))??;
         if !ready {
             return Ok(());
         }
@@ -1791,7 +2148,8 @@ impl Runtime {
         }
         let t = task.to_owned();
         let a = assignment.clone();
-        let (timing_work_kind, timing_complexity) = cortex_core::scheduler::node_classification(role, &node);
+        let (timing_work_kind, timing_complexity) =
+            cortex_core::scheduler::node_classification(role, &node);
         let selected = json!({"assignment_ref":a["assignment_ref"],"node":a["node"],"revision":revision,
             "timing_work_kind":timing_work_kind,"timing_complexity":timing_complexity,
             "route_engine":decision["route_engine"],"engine":match route.launch.engine {
@@ -1814,18 +2172,19 @@ impl Runtime {
             brief["reverify_effects"] = effects.clone();
             brief["reverify_instruction"] = json!("The service restarted while the previous attempt of this assignment ran. These effects of that attempt may or may not have taken place: re-verify each one from the files, Git state and receipts before redoing it; never replay it blindly.");
         }
-        let result = self.turn_once(
-            task,
-            owner,
-            SessionRole::Worker {
-                assignment: assignment["assignment_ref"].as_str().unwrap().into(),
-            },
-            route,
-            &brief.to_string(),
-            cancelled,
-            Some(ticket),
-        )
-        .await;
+        let result = self
+            .turn_once(
+                task,
+                owner,
+                SessionRole::Worker {
+                    assignment: assignment["assignment_ref"].as_str().unwrap().into(),
+                },
+                route,
+                &brief.to_string(),
+                cancelled,
+                Some(ticket),
+            )
+            .await;
         // A degenerate worker turn is replaced by the ordinary lost-worker path.
         match result {
             Err(error) if error.code() == "native_turn_degenerate" => Ok(()),
@@ -1834,33 +2193,54 @@ impl Runtime {
     }
     /// A Workspace disposition is private to the service: resolve it by the
     /// bound runtime identity, never by a client-supplied status.
-    pub(super) async fn archive_fenced(&self, task: &str, include_restored: bool) -> CoreResult<bool> {
-        let Some(state) = self.host.workspace_state.clone() else { return Ok(false); };
+    pub(super) async fn archive_fenced(
+        &self,
+        task: &str,
+        include_restored: bool,
+    ) -> CoreResult<bool> {
+        let Some(state) = self.host.workspace_state.clone() else {
+            return Ok(false);
+        };
         let task = task.to_owned();
-        self.host.executor.read(move |db| Self::archive_fenced_on(db, &state, &task, include_restored))?
-            .await.map_err(|_| CoreError::Refused("native_host_closed"))?
+        self.host
+            .executor
+            .read(move |db| Self::archive_fenced_on(db, &state, &task, include_restored))?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))?
     }
 
     fn archive_binding_on(
-        db: &rusqlite::Connection, state: &Path, task: &str,
+        db: &rusqlite::Connection,
+        state: &Path,
+        task: &str,
     ) -> CoreResult<Option<(PathBuf, String)>> {
         use rusqlite::OptionalExtension;
-        let binding = db.query_row(
-            "SELECT w.project_id,w.task_id FROM workspace_tasks w JOIN workspace_executions e
+        let binding = db
+            .query_row(
+                "SELECT w.project_id,w.task_id FROM workspace_tasks w JOIN workspace_executions e
              ON w.execution_id=e.execution_id AND w.task_id=e.task_id WHERE e.runtime_task_id=?",
-            [task], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        ).optional()?;
-        binding.map(|(project, draft)| {
-            let path = crate::machine::native::product_path(state, &project)
-                .map_err(|e| CoreError::Refused(e.code))?;
-            Ok((path, draft))
-        }).transpose()
+                [task],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        binding
+            .map(|(project, draft)| {
+                let path = crate::machine::native::product_path(state, &project)
+                    .map_err(|e| CoreError::Refused(e.code))?;
+                Ok((path, draft))
+            })
+            .transpose()
     }
 
     pub(super) fn archive_fenced_on(
-        db: &rusqlite::Connection, state: &Path, task: &str, include_restored: bool,
+        db: &rusqlite::Connection,
+        state: &Path,
+        task: &str,
+        include_restored: bool,
     ) -> CoreResult<bool> {
-        let Some((path, draft)) = Self::archive_binding_on(db, state, task)? else { return Ok(false); };
+        let Some((path, draft)) = Self::archive_binding_on(db, state, task)? else {
+            return Ok(false);
+        };
         let saved = crate::machine::settings::read_json(&path, Value::Null)
             .map_err(|e| CoreError::Refused(e.code))?;
         let record = &saved["tasks"][draft];
@@ -1873,13 +2253,20 @@ impl Runtime {
         use crate::machine::settings::{read_json, Lock};
         use std::time::Duration;
 
-        let Some(state) = self.host.workspace_state.clone() else { return Ok(None); };
+        let Some(state) = self.host.workspace_state.clone() else {
+            return Ok(None);
+        };
         let task = task.to_owned();
         let binding_state = state.clone();
-        let binding = self.host.executor.read(move |db| {
-            Self::archive_binding_on(db, &binding_state, &task)
-        })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
-        let Some((path, draft)) = binding else { return Ok(None); };
+        let binding = self
+            .host
+            .executor
+            .read(move |db| Self::archive_binding_on(db, &binding_state, &task))?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))??;
+        let Some((path, draft)) = binding else {
+            return Ok(None);
+        };
         tokio::task::spawn_blocking(move || {
             let read = || read_json(&path, Value::Null).map_err(|e| CoreError::Refused(e.code));
             let saved = read()?;
@@ -1892,8 +2279,8 @@ impl Runtime {
             }
             let deadline = std::time::Instant::now() + Duration::from_millis(500);
             let lock = loop {
-                if let Some(lock) = Lock::try_new(&state, "machine.lock")
-                    .map_err(|e| CoreError::Refused(e.code))?
+                if let Some(lock) =
+                    Lock::try_new(&state, "machine.lock").map_err(|e| CoreError::Refused(e.code))?
                 {
                     break lock;
                 }
@@ -1905,8 +2292,14 @@ impl Runtime {
             if !read()?["tasks"][&draft]["archive"].is_null() {
                 return Err(CoreError::Refused("task_archived"));
             }
-            Ok(Some(ArchiveHold { lock: Arc::new(lock), path, draft }))
-        }).await.map_err(|_| CoreError::Refused("native_host_closed"))?
+            Ok(Some(ArchiveHold {
+                lock: Arc::new(lock),
+                path,
+                draft,
+            }))
+        })
+        .await
+        .map_err(|_| CoreError::Refused("native_host_closed"))?
     }
 
     /// Whether a driver of this task still runs (installed and not finished).
@@ -1945,7 +2338,8 @@ impl Runtime {
         prompt: String,
         route: SessionRoute,
     ) -> CoreResult<()> {
-        self.continue_with_handoff(task, owner, prompt, route, None, None).await
+        self.continue_with_handoff(task, owner, prompt, route, None, None)
+            .await
     }
 
     pub(super) async fn continue_with_handoff(
@@ -1962,13 +2356,21 @@ impl Runtime {
         if pull.is_some() {
             self.pull_drivers.lock().await.insert(task.clone());
         }
-        self.install_pump(task.clone(), cancel.clone(), finished).await;
+        self.install_pump(task.clone(), cancel.clone(), finished)
+            .await;
         let runtime = self.clone();
         let mut jobs = self.jobs.lock().await;
         jobs.retain(|j| !j.is_finished());
         jobs.push(tokio::spawn(async move {
             let (result, stale) = {
-                let drive = runtime.drive(&task, &owner, &prompt, route, cancelled.clone(), merge_handoff);
+                let drive = runtime.drive(
+                    &task,
+                    &owner,
+                    &prompt,
+                    route,
+                    cancelled.clone(),
+                    merge_handoff,
+                );
                 tokio::pin!(drive);
                 if let Some((_, _, merge)) = &pull {
                     tokio::select! {
@@ -1988,21 +2390,38 @@ impl Runtime {
                 if stale || (result.is_err() && !*cancelled.borrow()) {
                     // This consent is one-shot. Never feed an interrupted Pull
                     // handoff to the ordinary retry/continuation ladder.
-                    let reason = if stale { "stale_pull_conflict" } else { "pull_resolution_failed" };
+                    let reason = if stale {
+                        "stale_pull_conflict"
+                    } else {
+                        "pull_resolution_failed"
+                    };
                     if let Some(_serial) = runtime.background_control().await {
                         let runtime_task = task.clone();
                         if runtime.settle_task(&task).await.is_ok() {
                             if let Ok(receipt) = runtime.host.executor.write(move |db| {
-                                cortex_core::lifecycle::automatic::require_settled_execution(db, &runtime_task)?;
-                                cortex_core::lifecycle::domain::cancel_task_tx(db, &runtime_task, reason)
-                            }) { let _ = receipt.await; }
+                                cortex_core::lifecycle::automatic::require_settled_execution(
+                                    db,
+                                    &runtime_task,
+                                )?;
+                                cortex_core::lifecycle::domain::cancel_task_tx(
+                                    db,
+                                    &runtime_task,
+                                    reason,
+                                )
+                            }) {
+                                let _ = receipt.await;
+                            }
                         }
                     }
-                    let _ = runtime.reconcile_merge_execution(&project, &execution, None, true).await;
+                    let _ = runtime
+                        .reconcile_merge_execution(&project, &execution, None, true)
+                        .await;
                 }
             } else {
                 if let Err(error) = result {
-                    runtime.stop_after_error(&task, &owner, error, cancelled.clone()).await;
+                    runtime
+                        .stop_after_error(&task, &owner, error, cancelled.clone())
+                        .await;
                 }
                 runtime.driver_ended(&task, &cancelled).await;
                 done.send_replace(true);
@@ -2186,22 +2605,40 @@ impl Runtime {
     }
 }
 impl NativeHost {
-    pub async fn handoff_turn(&self, task: &str) -> CoreResult<Option<cortex_core::lifecycle::obstacles::HandoffTrigger>> {
+    pub async fn handoff_turn(
+        &self,
+        task: &str,
+    ) -> CoreResult<Option<cortex_core::lifecycle::obstacles::HandoffTrigger>> {
         let t = task.to_owned();
-        self.executor.read(move |db| {
-            cortex_core::lifecycle::obstacles::handoff_trigger(db, &t)
-        })?.await.map_err(|_| CoreError::Refused("native_host_closed"))?
+        self.executor
+            .read(move |db| cortex_core::lifecycle::obstacles::handoff_trigger(db, &t))?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))?
     }
 
-    pub async fn handoff_submitted(&self, task: &str, node: &str, assignment: &str) -> CoreResult<bool> {
+    pub async fn handoff_submitted(
+        &self,
+        task: &str,
+        node: &str,
+        assignment: &str,
+    ) -> CoreResult<bool> {
         let (task, node, assignment) = (task.to_owned(), node.to_owned(), assignment.to_owned());
         self.executor.read(move |db| Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='ASSIGNMENT_RETRIED' AND json_extract(payload_json,'$.handoff')=1 AND json_extract(payload_json,'$.node')=? AND json_extract(payload_json,'$.previous_assignment')=?)",
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND json_extract(payload_json,'$.node')=?2
+                AND ((type='ASSIGNMENT_RETRIED' AND json_extract(payload_json,'$.handoff')=1
+                      AND json_extract(payload_json,'$.previous_assignment')=?3)
+                  OR (type='HANDOFF_COORDINATOR_FALLBACK' AND json_extract(payload_json,'$.channel_id') IS NOT NULL
+                      AND json_extract(payload_json,'$.assignment_ref')=?3)))",
             (task, node, assignment), |r| r.get(0))?
         ))?.await.map_err(|_| CoreError::Refused("native_host_closed"))?
     }
 
-    pub async fn handoff_started(&self, task: &str, node: &str, assignment: &str) -> CoreResult<bool> {
+    pub async fn handoff_started(
+        &self,
+        task: &str,
+        node: &str,
+        assignment: &str,
+    ) -> CoreResult<bool> {
         let (task, node, assignment) = (task.to_owned(), node.to_owned(), assignment.to_owned());
         self.executor.read(move |db| Ok(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='HANDOFF_COORDINATOR_STARTED' AND json_extract(payload_json,'$.node')=? AND json_extract(payload_json,'$.assignment_ref')=?)",
@@ -2214,7 +2651,12 @@ impl NativeHost {
         &self,
         task: &str,
         obstacle: Option<&str>,
-    ) -> CoreResult<Option<(cortex_core::lifecycle::obstacles::DecisionTrigger, Option<String>)>> {
+    ) -> CoreResult<
+        Option<(
+            cortex_core::lifecycle::obstacles::DecisionTrigger,
+            Option<String>,
+        )>,
+    > {
         use rusqlite::OptionalExtension;
         let (task, obstacle) = (task.to_owned(), obstacle.map(str::to_owned));
         self.executor.read(move |db| {

@@ -28,10 +28,13 @@ pub(crate) struct ReplyCopy(pub &'static str, pub &'static str);
 
 impl ReplyCopy {
     pub(crate) fn text(&self, ru: bool) -> &'static str {
-        if ru { self.1 } else { self.0 }
+        if ru {
+            self.1
+        } else {
+            self.0
+        }
     }
 }
-
 
 pub(crate) const CLEAR_USAGE: ReplyCopy = ReplyCopy("Usage: /cortex-clear <N|Nd|days N|before YYYY-MM-DD|YYYY-MM-DD> [force] [confirm] (N: 0..36500; date: non-future, 00:00 UTC). Omit confirm to preview.", "Использование: /cortex-clear <N|Nd|days N|before YYYY-MM-DD|YYYY-MM-DD> [force] [confirm] (N: 0..36500; дата не в будущем, 00:00 UTC). Для предварительного просмотра не указывайте confirm.");
 pub(crate) const CLEAR_BUSY: &str = "Cortex cleanup requires an idle session; no deletion started.";
@@ -39,18 +42,45 @@ pub(crate) const CLEAR_REFUSED: ReplyCopy = ReplyCopy("Cortex cleanup refused or
 /// This host's own truthful refusal: it previews retention but does not yet
 /// delete task stores, sessions or reclaim space.
 pub(crate) const CLEAR_DELETE_UNAVAILABLE: ReplyCopy = ReplyCopy("Cortex cleanup refused: this Rust ACP host previews retention but cannot delete tasks or sessions yet; no deletion started. Omit confirm to preview.", "Очистка Cortex отклонена: этот сервер ACP на Rust поддерживает предварительный просмотр, но пока не удаляет задачи и сеансы. Удаление не начато. Для просмотра не указывайте confirm.");
-pub(crate) const KILL_USAGE: ReplyCopy = ReplyCopy("Usage: /cortex-kill <command-ref> <reason>", "Использование: /cortex-kill <command-ref> <reason>");
+pub(crate) const KILL_USAGE: ReplyCopy = ReplyCopy(
+    "Usage: /cortex-kill <command-ref> <reason>",
+    "Использование: /cortex-kill <command-ref> <reason>",
+);
 pub(crate) const KILL_REQUESTED: ReplyCopy = ReplyCopy("Stop requested. The runner will confirm whether it stopped the command; the worker continues.", "Запрошена остановка команды. Среда выполнения подтвердит, удалось ли её остановить. Исполнитель продолжает работу.");
-pub(crate) const FINISH_USAGE: ReplyCopy = ReplyCopy("Usage: /cortex-finish (no arguments)", "Использование: /cortex-finish (без аргументов)");
-pub(crate) const STOP_NONE: ReplyCopy = ReplyCopy("There is no active task on this session to stop.", "В этом сеансе нет активной задачи, которую можно остановить.");
-pub(crate) const FINISH_NONE: ReplyCopy = ReplyCopy("There is no active task on this session to close.", "В этом сеансе нет активной задачи, которую можно закрыть.");
-pub(crate) const STOP_CONFIRMED: ReplyCopy = ReplyCopy("Stopped this task: every assignment, queued open, and pending question was cancelled.", "Задача остановлена: все задания, открытия в очереди и ожидающие ответа вопросы отменены.");
+pub(crate) const FINISH_USAGE: ReplyCopy = ReplyCopy(
+    "Usage: /cortex-finish (no arguments)",
+    "Использование: /cortex-finish (без аргументов)",
+);
+pub(crate) const STOP_NONE: ReplyCopy = ReplyCopy(
+    "There is no active task on this session to stop.",
+    "В этом сеансе нет активной задачи, которую можно остановить.",
+);
+pub(crate) const FINISH_NONE: ReplyCopy = ReplyCopy(
+    "There is no active task on this session to close.",
+    "В этом сеансе нет активной задачи, которую можно закрыть.",
+);
+pub(crate) const STOP_CONFIRMED: ReplyCopy = ReplyCopy(
+    "Stopped this task: every assignment, queued open, and pending question was cancelled.",
+    "Задача остановлена: все задания, открытия в очереди и ожидающие ответа вопросы отменены.",
+);
 pub(crate) const FINISH_CONFIRMED: ReplyCopy = ReplyCopy("Closed this task at your request. Active work was cancelled; unfinished review, verification, and synthesis are not certified as passed.", "Задача закрыта по вашему запросу. Активная работа отменена. Незавершённые ревью, проверка и подготовка итогов не считаются успешно пройденными.");
-pub(crate) const ANSWER_USAGE: ReplyCopy = ReplyCopy("Usage: /cortex-answer <question-number> <answer text>", "Использование: /cortex-answer <question-number> <answer text>");
-pub(crate) const ANSWER_NONE_OPEN: ReplyCopy = ReplyCopy("There is no open question to answer right now.", "Сейчас нет открытых вопросов для ответа.");
+pub(crate) const ANSWER_USAGE: ReplyCopy = ReplyCopy(
+    "Usage: /cortex-answer <question-number> <answer text>",
+    "Использование: /cortex-answer <question-number> <answer text>",
+);
+pub(crate) const ANSWER_NONE_OPEN: ReplyCopy = ReplyCopy(
+    "There is no open question to answer right now.",
+    "Сейчас нет открытых вопросов для ответа.",
+);
 pub(crate) const ANSWER_UNKNOWN_INDEX: ReplyCopy = ReplyCopy("No open question with that number. Use /cortex-status or check the open questions listed above.", "Нет открытого вопроса с таким номером. Воспользуйтесь /cortex-status или проверьте список открытых вопросов выше.");
-pub(crate) const NEW_TASK_USAGE: ReplyCopy = ReplyCopy("Usage: /cortex-new-task <task text>", "Использование: /cortex-new-task <task text>");
-pub(crate) const SKILL_USAGE: ReplyCopy = ReplyCopy("Usage: /skill-management <request>", "Использование: /skill-management <request>");
+pub(crate) const NEW_TASK_USAGE: ReplyCopy = ReplyCopy(
+    "Usage: /cortex-new-task <task text>",
+    "Использование: /cortex-new-task <task text>",
+);
+pub(crate) const SKILL_USAGE: ReplyCopy = ReplyCopy(
+    "Usage: /skill-management <request>",
+    "Использование: /skill-management <request>",
+);
 pub(crate) const BUSY: &str = "A prompt is already in flight for this session.";
 /// Python `_session_prompt` refusals of typed answers on a busy session.
 pub(crate) const BUSY_ANSWER_USAGE: &str = "Use /cortex-answer <question-number> <answer text>.";
@@ -208,7 +238,11 @@ fn force_text(c: &Clear, ru: bool) -> &'static str {
 }
 /// Python's dry-run reply.
 pub(crate) fn dry_run(c: &Clear, tasks: u64, sessions: u64, skipped: u64, ru: bool) -> String {
-    let (heading, confirm) = if ru { ("Предварительный просмотр", "Подтверждение") } else { ("Dry run", "Confirm") };
+    let (heading, confirm) = if ru {
+        ("Предварительный просмотр", "Подтверждение")
+    } else {
+        ("Dry run", "Confirm")
+    };
     format!(
         "{heading}: cutoff={}; would_delete_tasks={tasks}; would_delete_orphan_sessions={sessions}; skipped_protected={skipped}{}\n{confirm}: {}",
         c.cutoff,
@@ -245,7 +279,11 @@ pub(crate) fn kill(argument: &str, ru: bool) -> Result<(String, String), String>
 }
 /// Python `f"Command stop refused: {error}. {error.correction or ''}".rstrip()`.
 pub(crate) fn refused(code: &str, ru: bool) -> String {
-    if ru { format!("Остановка команды отклонена: {code}.") } else { format!("Command stop refused: {code}.") }
+    if ru {
+        format!("Остановка команды отклонена: {code}.")
+    } else {
+        format!("Command stop refused: {code}.")
+    }
 }
 /// Python `parse_answer_argument`: a 1-based `(index, text)` pair.
 pub(crate) fn answer(argument: &str) -> Option<(usize, String)> {
@@ -368,15 +406,28 @@ mod tests {
     fn runtime_command_copy_keeps_command_tokens_and_receipt_codes() {
         let clear = parse_clear("7d force", NOW).unwrap();
         for (ru, preview, reason, created) in [
-            (false, "Dry run:", "Command stop refused", "Started a new, separate task"),
-            (true, "Предварительный просмотр:", "Остановка команды отклонена", "Создана отдельная задача"),
+            (
+                false,
+                "Dry run:",
+                "Command stop refused",
+                "Started a new, separate task",
+            ),
+            (
+                true,
+                "Предварительный просмотр:",
+                "Остановка команды отклонена",
+                "Создана отдельная задача",
+            ),
         ] {
             let dry = dry_run(&clear, 3, 2, 1, ru);
             assert!(dry.starts_with(preview));
             assert!(dry.contains("would_delete_tasks=3"));
             assert!(dry.ends_with("/cortex-clear days 7 force confirm"));
             assert!(confirmed_nothing(&clear, 1, ru).contains("vacuum=not_needed"));
-            assert_eq!(kill("bad reason", ru).unwrap_err(), format!("{reason}: command_stop_invalid_ref."));
+            assert_eq!(
+                kill("bad reason", ru).unwrap_err(),
+                format!("{reason}: command_stop_invalid_ref.")
+            );
             let new_task = new_task_created("task-1", ru);
             assert!(new_task.starts_with(created));
             assert!(new_task.contains("(task-1)"));

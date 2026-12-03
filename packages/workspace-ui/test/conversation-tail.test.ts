@@ -58,7 +58,11 @@ function streamingService(taskIds = ["task-1"]) {
       changes: [{ kind: "task", id, baseVersion: String(base), newVersion: String(base + 1), operation: { type: "upsert", data: { kind: "task_projection", data: task(id) } } }] } };
     s.send({ type: "native_delta", ...delta });
   };
-  return { s, add, changed, reads, reset: () => { reset = true; }, overlap: (n: number) => { overlap = n; } };
+  const revise = (id: string, index: number, patch: Record<string, unknown>) => {
+    const list = rows.get(id)!;
+    list[index] = { ...list[index], ...patch };
+  };
+  return { s, add, changed, reads, revise, reset: () => { reset = true; }, overlap: (n: number) => { overlap = n; } };
 }
 
 let dispose: (() => void) | undefined;
@@ -109,6 +113,47 @@ it("a forward read that overlaps the rows held, or a history that was reset, nev
   service.add("task-1", "assistant", "Three."); service.changed("task-1");
   await vi.waitFor(() => expect(whole(service.reads)).toBe(2));
   await vi.waitFor(() => expect(said()).toEqual(["One. Two. Three."]));
+});
+
+it("keeps a native streamed reply bound to its own recorded closing boundary", async () => {
+  const service = streamingService();
+  const id = "task-1", replyTurn = "a".repeat(24);
+  service.add(id, "assistant", "Retained legacy reply.");
+  service.add(id, "assistant", "Only ");
+  service.revise(id, 1, { replyTurn });
+  const { timeline } = open(service.s);
+  const replies = () => timeline().filter(row => row.kind === "cortex");
+  await vi.waitFor(() => expect(replies().map(row => [row.text, row.streaming])).toEqual([["Retained legacy reply.", undefined], ["Only", true]]));
+  const streamedId = replies()[1].id;
+  service.add(id, "system", "Display update: Reply closed");
+  service.revise(id, 2, { replyTurn: "b".repeat(24) });
+  service.changed(id);
+  await vi.waitFor(() => expect(forward(service.reads)).toBeGreaterThanOrEqual(1));
+  expect(replies()[1].streaming).toBe(true);
+
+  service.add(id, "assistant", "this complete reply.");
+  service.revise(id, 3, { replyTurn, replyClosed: true });
+  service.add(id, "system", "Display update: Reply closed");
+  service.revise(id, 4, { replyTurn });
+  service.changed(id);
+  await vi.waitFor(() => expect(replies()[1]).toMatchObject({ id: streamedId, text: "Only this complete reply." }));
+  expect(replies()[1].streaming).toBeUndefined();
+  expect(timeline()).toHaveLength(2);
+});
+
+it("updates a corrected history identity in place without appending a duplicate", async () => {
+  const service = streamingService();
+  service.add("task-1", "user", "Before correction");
+  service.add("task-1", "user", "After the correction position");
+  const { timeline } = open(service.s);
+  const messages = () => timeline().flatMap(e => e.kind === "said" ? [e.text] : []);
+  await vi.waitFor(() => expect(messages()).toEqual(["Before correction", "After the correction position"]));
+  service.revise("task-1", 0, { revision: "2", text: "Corrected at the same position" });
+  service.overlap(2);
+  service.add("task-1", "user", "New tail");
+  service.changed("task-1");
+  await vi.waitFor(() => expect(messages()).toEqual(["Corrected at the same position", "After the correction position", "New tail"]));
+  expect(whole(service.reads)).toBe(1);
 });
 
 it("after the service restarts, the conversation continues from the rows already held", async () => {

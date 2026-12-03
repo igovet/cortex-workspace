@@ -71,6 +71,7 @@ async function mountFold(steps: string[]) {
   state.sessions = [session];
   state.repos = [{ projectId: "p", remote: "", tree: ["src/app.ts"], sources: {}, commits: [], branches: [], fetchedAt: null, checkouts: [{ id: "main", projectId: "p", kind: "main", path: "/fixture", branch: "main", files: [], sources: {}, taskId: null, label: null, base: "main", ahead: 0, behind: 0, behindOf: {}, draft: "", updateConflict: null }] }];
   const p = scriptedPort({ capabilities: { everything: true, operations: [] } });
+  p.port.readReport = async (_task, id) => ({reportId: id, title: "Retry policy review", sha256: "a".repeat(64), markdown: "Review details", totalCharacters: 14, partial: false, nextCursor: null});
   p.port.readFile = async () => ({ text: "export const app = 1;\n", revision: "fixture" });
   history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/t`);
   const root = document.createElement("div"); document.body.append(root);
@@ -87,10 +88,16 @@ it("shows a read's file on its row and opens it in Code from there", async () =>
   const open = read.querySelector<HTMLButtonElement>("button.step-t")!;
   expect(open.textContent).toBe("src/app.ts");
   expect(open.getAttribute("aria-label")).toBe("Open src/app.ts in Code");
-  expect(skill.querySelector(".step-l")?.textContent).toBe("Read report: r_0123456789ab");
+  expect(skill.querySelector(".step-l")?.textContent).toBe("Read report");
+  expect(skill.querySelector(".step-t")?.textContent).toBe("Retry policy review");
   expect(skill.getAttribute("aria-expanded")).toBe("false");
   skill.click(); await settle();
-  expect(skill.parentElement?.textContent).toContain("r_0123456789ab");
+  expect(skill.parentElement?.textContent).not.toContain("r_0123456789ab");
+  const link = skill.parentElement!.querySelector<HTMLAnchorElement>('.step-sub a[aria-haspopup="dialog"]')!;
+  expect(link.textContent).toBe("Retry policy review");
+  link.click(); await settle();
+  expect(document.querySelector(".ws-report-reader")?.textContent).toContain("Review details");
+  document.querySelector<HTMLButtonElement>('[aria-label="Close report"]')!.click(); await settle();
   expect(skill.parentElement?.textContent).not.toContain("Private or redacted");
   open.click(); await settle();
   expect(location.search).toContain("file=src%2Fapp.ts");
@@ -99,11 +106,11 @@ it("shows a read's file on its row and opens it in Code from there", async () =>
 it("opens an edit on its diff and a command on its command line", async () => {
   const [edit, write, command] = await mountFold([detailed.edit, detailed.write, detailed.command]);
   for (const row of [edit, write, command]) expect(row.tagName).toBe("BUTTON");
-  expect(edit.querySelector(".step-l")?.textContent).toBe("Edit");
+  expect(edit.querySelector(".step-l")?.textContent).toBe("Edited");
   expect(edit.querySelector(".step-t")?.textContent).toBe("src/a.ts");
   edit.click(); await settle();
   const detail = document.querySelector(".ws-step-detail")!;
-  expect(detail.querySelector(".ws-step-path")?.textContent).toBe("src/a.ts");
+  expect(detail.querySelector(".ws-step-path")).toBeNull();
   expect([...detail.querySelectorAll(".diff .d")].map(l => l.textContent)).toEqual(["−let a = 1;"]);
   expect([...detail.querySelectorAll(".diff .a")].map(l => l.textContent)).toEqual(["+let a = 2;"]);
   edit.click(); await settle();
@@ -122,8 +129,9 @@ it.each([
   const [report] = await mountFold([row]);
   report.click(); await settle();
   const text = report.parentElement!.textContent!;
-  expect(text).toContain("r_0123456789ab");
-  expect(text).toContain("offset");
+  expect(text).not.toContain("r_0123456789ab");
+  expect(text).toContain("Retry policy review");
+  expect(text).toContain("Offset");
   expect(text).toContain("The report body line.");
   expect(text).toContain("[REDACTED]");
   expect(text).not.toMatch(/hunter2-secret|abcdefgh12345678|Private or redacted|No input was recorded|No output was recorded/);

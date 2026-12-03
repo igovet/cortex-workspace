@@ -22,7 +22,7 @@ export function EditTask(props: { taskId: string; onClose: () => void }) {
   const [title, setTitle] = createSignal(initial.title);
   const [text, setText] = createSignal(initial.description);
   const [settings, setSettings] = createSignal({...initial.settings});
-  const [checkout, setCheckout] = createSignal(initial.checkout.kind);
+  const [selectedCheckout, setCheckout] = createSignal(initial.checkout.kind);
   const [loaded, setLoaded] = createSignal(false), [failed, setFailed] = createSignal(false);
   const [saving, setSaving] = createSignal(false), [error, setError] = createSignal("");
   const files = createAttachments(), mic = createDictation();
@@ -44,8 +44,15 @@ export function EditTask(props: { taskId: string; onClose: () => void }) {
     : current()!.task.sourceVersion !== version ? "This draft changed. Reopen it before editing."
     : !loaded() ? (needsDescription ? "Read the saved description and attachments before editing." : "Read the saved attachments before editing.")
     : saving() ? "Saving…" : undefined;
+  const hasGit = () => current()?.project.hasGit !== false;
+  const checkout = () => hasGit() ? selectedCheckout() : "main";
   const worktreeOff = () => current()?.project.hasGit === false ? ws.t("worktreeNeedsGit")
     : !ws.can(FEATURES.taskWorktrees) ? ws.t("noTaskWorktrees") : undefined;
+  const projectBranch = () => {
+    const repository = ws.store.repositoryRead(initial.projectId);
+    return repository?.status === "loaded" ? repository.openBranch : current()?.project.openBranch;
+  };
+  const branchBinding = () => hasGit() && checkout() === "main" && !initial.sprintId && ws.can(FEATURES.existingTaskBranch);
   const why = () => off() ?? (checkout() === "worktree" ? worktreeOff() : undefined) ?? (!version && ws.store.mode === "real" ? "Refresh this task before editing." : !title().trim() || !text().trim() ? "Write a title and description first." : undefined);
   const save = async () => {
     if (why() || files.busy()) return;
@@ -53,8 +60,9 @@ export function EditTask(props: { taskId: string; onClose: () => void }) {
     if (!prepared) return;
     setSaving(true); setError("");
     try {
+      const selectedBranch = branchBinding() ? projectBranch() : undefined;
       const receipt = await ws.run({type:"edit_task",taskId:props.taskId,expectedVersion:version ?? "1",
-        title:title(),description:prepared.text,attachments:prepared.attachments,settings:settings(),checkout:{kind:checkout()}});
+        title:title(),description:prepared.text,attachments:prepared.attachments,settings:settings(),checkout:{kind:checkout(), ...(selectedBranch ? { existingBranch:selectedBranch } : {})}});
       if (receipt.ok) props.onClose(); else setError(receipt.message);
     } finally { setSaving(false); }
   };
@@ -68,10 +76,13 @@ export function EditTask(props: { taskId: string; onClose: () => void }) {
         effect="Saves this task only. It does not start work or change its dependencies."
         route={<RouteBar id="edit-task" disabled={off()} settings={settings()} onChange={patch => setSettings({...settings(),...patch})} />}
         sendKey="mod-enter" send={{label:"Save changes",needs:"edit_task",why:why(),go:() => { void save(); }}} />
-        <label class="fld"><span class="lab">Checkout</span><select class="inp" aria-label="Task checkout" aria-describedby={worktreeOff() ? "edit-worktree-reason" : undefined} disabled={!!off()} value={checkout()} onChange={e => setCheckout(e.currentTarget.value as "main" | "worktree")}>
-          <option value="main">Project folder</option><option value="worktree" disabled={!!worktreeOff()}>Separate worktree</option>
+        <Show when={hasGit()}><label class="fld"><span class="lab">Checkout</span><select class="inp" aria-label="Task checkout" aria-describedby={worktreeOff() ? "edit-worktree-reason" : undefined} disabled={!!off()} value={checkout()} onChange={e => setCheckout(e.currentTarget.value as "main" | "worktree")}>
+          <option value="main">Project folder</option><option value="worktree" disabled={!!worktreeOff()}>Separate worktree{initial.checkout.kind === "worktree" && initial.checkout.existingBranch ? ` on ${initial.checkout.existingBranch}` : ""}</option>
         </select></label>
-        <Show when={worktreeOff()}>{reason => <div id="edit-worktree-reason" class="cap muted">{reason()}</div>}</Show>
+        <Show when={branchBinding() && initial.checkoutBranchSelection && projectBranch() && initial.checkoutBranchSelection !== projectBranch()}>
+          <div class="cap muted">This draft was saved for <span class="mono">{initial.checkoutBranchSelection}</span>. Save changes to use the current project branch <span class="mono">{projectBranch()}</span>.</div>
+        </Show>
+        <Show when={worktreeOff()}>{reason => <div id="edit-worktree-reason" class="cap muted">{reason()}</div>}</Show></Show>
       <Show when={error()}><div class="err" role="alert">{error()} Your changes stay here. For a stale edit, copy your changes, then close and reopen the editor to review the current task before reapplying them.</div></Show>
     </div>
     <ActionBar place="dialog"><button class="btn btn-line" onClick={props.onClose}>Cancel</button></ActionBar>

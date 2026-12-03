@@ -2,42 +2,195 @@ import { render } from "solid-js/web";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { emptyWorkspace, LOCAL_MACHINE_ID, type WorkspaceState } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
+import type { PhoneFrame, PhoneWorkspace } from "../src/ctx";
 import { draftTask, flush, projection, scriptedPort } from "./support";
 
 let dispose: (() => void) | undefined;
 beforeEach(() => { localStorage.clear(); sessionStorage.clear(); history.replaceState(null, "", "/"); });
-afterEach(() => { dispose?.(); dispose = undefined; document.body.innerHTML = ""; });
+afterEach(() => { dispose?.(); dispose = undefined; document.body.innerHTML = ""; vi.unstubAllGlobals(); });
 
 const TASK = `/m/${LOCAL_MACHINE_ID}/t/t`;
 const withTask = (): WorkspaceState => {
   const state = emptyWorkspace();
   state.machines[0].connection = "connected";
   state.projects.push({ id: "p", machineId: LOCAL_MACHINE_ID, name: "Cedar", repository: "/cedar", openBranch: "main", defaultBranch: "main" });
-  state.tasks.push(draftTask());
+  state.projects.push({ ...state.projects[0], id: "q", name: "Quartz", repository: "/quartz" });
+  state.tasks.push(draftTask(), { ...draftTask(), id: "other", projectId: "q", title: "Check Quartz" });
   return state;
 };
-async function open(path: string, mode: "real" | "demo" = "demo") {
+async function open(path: string, shell?: PhoneFrame) {
   history.replaceState(null, "", path);
-  const scripted = scriptedPort({ mode }), root = document.createElement("div");
+  const scripted = scriptedPort({ mode: "demo" }), root = document.createElement("div");
   document.body.append(root);
-  dispose = render(() => <Workspace port={scripted.port} />, root);
+  dispose = render(() => <Workspace port={scripted.port} shell={shell} />, root);
   await flush(); await flush();
   scripted.emit(projection("1", withTask()));
   await flush(); await flush();
 }
 const toggle = (label: string) => document.querySelector<HTMLButtonElement>(`.panel-t[aria-label="${label}"]`);
+const OTHER = `/m/${LOCAL_MACHINE_ID}/t/other`;
+const PROJECT = `/m/${LOCAL_MACHINE_ID}/p/q/board`;
+const BOARD = `/m/${LOCAL_MACHINE_ID}/board`;
+const workPanel = () => document.getElementById(toggle("Work panel")!.getAttribute("aria-controls")!) as HTMLElement;
+const visit = async (path: string) => {
+  history.pushState(null, "", path);
+  window.dispatchEvent(new PopStateEvent("popstate"));
+  await flush(); await flush();
+};
+const keyDown = async (key: string, options: KeyboardEventInit = {}) => {
+  document.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options }));
+  await flush();
+};
+const reload = async () => {
+  dispose?.();
+  document.body.innerHTML = "";
+  await open(location.pathname + location.search);
+};
 const app = () => document.querySelector<HTMLElement>(".ws-app")!;
 const keyboard = () => document.documentElement.hasAttribute("data-keyboard");
 
 describe("panel toggles", () => {
   it("every panel has one, and each reports the panel's real state", async () => {
     await open(TASK);
-    expect(["Sidebar", "Terminal", "Inspector"].map(l => !!toggle(l))).toEqual([true, true, true]);
+    for (const label of ["Sidebar", "Terminal", "Work panel"]) {
+      expect(document.querySelectorAll(`.panel-t[aria-label="${label}"]`)).toHaveLength(1);
+    }
     expect(toggle("Sidebar")!.getAttribute("aria-pressed")).toBe("true");
     expect(app().dataset.sidebar).toBe("shown");
+    const work = toggle("Work panel")!;
+    const panel = document.getElementById(work.getAttribute("aria-controls")!)!;
+    expect(work.getAttribute("aria-pressed")).toBe("false");
+    expect(panel.hidden).toBe(true);
+    work.click(); await flush();
+    expect(work.getAttribute("aria-pressed")).toBe("true");
+    expect(panel.hidden).toBe(false);
+    work.click(); await flush();
+    expect(panel.hidden).toBe(true);
+  });
+
+  it("carries the choice between different projects and tasks, the board and reload", async () => {
+    await open(TASK);
+    toggle("Work panel")!.click();
+    expect(workPanel().hidden).toBe(false);
+    await visit(OTHER);
+    expect(workPanel().id).toBe("task-work-panel-other");
+    expect(workPanel().hidden).toBe(false);
+    expect(document.getElementById("task-work-panel-t")).toBeNull();
+    await visit(PROJECT);
+    expect(toggle("Inspector")?.getAttribute("aria-pressed")).toBe("true");
+    await visit(BOARD);
+    await reload();
+    expect(toggle("Inspector")?.getAttribute("aria-pressed")).toBe("true");
+
+    await keyDown("b", { code: "KeyB", ctrlKey: true, altKey: true });
+    expect(toggle("Inspector")?.getAttribute("aria-pressed")).toBe("false");
+    await visit(TASK);
+    expect(workPanel().hidden).toBe(true);
+    await reload();
+    expect(workPanel().hidden).toBe(true);
+    await visit(PROJECT);
+    expect(toggle("Inspector")?.getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it.each(["workers/worker-1/live", "changes/diff", "code?file=src%2Fmain.rs&line=27"])(
+    "opens an explicit task destination %s and restores the destination when toggled", async destination => {
+      await open(TASK);
+      toggle("Work panel")!.click();
+      toggle("Work panel")!.click();
+      const path = `${OTHER}/${destination}`;
+      await visit(path);
+      expect(workPanel().hidden).toBe(false);
+      expect(location.pathname + location.search).toBe(path);
+
+      await keyDown("Escape");
+      expect(workPanel().hidden).toBe(true);
+      await reload();
+      expect(workPanel().hidden).toBe(true);
+      expect(location.pathname + location.search).toBe(path);
+      toggle("Work panel")!.click();
+      expect(workPanel().hidden).toBe(false);
+      expect(location.pathname + location.search).toBe(path);
+      await visit(TASK);
+      expect(workPanel().querySelector('[aria-current="page"]')?.textContent).toContain("Work details");
+    },
+  );
+
+  it("keeps the choice across tabs and their Back and Forward history", async () => {
+    await open(TASK);
+    await visit(`${OTHER}/workers`);
+    expect(workPanel().hidden).toBe(false);
+    document.querySelector<HTMLButtonElement>('[aria-label="New tab"]')!.click();
+    await visit(PROJECT);
+    toggle("Inspector")!.click();
+    document.querySelector<HTMLButtonElement>('[role="tab"]')!.click();
+    expect(location.pathname).toBe(`${OTHER}/workers`);
+    expect(workPanel().hidden).toBe(true);
+    await keyDown("ArrowLeft", { altKey: true });
+    expect(location.pathname).toBe(TASK);
+    expect(workPanel().hidden).toBe(true);
+    await keyDown("ArrowRight", { altKey: true });
+    expect(location.pathname).toBe(`${OTHER}/workers`);
+    expect(workPanel().hidden).toBe(true);
+  });
+
+  it("uses the same preference for the inspector and work panel palette actions", async () => {
+    const palette = async (action: string) => {
+      await keyDown("k", { ctrlKey: true });
+      const field = document.querySelector<HTMLInputElement>("dialog[open] [role=combobox]")!;
+      field.value = `> ${action}`;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      const option = document.querySelector<HTMLElement>("dialog[open] [role=option]")!;
+      expect(option.textContent).toContain(action);
+      option.click();
+      await flush();
+    };
+    await open(TASK);
+    await palette("Show work panel");
+    expect(workPanel().hidden).toBe(false);
+    await visit(PROJECT);
+    await palette("Hide inspector");
+    await visit(TASK);
+    expect(workPanel().hidden).toBe(true);
+  });
+
+  it("opens the phone inspector from a task and closes the shared panel with phone Back", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => Object.assign(new EventTarget(), { matches: query.includes("819.98") }));
+    let workspace: PhoneWorkspace | null = null;
+    await open(TASK, {
+      kind: "phone",
+      machine: () => ({ name: "Desktop", state: "connected", path: "direct", lastConnectedAt: null }),
+      openMachines() {}, openSettings() {}, retry() {},
+      attach: value => { workspace = value; },
+    });
+    const opener = toggle("Work panel")!;
+    opener.click(); await flush();
+    expect(document.querySelector<HTMLElement>(".task-conversation-column")?.inert).toBe(true);
+    expect(workPanel().querySelector('[aria-label="Close work panel"]')).toBeNull();
+    document.querySelector<HTMLButtonElement>('[aria-label="Dismiss work panel"]')!.click(); await flush();
+    expect(document.activeElement).toBe(opener);
+    opener.click(); await flush();
+    workPanel().querySelector<HTMLAnchorElement>('[href$="/code"]')!.click(); await flush();
+    expect(workPanel().querySelector('[aria-current=page]')?.getAttribute("aria-label")).toBe("Code");
+    await keyDown("Escape");
+    expect(workPanel().hidden).toBe(true);
+    expect(document.activeElement).toBe(opener);
+    opener.click(); await flush();
+    await visit(PROJECT);
+    const details = () => document.querySelector<HTMLButtonElement>('.titlebar button[aria-label="Details"]')!;
+    expect(details().getAttribute("aria-pressed")).toBe("true");
+    expect(app().dataset.overlay).toBe("open");
+    expect(document.querySelector("main")?.inert).toBe(true);
+    document.querySelector<HTMLButtonElement>('[aria-label="Dismiss inspector"]')!.click(); await flush();
+    expect(document.activeElement).toBe(details());
+    details().click(); await flush();
+    expect((workspace as PhoneWorkspace | null)?.back()).toBe(true);
+    expect(location.pathname).toBe(PROJECT);
+    expect(details().getAttribute("aria-pressed")).toBe("false");
+    await visit(OTHER);
+    expect(workPanel().hidden).toBe(true);
   });
 
   it("brings a collapsed panel back from the same icon", async () => {
@@ -163,12 +316,14 @@ describe("focus and panel styles", () => {
     // A switch's label is as tall as that target, so nothing under it starts inside it.
     expect(body(".sw-l")).toContain("min-height: 24px");
   });
-  it("makes an open panel's icon lighter than a closed one's in both themes, and keeps both readable", () => {
+  it("emphasizes an open panel's icon and keeps both states readable", () => {
     for (const theme of ["dark", "light"] as const) {
       const on = token(theme, "panel-on"), off = token(theme, "panel-off");
-      expect(luminance(on)).toBeGreaterThan(luminance(off));
-      expect(contrast(on, off)).toBeGreaterThan(3);
-      for (const surface of ["bg-canvas", "bg-sidebar"]) for (const icon of [on, off]) expect(contrast(icon, token(theme, surface))).toBeGreaterThanOrEqual(3);
+      for (const surface of ["bg-canvas", "bg-sidebar"]) {
+        const bg = token(theme, surface);
+        expect(contrast(on, bg)).toBeGreaterThan(contrast(off, bg));
+        expect(contrast(off, bg)).toBeGreaterThanOrEqual(3);
+      }
     }
   });
   it("holds the toggle's colour through hover, with no background of its own", () => {

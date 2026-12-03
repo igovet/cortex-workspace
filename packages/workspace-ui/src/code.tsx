@@ -1,3 +1,4 @@
+import { FileContext, ResultScope } from "./result-links";
 import { LoadingBar, LoadingStrip } from "./skeleton";
 import { shortcutKey } from "./markdown-field";
 import { createEffect, createMemo, createSignal, createUniqueId, For, lazy, on, onCleanup, Show, Suspense, untrack, useContext } from "solid-js";
@@ -80,14 +81,16 @@ export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; fil
   // Every store update recomputes this; one that left the checkout's files alone must not rebuild the tree or the tabs.
   const data = createMemo(() => checkoutFiles(state(), props.repo, props.checkout), undefined, { equals: sameFiles });
   const [tabs, setTabs] = createSignal<{ path: string; preview: boolean }[]>([]);
-  const [onlyChanged, setOnlyChanged] = createSignal(false);
+  const [changedFilter, setOnlyChanged] = createSignal(false);
+  const hasGit = () => props.repo.hasGit !== false;
+  const onlyChanged = () => hasGit() && changedFilter();
   const [collapsed, setCollapsed] = createSignal<Set<string>>(new Set());
   const [query, setQuery] = createSignal("");
   const [matchCase, setMatchCase] = createSignal(false);
   const [goTo, setGoTo] = createSignal(false);
   const [asking, setAsking] = createSignal<string | null>(null);
   const left = () => ws.codeLeft();
-  const mode = () => ws.codeMode();
+  const mode = () => hasGit() ? ws.codeMode() : "file";
   const editable = () => ws.store.canEdit();
   const diffOf = (path: string) => data().diffs.find(d => d.path === path);
   const working = (path: string) => props.checkout.files.find(f => f.path === path);
@@ -137,7 +140,9 @@ export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; fil
     if (props.checkout.kind === "worktree" && !props.repo.mock) kept.unshift("");
     void list(kept, true, dir => kept.includes(dir));
   };
-  const open = () => props.file ?? null;
+  const open = createMemo(() => props.file ?? null);
+  const projectId = createMemo(() => props.repo.projectId);
+  const checkoutId = createMemo(() => props.checkout.id);
   const bufferOf = (path: string) => ws.buffers.list().find(b => b.key === bufferKey(props.checkout.id, path)) ?? null;
   const buffer = createMemo(() => open() ? bufferOf(open()!) : null);
   const locked = (b: FileBuffer) => b.lease !== "held" || !!b.readOnly;
@@ -200,13 +205,13 @@ export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; fil
     const after = bufferOf(path);
     if (after && !hasUnsaved(after)) drop(path);
   };
-  // A real checkout keeps its files on the machine, so one is read as it opens. The diff's lines stand in until it answers.
-  createEffect(() => {
-    const f = props.file;
-    if (!f) return;
-    if (editable() || ws.store.codeLanguage()) void ws.buffers.open(props.repo.projectId, props.checkout.id, f);
-    else if (ws.store.mode === "real") void ws.store.loadSource(props.repo.projectId, props.checkout.id, f);
-  });
+  // Reading source publishes a new checkout snapshot. Only the file's identity or its reader should start another read.
+  const usesBuffer = createMemo(() => editable() || !!ws.store.codeLanguage());
+  createEffect(on([projectId, checkoutId, open, usesBuffer], ([project, checkout, file, buffered]) => {
+    if (!file) return;
+    if (buffered) void ws.buffers.open(project, checkout, file);
+    else if (ws.store.mode === "real") void ws.store.loadSource(project, checkout, file);
+  }));
   // Only the open file is compared; any other is checked by its own save, which never overwrites.
   const shown = useContext(ScreenActive);
   const activeFile = createMemo(() => shown() && props.file && editable() ? bufferKey(props.checkout.id, props.file) : null);
@@ -262,7 +267,6 @@ export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; fil
   // Opening a checkout lands on its first changed file, so the work in progress is what shows first.
   createEffect(() => { if (!props.file) { const first = data().diffs[0]?.path ?? data().tree[0]; if (first) ws.go(props.at(first), { replace: true }); } });
   // Memos, because `on` fires on every route change otherwise, even when the value is the same.
-  const checkoutId = createMemo(() => props.checkout.id);
   const spot = createMemo(() => `${props.file ?? ""}:${props.line ?? ""}`);
   createEffect(on(checkoutId, () => setTabs([]), { defer: true }));
   // Opening Code or another checkout lists anew; so does coming back to this screen.
@@ -318,7 +322,7 @@ export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; fil
             <Keyed each={f().hits} by={h => String(h.line)}>{h => { const part = () => splitMatch(h().text.trim(), query(), matchCase()); return <button class="res-hit" onClick={() => show(f().path, h().line)}><span class="n">{h().line}</span><span>{part().before}<mark>{part().hit}</mark>{part().after}</span></button>; }}</Keyed>
           </>}</Keyed>
         </div>}>
-          <Toolbar small class="side-opts" start={<label class="sw-l"><span class="sw"><input type="checkbox" aria-label="Only changed files" checked={onlyChanged()} onChange={e => setOnlyChanged(e.currentTarget.checked)} /><i></i></span>Only changed</label>} end={<span class="cap faint">{data().diffs.length} changed</span>} />
+          <Show when={hasGit()}><Toolbar small class="side-opts" start={<label class="sw-l"><span class="sw"><input type="checkbox" aria-label="Only changed files" checked={onlyChanged()} onChange={e => setOnlyChanged(e.currentTarget.checked)} /><i></i></span>Only changed</label>} end={<span class="cap faint">{data().diffs.length} changed</span>} /></Show>
           <div class="tree" role="tree" aria-label="Files">
             {/* Kept by kind and path: the rows are rebuilt whenever a folder opens or the checkout's files move, and a row that
                 is still there must keep its node, so focus, hover and the tree's scroll stay where they were. */}
@@ -326,20 +330,20 @@ export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; fil
               ? <div class="tn ws-tree-note" role="treeitem" style={{ "--d": row().depth }}><Show when={row().name === READING_NOTE} fallback={<span class="trunc">{row().name}</span>}><LoadingBar label={row().name} /></Show></div>
               : row().kind === "dir"
               ? <button class="tn" classList={{ "ws-ignored": !!row().ignored }} role="treeitem" style={{ "--d": row().depth }} aria-label={row().ignored ? `${row().name}, ignored` : undefined} aria-expanded={!shut().has(row().path)} onClick={() => toggleDir(row().path, row().lazy)}><I n={shut().has(row().path) ? "chevron-right" : "chevron-down"} s={14} /><span data-tooltip-cut="" class="trunc">{row().name}</span></button>
-              : <button class="tn" classList={{ "ws-ignored": !!row().ignored }} role="treeitem" style={{ "--d": row().depth }} aria-label={row().ignored ? `${row().name}, ignored` : undefined} aria-current={open() === row().path ? "true" : undefined} onClick={() => show(row().path)}><I n={row().link ? "link" : "file"} s={14} /><span data-tooltip-cut="" class="trunc">{row().name}</span><Show when={diffOf(row().path)}>{d => <GitLetter status={d().status} />}</Show></button>}</Keyed>
+              : <FileContext path={row().path} source={() => ({ projectId: props.repo.projectId, taskId: props.checkout.taskId ?? undefined, checkoutId: props.checkout.id, projectCode: !props.checkout.taskId })}><button class="tn" classList={{ "ws-ignored": !!row().ignored }} role="treeitem" style={{ "--d": row().depth }} aria-label={row().ignored ? `${row().name}, ignored` : undefined} aria-current={open() === row().path ? "true" : undefined} onClick={() => show(row().path)}><I n={row().link ? "link" : "file"} s={14} /><span data-tooltip-cut="" class="trunc">{row().name}</span><Show when={diffOf(row().path)}>{d => <GitLetter status={d().status} />}</Show></button></FileContext>}</Keyed>
           </div>
         </Show>
       </aside>
       <section class="ed" aria-label="Editor" ref={revealCutIn}>
         <div class="etabs">
-          <div class="etab-list" role="tablist" aria-label="Open files"><For each={tabs()}>{t => { const unsaved = () => { const b = bufferOf(t.path); return !!b && hasUnsaved(b); }; return <span class="etab" role="tab" aria-label={unsaved() ? `${fileName(t.path)}, unsaved` : fileName(t.path)} aria-selected={open() === t.path ? "true" : "false"} tabindex="0" onClick={() => show(t.path)} onDblClick={() => ensure(t.path, false)} onKeyDown={e => { if (e.key === "Enter") show(t.path); }}>
+          <div class="etab-list" role="tablist" aria-label="Open files"><For each={tabs()}>{t => { const unsaved = () => { const b = bufferOf(t.path); return !!b && hasUnsaved(b); }; return <FileContext path={t.path} source={() => ({ projectId: props.repo.projectId, taskId: props.checkout.taskId ?? undefined, checkoutId: props.checkout.id, projectCode: !props.checkout.taskId })}><span class="etab" role="tab" aria-label={unsaved() ? `${fileName(t.path)}, unsaved` : fileName(t.path)} aria-selected={open() === t.path ? "true" : "false"} tabindex="0" onClick={() => show(t.path)} onDblClick={() => ensure(t.path, false)} onKeyDown={e => { if (e.key === "Enter") show(t.path); }}>
             <span class="trunc" data-whole={t.path}><Show when={t.preview} fallback={fileName(t.path)}><em>{fileName(t.path)}</em></Show></span>
-            <button class="x" classList={{ "ws-dirty": unsaved() }} aria-label={`Close ${fileName(t.path)}`} onClick={e => { e.stopPropagation(); close(t.path); }}><I n="x" s={12} /></button></span>; }}</For></div>
-          <span class="etab-tools"><div class="seg" role="group" aria-label="View">
+            <button class="x" classList={{ "ws-dirty": unsaved() }} aria-label={`Close ${fileName(t.path)}`} onClick={e => { e.stopPropagation(); close(t.path); }}><I n="x" s={12} /></button></span></FileContext>; }}</For></div>
+          <Show when={hasGit()}><span class="etab-tools"><div class="seg" role="group" aria-label="View">
             <button aria-current={mode() === "file" ? "true" : "false"} onClick={() => ws.setCodeMode("file")}>File</button>
             <button aria-current={mode() === "inline" ? "true" : "false"} onClick={() => ws.setCodeMode("inline")}>Inline diff</button>
             <button aria-current={mode() === "split" ? "true" : "false"} onClick={() => ws.setCodeMode("split")}>Side by side</button>
-          </div></span>
+          </div></span></Show>
         </div>
         <Show when={open()} fallback={<div class="note-panel"><span class="w500">No file open</span></div>}>{path => <>
           <Toolbar small class="ecrumb" label="File" mid={<span class="ws-crumb"><Show when={dirName(path())}><I n="folder" s={12} class="faint" /><span class="trunc ws-crumb-d" data-whole={dirName(path())}>{dirName(path()).split("/").join(" / ")}</span><I n="chevron-right" s={12} class="faint" /></Show><span class="ws-fg trunc" data-whole={path()}>{fileName(path())}</span>
@@ -377,7 +381,7 @@ export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; fil
           }</Show>
           <Show when={working(path())?.filter}>{driver => <div class="strip info"><span>{driver() === "lfs" ? "Git LFS" : `Git filter: ${driver()}`} · Content comparison is unavailable; no filter is run.</span></div>}</Show>
           <Show when={mode() === "file"} fallback={<div class="ebody ws-flush"><Show when={diff()} fallback={<div class="note-panel"><span class="w500">No changes in this file</span><span>It matches {props.checkout.base}.</span></div>}>{d => <Diff file={d()} layout={mode() === "split" ? "split" : "unified"} actions={actions(path())} />}</Show></div>}>
-            <Show when={view() === "source"} fallback={<FilePreview path={path()} plan={plan()} text={previewText()} reason={previewReason()} readMedia={() => ws.store.readMedia(props.checkout.id, path())} onSource={() => setView("source")} />}>
+            <Show when={view() === "source"} fallback={<ResultScope.Provider value={() => ({ projectId: props.repo.projectId, taskId: props.checkout.taskId ?? undefined, checkoutId: props.checkout.id, projectCode: !props.checkout.taskId })}><FilePreview path={path()} plan={plan()} text={previewText()} reason={previewReason()} readMedia={() => ws.store.readMedia(props.checkout.id, path())} onSource={() => setView("source")} /></ResultScope.Provider>}>
             <Show when={buffer()?.loaded && !buffer()?.missing && buffer()} fallback={<Show when={!editable() || buffer()?.missing} fallback={<div class="ebody"><LoadingStrip label="Opening…" /></div>}>
               <div class="ebody"><Show when={source()} fallback={<div class="note-panel"><span class="w500">{buffer()?.missing ?? ws.t("noFileCopy")}</span></div>}>{s => <>
                 <Show when={s().partial}><div class="cap faint ws-pad">{ws.t("partialFile")}</div></Show>
@@ -414,6 +418,6 @@ export function CodePanel(props: { repo: ProjectRepo; checkout: RepoCheckout; fi
       <dl class="kv"><dt>Path</dt><dd class="mono">{path()}</dd><Show when={fileType(path())} fallback={<><dt>Language</dt><dd>{languageOf(path())}</dd></>}>{t => <><dt>Type</dt><dd>{t()}</dd></>}</Show><Show when={lines() !== undefined}><dt>Lines</dt><dd>{lines()}</dd></Show><Show when={diff()?.changedBy}><dt>Changed by</dt><dd>{diff()!.changedBy}</dd></Show></dl>
       <Show when={diff()}><button class="btn btn-sm ws-mt8" onClick={() => ws.setCodeMode("inline")}>Show diff</button></Show></div>}</Show>
     <div class="ins-sec"><div class="ins-h"><span>Checkout</span></div>
-      <dl class="kv"><Show when={task()}>{v => <><dt>Task</dt><dd><A class="lnk" to={{ name: "task", machine: v().machine.id, task: v().id }}>{v().task.title}</A></dd></>}</Show><dt>Branch</dt><dd class="mono">{props.checkout.branch}</dd><dt>Autosave</dt><dd><A class="lnk" to={{ name: "settings", section: "appearance", machine: null }}>{ws.panels.autosave() ? "On" : "Off"}</A></dd></dl></div>
+      <dl class="kv"><Show when={task()}>{v => <><dt>Task</dt><dd><A class="lnk" to={{ name: "task", machine: v().machine.id, task: v().id }}>{v().task.title}</A></dd></>}</Show><Show when={props.repo.hasGit !== false}><dt>Branch</dt><dd class="mono">{props.checkout.branch}</dd></Show><dt>Autosave</dt><dd><A class="lnk" to={{ name: "settings", section: "appearance", machine: null }}>{ws.panels.autosave() ? "On" : "Off"}</A></dd></dl></div>
   </>;
 }

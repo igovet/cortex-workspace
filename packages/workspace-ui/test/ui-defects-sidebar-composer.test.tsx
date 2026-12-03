@@ -65,16 +65,14 @@ it("a task the owner paused still resumes from the composer", async () => {
   expect(p.commands.map(c => (c.payload as WorkspaceCommand).type)).toEqual(["continue_task"]);
 });
 
-it("the verification card stacks its status under a one-line title with the full text as a tooltip", async () => {
+it("runtime verification is available with the checks and stays outside the worker directory", async () => {
   await mount(task({ status: "working", process: "live", executionId: "e" }), `/m/${LOCAL_MACHINE_ID}/t/t/workers`);
-  const card = all(".wcard").find(c => c.textContent?.includes("Runtime verification"));
-  expect(card).toBeTruthy();
-  const l1 = card!.querySelector(".l1")!;
-  expect(l1.querySelector(".st")).toBeNull();
-  const status = card!.querySelector<HTMLElement>(".ws-vstatus")!;
-  // The status wraps on its own line instead of being cut, so it needs no hover title (none are used on screens).
-  expect(status.getAttribute("title")).toBeNull();
-  expect(status.textContent).not.toBe("");
+  document.querySelector<HTMLButtonElement>(".work-dock-roster-open")!.click(); await settle();
+  const card = $(".dock-worker-directory [data-worker=verification]");
+  expect(card).toBeNull();
+  document.querySelector<HTMLButtonElement>(".dock-directory-back")!.click(); await settle();
+  all<HTMLDetailsElement>(".work-fold").find(el => el.querySelector("summary")?.textContent?.includes("Verification"))!.querySelector("summary")!.click(); await settle();
+  expect($('.work-fold a[href$="/workers/verification"]')?.textContent).toBe("Runtime verification");
 });
 
 it("groups verification commands by recorded run and keeps unidentified history collapsed", async () => {
@@ -89,7 +87,8 @@ it("groups verification commands by recorded run and keeps unidentified history 
     command(4, "repeat", "second", 0), command(5, "repeat", "second", 0), command(6, "repeat", "second", 1),
   ];
   await mount(state, `/m/${LOCAL_MACHINE_ID}/t/t/workers`);
-  (all<HTMLElement>(".wcard").find(c => c.textContent?.includes("Runtime verification"))!).click();
+  all<HTMLDetailsElement>(".work-fold").find(el => el.querySelector("summary")?.textContent?.includes("Verification"))!.querySelector("summary")!.click(); await settle();
+  $('.work-fold a[href$="/workers/verification"]')!.click();
   await settle();
   const panel = all(".res-sec").find(e => e.textContent?.includes("Verification commands"))!;
   expect(panel.textContent).toContain("Latest run");

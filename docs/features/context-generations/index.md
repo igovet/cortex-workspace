@@ -12,6 +12,8 @@ The additive Rust host now records attempt-scoped context generations and
 rebuilds retained-state capsules for observed compaction and settled coordinator
 replacement. Its bounded snapshot, unmeasured-token limitation and fake-client
 evidence are documented in [native incoming ACP](../../project/native-incoming-acp.md#context-rollover-and-reconciliation).
+After an owner answer or command wake turn reports compaction, the runtime
+settles the wake before sending a fresh capsule to the eligible live worker.
 The Python-specific mechanisms below are not claims of complete Rust parity.
 
 ## Compaction-support tiers

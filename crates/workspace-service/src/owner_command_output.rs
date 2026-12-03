@@ -261,7 +261,12 @@ fn redacted_argv(argv: &Value) -> Value {
     match argv.as_array() {
         Some(a) => Value::Array(
             a.iter()
-                .map(|w| w.as_str().map_or_else(|| w.clone(), |s| json!(crate::machine::redact_display_text(s))))
+                .map(|w| {
+                    w.as_str().map_or_else(
+                        || w.clone(),
+                        |s| json!(crate::machine::redact_display_text(s)),
+                    )
+                })
                 .collect(),
         ),
         None => argv.clone(),
@@ -417,12 +422,19 @@ mod tests {
     #[test]
     fn command_output_masks_credentials_in_text_pages_and_argv() {
         let f = Fixture::new("command_run");
-        f.settle(Some(b"OPENAI_API_KEY=sk-qa0123456789abcdefghijklmnop\nrev ok\n"), false);
+        f.settle(
+            Some(b"OPENAI_API_KEY=sk-qa0123456789abcdefghijklmnop\nrev ok\n"),
+            false,
+        );
         let page = f.output(json!({})).unwrap();
         let chunk = page["output"]["chunk"].as_str().unwrap();
         assert!(!chunk.contains("qa0123"), "{chunk}");
         assert!(chunk.contains("OPENAI_API_KEY=[REDACTED]") && chunk.contains("rev ok"));
-        let argv = redacted_argv(&json!(["printf", "OPENAI_API_KEY=sk-qa0123456789abcdefghijklmnop\\n", "-n"]));
+        let argv = redacted_argv(&json!([
+            "printf",
+            "OPENAI_API_KEY=sk-qa0123456789abcdefghijklmnop\\n",
+            "-n"
+        ]));
         assert_eq!(argv[0], "printf");
         assert_eq!(argv[1], "OPENAI_API_KEY=[REDACTED]");
         assert_eq!(argv[2], "-n");
@@ -538,11 +550,8 @@ mod tests {
         );
         f.store
             .read(|db| {
-                let items = crate::native_owner_controls::worker_commands(
-                    db,
-                    "runtime",
-                    "assignment",
-                )?;
+                let items =
+                    crate::native_owner_controls::worker_commands(db, "runtime", "assignment")?;
                 assert!(items
                     .iter()
                     .all(|row| row.get("commandOutputRef").is_none()));
@@ -576,17 +585,26 @@ mod tests {
     fn unowned_runtime_commands_are_never_a_workers_activity() {
         let f = Fixture::new("command_run");
         f.settle(Some(b"x"), false);
-        f.store.write(|db| {
-            lifecycle::event_tx(db, "runtime", "NATIVE_COMMAND_STARTED", json!({"ref":"host:1","argv":["cargo","test"]}))?;
-            Ok(())
-        }).unwrap();
-        f.store.read(|db| {
-            for w in ["assignment", "another-assignment"] {
-                let items = crate::native_owner_controls::worker_commands(db, "runtime", w)?;
-                assert!(items.iter().all(|r| r["toolCallRef"] != "host:1"), "{w}");
-            }
-            Ok(())
-        }).unwrap();
+        f.store
+            .write(|db| {
+                lifecycle::event_tx(
+                    db,
+                    "runtime",
+                    "NATIVE_COMMAND_STARTED",
+                    json!({"ref":"host:1","argv":["cargo","test"]}),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        f.store
+            .read(|db| {
+                for w in ["assignment", "another-assignment"] {
+                    let items = crate::native_owner_controls::worker_commands(db, "runtime", w)?;
+                    assert!(items.iter().all(|r| r["toolCallRef"] != "host:1"), "{w}");
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
@@ -596,11 +614,8 @@ mod tests {
             f.settle(Some(b"private fixture output"), false);
             f.store
                 .read(|db| {
-                    let items = crate::native_owner_controls::worker_commands(
-                        db,
-                        "runtime",
-                        "assignment",
-                    )?;
+                    let items =
+                        crate::native_owner_controls::worker_commands(db, "runtime", "assignment")?;
                     assert_eq!(items.len(), 1);
                     let row = &items[0];
                     assert_eq!(row["toolCallRef"], CALL);

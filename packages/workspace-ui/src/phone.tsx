@@ -14,6 +14,8 @@ import { relayProblem } from "./remote-access";
 import { createTheme, persisted, type Theme, type ThemePref } from "./theme";
 import { dropHover } from "./touch";
 import { Workspace } from "./workspace";
+import { createStreamingTextPreference } from "./prefs";
+import { StreamingTextSetting } from "./settings-kit";
 import "./phone.css";
 
 /** Plain words for every way pairing can end without a machine. */
@@ -60,6 +62,7 @@ const Screen = (props: { label: string; children: JSX.Element }) => <section cla
 export function PhoneApp(props: PhoneAppProps) {
   const shell = props.shell;
   const theme = createTheme();
+  const streamingText = createStreamingTextPreference();
   // No pointer rests over anything on a touch screen: hover would only leave the last touched row lit.
   onCleanup(dropHover());
   const [state, setState] = createSignal<PhoneState | null>(null);
@@ -181,7 +184,7 @@ export function PhoneApp(props: PhoneAppProps) {
     kind: "phone",
     machine: () => { const m = machineOf(id); return { name: m?.name ?? "", state: m?.state ?? "offline", path: m?.path ?? null, lastConnectedAt: m?.lastConnectedAt ?? null, pairedAt: m?.pairedAt }; },
     openMachines: () => setSheet(true),
-    openSettings: () => openPage({ kind: "settings" }),
+    openSettings: () => { if (document.querySelector(".ws-drawer-layer")) workspace?.back(); openPage({ kind: "settings" }); },
     retry: () => void shell.retry(id).catch(() => undefined),
     attach: next => { workspace = next; },
   });
@@ -193,13 +196,13 @@ export function PhoneApp(props: PhoneAppProps) {
           <div class="ph-foot"><button class="btn btn-line" onClick={() => push({ kind: "start" })}><I n="plus" s={14} />Add machine</button></div></Screen>
       </Show>}>{pairing => {
         const [id] = JSON.parse(pairing) as [string, number | null];
-        return <MachineWorkspace id={id} shell={shell} frame={frameFor(id)} theme={theme} logo={props.logo} clicks={clicksFor(id)} />;
+        return <MachineWorkspace id={id} shell={shell} frame={frameFor(id)} theme={theme} streamingText={streamingText} logo={props.logo} clicks={clicksFor(id)} />;
       }}</Show>
       <Show when={pages().length > 0}><Switch>
         <Match when={topPage()?.kind === "settings"}><PhoneSettings shell={shell} theme={theme} machines={machines()} active={activeId()} notify={notifySettings} onBack={closePage} onOpen={openPage} onAdd={() => push({ kind: "start" })} /></Match>
         <Match when={(() => { const p = topPage(); return p?.kind === "machine" ? machineOf(p.id) : undefined; })()}>{m => <MachinePage shell={shell} machine={m()} active={m().id === activeId()} onBack={closePage}
           onSettings={() => { setPages([]); workspace?.openMachineSettings(); }} onSwitch={() => { doneAll(); void shell.select(m().id); }} />}</Match>
-        <Match when={topPage()?.kind === "appearance"}><AppearancePage theme={theme} onBack={closePage} /></Match>
+        <Match when={topPage()?.kind === "appearance"}><AppearancePage theme={theme} streamingText={streamingText} onBack={closePage} /></Match>
         <Match when={topPage()?.kind === "lock"}><LockPage shell={shell} onBack={closePage} /></Match>
         <Match when={topPage()?.kind === "relay"}><RelayPage shell={shell} onBack={closePage} /></Match>
         <Match when={topPage()?.kind === "about"}><AboutPage shell={shell} onBack={closePage} /></Match>
@@ -250,7 +253,7 @@ function pairingDraftNamespace(machine: { id: string; pairedAt?: number }) {
     ? ["phone", machine.id, String(machine.pairedAt)] : undefined;
 }
 
-function MachineWorkspace(props: { id: string; shell: PhoneShell; frame: PhoneFrame; theme: Theme; logo?: JSX.Element; clicks?: NotificationClicks }) {
+function MachineWorkspace(props: { id: string; shell: PhoneShell; frame: PhoneFrame; theme: Theme; streamingText: ReturnType<typeof createStreamingTextPreference>; logo?: JSX.Element; clicks?: NotificationClicks }) {
   const namespace = pairingDraftNamespace({ id: props.id, pairedAt: props.frame.machine().pairedAt });
   // Every peer uses /m/local. Only this history entry’s pairing can identify which peer opened the URL.
   let restore = false;
@@ -263,7 +266,7 @@ function MachineWorkspace(props: { id: string; shell: PhoneShell; frame: PhoneFr
   try { localStorage.removeItem("cw.ws.tabs"); } catch { /* no storage */ }
   if (!restore) history.replaceState(null, "", "/");
   const port = createRealPort({ transport: props.shell.transport(props.id), registry: true, actorId: "phone" });
-  return <Workspace port={port} shell={props.frame} theme={props.theme} logo={props.logo} voice={props.shell.voice} notificationClicks={props.clicks}
+  return <Workspace port={port} shell={props.frame} theme={props.theme} streamingText={props.streamingText} logo={props.logo} voice={props.shell.voice} notificationClicks={props.clicks}
     draftNamespace={namespace} />;
 }
 
@@ -384,13 +387,14 @@ function MachinePage(props: { shell: PhoneShell; machine: PhoneMachine; active: 
   </Screen>;
 }
 
-function AppearancePage(props: { theme: Theme; onBack: () => void }) {
+function AppearancePage(props: { theme: Theme; streamingText: ReturnType<typeof createStreamingTextPreference>; onBack: () => void }) {
   return <Screen label="Appearance"><Bar title="Appearance" onBack={props.onBack} />
     <div class="ph-body">
       <p class="cap muted">System follows the phone's setting, and it is the default.</p>
       <div class="ph-group" role="radiogroup" aria-label="Theme"><For each={(["system", "light", "dark"] as const)}>{pref =>
         <button class="ph-row" role="radio" aria-checked={props.theme.pref() === pref ? "true" : "false"} onClick={() => props.theme.setPref(pref)}><span class="ph-row-t">{THEME_WORDS[pref]}</span><Show when={props.theme.pref() === pref}><I n="check" /></Show></button>
       }</For></div>
+      <div class="ph-group"><StreamingTextSetting phone checked={props.streamingText.showStreamingText()} onChange={props.streamingText.setShowStreamingText} /></div>
     </div>
   </Screen>;
 }

@@ -140,7 +140,10 @@ fn setup_and_full_composition_match_the_oracle() {
         // The retained Python optional version producer is deliberately disabled
         // by the read-effect contract. Absence must not be invented as success.
         for item in expected["engines"].as_array_mut().unwrap() {
-            if matches!(item["automatic_setup"].as_str(), Some("downloading" | "connecting" | "refreshing_models")) {
+            if matches!(
+                item["automatic_setup"].as_str(),
+                Some("downloading" | "connecting" | "refreshing_models")
+            ) {
                 // Frozen captures know only the global writer lock.
                 item["automatic_setup"] = json!("interrupted");
             }
@@ -161,7 +164,9 @@ fn setup_and_full_composition_match_the_oracle() {
             want["config"]["setup"]["opencode"]["status"] = json!("discovery_unavailable");
         }
         for item in expected["engines"].as_array().unwrap() {
-            if let (Some(engine), Some(phase)) = (item["engine"].as_str(), item["automatic_setup"].as_str()) {
+            if let (Some(engine), Some(phase)) =
+                (item["engine"].as_str(), item["automatic_setup"].as_str())
+            {
                 want["config"]["setup"][engine]["automaticPhase"] = json!(phase);
             }
         }
@@ -185,11 +190,21 @@ fn staged_setup_failure_is_visible_without_reclassifying_the_connection() {
     let f = Fixture::new();
     let observe = |status: &[u8]| {
         f.write("config/cortex/first-run-codex-acp.json", status);
-        f.reader().settings_with_setup_readers(
-            &json!({"surfaces":{}}), 1800000000.0, None, &f.0.join("workspace"), &f.env(),
-        ).unwrap().view["config"]["setup"]["codex-acp"].clone()
+        f.reader()
+            .settings_with_setup_readers(
+                &json!({"surfaces":{}}),
+                1800000000.0,
+                None,
+                &f.0.join("workspace"),
+                &f.env(),
+            )
+            .unwrap()
+            .view["config"]["setup"]["codex-acp"]
+            .clone()
     };
-    let current = observe(br#"{"phase":"setup_failed","stage":"checking_saved_catalog","reason":"unsafe_storage"}"#);
+    let current = observe(
+        br#"{"phase":"setup_failed","stage":"checking_saved_catalog","reason":"unsafe_storage"}"#,
+    );
     assert_eq!(current["automaticPhase"], "setup_failed");
     assert_eq!(current["automaticStage"], "checking_saved_catalog");
     assert_eq!(current["reason"], "unsafe_storage");
@@ -198,7 +213,8 @@ fn staged_setup_failure_is_visible_without_reclassifying_the_connection() {
     assert_eq!(historical["automaticPhase"], "setup_failed");
     assert!(historical["automaticStage"].is_null());
     assert!(historical["reason"].is_null());
-    let unsafe_data = observe(br#"{"phase":"setup_failed","stage":"/private/path","reason":"secret contents"}"#);
+    let unsafe_data =
+        observe(br#"{"phase":"setup_failed","stage":"/private/path","reason":"secret contents"}"#);
     assert!(unsafe_data["automaticStage"].is_null());
     assert!(unsafe_data["reason"].is_null());
 }

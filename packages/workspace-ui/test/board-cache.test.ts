@@ -3,7 +3,7 @@ import { createRoot } from "solid-js";
 import { createRealPort } from "../src/port/real";
 import { createWorkspaceStore } from "../src/store";
 import { buildIndex } from "../src/selectors";
-import { readBoards, writeBoards, type CachedBoard } from "../src/port/board-cache";
+import { readBoards, writeBoard, writeBoards, type CachedBoard } from "../src/port/board-cache";
 import { capabilitiesWire, scriptedTransport, wireTask } from "./support";
 const project = {projectId:"p",name:"Saved project",repository:"/p",openBranch:"main",defaultBranch:"main",activated:true};
 const items = Array.from({length:31},(_,i)=>wireTask({taskId:"task-"+i}));
@@ -19,10 +19,10 @@ it.each(["manual", "hybrid", "automatic"] as const)("round-trips %s without rela
 
 it("shows an unversioned cached Automatic sprint as Hybrid and rejects malformed modes", () => {
   const storage = memory();
-  storage.setItem("", JSON.stringify({ actor: "owner", boards: [saved] }));
+  storage.setItem(legacyKey, JSON.stringify({ actor: "owner", boards: [saved] }));
   expect(readBoards(storage, "owner")[0].product.sprints[0].runMode).toBe("hybrid");
   const bad = { ...saved, product: { ...saved.product, sprints: [{ ...saved.product.sprints[0], runMode: ["hybrid"] }] } };
-  storage.setItem("", JSON.stringify({ actor: "owner", boards: [bad] }));
+  storage.setItem(legacyKey, JSON.stringify({ actor: "owner", boards: [bad] }));
   expect(readBoards(storage, "owner")).toEqual([]);
 });
 
@@ -43,11 +43,19 @@ it("round-trips an Automatic hold, native continuation and an already-landed fin
   writeBoards(storage,"owner",[board]);
   expect(readBoards(storage,"owner")[0].product.sprints[0].automaticQueue).toEqual({...hold, needsOwner:true});
   board.product.sprints[0].automaticQueue = {...hold, code:"external_blocker", needsOwner:true};
-  storage.setItem("", JSON.stringify({actor:"owner",sprintRunModeVersion:1,boards:[board]}));
-  expect(readBoards(storage,"owner")).toEqual([]);
+  const legacy = memory();
+  legacy.setItem(legacyKey, JSON.stringify({actor:"owner",sprintRunModeVersion:1,boards:[board]}));
+  expect(readBoards(legacy,"owner")).toEqual([]);
 });
 
-const memory = () => {let raw:string|null=null;return {getItem:()=>raw,setItem:(_key:string,value:string)=>{raw=value;}};};
+const legacyKey = "cw.confirmed-board.v1";
+const memory = () => {
+  const values = new Map<string, string>();
+  return {getItem:(key: string) => values.get(key) ?? null,
+    setItem:(key: string, value: string) => {values.set(key, value);},
+    removeItem:(key: string) => {values.delete(key);}};
+};
+
 it("keeps the previous status of archived tasks and restored holds in the cold board", () => {
   const storage = memory(), board = structuredClone(saved);
   board.product.tasks[items[0].taskId] = { archive:{at:40, previousStatus:"draft"} };
@@ -146,12 +154,68 @@ describe("confirmed board cache",()=>{
   it("does not load another actor's cache, corrupt data, incomplete membership or quota failures",()=>{
     const storage=memory();writeBoards(storage,"owner",[saved]);
     expect(readBoards(storage,"other")).toEqual([]);
-    storage.setItem("","{");
+    storage.setItem("cw.confirmed-board.v2:owner:p", "{");
     expect(readBoards(storage,"owner")).toEqual([]);
-    writeBoards(storage,"owner",[{...saved,items:[]}]);
-    expect(readBoards(storage,"owner")).toEqual([]);
+    const incomplete = memory();
+    writeBoards(incomplete,"owner",[{...saved,items:[]}]);
+    expect(readBoards(incomplete,"owner")).toEqual([]);
     expect(()=>writeBoards({getItem:()=>null,setItem:()=>{throw Error("quota");}},"owner",[saved])).not.toThrow();
   });
+  it("rewrites only the changed project and skips identical writes", () => {
+    const storage = memory();
+    const writes = vi.spyOn(storage, "setItem");
+    const other = {project:{...project,projectId:"other",repository:"/other"},items:[],product:{tasks:{},sprints:[]}};
+    storage.setItem(legacyKey, JSON.stringify({actor:"owner",sprintRunModeVersion:1,boards:[saved,other]}));
+    writeBoard(storage, "owner", saved);
+    writes.mockClear();
+    const updated = {...saved,project:{...project,name:"Renamed project"}};
+    writeBoard(storage, "owner", updated);
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect(writes.mock.calls[0][0]).toBe("cw.confirmed-board.v2:owner:p");
+    expect(readBoards(storage, "owner").map(board => board.project)).toEqual([updated.project, other.project]);
+    writeBoard(storage, "owner", updated);
+    expect(writes).toHaveBeenCalledTimes(1);
+    storage.setItem("cw.confirmed-board.v2:owner:p", "{");
+    expect(readBoards(storage,"owner").map(board => board.project)).toEqual([other.project]);
+  });
+
+  it("rebuilds a corrupt cache index from the next confirmed board", () => {
+    const storage = memory();
+    storage.setItem("cw.confirmed-board.v2:owner", "{");
+    expect(readBoards(storage, "owner")).toEqual([]);
+    writeBoard(storage, "owner", saved);
+    expect(readBoards(storage, "owner").map(board => board.project)).toEqual([saved.project]);
+  });
+
+  it("loads cards and saved sprint membership from the same native response", async () => {
+    const storage = memory();
+    let incomplete = false;
+    const s = scriptedTransport({
+      "service.capabilities":() => ({methods:["native.query","native.board","native.board.snapshot"],machine:true}),
+      "projects.list":() => [{projectId:"p",displayName:project.name,canonicalRoot:"/p",activation:{}}],
+      "capabilities.get":() => capabilitiesWire(["capabilities.get","project.snapshot"]),
+      "native.board.snapshot":() => ({
+        projection:{protocol:{major:2,mapping:2},projectId:"p",generation:"g",version:"2",highWatermark:"3",
+          data:{type:"board",value:{items:incomplete ? items.slice(1) : items,nextCursor:null,highWatermark:"3"}}},
+        boardProduct:saved.product,
+      }),
+      "machine.call":raw => ({ok:true,result:(raw as {op:string}).op === "repo.snapshot" ? null : saved.product}),
+    });
+    const port = createRealPort({transport:s.transport,registry:true,actorId:"owner",boardStorage:storage});
+    const stop = port.subscribe(() => {});
+    try {
+      await port.query("capabilities.get", {});
+      expect(await port.query("project.snapshot", {})).toHaveLength(1);
+      expect(readBoards(storage,"owner")[0].product.sprints[0].taskIds).toHaveLength(items.length);
+      expect(s.calls.filter(call => call.operation === "native.board.snapshot")).toHaveLength(1);
+      expect(s.calls.some(call => call.operation === "native.board" ||
+        (call.message as {op?:string}).op === "product.board")).toBe(false);
+      incomplete = true;
+      expect(await port.query("project.snapshot", {projectId:"p"})).toEqual([]);
+      expect(readBoards(storage,"owner")[0].items).toHaveLength(items.length);
+    } finally { stop(); }
+  });
+
   it("removes a detached or root-changed cached identity when the registry answers",async()=>{
     const storage=memory();writeBoards(storage,"owner",[saved]);
     const s=scriptedTransport({"service.capabilities":()=>({methods:[]}),"projects.list":()=>[]});
@@ -159,4 +223,19 @@ describe("confirmed board cache",()=>{
     await p.query("capabilities.get",{}).catch(()=>{}); // no ACP capabilities are needed for cache invalidation
     expect(readBoards(storage,"owner")).toEqual([]);
   });
+});
+
+it("caches the observed branch without the task checkout path or saved branch configuration", () => {
+  const storage = memory(), board = structuredClone(saved), id = items[0].taskId;
+  board.product.tasks[id] = {
+    checkoutBranch: "actual-task-head",
+    checkout: { kind: "worktree", branch: "saved-branch", path: "/private/task-path" },
+  };
+  writeBoards(storage, "owner", [board]);
+  const draft = items[1].taskId;
+  board.product.tasks[draft] = { checkoutBranchSelection: "dev" };
+  writeBoards(storage, "owner", [board]);
+  const cached = readBoards(storage, "owner")[0].product.tasks;
+  expect(cached[id]).toEqual({ checkoutBranch: "actual-task-head" });
+  expect(cached[draft]).toEqual({ checkoutBranchSelection: "dev" });
 });

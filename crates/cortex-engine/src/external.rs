@@ -174,18 +174,27 @@ const READY: u8 = 2;
 // Registry identity and exact tool names are trusted here; annotations from
 // tools/list are never evidence that another tool or server is independent.
 fn known_read(name: &str) -> bool {
-    matches!(name, "search_graph" | "search_code" | "get_code_snippet" | "trace_path")
+    matches!(
+        name,
+        "search_graph" | "search_code" | "get_code_snippet" | "trace_path"
+    )
 }
 
 fn independent_arguments(name: &str, arguments: &Value) -> bool {
-    let named = |field: &str| arguments[field].as_str().is_some_and(|text| !text.trim().is_empty());
-    arguments.is_object() && named("project") && match name {
-        "search_graph" => true,
-        "search_code" => named("pattern"),
-        "get_code_snippet" => named("qualified_name"),
-        "trace_path" => named("function_name") && arguments["cursor"].is_null(),
-        _ => false,
-    }
+    let named = |field: &str| {
+        arguments[field]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty())
+    };
+    arguments.is_object()
+        && named("project")
+        && match name {
+            "search_graph" => true,
+            "search_code" => named("pattern"),
+            "get_code_snippet" => named("qualified_name"),
+            "trace_path" => named("function_name") && arguments["cursor"].is_null(),
+            _ => false,
+        }
 }
 
 async fn receive_replies(
@@ -295,10 +304,15 @@ impl ExternalProxy {
         grants.narrow(&channel)?;
         spec.validate()?;
         let known_server = grants.name == "codebase-memory-mcp"
-            && spec.executable.canonicalize().ok().as_deref()
+            && spec
+                .executable
+                .canonicalize()
+                .ok()
+                .as_deref()
                 .and_then(std::path::Path::file_name)
                 .is_some_and(|name| name == "codebase-memory-mcp")
-            && (spec.args.is_empty() || matches!(spec.args.as_slice(),
+            && (spec.args.is_empty()
+                || matches!(spec.args.as_slice(),
                 [profile] if matches!(profile.as_str(), "--tool-profile=analysis" | "--tool-profile=scout")));
         let mut command = Command::new(&spec.executable);
         if let Some(containment) = containment {
@@ -338,7 +352,9 @@ impl ExternalProxy {
                         t.push_str(&String::from_utf8_lossy(&b[..n]));
                         if t.len() > 4096 {
                             let cut = t.len() - 4096;
-                            let cut = (cut..t.len()).find(|i| t.is_char_boundary(*i)).unwrap_or(t.len());
+                            let cut = (cut..t.len())
+                                .find(|i| t.is_char_boundary(*i))
+                                .unwrap_or(t.len());
                             t.drain(..cut);
                         }
                     }
@@ -379,7 +395,13 @@ impl ExternalProxy {
         });
         let input = Arc::new(Mutex::new(input));
         let pending = PendingCalls::default();
-        let reader = tokio::spawn(receive_replies(output, input.clone(), pending.clone(), stop.clone(), closed.clone()));
+        let reader = tokio::spawn(receive_replies(
+            output,
+            input.clone(),
+            pending.clone(),
+            stop.clone(),
+            closed.clone(),
+        ));
         Ok(Self {
             credentials,
             core,
@@ -418,7 +440,9 @@ impl ExternalProxy {
             .map(|w| {
                 let l = w.to_ascii_lowercase();
                 let sensitive = w.len() > 48
-                    || ["token", "secret", "password", "bearer", "key=", "auth"].iter().any(|k| l.contains(k));
+                    || ["token", "secret", "password", "bearer", "key=", "auth"]
+                        .iter()
+                        .any(|k| l.contains(k));
                 let hidden = sensitive || hide_next;
                 hide_next = sensitive;
                 if hidden {
@@ -433,7 +457,10 @@ impl ExternalProxy {
     }
     /// The server's stderr shows it waits for the owner to sign in (nothing is returned from it).
     pub fn needs_sign_in(&self) -> bool {
-        self.stderr_tail.lock().ok().is_some_and(|t| sign_in_need(&t).is_some())
+        self.stderr_tail
+            .lock()
+            .ok()
+            .is_some_and(|t| sign_in_need(&t).is_some())
     }
     /// True once the contained server process has exited or this proxy was fenced.
     /// An observed exit only; `false` is not evidence that the server is healthy.
@@ -441,14 +468,22 @@ impl ExternalProxy {
         self.closed.load(Ordering::SeqCst)
     }
     fn independent_read(&self, request: &Value) -> bool {
-        self.known_server && !self.exited() && self.readiness.load(Ordering::Acquire) == READY
-            && request["jsonrpc"] == "2.0" && request["method"] == "tools/call"
+        self.known_server
+            && !self.exited()
+            && self.readiness.load(Ordering::Acquire) == READY
+            && request["jsonrpc"] == "2.0"
+            && request["method"] == "tools/call"
             && (request["id"].is_string() || request["id"].as_i64().is_some())
-            && request["params"].is_object() && request["params"]["arguments"].is_object()
+            && request["params"].is_object()
+            && request["params"]["arguments"].is_object()
             && request["params"]["name"].as_str().is_some_and(|name| {
-                independent_arguments(name, &request["params"]["arguments"]) && self.grants.allowed_tools.contains(name)
+                independent_arguments(name, &request["params"]["arguments"])
+                    && self.grants.allowed_tools.contains(name)
                     && self.grants.read_only_tools.contains(name)
-                    && self.listed_reads.read().is_ok_and(|reads| reads.contains(name))
+                    && self
+                        .listed_reads
+                        .read()
+                        .is_ok_and(|reads| reads.contains(name))
             })
     }
 
@@ -457,7 +492,9 @@ impl ExternalProxy {
             return Err(Error::Closed);
         }
         let rx = if let Some(caller) = request.get("id").cloned() {
-            let id = self.next.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            let id = self
+                .next
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .map_err(|_| Error::Closed)?;
             let (response, receiver) = oneshot::channel();
             {
@@ -472,8 +509,13 @@ impl ExternalProxy {
         } else if request["method"] == "notifications/cancelled" {
             // Upstream ids are private. A completed or unknown call has nothing
             // to cancel, and a client-supplied id must never cancel another call.
-            let id = self.pending.lock().map_err(|_| Error::Io)?.iter()
-                .find(|(_, call)| call.caller == request["params"]["requestId"]).map(|(id, _)| *id);
+            let id = self
+                .pending
+                .lock()
+                .map_err(|_| Error::Io)?
+                .iter()
+                .find(|(_, call)| call.caller == request["params"]["requestId"])
+                .map(|(id, _)| *id);
             let Some(id) = id else { return Ok(None) };
             request["params"]["requestId"] = json!(id);
             None
@@ -502,7 +544,10 @@ impl ExternalProxy {
         } else {
             None
         };
-        let channel = self.core.authorize(&self.credentials, &self.grants.name).await?;
+        let channel = self
+            .core
+            .authorize(&self.credentials, &self.grants.name)
+            .await?;
         let method = request["method"].as_str().ok_or(Error::Invalid)?.to_owned();
         let id = request.get("id").cloned();
         if request["jsonrpc"] != "2.0"
@@ -578,7 +623,9 @@ impl ExternalProxy {
                 .await?
             {
                 Reservation::Replay(reply) => {
-                    self.core.authorize(&self.credentials, &self.grants.name).await?;
+                    self.core
+                        .authorize(&self.credentials, &self.grants.name)
+                        .await?;
                     return Ok(Some(reply));
                 }
                 Reservation::Unknown => return Err(Error::Unknown),
@@ -601,12 +648,18 @@ impl ExternalProxy {
         self.core
             .authorize(&self.credentials, &self.grants.name)
             .await?;
-        if method == "initialize" && reply.as_ref().is_some_and(|reply| reply["result"]["protocolVersion"].is_string()
-            && reply["result"]["serverInfo"]["name"] == "codebase-memory-mcp"
-            && reply["result"]["serverInfo"]["version"] == "0.10.8") {
+        if method == "initialize"
+            && reply.as_ref().is_some_and(|reply| {
+                reply["result"]["protocolVersion"].is_string()
+                    && reply["result"]["serverInfo"]["name"] == "codebase-memory-mcp"
+                    && reply["result"]["serverInfo"]["version"] == "0.10.8"
+            })
+        {
             self.readiness.store(INITIALIZED, Ordering::Release);
         }
-        if method == "notifications/initialized" && self.readiness.load(Ordering::Acquire) == INITIALIZED {
+        if method == "notifications/initialized"
+            && self.readiness.load(Ordering::Acquire) == INITIALIZED
+        {
             self.readiness.store(READY, Ordering::Release);
         }
         if method == "tools/list" {
@@ -632,7 +685,8 @@ impl ExternalProxy {
                     t["_meta"]["anthropic/alwaysLoad"] = json!(true);
                 }
             }
-            *self.listed_reads.write().map_err(|_| Error::Io)? = names.into_iter().filter(|name| known_read(name)).collect();
+            *self.listed_reads.write().map_err(|_| Error::Io)? =
+                names.into_iter().filter(|name| known_read(name)).collect();
         }
         if method == "tools/call" {
             self.core
@@ -684,7 +738,9 @@ impl Handler for ExternalProxy {
 
     fn authorize_independent_reply<'a>(&'a self, _request: &'a Value) -> FutureResult<'a, ()> {
         Box::pin(async move {
-            self.core.authorize(&self.credentials, &self.grants.name).await?;
+            self.core
+                .authorize(&self.credentials, &self.grants.name)
+                .await?;
             Ok(())
         })
     }
@@ -726,21 +782,43 @@ pub fn sign_in_need(text: &str) -> Option<SignInNeed> {
     let mut phrase = false;
     for line in text.lines() {
         let lower = line.to_ascii_lowercase();
-        let asks = ["authorize this client", "please authorize", "sign-in for this server", "sign in for this server",
-            "waiting for authorization", "authentication required", "please sign in", "please log in", "visit the following url", "open the following url"]
-            .iter()
-            .any(|k| lower.contains(k));
+        let asks = [
+            "authorize this client",
+            "please authorize",
+            "sign-in for this server",
+            "sign in for this server",
+            "waiting for authorization",
+            "authentication required",
+            "please sign in",
+            "please log in",
+            "visit the following url",
+            "open the following url",
+        ]
+        .iter()
+        .any(|k| lower.contains(k));
         phrase |= asks;
         for word in line.split_whitespace() {
-            let word = word.trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';' | '.'));
-            let Some(rest) = word.strip_prefix("https://") else { continue };
-            let host_ok = rest
-                .split(['/', '?', '#'])
-                .next()
-                .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b)));
+            let word = word.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';' | '.'
+                )
+            });
+            let Some(rest) = word.strip_prefix("https://") else {
+                continue;
+            };
+            let host_ok = rest.split(['/', '?', '#']).next().is_some_and(|h| {
+                !h.is_empty()
+                    && h.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b))
+            });
             let w = word.to_ascii_lowercase();
             let names_auth = w.contains("oauth") || w.contains("authorize");
-            if host_ok && word.len() <= 2048 && !word.chars().any(|c| c.is_control()) && (asks || names_auth) {
+            if host_ok
+                && word.len() <= 2048
+                && !word.chars().any(|c| c.is_control())
+                && (asks || names_auth)
+            {
                 url = Some(word.to_owned());
                 phrase = true;
             }
@@ -761,7 +839,10 @@ pub struct SignInProbe {
     task: Option<JoinHandle<()>>,
 }
 impl SignInProbe {
-    pub async fn launch(spec: ExternalLaunch, containment: Option<Arc<dyn Containment>>) -> Result<Self> {
+    pub async fn launch(
+        spec: ExternalLaunch,
+        containment: Option<Arc<dyn Containment>>,
+    ) -> Result<Self> {
         spec.validate()?;
         let mut command = Command::new(&spec.executable);
         if let Some(containment) = containment {
@@ -800,7 +881,9 @@ impl SignInProbe {
                         text.push_str(&String::from_utf8_lossy(&b[..n]));
                         if text.len() > 16384 {
                             let cut = text.len() - 16384;
-                            let cut = (cut..text.len()).find(|i| text.is_char_boundary(*i)).unwrap_or(text.len());
+                            let cut = (cut..text.len())
+                                .find(|i| text.is_char_boundary(*i))
+                                .unwrap_or(text.len());
                             text.drain(..cut);
                         }
                     }
@@ -832,7 +915,13 @@ impl SignInProbe {
             let _ = child.wait().await;
             let _ = drain.await;
         });
-        Ok(Self { ready, closed, tail, stop, task: Some(task) })
+        Ok(Self {
+            ready,
+            closed,
+            tail,
+            stop,
+            task: Some(task),
+        })
     }
     /// The server answered `initialize`: it is signed in and working.
     pub fn ready(&self) -> bool {
@@ -867,18 +956,33 @@ mod sign_in_tests {
     fn mcp_remote_authorization_line_gives_the_address() {
         let text = "[1] Using transport\nPlease authorize this client by visiting: https://kling.ai/oauth/authorize?state=abc&x=1\n";
         let need = sign_in_need(text).unwrap();
-        assert_eq!(need.url.as_deref(), Some("https://kling.ai/oauth/authorize?state=abc&x=1"));
+        assert_eq!(
+            need.url.as_deref(),
+            Some("https://kling.ai/oauth/authorize?state=abc&x=1")
+        );
     }
     #[test]
     fn an_oauth_address_alone_and_a_phrase_alone_count() {
-        assert!(sign_in_need("open https://id.example/oauth/authorize?c=1 now").unwrap().url.is_some());
-        assert_eq!(sign_in_need("This instance is running the sign-in for this server").unwrap().url, None);
+        assert!(
+            sign_in_need("open https://id.example/oauth/authorize?c=1 now")
+                .unwrap()
+                .url
+                .is_some()
+        );
+        assert_eq!(
+            sign_in_need("This instance is running the sign-in for this server")
+                .unwrap()
+                .url,
+            None
+        );
     }
     #[test]
     fn ordinary_output_and_unsafe_addresses_do_not_count() {
         assert!(sign_in_need("listening on https://example.com/docs\nready").is_none());
         assert!(sign_in_need("").is_none());
-        let n = sign_in_need("Please authorize: http://x.test/oauth/authorize and https://bad_host/a").unwrap();
+        let n =
+            sign_in_need("Please authorize: http://x.test/oauth/authorize and https://bad_host/a")
+                .unwrap();
         assert_eq!(n.url, None);
     }
 }

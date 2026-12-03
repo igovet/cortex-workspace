@@ -60,15 +60,26 @@ fn external_calls_reserve_once_replay_exactly_and_fail_closed() {
         ))
         .is_err());
     let reply = json!({"jsonrpc":"2.0","id":1,"result":{"fixture":true}});
-    let other = TaskMachine::new(&s).create("other", "other goal", "owner").unwrap();
-    let wrong_channel = s.write(|db| {
-        db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='other'", [])?;
-        let wrong_channel = issue_tx(db, "other", &other, Principal::Coordinator)?;
-        bind_session_tx(db, &wrong_channel, "other-session")?;
-        Ok(wrong_channel)
-    }).unwrap();
-    assert_eq!(s.write(|db| external::complete_tx(db, &wrong_channel, "fixture", &json!(1), &reply))
-        .unwrap_err().code(), "external_mcp_reservation_missing");
+    let other = TaskMachine::new(&s)
+        .create("other", "other goal", "owner")
+        .unwrap();
+    let wrong_channel = s
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='other'",
+                [],
+            )?;
+            let wrong_channel = issue_tx(db, "other", &other, Principal::Coordinator)?;
+            bind_session_tx(db, &wrong_channel, "other-session")?;
+            Ok(wrong_channel)
+        })
+        .unwrap();
+    assert_eq!(
+        s.write(|db| external::complete_tx(db, &wrong_channel, "fixture", &json!(1), &reply))
+            .unwrap_err()
+            .code(),
+        "external_mcp_reservation_missing"
+    );
     s.write(|db| external::complete_tx(db, &c, "fixture", &json!(1), &reply))
         .unwrap();
     match s
@@ -88,7 +99,8 @@ fn external_calls_reserve_once_replay_exactly_and_fail_closed() {
         assert_eq!(params, digest);
         assert_eq!(input, arguments);
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     // String and numeric IDs and different servers cannot alias.
     for (server, id) in [("fixture", json!("1")), ("other", json!(1))] {
         assert!(matches!(

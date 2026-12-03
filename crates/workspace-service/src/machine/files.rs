@@ -186,7 +186,9 @@ fn held(folder: &File, name: &str) -> Result<Option<(Vec<u8>, u32)>> {
 /// Code LSP may only name regular UTF-8 checkout files, never private paths or aliases.
 pub(super) fn lsp_text(checkout: &Path, name: &str) -> Result<String> {
     use crate::native_command_sandbox::policy;
-    if name.split('/').any(|part| policy::private(std::ffi::OsStr::new(part)))
+    if name
+        .split('/')
+        .any(|part| policy::private(std::ffi::OsStr::new(part)))
         || policy::protected_target(checkout, &checkout.join(name))
     {
         return Err(refuse("invalid_path", "Private helper path."));
@@ -195,12 +197,18 @@ pub(super) fn lsp_text(checkout: &Path, name: &str) -> Result<String> {
     let file = open_at(&folder, &name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
     let info = file.metadata()?;
     if !info.is_file() || info.nlink() != 1 || info.len() > MAX_FILE as u64 {
-        return Err(refuse("invalid_path", "Not an eligible Code language file."));
+        return Err(refuse(
+            "invalid_path",
+            "Not an eligible Code language file.",
+        ));
     }
     let mut bytes = Vec::new();
     file.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > MAX_FILE || bytes.contains(&0) {
-        return Err(refuse("invalid_path", "Not an eligible Code language file."));
+        return Err(refuse(
+            "invalid_path",
+            "Not an eligible Code language file.",
+        ));
     }
     String::from_utf8(bytes).map_err(|_| refuse("invalid_path", "Not a UTF-8 text file."))
 }
@@ -552,12 +560,13 @@ mod tests {
         fs::write(&file, b"old").unwrap();
         let p = json!({"file":"a","text":"new","revision":revision(b"old")});
         let lock = Lock::new(&root, "machine.lock").unwrap();
-        assert!(
-            save_locked_with(&root, &p, &lock, || Err(std::io::Error::other("injected").into()))
-                .is_err()
-        );
+        assert!(save_locked_with(&root, &p, &lock, || Err(
+            std::io::Error::other("injected").into()
+        ))
+        .is_err());
         assert_eq!(fs::read(&file).unwrap(), b"old");
-        let reply = save_locked_with(&root, &p, &lock, || Ok(fs::write(&file, b"worker")?)).unwrap();
+        let reply =
+            save_locked_with(&root, &p, &lock, || Ok(fs::write(&file, b"worker")?)).unwrap();
         assert_eq!(reply["outcome"], "conflict");
         assert_eq!(fs::read(&file).unwrap(), b"worker");
         assert!(!fs::read_dir(&root).unwrap().any(|e| e

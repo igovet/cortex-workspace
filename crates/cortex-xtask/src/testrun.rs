@@ -452,7 +452,8 @@ pub fn run(root: &Path, options: &Options) -> Res<i32> {
         } else {
             command.status().map(|status| (status, None))
         };
-        let (status, diagnostics) = status.map_err(|e| format!("cannot start {}: {e}", step.name))?;
+        let (status, diagnostics) =
+            status.map_err(|e| format!("cannot start {}: {e}", step.name))?;
         let code = status.code().unwrap_or(124);
         println!(
             "Step {}: exit={code}, {:.2}s",

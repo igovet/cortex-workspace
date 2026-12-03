@@ -14,7 +14,14 @@ use serde_json::{json, Value};
 use std::{collections::BTreeSet, os::unix::fs::MetadataExt, path::Path};
 
 mod coordination;
+pub mod peer_task_wait;
+pub mod peer_yield;
 pub use coordination::{shared_file_coordination, SHARED_FILE_COORDINATION};
+pub use peer_yield::peer_pending_turn;
+mod peer;
+pub use peer::{
+    confirm_delivery_tx, guidance_prompt, handoff_tx, peer_coordination, PEER_COORDINATION,
+};
 
 pub fn read_only(role: &str, stage: &str) -> bool {
     stage == "review"
@@ -40,7 +47,12 @@ pub fn plan_node_read_only(node: &Value) -> bool {
 
 /// Keep the original plan's authority for live attempts from older revisions.
 pub fn node_read_only(
-    db: &Connection, task: &str, revision: i64, node: &str, role: &str, stage: &str,
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    node: &str,
+    role: &str,
+    stage: &str,
 ) -> CoreResult<bool> {
     if read_only(role, stage) {
         return Ok(true);
@@ -72,14 +84,23 @@ fn scope_prefix(scope: &str) -> (String, bool) {
     let scope = canonical(scope);
     let idx = scope.find(['*', '?', '[']);
     let prefix = scope[..idx.unwrap_or(scope.len())].trim_end_matches('/');
-    (if prefix == "." { String::new() } else { prefix.into() }, idx.is_some())
+    (
+        if prefix == "." {
+            String::new()
+        } else {
+            prefix.into()
+        },
+        idx.is_some(),
+    )
 }
 fn prefix_overlaps((a, aw): &(String, bool), (b, bw): &(String, bool)) -> bool {
     a.is_empty()
         || b.is_empty()
         || a == b
-        || a.strip_prefix(b.as_str()).is_some_and(|suffix| suffix.starts_with('/'))
-        || b.strip_prefix(a.as_str()).is_some_and(|suffix| suffix.starts_with('/'))
+        || a.strip_prefix(b.as_str())
+            .is_some_and(|suffix| suffix.starts_with('/'))
+        || b.strip_prefix(a.as_str())
+            .is_some_and(|suffix| suffix.starts_with('/'))
         || *aw && b.starts_with(a)
         || *bw && a.starts_with(b)
 }
@@ -130,13 +151,19 @@ pub(crate) fn file_write_holder(
     path: &str,
 ) -> CoreResult<Option<String>> {
     let file = root.join(path);
+    let checkout = root.to_str().ok_or(CoreError::Refused("invalid_project"))?;
+    if let Some((task, _)) = review_holders(db, None, checkout, None, None, |held| {
+        file.starts_with(held) || held.starts_with(&file)
+    })? {
+        return Ok(Some(task));
+    }
     Ok(holdings_tx(db)?
         .into_iter()
         .filter(|h| h.paths.iter().any(|s| overlaps_file(s, &file)))
         .map(|h| h.task)
         .min())
 }
-fn absolute(root: &str, paths: &[String]) -> Vec<String> {
+pub(crate) fn absolute(root: &str, paths: &[String]) -> Vec<String> {
     paths
         .iter()
         .map(|p| {
@@ -222,10 +249,25 @@ fn holdings_tx(db: &Connection) -> CoreResult<Vec<Holding>> {
         if !node_read_only(db, &task, revision, &node, &role, &stage)? {
             use crate::workspace::worktrees::assignments;
             let logical_root = root_tx(db, &task)?;
-            let isolated = a.as_deref().map(|assignment| assignments::root_on(db, &task, assignment)).transpose()?.flatten();
+            let isolated = a
+                .as_deref()
+                .map(|assignment| assignments::root_on(db, &task, assignment))
+                .transpose()?
+                .flatten();
             let root = match isolated {
-                Some(path) => Some(path.into_os_string().into_string().map_err(|_| crate::CoreError::Refused("invalid_project"))?),
-                None if a.as_deref().map(|assignment| assignments::selected(db, &task, assignment)).transpose()?.unwrap_or(false) => None,
+                Some(path) => Some(
+                    path.into_os_string()
+                        .into_string()
+                        .map_err(|_| crate::CoreError::Refused("invalid_project"))?,
+                ),
+                None if a
+                    .as_deref()
+                    .map(|assignment| assignments::selected(db, &task, assignment))
+                    .transpose()?
+                    .unwrap_or(false) =>
+                {
+                    None
+                }
                 None => Some(logical_root.clone()),
             };
             out.push(Holding {
@@ -248,18 +290,20 @@ enum ReviewCheckout {
     Holder,
 }
 
-fn review_needs_checkout(
+fn review_paths(
     db: &Connection,
     task: &str,
+    root: &str,
     state: &str,
     revision: i64,
     purpose: ReviewCheckout,
-) -> CoreResult<bool> {
+) -> CoreResult<Vec<String>> {
+    let checkout = || vec![root.to_owned()];
     match state {
         "REVIEWING" => {
-            let review: Option<(String, bool)> = db
+            let review: Option<(String, Option<String>, bool)> = db
                 .query_row(
-                    "SELECT n.node_id, coalesce((
+                    "SELECT n.node_id, n.assignment_ref, coalesce((
                         SELECT coalesce(json_extract(e.payload_json,'$.binding'),'checkout')='checkout'
                         FROM runtime_events e WHERE e.task_id=n.task_id AND e.type='REVIEW_STARTED'
                         AND json_extract(e.payload_json,'$.assignment_ref')=n.assignment_ref
@@ -268,16 +312,13 @@ fn review_needs_checkout(
                      WHERE n.task_id=? AND n.revision=? AND n.stage='review'
                      ORDER BY n.rowid DESC LIMIT 1",
                     (task, revision),
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            if let Some((node, checkout_bound)) = review {
+            if let Some((node, assignment, checkout_bound)) = review {
                 if sprint_planning::is_plan_review(&node) {
-                    // A proposal review never waits for the checkout. It can
-                    // preserve the hold from host verification while the
-                    // verified revision is still on its way to completion.
                     if matches!(purpose, ReviewCheckout::Entry) {
-                        return Ok(false);
+                        return Ok(Vec::new());
                     }
                     let verified: bool = db.query_row(
                         "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?
@@ -285,31 +326,79 @@ fn review_needs_checkout(
                         (task, revision),
                         |r| r.get(0),
                     )?;
-                    return Ok(verified && !sprint_planning::uses_runtime_verification(db, task)?);
+                    return Ok(
+                        if verified && !sprint_planning::uses_runtime_verification(db, task)? {
+                            checkout()
+                        } else {
+                            Vec::new()
+                        },
+                    );
                 }
-                // In-flight reviews from an older build can already bind the
-                // whole checkout even without a complete history of writes.
                 if checkout_bound {
-                    return Ok(true);
+                    return Ok(checkout());
+                }
+                if let Some(assignment) = assignment {
+                    if let Some(paths) =
+                        crate::lifecycle::completion::review_bound_files(db, task, &assignment)?
+                    {
+                        return Ok(absolute(root, &paths));
+                    }
                 }
             }
         }
-        // Host check commands can read the live checkout even without write
-        // effects. Only verification of a plan without host checks is exempt.
+        // Host check commands may read any part of the checkout.
         "VERIFYING" | "RECONCILING" | "ANSWER_READY" => {
-            return Ok(!sprint_planning::uses_runtime_verification(db, task)?);
+            return Ok(if sprint_planning::uses_runtime_verification(db, task)? {
+                Vec::new()
+            } else {
+                checkout()
+            });
         }
         _ => {}
     }
-    Ok(!sprint_planning::enabled(db, task)? && reconciliation::has_checkout_changes(db, task)?)
+    if sprint_planning::enabled(db, task)? {
+        return Ok(Vec::new());
+    }
+    Ok(match reconciliation::review_lease_files(db, task)? {
+        Some(paths) => absolute(root, &paths.into_iter().collect::<Vec<_>>()),
+        None => checkout(),
+    })
 }
 
-/// Change review and host verification hold a stable checkout through reconciliation.
-pub(crate) fn review_holder_tx(db: &Connection, task: &str) -> CoreResult<Option<String>> {
-    let root = root_tx(db, task)?;
+/// Check for an overlapping review input or full-checkout verification hold.
+pub(crate) fn review_holder_tx(
+    db: &Connection,
+    task: &str,
+    paths: &[String],
+) -> CoreResult<Option<(String, Vec<String>)>> {
+    review_holders(db, Some(task), &root_tx(db, task)?, None, None, |held| {
+        paths.iter().any(|scope| overlaps_file(scope, held))
+    })
+}
+
+fn review_holder_for_node(
+    db: &Connection,
+    task: &str,
+    node: &str,
+    root: &str,
+    paths: &[String],
+) -> CoreResult<Option<(String, Vec<String>)>> {
+    review_holders(db, Some(task), root, None, Some(node), |held| {
+        paths.iter().any(|scope| overlaps_file(scope, held))
+    })
+}
+
+fn review_holders(
+    db: &Connection,
+    task: Option<&str>,
+    root: &str,
+    expanding: Option<&Holding>,
+    beneficiary_node: Option<&str>,
+    overlaps: impl Fn(&Path) -> bool,
+) -> CoreResult<Option<(String, Vec<String>)>> {
     let mut query = db.prepare("SELECT t.task_id,t.state,t.revision FROM runtime_tasks t JOIN tasks b ON b.id=t.task_id
         LEFT JOIN task_workspaces w ON w.task_id=t.task_id
-        WHERE t.task_id!=? AND coalesce(w.workspace_root,b.project_root)=?
+        WHERE t.task_id IS NOT ? AND coalesce(w.workspace_root,b.project_root)=?
         AND (t.state='VERIFYING' OR (t.state='REVIEWING' AND NOT EXISTS(
             SELECT 1 FROM runtime_nodes n WHERE n.rowid=(SELECT max(r.rowid) FROM runtime_nodes r
                 WHERE r.task_id=t.task_id AND r.revision=t.revision AND r.stage='review')
@@ -327,15 +416,83 @@ pub(crate) fn review_holder_tx(db: &Connection, task: &str) -> CoreResult<Option
         AND NOT EXISTS(SELECT 1 FROM pending_deletions d WHERE d.task_id=t.task_id)
         ORDER BY t.task_id")?;
     let rows = query.query_map((task, root), |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
     })?;
     for row in rows {
         let (candidate, state, revision) = row?;
-        if review_needs_checkout(db, &candidate, &state, revision, ReviewCheckout::Holder)? {
-            return Ok(Some(candidate));
+        let held = review_paths(
+            db,
+            &candidate,
+            root,
+            &state,
+            revision,
+            ReviewCheckout::Holder,
+        )?;
+        let overlapping: Vec<_> = held
+            .iter()
+            .filter(|file| overlaps(Path::new(file)))
+            .cloned()
+            .collect();
+        if overlapping.is_empty() {
+            continue;
         }
+        // A queued review has priority over new writers. It cannot require
+        // an existing writer to release the very scope it is waiting for
+        // before that writer may request more paths. Review admission still
+        // checks the writer's full effective scope in its own transaction.
+        if let (Some(task), Some(node)) = (task, beneficiary_node) {
+            // A review whose pending inputs overlap the approved handoff
+            // is waiting for that earlier reservation too.
+            if (peer_yield::ready_beneficiary(db, task, node)?
+                || peer_task_wait::waits_for(db, &candidate, task)?)
+                && review_not_admitted(db, &candidate, &state, revision)?
+            {
+                continue;
+            }
+        }
+        if expanding.is_some_and(|writer| {
+            writer.root.as_deref() == Some(root)
+                && held.iter().any(|file| {
+                    writer
+                        .paths
+                        .iter()
+                        .any(|scope| overlaps_file(scope, Path::new(file)))
+                })
+        }) && review_not_admitted(db, &candidate, &state, revision)?
+        {
+            continue;
+        }
+        return Ok(Some((candidate, overlapping)));
     }
     Ok(None)
+}
+
+fn review_not_admitted(
+    db: &Connection,
+    task: &str,
+    state: &str,
+    revision: i64,
+) -> CoreResult<bool> {
+    if !matches!(state, "EXECUTING" | "REVIEWING") {
+        return Ok(false);
+    }
+    // review_holders selects EXECUTING only after all current nodes complete.
+    Ok(db.query_row(
+        "SELECT (?3='EXECUTING' OR EXISTS(SELECT 1 FROM runtime_nodes pending
+         WHERE pending.rowid=(SELECT max(n.rowid) FROM runtime_nodes n
+             WHERE n.task_id=?1 AND n.revision=?2 AND n.stage='review')
+         AND pending.status='pending' AND pending.assignment_ref IS NULL))
+         AND NOT EXISTS(SELECT 1 FROM runtime_nodes n WHERE n.task_id=?1
+             AND n.stage='review' AND (n.status='running' OR EXISTS(
+                 SELECT 1 FROM capacity_reservations c WHERE c.task_id=n.task_id
+                   AND c.assignment_ref=n.assignment_ref AND c.state!='released')))",
+        (task, revision, state),
+        |row| row.get(0),
+    )?)
 }
 
 /// Integration changes the shared checkout. Reuse its review and writer
@@ -347,8 +504,10 @@ pub(crate) fn require_assignment_integration(
     scope: &[String],
 ) -> CoreResult<()> {
     if root_tx(db, task)? != root
-        || review_holder_tx(db, task)?.is_some()
-        || holdings_tx(db)?.iter().any(|h| h.root.as_deref() == Some(root))
+        || review_holder_tx(db, task, &absolute(root, scope))?.is_some()
+        || holdings_tx(db)?
+            .iter()
+            .any(|h| h.root.as_deref() == Some(root))
         || owner_blocker_tx(db, root, &absolute(root, scope))?.is_some()
     {
         return crate::error::refuse("assignment_worktree_target_busy");
@@ -356,25 +515,55 @@ pub(crate) fn require_assignment_integration(
     Ok(())
 }
 
-/// Check before entering review, in the same transaction that reserves the checkout.
+/// Check before entering review, in the transaction that reserves its inputs.
 pub fn review_writer_tx(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
     let (state, revision): (String, i64) = db.query_row(
         "SELECT state,revision FROM runtime_tasks WHERE task_id=?",
         [task],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    if !review_needs_checkout(db, task, &state, revision, ReviewCheckout::Entry)? {
+    let root = root_tx(db, task)?;
+    let paths = review_paths(db, task, &root, &state, revision, ReviewCheckout::Entry)?;
+    if paths.is_empty() {
         return Ok(None);
     }
-    let root = root_tx(db, task)?;
+    if let Some((holder, paths)) = peer_yield::blocking(db, task, None, &root, &paths)? {
+        return Ok(Some(
+            json!({"node":"review","holder_task":holder,"paths":paths}),
+        ));
+    }
     if let Some(holder) = crate::workspace::worktrees::assignments::integration_holder(db, &root)? {
-        return Ok(Some(json!({"node":"review","holder_task":holder,"paths":[root]})));
+        return Ok(Some(
+            json!({"node":"review","holder_task":holder,"paths":[root]}),
+        ));
+    }
+    if let Some(held) = leases::scheduler_blocker(db, Path::new(&root), |lease_root, path| {
+        let file = lease_root.join(path.as_str());
+        paths
+            .iter()
+            .map(Path::new)
+            .any(|p| file.starts_with(p) || p.starts_with(&file))
+    })? {
+        return Ok(Some(
+            json!({"node":"review","reason":"owner_file_lease_held",
+            "paths":[held.path],"retry_after_ms":held.remaining_ms}),
+        ));
     }
     for h in holdings_tx(db)? {
         if h.task != task && h.root.as_deref() == Some(&root) {
-            let mut conflict = json!({"node":"review","paths":h.paths});
-            h.identify(&mut conflict);
-            return Ok(Some(conflict));
+            let overlapping: Vec<_> = paths
+                .iter()
+                .filter(|file| {
+                    h.paths
+                        .iter()
+                        .any(|scope| overlaps_file(scope, Path::new(file)))
+                })
+                .collect();
+            if !overlapping.is_empty() {
+                let mut conflict = json!({"node":"review","paths":overlapping});
+                h.identify(&mut conflict);
+                return Ok(Some(conflict));
+            }
         }
     }
     Ok(None)
@@ -384,11 +573,22 @@ pub fn review_writer_tx(db: &Connection, task: &str) -> CoreResult<Option<Value>
 pub fn plan_scope_warnings(db: &Connection, task: &str, plan: &Value) -> CoreResult<Vec<Value>> {
     let root = root_tx(db, task)?;
     let holdings = holdings_tx(db)?;
-    let review_holder = review_holder_tx(db, task)?;
-    let Some(nodes) = plan["tasks"].as_array() else { return Ok(Vec::new()); };
-    let dependencies: std::collections::BTreeMap<&str, Vec<&str>> = nodes.iter().filter_map(|n| {
-        Some((n["id"].as_str()?, n["dependencies"].as_array()?.iter().filter_map(Value::as_str).collect()))
-    }).collect();
+    let Some(nodes) = plan["tasks"].as_array() else {
+        return Ok(Vec::new());
+    };
+    let dependencies: std::collections::BTreeMap<&str, Vec<&str>> = nodes
+        .iter()
+        .filter_map(|n| {
+            Some((
+                n["id"].as_str()?,
+                n["dependencies"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect(),
+            ))
+        })
+        .collect();
     let ancestors = |node| {
         let mut pending = vec![node];
         let mut seen = BTreeSet::new();
@@ -410,24 +610,29 @@ pub fn plan_scope_warnings(db: &Connection, task: &str, plan: &Value) -> CoreRes
         }
     };
     for node in nodes.iter().filter(|n| !plan_node_read_only(n)) {
-        let id = node["id"].as_str().ok_or(CoreError::Refused("invalid_plan_node"))?;
+        let id = node["id"]
+            .as_str()
+            .ok_or(CoreError::Refused("invalid_plan_node"))?;
         let scope = strings(&node["scope"])?;
         let paths = absolute(&root, &scope);
         if let Some(held) = owner_blocker_tx(db, &root, &paths)? {
             warn(json!({"reason":"owner_file_lease_held","node":id,"paths":[held.path]}));
         }
-        if let Some(holder) = &review_holder {
+        if let Some((holder, _)) = review_holder_tx(db, task, &paths)? {
             warn(json!({"reason":"checkout_review_held","node":id,"holder_task":holder}));
         }
-        if let Some(holder) = holdings.iter().find(|h| h.task != task
-            && paths.iter().any(|a| h.paths.iter().any(|b| overlaps(a, b))))
-        {
+        if let Some(holder) = holdings.iter().find(|h| {
+            h.task != task && paths.iter().any(|a| h.paths.iter().any(|b| overlaps(a, b)))
+        }) {
             warn(json!({"reason":"write_scope_held","node":id,"holder_task":holder.task}));
         }
-        let scopes = scope.into_iter().map(|s| {
-            let prefix = scope_prefix(&s);
-            (s, prefix)
-        }).collect::<Vec<_>>();
+        let scopes = scope
+            .into_iter()
+            .map(|s| {
+                let prefix = scope_prefix(&s);
+                (s, prefix)
+            })
+            .collect::<Vec<_>>();
         writers.push((id, scopes, ancestors(id)));
     }
     for (index, (id, scope, parents)) in writers.iter().enumerate() {
@@ -436,7 +641,9 @@ pub fn plan_scope_warnings(db: &Connection, task: &str, plan: &Value) -> CoreRes
                 continue;
             }
             if let Some((left, right)) = scope.iter().find_map(|(left, prefix)| {
-                other.iter().find(|(_, other)| prefix_overlaps(prefix, other))
+                other
+                    .iter()
+                    .find(|(_, other)| prefix_overlaps(prefix, other))
                     .map(|(right, _)| (left, right))
             }) {
                 warn(json!({"reason":"independent_write_scope_overlap",
@@ -471,14 +678,22 @@ fn pending_tx(db: &Connection) -> CoreResult<Vec<Value>> {
 }
 /// Peer identities can be disclosed only across the same owner's concrete
 /// checkout. Logical scope reservations alone may span isolated worktrees.
-fn coordinates_with(db: &Connection, h: &Holding, task: &str, assignment: &str) -> CoreResult<bool> {
+fn coordinates_with(
+    db: &Connection,
+    h: &Holding,
+    task: &str,
+    assignment: &str,
+) -> CoreResult<bool> {
     use crate::workspace::worktrees::assignments;
     let task_root = root_tx(db, task)?;
     let root = assignments::root_on(db, task, assignment)?;
     if root.is_none() && assignments::selected(db, task, assignment)? {
         return Ok(false);
     }
-    let root = root.as_deref().map(std::path::Path::to_str).unwrap_or(Some(task_root.as_str()));
+    let root = root
+        .as_deref()
+        .map(std::path::Path::to_str)
+        .unwrap_or(Some(task_root.as_str()));
     let Some(holding_assignment) = h.assignment.as_deref() else {
         return Ok(false);
     };
@@ -514,10 +729,14 @@ fn access_holders(db: &Connection, wait: &Value, paths: &[String]) -> CoreResult
         if holder.task == task && holder.assignment.as_deref() == Some(assignment) {
             continue;
         }
-        let overlap: Vec<_> = paths.iter().filter(|path| {
-            let path = format!("{}/{}", root.trim_end_matches('/'), canonical(path));
-            holder.paths.iter().any(|held| overlaps(&path, held))
-        }).take(8).collect();
+        let overlap: Vec<_> = paths
+            .iter()
+            .filter(|path| {
+                let path = format!("{}/{}", root.trim_end_matches('/'), canonical(path));
+                holder.paths.iter().any(|held| overlaps(&path, held))
+            })
+            .take(8)
+            .collect();
         if !overlap.is_empty() && coordinates_with(db, &holder, task, assignment)? {
             let mut peer = json!({"paths":overlap});
             holder.identify(&mut peer);
@@ -559,9 +778,10 @@ pub fn shared_file_waiters(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    let Some(holder) = holdings_tx(db)?.into_iter().find(|h| {
-        h.task == task && h.assignment.as_deref() == Some(assignment)
-    }) else {
+    let Some(holder) = holdings_tx(db)?
+        .into_iter()
+        .find(|h| h.task == task && h.assignment.as_deref() == Some(assignment))
+    else {
         return Ok(Vec::new());
     };
     let path_on = format!("{}/{}", root_tx(db, task)?.trim_end_matches('/'), path);
@@ -601,25 +821,76 @@ impl Default for NativePolicy {
         }
     }
 }
+/// The last outstanding timed hold on this node. An explicit owner retry
+/// supersedes earlier holds. The claim policy and the driver's timer share
+/// this predicate so a wake cannot leave a node waiting without a deadline.
+fn node_retry_deadline(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    node: &str,
+) -> CoreResult<Option<f64>> {
+    Ok(db.query_row(
+        "SELECT max(json_extract(e.payload_json,'$.retry_not_before'))
+         FROM runtime_events e WHERE e.task_id=?1 AND e.type='ASSIGNMENT_RETRIED'
+           AND json_extract(e.payload_json,'$.revision')=?2
+           AND json_extract(e.payload_json,'$.node')=?3
+           AND json_type(e.payload_json,'$.retry_not_before') IN ('real','integer')
+           AND e.id>coalesce((SELECT max(o.id) FROM runtime_events o
+                 WHERE o.task_id=?1 AND o.type='OWNER_RETRY_REQUESTED'),0)",
+        (task, revision, node),
+        |row| row.get(0),
+    )?)
+}
+
+/// Inspect dependency-ready nodes without observing their checkout.
+pub fn ready_retry_deadline_tx(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    stage: &str,
+    now: f64,
+) -> CoreResult<Option<f64>> {
+    let nodes = super::revision_nodes(db, task, revision)?
+        .into_iter()
+        .map(|(node, _)| node)
+        .collect::<Vec<_>>();
+    let ready = super::dependency_ready(&nodes, stage)?;
+    let mut earliest = None;
+    for node in ready {
+        if let Some(due) = node_retry_deadline(db, task, revision, &node)?
+            .filter(|due| due.is_finite() && *due > now)
+        {
+            earliest = Some(earliest.map_or(due, |current| due.min(current)));
+        }
+    }
+    Ok(earliest)
+}
+
 impl SchedulingPolicy for NativePolicy {
     fn may_claim(&self, db: &Transaction<'_>, task: &str, node: &str) -> CoreResult<bool> {
         self.may_claim_with_checkout(db, task, node, false)
     }
 }
 impl NativePolicy {
-    pub(crate) fn may_claim_with_checkout(&self, db: &Transaction<'_>, task: &str, node: &str, isolated: bool) -> CoreResult<bool> {
+    pub(crate) fn may_claim_with_checkout(
+        &self,
+        db: &Transaction<'_>,
+        task: &str,
+        node: &str,
+        isolated: bool,
+    ) -> CoreResult<bool> {
         let (role,stage,scope,assignment,revision):(String,String,String,Option<String>,i64)=db.query_row(
             "SELECT role,stage,scope_json,assignment_ref,revision FROM runtime_nodes WHERE task_id=? AND revision=(SELECT revision FROM runtime_tasks WHERE task_id=?) AND node_id=?",
             (task,task,node),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
-        let held:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events e JOIN runtime_tasks t USING(task_id)
-            WHERE e.task_id=? AND e.type='ASSIGNMENT_RETRIED' AND json_extract(e.payload_json,'$.revision')=t.revision
-            AND json_extract(e.payload_json,'$.node')=? AND json_extract(e.payload_json,'$.retry_not_before')>?
-            AND e.id>coalesce((SELECT max(o.id) FROM runtime_events o WHERE o.task_id=e.task_id AND o.type='OWNER_RETRY_REQUESTED'),0))",
-            (task,node,self.now_seconds),|r|r.get(0))?;
-        if held {
+        if node_retry_deadline(db, task, revision, node)?
+            .is_some_and(|due| due.is_finite() && due > self.now_seconds)
+        {
             return Ok(false);
         }
-        if crate::workspace::worktrees::assignments::integration_holder(db, &root_tx(db, task)?)?.is_some() {
+        if crate::workspace::worktrees::assignments::integration_holder(db, &root_tx(db, task)?)?
+            .is_some()
+        {
             return Ok(false);
         }
         if stage == "review" {
@@ -628,9 +899,6 @@ impl NativePolicy {
         if node_read_only(db, task, revision, node, &role, &stage)? {
             return Ok(true);
         }
-        if !isolated && review_holder_tx(db, task)?.is_some() {
-            return Ok(false);
-        }
         let scope = effective_scope_tx(db, task, assignment.as_deref(), &scope)?;
         let denied = denied_tx(db, task)?;
         if scope.iter().any(|a| denied.iter().any(|b| overlaps(a, b))) {
@@ -638,6 +906,17 @@ impl NativePolicy {
         }
         let root = root_tx(db, task)?;
         let paths = absolute(&root, &scope);
+        let peer_blocked = if isolated {
+            peer_yield::ready_beneficiary(db, task, node)?
+        } else {
+            !peer_yield::permits(db, task, Some(node), &root, &paths)?
+        };
+        if peer_blocked {
+            return Ok(false);
+        }
+        if !isolated && review_holder_for_node(db, task, node, &root, &paths)?.is_some() {
+            return Ok(false);
+        }
         if owner_blocker_tx(db, &root, &paths)?.is_some() {
             return Ok(false);
         }
@@ -719,15 +998,15 @@ pub(crate) fn write_conflict(db: &Connection, task: &str) -> CoreResult<Option<V
         if node_read_only(db, task, revision, &node, &role, &node_stage)? {
             continue;
         }
-        if let Some(holder) = review_holder_tx(db, task)? {
-            return Ok(Some(
-                json!({"node":node,"holder_task":holder,"paths":[root]}),
-            ));
-        }
         let paths = absolute(
             &root,
             &effective_scope_tx(db, task, assignment.as_deref(), &scope)?,
         );
+        if let Some((holder, overlap)) = review_holder_for_node(db, task, &node, &root, &paths)? {
+            return Ok(Some(
+                json!({"node":node,"holder_task":holder,"paths":overlap}),
+            ));
+        }
         if let Some(held) = owner_blocker_tx(db, &root, &paths)? {
             return Ok(Some(json!({
                 "node":node, "reason":"owner_file_lease_held", "paths":[held.path],
@@ -745,6 +1024,12 @@ pub(crate) fn write_conflict(db: &Connection, task: &str) -> CoreResult<Option<V
                 h.identify(&mut conflict);
                 return Ok(Some(conflict));
             }
+        }
+        if let Some((holder, overlap)) = peer_yield::blocking(db, task, Some(&node), &root, &paths)?
+        {
+            return Ok(Some(
+                json!({"node":node,"holder_task":holder,"paths":overlap}),
+            ));
         }
     }
     Ok(None)
@@ -803,14 +1088,8 @@ pub fn claim_obstacles_tx(
         )?;
         let scope = effective_scope_tx(db, task, assignment.as_deref(), &scope)?;
         let mut item = json!({"node":node,"role":role,"objective":objective,"scope":scope});
-        let backoff: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='ASSIGNMENT_RETRIED'
-             AND json_extract(payload_json,'$.revision')=? AND json_extract(payload_json,'$.node')=?
-             AND json_extract(payload_json,'$.retry_not_before')>?
-             AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='OWNER_RETRY_REQUESTED'),0))",
-            (task, revision, &node, now_seconds),
-            |r| r.get(0),
-        )?;
+        let backoff = node_retry_deadline(db, task, revision, &node)?
+            .is_some_and(|due| due.is_finite() && due > now_seconds);
         let reason = if backoff {
             json!("retry_backoff")
         } else if node_stage == "review" {
@@ -823,9 +1102,11 @@ pub fn claim_obstacles_tx(
             }
         } else if node_read_only(db, task, revision, &node, &role, &node_stage)? {
             json!("claimable")
-        } else if let Some(holder) = review_holder_tx(db, task)? {
+        } else if let Some((holder, paths)) =
+            review_holder_for_node(db, task, &node, &root, &absolute(&root, &scope))?
+        {
             item["holder_task"] = json!(holder);
-            item["paths"] = json!([root]);
+            item["paths"] = json!(paths);
             json!("held")
         } else if let Some(rules) = Some(
             denied
@@ -920,7 +1201,10 @@ struct AccessRequest<'a> {
 
 impl AccessRequest<'_> {
     fn order(&self) -> (Option<&str>, Option<&str>) {
-        (self.wait["created_at"].as_str(), self.wait["wait_id"].as_str())
+        (
+            self.wait["created_at"].as_str(),
+            self.wait["wait_id"].as_str(),
+        )
     }
 
     fn owns(&self, holding: &Holding) -> bool {
@@ -963,7 +1247,9 @@ fn access_dependents(
                 continue;
             }
             if (include_queue && request.queues_behind(blocker))
-                || blocker_holdings.clone().any(|holding| request.is_held_by(holding))
+                || blocker_holdings
+                    .clone()
+                    .any(|holding| request.is_held_by(holding))
             {
                 seen.insert(other);
                 frontier.push(other);
@@ -1002,13 +1288,32 @@ fn predicate_tx(
     if paths.iter().any(|p| denied.iter().any(|d| overlaps(p, d))) {
         return Ok(Some("deny_write_policy"));
     }
+    use crate::workspace::worktrees::assignments;
     let holdings = holdings_tx(db)?;
+    let added = absolute(&root, paths);
+    if assignments::root_on(db, task, assignment)?.is_none()
+        && !assignments::selected(db, task, assignment)?
+        && (!peer_yield::permits_access(db, task, assignment, &root, &added)?
+            || review_holders(
+                db,
+                Some(task),
+                &root,
+                holdings
+                    .iter()
+                    .find(|h| h.task == task && h.assignment.as_deref() == Some(assignment)),
+                None,
+                |held| added.iter().any(|scope| overlaps_file(scope, held)),
+            )?
+            .is_some())
+    {
+        return Ok(Some("active_writer_conflict"));
+    }
     let pending = pending_tx(db)?;
     let mut requests = vec![AccessRequest {
         wait: w,
         task,
         assignment,
-        paths: absolute(&root, paths),
+        paths: added,
     }];
     for other in &pending {
         if other["request_id"] != w["request_id"] {
@@ -1036,13 +1341,20 @@ fn predicate_tx(
         }
         return Ok(Some("active_writer_conflict"));
     }
-    if requests.iter().skip(1).any(|other| request.queues_behind(other)) {
+    if requests
+        .iter()
+        .skip(1)
+        .any(|other| request.queues_behind(other))
+    {
         // Queue precedence must not prevent a holder from advancing when an
         // earlier request is waiting for that same holder to release scope.
         let dependents = access_dependents(0, &requests, &holdings, true);
-        if requests.iter().enumerate().skip(1).any(|(i, other)| {
-            request.queues_behind(other) && !dependents.contains(&i)
-        }) {
+        if requests
+            .iter()
+            .enumerate()
+            .skip(1)
+            .any(|(i, other)| request.queues_behind(other) && !dependents.contains(&i))
+        {
             return Ok(Some("active_writer_conflict"));
         }
     }
@@ -1145,7 +1457,6 @@ pub fn request_access_tx(
             if reason == Some("active_writer_conflict") {
                 w["paths"] = json!(paths.iter().map(|path| canonical(path)).collect::<Vec<_>>());
                 w["reason"] = json!(reason);
-                w["retry_attempt"] = json!(0);
                 w["retry_at"] = json!((chrono::Utc::now() + chrono::Duration::seconds(1))
                     .to_rfc3339_opts(chrono::SecondsFormat::Micros, false));
                 waits::change_tx(db, &mut w)?;
@@ -1209,20 +1520,13 @@ pub fn poll_access_tx(
         }
     }
     let reason = predicate_tx(db, wait, &strings(&wait["paths"])?)?;
-    let attempt = wait["retry_attempt"].as_u64().unwrap_or(0);
-    // Ordinary writer conflicts stay queued at the capped backoff. A cycle of
-    // active holdings returns a denial so one worker can resume.
+    // An unchanged conflict needs a timer, not another durable wait event.
+    // A cycle of active holdings returns a denial so one worker can resume.
     if reason != Some("active_writer_conflict") {
         resolve_tx(db, wait, reason)?;
         return Ok(None);
     }
-    let next = attempt.saturating_add(1);
-    let seconds = [1, 2, 4][(next as usize).min(2)];
-    wait["retry_attempt"] = json!(next);
-    wait["retry_at"] = json!((now + chrono::Duration::seconds(seconds))
-        .to_rfc3339_opts(chrono::SecondsFormat::Micros, false));
-    waits::change_tx(db, wait)?;
-    Ok(Some(std::time::Duration::from_secs(seconds as u64)))
+    Ok(Some(std::time::Duration::from_secs(4)))
 }
 
 pub fn reconcile_access_tx(db: &Transaction<'_>, task: &str, now: &str) -> CoreResult<()> {

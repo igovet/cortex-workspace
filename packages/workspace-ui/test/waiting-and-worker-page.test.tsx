@@ -40,8 +40,8 @@ async function mount(state: WorkspaceState, path = `/m/${LOCAL_MACHINE_ID}/t/t`)
 it("says the task waits for the owner, not that it is working, while its question is open and nothing runs", async () => {
   const stopped = worker({ status: "cancelled" });
   const p = await mount(world({ status: "needs_you" }, [stopped], [question], [{ id: "e-d1", kind: "decision", decisionId: "d1" }]));
-  const line = document.querySelector(".timeline [role=status]");
-  expect(line?.textContent).toBe("Waiting for you");
+  const line = document.querySelector(".dock .ws-waiting[role=status]");
+  expect(line?.textContent).toBe("Waiting for your answer");
   expect(line?.querySelector(".spin")).toBeNull();
   expect(document.querySelector(".timeline")!.textContent).not.toContain("Working…");
   // The header says the same thing.
@@ -56,6 +56,21 @@ it("says the task waits for the owner, not that it is working, while its questio
   expect(document.querySelector(".timeline [role=status]")?.textContent).toBe("Waiting for Backend dev…");
   p.emit(projection("4", world({ status: "working" }, [], []))); await settle();
   expect(document.querySelector(".timeline [role=status]")?.textContent).toBe("Working…");
+});
+
+it("does not claim the owner is needed when the coordinator is idle without a pending action", async () => {
+  await mount(world({ status: "working", warnings: ["waiting_for_memory"], issue: "Waiting for memory" }, [], []));
+  const line = document.querySelector(".timeline [role=status]");
+  expect(line?.textContent).toContain("Waiting for memory");
+  expect(line?.textContent).not.toContain("Waiting for your answer");
+});
+
+it("prioritizes an open owner decision over a simultaneous system wait", async () => {
+  const state = world({ status: "needs_you", warnings: ["waiting_for_files"], filesWait: { message: "Waiting for files", holder: { holderTaskId: "holder", releaseTarget: "a.rs", paths: ["a.rs"] } } }, [], [question]);
+  await mount(state);
+  expect(document.querySelector(".dock .ws-waiting")?.textContent).toBe("Waiting for your answer");
+  expect(document.querySelector(".timeline .ws-waiting")).toBeNull();
+  expect(document.querySelector(".timeline")?.textContent).not.toContain("Waiting for files");
 });
 
 it("explains a wait while decision details are unavailable", async () => {

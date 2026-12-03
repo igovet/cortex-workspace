@@ -5,6 +5,7 @@
  */
 import type { CommandOutputRef } from "@cortex/workspace-domain";
 import { presentToolSemantics } from "@cortex/workspace-domain/tool-presentation";
+import { isBatch, requestedReads, toolTarget } from "./tool-details";
 import { chatToolIcon, nativeRow, summarizeToolRun } from "@cortex/workspace-domain/worker-panel-groups";
 import { isHiddenOperation, isPlumbingOperation } from "@cortex/workspace-domain/timeline-visibility";
 // Framework-free domain presentation keeps both clients' rows consistent without importing a host plugin.
@@ -46,7 +47,7 @@ export function isPlumbingStep(text: string): boolean {
  * Edit a.ts"). The row is the call's, so its name and kind come from the title after it. */
 const ROLE = /^(?:orchestrator|worker-[a-z0-9]+(?:-[a-z0-9]+)*):\s+(?=\S)/;
 export const bareTitle = (title: string) => title.replace(ROLE, "");
-export type DisplayStep = { title?: string; callId?: string; kind?: string; status?: string; path?: string; command?: string; query?: string; ref?: string; input?: string; oldText?: string; newText?: string; output?: string; notice?: string; batchNotice?: string; failure?: string; commandOutputRef?: CommandOutputRef };
+export type DisplayStep = { title?: string; callId?: string; kind?: string; status?: string; path?: string; command?: string; query?: string; ref?: string; input?: string; oldText?: string; newText?: string; output?: string; notice?: string; batchNotice?: string; batchResults?: { id: string; tool: string; status: string }[]; failure?: string; commandOutputRef?: CommandOutputRef };
 export const STEP_PREFIX = "Workspace step: ";
 /** Only the helper's selected presentation fields, never raw protocol JSON. */
 export function displayStep(text?: string): DisplayStep | null {
@@ -61,6 +62,7 @@ export function displayStep(text?: string): DisplayStep | null {
     const out: DisplayStep = {};
     for (const key of ["title","callId","kind","status","path","command","query","ref","input","oldText","newText","output","notice","batchNotice","failure"] as const)
       if (typeof value[key] === "string") out[key] = key === "title" ? bareTitle(value[key]) : value[key];
+    if (Array.isArray(value.batchResults)) out.batchResults = value.batchResults.slice(0, 8).filter((r: any) => r && typeof r.id === "string" && typeof r.tool === "string" && typeof r.status === "string");
     const ref = value.commandOutputRef;
     if (ref && typeof ref.attemptId === "string" && typeof ref.toolCallRef === "string" && ref.toolCallRef.startsWith("native-command:") &&
         out.callId === `cortex-broker:${ref.attemptId}:${ref.toolCallRef}` &&
@@ -110,7 +112,11 @@ export function viewOfDetail(d: DisplayStep): StepView {
     tool_kind: d.kind, raw_input: { path: d.path, command: d.command, query: d.query, report_id: d.ref, skill: d.ref } };
   const row = nativeRow(event), icon = chatToolIcon(event);
   const kind: StepKind = icon === "Eye" ? "read" : icon === "Pencil" ? "edit" : icon === "SquareTerminal" ? "shell" : icon === "Search" ? "search" : "other";
-  const target = row.summary ?? (kind === "search" ? d.query ?? "" : "");
+  if (isBatch(d.title)) {
+    const count = requestedReads(d.input);
+    return { ...view("other", "Read batch", count ? `${count} requested` : "", d), icon: "eye", event };
+  }
+  const target = row.summary ?? (kind === "search" ? d.query : undefined) ?? (row.label.includes(": ") ? "" : toolTarget(d.input)) ?? "";
   return { ...view(kind, row.label, kind === "read" && isProjectRoot(target) ? PROJECT_ROOT : target, d), event };
 }
 /** A step named in words: its first word still tells a read from an edit. */
@@ -132,11 +138,16 @@ export const stepLabel = (s: DisplayStep) => viewOfDetail(s).label;
 
 /** Paseo's overview line (summarizeToolRun), word for word: "Edited 28 files, ran 35 commands, read 53 files, and used 1 other tool". */
 export function summarizeSteps(steps: readonly StepView[]): string {
-  return summarizeToolRun(steps.map((s, id) => ({
+  const other = steps.filter(s => !isBatch(s.detail?.title ?? s.source ?? s.label));
+  const batches = steps.length - other.length;
+  const summary = summarizeToolRun(other.map((s, id) => ({
     ...(s.event ?? { type: "tool_call", text: "", createdAt: "", title: s.label,
       tool_kind: s.kind === "shell" ? "execute" : s.kind,
       raw_input: s.kind === "shell" ? {command:s.target} : {path:s.target} }), id,
   })));
+  if (!batches) return summary;
+  const label = `Requested ${batches} read batch${batches === 1 ? "" : "es"}`;
+  return summary ? `${summary}, ${label.toLowerCase()}` : label;
 }
 /** The line a fold shows: how long the turn worked, what it did, and anything that needs a look. */
 export function workedText(took: string, steps: readonly StepView[], failed: number) {
@@ -161,9 +172,9 @@ function activityView(a: Step, detail: DisplayStep | null, text: string): StepVi
   if (detail) return viewOfDetail({...detail, title: isToolName(text) ? text : detail.title});
   const raw = isToolName(text) ? text : a.code && isToolName(a.code) ? a.code : null;
   if (raw) return viewOfDetail({title:raw});
-  if (a.command) return view("shell", "Shell", a.text);
-  // A recorded edit names its file, so its row opens that file in Code like any edit row.
-  if (a.kind === "edit") return view("edit", "Edit", a.code ?? a.text, a.code ? { path: a.code } : null);
+  if (a.command) return view("shell", ["passed", "failed"].includes(a.command.state) ? "Ran" : "Shell", a.text);
+  // Preserve an explicit recorded outcome when a historical edit has no display-step payload.
+  if (a.kind === "edit") return view("edit", a.error ? "Edit failed" : a.text === "Edited" ? "Edited" : "Edit", a.code ?? a.text, a.code ? { path: a.code } : null);
   const step = named(text);
   return { ...step, target: a.code && !IDENTIFIER.test(a.code.trim()) ? a.code : step.target };
 }
@@ -175,6 +186,7 @@ const detailOperation = (title: string) => operation(title)?.name ?? title.trim(
  *  output. Plumbing visibility is decided before a row is built. */
 export function hasRecordedDetail(step: StepView): boolean {
   const title = step.source ?? step.detail?.title ?? step.label;
+  if (isBatch(title) || isBatch(step.detail?.title)) return true;
   if (FILE_TOOLS.has(detailOperation(title))) return false;
   const file = step.kind === "read" || step.kind === "edit" || /^(read|edit)$/.test(step.detail?.kind ?? "");
   // A file call names its path; a plain sentence ("Read failed") has no call to record. A read without a path (read_batch,

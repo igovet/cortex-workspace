@@ -10,7 +10,7 @@ const STATES = [
   ["question", "/m/<M>/t/c-ask", ".dc .dc-q"],
   ["working", "/m/<M>/t/c-work", ".queue .qrow"],
   ["result", "/m/<M>/t/c-done", ".rcard"],
-  ["coordinator", "/m/<M>/t/c-work/workers/cortex", ".livepane .ev-note"],
+  ["coordinator", "/m/<M>/t/c-work/workers/cortex", ".task-conversation-column .timeline"],
 ];
 const SIZES = [[1280, 800], [1920, 1080], [960, 540], [390, 844]];
 
@@ -35,6 +35,18 @@ await main(async () => {
         const size = await capture(name);
         made.push({file: name + ".png", window: size, viewport: actual.slice(0, 2), page_scrolls_sideways: actual[2], rows});
       }
+    }
+  }
+  for (const phone of [false, true]) {
+    const route = encodeURIComponent("/m/<M>/t/c-work" + (phone ? "" : "/workers"));
+    await host.load(base + "?world=conversation&teamOutcomes&dark&route=" + route + (phone ? "&phone" : ""));
+    await host.wait("document.querySelector('.ws-team-role')");
+    if (phone) await host.js("document.querySelector('.ws-right-backdrop')?.click()");
+    for (const width of phone ? [390, 320] : [1420, 1150, 1024]) {
+      await host.resize(width, phone ? 820 : 900);
+      await host.wait("innerWidth === " + width);
+      await host.js(probe("team-outcome-fit.js"));
+      await capture("team-outcomes-" + width);
     }
   }
   console.log(JSON.stringify(made));

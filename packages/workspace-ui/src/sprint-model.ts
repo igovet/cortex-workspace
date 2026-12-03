@@ -14,25 +14,26 @@ export function planningAsks(sprint: Sprint, session: TaskSession | undefined): 
   return asked ? [{ id: "planning", text: asked.text, from: "", at: asked.at ?? null, options: (asked.options ?? []).map(label => ({ label })), answer: null }] : [];
 }
 
-export type ThreadEntry = { key: string; kind: "qa" | "note" | "message" | "event"; text: string; question?: string; at: number | null; attachments?: AttachmentInput[] };
+export type ThreadEntry = { key: string; kind: "qa" | "note" | "message" | "event"; text: string; question?: string; description?: string; options?: Ask["options"]; at: number | null; attachments?: AttachmentInput[] };
 /** The planning conversation in order. A settled question reads with its answer, however each side was recorded. */
 export function planningThread(sprint: Sprint, session: TaskSession | undefined, showQuestion: boolean): ThreadEntry[] {
   const asked = (session?.decisions ?? []).filter(d => d.kind === "question");
   const settled = asked.filter(d => d.answer && !d.held), open = showQuestion ? openPlanningQuestion(sprint) : null, out: ThreadEntry[] = [];
-  let question: string | null = null;
-  const flush = (key: string) => { if (question !== null) out.push({ key: `note:${key}`, kind: "note", text: question, at: null }); question = null; };
+  let question: Sprint["conversation"][number] | null = null;
+  const flush = (key: string) => { if (question !== null) out.push({ key: `note:${key}`, kind: "note", text: question.text, at: null }); question = null; };
   sprint.conversation.forEach((entry, i) => {
     if (entry === open) return;
-    if (entry.kind === "question") { flush(String(i)); question = entry.text; return; }
+    if (entry.kind === "question") { flush(String(i)); question = entry; return; }
     if (entry.kind !== "answer") { flush(String(i)); out.push({ key: `${entry.kind}:${i}`, kind: entry.kind, text: entry.text, at: entry.at ?? null, attachments: entry.attachments }); return; }
     // An answer still waiting for the rest of its batch stays on its tab.
     if (asked.some(d => d.held && d.answer?.text === entry.text)) return;
     const at = settled.findIndex(d => d.answer!.text === entry.text), decision = at < 0 ? null : settled.splice(at, 1)[0];
-    out.push({ key: `qa:${decision?.id ?? i}`, kind: "qa", question: decision?.text ?? question ?? "", text: entry.text, at: decision?.answer?.at ?? entry.at ?? null, attachments: entry.attachments?.length ? entry.attachments : decision?.answer?.attachments });
+    out.push({ key: `qa:${decision?.id ?? i}`, kind: "qa", question: decision?.text ?? question?.text ?? "", description: decision?.description,
+      options: decision?.options ?? question?.options?.map(label => ({ label })), text: entry.text, at: decision?.answer?.at ?? entry.at ?? null, attachments: entry.attachments?.length ? entry.attachments : decision?.answer?.attachments });
     question = null;
   });
   flush("end");
-  return [...out, ...settled.map((d): ThreadEntry => ({ key: `qa:${d.id}`, kind: "qa", question: d.text, text: d.answer!.text, at: d.answer!.at, attachments: d.answer!.attachments }))];
+  return [...out, ...settled.map((d): ThreadEntry => ({ key: `qa:${d.id}`, kind: "qa", question: d.text, description: d.description, options: d.options, text: d.answer!.text, at: d.answer!.at, attachments: d.answer!.attachments }))];
 }
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
@@ -53,11 +54,12 @@ function wordOf(view: TaskView, next: boolean, index: WorkspaceIndex): Word {
     case "stopping": return { text: "Stopping", tone: "st-warn", icon: "hourglass", group: "working" };
     case "needs_you": return { text: "Needs you", tone: "st-warn", icon: "question", group: "needs" };
     case "review": return { text: "Review", tone: "st-idle", icon: "eye", group: "needs" };
-    case "ready_to_merge": return { text: readyLabel(t, view.target), tone: "st-merge", icon: "merge", group: "ready" };
+    case "ready_to_merge": return { text: view.project.hasGit === false ? "Ready to finish" : readyLabel(t, view.target), tone: "st-merge", icon: "merge", group: "ready" };
     case "failed": return { text: "Run failed", tone: "st-bad", icon: "x-circle", group: "needs" };
     case "cancelled": return { text: "Run cancelled", tone: "st-idle", icon: "x-circle", group: "needs" };
     case "closed_unverified": return { text: view.fact.text, tone: "st-idle", icon: "alert", group: "unverified" };
-    case "done": return t.integration?.automatic ? { text: view.fact.text, tone: "st-idle", icon: "check", group: "closed" }
+    case "done": return view.project.hasGit === false && (t.integration || t.work === "merged") ? { text: "Done", tone: "st-idle", icon: "check", group: "closed" }
+      : t.integration?.automatic ? { text: view.fact.text, tone: "st-idle", icon: "check", group: "closed" }
       : t.integration?.method === "commit" ? { text: `Committed to ${t.integration.targetBranch}`, tone: "st-idle", icon: "check", group: "closed" } : t.work === "merged" ? { text: "Merged", tone: "st-merge", icon: "merge", group: "merged" }
       : { text: t.closedAs === "external" ? "Done outside the app" : t.closedAs === "cancel" ? "Cancelled" : "Closed as is", tone: "st-idle", icon: t.closedAs === "cancel" ? "x-circle" : "circle", group: "closed" };
     case "draft": {
@@ -229,7 +231,7 @@ export function queueStall(index: WorkspaceIndex, sprint: Sprint): { reason: str
   const first = drafts[0], dep = first.task.dependencies.map(id => index.byId.get(id)).find(d => !d || !dependencyReady(d.task));
   return dep ? { reason: `${first.task.title} waits for ${dep.task.title} to reach ${readyStep(dep.task, dep.target, dep.project.hasGit)}`, taskId: dep.id } : { reason: `${first.task.title} waits for a task that is not loaded`, taskId: null };
 }
-export const SPRINT_CLOSE_NOTE = "The sprint and its tasks move to the Archive, including tasks that haven’t started. The automatic queue stops. Nothing is discarded: worktrees, branches and unmerged work are kept.";
+export const SPRINT_CLOSE_NOTE = "The sprint and its tasks move to the Archive, including tasks that haven’t started. The automatic queue stops. Nothing is discarded.";
 
 /** A worktree sprint whose tasks each get their own worktree: every sprint saved before the shared option, and a new one that chose it. Only Manual runs these. */
 export const separateWorktrees = (sprint: Pick<Sprint, "checkout">) => sprint.checkout?.kind === "worktree" && sprint.checkout.shared !== true;

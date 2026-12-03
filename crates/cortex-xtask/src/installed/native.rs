@@ -212,7 +212,12 @@ pub fn state(home: &Path, root: &Path, channel: &Channel) -> Res<Option<String>>
     Ok((!out.is_empty()).then_some(out))
 }
 
-pub fn evidence(home: &Path, root: &Path, channel: &Channel, paused: bool) -> Res<Vec<(&'static str, Value)>> {
+pub fn evidence(
+    home: &Path,
+    root: &Path,
+    channel: &Channel,
+    paused: bool,
+) -> Res<Vec<(&'static str, Value)>> {
     let db = channel.store_db(home, root)?;
     let row = query(
         &db,
@@ -297,14 +302,21 @@ pub fn journey(input: &Input, backend: &str, channel: &Channel) -> Res<()> {
         input.click("New task", &[], false)?;
         wait("native task editor", || input.has("Describe the task", &[]))?;
         input.fill("Describe the task", title)?;
-        input.click("Project folder", &["radio button"], true)?;
+        wait("native task defaults to the current project branch", || {
+            Ok(input.has("Working branch", &["combo box"])?
+                && input.nodes()?.iter().any(|node| {
+                    node.role == "menu item"
+                        && node.name == "main (project folder)"
+                        && node.selected
+                }))
+        })?;
         input.click("Save draft", &[], false)?;
         wait("native draft saved", || {
             Ok(!input.has("Save draft", &[])? && input.find(title, &["link"], true)?.is_some())
         })?;
         input.click(title, &["link"], true)?;
-        wait("native task details", || {
-            input.has("Task progress and details", &["panel"])
+        wait("native task conversation", || {
+            Ok(input.find_in(TASK_COMPOSER, "Start")?.is_some())
         })?;
         // Start, Stop and Resume are the task composer's one action button; the title band has none of them.
         input.click_in(TASK_COMPOSER, "Start")?;

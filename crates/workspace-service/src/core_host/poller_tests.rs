@@ -98,19 +98,39 @@ async fn linked_registrations_share_commit_wakes_but_not_projection_readers() {
             .current_dir(&main)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid"])
-            .args(args).output().unwrap();
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
         assert!(result.status.success(), "{args:?}: {result:?}");
     };
     git(&["init", "-qb", "main"]);
-    git(&["-c", "commit.gpgsign=false", "commit", "-qm", "Base", "--allow-empty"]);
+    git(&[
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "Base",
+        "--allow-empty",
+    ]);
     git(&["worktree", "add", "-qb", "linked", linked.to_str().unwrap()]);
     project_guard::reserve(&linked).unwrap();
     let main_key = key(&main).unwrap();
     let linked_key = key(&linked).unwrap();
-    assert!(Arc::ptr_eq(&main_key.commit_signal(), &linked_key.commit_signal()));
+    assert!(Arc::ptr_eq(
+        &main_key.commit_signal(),
+        &linked_key.commit_signal()
+    ));
     let store = Store::open(main_key, OpenMode::Initialize).unwrap();
-    for (project, root, draft) in [("p-main", &main, "main-draft"), ("p-linked", &linked, "linked-draft")] {
+    for (project, root, draft) in [
+        ("p-main", &main, "main-draft"),
+        ("p-linked", &linked, "linked-draft"),
+    ] {
         store.write(|db| {
             db.execute("INSERT INTO workspace_projects VALUES (?,?,?,'now',1)", (project, root.to_str(), actor()))?;
             db.execute("INSERT INTO workspace_tasks(task_id,project_id,description,created_at) VALUES (?,?,'Draft','now')",
@@ -125,12 +145,22 @@ async fn linked_registrations_share_commit_wakes_but_not_projection_readers() {
         let events = events.clone();
         tokio::task::spawn_blocking(move || {
             let registration = registry.registration(project).unwrap();
-            registry.projected(root, project.into(), registration, events, |reader| {
-                reader.query(CoreQuery::TasksPage(Page { target: project.into(), cursor: None, limit: 10 }))
-            }).unwrap()
+            registry
+                .projected(root, project.into(), registration, events, |reader| {
+                    reader.query(CoreQuery::TasksPage(Page {
+                        target: project.into(),
+                        cursor: None,
+                        limit: 10,
+                    }))
+                })
+                .unwrap()
         })
     };
-    for (project, root, draft) in [("p-main", main.clone(), "main-draft"), ("p-linked", linked, "linked-draft"), ("p-main", main, "main-draft")] {
+    for (project, root, draft) in [
+        ("p-main", main.clone(), "main-draft"),
+        ("p-linked", linked, "linked-draft"),
+        ("p-main", main, "main-draft"),
+    ] {
         let value = serde_json::to_value(read(root, project).await.unwrap()).unwrap();
         let tasks = value["data"]["value"]["items"].as_array().unwrap();
         assert_eq!(tasks.len(), 1, "{value}");
@@ -142,7 +172,10 @@ async fn linked_registrations_share_commit_wakes_but_not_projection_readers() {
 fn commit(store: &Store, project: &str, version: i64) {
     store
         .write(|db| {
-            db.execute("UPDATE workspace_tasks SET version = ? WHERE task_id = 'task'", [version])?;
+            db.execute(
+                "UPDATE workspace_tasks SET version = ? WHERE task_id = 'task'",
+                [version],
+            )?;
             cortex_core::store::append_public_tx(db, project, "task", "task", version)?;
             Ok(())
         })
@@ -318,7 +351,12 @@ async fn check_early_wal_hint(slow_commit: bool) {
     // The other connection emits no local signal and its WAL is outside
     // the test watch. A bounded recheck observes the durable write.
     raw_update(&database, "early", 0);
-    advance(if slow_commit { WAL_FINAL_RECHECK } else { COALESCE }).await;
+    advance(if slow_commit {
+        WAL_FINAL_RECHECK
+    } else {
+        COALESCE
+    })
+    .await;
     let event = at_this_tick(|| received.try_recv().ok()).await;
     delta(&event, "early", "1", "1", "2");
     at_this_tick(|| reads.try_recv().ok()).await;
@@ -355,7 +393,8 @@ async fn checkpoint_bursts_preserve_one_committed_delta() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_commit_during_a_blocked_poll_keeps_one_trailing_read_and_does_not_block_other_projects() {
+async fn a_commit_during_a_blocked_poll_keeps_one_trailing_read_and_does_not_block_other_projects()
+{
     let slow = Fixture::new();
     let fast = Fixture::new();
     let (events, mut received) = broadcast::channel(16);
@@ -398,7 +437,10 @@ async fn a_commit_during_a_blocked_poll_keeps_one_trailing_read_and_does_not_blo
     let trailing = at_this_tick(|| received.try_recv().ok()).await;
     delta(&leading, "slow", "1", "1", "2");
     delta(&trailing, "slow", "2", "7", "8");
-    assert_eq!(leading["batch"]["generation"], trailing["batch"]["generation"]);
+    assert_eq!(
+        leading["batch"]["generation"],
+        trailing["batch"]["generation"]
+    );
     slow_reads.try_recv().unwrap(); // one trailing poll
     fast_reads.try_recv().unwrap(); // one signaled poll
 
@@ -505,9 +547,7 @@ async fn a_blocking_read_cannot_keep_a_removed_poller_alive_or_send_its_drained_
 
     release.send(()).unwrap();
     release_new.send(()).unwrap();
-    at_this_tick(|| {
-        (old_slot.upgrade().is_none() && new_slot.upgrade().is_none()).then_some(())
-    })
-    .await;
+    at_this_tick(|| (old_slot.upgrade().is_none() && new_slot.upgrade().is_none()).then_some(()))
+        .await;
     assert!(received.try_recv().is_err());
 }

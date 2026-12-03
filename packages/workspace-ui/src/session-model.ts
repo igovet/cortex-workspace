@@ -1,4 +1,4 @@
-import { acceptedVersionSuffix, automaticQueueOf, readableCheckReason, ACCESS_MODES, effortLabel, emptySession, engineLabel, isOpen, LANGUAGES, machineDefaults } from "@cortex/workspace-domain";
+import { sessionInState, acceptedVersionSuffix, automaticQueueOf, readableCheckReason, ACCESS_MODES, effortLabel, emptySession, engineLabel, isOpen, LANGUAGES, machineDefaults } from "@cortex/workspace-domain";
 import type { Check, Decision, EngineKey, Machine, Message, SessionOptions, TaskSession, TaskSettings, Worker, WorkerRoute, WorkerStatus } from "@cortex/workspace-domain";
 import { automaticAcceptanceHold, automaticStaleResultHold, staleResult, clock, interruptedTurn, ownerHold, currentModelId, plainChoice, readyLabel, readyStep, replanStopping, sameBranch, type TaskView, type WorkspaceIndex } from "./selectors";
 import { inTask, plainReason, resourceWaitLabel, STATUS_SETTINGS_PAGE } from "./status-text";
@@ -104,7 +104,7 @@ function composerMode(v: TaskView): ComposerMode {
 export function sessionModel(index: WorkspaceIndex, id: string): SessionModel | null {
   const view = index.byId.get(id);
   if (!view) return null;
-  const recorded = index.state.sessions.find(s => s.taskId === id) ?? emptySession(id);
+  const recorded = sessionInState(index.state, id) ?? emptySession(id);
   const session = view.task.workerPlan ? { ...recorded, plan: view.task.workerPlan } : recorded;
   const workers = view.workers, messages = index.state.messages.filter(m => m.taskId === id);
   const nodes = session.plan?.nodes ?? [], byId = new Map(workers.map(w => [w.id, w]));
@@ -171,6 +171,8 @@ function chipOf(m: SessionModel): Chip {
   if (m.view.unknown && replanStopping(task)) return { icon: "loader", tone: "st-warn", spin: true, text: "Changing the plan" };
   if (m.view.unknown && task.status !== "stopping") return { icon: "alert", tone: "st-idle", text: m.mode === "unconfirmed" ? "Not confirmed" : m.view.fact.text };
   if (m.view.ownerDecision) return { icon: m.view.fact.icon ?? "question", tone: "st-warn", text: "Needs you" };
+  if (ownerHold(m.view)?.code === "task_effects_unsettled" && ownerHold(m.view)?.nextActor === "owner")
+    return { icon: "alert", tone: "st-warn", text: "Needs you" };
   if (m.view.ownerIntegration) return { icon: "merge", tone: "st-warn", text: "Needs you", next: "Confirm integration" };
   if (m.view.waitFact) return { ...m.view.waitFact, icon: "hourglass" };
   if (m.view.automaticFact) return { ...m.view.automaticFact, icon: m.view.automaticFact.icon ?? "hourglass" };
@@ -246,6 +248,11 @@ export const workerModel = (w: Pick<Worker, "route" | "status">, label: (route: 
 export const modeLabel = (id: string) => ACCESS_MODES.find(m => m.id === id)?.label ?? id;
 export const languageLabel = (id: string) => LANGUAGES.find(l => l.id === id)?.label ?? id;
 /** A machine with no way to resume ends the run on Stop, and the button says so. */
+export function stopTaskBlocked(view: TaskView): string | undefined {
+  if (view.task.status !== "working" && view.task.status !== "needs_you") return "This task is not running";
+  if (view.unknown) return "Unavailable until this task's state is confirmed";
+  if (view.machine.connection !== "connected") return `${view.machine.name} is offline`;
+}
 export const stopLabel = (resumable: boolean) => resumable ? "Stop" : "End run";
 /** A task with no route of its own runs on what its machine sets for every task. */
 export const usesMachineRoute = (m: SessionModel) => !m.view.task.settings.model;

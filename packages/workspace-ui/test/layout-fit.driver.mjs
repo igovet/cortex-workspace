@@ -3,7 +3,7 @@
 //
 // To add a screen held to the full rules, add one entry to SCREENS below: a name, its route, what must be on screen when it is ready, and its sizes.
 // Screens not moved to the layout primitives yet stay in KEPT and the flows in run(), under the row and reason rules only.
-import {Host, startXvfb, engineEnv, main, sleep, probe, quote, join, writeJson, sub, TimeoutError} from "./rendered/webkit.mjs";
+import {Host, startXvfb, engineEnv, main, sleep, probe, quote, join, writeJson, sub, TimeoutError, xdotool} from "./rendered/webkit.mjs";
 
 const base = process.argv[2], label = process.argv[3], extra = process.argv.slice(4), evidence = "/evidence";
 const json = JSON.stringify;
@@ -78,6 +78,8 @@ const SCREENS = [
 const at = route => "route=" + quote(route);
 const FRAME = "document.querySelector('.titlebar') && !document.querySelector('.l-startup')";
 const on = selector => FRAME + " && document.querySelector(" + json(selector) + ")";
+const CODE_READY = on(".ebody .code .cl .c, .ebody .cm-content")
+  + " && document.querySelector('.ecrumb button[aria-label=\"File actions\"]')";
 const MS = "/settings/machine/<M>/";
 const PAGES = [
   ["home", at("/m/<M>"), on(".home")],
@@ -88,7 +90,7 @@ const PAGES = [
   ["project-board", at("/m/<M>/p/p/board"), on(".board-wrap .card")],
   ["project-list", at("/m/<M>/p/p/list"), on(".l-work .l-page-body > *")],
   ["git", at("/m/<M>/p/p/git"), on(".git-sum") + " && document.querySelector('.hrow')"],
-  ["code", at("/m/<M>/p/p/code?file=<FILE>"), on(".cm-content") + " && document.querySelector('.ecrumb button')"],
+  ["code", at("/m/<M>/p/p/code?file=<FILE>"), CODE_READY],
   ["worktrees", at("/m/<M>/p/p/worktrees"), on(".l-work .l-page-body > *")],
   ["knowledge", at("/m/<M>/p/p/knowledge"), on(".l-work .l-page-body > *")],
   ["project-settings", at("/m/<M>/p/p/settings"), on(".l-work .l-page-body > *")],
@@ -134,9 +136,31 @@ for (const [name, query, ready] of TASKS) SCREENS.push([name + "-wide-sidebar", 
 // A running task with a long Russian message and a pasted image in its queue: the row stays one line, its files are not shown in it.
 const QUEUED_ROW = on(".queue .qrow .qrow-end");
 SCREENS.push(["task-queued", task_at("r-now") + "&queued=r-now", QUEUED_ROW, FULL], ["task-queued-dark", task_at("r-now") + "&queued=r-now&dark=1", QUEUED_ROW, [[1280, 800]]]);
-// Two real sidebar task rows with long automatic reasons. Their visible labels must retain width,
-// keep the owner status on the same row, avoid protocol underscores, and link to distinct tasks.
-const SIDEBAR_REASONS = "(()=>{const rows=[...document.querySelectorAll('.sidebar .task-row')].filter(r=>/\\/t\\/(auto-cont|auto-files)$/.test(r.getAttribute('href')||''));const data=rows.map(r=>{const title=r.querySelector('.trunc'),sig=r.querySelector('.sig'),rr=r.getBoundingClientRect(),tr=title?.getBoundingClientRect(),sr=sig?.getBoundingClientRect();return {location:r.closest('.sb-work')?'work':'project',project:r.closest('.tasks')?.previousElementSibling?.querySelector('.proj .trunc')?.textContent||'',href:r.getAttribute('href'),title:title?.textContent||'',sig:sig?.textContent||'',row:[rr.left,rr.right,rr.top,rr.bottom],titleBox:tr&&[tr.left,tr.right,tr.width],sigBox:sr&&[sr.left,sr.right,sr.width]}});const sb=document.querySelector('.sidebar .sb-scroll'),sideways=sb?sb.scrollWidth-sb.clientWidth:-1;return {data,sideways,ok:sideways===0&&data.length===2&&new Set(data.map(x=>x.href)).size===2&&data.every(x=>x.location===(document.querySelector('.sb-work')?'work':'project'))&&data.filter(x=>x.location==='work').every(x=>x.project.length>10)&&data.every(x=>x.title.length>10&&x.titleBox&&x.titleBox[2]>20&&!x.sig.includes('_')&&x.sigBox&&x.sigBox[2]>20&&x.titleBox[1]<=x.sigBox[0]+1)}})()";
+// The glyph sits two pixels below the line-box centre to align its ink with the title. Hover and keyboard focus expose the same full label
+// that assistive technology receives, including the status of each automatic continuation.
+const SIDEBAR_REASONS = `(() => {
+  const rows = [...document.querySelectorAll(".sidebar .task-row")].filter(r => /\\/t\\/(auto-cont|auto-files)$/.test(r.getAttribute("href") || ""));
+  const data = rows.map(row => {
+    const title = row.querySelector(".sb-row-title > .trunc"), icon = row.querySelector(".sb-row-state > .i");
+    const middle = document.createElement("span");
+    middle.style.cssText = "display:inline-block;width:0;height:0;vertical-align:middle";
+    title.prepend(middle);
+    const textMiddle = middle.getBoundingClientRect().top;
+    middle.remove();
+    const box = title.getBoundingClientRect(), glyph = icon.getBoundingClientRect();
+    const status = row.querySelector(".sig")?.textContent || "", label = row.getAttribute("aria-label") || "";
+    const project = row.closest(".tasks")?.previousElementSibling?.querySelector(".proj .trunc")?.textContent || "";
+    return {href: row.getAttribute("href"), active: !!row.closest(".sb-work"), project, status, label, title: title.textContent,
+      width: box.width, glyphWidth: glyph.width, overlap: glyph.right > box.left,
+      centerOffset: glyph.top + glyph.height / 2 - textMiddle,
+      tooltip: row.getAttribute("data-tooltip") === "" ? label : row.getAttribute("data-tooltip")};
+  });
+  const scroller = document.querySelector(".sidebar .sb-scroll");
+  return {data, ok: scroller.scrollWidth === scroller.clientWidth && data.length === 2 && new Set(data.map(x => x.href)).size === 2 &&
+    data.every(x => x.active === !!document.querySelector(".sb-work") && (!x.active || x.project.length > 10) &&
+      x.title.length > 10 && x.width > 20 && x.glyphWidth === 14 && !x.overlap && Math.abs(x.centerOffset) <= 0.5 &&
+      x.status.length > 0 && !x.status.includes("_") && x.label.includes(x.status) && x.tooltip === x.label)};
+})()`;
 SCREENS.push(["sidebar-automatic-reasons", at("/m/<M>/p/p/board") + "&sidebarRows=1", "document.querySelector('.sidebar .task-row a,.sidebar .task-row')", [[1280, 800], [1024, 768], [960, 540]]]);
 SCREENS.push(["sidebar-phone-drawer", at("/m/<M>/p/p/board") + "&phoneapp&menu&sidebarRows=1&sidebarActive",
   "document.querySelector('.ws-drawer .sb-work .proj')", [[390, 844]]]);
@@ -146,7 +170,10 @@ SCREENS.push(["sidebar-sprint", board_at("b-run") + "&sidebar=260&sidebarActive"
 const OUTPUT_SCREENS = [["task-output-workers", review_at("out/workers/w-out"), "document.querySelector('.stream button.fold')"], ["task-output-conversation", review_at("out"), "document.querySelector('.timeline button.fold')"]];
 for (const [name, query, ready] of OUTPUT_SCREENS) SCREENS.push([name, query, ready, [[1280, 800]]]);
 // The runtime's stop question with long consequences, a Recommended mark and its targets: each answer is one row inside the card.
-SCREENS.push(["stopq-conversation", "world=conversation&stopq=1&route=" + quote("/m/<M>/t/c-ask"), "document.querySelector('.dc-opts-rows .opt .sub') && document.querySelector('.ws-dc-targets .btn')", [...NARROW, ...OWNER]]);
+const stopQuestion = "world=conversation&stopq=1&route=" + quote("/m/<M>/t/c-ask");
+const stopTargets = "document.querySelector('.dc-opts-rows .opt .sub') && document.querySelector('.ws-dc-targets a')";
+SCREENS.push(["stopq-conversation", stopQuestion, stopTargets, [...NARROW, ...OWNER]],
+  ["stopq-phone", stopQuestion + "&phone", stopTargets, [[390, 844]]]);
 // A sprint planned by a runtime task: that task's conversation (question, steps, team bar, composer) and its Workers, on the sprint.
 SCREENS.push(["sprint-planning-task", "world=conversation&planningSprint=1&route=" + quote("/m/<M>/p/p/s/ps/planning"), "document.querySelector('section.task-panel[aria-label=Conversation] .dc-q') && document.querySelector('.ws-team')", [...NARROW, ...OWNER]],
   ["sprint-planning-workers", "world=conversation&planningSprint=1&route=" + quote("/m/<M>/p/p/s/ps/workers"), "document.querySelector('.wlist .wcard') && document.querySelector('.livepane')", [...NARROW, [1280, 800]]]);
@@ -216,7 +243,36 @@ const OPEN_HOLD = [press(".titlebar button", "See what is needed"), HOLD_CARD];
 const OPEN_STALE_HOLD = [OPEN_HOLD[0], STALE_CARD];
 const CLOSE_HOLD = [press(".chat-review-hold button", "Close as is…"), 'document.querySelector(\'dialog[open][data-dialog="Close task"] [data-bar=dialog]\')'];
 const REPAIR_HOLD = [press(".chat-review-hold button", "Let the agent fix it"), REPAIR_SENT];
+const answerOffset = "document.querySelector('.dc-answer textarea').getBoundingClientRect().top - document.querySelector('.dc-q').getBoundingClientRect().top";
+const emptyTask = "world=pages&emptyHistory&route=" + quote("/m/<M>/t/c-work");
+const dockAtBottom = "Math.abs(document.querySelector('.task-conversation .dock').getBoundingClientRect().bottom - document.querySelector('.task-conversation-column').getBoundingClientRect().bottom) <= 1";
+const radioCentered = `(() => {
+  const dot = [...document.querySelectorAll('.dc-radio-dot')].find(el => el.getBoundingClientRect().width > 0);
+  if (!dot) return false;
+  const d = dot.getBoundingClientRect(), r = dot.parentElement.getBoundingClientRect();
+  return d.width === 8 && d.height === 8 && Math.abs(d.x + d.width / 2 - r.x - r.width / 2) <= .5 && Math.abs(d.y + d.height / 2 - r.y - r.height / 2) <= .5;
+})()`;
+const rightDrawerFits = selector => `(() => {
+  const panel = document.querySelector(${JSON.stringify(selector)});
+  const toggle = document.querySelector('.titlebar .right-panel-toggle[aria-pressed=true]');
+  if (!panel || !toggle) return false;
+  const r = panel.getBoundingClientRect(), t = toggle.getBoundingClientRect();
+  return Math.abs(r.right - innerWidth) <= 1 && Math.abs(r.bottom - innerHeight) <= 1
+    && Math.abs(r.top - document.querySelector('.titlebar').getBoundingClientRect().bottom) <= 1
+    && Math.abs(r.width - Math.min(innerWidth * .86, 320)) <= 1
+    && toggle.contains(document.elementFromPoint(t.x + t.width / 2, t.y + t.height / 2));
+})()`;
+const openRight = "document.querySelector('.titlebar .right-panel-toggle').click()";
 const FLOWS = [
+  ["phone-right-work-drawer", emptyTask + "&phone", "document.querySelector('.titlebar .right-panel-toggle')",
+    [[openRight, rightDrawerFits(".work-dock:not([hidden])")]], [[320, 640], [390, 844], [844, 390]]],
+  ["phone-right-inspector", "world=pages&phone&route=" + quote("/m/<M>/p/p/board"), "document.querySelector('.titlebar .right-panel-toggle')",
+    [[openRight, rightDrawerFits(".workspace > .inspector")]], [[390, 844]]],
+  ["compact-web-right-work-drawer", emptyTask + "&compactWeb", "document.querySelector('.titlebar .right-panel-toggle')",
+    [[openRight, rightDrawerFits(".work-dock:not([hidden])")]], [[390, 844]]],
+  ["empty-task-composer-bottom", emptyTask, "document.querySelector('.task-conversation .dock textarea')", [["document.querySelector('.dock textarea').focus()", dockAtBottom]], [[1440, 900], [1440, 1400]]],
+  ["question-radio-centers", stopQuestion + "&structuredQuestion&phone", stopTargets, [["document.querySelector('.dc-opts label [role=radio]').click()", radioCentered], ["document.querySelector('.dc-opts button.opt').click()", radioCentered]], [[390, 844]]],
+  ["stopq-choice-position", stopQuestion + "&phone", stopTargets, [["window.answerTop = " + answerOffset + "; document.querySelector('.dc-opts .opt:last-child').click()", "document.querySelector('.dc-opts [aria-checked=true]') && Math.abs((" + answerOffset + ") - window.answerTop) <= 1"]], [[390, 844]]],
   ["task-unknown-state-rechecked", UNKNOWN_AT, UNKNOWN_READY, [[press(".l-task .l-strip button", "Re-check state"), "document.querySelector('.l-task .l-strip-t').textContent.includes('Still not confirmed')"]], FULL],
   ["changes-whole", review_at("rv/changes"), CHANGES, [[WHOLE, "document.querySelector('.rv-sum.open')"]], OWNER],
   ["changes-git-whole", review_at("rg/changes"), CHANGES, [[WHOLE, "document.querySelector('.rv-sum.open')"]], OWNER],
@@ -240,11 +296,10 @@ const FLOWS = [
 // The other screens' second states: what a press opens, at the owner's widths, on the same long names.
 const STATE_OF = Object.fromEntries(PAGES.map(([name, query, ready]) => [name, [query, ready]]));
 const click_on = (selector, text) => press(selector, text);
-const OPEN_TABS = "for(const n of ['canonical-exact','canonical-pricing','audit-company','check-model'])[...document.querySelectorAll('.tn')].find(e=>e.textContent.includes(n)).click()";
+const CODE_TAB_FILES = ["canonical-exact", "canonical-pricing", "audit-company", "check-model"];
 const FIND = "const i=document.querySelector('.ws-find-in');i.value='line';i.dispatchEvent(new Event('input',{bubbles:true}))";
 FLOWS.push(
   ["git-branches", ...STATE_OF.git, [[click_on(".chg-tools button", "Branches and worktrees"), "document.querySelector('.gr')"]], OWNER],
-  ["code-tabs", ...STATE_OF.code, [[OPEN_TABS, "document.querySelectorAll('.etab').length >= 4"]], OWNER],
   ["code-search", ...STATE_OF.code, [[click_on(".side-h .seg button", "Search"), "document.querySelector('.ws-find-in')"], [FIND, "document.querySelector('.res-file')"]], OWNER],
   ["palette", ...STATE_OF.home, [["document.querySelector('.ws-nav-btn').click()", "document.querySelector('dialog[open] .ws-pal-b')"]], OWNER],
   ["sprint-read-more", ...STATE_OF["sprint-plan"], [["document.querySelector('.ws-more-l').click()", "document.querySelector('.ws-read .ws-read-d')"]], OWNER],
@@ -283,6 +338,21 @@ await main(async () => {
   };
   const check = async (results, name) => { const result = await js(PROBE); results[name] = result; await capture(name); return result.problems; };
   const check_strict = async (results, name) => { const result = await js(STRICT); results[name] = result; await capture(name); return result.problems; };
+  const openCodeTabs = async () => {
+    for (const file of CODE_TAB_FILES) {
+      const fileRow = `[...document.querySelectorAll('button.tn[role=treeitem]')].find(item => item.textContent.startsWith(${json(file)}))`;
+      await wait(fileRow);
+      const point = await js(`const row = ${fileRow}; row.scrollIntoView({block:'nearest'});
+        const rect = row.getBoundingClientRect(), x = Math.round(rect.left + rect.width / 2), y = Math.round(rect.top + rect.height / 2);
+        return row.contains(document.elementFromPoint(x, y)) ? [x, y] : null;`);
+      if (!point) throw Error(`Code tree file is not hittable: ${file}`);
+      const [x, y] = await host.origin();
+      xdotool('mousemove', x + point[0], y + point[1], 'click', 1);
+      try { await wait(`${fileRow}?.getAttribute('aria-current') === 'true'`); }
+      catch (error) { throw Error(`Code tree did not select ${file}: ${error.message}`, {cause: error}); }
+    }
+    await wait("document.querySelectorAll('.etab').length >= 4");
+  };
   // A stale locator is a hard failure, but must not discard measurements from independent screens.
   // A dead host or other infrastructure error still aborts immediately.
   const measure = async (results, failures, key, run) => {
@@ -1003,6 +1073,12 @@ return {problems,names,card:[r.left,r.top,r.right,r.bottom],text:card.innerText}
           failures[key] = await check_strict(results, key);
         }
       }
+      for (const [width, height] of wanted("code-tabs") ? narrow(OWNER) : []) {
+        await open_page(STATE_OF.code[0], width, height, STATE_OF.code[1]);
+        await openCodeTabs();
+        const key = `code-tabs-${width}x${height}`;
+        failures[key] = await check_strict(results, key);
+      }
       await title_gate(results, failures, wanted, narrow);
       await owner_card_gate(results, failures, wanted, narrow);
       if (wanted("task-queued")) await queue_gate(results, failures, narrow);
@@ -1022,15 +1098,11 @@ return {problems,names,card:[r.left,r.top,r.right,r.bottom],text:card.innerText}
       await click(".chg-tools button", "Branches and worktrees");
       await wait("document.querySelector('.gr')");
       failures[`branches-${size}`] = await check(results, `branches-${size}`);
-      await load("code", width, height, "document.querySelector('.cm-content') && document.querySelector('.ecrumb button')");
+      await load("code", width, height, CODE_READY);
       await click(".side-h .seg button", "Files");
       await wait("document.querySelector('.tn')");
       failures[`code-${size}`] = await check(results, `code-${size}`);
-      for (const name of ["canonical-exact", "canonical-pricing", "audit-company", "check-model"]) {
-        await js("[...document.querySelectorAll('.tn')].find(e=>e.textContent.includes(" + json(name) + ")).click()");
-        await sleep(.2);
-      }
-      await wait("document.querySelectorAll('.etab').length >= 4");
+      await openCodeTabs();
       failures[`code-tabs-${size}`] = await check(results, `code-tabs-${size}`);
       await click(".side-h .seg button", "Search");
       await js("const i=document.querySelector('.ws-find-in');i.value='line';i.dispatchEvent(new Event('input',{bubbles:true}))");

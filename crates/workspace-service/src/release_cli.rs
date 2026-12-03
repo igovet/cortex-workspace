@@ -1,5 +1,5 @@
 //! Owner-only local client for the release qualification operations.
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     ffi::OsString,
     fs::File,

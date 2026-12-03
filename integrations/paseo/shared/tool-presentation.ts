@@ -78,6 +78,9 @@ const ACTIONS: Record<string, { kind: ToolPresentationKind; icon: ToolPresentati
   sprint_plan_submit: { kind: "edit", icon: "FilePenLine", action: "Submit sprint plan" },
   sprint_revision_submit: { kind: "edit", icon: "FilePenLine", action: "Submit sprint revision" },
   synthesis_submit: { kind: "edit", icon: "FilePenLine", action: "Submit synthesis" },
+  owner_decision_retry: { kind: "governance", icon: "Scale", action: "Retry blocked step" },
+  external_job_wait: { kind: "generic", icon: "Wrench", action: "Wait for external job" },
+  list_project_skills: { kind: "read", icon: "FileText", action: "List project skills" },
   user_question_request: { kind: "governance", icon: "Scale", action: "Ask user" },
   result_submit: { kind: "edit", icon: "FilePenLine", action: "Submit result" },
   // Shared source, capsule, skill, and diagnostic operations.

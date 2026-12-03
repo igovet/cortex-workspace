@@ -31,23 +31,42 @@ pub(crate) fn bundled_directory(executable: &Path) -> Option<PathBuf> {
     if executable.file_name()? != channel.service_binary.as_str() || bin.file_name()? != "bin" {
         return None;
     }
-    let dir = bin.parent()?.join("lib").join(channel.package.as_str()).join("engines");
+    let dir = bin
+        .parent()?
+        .join("lib")
+        .join(channel.package.as_str())
+        .join("engines");
     dir.join("mcp").is_dir().then_some(dir)
 }
 
 pub(crate) fn installed_builtin(name: &str) -> bool {
     BUILTIN_NAMES.contains(&name)
-        && std::env::current_exe().ok().and_then(|exe| bundled_directory(&exe)).is_some()
+        && std::env::current_exe()
+            .ok()
+            .and_then(|exe| bundled_directory(&exe))
+            .is_some()
 }
 
 pub(crate) fn builtin_specs(dir: &Path) -> Value {
     use serde_json::json;
     // Pinned CBM 0.12.1 creates search_code scratch in the host's /tmp even
     // with TMPDIR set. The contained process may write only its own runtime.
-    let code_tools = ["search_graph", "query_graph", "trace_path", "get_code_snippet",
-        "get_graph_schema", "get_architecture", "list_projects",
-        "index_status", "check_index_coverage", "detect_changes"];
-    let allowed = code_tools.into_iter().chain(["index_repository"]).collect::<Vec<_>>();
+    let code_tools = [
+        "search_graph",
+        "query_graph",
+        "trace_path",
+        "get_code_snippet",
+        "get_graph_schema",
+        "get_architecture",
+        "list_projects",
+        "index_status",
+        "check_index_coverage",
+        "detect_changes",
+    ];
+    let allowed = code_tools
+        .into_iter()
+        .chain(["index_repository"])
+        .collect::<Vec<_>>();
     json!({
         "codebase-memory-mcp": {
             "command":dir.join("mcp/codebase-memory-mcp"), "enabled":true,
@@ -205,14 +224,16 @@ impl Registry {
 
     pub(crate) fn load_bundle(env: &RouteEnvironment, bundle: Option<&Path>) -> CoreResult<Self> {
         env.validate()?;
-        let mut raw = crate::native_routes::read(&env.config.join("cortex/mcp-servers.json"), true)?;
+        let mut raw =
+            crate::native_routes::read(&env.config.join("cortex/mcp-servers.json"), true)?;
         if bundle.is_some() {
             without_builtins(&mut raw);
         }
         let mut registry = Self::parse(raw.as_ref(), env.home.clone())?;
         if let Some(dir) = bundle {
             let mut builtins = Self::parse(
-                Some(&serde_json::json!({"servers":builtin_specs(dir)})), env.home.clone()
+                Some(&serde_json::json!({"servers":builtin_specs(dir)})),
+                env.home.clone(),
             )?;
             for server in &mut builtins.servers {
                 server.built_in = true;
@@ -233,7 +254,9 @@ impl Registry {
     }
 
     pub(crate) fn load_project_bundle(
-        env: &RouteEnvironment, root: &Path, bundle: Option<&Path>,
+        env: &RouteEnvironment,
+        root: &Path,
+        bundle: Option<&Path>,
     ) -> CoreResult<Self> {
         let registry = Self::load_bundle(env, bundle)?;
         let path = project_registry_path(&env.config.join("cortex"), root)?;
@@ -242,7 +265,11 @@ impl Registry {
             without_builtins(&mut raw);
         }
         let mut registry = registry.with_project(raw.as_ref())?;
-        registry.source = Some((env.clone(), root.to_path_buf(), bundle.map(Path::to_path_buf)));
+        registry.source = Some((
+            env.clone(),
+            root.to_path_buf(),
+            bundle.map(Path::to_path_buf),
+        ));
         Ok(registry)
     }
     /// Effective servers for one project: every global server, adjusted by the project
@@ -262,7 +289,12 @@ impl Registry {
                 .ok_or_else(invalid)?
                 .iter()
                 .map(|(k, v)| match v.as_bool() {
-                    Some(on) if !k.is_empty() && !["cortex", "coordinator", "worker"].contains(&k.as_str()) => Ok((k.clone(), on)),
+                    Some(on)
+                        if !k.is_empty()
+                            && !["cortex", "coordinator", "worker"].contains(&k.as_str()) =>
+                    {
+                        Ok((k.clone(), on))
+                    }
                     _ => Err(invalid()),
                 })
                 .collect::<CoreResult<BTreeMap<_, _>>>()?,
@@ -280,7 +312,8 @@ impl Registry {
         }
         let mut dormant = std::mem::take(&mut self.dormant);
         let mut servers = std::mem::take(&mut self.servers);
-        servers.retain(|s| !named.contains(s.name.as_str()) && overrides.get(&s.name) != Some(&false));
+        servers
+            .retain(|s| !named.contains(s.name.as_str()) && overrides.get(&s.name) != Some(&false));
         for (name, on) in &overrides {
             if *on {
                 if let Some(at) = dormant.iter().position(|s| &s.name == name) {
@@ -440,7 +473,10 @@ impl Registry {
     }
     /// Validate the prospective Marketplace entry with the real attachment loader.
     pub(crate) fn validate_marketplace(name: &str, entry: &Value) -> CoreResult<()> {
-        Self::parse(Some(&serde_json::json!({"servers": { (name): entry }})), PathBuf::new())?;
+        Self::parse(
+            Some(&serde_json::json!({"servers": { (name): entry }})),
+            PathBuf::new(),
+        )?;
         Ok(())
     }
 
@@ -508,13 +544,13 @@ impl Registry {
             }
             Ok(None) => self,
             Err(_) => {
-                    withheld.push(Withheld {
-                        server: "(mcp registry)".into(),
-                        reason: "invalid_mcp_registry",
-                        detail: None,
-                    });
-                    return Ok(());
-                }
+                withheld.push(Withheld {
+                    server: "(mcp registry)".into(),
+                    reason: "invalid_mcp_registry",
+                    detail: None,
+                });
+                return Ok(());
+            }
         };
         let core = core(this);
         for server in &this.servers {
@@ -617,7 +653,12 @@ impl Registry {
             runtime,
             entry: None,
             tools: grants.allowed_tools.len(),
-            stderr_secrets: server.env.values().filter(|v| !v.is_empty()).cloned().collect(),
+            stderr_secrets: server
+                .env
+                .values()
+                .filter(|v| !v.is_empty())
+                .cloned()
+                .collect(),
         });
         let attachment = result.last_mut().unwrap();
         let (launch, sandbox) = self.prepare(
@@ -630,31 +671,27 @@ impl Registry {
         )?;
         let credentials = credentials().map_err(|_| "launch_failed")?;
         let sandbox = sandbox.map(Arc::new);
-        if server.built_in && server.name == "codebase-memory-mcp"
+        if server.built_in
+            && server.name == "codebase-memory-mcp"
             && !grants.allowed_tools.contains("index_repository")
         {
             // This is runtime-owned preparation, not a tool grant. A cold
             // read-only channel gets a checkout index in this one attachment's
             // cache, never an index_repository call or project write.
-            core.authorize(&credentials, &server.name).await.map_err(|_| "launch_failed")?;
+            core.authorize(&credentials, &server.name)
+                .await
+                .map_err(|_| "launch_failed")?;
             let sandbox = sandbox.as_ref().ok_or("containment_unavailable")?;
             prepare_code_index(&launch, sandbox.clone()).await?;
         }
         let proxy = match sandbox {
-                Some(sandbox) => {
-                    ExternalProxy::launch_contained(
-                        launch,
-                        credentials,
-                        core,
-                        grants,
-                        sandbox,
-                    )
-                    .await
-                }
-                // The owner's explicit opt-out: the registry's own executable,
-                // still behind the channel-bound relay and in its own process group.
-                None => ExternalProxy::launch(launch, credentials, core, grants).await,
-            };
+            Some(sandbox) => {
+                ExternalProxy::launch_contained(launch, credentials, core, grants, sandbox).await
+            }
+            // The owner's explicit opt-out: the registry's own executable,
+            // still behind the channel-bound relay and in its own process group.
+            None => ExternalProxy::launch(launch, credentials, core, grants).await,
+        };
         finish_attachment(attachment, server, parent, relay, proxy)
     }
     /// The launch specification and, for a contained server, its prepared
@@ -673,7 +710,10 @@ impl Registry {
         environment.insert("HOME".into(), self.home.to_string_lossy().into());
         environment.insert("LANG".into(), "C.UTF-8".into());
         if server.built_in && server.name == "codebase-memory-mcp" {
-            environment.insert("CBM_ALLOWED_ROOT".into(), root.to_string_lossy().into_owned());
+            environment.insert(
+                "CBM_ALLOWED_ROOT".into(),
+                root.to_string_lossy().into_owned(),
+            );
         }
         let sandbox = match server.containment {
             // As the owner runs it outside Cortex: the owner's PATH and runtime
@@ -765,8 +805,7 @@ impl Registry {
         }
         // Read grants are validated like write grants; every non-secret path is readable.
         let _ = reads;
-        Sandbox::external(root, &self.home, runtime, &writes)
-            .map_err(|_| "containment_unavailable")
+        Sandbox::external(root, &self.home, runtime, &writes).map_err(|_| "containment_unavailable")
     }
 }
 fn finish_attachment(
@@ -779,7 +818,11 @@ fn finish_attachment(
     let proxy = Arc::new(proxy.map_err(|_| "launch_failed")?);
     attachment.proxy = Some(proxy.clone());
     let broker = Broker::new(parent, proxy).map_err(|_| "relay_unavailable")?;
-    attachment.entry = Some(broker.entry(&server.name, relay).map_err(|_| "relay_unavailable")?);
+    attachment.entry = Some(
+        broker
+            .entry(&server.name, relay)
+            .map_err(|_| "relay_unavailable")?,
+    );
     attachment.broker = Some(broker);
     Ok(())
 }
@@ -799,12 +842,16 @@ async fn prepare_code_index(
     struct Group(i32);
     impl Drop for Group {
         fn drop(&mut self) {
-            unsafe { libc::kill(-self.0, libc::SIGKILL); }
+            unsafe {
+                libc::kill(-self.0, libc::SIGKILL);
+            }
         }
     }
 
     let mut command = Command::new(&launch.executable);
-    unsafe { command.pre_exec(move || sandbox.enter()); }
+    unsafe {
+        command.pre_exec(move || sandbox.enter());
+    }
     let mut child = command
         .args(&launch.args)
         .current_dir(&launch.cwd)
@@ -1088,18 +1135,17 @@ pub(crate) fn guard_grant(p: &Path, home: &Path) -> Result<(), Error> {
     safe(p)?;
     let stores = crate::native_store_policy::roots(&std::env::vars_os().collect())
         .map_err(|_| Error::Forbidden)?;
-    if stores.iter().any(|store| {
-        crate::native_store_policy::contains(store, p) || store.starts_with(p)
-    }) {
+    if stores
+        .iter()
+        .any(|store| crate::native_store_policy::contains(store, p) || store.starts_with(p))
+    {
         return Err(Error::Forbidden);
     }
     let config = home.join(".config/cortex");
     let data = home.join(".local/share/cortex");
     let state = home.join(".local/state/cortex");
     // Inside the owner's Cortex configuration, or containing it or the stores.
-    if p.starts_with(&config)
-        || [&config, &data, &state].iter().any(|d| d.starts_with(p))
-    {
+    if p.starts_with(&config) || [&config, &data, &state].iter().any(|d| d.starts_with(p)) {
         return Err(Error::Forbidden);
     }
     // A directory that directly holds private state (live stores, VCS, keys).
@@ -1348,7 +1394,10 @@ mod tests {
         // entry hides the machine one; an `overrides` false hides a machine server.
         assert_eq!(
             names(&merged),
-            [("b".into(), "/bin/b-project".into()), ("d".into(), "/bin/d".into())]
+            [
+                ("b".into(), "/bin/b-project".into()),
+                ("d".into(), "/bin/d".into())
+            ]
         );
         // Another project (no file) and an empty project file keep the machine registry.
         let all = ["a", "b", "c"].map(|n| (n.to_owned(), format!("/bin/{n}")));
@@ -1359,11 +1408,19 @@ mod tests {
         );
         // An override naming a server the machine does not have is harmless.
         assert_eq!(
-            names(&global().with_project(Some(&json!({"servers":{},"overrides":{"zzz":false,"yyy":true}}))).unwrap()),
+            names(
+                &global()
+                    .with_project(Some(
+                        &json!({"servers":{},"overrides":{"zzz":false,"yyy":true}})
+                    ))
+                    .unwrap()
+            ),
             all
         );
         // Client-supplied entries are validated against the effective registry.
-        assert!(merged.validate_client(&json!([{"name":"d","command":"/never"}])).is_ok());
+        assert!(merged
+            .validate_client(&json!([{"name":"d","command":"/never"}]))
+            .is_ok());
         assert_eq!(
             merged
                 .validate_client(&json!([{"name":"a","command":"/never"}]))
@@ -1386,12 +1443,28 @@ mod tests {
         let list = |r: &Registry| names(r).into_iter().map(|(n, _)| n).collect::<Vec<_>>();
         assert_eq!(list(&machine), ["on"]);
         let project = |overrides: Value| json!({"servers":{},"overrides":overrides});
-        let kling = machine.clone().with_project(Some(&project(json!({"kling":true})))).unwrap();
+        let kling = machine
+            .clone()
+            .with_project(Some(&project(json!({"kling":true}))))
+            .unwrap();
         assert_eq!(list(&kling), ["kling", "on"]);
         // The machine entry is used unchanged, including its containment default.
-        assert_eq!(kling.servers.iter().find(|s| s.name == "kling").unwrap().containment, Mode::Uncontained);
+        assert_eq!(
+            kling
+                .servers
+                .iter()
+                .find(|s| s.name == "kling")
+                .unwrap()
+                .containment,
+            Mode::Uncontained
+        );
         // A machine entry that would not load is never switched on by a project.
-        let broken = machine.clone().with_project(Some(&project(json!({"broken":true,"kling":true,"on":false})))).unwrap();
+        let broken = machine
+            .clone()
+            .with_project(Some(&project(
+                json!({"broken":true,"kling":true,"on":false}),
+            )))
+            .unwrap();
         assert_eq!(list(&broken), ["kling"]);
     }
     #[test]
@@ -1399,15 +1472,39 @@ mod tests {
         let tools = json!(["read"]);
         let entry = json!({"command":"/bin/d","allowed_tools":tools});
         for (project, why) in [
-            (json!({"servers":{"d":{"command":"/bin/d"}}}), "explicit tool grants"),
-            (json!({"servers":{"d":{"command":"/bin/d","allowed_tools":[]}}}), "empty grants"),
+            (
+                json!({"servers":{"d":{"command":"/bin/d"}}}),
+                "explicit tool grants",
+            ),
+            (
+                json!({"servers":{"d":{"command":"/bin/d","allowed_tools":[]}}}),
+                "empty grants",
+            ),
             (json!({"servers":{"cortex":entry}}), "reserved name"),
-            (json!({"servers":{"d":entry},"overrides":{"cortex":false}}), "reserved override"),
-            (json!({"servers":{"d":entry},"overrides":{"a":"no"}}), "override shape"),
-            (json!({"servers":{"d":entry},"overrides":["a"]}), "override container"),
-            (json!({"servers":{"d":entry},"overrides":{"d":false}}), "override and project entry"),
-            (json!({"servers":{"d":entry},"containment":"maybe"}), "containment value"),
-            (json!({"servers":{"d":{"command":"/bin/d","allowed_tools":tools,"read_only_tools":["x"]}}}), "subset"),
+            (
+                json!({"servers":{"d":entry},"overrides":{"cortex":false}}),
+                "reserved override",
+            ),
+            (
+                json!({"servers":{"d":entry},"overrides":{"a":"no"}}),
+                "override shape",
+            ),
+            (
+                json!({"servers":{"d":entry},"overrides":["a"]}),
+                "override container",
+            ),
+            (
+                json!({"servers":{"d":entry},"overrides":{"d":false}}),
+                "override and project entry",
+            ),
+            (
+                json!({"servers":{"d":entry},"containment":"maybe"}),
+                "containment value",
+            ),
+            (
+                json!({"servers":{"d":{"command":"/bin/d","allowed_tools":tools,"read_only_tools":["x"]}}}),
+                "subset",
+            ),
             (json!({"overrides":{"a":false}}), "no servers object"),
         ] {
             assert!(global().with_project(Some(&project)).is_err(), "{why}");
@@ -1417,15 +1514,29 @@ mod tests {
             .with_project(Some(&json!({"containment":"none","servers":{"d":entry,
                 "e":{"command":"/bin/e","allowed_tools":tools,"containment":"contained"}}})))
             .unwrap();
-        let mode = |n: &str| merged.servers.iter().find(|s| s.name == n).unwrap().containment;
+        let mode = |n: &str| {
+            merged
+                .servers
+                .iter()
+                .find(|s| s.name == n)
+                .unwrap()
+                .containment
+        };
         assert_eq!(mode("a"), Mode::Contained);
         assert_eq!(mode("c"), Mode::Uncontained);
         assert_eq!(mode("d"), Mode::Uncontained);
         assert_eq!(mode("e"), Mode::Contained);
         // Without an explicit opt-out a project server is contained.
-        let merged = global().with_project(Some(&json!({"servers":{"d":entry}}))).unwrap();
+        let merged = global()
+            .with_project(Some(&json!({"servers":{"d":entry}})))
+            .unwrap();
         assert_eq!(
-            merged.servers.iter().find(|s| s.name == "d").unwrap().containment,
+            merged
+                .servers
+                .iter()
+                .find(|s| s.name == "d")
+                .unwrap()
+                .containment,
             Mode::Contained
         );
     }
@@ -1446,15 +1557,26 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let project = project_registry_path(&folder, &root).unwrap();
         std::fs::create_dir_all(project.parent().unwrap()).unwrap();
-        for dir in [env.config.clone(), folder.clone(), folder.join("projects"), project.parent().unwrap().into()] {
+        for dir in [
+            env.config.clone(),
+            folder.clone(),
+            folder.join("projects"),
+            project.parent().unwrap().into(),
+        ] {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         for (path, data) in [
-            (folder.join("mcp-servers.json"), json!({"containment":"none","servers":{
-                "playwright":{"enabled":false}, "codebase-memory-mcp":{"command":"/bin/false"},
-                "owner-tool":{"command":"/bin/true","allowed_tools":["test"]}
-            }})),
-            (project, json!({"servers":{"playwright":{"command":"/bin/false"}},"overrides":{"codebase-memory-mcp":false}})),
+            (
+                folder.join("mcp-servers.json"),
+                json!({"containment":"none","servers":{
+                    "playwright":{"enabled":false}, "codebase-memory-mcp":{"command":"/bin/false"},
+                    "owner-tool":{"command":"/bin/true","allowed_tools":["test"]}
+                }}),
+            ),
+            (
+                project,
+                json!({"servers":{"playwright":{"command":"/bin/false"}},"overrides":{"codebase-memory-mcp":false}}),
+            ),
         ] {
             std::fs::write(&path, data.to_string()).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1464,18 +1586,39 @@ mod tests {
         let registry = registry.reloaded().unwrap().unwrap();
         assert_eq!(registry.servers.len(), 3);
         for name in BUILTIN_NAMES {
-            let server = registry.servers.iter().find(|server| server.name == name).unwrap();
+            let server = registry
+                .servers
+                .iter()
+                .find(|server| server.name == name)
+                .unwrap();
             assert!(Path::new(&server.command).starts_with(&dir));
             assert_eq!(server.roles.as_deref().unwrap(), ["worker"]);
             assert_eq!(server.containment, Mode::Contained);
             assert!(server.writes.is_empty());
         }
-        let cbm = registry.servers.iter().find(|s| s.name == "codebase-memory-mcp").unwrap().grants();
+        let cbm = registry
+            .servers
+            .iter()
+            .find(|s| s.name == "codebase-memory-mcp")
+            .unwrap()
+            .grants();
         assert!(cbm.allowed_tools.contains("search_graph"));
         assert!(!cbm.allowed_tools.contains("search_code"));
-        let playwright = registry.servers.iter().find(|s| s.name == "playwright").unwrap();
-        assert_eq!(playwright.args.last().unwrap(), dir.join("mcp/chromium/chrome-headless-shell").to_str().unwrap());
-        assert!(playwright.runtime_env.iter().any(|name| name == "PWTEST_SOCKETS_DIR"));
+        let playwright = registry
+            .servers
+            .iter()
+            .find(|s| s.name == "playwright")
+            .unwrap();
+        assert_eq!(
+            playwright.args.last().unwrap(),
+            dir.join("mcp/chromium/chrome-headless-shell")
+                .to_str()
+                .unwrap()
+        );
+        assert!(playwright
+            .runtime_env
+            .iter()
+            .any(|name| name == "PWTEST_SOCKETS_DIR"));
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -1532,7 +1675,10 @@ mod tests {
         let other = base.join("c");
         std::fs::create_dir_all(&other).unwrap();
         let other = other.canonicalize().unwrap();
-        assert_eq!(list(&Registry::load_for_project(&env, &other).unwrap()), ["kling", "shared"]);
+        assert_eq!(
+            list(&Registry::load_for_project(&env, &other).unwrap()),
+            ["kling", "shared"]
+        );
         assert_eq!(list(&Registry::load(&env).unwrap()), ["kling", "shared"]);
         // The file sits outside the project tree and differs per project.
         let (fa, fb) = (
@@ -1585,7 +1731,10 @@ mod tests {
         let host = Registry::load_for_project(&env, &root).unwrap();
         assert!(list(&host).is_empty());
         let file = project_registry_path(&config.join("cortex"), &root).unwrap();
-        write(&file, json!({"version":1,"servers":{},"overrides":{"kling":true}}));
+        write(
+            &file,
+            json!({"version":1,"servers":{},"overrides":{"kling":true}}),
+        );
         // The host's start-up snapshot is stale; the session start re-reads the files.
         assert!(list(&host).is_empty());
         assert_eq!(list(&host.reloaded().unwrap().unwrap()), ["kling"]);
@@ -1725,7 +1874,9 @@ mod tests {
         }
         struct Scratch(PathBuf);
         impl Drop for Scratch {
-            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
         }
         let base = Scratch(scratch("cold-index"));
         let root = base.0.join("project");
@@ -1736,11 +1887,17 @@ mod tests {
         std::fs::write(&source, body).unwrap();
         for args in [&["init", "-q"][..], &["add", "src/lib.rs"][..]] {
             assert!(std::process::Command::new("/usr/bin/git")
-                .env_clear().env("HOME", &home).current_dir(&root).args(args)
-                .status().unwrap().success());
+                .env_clear()
+                .env("HOME", &home)
+                .current_dir(&root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
         }
 
-        let binary = PathBuf::from(std::env::var_os("CORTEX_TEST_BUNDLED_CBM").expect("staged CBM path"));
+        let binary =
+            PathBuf::from(std::env::var_os("CORTEX_TEST_BUNDLED_CBM").expect("staged CBM path"));
         let mut specs = builtin_specs(Path::new("/fixture/package/engines"));
         specs["codebase-memory-mcp"]["command"] = json!(binary);
         specs.as_object_mut().unwrap().remove("playwright");
@@ -1750,11 +1907,28 @@ mod tests {
         let mut grants = server.grants();
         let channel = reviewer();
         grants.narrow(&channel).unwrap();
-        let credentials = || Credentials::new("ch_0123456789ab".into(), root.clone(), "fixture-credentials-0001".into());
+        let credentials = || {
+            Credentials::new(
+                "ch_0123456789ab".into(),
+                root.clone(),
+                "fixture-credentials-0001".into(),
+            )
+        };
         let mut attachments = Vec::new();
-        let result = registry.attach_one(&registry.servers[0], grants, &channel,
-            &root, &[], Path::new("/tmp"), Path::new("/usr/bin/true"), &credentials,
-            Arc::new(Port), &mut attachments).await;
+        let result = registry
+            .attach_one(
+                &registry.servers[0],
+                grants,
+                &channel,
+                &root,
+                &[],
+                Path::new("/tmp"),
+                Path::new("/usr/bin/true"),
+                &credentials,
+                Arc::new(Port),
+                &mut attachments,
+            )
+            .await;
         let attachment = attachments.pop().unwrap();
         if let Err(reason) = result {
             attachment.shutdown().await.unwrap();
@@ -1764,41 +1938,78 @@ mod tests {
         let proxy = attachment.proxy.as_ref().unwrap().clone();
         let ask = |id: u32, method: &str, params: Value| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         let checked = tokio::time::timeout(Duration::from_secs(20), async {
-            proxy.handle(ask(1, "initialize", json!({"protocolVersion":"2025-06-18",
-                "capabilities": {}, "clientInfo":{"name":"cold-review-fixture","version":"1"}}))).await?;
-            proxy.handle(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await?;
+            proxy
+                .handle(ask(
+                    1,
+                    "initialize",
+                    json!({"protocolVersion":"2025-06-18",
+                "capabilities": {}, "clientInfo":{"name":"cold-review-fixture","version":"1"}}),
+                ))
+                .await?;
+            proxy
+                .handle(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                .await?;
             let listed = proxy.handle(ask(2, "tools/list", json!({}))).await?;
-            let reply = proxy.handle(ask(3, "tools/call", json!({"name":"list_projects","arguments":{}}))).await?;
-            let rows = reply.as_ref().and_then(|x| x["result"]["content"][0]["text"].as_str())
+            let reply = proxy
+                .handle(ask(
+                    3,
+                    "tools/call",
+                    json!({"name":"list_projects","arguments":{}}),
+                ))
+                .await?;
+            let rows = reply
+                .as_ref()
+                .and_then(|x| x["result"]["content"][0]["text"].as_str())
                 .ok_or(Error::Protocol)?;
             // Pinned 0.12.1 uses a text table for the default list_projects response.
-            let projects = rows.lines().filter_map(|line| {
-                let mut columns = line.split_whitespace();
-                let project = columns.next()?;
-                (columns.next().map(Path::new) == Some(root.as_path())).then_some(project)
-            }).collect::<Vec<_>>();
-            if projects.len() != 1 { return Err(Error::Protocol); }
-            let query = proxy.handle(ask(4, "tools/call", json!({"name":"search_graph","arguments":{
-                "project":projects[0],"name_pattern":"^cortex_cold_review_fixture$"
-            }}))).await?;
+            let projects = rows
+                .lines()
+                .filter_map(|line| {
+                    let mut columns = line.split_whitespace();
+                    let project = columns.next()?;
+                    (columns.next().map(Path::new) == Some(root.as_path())).then_some(project)
+                })
+                .collect::<Vec<_>>();
+            if projects.len() != 1 {
+                return Err(Error::Protocol);
+            }
+            let query = proxy
+                .handle(ask(
+                    4,
+                    "tools/call",
+                    json!({"name":"search_graph","arguments":{
+                        "project":projects[0],"name_pattern":"^cortex_cold_review_fixture$"
+                    }}),
+                ))
+                .await?;
             Ok::<_, Error>((listed, query))
-        }).await;
+        })
+        .await;
         drop(proxy);
         attachment.shutdown().await.unwrap();
-        let (listed, query) = checked.expect("cold review exchange timed out").expect("cold review MCP exchange failed");
+        let (listed, query) = checked
+            .expect("cold review exchange timed out")
+            .expect("cold review MCP exchange failed");
         let listed = listed.unwrap();
-        assert!(listed["result"]["tools"].as_array().unwrap().iter().all(|t| {
-            t["name"] != "index_repository" && t["name"] != "search_code"
-        }));
+        assert!(listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| { t["name"] != "index_repository" && t["name"] != "search_code" }));
         let query = query.unwrap();
         assert_ne!(query["result"]["isError"], true);
         let rows = query["result"]["content"][0]["text"].as_str().unwrap();
-        let matches = rows.lines().filter(|line| {
-            let mut columns = line.split_whitespace();
-            columns.next().is_some_and(|name| name.ends_with(".cortex_cold_review_fixture"))
-                && columns.next() == Some("Function")
-                && columns.next() == Some("src/lib.rs")
-        }).count();
+        let matches = rows
+            .lines()
+            .filter(|line| {
+                let mut columns = line.split_whitespace();
+                columns
+                    .next()
+                    .is_some_and(|name| name.ends_with(".cortex_cold_review_fixture"))
+                    && columns.next() == Some("Function")
+                    && columns.next() == Some("src/lib.rs")
+            })
+            .count();
         assert_eq!(matches, 1, "{rows}");
         assert_eq!(std::fs::read_to_string(source).unwrap(), body);
         assert!(!root.join(".codebase-memory").exists());
@@ -1919,7 +2130,11 @@ mod tests {
             .unwrap();
         std::fs::write(node.join("lib/node_modules/npm/bin/npm-cli.js"), "x").unwrap();
         std::fs::write(node.join("lib/node_modules/npm/.npmrc"), "x").unwrap();
-        symlink("../lib/node_modules/npm/bin/npm-cli.js", node.join("bin/npm")).unwrap();
+        symlink(
+            "../lib/node_modules/npm/bin/npm-cli.js",
+            node.join("bin/npm"),
+        )
+        .unwrap();
         symlink(
             "/nonexistent/outside",
             node.join("lib/node_modules/mcp-remote/node_modules/.bin/x"),
@@ -1970,7 +2185,10 @@ mod tests {
             decide(vec![home.join("proj/.cortex")], vec![]),
             Some("grant_path_refused")
         );
-        assert_eq!(decide(vec![root.clone()], vec![]), Some("grant_path_refused"));
+        assert_eq!(
+            decide(vec![root.clone()], vec![]),
+            Some("grant_path_refused")
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
     /// Owner dry-check, never in the default suite: loads the owner's real registry
@@ -2204,7 +2422,12 @@ mod tests {
             let raw: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
             registry = registry.with_project(Some(&raw)).unwrap();
         }
-        let mut forced = registry.servers.iter().find(|s| s.name == name).unwrap().clone();
+        let mut forced = registry
+            .servers
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap()
+            .clone();
         let open = std::env::var("CORTEX_OWNER_MCP_PROBE_MODE").as_deref() == Ok("none");
         if open {
             forced.containment = Mode::Uncontained;
@@ -2216,7 +2439,14 @@ mod tests {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let (launch, sandbox) = registry
-            .prepare(server, resolve(&server.command).unwrap(), &worker(), &root, &[], &runtime)
+            .prepare(
+                server,
+                resolve(&server.command).unwrap(),
+                &worker(),
+                &root,
+                &[],
+                &runtime,
+            )
             .unwrap();
         let sandbox = sandbox.filter(|_| !open);
         println!(
@@ -2273,9 +2503,11 @@ mod tests {
             }
             None
         };
-        let init = ask(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        let init = ask(
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
             "protocolVersion":"2025-06-18","capabilities":{},
-            "clientInfo":{"name":"cortex-owner-probe","version":"1.0.6"}}}));
+            "clientInfo":{"name":"cortex-owner-probe","version":"1.0.6"}}}),
+        );
         let list = init.as_ref().and_then(|_| {
             ask(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
             ask(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}))
@@ -2284,8 +2516,10 @@ mod tests {
         println!(
             "initialize_ok={} serverInfo.name={} tools_listed={:?} exit={status:?}",
             init.is_some(),
-            init.as_ref().map_or(Value::Null, |v| v["result"]["serverInfo"]["name"].clone()),
-            list.as_ref().and_then(|v| v["result"]["tools"].as_array().map(Vec::len)),
+            init.as_ref()
+                .map_or(Value::Null, |v| v["result"]["serverInfo"]["name"].clone()),
+            list.as_ref()
+                .and_then(|v| v["result"]["tools"].as_array().map(Vec::len)),
         );
         unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
         let _ = child.kill();
@@ -2293,7 +2527,10 @@ mod tests {
         let text = errors.join().unwrap();
         // Stderr of the server (npm/mcp-remote diagnostics); the owner reviews it
         // for secrets before sharing.
-        println!("stderr<<\n{}\n>>", text.chars().take(4000).collect::<String>());
+        println!(
+            "stderr<<\n{}\n>>",
+            text.chars().take(4000).collect::<String>()
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
 }
@@ -2326,7 +2563,11 @@ impl Registry {
                 continue; // Packaged tools need no owner account or sign-in.
             }
             if server.containment == Mode::Contained
-                && server.reads.iter().chain(&server.writes).any(|p| !p.exists())
+                && server
+                    .reads
+                    .iter()
+                    .chain(&server.writes)
+                    .any(|p| !p.exists())
             {
                 continue;
             }
@@ -2336,7 +2577,9 @@ impl Registry {
             }) else {
                 continue;
             };
-            let Ok((launch, sandbox)) = self.prepare(server, executable, &channel, root, &[], runtime) else {
+            let Ok((launch, sandbox)) =
+                self.prepare(server, executable, &channel, root, &[], runtime)
+            else {
                 continue;
             };
             let fingerprint = {
@@ -2351,7 +2594,12 @@ impl Registry {
                 }
                 format!("{}:{:x}", server.name, h.finalize())[..server.name.len() + 17].to_owned()
             };
-            out.push(ProbeTarget { name: server.name.clone(), fingerprint, launch, sandbox });
+            out.push(ProbeTarget {
+                name: server.name.clone(),
+                fingerprint,
+                launch,
+                sandbox,
+            });
         }
         out
     }

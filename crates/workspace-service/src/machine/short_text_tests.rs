@@ -369,12 +369,17 @@ async fn squash_draft_uses_actual_text_but_not_private_files() {
     let changes = changes(&repo, "squash", "main", &[], &mut Git::new())
         .await
         .unwrap();
-    let (chosen, seen) = answering(Ok("Subject: Retry uploads\n\nBody: Retry a failed upload up to three times."));
+    let (chosen, seen) = answering(Ok(
+        "Subject: Retry uploads\n\nBody: Retry a failed upload up to three times.",
+    ));
     let reply = integration_job(&state, "squash", Ok(changes), || Ok(chosen));
     assert_eq!(reply["source"], "model");
     assert!(reply["reason"].is_null());
     assert_eq!(reply["route"]["model"], "haiku");
-    assert_eq!(reply["text"]["message"], "Retry uploads\n\nRetry a failed upload up to three times.");
+    assert_eq!(
+        reply["text"]["message"],
+        "Retry uploads\n\nRetry a failed upload up to three times."
+    );
     let prompt = seen.lock().unwrap();
     assert!(prompt.contains("src/upload.rs") && prompt.contains("+fn upload() { retry(3); }"));
     assert!(prompt.contains("notes.txt") && !prompt.contains("+untracked"));
@@ -391,21 +396,35 @@ async fn commit_fallback_has_a_reason_and_keeps_the_selected_paths() {
     for (chosen, reason) in [
         (Err("no_route"), "no_route"),
         (Ok(answering(Err("timeout")).0), "timeout"),
-        (Ok(answering(Ok("Subject with no body")).0), "unusable_answer"),
+        (
+            Ok(answering(Ok("Subject with no body")).0),
+            "unusable_answer",
+        ),
     ] {
-        let changes = changes(&repo, "commit", "", &pending, &mut Git::new()).await.unwrap();
+        let changes = changes(&repo, "commit", "", &pending, &mut Git::new())
+            .await
+            .unwrap();
         assert!(changes.excerpt.contains("+Retries uploads."));
         assert!(!changes.excerpt.contains("retry(3)") && !changes.excerpt.contains("do-not-send"));
         let reply = integration_job(&state, "commit", Ok(changes), || chosen);
         assert_eq!(reply["source"], "fallback");
         assert_eq!(reply["reason"], reason);
-        assert_eq!(reply["text"]["message"], "Update 2 files\n\nChanged files:\n- `README.md` (+1 -0)\n- `notes.txt` (new)");
+        assert_eq!(
+            reply["text"]["message"],
+            "Update 2 files\n\nChanged files:\n- `README.md` (+1 -0)\n- `notes.txt` (new)"
+        );
     }
-    let changes = changes(&repo, "pr", "main", &[], &mut Git::new()).await.unwrap();
-    let reply = integration_job(&state, "pr", Ok(changes), || panic!("PR uses its existing draft path"));
+    let changes = changes(&repo, "pr", "main", &[], &mut Git::new())
+        .await
+        .unwrap();
+    let reply = integration_job(&state, "pr", Ok(changes), || {
+        panic!("PR uses its existing draft path")
+    });
     assert_eq!(reply["source"], "template");
     assert_eq!(reply["text"]["title"], "Update 4 files");
-    let reply = integration_job(&state, "commit", Err(refuse("git_failed", "x")), || panic!("no input"));
+    let reply = integration_job(&state, "commit", Err(refuse("git_failed", "x")), || {
+        panic!("no input")
+    });
     assert_eq!(reply["reason"], "changes_unreadable");
     assert_eq!(reply["text"], json!({}));
     std::fs::remove_dir_all(&dir).unwrap();
@@ -442,11 +461,17 @@ async fn poll_draft(root: &Path, config: &crate::Config, job: &Value) -> Value {
     let poll = json!({"action":"short_text_poll","jobId":job});
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
-            let result = run(root, "p", &config.state_dir, &poll, config).await.unwrap();
-            if result["state"] == "done" { break result; }
+            let result = run(root, "p", &config.state_dir, &poll, config)
+                .await
+                .unwrap();
+            if result["state"] == "done" {
+                break result;
+            }
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-    }).await.unwrap()
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -456,18 +481,44 @@ async fn checkout_commit_draft_is_taskless_and_uses_distinct_index_or_worktree_d
     let config = draft_config(&base);
     sh(&root, &["reset", "--", ".env.local"]);
     sh(&root, &["add", "--", "README.md"]);
-    std::fs::write(root.join("README.md"), "readme\nAdds preview before upload.\n").unwrap();
+    std::fs::write(
+        root.join("README.md"),
+        "readme\nAdds preview before upload.\n",
+    )
+    .unwrap();
 
     let mut prompts = Vec::new();
-    for (expected, excluded) in [("Retries uploads.", "Adds preview"), ("Adds preview", "Retries uploads.")] {
-        let (chosen, seen) = answering(Ok("Explain upload behavior\n\nDescribe the upload change in detail."));
+    for (expected, excluded) in [
+        ("Retries uploads.", "Adds preview"),
+        ("Adds preview", "Retries uploads."),
+    ] {
+        let (chosen, seen) = answering(Ok(
+            "Explain upload behavior\n\nDescribe the upload change in detail.",
+        ));
         set_git_route(&root, chosen);
-        let started = run(&root, "p", &config.state_dir, &json!({"action":"draft_checkout_commit","checkoutId":"p:main"}), &config).await.unwrap();
+        let started = run(
+            &root,
+            "p",
+            &config.state_dir,
+            &json!({"action":"draft_checkout_commit","checkoutId":"p:main"}),
+            &config,
+        )
+        .await
+        .unwrap();
         let wrong = json!({"action":"short_text_poll","jobId":started["jobId"],"taskId":"t"});
-        assert_eq!(run(&root, "p", &config.state_dir, &wrong, &config).await.unwrap_err().code, "unknown_job");
+        assert_eq!(
+            run(&root, "p", &config.state_dir, &wrong, &config)
+                .await
+                .unwrap_err()
+                .code,
+            "unknown_job"
+        );
         let result = poll_draft(&root, &config, &started["jobId"]).await;
         assert_eq!(result["source"], "model");
-        assert_eq!(result["text"]["message"], "Explain upload behavior\n\nDescribe the upload change in detail.");
+        assert_eq!(
+            result["text"]["message"],
+            "Explain upload behavior\n\nDescribe the upload change in detail."
+        );
         let prompt = seen.lock().unwrap().clone();
         assert!(prompt.contains(expected) && !prompt.contains(excluded));
         assert!(!prompt.contains(".env.local"));
@@ -484,13 +535,23 @@ async fn git_diff_prompt_is_bounded_and_filters_credential_like_lines() {
     let base = temp("bounded-draft");
     let root = repository(&base);
     sh(&root, &["reset", "--", ".env.local"]);
-    let text = format!("readme\npassword = \"example-do-not-send\"\n{}", "é fairly long line\n".repeat(1000));
+    let text = format!(
+        "readme\npassword = \"example-do-not-send\"\n{}",
+        "é fairly long line\n".repeat(1000)
+    );
     std::fs::write(root.join("README.md"), text).unwrap();
-    let changes = changes(&root, "checkout_commit", "", &[], &mut Git::new()).await.unwrap();
+    let changes = changes(&root, "checkout_commit", "", &[], &mut Git::new())
+        .await
+        .unwrap();
     assert!(changes.excerpt.len() <= MAX_PATCH);
-    assert!(changes.excerpt.contains("[truncated]") && changes.excerpt.contains("+é fairly long line"));
+    assert!(
+        changes.excerpt.contains("[truncated]") && changes.excerpt.contains("+é fairly long line")
+    );
     let prompt = commit_prompt(&changes);
-    assert!(prompt.contains("[credential-like line omitted]") && !prompt.contains("example-do-not-send"));
+    assert!(
+        prompt.contains("[credential-like line omitted]")
+            && !prompt.contains("example-do-not-send")
+    );
     let generated = format!("  Markdown\n\n- {}\u{202E}", "é".repeat(6000));
     let body = push_body(&generated);
     assert!(body.starts_with("  Markdown\n\n- "));
@@ -502,11 +563,20 @@ async fn git_diff_prompt_is_bounded_and_filters_credential_like_lines() {
 fn confirmed_push_summary_is_kept_whole_or_refused_never_shortened() {
     // Multi-byte text exactly at the byte limit, with an invisible control the
     // limit does not count, is kept whole without the control.
-    let at_limit = format!("  Markdown\n\n- {}", "é".repeat((MAX_PUSH_SUMMARY - 14) / 2));
+    let at_limit = format!(
+        "  Markdown\n\n- {}",
+        "é".repeat((MAX_PUSH_SUMMARY - 14) / 2)
+    );
     assert_eq!(at_limit.len(), MAX_PUSH_SUMMARY);
-    assert_eq!(confirmed_push_body(&format!("\u{202E}{at_limit}")).unwrap(), at_limit);
+    assert_eq!(
+        confirmed_push_body(&format!("\u{202E}{at_limit}")).unwrap(),
+        at_limit
+    );
     let over = format!("{at_limit}é");
-    assert_eq!(confirmed_push_body(&over).unwrap_err().code, "push_summary_too_long");
+    assert_eq!(
+        confirmed_push_body(&over).unwrap_err().code,
+        "push_summary_too_long"
+    );
     assert_eq!(confirmed_push_body("").unwrap(), "");
 }
 
@@ -516,26 +586,78 @@ async fn push_summary_model_gets_outgoing_subjects_bodies_and_stats_only() {
     let root = repository(&base);
     let config = draft_config(&base);
     sh(&root, &["remote", "add", "origin", "./unused.git"]);
-    assert_eq!(outgoing(&mut Git::new(), &root, "origin", "cw/task").await.err().unwrap().code, "push_baseline_unavailable");
-    sh(&root, &["update-ref", "refs/remotes/origin/cw/task", "main"]);
-    sh(&root, &["commit", "--only", "-m", "Corriger le chargement", "-m", "Le chargement est réparé.", "-m", "token=not-for-the-model", "--", "README.md"]);
+    assert_eq!(
+        outgoing(&mut Git::new(), &root, "origin", "cw/task")
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "push_baseline_unavailable"
+    );
+    sh(
+        &root,
+        &["update-ref", "refs/remotes/origin/cw/task", "main"],
+    );
+    sh(
+        &root,
+        &[
+            "commit",
+            "--only",
+            "-m",
+            "Corriger le chargement",
+            "-m",
+            "Le chargement est réparé.",
+            "-m",
+            "token=not-for-the-model",
+            "--",
+            "README.md",
+        ],
+    );
 
-    let (chosen, seen) = answering(Ok("## Changes\n\nRetry uploads and explain loading behavior."));
+    let (chosen, seen) = answering(Ok(
+        "## Changes\n\nRetry uploads and explain loading behavior.",
+    ));
     set_git_route(&root, chosen);
     let started = run(&root, "p", &config.state_dir, &json!({"action":"draft_push_summary","checkoutId":"p:main","remote":"origin","branch":"cw/task"}), &config).await.unwrap();
     let reply = poll_draft(&root, &config, &started["jobId"]).await;
     assert_eq!(reply["source"], "model");
-    assert_eq!(reply["text"], json!({"body":"## Changes\n\nRetry uploads and explain loading behavior."}));
+    assert_eq!(
+        reply["text"],
+        json!({"body":"## Changes\n\nRetry uploads and explain loading behavior."})
+    );
     let prompt = seen.lock().unwrap();
-    for expected in ["Outgoing commit count: 2", "Subject: work", "Subject: Corriger le chargement", "Le chargement est réparé.", "1 file changed"] {
+    for expected in [
+        "Outgoing commit count: 2",
+        "Subject: work",
+        "Subject: Corriger le chargement",
+        "Le chargement est réparé.",
+        "1 file changed",
+    ] {
         assert!(prompt.contains(expected), "missing {expected}");
     }
-    for excluded in ["Subject: base", "not-for-the-model", "./unused.git", "+Retries uploads."] {
+    for excluded in [
+        "Subject: base",
+        "not-for-the-model",
+        "./unused.git",
+        "+Retries uploads.",
+    ] {
         assert!(!prompt.contains(excluded), "unexpected {excluded}");
     }
-    sh(&root, &["update-ref", "refs/remotes/origin/cw/task", "HEAD"]);
-    assert_eq!(outgoing(&mut Git::new(), &root, "origin", "cw/task").await.err().unwrap().code, "no_outgoing_commits");
-    let reply = push_job(&config.state_dir, Ok("outgoing".to_owned()), || Err("engine_unavailable"));
+    sh(
+        &root,
+        &["update-ref", "refs/remotes/origin/cw/task", "HEAD"],
+    );
+    assert_eq!(
+        outgoing(&mut Git::new(), &root, "origin", "cw/task")
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "no_outgoing_commits"
+    );
+    let reply = push_job(&config.state_dir, Ok("outgoing".to_owned()), || {
+        Err("engine_unavailable")
+    });
     assert_eq!(reply["source"], "fallback");
     assert_eq!(reply["reason"], "engine_unavailable");
     assert_eq!(reply["text"], json!({}));
@@ -551,16 +673,39 @@ async fn push_context_caps_commit_count_and_utf8_bytes() {
     sh(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     sh(&root, &["reset", "--", ".env.local"]);
     for index in 0..=MAX_OUTGOING {
-        sh(&root, &["commit", "--allow-empty", "-qm", &format!("Outgoing fixture {index:02}")]);
+        sh(
+            &root,
+            &[
+                "commit",
+                "--allow-empty",
+                "-qm",
+                &format!("Outgoing fixture {index:02}"),
+            ],
+        );
     }
     let mut git = Git::new().local_draft();
-    let read = outgoing(&mut git, &root, "origin", "cw/task").await.unwrap();
+    let read = outgoing(&mut git, &root, "origin", "cw/task")
+        .await
+        .unwrap();
     assert!(read.contains("Outgoing commit count: 21"));
     assert!(read.contains("Subject: Outgoing fixture 20"));
     assert!(!read.contains("Subject: Outgoing fixture 00"));
     assert!(read.ends_with(TRUNCATED));
-    sh(&root, &["commit", "--amend", "--allow-empty", "-qm", "Outgoing fixture 20", "-m", &"évidence for the summary\n".repeat(1200)]);
-    let read = outgoing(&mut git, &root, "origin", "cw/task").await.unwrap();
+    sh(
+        &root,
+        &[
+            "commit",
+            "--amend",
+            "--allow-empty",
+            "-qm",
+            "Outgoing fixture 20",
+            "-m",
+            &"évidence for the summary\n".repeat(1200),
+        ],
+    );
+    let read = outgoing(&mut git, &root, "origin", "cw/task")
+        .await
+        .unwrap();
     let context = read.split_once("Outgoing commit count: 21\n").unwrap().1;
     assert!(context.len() <= MAX_PUSH_CONTEXT && context.ends_with(TRUNCATED));
     assert!(context.contains("évidence for the summary"));
@@ -843,58 +988,144 @@ async fn a_title_job_without_an_answer_delays_no_read_and_no_save() {
 fn sprint_state(name: &str, sprints: Value) -> (PathBuf, PathBuf) {
     let dir = temp(name);
     let state = dir.join("state");
-    std::fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state)
+        .unwrap();
     let product = json!({"tasks":{},"sprints":sprints,"drafts":{},"messages":[],"comments":{}});
-    settings::write_json(&super::super::native::product_path(&state, "project").unwrap(), &product).unwrap();
+    settings::write_json(
+        &super::super::native::product_path(&state, "project").unwrap(),
+        &product,
+    )
+    .unwrap();
     (dir, state)
 }
 
 #[test]
 fn a_model_sprint_title_is_saved_from_the_whole_sprint_text() {
-    let (dir, state) = sprint_state("sprint-title", json!([{"id":"sp_1","description":"first\nsecond","title":null}]));
+    let (dir, state) = sprint_state(
+        "sprint-title",
+        json!([{"id":"sp_1","description":"first\nsecond","title":null}]),
+    );
     let (c, seen) = answering(Ok("\"Title: Upload retries and logging.\""));
-    let reply = sprint_title_job(&state, "project", "sp_1", "Fix uploads\nAlso add logging", Ok(c), Duration::from_secs(10));
-    assert_eq!((reply["source"].as_str(), reply["saved"].as_bool()), (Some("model"), Some(true)));
+    let reply = sprint_title_job(
+        &state,
+        "project",
+        "sp_1",
+        "Fix uploads\nAlso add logging",
+        Ok(c),
+        Duration::from_secs(10),
+    );
+    assert_eq!(
+        (reply["source"].as_str(), reply["saved"].as_bool()),
+        (Some("model"), Some(true))
+    );
     assert!(seen.lock().unwrap().contains("Also add logging"));
     let saved = super::super::native::product(&state, "project").unwrap();
     assert_eq!(saved["sprints"][0]["title"], "Upload retries and logging");
     assert_eq!(saved["sprints"][0]["titleState"], "generated");
     // A generated title is not replaced by a later job.
     let (c, _) = answering(Ok("Other"));
-    let again = sprint_title_job(&state, "project", "sp_1", "x", Ok(c), Duration::from_secs(10));
+    let again = sprint_title_job(
+        &state,
+        "project",
+        "sp_1",
+        "x",
+        Ok(c),
+        Duration::from_secs(10),
+    );
     assert_eq!(again["saved"], false);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn an_owner_sprint_title_is_never_overwritten() {
-    let (dir, state) = sprint_state("sprint-owner", json!([{"id":"sp_1","description":"d","title":"Mine","titleState":"user"}]));
+    let (dir, state) = sprint_state(
+        "sprint-owner",
+        json!([{"id":"sp_1","description":"d","title":"Mine","titleState":"user"}]),
+    );
     let (c, _) = answering(Ok("Generated"));
-    let reply = sprint_title_job(&state, "project", "sp_1", "d", Ok(c), Duration::from_secs(10));
+    let reply = sprint_title_job(
+        &state,
+        "project",
+        "sp_1",
+        "d",
+        Ok(c),
+        Duration::from_secs(10),
+    );
     assert_eq!(reply["saved"], false);
     let saved = super::super::native::product(&state, "project").unwrap();
     assert_eq!(saved["sprints"][0]["title"], "Mine");
     // Renaming through the sprint patch marks the title as the owner's.
-    let (dir2, state2) = sprint_state("sprint-rename", json!([{"id":"sp_2","description":"d","title":null,"queueState":"idle","taskIds":[]}]));
-    super::super::product::sprint(&state2, "project", &json!({"action":"patch","sprintId":"sp_2","patch":{"title":"Named"}}), None).unwrap();
+    let (dir2, state2) = sprint_state(
+        "sprint-rename",
+        json!([{"id":"sp_2","description":"d","title":null,"queueState":"idle","taskIds":[]}]),
+    );
+    super::super::product::sprint(
+        &state2,
+        "project",
+        &json!({"action":"patch","sprintId":"sp_2","patch":{"title":"Named"}}),
+        None,
+    )
+    .unwrap();
     let (c, _) = answering(Ok("Generated"));
-    assert_eq!(sprint_title_job(&state2, "project", "sp_2", "d", Ok(c), Duration::from_secs(10))["saved"], false);
+    assert_eq!(
+        sprint_title_job(
+            &state2,
+            "project",
+            "sp_2",
+            "d",
+            Ok(c),
+            Duration::from_secs(10)
+        )["saved"],
+        false
+    );
     let saved = super::super::native::product(&state2, "project").unwrap();
-    assert_eq!((saved["sprints"][0]["title"].as_str(), saved["sprints"][0]["titleState"].as_str()), (Some("Named"), Some("user")));
+    assert_eq!(
+        (
+            saved["sprints"][0]["title"].as_str(),
+            saved["sprints"][0]["titleState"].as_str()
+        ),
+        (Some("Named"), Some("user"))
+    );
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::remove_dir_all(&dir2).unwrap();
 }
 
 #[test]
 fn without_a_route_the_sprint_keeps_its_description_label_and_a_retry_may_name_it() {
-    let (dir, state) = sprint_state("sprint-fallback", json!([{"id":"sp_1","description":"d","title":null}]));
-    let reply = sprint_title_job(&state, "project", "sp_1", "Make uploads retry. Then log it.", Err("no_route"), Duration::from_secs(1));
-    assert_eq!((reply["source"].as_str(), reply["reason"].as_str(), reply["saved"].as_bool()), (Some("fallback"), Some("no_route"), Some(false)));
+    let (dir, state) = sprint_state(
+        "sprint-fallback",
+        json!([{"id":"sp_1","description":"d","title":null}]),
+    );
+    let reply = sprint_title_job(
+        &state,
+        "project",
+        "sp_1",
+        "Make uploads retry. Then log it.",
+        Err("no_route"),
+        Duration::from_secs(1),
+    );
+    assert_eq!(
+        (
+            reply["source"].as_str(),
+            reply["reason"].as_str(),
+            reply["saved"].as_bool()
+        ),
+        (Some("fallback"), Some("no_route"), Some(false))
+    );
     assert_eq!(reply["label"], "Make uploads retry");
     let saved = super::super::native::product(&state, "project").unwrap();
     assert!(saved["sprints"][0]["title"].is_null() && saved["sprints"][0]["titleState"].is_null());
     let (c, _) = answering(Ok("Upload retry"));
-    let retry = sprint_title_job(&state, "project", "sp_1", "d", Ok(c), Duration::from_secs(10));
+    let retry = sprint_title_job(
+        &state,
+        "project",
+        "sp_1",
+        "d",
+        Ok(c),
+        Duration::from_secs(10),
+    );
     assert_eq!(retry["saved"], true);
     let saved = super::super::native::product(&state, "project").unwrap();
     assert_eq!(saved["sprints"][0]["titleState"], "generated");
@@ -905,8 +1136,18 @@ fn without_a_route_the_sprint_keeps_its_description_label_and_a_retry_may_name_i
 fn assert_english_only_instruction(prompt: &str, english: &str) {
     assert!(prompt.contains(english), "missing {english}");
     let lower = prompt.to_lowercase();
-    for other in ["language of", "owner's language", "task language", "in russian", "по-русски", "на русском"] {
-        assert!(!lower.contains(other), "unexpected language instruction {other}");
+    for other in [
+        "language of",
+        "owner's language",
+        "task language",
+        "in russian",
+        "по-русски",
+        "на русском",
+    ] {
+        assert!(
+            !lower.contains(other),
+            "unexpected language instruction {other}"
+        );
     }
 }
 
@@ -915,8 +1156,14 @@ async fn commit_prompt_asks_for_english_even_with_russian_changes() {
     let base = temp("english-commit");
     let root = repository(&base);
     sh(&root, &["reset", "--", ".env.local"]);
-    std::fs::write(root.join("README.md"), "readme\nИсправлена повторная загрузка файлов.\n").unwrap();
-    let changes = changes(&root, "checkout_commit", "", &[], &mut Git::new()).await.unwrap();
+    std::fs::write(
+        root.join("README.md"),
+        "readme\nИсправлена повторная загрузка файлов.\n",
+    )
+    .unwrap();
+    let changes = changes(&root, "checkout_commit", "", &[], &mut Git::new())
+        .await
+        .unwrap();
     let prompt = commit_prompt(&changes);
     assert!(prompt.contains("Исправлена повторная загрузка файлов."));
     assert_english_only_instruction(&prompt, "Draft a Git commit message in English.");
@@ -928,11 +1175,31 @@ async fn push_summary_prompt_asks_for_english_even_with_russian_commits() {
     let base = temp("english-push");
     let root = repository(&base);
     sh(&root, &["remote", "add", "origin", "./unused.git"]);
-    sh(&root, &["update-ref", "refs/remotes/origin/cw/task", "main"]);
+    sh(
+        &root,
+        &["update-ref", "refs/remotes/origin/cw/task", "main"],
+    );
     sh(&root, &["reset", "--", ".env.local"]);
-    sh(&root, &["commit", "--only", "-m", "Исправить загрузку", "-m", "Загрузка теперь повторяется при сбое.", "--", "README.md"]);
-    let prompt = outgoing(&mut Git::new(), &root, "origin", "cw/task").await.unwrap();
-    assert!(prompt.contains("Исправить загрузку") && prompt.contains("Загрузка теперь повторяется при сбое."));
+    sh(
+        &root,
+        &[
+            "commit",
+            "--only",
+            "-m",
+            "Исправить загрузку",
+            "-m",
+            "Загрузка теперь повторяется при сбое.",
+            "--",
+            "README.md",
+        ],
+    );
+    let prompt = outgoing(&mut Git::new(), &root, "origin", "cw/task")
+        .await
+        .unwrap();
+    assert!(
+        prompt.contains("Исправить загрузку")
+            && prompt.contains("Загрузка теперь повторяется при сбое.")
+    );
     assert_english_only_instruction(&prompt, "Write a detailed English summary");
     std::fs::remove_dir_all(base).unwrap();
 }

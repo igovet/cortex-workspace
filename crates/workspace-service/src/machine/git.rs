@@ -22,7 +22,10 @@ fn accepted_commit_source<'a>(record: &'a Value, workspace: Option<&str>) -> Opt
     (record["status"] == "ready_to_merge"
         && match workspace {
             Some(id) => source["checkoutId"] == id,
-            None => source["checkoutId"].is_null() && record["checkout"]["kind"].as_str().unwrap_or("main") == "main",
+            None => {
+                source["checkoutId"].is_null()
+                    && record["checkout"]["kind"].as_str().unwrap_or("main") == "main"
+            }
         }
         && record["archive"].is_null()
         && record["purged"] != true
@@ -31,6 +34,8 @@ fn accepted_commit_source<'a>(record: &'a Value, workspace: Option<&str>) -> Opt
     .then_some(source)
 }
 
+#[path = "git/branch_preview.rs"]
+mod branch_preview;
 pub(super) mod listing;
 #[cfg(test)]
 mod pull_tests;
@@ -43,6 +48,7 @@ pub struct Git {
     configs: BTreeMap<PathBuf, Vec<String>>,
     runtime_config: Option<crate::Config>,
     local_only: bool,
+    exact_objects: bool,
     /// An owner read's Git: each command runs until it completes, never `git_timeout`.
     owner_read: bool,
     background_fetch: bool,
@@ -100,7 +106,9 @@ async fn git_user_environment(
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
-    if let Some(socket) = git_ssh_socket(read("SSH_AUTH_SOCK").map(PathBuf::from), &runtime, uid).await {
+    if let Some(socket) =
+        git_ssh_socket(read("SSH_AUTH_SOCK").map(PathBuf::from), &runtime, uid).await
+    {
         cmd.env("SSH_AUTH_SOCK", socket);
     } else {
         cmd.env_remove("SSH_AUTH_SOCK");
@@ -109,12 +117,16 @@ async fn git_user_environment(
 
 async fn git_ssh_socket(inherited: Option<PathBuf>, runtime: &Path, uid: u32) -> Option<PathBuf> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let candidates = inherited
-        .into_iter()
-        .chain(
-            ["ssh-agent.socket", "openssh_agent", "keyring/ssh", "gcr/ssh", "gnupg/S.gpg-agent.ssh"]
-                .map(|name| runtime.join(name)),
-        );
+    let candidates = inherited.into_iter().chain(
+        [
+            "ssh-agent.socket",
+            "openssh_agent",
+            "keyring/ssh",
+            "gcr/ssh",
+            "gnupg/S.gpg-agent.ssh",
+        ]
+        .map(|name| runtime.join(name)),
+    );
     for path in candidates {
         if !path.is_absolute()
             || !fs::metadata(&path).is_ok_and(|m| m.file_type().is_socket() && m.uid() == uid)
@@ -123,9 +135,12 @@ async fn git_ssh_socket(inherited: Option<PathBuf>, runtime: &Path, uid: u32) ->
         }
         // A stopped agent can leave a valid-looking socket inode. Check the
         // endpoint before launching Git, without sending it any agent request.
-        if tokio::time::timeout(Duration::from_millis(100), tokio::net::UnixStream::connect(&path))
-            .await
-            .is_ok_and(|result| result.is_ok())
+        if tokio::time::timeout(
+            Duration::from_millis(100),
+            tokio::net::UnixStream::connect(&path),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok())
         {
             return Some(path);
         }
@@ -139,7 +154,8 @@ fn too_large() -> Refused {
         "Git output exceeds the bounded inspection limit.",
     )
 }
-const REFUSED: &str = "Git refused this operation. Inspect the checkout in Git; no automatic retry was made.";
+const REFUSED: &str =
+    "Git refused this operation. Inspect the checkout in Git; no automatic retry was made.";
 
 /// Remote and hook output is untrusted. Only disclose selected diagnostic lines,
 // after removing terminal controls and common credential forms.
@@ -150,19 +166,30 @@ pub(super) fn sanitize_git_reason(stderr: &str, stdout: &str) -> Option<String> 
     let secrets = Regex::new(r"(?i)gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|bearer\s+\S+|(?:token|password|secret|key)=\S+|[A-Za-z0-9+/=_-]{32,}").unwrap();
     let input = format!("{stderr}\n{stdout}");
     let clean = ansi.replace_all(&input, "");
-    let clean: String = clean.chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect();
+    let clean: String = clean
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect();
     let mut lines = Vec::new();
     let mut omitted = false;
     for line in clean.lines() {
         let line = line.trim_start();
-        if !["error:", "fatal:", "hint:", "remote:", "!"].iter().any(|prefix| line.starts_with(prefix)) {
+        if !["error:", "fatal:", "hint:", "remote:", "!"]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        {
             continue;
         }
-        if lines.len() == 12 { omitted = true; break; }
+        if lines.len() == 12 {
+            omitted = true;
+            break;
+        }
         let line = userinfo.replace_all(line, "${1}***@");
         lines.push(secrets.replace_all(&line, "[redacted]").into_owned());
     }
-    if lines.is_empty() { return None; }
+    if lines.is_empty() {
+        return None;
+    }
     let joined = lines.join("\n");
     let mut result: String = joined.chars().take(799).collect();
     if omitted || joined.chars().count() > 800 {
@@ -176,7 +203,10 @@ pub(super) fn sanitize_git_reason(stderr: &str, stdout: &str) -> Option<String> 
 #[test]
 fn git_reason_redacts_and_bounds_output() {
     let token = format!("ghp_{}", "a".repeat(25));
-    let input = format!("remote: rejected {token} https://user:pass@example.com/repo\n{}", "hint: more\n".repeat(20));
+    let input = format!(
+        "remote: rejected {token} https://user:pass@example.com/repo\n{}",
+        "hint: more\n".repeat(20)
+    );
     let reason = sanitize_git_reason(&input, "").unwrap();
     assert!(!reason.contains(&token));
     assert!(!reason.contains("user:pass"));
@@ -195,7 +225,20 @@ fn git_reason_redacts_and_bounds_output() {
 pub(super) fn refused_message(verb: &str, stderr: &str) -> String {
     if matches!(
         verb,
-        "commit" | "merge" | "rebase" | "revert" | "cherry-pick" | "am" | "push" | "pull" | "fetch" | "clone" | "checkout" | "switch" | "reset" | "stash"
+        "commit"
+            | "merge"
+            | "rebase"
+            | "revert"
+            | "cherry-pick"
+            | "am"
+            | "push"
+            | "pull"
+            | "fetch"
+            | "clone"
+            | "checkout"
+            | "switch"
+            | "reset"
+            | "stash"
     ) {
         return REFUSED.to_owned();
     }
@@ -215,7 +258,11 @@ pub(super) fn refused_message(verb: &str, stderr: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ");
-    let cleaned: String = cleaned.chars().filter(|c| !c.is_control()).take(200).collect();
+    let cleaned: String = cleaned
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
     if cleaned.is_empty() {
         REFUSED.to_owned()
     } else {
@@ -317,20 +364,22 @@ pub(super) fn failure(verb: &str, stderr: &str) -> Refused {
             next("This branch has no upstream.", "Set one in the terminal (git push -u <remote> <branch> or git branch --set-upstream-to), then try again."),
         );
     }
-    if !has(&["does not appear to be a git repository"]) && has(&[
-        "permission denied",
-        "publickey",
-        "could not read from remote repository",
-        "authentication failed",
-        "permission denied (publickey",
-        "could not read username",
-        "could not read password",
-        "terminal prompts disabled",
-        "invalid username or password",
-        "the requested url returned error: 403",
-        "the requested url returned error: 401",
-        "permission to ",
-    ]) {
+    if !has(&["does not appear to be a git repository"])
+        && has(&[
+            "permission denied",
+            "publickey",
+            "could not read from remote repository",
+            "authentication failed",
+            "permission denied (publickey",
+            "could not read username",
+            "could not read password",
+            "terminal prompts disabled",
+            "invalid username or password",
+            "the requested url returned error: 403",
+            "the requested url returned error: 401",
+            "permission to ",
+        ])
+    {
         return refuse(
             "git_auth_failed",
             next("The remote did not accept this machine's credentials.", "Check your Git login or SSH key for this remote in the terminal (Ctrl+J), then try again."),
@@ -354,10 +403,7 @@ pub(super) fn failure(verb: &str, stderr: &str) -> Refused {
             ),
         );
     }
-    refuse(
-        "git_failed",
-        refused_message(verb, stderr),
-    )
+    refuse("git_failed", refused_message(verb, stderr))
 }
 /// A pull or another merge or rebase is stopped in the checkout.
 const OPERATION_OPEN: &str = "A merge or rebase is stopped in this checkout. Continue or abort it first; nothing was pulled.";
@@ -408,6 +454,7 @@ impl Git {
             configs: BTreeMap::new(),
             runtime_config: None,
             local_only: false,
+            exact_objects: false,
             owner_read: false,
             background_fetch: false,
         }
@@ -417,6 +464,7 @@ impl Git {
             configs: BTreeMap::new(),
             runtime_config: Some(config.clone()),
             local_only: false,
+            exact_objects: false,
             owner_read: false,
             background_fetch: false,
         }
@@ -463,11 +511,18 @@ impl Git {
         git_user_environment(
             &mut cmd,
             !self.local_only
-                && argv.first().is_some_and(|verb| matches!(verb.as_str(), "push" | "pull" | "fetch")),
+                && argv
+                    .first()
+                    .is_some_and(|verb| matches!(verb.as_str(), "push" | "pull" | "fetch")),
             |key| std::env::var_os(key),
-        ).await;
+        )
+        .await;
         if self.local_only {
-            cmd.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "");
+            cmd.env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_ALLOW_PROTOCOL", "");
+        }
+        if self.exact_objects {
+            cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
         }
         if self.background_fetch {
             cmd.process_group(0)
@@ -477,7 +532,12 @@ impl Git {
                 .env("GCM_INTERACTIVE", "never")
                 .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
                 .env("GIT_ALLOW_PROTOCOL", "file:http:https:ssh")
-                .args(["-c", "core.hooksPath=/dev/null", "-c", "credential.interactive=false"]);
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "credential.interactive=false",
+                ]);
         }
         cmd.args(["-c", "core.quotepath=false", "-c", "color.ui=false"])
             .args(argv)
@@ -605,8 +665,8 @@ impl Git {
         limit: usize,
     ) -> Result<Option<Output>> {
         let changes = snapshot_reuse::mutating(&argv);
-        let porcelain_push = argv.first().is_some_and(|s| s == "push")
-            && argv.iter().any(|s| s == "--porcelain");
+        let porcelain_push =
+            argv.first().is_some_and(|s| s == "push") && argv.iter().any(|s| s == "--porcelain");
         let verb = argv.first().cloned().unwrap_or_default();
         let full = self.prepared(path, argv).await?;
         let found = self.raw_bounded(path, &full, input, limit).await;
@@ -715,7 +775,10 @@ impl Git {
     }
     /// Bound each draft read before decoding it. `None` means it was too large.
     pub(super) async fn draft_output(&mut self, path: &Path, a: &[&str]) -> Result<Option<String>> {
-        Ok(self.run_bounded(path, args(a), true, None, 256 * 1024).await?.map(|out| out.text))
+        Ok(self
+            .run_bounded(path, args(a), true, None, 256 * 1024)
+            .await?
+            .map(|out| out.text))
     }
     pub(super) async fn bytes(&mut self, path: &Path, a: &[&str]) -> Result<Vec<u8>> {
         Ok(self.run(path, args(a), true, None).await?.bytes)
@@ -785,7 +848,9 @@ impl Git {
             .is_empty())
     }
     pub(super) async fn trees(&mut self, root: &Path) -> Result<Vec<Value>> {
-        let text = self.out(root, &["worktree", "list", "--porcelain", "-z"]).await?;
+        let text = self
+            .out(root, &["worktree", "list", "--porcelain", "-z"])
+            .await?;
         Ok(parse_worktrees(&text))
     }
 
@@ -793,7 +858,9 @@ impl Git {
         if tree["prunable"] == true || !path.join(".git").exists() {
             return Ok(false);
         }
-        let probe = self.run(path, args(&["rev-parse", "--show-toplevel"]), false, None).await;
+        let probe = self
+            .run(path, args(&["rev-parse", "--show-toplevel"]), false, None)
+            .await;
         match probe {
             Ok(probe) => Ok(probe.ok && probe.text.strip_suffix('\n').map(Path::new) == Some(path)),
             Err(error) if error.code == "checkout_missing" => Ok(false),
@@ -805,7 +872,9 @@ impl Git {
     async fn project_trees(&mut self, root: &Path) -> Result<Vec<Value>> {
         let mut trees = self.trees(root).await?;
         if let Some(position) = trees.iter().position(|tree| {
-            tree["path"].as_str().is_some_and(|path| Path::new(path) == root)
+            tree["path"]
+                .as_str()
+                .is_some_and(|path| Path::new(path) == root)
         }) {
             trees[..=position].rotate_right(1);
         }
@@ -815,13 +884,28 @@ impl Git {
         use cortex_core::workspace::worktrees;
         if wanted != format!("{project}:main") {
             if let Some(store) = super::context::open(root, cortex_core::OpenMode::LiveReadOnly)? {
-                let owned = store.read(|db| {
-                    let Some(task) = worktrees::desktop_draft_for_checkout(db, project, wanted)? else { return Ok(None); };
-                    let checkout = worktrees::desktop_checkout_on(db, store.key(), project, Some(&task), None)?
-                        .and_then(|c| c.worktree).ok_or(cortex_core::CoreError::Refused("worktree_missing"))?;
-                    Ok(Some(checkout.path))
-                }).map_err(super::context::checkout_unavailable)?;
-                if let Some(path) = owned { return Ok(path); }
+                let owned = store
+                    .read(|db| {
+                        let Some(task) =
+                            worktrees::desktop_draft_for_checkout(db, project, wanted)?
+                        else {
+                            return Ok(None);
+                        };
+                        let checkout = worktrees::desktop_checkout_on(
+                            db,
+                            store.key(),
+                            project,
+                            Some(&task),
+                            None,
+                        )?
+                        .and_then(|c| c.worktree)
+                        .ok_or(cortex_core::CoreError::Refused("worktree_missing"))?;
+                        Ok(Some(checkout.path))
+                    })
+                    .map_err(super::context::checkout_unavailable)?;
+                if let Some(path) = owned {
+                    return Ok(path);
+                }
             }
         }
         if !self.is_repo(root).await? {
@@ -838,7 +922,10 @@ impl Git {
             let path = t["path"].as_str().unwrap_or("");
             if checkout_id(project, path, i == 0) == wanted {
                 if i != 0 && !self.live_worktree(Path::new(path), t).await? {
-                    return Err(refuse("checkout_missing", "This Git worktree is no longer available."));
+                    return Err(refuse(
+                        "checkout_missing",
+                        "This Git worktree is no longer available.",
+                    ));
                 }
                 return Ok(PathBuf::from(path));
             }
@@ -1094,17 +1181,37 @@ impl Git {
     /// Read the merge marker location and whether a different Git operation is
     /// present, without enumerating or decoding the unmerged index.
     pub(super) async fn merge_marker(&mut self, path: &Path) -> Result<(PathBuf, bool)> {
-        let found = self.out(path, &[
-            "rev-parse", "--path-format=absolute",
-            "--git-path", "MERGE_HEAD", "--git-path", "rebase-apply",
-            "--git-path", "rebase-merge", "--git-path", "CHERRY_PICK_HEAD",
-            "--git-path", "REVERT_HEAD", "--git-path", "sequencer",
-        ]).await?;
+        let found = self
+            .out(
+                path,
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "MERGE_HEAD",
+                    "--git-path",
+                    "rebase-apply",
+                    "--git-path",
+                    "rebase-merge",
+                    "--git-path",
+                    "CHERRY_PICK_HEAD",
+                    "--git-path",
+                    "REVERT_HEAD",
+                    "--git-path",
+                    "sequencer",
+                ],
+            )
+            .await?;
         let mut paths = found.lines().map(PathBuf::from);
-        let marker = paths.next().ok_or_else(|| refuse("unsafe_conflict", "Git did not identify the merge markers."))?;
+        let marker = paths
+            .next()
+            .ok_or_else(|| refuse("unsafe_conflict", "Git did not identify the merge markers."))?;
         let other = paths.collect::<Vec<_>>();
         if !marker.is_absolute() || other.len() != 5 || other.iter().any(|p| !p.is_absolute()) {
-            return Err(refuse("unsafe_conflict", "Git did not identify the merge markers."));
+            return Err(refuse(
+                "unsafe_conflict",
+                "Git did not identify the merge markers.",
+            ));
         }
         for path in other {
             if path.try_exists()? {
@@ -1303,7 +1410,7 @@ impl Git {
         let branches = self
             .out(
                 root,
-                &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+                &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"],
             )
             .await?;
         let names = branches.lines().collect::<Vec<_>>();
@@ -1329,6 +1436,16 @@ impl Git {
         } else {
             String::new()
         };
+        self.commits_at(root, "HEAD", upstream, &unpushed).await
+    }
+
+    async fn commits_at(
+        &mut self,
+        root: &Path,
+        head: &str,
+        upstream: bool,
+        unpushed: &str,
+    ) -> Result<Vec<Value>> {
         let text = self
             .out(
                 root,
@@ -1338,6 +1455,8 @@ impl Git {
                     "100",
                     "--date=relative",
                     "--format=%x1e%H%x00%h%x00%s%x00%an%x00%ar%x00%D",
+                    head,
+                    "--",
                 ],
             )
             .await?;
@@ -1496,7 +1615,8 @@ impl Git {
             if seen.key == *key && seen.at.elapsed() < super::task_facts::RECENT {
                 let mut value = seen.value.clone();
                 drop(held);
-                self.project_pull_status(root, project, state, &mut value).await;
+                self.project_pull_status(root, project, state, &mut value)
+                    .await;
                 return Ok(value);
             }
         }
@@ -1511,16 +1631,26 @@ impl Git {
             });
         }
         drop(held);
-        self.project_pull_status(root, project, state, &mut value).await;
+        self.project_pull_status(root, project, state, &mut value)
+            .await;
         Ok(value)
     }
 
-    async fn project_pull_status(&mut self, root: &Path, project: &str, state: &Path, value: &mut Value) {
-        if let Some(record) = value["checkouts"].as_array_mut()
-            .and_then(|rows| rows.iter_mut().find(|row| row["id"] == format!("{project}:main")))
-        {
+    async fn project_pull_status(
+        &mut self,
+        root: &Path,
+        project: &str,
+        state: &Path,
+        value: &mut Value,
+    ) {
+        if let Some(record) = value["checkouts"].as_array_mut().and_then(|rows| {
+            rows.iter_mut()
+                .find(|row| row["id"] == format!("{project}:main"))
+        }) {
             record["pullHandoffAvailable"] = json!(self.runtime_config.is_some());
-            if let Ok(status) = super::pull_handoff::project(state, project, root, &record["operation"], self).await {
+            if let Ok(status) =
+                super::pull_handoff::project(state, project, root, &record["operation"], self).await
+            {
                 record["pullResolution"] = status;
             }
         }
@@ -1593,7 +1723,9 @@ impl Git {
                 ],
             )
             .await?;
-        let trees = self.out(root, &["worktree", "list", "--porcelain", "-z"]).await?;
+        let trees = self
+            .out(root, &["worktree", "list", "--porcelain", "-z"])
+            .await?;
         let remote = self
             .run(root, args(&["remote", "get-url", "origin"]), false, None)
             .await?
@@ -1703,7 +1835,7 @@ impl Git {
                 root,
                 &[
                     "for-each-ref",
-                    "--format=%(refname:short)%00%(upstream:short)%00%(upstream:track,nobracket)",
+                    "--format=%(refname:lstrip=2)%00%(upstream:short)%00%(upstream:track,nobracket)",
                     "refs/heads",
                 ],
             )
@@ -1738,7 +1870,9 @@ impl Git {
                     .map(|(k, _)| k.as_str())
             });
             let (up, mut ahead, mut behind) = upstream.get(branch).cloned().unwrap_or_default();
-            let bound_unavailable = i != 0 && task.is_some_and(|task| product["tasks"][task]["checkout"]["unavailable"] == true);
+            let bound_unavailable = i != 0
+                && task
+                    .is_some_and(|task| product["tasks"][task]["checkout"]["unavailable"] == true);
             let live = !bound_unavailable && (i == 0 || self.live_worktree(path, t).await?);
             let files = if live {
                 let found = self.status(path).await?;
@@ -1797,18 +1931,32 @@ impl Git {
                 record["unavailable"] = json!(true);
             }
             if !up.is_empty() && behind > 0 && live {
-                let incoming = self.run(
-                    path, args(&["log", "--max-count=20", "--format=%h%x00%s", "HEAD..@{u}", "--"]),
-                    false, None,
-                ).await;
+                let incoming = self
+                    .run(
+                        path,
+                        args(&[
+                            "log",
+                            "--max-count=20",
+                            "--format=%h%x00%s",
+                            "HEAD..@{u}",
+                            "--",
+                        ]),
+                        false,
+                        None,
+                    )
+                    .await;
                 // The count remains usable if an incoming subject or object cannot be read.
                 if let Ok(incoming) = incoming {
                     if incoming.ok {
-                        record["incoming"] = json!(incoming.text.lines().filter_map(|line| {
-                            let (sha, subject) = line.split_once('\0')?;
-                            Some(json!({"sha":sha,"subject":subject.chars()
+                        record["incoming"] = json!(incoming
+                            .text
+                            .lines()
+                            .filter_map(|line| {
+                                let (sha, subject) = line.split_once('\0')?;
+                                Some(json!({"sha":sha,"subject":subject.chars()
                                 .filter(|c| !c.is_control()).take(200).collect::<String>()}))
-                        }).collect::<Vec<_>>());
+                            })
+                            .collect::<Vec<_>>());
                     }
                 }
             }
@@ -1834,7 +1982,8 @@ impl Git {
                     .as_str()
                     .is_some_and(|p| !Path::new(p).exists());
             if !removed && record["checkout"]["unavailable"] == true {
-                snapshot["taskDiffs"][task] = json!({"files":[],"reason":"The task's original worktree is unavailable."});
+                snapshot["taskDiffs"][task] =
+                    json!({"files":[],"reason":"The task's original worktree is unavailable."});
                 continue;
             }
             let mut path = root;
@@ -1996,7 +2145,10 @@ impl Git {
             }
             for diff in snapshot["taskDiffs"].as_object_mut().unwrap().values_mut() {
                 for file in diff["files"].as_array_mut().unwrap() {
-                    if file["hunks"].as_array().is_some_and(|hunks| !hunks.is_empty()) {
+                    if file["hunks"]
+                        .as_array()
+                        .is_some_and(|hunks| !hunks.is_empty())
+                    {
                         file["hunks"] = json!([]);
                         removed = true;
                     }
@@ -2043,30 +2195,60 @@ impl Git {
         }
         Ok(found[0].to_owned())
     }
-    async fn push_summary_key(&mut self, path: &Path, remote: &str, branch: &str) -> Result<String> {
-        let urls = self.out(path, &["remote", "get-url", "--push", "--all", "--", remote]).await?;
+    async fn push_summary_key(
+        &mut self,
+        path: &Path,
+        remote: &str,
+        branch: &str,
+    ) -> Result<String> {
+        let urls = self
+            .out(
+                path,
+                &["remote", "get-url", "--push", "--all", "--", remote],
+            )
+            .await?;
         let location = path.canonicalize()?;
-        Ok(revision(json!([location.as_os_str().as_encoded_bytes(), remote, branch, urls.trim()]).to_string().as_bytes()))
+        Ok(revision(
+            json!([
+                location.as_os_str().as_encoded_bytes(),
+                remote,
+                branch,
+                urls.trim()
+            ])
+            .to_string()
+            .as_bytes(),
+        ))
     }
 
     fn push_summary_path(state: &Path, project: &str, key: &str) -> Result<PathBuf> {
         // Apply the same project ID validation as the private product overlay.
         product_path(state, project)?;
-        Ok(state.join("push-summaries").join(revision(project.as_bytes())).join(format!("{key}.json")))
+        Ok(state
+            .join("push-summaries")
+            .join(revision(project.as_bytes()))
+            .join(format!("{key}.json")))
     }
 
-    pub(super) async fn saved_push_summary(&mut self, path: &Path, state: &Path, project: &str) -> Result<Option<String>> {
+    pub(super) async fn saved_push_summary(
+        &mut self,
+        path: &Path,
+        state: &Path,
+        project: &str,
+    ) -> Result<Option<String>> {
         let branch = self.out(path, &["branch", "--show-current"]).await?;
         let branch = branch.trim();
         if !valid_branch(branch) {
             return Ok(None);
         }
         let key = self.push_summary_key(path, "origin", branch).await?;
-        let saved = settings::read_json(&Self::push_summary_path(state, project, &key)?, Value::Null)?;
+        let saved =
+            settings::read_json(&Self::push_summary_path(state, project, &key)?, Value::Null)?;
         let Some(body) = saved["body"].as_str().filter(|s| !s.trim().is_empty()) else {
             return Ok(None);
         };
-        let head = self.out(path, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
+        let head = self
+            .out(path, &["rev-parse", "--verify", "HEAD^{commit}"])
+            .await?;
         Ok((saved["commit"] == head.trim()).then(|| body.to_owned()))
     }
 
@@ -2141,8 +2323,15 @@ impl Git {
             .then(|| json!({"repository":repository.qualified_name(), "commit":commit, "ref":remote_ref}))
         } else {
             if body.is_some() {
-                pushed_commit = self.out(path, &["rev-parse", "--verify", &format!("{remote_ref}^{{commit}}")])
-                    .await.ok().map(|s| s.trim().to_owned()).filter(|s| full_commit_id(s));
+                pushed_commit = self
+                    .out(
+                        path,
+                        &["rev-parse", "--verify", &format!("{remote_ref}^{{commit}}")],
+                    )
+                    .await
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| full_commit_id(s));
             }
             self.checked(path, args(&["push", "--", remote, branch]))
                 .await?;
@@ -2180,7 +2369,9 @@ impl Git {
         let save_summary = || -> Result<()> {
             if let Some(body) = body {
                 let file = Self::push_summary_path(state, project, &key?)?;
-                let commit = pushed_commit.ok_or_else(|| refuse("git_failed", "Git did not identify the branch commit."))?;
+                let commit = pushed_commit.ok_or_else(|| {
+                    refuse("git_failed", "Git did not identify the branch commit.")
+                })?;
                 settings::write_json(&file, &json!({"commit":commit,"body":body}))?;
             } else if let Ok(key) = key {
                 let file = Self::push_summary_path(state, project, &key)?;
@@ -2234,23 +2425,46 @@ impl Git {
     /// the owner, with Continue and an exact Abort.
     async fn fetch_background(&mut self, root: &Path, state: &Path, p: &Value) -> Result<Value> {
         if p.as_object().is_none_or(|fields| fields.len() != 1) {
-            return Err(refuse("invalid_request", "Background fetch only takes a registered project."));
+            return Err(refuse(
+                "invalid_request",
+                "Background fetch only takes a registered project.",
+            ));
         }
         let skipped = |reason| Ok(json!({"fetched":false,"reason":reason}));
         let Some(_permit) = crate::native_resources::background_fetch() else {
             return skipped("host_busy");
         };
-        let Some(_repo) = Lock::try_long(state, &repo_lock(root), "git_in_progress",
-            "A background fetch of this repository is running. Try again when it finishes.")? else {
+        let Some(_repo) = Lock::try_long(
+            state,
+            &repo_lock(root),
+            "git_in_progress",
+            "A background fetch of this repository is running. Try again when it finishes.",
+        )?
+        else {
             return skipped("busy");
         };
         if !self.is_repo(root).await? {
             return skipped("no_repository");
         }
         let remotes = self.out(root, &["remote"]).await?;
-        let head = self.run(root, args(&["symbolic-ref", "--quiet", "HEAD"]), false, None).await?;
+        let head = self
+            .run(
+                root,
+                args(&["symbolic-ref", "--quiet", "HEAD"]),
+                false,
+                None,
+            )
+            .await?;
         let upstream = if head.ok && head.text.trim().starts_with("refs/heads/") {
-            self.out(root, &["for-each-ref", "--format=%(upstream:remotename)", head.text.trim()]).await?
+            self.out(
+                root,
+                &[
+                    "for-each-ref",
+                    "--format=%(upstream:remotename)",
+                    head.text.trim(),
+                ],
+            )
+            .await?
         } else {
             String::new()
         };
@@ -2263,8 +2477,20 @@ impl Git {
         // A repository can supply an executable credential helper. Do not start
         // a configured helper from the repository just because it was opened.
         for scope in ["--local", "--worktree"] {
-            let helpers = self.run(root, args(&["config", scope, "--includes", "--get-regexp",
-                r"^credential(\..*)?\.helper$"]), false, None).await?;
+            let helpers = self
+                .run(
+                    root,
+                    args(&[
+                        "config",
+                        scope,
+                        "--includes",
+                        "--get-regexp",
+                        r"^credential(\..*)?\.helper$",
+                    ]),
+                    false,
+                    None,
+                )
+                .await?;
             if helpers.ok {
                 return skipped("repository_credential_helper");
             }
@@ -2272,7 +2498,14 @@ impl Git {
         // Unlike a manual fetch, this must only change tracking refs. Honor
         // configured mappings if they are tracking-only, not mirror refspecs.
         let key = format!("remote.{remote}.fetch");
-        let specs = self.run(root, args(&["config", "--null", "--get-all", &key]), false, None).await?;
+        let specs = self
+            .run(
+                root,
+                args(&["config", "--null", "--get-all", &key]),
+                false,
+                None,
+            )
+            .await?;
         if !specs.ok {
             return skipped("no_tracking_refspec");
         }
@@ -2283,7 +2516,8 @@ impl Git {
                 continue;
             }
             if !spec.split_once(':').is_some_and(|(source, dest)| {
-                source.trim_start_matches('+').starts_with("refs/heads/") && dest.starts_with("refs/remotes/")
+                source.trim_start_matches('+').starts_with("refs/heads/")
+                    && dest.starts_with("refs/remotes/")
             }) {
                 return skipped("unsafe_tracking_refspec");
             }
@@ -2292,9 +2526,20 @@ impl Git {
         if !positive {
             return skipped("no_tracking_refspec");
         }
-        let mut argv = args(&["fetch", "--quiet", "--no-write-fetch-head", "--no-tags",
-            "--no-prune", "--no-prune-tags", "--no-recurse-submodules", "--no-auto-maintenance",
-            "--upload-pack=git-upload-pack", "--refmap=", "--", remote]);
+        let mut argv = args(&[
+            "fetch",
+            "--quiet",
+            "--no-write-fetch-head",
+            "--no-tags",
+            "--no-prune",
+            "--no-prune-tags",
+            "--no-recurse-submodules",
+            "--no-auto-maintenance",
+            "--upload-pack=git-upload-pack",
+            "--refmap=",
+            "--",
+            remote,
+        ]);
         argv.extend(specs.into_iter().map(str::to_owned));
         let mut git = self.clone();
         git.background_fetch = true;
@@ -2305,7 +2550,10 @@ impl Git {
     async fn pull(&mut self, path: &Path, p: &Value) -> Result<()> {
         let mode = p["mode"].as_str().unwrap_or("ff");
         if !matches!(mode, "ff" | "merge") {
-            return Err(refuse("unsupported_action", "Workspace pulls fast-forward or merge; they do not rebase."));
+            return Err(refuse(
+                "unsupported_action",
+                "Workspace pulls fast-forward or merge; they do not rebase.",
+            ));
         }
         if !self.operation(path).await?.is_null() {
             return Err(refuse("operation_in_progress", OPERATION_OPEN));
@@ -2373,14 +2621,20 @@ impl Git {
                     record["conflict"].as_str(),
                     Some("conflict" | "resolving" | "failed")
                 );
-            if !retained { continue; }
+            if !retained {
+                continue;
+            }
             let owned = super::context::owned_checkout(&root, project, task)?;
-            let at = if let Some(w) = owned { Some(w.path) } else { match record["checkout"]["kind"].as_str() {
-                Some("worktree") => record["checkout"]["path"]
-                    .as_str()
-                    .map(|p| fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p))),
-                _ => Some(root.clone()),
-            }};
+            let at = if let Some(w) = owned {
+                Some(w.path)
+            } else {
+                match record["checkout"]["kind"].as_str() {
+                    Some("worktree") => record["checkout"]["path"]
+                        .as_str()
+                        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p))),
+                    _ => Some(root.clone()),
+                }
+            };
             if at.as_deref() == Some(here.as_path()) {
                 return Err(refuse(
                     "task_merge",
@@ -2518,7 +2772,9 @@ impl Git {
             tokio::time::timeout(Duration::from_secs(30), self.prove_accepted_commit(path))
                 .await
                 .ok()??;
-        (actual_parent == parent && observed.branch == target && source["content"] == observed.content)
+        (actual_parent == parent
+            && observed.branch == target
+            && source["content"] == observed.content)
             .then_some(observed)
     }
     /// A normal, clean single-parent commit. Compare its entire Git tree with the
@@ -2555,7 +2811,9 @@ impl Git {
         path: &Path,
     ) -> Option<crate::native_effects::CommitObservation> {
         let observed = crate::native_effects::observe_commit(path.to_owned()).await?;
-        self.matches_clean_tree(path, &observed).await?.then_some(observed)
+        self.matches_clean_tree(path, &observed)
+            .await?
+            .then_some(observed)
     }
 
     pub(super) async fn matches_clean_tree(
@@ -2677,7 +2935,8 @@ impl Git {
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{project}:main"));
         let path = self.resolve(root, project, &wanted).await?;
-        if path == root && action != "draft"
+        if path == root
+            && action != "draft"
             && super::pull_handoff::active(&super::pull_handoff::read(state, project, root)?)
         {
             return Err(super::pull_handoff::busy());
@@ -2685,20 +2944,32 @@ impl Git {
         if let Some(task) = p["taskId"].as_str() {
             if let Some(binding) = super::context::owned_checkout(root, project, task)? {
                 if binding.id != wanted || binding.path != path {
-                    return Err(refuse("worktree_binding_invalid", "Select the task's original checkout for this Git action."));
+                    return Err(refuse(
+                        "worktree_binding_invalid",
+                        "Select the task's original checkout for this Git action.",
+                    ));
                 }
             }
         }
         let bound = if path != root {
             match super::context::open(root, cortex_core::OpenMode::LiveReadOnly)? {
-                Some(store) => store.read(|db| cortex_core::workspace::worktrees::desktop_draft_for_checkout(db, project, &wanted))
+                Some(store) => store
+                    .read(|db| {
+                        cortex_core::workspace::worktrees::desktop_draft_for_checkout(
+                            db, project, &wanted,
+                        )
+                    })
                     .map_err(super::context::core)?,
                 None => None,
             }
-        } else { None };
+        } else {
+            None
+        };
         // Pull can merge on a stale count and touches the index and worktree.
         // Protect a managed writer in the shared project folder too.
-        if (bound.is_some() && action != "draft") || matches!(action, "pull" | "pull_abort" | "pull_continue") {
+        if (bound.is_some() && action != "draft")
+            || matches!(action, "pull" | "pull_abort" | "pull_continue")
+        {
             super::context::require_idle_checkout(root, project, &path)?;
         }
         match action {
@@ -2783,7 +3054,9 @@ impl Git {
                 let track_acceptance = p["amend"] != true
                     && product(state, project).ok().is_some_and(|p| {
                         p["tasks"].as_object().is_some_and(|tasks| {
-                            tasks.values().any(|r| accepted_commit_source(r, workspace).is_some())
+                            tasks
+                                .values()
+                                .any(|r| accepted_commit_source(r, workspace).is_some())
                         })
                     });
                 let staged = self
@@ -2854,16 +3127,26 @@ impl Git {
             }
             "pull" => {
                 let source = if path == root && p["mode"] == "merge" {
-                    self.out(&path, &["rev-parse", "--verify", "HEAD"]).await.ok()
-                } else { None };
+                    self.out(&path, &["rev-parse", "--verify", "HEAD"])
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
                 let result = self.pull(&path, p).await;
-                if let Some(source) = source.filter(|_| result.as_ref().is_err_and(|e| e.code == "pull_conflict")) {
+                if let Some(source) =
+                    source.filter(|_| result.as_ref().is_err_and(|e| e.code == "pull_conflict"))
+                {
                     // Failure to bind an exact, bounded manifest does not undo the
                     // Git conflict or authorize a later handoff of different input.
-                    let _ = super::pull_handoff::remember(state, project, root, p, source.trim(), self).await;
+                    let _ =
+                        super::pull_handoff::remember(state, project, root, p, source.trim(), self)
+                            .await;
                 }
                 result?;
-                if path == root { super::pull_handoff::save(state, project, root, &Value::Null)?; }
+                if path == root {
+                    super::pull_handoff::save(state, project, root, &Value::Null)?;
+                }
             }
             "pull_continue" | "pull_abort" => {
                 self.held_by_task(root, project, state, &path).await?;
@@ -2872,13 +3155,20 @@ impl Git {
                 } else {
                     self.pull_continue(&path).await?;
                 }
-                if path == root { super::pull_handoff::save(state, project, root, &Value::Null)?; }
+                if path == root {
+                    super::pull_handoff::save(state, project, root, &Value::Null)?;
+                }
             }
             "push" => {
                 let branch = p["branch"].as_str().unwrap_or("");
                 if let Some(task) = bound.as_deref() {
-                    if super::context::owned_checkout(root, project, task)?.is_none_or(|w| w.branch != branch) {
-                        return Err(refuse("worktree_binding_invalid", "Push only this task checkout's branch."));
+                    if super::context::owned_checkout(root, project, task)?
+                        .is_none_or(|w| w.branch != branch)
+                    {
+                        return Err(refuse(
+                            "worktree_binding_invalid",
+                            "Push only this task checkout's branch.",
+                        ));
                     }
                 }
                 if p["confirmed"] != true || !valid_branch(branch) {
@@ -2891,12 +3181,18 @@ impl Git {
                 let summary = match &p["summary"] {
                     Value::Null => None,
                     Value::String(text) => Some(super::short_text::confirmed_push_body(text)?),
-                    _ => return Err(refuse("invalid_request", "Provide the push summary as text.")),
+                    _ => {
+                        return Err(refuse(
+                            "invalid_request",
+                            "Provide the push summary as text.",
+                        ))
+                    }
                 };
                 let remote = self
                     .configured_remote(&path, p["remote"].as_str().unwrap_or(""))
                     .await?;
-                self.push(&path, state, project, &remote, branch, summary).await?;
+                self.push(&path, state, project, &remote, branch, summary)
+                    .await?;
             }
             "revert_commit" => {
                 let sha = p["sha"].as_str().unwrap_or("");
@@ -3047,7 +3343,10 @@ mod tests {
             git_user_environment(&mut cmd, network, read).await;
             let env: BTreeMap<_, _> = cmd.as_std().get_envs().collect();
             assert!(!env.contains_key(OsStr::new("XDG_CONFIG_HOME")));
-            assert_eq!(env[OsStr::new("GIT_TERMINAL_PROMPT")], Some(OsStr::new("0")));
+            assert_eq!(
+                env[OsStr::new("GIT_TERMINAL_PROMPT")],
+                Some(OsStr::new("0"))
+            );
             assert_eq!(
                 env.get(OsStr::new("SSH_AUTH_SOCK")).copied().flatten(),
                 network.then_some(agent.as_os_str())
@@ -3057,11 +3356,23 @@ mod tests {
             } else {
                 Path::new("/dev/runtime")
             };
-            assert_eq!(env[OsStr::new("XDG_RUNTIME_DIR")], Some(runtime.as_os_str()));
-            for key in ["DBUS_SESSION_BUS_ADDRESS", "GH_CONFIG_DIR", "XDG_CACHE_HOME"] {
+            assert_eq!(
+                env[OsStr::new("XDG_RUNTIME_DIR")],
+                Some(runtime.as_os_str())
+            );
+            for key in [
+                "DBUS_SESSION_BUS_ADDRESS",
+                "GH_CONFIG_DIR",
+                "XDG_CACHE_HOME",
+            ] {
                 assert_eq!(env.contains_key(OsStr::new(key)), network);
             }
-            for key in ["GH_TOKEN", "GIT_ASKPASS", "GIT_SSH_COMMAND", "GIT_CONFIG_GLOBAL"] {
+            for key in [
+                "GH_TOKEN",
+                "GIT_ASKPASS",
+                "GIT_SSH_COMMAND",
+                "GIT_CONFIG_GLOBAL",
+            ] {
                 assert!(!env.contains_key(OsStr::new(key)));
             }
         }
@@ -3073,12 +3384,10 @@ mod tests {
             _ => read(key),
         })
         .await;
-        assert!(
-            no_agent
-                .as_std()
-                .get_envs()
-                .all(|(key, value)| key != "SSH_AUTH_SOCK" || value.is_none())
-        );
+        assert!(no_agent
+            .as_std()
+            .get_envs()
+            .all(|(key, value)| key != "SSH_AUTH_SOCK" || value.is_none()));
         drop(retained);
 
         let preferred = socket_dir.join("preferred-agent");
@@ -3094,9 +3403,16 @@ mod tests {
         let mut cmd = Command::new("git");
         git_user_environment(&mut cmd, false, |key| {
             (key == "XDG_CONFIG_HOME").then(|| "/owner/config".into())
-        }).await;
-        let config = cmd.as_std().get_envs().find(|(key, _)| *key == "XDG_CONFIG_HOME");
-        assert_eq!(config.and_then(|(_, value)| value), Some(OsStr::new("/owner/config")));
+        })
+        .await;
+        let config = cmd
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| *key == "XDG_CONFIG_HOME");
+        assert_eq!(
+            config.and_then(|(_, value)| value),
+            Some(OsStr::new("/owner/config"))
+        );
     }
 
     /// A failing Git command's stderr, as the service runs Git (C locale, no prompts).
@@ -3168,24 +3484,72 @@ mod tests {
         // Git's porcelain format puts the rejection reason on stdout.
         let porcelain = std::process::Command::new("git")
             .args(["push", "--porcelain", "--", "origin", "main"])
-            .current_dir(&b).env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0")
-            .output().unwrap();
+            .current_dir(&b)
+            .env("LC_ALL", "C")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
         assert!(!porcelain.status.success());
-        let diagnostic = format!("{}\n{}", String::from_utf8_lossy(&porcelain.stderr), String::from_utf8_lossy(&porcelain.stdout));
+        let diagnostic = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&porcelain.stderr),
+            String::from_utf8_lossy(&porcelain.stdout)
+        );
         assert_eq!(failure("push", &diagnostic).code, "push_not_fast_forward");
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let actual = runtime.block_on(async {
-            Git::new().out(&b, &["push", "--porcelain", "--no-follow-tags", "--", "origin", "main:refs/heads/main"]).await.err().unwrap()
+            Git::new()
+                .out(
+                    &b,
+                    &[
+                        "push",
+                        "--porcelain",
+                        "--no-follow-tags",
+                        "--",
+                        "origin",
+                        "main:refs/heads/main",
+                    ],
+                )
+                .await
+                .err()
+                .unwrap()
         });
         assert_eq!(actual.code, "push_not_fast_forward", "{}", actual.message);
         assert!(actual.message.contains("Reason:"));
         let success = runtime.block_on(async {
-            Git::new().out(&a, &["push", "--porcelain", "--", "origin", "main:refs/heads/main"]).await
+            Git::new()
+                .out(
+                    &a,
+                    &[
+                        "push",
+                        "--porcelain",
+                        "--",
+                        "origin",
+                        "main:refs/heads/main",
+                    ],
+                )
+                .await
         });
         assert!(success.is_ok());
         let missing = base.join("missing.git");
         let unreachable = runtime.block_on(async {
-            Git::new().out(&a, &["push", "--porcelain", "--", missing.to_str().unwrap(), "main:refs/heads/main"]).await.err().unwrap()
+            Git::new()
+                .out(
+                    &a,
+                    &[
+                        "push",
+                        "--porcelain",
+                        "--",
+                        missing.to_str().unwrap(),
+                        "main:refs/heads/main",
+                    ],
+                )
+                .await
+                .err()
+                .unwrap()
         });
         assert_eq!(unreachable.code, "remote_unreachable");
         assert!(unreachable.message.contains("Reason:"));
@@ -3214,10 +3578,26 @@ mod tests {
         let token = format!("ghp_{}", "z".repeat(25));
         fs::write(&hook, format!("#!/bin/sh\necho 'denied {token} https://user:pass@example.invalid/repo' >&2\nexit 1\n")).unwrap();
         let actual = runtime.block_on(async {
-            Git::new().out(&a, &["push", "--porcelain", "--", "origin", "main:refs/heads/main"]).await.err().unwrap()
+            Git::new()
+                .out(
+                    &a,
+                    &[
+                        "push",
+                        "--porcelain",
+                        "--",
+                        "origin",
+                        "main:refs/heads/main",
+                    ],
+                )
+                .await
+                .err()
+                .unwrap()
         });
         assert_eq!(actual.code, "git_hook_rejected");
-        assert!(actual.message.contains("Reason:") && actual.message.contains("https://***@example.invalid"));
+        assert!(
+            actual.message.contains("Reason:")
+                && actual.message.contains("https://***@example.invalid")
+        );
         assert!(!actual.message.contains(&token) && !actual.message.contains("user:pass"));
         let gone = failure(
             "push",
@@ -3315,14 +3695,20 @@ mod tests {
         fs::write(gone.join("unrelated.txt"), "not part of the checkout\n").unwrap();
         let context = json!({"tasks":{"stale":{"baseRevision":"HEAD","checkout":{
             "kind":"worktree","path":gone,"branch":"side"}}}});
-        let snapshot = g.snapshot(&root, "p", &state, Some(&context)).await.unwrap();
+        let snapshot = g
+            .snapshot(&root, "p", &state, Some(&context))
+            .await
+            .unwrap();
         assert_eq!(snapshot["openBranch"], "main");
         assert_eq!(snapshot["commits"].as_array().unwrap().len(), 1);
         assert_eq!(snapshot["checkouts"][1]["unavailable"], true);
         assert_eq!(snapshot["checkouts"][1]["files"], json!([]));
         assert!(snapshot["taskDiffs"]["stale"]["reason"].is_string());
         let id = snapshot["checkouts"][1]["id"].as_str().unwrap();
-        assert_eq!(g.resolve(&root, "p", id).await.unwrap_err().code, "checkout_missing");
+        assert_eq!(
+            g.resolve(&root, "p", id).await.unwrap_err().code,
+            "checkout_missing"
+        );
         fs::remove_dir_all(base).unwrap();
     }
     /// Tasks of one folder on one base revision share a single diff and status read,
@@ -3739,12 +4125,21 @@ mod tests {
                 "kind":"worktree","path":root.join("removed"),"branch":"gone"},
                 "integration":{"worktreeCleanup":"removed"}}
         }});
-        let snapshot = Git::new().snapshot(&root, "p", &root, Some(&context)).await.unwrap();
+        let snapshot = Git::new()
+            .snapshot(&root, "p", &root, Some(&context))
+            .await
+            .unwrap();
         assert_eq!(snapshot["openBranch"], "main");
         assert_eq!(snapshot["checkouts"][0]["id"], "p:main");
         assert_eq!(snapshot["commits"].as_array().unwrap().len(), 1);
-        assert_eq!(snapshot["taskDiffs"]["lost"]["reason"], "The task worktree is missing or its branch changed.");
-        assert_eq!(snapshot["taskDiffs"]["removed"]["reason"], "The removed worktree has no retained source revision.");
+        assert_eq!(
+            snapshot["taskDiffs"]["lost"]["reason"],
+            "The task worktree is missing or its branch changed."
+        );
+        assert_eq!(
+            snapshot["taskDiffs"]["removed"]["reason"],
+            "The removed worktree has no retained source revision."
+        );
     }
 
     #[tokio::test]
@@ -3766,10 +4161,18 @@ mod tests {
         fs::write(root.join("base.txt"), line.repeat(40)).unwrap();
         const TASKS: usize = 80;
         let tasks = (0..TASKS)
-            .map(|number| (format!("task-{number}"), json!({"baseRevision":"HEAD","checkout":{"kind":"main"}})))
+            .map(|number| {
+                (
+                    format!("task-{number}"),
+                    json!({"baseRevision":"HEAD","checkout":{"kind":"main"}}),
+                )
+            })
             .collect::<serde_json::Map<_, _>>();
         let context = json!({"tasks":tasks});
-        let snapshot = Git::new().snapshot(&root, "p", &root, Some(&context)).await.unwrap();
+        let snapshot = Git::new()
+            .snapshot(&root, "p", &root, Some(&context))
+            .await
+            .unwrap();
         assert_eq!(snapshot["openBranch"], "main");
         assert_eq!(snapshot["taskDiffs"].as_object().unwrap().len(), TASKS);
         let file = &snapshot["taskDiffs"]["task-0"]["files"][0];

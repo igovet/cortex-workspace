@@ -1,5 +1,5 @@
-import { createComputed, createEffect, createMemo, createSignal, For, Index, Match, on, onCleanup, Show, Switch, untrack, type Accessor, type Setter } from "solid-js";
-import { createOpenState, DiffBox, Fold, OutputBox, StepRow, type OpenState } from "./feed";
+import { createComputed, createEffect, createMemo, createSignal, For, Index, Match, on, onCleanup, onMount, Show, Switch, untrack, type Accessor, type Setter } from "solid-js";
+import { createOpenState, DiffBox, Fold, maskSecrets, OutputBox, RecordedEditStep, StepRow, ToolWords, VerificationStep, type OpenState } from "./feed";
 import { FEATURES, type Activity, type ExternalJobWait, type Check, type Message, type Worker, type WorkspaceCommand } from "@cortex/workspace-domain";
 import { AttachChips, createAttachments, createDictation, MessageComposer, pasteTargetForTask, stageTaskText } from "./composer";
 import { exceedsTextLimit, MAX_TEXT_CHARACTERS, PASTE_ATTACH_CHARS } from "./attachments";
@@ -11,8 +11,9 @@ import { createLocalInput, taskDraftScope } from "./local-drafts";
 import type { Route } from "./router";
 import { clock, refusalReason } from "./selectors";
 import { displayStep, feedOf, hasRecordedDetail, isHiddenActivity, oneRowPerCall, stepFailed, viewOfActivity, type FeedItem, type FeedRun } from "./tool-names";
-import { contextLine, duration, elapsedOf, isFinished, recordedCoordinatorRoute, reviewLine, tokens, verificationFace, workerModel, workerLabel, workerState, type SessionModel } from "./session-model";
+import { contextLine, duration, editedFiles, elapsedOf, isFinished, recordedCoordinatorRoute, reviewLine, tokens, verificationFace, workerModel, workerLabel, workerState, type SessionModel } from "./session-model";
 
+import { ReportLink, ReportText } from "./report-links";
 import { ResultText } from "./result-text";
 import { CopySource, MessageTools } from "./message-copy";
 import { SentMessages } from "./sent";
@@ -72,6 +73,8 @@ const Figure = (props: { label: string; value: string | null }) => <Show when={p
 const fallbacks = (w: Worker, label: (r: Worker["route"]) => string | null) => (w.routeAttempts?.length ?? 0) > 1 ? w.routeAttempts!.map(a => `${a.n}: ${label(a.route) ?? "not recorded"}`).join(", ") : null;
 function Grid(props: { w: Worker; now: number }) {
   const ws = useWs();
+  const edits = () => editedFiles(props.w);
+  const commands = () => props.w.activity.filter(item => item.command).length;
   return <div class="d-grid">
   <Figure label="Model" value={workerModel(props.w, ws.route)} />
   <Figure label="Why this model" value={props.w.route?.why ?? null} />
@@ -80,6 +83,9 @@ function Grid(props: { w: Worker; now: number }) {
   <Show when={elapsedOf(props.w, props.now) !== null}><Fact label="Elapsed">{duration(elapsedOf(props.w, props.now))}</Fact></Show>
   <Figure label="Context" value={contextLine(props.w.context)} />
   <Figure label="Usage" value={props.w.usage === null ? null : tokens(props.w.usage)} />
+  <Figure label="Scope" value={props.w.scope.join(", ")} />
+  <Show when={edits().files > 0}><Fact label="Recorded edits">{`${edits().files} files, +${edits().add} −${edits().del}`}</Fact></Show>
+  <Show when={commands() > 0}><Fact label="Recorded commands">{String(commands())}</Fact></Show>
 </div>;
 }
 
@@ -126,8 +132,6 @@ function commandStatus(a: Activity): { tone: string; icon?: string; spin?: boole
   }
 }
 
-/** Recorded input worth opening a row for: an empty `{}` is not. */
-const hasInput = (args?: string) => !!args && !/^(?:\{\s*\}|\[\s*\]|null)$/.test(args.trim());
 
 /** What a step that carries no selected detail shows when opened: its recorded input and output, rows, diff and command tail. */
 function StepExtra(props: { a: Activity; w: Worker; onStopCommand: (a: Activity) => void; recorded: boolean }) {
@@ -136,15 +140,11 @@ function StepExtra(props: { a: Activity; w: Worker; onStopCommand: (a: Activity)
   const detail = createMemo(() => displayStep(a().args));
   const canStop = () => a().command?.state === "running" && props.w.status === "working";
   return <>
-    <Show when={!props.recorded && !detail() && (hasInput(a().args) || a().output)}><div class="card2 ev-detail">
-      <Show when={hasInput(a().args)}><div class="ev-dh">Input</div><div class="args">{a().args}</div></Show>
-      <Show when={a().output}>{out => <><div class="ev-dh">Output</div><OutputBox label="Output">{out()}</OutputBox></>}</Show>
-    </div></Show>
     {/* By place, not by object: a refreshed record of the step rebuilds its rows, and they must not redraw under a reader selecting text. */}
-    <Show when={a().rows}>{rows => <div class="card2"><div class="toolrows"><Index each={rows()}>{r => <div><I n={r().icon} s={12} class="faint" /><code>{r().code}</code><span class="r">{r().note}</span></div>}</Index></div></div>}</Show>
-    <Show when={!detail() && a().diff}>{d => <DiffBox label="Diff" lines={d().lines} />}</Show>
+    <Show when={a().rows}>{rows => <div class="card2"><div class="toolrows"><Index each={rows()}>{r => <div><I n={r().icon} s={12} class="faint" /><code><ToolWords text={r().code} taskId={props.w.taskId} /></code><span class="r"><ToolWords text={r().note} taskId={props.w.taskId} /></span></div>}</Index></div></div>}</Show>
+    <Show when={!detail() && viewOfActivity(a()).kind !== "edit" && a().diff}>{d => <DiffBox label="Diff" lines={d().lines.map(maskSecrets)} />}</Show>
     <Show when={!props.recorded && !detail() && (a().command?.tail || (!isFinished(props.w) && a().command?.state === "running"))}>
-      <OutputBox label="Command output" class="tail">{a().command!.tail || "Waiting for output…"}</OutputBox>
+      <OutputBox label="Command output" class="tail">{maskSecrets(a().command!.tail || "Waiting for output…")}</OutputBox>
     </Show>
     <Show when={canStop()}><div class="ws-step-acts"><button class="btn btn-sm" {...ws.needs("stop_command")} onClick={() => { if (!ws.gate("stop_command")) props.onStopCommand(a()); }}>Stop command…</button></div></Show>
   </>;
@@ -155,19 +155,19 @@ function ActivityStep(props: { a: Activity; w: Worker; state: OpenState; onStopC
   const a = () => props.a;
   const view = createMemo(() => viewOfActivity(a()));
   const failed = () => stepFailed(a());
-  // An edit with no recorded lines is its path and counts on one plain row: it opens on nothing.
-  const hasExtra = () => !!a().rows || a().command?.state === "running" || (!displayStep(a().args) && !!(hasInput(a().args) || a().output || a().diff?.lines.length || a().command?.tail));
+  const hasExtra = () => !!a().rows || a().command?.state === "running" || (!displayStep(a().args) && !!(a().diff?.lines.length || a().command?.tail));
   const status = () => a().command && !(isFinished(props.w) && (a().command?.state === "running" || a().command?.state === "stopping")) ? commandStatus(a()) : null;
   return <StepRow view={view()} taskId={props.w.taskId} tone={failed() ? "st-bad" : !isFinished(props.w) && a().command?.state === "running" ? "st-run" : undefined} icon={failed() ? "alert" : undefined} hasExtra={hasExtra()} state={props.state} stateKey={`step:${a().sequence}`} args={a().args} output={a().output}
-    tail={a().command?.tail || undefined} active={!isFinished(props.w)} pending={a().command?.state === "running" || a().command?.state === "stopping"}
+    editRef={a().kind === "edit" && a().diff && props.w.runtimeAttemptId ? { eventId: a().sequence, attemptId: props.w.runtimeAttemptId! } : undefined}
+    editLines={a().diff?.lines} tail={a().command?.tail || undefined} active={!isFinished(props.w)} pending={a().command?.state === "running" || a().command?.state === "stopping"}
     commandRef={a().commandOutputRef} fallbackCommand={a().command ? view().target || undefined : undefined}
     extra={<StepExtra a={a()} w={props.w} onStopCommand={props.onStopCommand} recorded={hasRecordedDetail(view())} />}
-    status={<>
-      <Show when={a().note}><span class="st st-ok"><I n="check-circle" s={12} />{a().note}</span></Show>
+    status={a().note || a().refusal || a().diff || status()?.text ? <>
+      <Show when={a().note}><span class="st st-ok"><I n="check-circle" s={12} /><ToolWords text={a().note} taskId={props.w.taskId} inert /></span></Show>
       <Show when={a().refusal}>{code => <span class="st st-bad">Refused: {refusalReason(code())}</span>}</Show>
       <Show when={a().diff}>{d => <span class="tnum"><span class="add">+{d().add}</span> <span class="del">−{d().del}</span></span>}</Show>
       <Show when={status()?.text}><span class={`st ${status()!.tone}`}><Show when={status()!.icon}><I n={status()!.icon!} s={12} class={status()!.spin ? "spin" : undefined} /></Show>{status()!.text}</span></Show>
-    </>} />;
+    </> : undefined} />;
 }
 
 /** Consecutive tool steps as one block, collapsed until the owner opens it. */
@@ -229,9 +229,12 @@ function WorkerComposer(props: { model: Accessor<SessionModel>; w: Worker; onSen
   const moveNotice = "Files can't be sent directly to one worker. Move this text to the task conversation to attach it for the coordinator.";
   const routes = useTaskRoutes(() => ({ machine: props.model().view.machine.id, id: props.model().view.id }));
   const move = () => {
-    const reason = stageTaskText(ws, props.model().view.id, text(), () => { write(""); files.clear(); setUnattachedPaste(false); });
+    const taskId = props.model().view.id;
+    const reason = stageTaskText(ws, taskId, text(), () => { write(""); files.clear(); setUnattachedPaste(false); });
     if (reason) { files.refuse(reason); return; }
-    ws.go(routes.conversation());
+    const current = ws.router.route();
+    // The task composer already receives the staged text and focus beside this worker.
+    if (current.name !== "task" || current.task !== taskId) ws.go(routes.conversation());
   };
   const send = (value: string) => {
     if (!value.trim() || closed() || files.busy() || needsTaskMessage(value)) return;
@@ -417,6 +420,13 @@ function Stream(props: { model: Accessor<SessionModel>; w: Worker; readOnly?: bo
     position && { position, ready: () => !loadingOlder() }, () => nearStart(),
     // While earlier rows are held or can be read, the room above the drawn rows that they take (FollowEdge in follow.ts).
     { reserve: () => reserve, keep: () => (held() > 0 || !!nextCursor()) && !historyError() });
+  onMount(() => {
+    if (kept || !isFinished(props.w)) return;
+    // On the first visit a tall result starts at its outcome. Later visits restore the reader's saved position.
+    const result = scroller?.querySelector(".ws-worker-result");
+    if (result && scroller && result.getBoundingClientRect().height > scroller.clientHeight && scroller.clientHeight > 0)
+      follow.scrollTo(result, "start");
+  });
   // The line at the top changing between its note, its skeleton and its failure is in the DOM when this runs: the rows under
   // it keep their place in the same task, before the engine paints.
   createEffect(on([loadingOlder, historyError], () => follow.sync(), { defer: true }));
@@ -591,7 +601,7 @@ function SubmissionHistory(props: { w: Worker }) {
   return <details class="res-sec ws-submission-history"><summary>Submission history ({refusals().count} {refusals().count === 1 ? "refusal" : "refusals"})</summary>
     <div class="cap">Latest reason: {refusalReason(refusals().code)}.</div>
     <For each={refusals().codes?.filter(code => code !== refusals().code)}>{code => <div class="cap muted">Earlier reason: {refusalReason(code)}.</div>}</For>
-    <Show when={refusals().missing?.length}><ul class="cap"><For each={refusals().missing}>{item => <li>{item}</li>}</For></ul></Show>
+    <Show when={refusals().missing?.length}><ul class="cap"><For each={refusals().missing}>{item => <li><ReportText text={item} /></li>}</For></ul></Show>
     <For each={receipts()}>{a => <div class="cap muted">Recorded step {a.sequence}{a.toolCallRef ? <code> · {a.toolCallRef}</code> : ""} · {refusalReason(a.refusal!)}</div>}</For>
   </details>;
 }
@@ -599,11 +609,17 @@ function SubmissionHistory(props: { w: Worker }) {
 function WorkerOutcome(props: { w: Worker; model: Accessor<SessionModel>; onAsk?: () => void }) {
   const ws = useWs();
   const r = () => props.w.result;
+  const evidence = createOpenState();
   const face = () => workerState(props.w);
   const historical = () => props.w.superseded || props.w.replacedIn !== undefined;
   const title = () => {
     if (r()?.objectiveStatus === "partial") return historical() ? "Earlier attempt · Partially delivered" : "Partially delivered";
-    if (!props.w.resultRefusals) return r()?.outcome === "failed" ? "Reported failure" : "Worker result";
+    if (props.w.status === "cancelled") return props.w.stopUnconfirmed ? "Stop not confirmed" : props.w.stopping ? "Stopping…" : "Cancelled";
+    if (!props.w.resultRefusals) {
+      if (r()?.blockerDetail || props.w.blockerKind) return "Assignment blocked";
+      if (r()?.outcome === "failed" || props.w.status === "failed") return "Reported failure";
+      return r() && props.w.status === "completed" ? "Completed" : "No result recorded";
+    }
     if (historical()) return "Earlier attempt";
     if (r()?.outcome === "failed") return "Assignment reported failed";
     if (props.w.status === "completed" && r()) return "Result accepted";
@@ -639,53 +655,24 @@ function WorkerOutcome(props: { w: Worker; model: Accessor<SessionModel>; onAsk?
       return count ? [count + " " + outcome.replace("_", " ")] : [];
     }).join(" · ");
   };
-  const [reportOpen, setReportOpen] = createSignal(false);
-  const [page, setPage] = createSignal<import("@cortex/workspace-contract").ReportPage | null>(null);
-  const [error, setError] = createSignal(""), [loading, setLoading] = createSignal(false);
-  let reportGeneration = 0;
-  const reportIdentity = createMemo(() => props.w.id + "/" + (r()?.reportId ?? ""));
-  createEffect(on(reportIdentity, () => {
-    reportGeneration++; setReportOpen(false); setPage(null); setError(""); setLoading(false);
-  }));
-  onCleanup(() => { reportGeneration++; });
-  const closeReport = () => { reportGeneration++; setReportOpen(false); setLoading(false); };
-  /** The service hands a report over in chunks; an opened report is only ever shown whole, so a block split across chunks still renders as one. */
-  const read = async () => {
-    const reportId = r()?.reportId;
-    if (!reportId || loading()) return;
-    const generation = reportGeneration;
-    setLoading(true); setError(""); setPage(null); setReportOpen(true);
-    try {
-      const first = await ws.store.readReport(props.w.taskId, reportId);
-      if (generation !== reportGeneration) return;
-      let markdown = first.markdown, cursor = first.nextCursor;
-      while (cursor) {
-        const next = await ws.store.readReport(props.w.taskId, reportId, cursor);
-        if (generation !== reportGeneration) return;
-        if (next.sha256 !== first.sha256) throw new Error("The report changed. Reopen it.");
-        markdown += next.markdown; cursor = next.nextCursor;
-      }
-      setPage({ ...first, markdown, nextCursor: null, partial: false });
-    } catch (e) { if (generation === reportGeneration) setError(e instanceof Error ? e.message : "Report could not be loaded. Retry."); }
-    finally { if (generation === reportGeneration) setLoading(false); }
-  };
   return <>
-    <Modal open={reportOpen()} onClose={closeReport} label="Worker report">
-      <div class="dlg-h"><h2>{page()?.title ?? "Worker report"}</h2><button data-tooltip="Close report · Esc" class="ib" aria-label="Close report" onClick={closeReport}><I n="x" /></button></div>
-      <div class="dlg-b">
-        <Show when={loading()}><LoadingStrip label="Loading report…" /></Show>
-        <Show when={error()}><div role="alert">{error()} <button class="lnk" onClick={() => read()}>Retry</button></div></Show>
-        <Show when={page()}>{p => <>
-          <div class="cap muted">{p().totalCharacters} characters</div>
-          <ResultText text={p().markdown} />
-        </>}</Show>
-      </div>
-    </Modal>
     <div class="rcard ws-worker-result">
-      <div class="rcard-h"><I n={face().icon} s={14} class={face().tone === "st-idle" ? "faint" : face().tone} />{title()}<Show when={r()?.reportId}><span class="r"><button class="btn btn-line btn-sm" onClick={() => void read()}>Open report</button></span></Show><Show when={r()?.summary}>{summary => <CopySource text={summary()} label="Copy the worker result as Markdown" />}</Show></div>
-      <div class="rcard-b"><ResultText text={r()?.summary || (r() ? "No summary recorded." : isFinished(props.w) ? noResult(props.w.endedReason) : "This attempt has no recorded result summary yet.")} />
-        <Show when={r()?.blockerDetail}>{detail => <div>Blocker: {detail()}</div>}</Show>
-        <Show when={r()?.remaining?.length}><div class="res-h">Remaining work</div><ul><For each={r()?.remaining}>{item => <li>{item}</li>}</For></ul></Show>
+      <div class="rcard-h">
+        <span class={`worker-outcome-label ${r()?.objectiveStatus === "partial" ? "st-warn" : face().tone}`}>
+          <I n={r()?.objectiveStatus === "partial" ? "alert" : face().icon} s={14} />{title()}
+        </span>
+        <Show when={r()?.summary}>{summary => <CopySource text={summary()} label="Copy the worker result as Markdown" />}</Show>
+      </div>
+      <Show when={r()?.reportId}>{id => <div class="worker-outcome-report"><I n="file" s={14} />
+        <ReportLink class="lnk" id={id()} caption="Open report" button />
+      </div>}</Show>
+      <div class="rcard-b">
+        <Show when={r()?.remaining?.length}><section class="worker-outcome-fact"><h3>Remaining work</h3><ul><For each={r()?.remaining}>{item => <li><ReportText text={item} /></li>}</For></ul></section></Show>
+        <Show when={r()?.blockerDetail}>{detail => <section class="worker-outcome-fact"><h3>Blocker</h3><ReportText text={detail()} /></section>}</Show>
+        <Show when={props.w.status === "cancelled" && props.w.stopReason}>{reason => <section class="worker-outcome-fact"><h3>Reason for stopping</h3><ReportText text={reason()} /></section>}</Show>
+        <Show when={r()?.summary && (r()?.remaining?.length || r()?.blockerDetail)} fallback={
+          <ResultText text={r()?.summary || (r() ? "No summary recorded." : isFinished(props.w) ? noResult(props.w.endedReason) : "This attempt has no recorded result summary yet.")} />
+        }><details class="worker-summary-fold"><summary>Worker summary</summary><ResultText text={r()!.summary} /></details></Show>
         <Show when={props.w.resultRefusals || r()?.objectiveStatus === "partial"}>
           <Show when={taskState()}>{state => <div class="cap">{state()}</div>}</Show>
           <Show when={!taskState() && !acting().length && !waiting().length}><div class="cap muted">No worker is confirmed working on this execution.</div></Show>
@@ -694,19 +681,22 @@ function WorkerOutcome(props: { w: Worker; model: Accessor<SessionModel>; onAsk?
           </Show>
           <Show when={waiting().length}><div class="cap">Waiting for you: {waiting().map(actor).join(", ")}.</div></Show>
         </Show></div>
-      <div class="res-sec"><div class="res-h">Checks<Show when={(props.w.resultRefusals || r()?.objectiveStatus === "partial") && checksLine()}> · {checksLine()}</Show></div>
-        <Show when={(r()?.checks.length ?? 0) > 0} fallback={<div class="cap muted">No checks reported.</div>}>
-          <For each={r()!.checks}>{c => <div class="chk"><I n={CHECK_ICON[c.outcome].icon} s={14} class={CHECK_ICON[c.outcome].tone} /><span>{c.name}<Show when={c.outcome === "not_run" || c.outcome === "unverified" || c.outcome === "failed"}> <span class="faint">{c.detail}</span></Show></span><span class="src">{checkSource(c, ws.t("unsourcedCheck"))}</span></div>}</For>
-        </Show></div>
+      <Show when={r()?.checks.length} fallback={<div class="res-sec cap muted">No checks reported.</div>}>
+        <details class="res-sec worker-evidence"><summary>Checks · {checksLine()}</summary>
+          <div class="fold-block"><div class="steps"><For each={r()?.checks}>{(c, i) => <VerificationStep check={c} taskId={props.w.taskId}
+            state={evidence} stateKey={`${props.w.id}:check:${i()}:${c.name}`} />}</For></div></div>
+        </details>
+      </Show>
       <Show when={r()?.edits?.length}>
-        <div class="res-sec"><div class="res-h">Recorded edits</div>
-          <For each={r()!.edits}>{e => <div class="chk"><I n="pencil" s={14} class="faint" /><code>{e.path}</code><span class="src tnum"><span class="add">+{e.add}</span> <span class="del">−{e.del}</span></span></div>}</For>
-          <div class="cap faint ws-mt4">Edits this worker recorded. Side effects of its commands may not appear. The full task diff is in Changes.</div></div>
+        <details class="res-sec worker-evidence"><summary>Recorded edits · {r()!.edits!.length}</summary>
+          <div class="fold-block"><div class="steps"><For each={r()!.edits}>{(edit, i) => <RecordedEditStep path={edit.path} add={edit.add} del={edit.del}
+            label="Reported edit" taskId={props.w.taskId} state={evidence} stateKey={`${props.w.id}:edit:${i()}:${edit.path}`} />}</For></div></div>
+          <div class="cap faint ws-mt4">Edits this worker recorded. Side effects of its commands may not appear. The full task diff is in Changes.</div></details>
       </Show>
       <Show when={props.w.resultRefusals}><SubmissionHistory w={props.w} /></Show>
       <Show when={r()?.attempts?.length}>
-        <div class="res-sec"><div class="res-h">Attempts</div>
-          <For each={r()!.attempts}>{a => <div class="chk"><I n={a.ok ? "check-circle" : "x-circle"} s={14} class={a.ok ? "st-ok" : "st-bad"} /><span>Attempt {a.n} <span class="faint">{a.detail}</span></span><span class="src">{a.at === null ? "" : clock(a.at)}</span></div>}</For></div>
+        <details class="res-sec worker-evidence"><summary>Attempts · {r()!.attempts!.length}</summary>
+          <For each={r()!.attempts}>{a => <div class="chk"><I n={a.ok ? "check-circle" : "x-circle"} s={14} class={a.ok ? "st-ok" : "st-bad"} /><span>Attempt {a.n} <span class="faint">{a.detail}</span></span><span class="src">{a.at === null ? "" : clock(a.at)}</span></div>}</For></details>
       </Show>
       {/* On the result card itself, never floating over it: a floating button covered the result's last lines (its checks). */}
       <Show when={props.onAsk}><div class="res-sec ws-worker-ask"><button class="btn btn-line btn-sm" onClick={() => props.onAsk?.()}>Ask about this worker</button></div></Show>
@@ -766,11 +756,11 @@ function CoordinatorFeed(props: { model: Accessor<SessionModel> }) {
 }
 
 /** The full worker stream, shared by every worker entry point. */
-export function WorkerPane(props: { model: Accessor<SessionModel>; pick: string; now: number }) {
+export function WorkerPane(props: { model: Accessor<SessionModel>; pick: string; now: number; positions?: Map<string, StreamMemory> }) {
   const ws = useWs();
   const m = () => props.model();
   const [stopping, setStopping] = createSignal<Worker | null>(null);
-  const positions = new Map<string, StreamMemory>();
+  const positions = props.positions ?? new Map<string, StreamMemory>();
   const worker = () => m().workers.find(w => w.id === props.pick) ?? null;
   // The coordinator is messaged from its conversation: the task's page, or the sprint's for the task planning a sprint.
   const routes = useTaskRoutes(() => ({ machine: m().view.machine.id, id: m().view.id }));

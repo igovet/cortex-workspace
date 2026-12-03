@@ -95,10 +95,15 @@ where
 {
     probe_external_with_tcp(wait, lookup, |address| async move {
         tokio::net::TcpStream::connect(address).await.map(drop)
-    }).await
+    })
+    .await
 }
 
-pub(super) async fn probe_external_with_tcp<A, L, F, D, C>(wait: &Value, lookup: L, dial: D) -> (bool, String)
+pub(super) async fn probe_external_with_tcp<A, L, F, D, C>(
+    wait: &Value,
+    lookup: L,
+    dial: D,
+) -> (bool, String)
 where
     A: IntoIterator<Item = std::net::SocketAddr>,
     L: FnOnce(&'static str) -> F,
@@ -120,7 +125,9 @@ where
         let addresses = lookup(host).await.map_err(|_| "outage probe DNS failed")?;
         let address = pinned_external_address(addresses)?;
         if probe == "tcp" {
-            dial(address).await.map_err(|_| "outage probe connect failed")?;
+            dial(address)
+                .await
+                .map_err(|_| "outage probe connect failed")?;
             return Ok((true, format!("{host}:443 accepts connections")));
         }
         // The URL retains the fixed TLS server name; --resolve supplies the
@@ -151,8 +158,8 @@ where
 
 #[cfg(test)]
 mod external_probe_tests {
-    use serde_json::json;
     use super::*;
+    use serde_json::json;
     use std::{future::ready, net::SocketAddr};
 
     #[tokio::test]

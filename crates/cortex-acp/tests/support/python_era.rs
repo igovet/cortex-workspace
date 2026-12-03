@@ -28,8 +28,7 @@ struct PrivateRoot(PathBuf);
 
 impl PrivateRoot {
     fn new() -> Self {
-        let root = std::env::temp_dir()
-            .join(format!("cortex-python-era-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("cortex-python-era-{}", std::process::id()));
         private_dir(&root);
         Self(root.canonicalize().unwrap())
     }
@@ -144,7 +143,12 @@ fn relocate(version: u32, root: &Path, destination: &Path) {
 fn verify_store(store: &Store, version: u32, after_acp: bool) {
     let mut expected = expected(version);
     let archived = PathBuf::from(ARCHIVED_ROOT).join(format!("format-{version}"));
-    for (table, column) in [("tasks", 1), ("defaults", 0), ("sessions", 1), ("drafts", 5)] {
+    for (table, column) in [
+        ("tasks", 1),
+        ("defaults", 0),
+        ("sessions", 1),
+        ("drafts", 5),
+    ] {
         for row in expected[table].as_array_mut().unwrap() {
             let path = Path::new(row[column].as_str().unwrap());
             let relative = path.strip_prefix(&archived).unwrap();
@@ -494,7 +498,8 @@ async fn acp_roundtrip(root: &Path, version: u32) {
         .filter_map(|frame| frame["params"]["update"]["content"]["text"].as_str())
         .collect::<String>();
     assert_eq!(
-        text.matches("The new session can answer without changing the old project.").count(),
+        text.matches("The new session can answer without changing the old project.")
+            .count(),
         1,
         "exactly one final answer must precede end_turn: {text:?}"
     );

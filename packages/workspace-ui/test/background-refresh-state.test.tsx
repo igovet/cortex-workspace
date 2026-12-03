@@ -51,22 +51,25 @@ function inReview(checks: Check[], files: FileDiff[]) {
 
 it("Changes: an opened check output, the picked layout and the evidence stay while a background read changes the checks and diffs", async () => {
   const p = await mount(inReview([check(), check({ name: "Lint", outcome: "passed", output: "clean", exitCode: 0 })], [file("a.ts", 2), file("b.ts", 1)]), `${taskPath}/changes`);
-  const out = [...document.querySelectorAll<HTMLDetailsElement>("details.rv-cmd")];
+  const out = [...document.querySelectorAll<HTMLDetailsElement>(".work-dock details.rv-cmd")];
   expect(out).toHaveLength(2);
+  expect(document.querySelector(".task-conversation .rcard-b")?.textContent).toContain("Built the page");
+  expect(document.querySelectorAll('button[aria-label="Rerun Unit tests"]')).toHaveLength(1);
+  expect([...document.querySelectorAll("button")].filter(button => button.textContent?.trim() === "Accept v1")).toHaveLength(1);
   out[0].open = true;
   button("Split")!.click(); await settle();
   expect(button("Split")!.getAttribute("aria-current")).toBe("true");
-  const evidence = document.querySelector<HTMLDetailsElement>("details.evid")!;
+  const evidence = document.querySelector<HTMLDetailsElement>(".work-dock details.evid")!;
   const diffB = document.getElementById("diff-b.ts")!;
   // The same checks, one with new output and a new one beside them; one file's diff grows.
   p.emit(projection("2", inReview([check({ output: "2 failed", detail: "Two tests fail" }), check({ name: "Lint", outcome: "passed", output: "clean", exitCode: 0 }), check({ name: "Types", outcome: "passed", output: "ok", exitCode: 0 })], [file("a.ts", 2), file("b.ts", 3)])));
   await settle();
-  const now = [...document.querySelectorAll<HTMLDetailsElement>("details.rv-cmd")];
+  const now = [...document.querySelectorAll<HTMLDetailsElement>(".work-dock details.rv-cmd")];
   expect(now).toHaveLength(3);
   expect(now[0]).toBe(out[0]);
   expect(now[0].open).toBe(true);
   expect(now[0].textContent).toContain("2 failed");
-  expect(document.querySelector("details.evid")).toBe(evidence);
+  expect(document.querySelector(".work-dock details.evid")).toBe(evidence);
   expect(button("Split")!.getAttribute("aria-current")).toBe("true");
   // The changed file's block is updated in place, not rebuilt.
   expect(document.getElementById("diff-b.ts")).toBe(diffB);

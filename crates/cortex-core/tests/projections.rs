@@ -87,7 +87,9 @@ fn large_saved_description_is_full_only_on_detail_read() {
     let (p, s) = setup();
     let r = reader(&p);
     let initial = r.query(page(None)).unwrap();
-    let sub = r.subscribe(&initial.generation, initial.high_watermark).unwrap();
+    let sub = r
+        .subscribe(&initial.generation, initial.high_watermark)
+        .unwrap();
     // The preview byte limit lands inside a four-byte character.
     let full = format!("{}{}\nlast line", "a".repeat(159), "🦀".repeat(110_000));
     s.write(|db| {
@@ -95,9 +97,13 @@ fn large_saved_description_is_full_only_on_detail_read() {
             "UPDATE workspace_tasks SET description=? WHERE task_id='task'",
             [&full],
         )?;
-        db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='runtime'", [])?;
+        db.execute(
+            "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='runtime'",
+            [],
+        )?;
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
 
     let check = |task: &workspace_protocol::read::TaskProjection| {
         let wire = serde_json::to_value(task).unwrap();
@@ -106,37 +112,65 @@ fn large_saved_description_is_full_only_on_detail_read() {
         assert_eq!(wire["descriptionPreview"], "a".repeat(159));
         assert!(serde_json::to_vec(task).unwrap().len() < 58_000);
     };
-    let detail = r.query(CoreQuery::TaskDescription(Target { id: "task".into() })).unwrap();
-    let QueryReply::TaskDescription(detail) = detail.data else { panic!("not a description") };
+    let detail = r
+        .query(CoreQuery::TaskDescription(Target { id: "task".into() }))
+        .unwrap();
+    let QueryReply::TaskDescription(detail) = detail.data else {
+        panic!("not a description")
+    };
     assert_eq!(detail.task_id, "task");
     assert_eq!(detail.description.len(), full.len());
-    assert!(detail.description == full, "saved description bytes changed");
+    assert!(
+        detail.description == full,
+        "saved description bytes changed"
+    );
     assert_eq!(detail.version, get(&r).version);
     check(&get(&r));
-    let board = r.query(CoreQuery::TasksBoard(Target { id: "p".into() })).unwrap();
-    let QueryReply::Board(board) = board.data else { panic!("not a board") };
+    let board = r
+        .query(CoreQuery::TasksBoard(Target { id: "p".into() }))
+        .unwrap();
+    let QueryReply::Board(board) = board.data else {
+        panic!("not a board")
+    };
     check(&board.items[0]);
     let list = r.query(page(None)).unwrap();
     assert!(serde_json::to_vec(&list).unwrap().len() <= 64 * 1024);
-    let QueryReply::Tasks(list) = list.data else { panic!("not a task page") };
+    let QueryReply::Tasks(list) = list.data else {
+        panic!("not a task page")
+    };
     check(&list.items[0]);
-    let state = r.query(CoreQuery::TaskState(Target { id: "task".into() })).unwrap();
-    let QueryReply::State(state) = state.data else { panic!("not task state") };
+    let state = r
+        .query(CoreQuery::TaskState(Target { id: "task".into() }))
+        .unwrap();
+    let QueryReply::State(state) = state.data else {
+        panic!("not task state")
+    };
     check(&state);
-    let Some(StreamFrame::Delta(batch)) = sub.next() else { panic!("no delta") };
+    let Some(StreamFrame::Delta(batch)) = sub.next() else {
+        panic!("no delta")
+    };
     batch.validate().unwrap();
-    let DeltaOperation::Upsert(PublicEntity::TaskProjection(delta)) = &batch.changes[0].operation else { panic!("not a task upsert") };
+    let DeltaOperation::Upsert(PublicEntity::TaskProjection(delta)) = &batch.changes[0].operation
+    else {
+        panic!("not a task upsert")
+    };
     check(delta);
 
     // Check the largest JSON expansion at the supported input limit.
     let escaped = "\u{0001}".repeat(workspace_protocol::TEXT_CHARACTERS);
     s.write(|db| {
-        db.execute("UPDATE workspace_tasks SET description=? WHERE task_id='task'", [&escaped])?;
+        db.execute(
+            "UPDATE workspace_tasks SET description=? WHERE task_id='task'",
+            [&escaped],
+        )?;
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let query = |id: &str| CoreQuery::TaskDescription(Target { id: id.into() });
     let reply = r.query(query("task")).unwrap();
-    let QueryReply::TaskDescription(detail) = reply.data else { panic!("not a description") };
+    let QueryReply::TaskDescription(detail) = reply.data else {
+        panic!("not a description")
+    };
     assert!(detail.description == escaped, "escaped description changed");
     assert_eq!(r.query(query("missing")).unwrap_err().code(), "not_found");
 }
@@ -627,7 +661,10 @@ fn a_project_with_no_task_answers_an_empty_board_read() {
     let p = Project::new();
     let s = p.open();
     s.write(|db| {
-        db.execute("INSERT INTO workspace_projects VALUES ('p',?,'owner','2026-11-11T00:00:00Z',1)", [p.0.to_str()])?;
+        db.execute(
+            "INSERT INTO workspace_projects VALUES ('p',?,'owner','2026-11-11T00:00:00Z',1)",
+            [p.0.to_str()],
+        )?;
         Ok(())
     })
     .unwrap();

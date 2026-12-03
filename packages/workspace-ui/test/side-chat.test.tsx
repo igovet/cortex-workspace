@@ -41,7 +41,7 @@ function mount(port: SideChatPort, opts: { place?: Partial<SideChatPlace>; phone
   const holder = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <SideChatPanel taskId={task()} port={port} defaults={() => ({ model: "route-a", effort: "high" })} options={() => OPTIONS}
     place={place} setPlace={p => { saved.push(p); setPlace(p); }} phone={opts.phone} moveToTask={opts.move} title="Side chat" note="Doesn't affect the task" viewport={() => VIEW} />, holder);
-  return { place, saved, setTask, holder };
+  return { place, setPlace, saved, setTask, holder };
 }
 const panel = () => document.querySelector<HTMLElement>("section.sidechat");
 const button = (label: string) => document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
@@ -255,6 +255,40 @@ describe("side chat panel", () => {
     setTask("task-2");
     await tick();
     expect(fake.calls).toEqual(["history:task-1", "history:task-2"]);
+  });
+
+  it("ignores history and poll replies from a closed generation after reopening", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const histories: Array<(entries: SideChatEntry[]) => void> = [];
+    let pollReply: ((entry: SideChatEntry | null) => void) | undefined;
+    const port: SideChatPort = {
+      history: async () => await new Promise(resolve => histories.push(resolve)),
+      ask: async () => ({ ok: true, entry: entry("asked", "done") }),
+      poll: async () => await new Promise(resolve => { pollReply = resolve; }),
+      clear: async () => true,
+    };
+    const mounted = mount(port);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(histories).toHaveLength(1);
+    mounted.setPlace({ ...mounted.place(), open: false, collapsed: false });
+    await vi.advanceTimersByTimeAsync(0);
+    mounted.setPlace({ ...mounted.place(), open: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(histories).toHaveLength(2);
+    histories[0]([entry("stale", "done", { answer: "stale history" })]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.body.textContent).not.toContain("stale history");
+    histories[1]([entry("live", "running")]);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(SIDE_POLL_MS);
+    expect(pollReply).toBeDefined();
+    mounted.setPlace({ ...mounted.place(), open: false, collapsed: false });
+    await vi.advanceTimersByTimeAsync(0);
+    mounted.setPlace({ ...mounted.place(), open: true });
+    await vi.advanceTimersByTimeAsync(0);
+    pollReply!(entry("live", "done", { answer: "stale poll" }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.body.textContent).not.toContain("stale poll");
   });
 
   it("is a bottom sheet without drag or resize on a phone", async () => {

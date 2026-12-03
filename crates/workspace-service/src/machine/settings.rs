@@ -131,7 +131,13 @@ impl Lock {
             .map(|lock| lock.named(state, name, code, message))
             .transpose()
     }
-    fn named(mut self, state: &Path, name: &str, code: &'static str, message: &'static str) -> Result<Self> {
+    fn named(
+        mut self,
+        state: &Path,
+        name: &str,
+        code: &'static str,
+        message: &'static str,
+    ) -> Result<Self> {
         debug_assert!(LONG_CODES.contains(&code));
         let note = note_path(state, name);
         write_json(
@@ -236,7 +242,9 @@ pub(super) fn read_json_snapshot(path: &Path, default: Value) -> Result<(Value, 
         ));
     }
     let mut data = Vec::new();
-    Read::by_ref(&mut file).take(FRAME_BUDGET as u64 + 1).read_to_end(&mut data)?;
+    Read::by_ref(&mut file)
+        .take(FRAME_BUDGET as u64 + 1)
+        .read_to_end(&mut data)?;
     let value = serde_json::from_slice(&data).map_err(|_| {
         refuse(
             "state_unreadable",
@@ -377,26 +385,48 @@ pub async fn update(state: &Path, p: &Value, projects: &Value) -> Result<Value> 
         .ok_or_else(|| refuse("invalid_setting", "That setting is not supported."))?;
     if patch.keys().any(|k| {
         ![
-            "name", "retentionDays", "autoArchiveDays", "automaticArchivePurge",
-            "unreferencedAttachmentRetentionDays", "worktreeRoot",
-        ].contains(&k.as_str())
+            "name",
+            "retentionDays",
+            "autoArchiveDays",
+            "automaticArchivePurge",
+            "unreferencedAttachmentRetentionDays",
+            "worktreeRoot",
+        ]
+        .contains(&k.as_str())
             && !(workspace_protocol::channel::current().is_dev()
                 && super::code_lsp::SETTINGS.contains(&k.as_str()))
     }) {
         return Err(refuse("invalid_setting", "That setting is not supported."));
     }
     for key in super::code_lsp::SETTINGS {
-        if patch.get(key).is_some_and(|value| !value.is_null()
-            && !value.as_str().is_some_and(|path| path.starts_with('/') && path.len() <= 4096
-                && !path.chars().any(char::is_control)))
-        {
-            return Err(refuse("invalid_setting", "Use an absolute executable path, or clear it."));
+        if patch.get(key).is_some_and(|value| {
+            !value.is_null()
+                && !value.as_str().is_some_and(|path| {
+                    path.starts_with('/')
+                        && path.len() <= 4096
+                        && !path.chars().any(char::is_control)
+                })
+        }) {
+            return Err(refuse(
+                "invalid_setting",
+                "Use an absolute executable path, or clear it.",
+            ));
         }
     }
-    if patch.get("automaticArchivePurge").is_some_and(|v| !v.is_boolean()) {
-        return Err(refuse("invalid_setting", "Choose whether to delete expired archives automatically."));
+    if patch
+        .get("automaticArchivePurge")
+        .is_some_and(|v| !v.is_boolean())
+    {
+        return Err(refuse(
+            "invalid_setting",
+            "Choose whether to delete expired archives automatically.",
+        ));
     }
-    for k in ["retentionDays", "autoArchiveDays", "unreferencedAttachmentRetentionDays"] {
+    for k in [
+        "retentionDays",
+        "autoArchiveDays",
+        "unreferencedAttachmentRetentionDays",
+    ] {
         if patch
             .get(k)
             .is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=3650).contains(&n)))

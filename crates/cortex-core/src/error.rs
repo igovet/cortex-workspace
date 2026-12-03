@@ -6,7 +6,10 @@ pub enum CoreError {
     #[error("{0}")]
     Refused(&'static str),
     #[error("external_stop_pending")]
-    ExternalStopPending { role: String, reference: Option<String> },
+    ExternalStopPending {
+        role: String,
+        reference: Option<String>,
+    },
     #[error("owner_file_lease_held")]
     OwnerFileLeaseHeld {
         path: crate::store::owner_file_leases::RelativePath,

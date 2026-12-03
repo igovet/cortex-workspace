@@ -1,3 +1,4 @@
+import { TaskBranch } from "./task-branch";
 import { createContext, createMemo, For, Show, type Accessor, type JSX } from "solid-js";
 import type { ProjectRepo, TaskOverlay } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
@@ -12,6 +13,7 @@ export function TaskWorkspacePanel(props: {
   checkout: "main" | "worktree";
   sharedSprintCheckout: boolean;
   target: string;
+  existingBranch?: string;
   checkoutControls: JSX.Element;
   targetControls: JSX.Element;
 }) {
@@ -53,14 +55,14 @@ export function TaskWorkspacePanel(props: {
           {main()?.branch || project()?.openBranch || ws.t("taskWorkspaceUnknown")}
         </dd></Show>
         <Show when={props.checkout === "worktree" && !props.sharedSprintCheckout}>
-          <dt>{ws.t("taskWorkspaceTaskBranch")}</dt><dd class="mono">cw/…</dd>
+          <dt>{ws.t("taskWorkspaceTaskBranch")}</dt><dd class="mono">{props.existingBranch || "cw/…"}</dd>
         </Show>
       </dl>
       <Show when={git() !== false}>{props.targetControls}
         <Show when={!props.target}><p class="task-workspace__muted">{ws.t("taskWorkspaceTargetUnknown")}</p></Show>
       </Show>
     </div>
-    <div class="task-workspace__section">
+    <Show when={git() !== false}><div class="task-workspace__section">
       <h3>{ws.t("taskWorkspaceLocalChanges")}</h3>
       <Show when={files().length > 0} fallback={<p class="task-workspace__muted">{
         ws.t(git() === false ? "taskWorkspaceNoGit" : git() === true && main() ? "taskWorkspaceNoListedFiles" : "taskWorkspaceFilesUnknown")
@@ -68,8 +70,9 @@ export function TaskWorkspacePanel(props: {
         <ul class="task-workspace__files"><For each={files().slice(0, 4)}>{path => <li class="mono">{path}</li>}</For></ul>
         <Show when={files().length > 4}><p class="task-workspace__muted">{ws.t("taskWorkspaceMoreFiles").replace("{count}", String(files().length - 4))}</p></Show>
       </Show>
-      <p class="task-workspace__effect">{ws.t(props.checkout === "main" ? "taskWorkspaceSharedEffect" : props.sharedSprintCheckout ? "taskWorkspaceInheritedEffect" : "taskWorkspaceSeparateEffect")}</p>
-    </div>
+      <p class="task-workspace__effect">{props.existingBranch ? "The task uses the selected branch in its own folder. The changes above stay in the project folder."
+        : ws.t(props.checkout === "main" ? "taskWorkspaceSharedEffect" : props.sharedSprintCheckout ? "taskWorkspaceInheritedEffect" : "taskWorkspaceSeparateEffect")}</p>
+    </div></Show>
     <div class="task-workspace__section">
       <h3>{ws.t("taskWorkspaceOtherTasks")}</h3>
       <Show when={tasks().length > 0} fallback={<p class="task-workspace__muted">{ws.t(tasksConfirmed() ? "taskWorkspaceNoConfirmedTasks" : "taskWorkspaceTasksUnknown")}</p>}>
@@ -77,7 +80,7 @@ export function TaskWorkspacePanel(props: {
           const unknown = () => view.unknown || view.task.process === "unknown";
           return <li><span class="task-workspace__task-title">{view.task.title}</span>
             <span>{ws.t(unknown() ? "taskWorkspaceUnknown" : view.task.status === "needs_you" ? "taskWorkspaceWaiting" : "taskWorkspaceActive")}</span>
-            <small>{location(project() ? ws.store.taskWorkspaceOverlay(project()!.id, view.id) : undefined)}</small>
+            <small>{location(project() ? ws.store.taskWorkspaceOverlay(project()!.id, view.id) : undefined)} <TaskBranch view={view} /></small>
           </li>;
         }}</For></ul>
         <Show when={tasks().length > 4}><p class="task-workspace__muted">{ws.t("taskWorkspaceMoreTasks").replace("{count}", String(tasks().length - 4))}</p></Show>

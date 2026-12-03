@@ -213,9 +213,9 @@ fn add_env(env: &mut BTreeMap<String, Env>, name: String, input: &Input) -> Plan
 }
 
 pub(super) fn is_docker_package(value: &Value) -> bool {
-    value["registryType"].as_str().is_some_and(|kind| {
-        kind.eq_ignore_ascii_case("oci") || kind.eq_ignore_ascii_case("docker")
-    })
+    value["registryType"]
+        .as_str()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("oci") || kind.eq_ignore_ascii_case("docker"))
 }
 
 impl Argument {

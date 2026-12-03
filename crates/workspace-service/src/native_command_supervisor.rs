@@ -67,6 +67,14 @@ pub(crate) struct Spec {
     pub stop: PathBuf,
     pub reference: String,
     pub timeout: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside: Option<OutsideSpec>,
+}
+#[derive(Serialize, Deserialize)]
+pub(crate) struct OutsideSpec {
+    pub wait_supported: bool,
+    pub late: PathBuf,
+    pub scratch: Option<PathBuf>,
 }
 pub(crate) fn identity(pid: u32) -> Option<Value> {
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
@@ -91,7 +99,7 @@ pub(crate) fn status(path: &Path) -> io::Result<Value> {
     }
     serde_json::from_slice(&bytes).map_err(io::Error::other)
 }
-fn publish(path: &Path, value: &Value) -> io::Result<()> {
+pub(super) fn publish(path: &Path, value: &Value) -> io::Result<()> {
     let temp = path.with_extension("pending");
     let mut f = OpenOptions::new()
         .write(true)
@@ -120,7 +128,7 @@ pub(crate) fn preparation_cause(e: &io::Error) -> String {
         _ => format!("preparation_io_{:?}", e.kind()),
     }
 }
-fn handshake(input: &mut impl BufRead, message: Value) -> io::Result<()> {
+pub(super) fn handshake(input: &mut impl BufRead, message: Value) -> io::Result<()> {
     let mut out = io::stdout().lock();
     writeln!(out, "{message}")?;
     out.flush()?;
@@ -203,6 +211,9 @@ pub fn run() -> io::Result<()> {
         return Err(io::Error::other("command_spec_oversized"));
     }
     let spec: Spec = serde_json::from_slice(&bytes)?;
+    if let Some(outside) = &spec.outside {
+        return crate::native_commands::supervise_outside(&spec, outside, &mut input);
+    }
     let scoped = spec.profile == CODEX_SCRATCH;
     let lease = scoped || spec.profile == WORKTREE_READ_ONLY;
     let mut timings = std::collections::BTreeMap::new();
@@ -213,10 +224,21 @@ pub fn run() -> io::Result<()> {
         handshake(&mut input, json!({"authorize":true}))?;
         Sandbox::prepare_scoped(&spec.root, &spec.protected)
     } else if spec.profile == WORKTREE_READ_ONLY {
-        let logical = spec.checkout.as_ref().and_then(|v| v["logical"].as_str())
-            .map(Path::new).ok_or_else(|| io::Error::other("invalid_worktree_command_spec"))?;
-        if !spec.writes.is_empty() || !spec.cwd.starts_with(&spec.root)
-            || spec.checkout.as_ref().and_then(|v| v["root"].as_str()).map(Path::new) != Some(spec.root.as_path()) {
+        let logical = spec
+            .checkout
+            .as_ref()
+            .and_then(|v| v["logical"].as_str())
+            .map(Path::new)
+            .ok_or_else(|| io::Error::other("invalid_worktree_command_spec"))?;
+        if !spec.writes.is_empty()
+            || !spec.cwd.starts_with(&spec.root)
+            || spec
+                .checkout
+                .as_ref()
+                .and_then(|v| v["root"].as_str())
+                .map(Path::new)
+                != Some(spec.root.as_path())
+        {
             return Err(io::Error::other("invalid_worktree_command_spec"));
         }
         handshake(&mut input, json!({"authorize":true}))?;
@@ -276,14 +298,27 @@ pub fn run() -> io::Result<()> {
     let mut signal = None;
     match command.spawn() {
         // The program itself is missing or not executable: report it like a shell does.
-        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) =>
+        {
             let message = format!(
                 "cortex: execvp {}: {}\n",
                 spec.argv[0],
-                if e.kind() == io::ErrorKind::NotFound { "No such file or directory" } else { "Permission denied" }
+                if e.kind() == io::ErrorKind::NotFound {
+                    "No such file or directory"
+                } else {
+                    "Permission denied"
+                }
             );
             output.lock().unwrap().write_all(message.as_bytes())?;
-            code = Some(if e.kind() == io::ErrorKind::NotFound { 127 } else { 126 });
+            code = Some(if e.kind() == io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            });
         }
         Err(_) => failure = Some("spawn_failed"),
         Ok(mut child) => {
@@ -360,10 +395,9 @@ pub fn run() -> io::Result<()> {
                     if failure.is_none() && (signal == Some(libc::SIGKILL) || code != Some(0)) {
                         if let Some(peak) = crate::native_command_scope::oom_killed() {
                             failure = Some("out_of_memory");
-                            let _ = output
-                                .lock()
-                                .unwrap()
-                                .write_all(crate::native_command_scope::oom_message(peak).as_bytes());
+                            let _ = output.lock().unwrap().write_all(
+                                crate::native_command_scope::oom_message(peak).as_bytes(),
+                            );
                         }
                     }
                 }

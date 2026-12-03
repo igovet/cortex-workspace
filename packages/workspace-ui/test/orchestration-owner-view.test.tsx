@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { render } from "solid-js/web";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { emptySession, emptyWorkspace, mapProjectSlice, type AutomaticContinuation, type AutomaticQueue, type PortCapabilities, type QueryResults, type Worker, type WorkspaceState } from "@cortex/workspace-domain";
@@ -54,7 +54,7 @@ const button = (scope: ParentNode, text: string) => [...scope.querySelectorAll<H
 const replan: Wire = { phase: "recovery", runtimeState: "RECOVERING", executionState: "recovering", waitReason: "cancelled_worker_stopping:qa-engineer",
   warnings: ["process_exit_pending", "cancelled_worker_stopping"] };
 
-it.each([1440, 390])("keeps mixed wait details in Work details and the actionable question in conversation at %i px", async width => {
+it.each([1440, 390])("keeps actionable questions in conversation without a future-waits section at %i px", async width => {
   const previous = window.innerWidth;
   Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
   try {
@@ -65,36 +65,12 @@ it.each([1440, 390])("keeps mixed wait details in Work details and the actionabl
     ] };
     const state = world(pending, { decision: true });
     await mount(state);
-    expect(document.querySelector(".ws-wait-list")).toBeNull();
-    expect(document.body.textContent).not.toContain("Waiting branches");
     expect(document.body.textContent).toContain("Which branch?");
     dispose?.(); document.body.innerHTML = "";
     await mount(state, "/m/local/t/t/workers");
-    const rows = [...document.querySelectorAll(".ws-wait-list > li")];
-    expect(rows.map(row => row.querySelector("span")?.textContent)).toEqual(["auto", "dependent", "question"]);
-    expect(rows[0].textContent).toContain("Next: system");
-    expect(rows[1].textContent).toContain("Next: holding task");
-    expect(rows[2].textContent).toContain("Next: you");
+    expect(document.querySelector('[aria-label="Waiting"]')).toBeNull();
+    expect(document.querySelector(".ws-wait-list")).toBeNull();
   } finally { Object.defineProperty(window, "innerWidth", { configurable: true, value: previous }); }
-});
-
-it("shows named dependency and coordinator waits, omits an independent node, and clears settled waits", async () => {
-  const pending: Wire = {
-    phase: "execution", runtimeState: "EXECUTING", executionState: "running",
-    orchestrationWaits: [
-      { node: "a", revision: "3", assignmentRef: "asg-a", reason: "handoff", nextActor: "runtime", resumeWhen: "coordinator_handoff" },
-      { node: "b", revision: "3", assignmentRef: null, reason: "dependency:a", nextActor: "task", resumeWhen: "dependency_completed" },
-    ],
-  };
-  const p = await mount(world(pending), "/m/local/t/t/workers");
-  const rows = [...document.querySelectorAll(".ws-wait-list > li")];
-  expect(rows.map(row => row.querySelector("span")?.textContent)).toEqual(["a", "b"]);
-  expect(rows[0].textContent).toContain("a: handoff · Next: system · resumes when coordinator handoff");
-  expect(rows[0].textContent).toContain("Plan revision 3 · Assignment asg-a");
-  expect(rows[1].textContent).toContain("b: dependency:a · Next: holding task · resumes when dependency completed");
-  p.emit(projection("2", world({ ...pending, orchestrationWaits: [] })));
-  await settle();
-  expect(document.querySelector(".ws-wait-list")).toBeNull();
 });
 
 it("shows host memory waits without asking the owner or labelling another worker as waiting", async () => {
@@ -109,14 +85,14 @@ it("shows host memory waits without asking the owner or labelling another worker
   const waiting = world(pending, { workers, automatic: true });
   const resumed = world(running, { workers, automatic: true });
   const port = await mount(waiting, "/m/local/t/t/workers");
-  expect(sideWord(view(waiting))).toBe("Waiting for memory");
-  expect(view(waiting).fact).toMatchObject({ icon: "hourglass", text: "Waiting for memory" });
-  expect(stateChip(model(waiting))).toMatchObject({ icon: "hourglass", text: "Waiting for memory" });
+  expect(sideWord(view(waiting))).toBe("Working");
+  expect(view(waiting).fact).toMatchObject({ icon: "hourglass", text: "Work continues; waiting for memory" });
+  expect(stateChip(model(waiting))).toMatchObject({ icon: "hourglass", text: "Work continues; waiting for memory" });
   expect(workerState(model(waiting).workers.find(w => w.id === "w")!)).toMatchObject({ icon: "hourglass", label: "Waiting for memory" });
   expect(model(waiting).running.map(w => w.id)).toEqual(["sibling"]);
   const disconnected = { ...waiting, machines: waiting.machines.map(machine => ({ ...machine, connection: "disconnected" as const })) };
   expect(model(disconnected).workers.every(w => !w.resourceWait)).toBe(true);
-  expect(document.querySelector(".ws-wait-list")?.textContent).toContain("Resumes when memory pressure eases");
+  expect(document.querySelector('[aria-label="Waiting"]')).toBeNull();
   port.emit(projection("2", resumed));
   await settle();
   expect(sideWord(view(resumed))).toBe("Working");
@@ -137,77 +113,19 @@ it("labels only the affected worker waiting for access and restores it when the 
   expect(workerState(model(resumed).workers.find(w => w.id === "w")!).spin).toBe(true);
 });
 
-it("scripted: reads the same named waits again from a reconnect snapshot, and a wait that ended while it was down is gone", async () => {
-  const pending: Wire = {
-    phase: "execution", runtimeState: "EXECUTING", executionState: "running",
-    orchestrationWaits: [
-      { node: "a", revision: "3", assignmentRef: "asg-a", reason: "handoff", nextActor: "runtime", resumeWhen: "coordinator_handoff" },
-      { node: "b", revision: "3", assignmentRef: null, reason: "dependency:a", nextActor: "task", resumeWhen: "dependency_completed" },
-    ],
-  };
-  const names = () => [...document.querySelectorAll(".ws-wait-list > li")].map(row => row.querySelector("span")?.textContent);
-  const p = await mount(world(pending), "/m/local/t/t/workers");
-  expect(names()).toEqual(["a", "b"]);
-  // The service stops and the store file is reopened: the connection drops and returns.
-  p.emit({ kind: "connection", connection: { state: "disconnected", reason: "closed", at: null } });
-  await settle();
-  p.emit({ kind: "connection", connection: { state: "connected", reason: null, at: null } });
-  p.emit(projection("2", world(pending)));
-  await settle();
-  expect(names()).toEqual(["a", "b"]);
-  expect(document.querySelector(".ws-wait-list")?.textContent).toContain("a: handoff · Next: system · resumes when coordinator handoff");
-  // The handoff was settled while the service was restarting: only the dependency wait remains.
-  p.emit({ kind: "connection", connection: { state: "disconnected", reason: "closed", at: null } });
-  await settle();
-  p.emit({ kind: "connection", connection: { state: "connected", reason: null, at: null } });
-  p.emit(projection("3", world({ ...pending, orchestrationWaits: [pending.orchestrationWaits![1]] })));
-  await settle();
-  expect(names()).toEqual(["b"]);
-});
-
-it("renders the wire rows a reopened store file produced (shared Rust fixture), before and after the end events", async () => {
-  // `waits_are_rebuilt_from_a_reopened_store_file` (cortex-core) asserts that exactly these rows are what a real
-  // service restart rebuilds from the store file; this test renders those same rows instead of an invented snapshot.
-  type Waits = NonNullable<NonNullable<Wire>["orchestrationWaits"]>;
-  const file = "crates/cortex-core/tests/fixtures/orchestration-waits-after-restart.json";
-  const fixture = JSON.parse(readFileSync(existsSync(file) ? file : `../../${file}`, "utf8")) as { reopened: Waits; afterEnds: Waits };
-  expect(fixture.reopened.map(w => w.node).sort()).toEqual(["a", "b", "d"]);
-  const base: Wire = { phase: "execution", runtimeState: "EXECUTING", executionState: "running" };
-  const names = () => [...document.querySelectorAll(".ws-wait-list > li")].map(row => row.querySelector("span")?.textContent).sort();
-  const p = await mount(world({ ...base, orchestrationWaits: [] }), "/m/local/t/t/workers");
-  expect(document.querySelector(".ws-wait-list")).toBeNull();
-  // The service restarts: the connection returns with the snapshot rebuilt from the reopened store file.
-  p.emit({ kind: "connection", connection: { state: "disconnected", reason: "closed", at: null } });
-  await settle();
-  p.emit({ kind: "connection", connection: { state: "connected", reason: null, at: null } });
-  p.emit(projection("2", world({ ...base, orchestrationWaits: fixture.reopened })));
-  await settle();
-  expect(names()).toEqual(["a", "b", "d"]);
-  const text = document.querySelector(".ws-wait-list")?.textContent ?? "";
-  expect(text).toContain("a: handoff · Next: system · resumes when coordinator handoff");
-  expect(text).toContain("b: dependency:a · Next: holding task · resumes when dependency completed");
-  // Durable end events were written; after the next restart only the dependency wait is rebuilt.
-  p.emit({ kind: "connection", connection: { state: "disconnected", reason: "closed", at: null } });
-  await settle();
-  p.emit({ kind: "connection", connection: { state: "connected", reason: null, at: null } });
-  p.emit(projection("3", world({ ...base, orchestrationWaits: fixture.afterEnds })));
-  await settle();
-  expect(names()).toEqual(["b"]);
-});
-
 // The service side of a real restart, recorded verbatim by the Rust journeys `waits-restart-handoff-probe` and
 // `waits-restart-outage-probe` (`crates/workspace-service/tests/support/waits_restart.rs`): a disposable service ran the real
 // runtime with no-paid peers, was stopped, and a second service was bound on the same store files. Each recorded phase holds the
 // service's own replies to the three reads (`tasks.get`, `tasks.page`, `tasks.board`). Here the real port answers the window
 // from those replies, the connection drops and returns between phases as it does when the service restarts, and the screen
-// is checked against the waits the service reported. The hop from the service socket through the native bridge is not part of
+// is checked for absence of future-wait cards even when the service reports waits. The hop from the service socket through the native bridge is not part of
 // this test; it is a scripted transport carrying recorded replies. Without the evidence directory the test is skipped and the
 // release script reports it as not run.
 const evidenceDir = process.env.CORTEX_WAITS_RESTART_EVIDENCE;
 type WireWait = { node: string | null; reason: string; nextActor: string; resumeWhen: string; recheckAt?: string | null };
 type Recorded = { phase: string; get: { data: { value: { orchestrationWaits?: WireWait[] } } } & Record<string, unknown>; page: unknown; board: unknown };
 describe.each(["handoff", "outage"])("waits across a real service restart (recorded %s journey)", variant => {
-  it.skipIf(!evidenceDir)("shows each phase's waits from the service's own replies and clears them after settlement", async () => {
+  it.skipIf(!evidenceDir)("keeps future-wait cards absent across the service restart", async () => {
     const evidence = JSON.parse(readFileSync(`${evidenceDir}/waits-restart-${variant}.json`, "utf8")) as { card: string; project: string; snapshots: Recorded[] };
     expect(evidence.snapshots.map(s => s.phase)).toEqual(expect.arrayContaining(["before-restart", "after-restart", "after-settlement"]));
     let at = 0;
@@ -230,19 +148,11 @@ describe.each(["handoff", "outage"])("waits across a real service restart (recor
     dispose = render(() => <Workspace port={createRealPort({ transport: s.transport, actorId: "native", registry: true })} />, root);
     const longSettle = async () => { for (let i = 0; i < 40; i++) await flush(); };
     await longSettle();
-    const actor = (who: string) => who === "owner" ? "you" : who === "task" ? "holding task" : "system";
     const check = () => {
-      const waits = phase().get.data.value.orchestrationWaits ?? [];
-      const rows = [...document.querySelectorAll<HTMLElement>(".ws-wait-list > li")];
-      expect(rows.map(row => row.querySelector("span")?.textContent), phase().phase).toEqual(waits.map(w => w.node ?? "Current step"));
-      waits.forEach((w, i) => {
-        expect(rows[i].textContent, `${phase().phase}: ${w.node}`).toContain(`${w.node ?? "Current step"}: ${w.reason.replace(/_/g, " ")} · Next: ${actor(w.nextActor)} · resumes when ${w.resumeWhen.replace(/_/g, " ")}`);
-        // A scheduled time is shown exactly as the service reported it, and only when it reported one.
-        expect(rows[i].querySelector("time")?.getAttribute("datetime") ?? null, `${phase().phase}: ${w.node} recheck`).toBe(w.recheckAt ?? null);
-      });
+      expect(document.querySelector('[aria-label="Waiting"]'), phase().phase).toBeNull();
+      expect(document.querySelector(".ws-wait-list"), phase().phase).toBeNull();
     };
     check();
-    expect(document.querySelector(".ws-wait-list")).not.toBeNull();
     for (let next = 1; next < evidence.snapshots.length; next++) {
       at = next;
       // The service restarted (or went on): the connection drops, returns, and the window reads the project again.
@@ -287,6 +197,7 @@ it("shows an explicit coordinator stop and its reason on the worker card", async
   const w = worker({ id: "old", status: "cancelled", endedReason: "stopped_by_coordinator",
     stopReason: "The owner needs a different approach.", replacedIn: 2 });
   await mount(world(replan, { workers: [w] }), "/m/local/t/t/workers/old");
+  document.querySelector<HTMLButtonElement>(".dock-worker-back")!.click(); await settle();
   const card = document.querySelector(".wcard[aria-selected='true']");
   expect(card?.textContent).toContain("Stopped by coordinator");
   expect(card?.textContent).toContain("The owner needs a different approach.");
@@ -308,7 +219,7 @@ describe("refused worker results", () => {
     expect(card.textContent).toContain("Run the integration check");
     expect(card.textContent).toContain("Checks · 1 passed · 1 not run");
     expect(card.textContent).toContain("Working on this execution: Implementer");
-    const history = card.querySelector("details")!;
+    const history = card.querySelector<HTMLDetailsElement>(".ws-submission-history")!;
     expect(history.open).toBe(false);
     expect(history.querySelector("summary")?.textContent).toContain("3 refusals");
     history.querySelector("summary")!.click();
@@ -406,6 +317,7 @@ describe("failed attempts", () => {
   it("the Workers tab folds earlier attempts of a step under its newest", async () => {
     await mount(world({ phase: "execution", runtimeState: "EXECUTING", executionState: "running" }, {
       workers: [worker({ id: "w1", node: "qa", status: "failed", superseded: true, replacedIn: 2 }), worker({ id: "w2", node: "qa", status: "failed", blockerKind: "tool_unavailable" })] }), "/m/local/t/t/workers");
+    document.querySelector<HTMLButtonElement>(".work-dock-roster-open")!.click(); await settle();
     const list = document.querySelector<HTMLElement>('[role="tablist"][aria-label="Workers"].wlist')!;
     const toggle = button(list, "Show 1 earlier attempt of this step")!;
     const attempt = (id: string) => list.querySelector<HTMLAnchorElement>(`[role="tab"][href$="/workers/${id}"]`);
@@ -463,4 +375,22 @@ it("keeps a finished external run in Work details without a scheduled recheck", 
   expect(line.textContent).toContain("External job wait ended");
   expect(line.textContent).toContain("Last confirmed state: failure");
   expect(line.textContent).not.toMatch(/Next check|Deadline/);
+});
+
+
+it("does not render a Waiting section for long unassigned future steps", async () => {
+  const long = "Prepare the independently verified output and retain the evidence for the next step. ".repeat(12);
+  const state = world({ phase: "execution", runtimeState: "EXECUTING", executionState: "running", orchestrationWaits: [
+    { node: "later-a", revision: "3", assignmentRef: null, reason: "handoff", nextActor: "runtime", resumeWhen: "coordinator_handoff" },
+    { node: "later-b", revision: "3", assignmentRef: null, reason: "dependency:later-a", nextActor: "task", resumeWhen: "dependency_completed" },
+  ] }, { workers: [worker({ status: "working", goal: "Active worker", now: null })] });
+  if (!state.sessions.length) state.sessions.push(emptySession("t"));
+  state.sessions[0].plan = { revision: 3, note: "", nodes: [
+    { id: "later-a", title: long + "First", who: "implementer", workerId: null },
+    { id: "later-b", title: long + "Second", who: "implementer", workerId: null },
+  ] };
+  await mount(state, "/m/local/t/t/workers");
+  expect(document.querySelector('[aria-label="Waiting"]')).toBeNull();
+  expect(document.querySelector(".ws-wait-list")).toBeNull();
+  expect(document.body.textContent).toContain("Active worker");
 });

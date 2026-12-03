@@ -38,11 +38,12 @@ it("Archive on a done task with unmerged work sends one command and opens no dia
   expect(text()).not.toMatch(/has unmerged work|Keep the work|Delete the work and archive/);
 });
 
-it("confirms an unfinished task from the title band and sends nothing on Cancel", async () => {
+it("confirms an unfinished task from its menu and sends nothing on Cancel", async () => {
   const s = done();
   Object.assign(s.tasks[0], { status: "working", process: "live", doneAt: null });
   const p = await mount(s, `/m/${LOCAL_MACHINE_ID}/t/t`);
-  const archive = document.querySelector<HTMLButtonElement>(".tb-archive")!;
+  document.querySelector<HTMLButtonElement>('.titlebar [aria-label="Task actions"]')!.click(); await settle();
+  const archive = document.querySelector<HTMLButtonElement>('#m-task [data-task-action="archive"]')!;
   expect(archive.textContent).toContain("Archive…");
   archive.click(); await settle();
   let dialog = document.querySelector<HTMLDialogElement>("dialog[open]")!;
@@ -51,6 +52,7 @@ it("confirms an unfinished task from the title band and sends nothing on Cancel"
   [...dialog.querySelectorAll("button")].find(b => b.textContent?.trim() === "Cancel")!.click();
   await settle();
   expect(p.commands).toHaveLength(0);
+  document.querySelector<HTMLButtonElement>('.titlebar [aria-label="Task actions"]')!.click(); await settle();
   archive.click(); await settle();
   dialog = document.querySelector<HTMLDialogElement>("dialog[open]")!;
   [...dialog.querySelectorAll("button")].find(b => b.textContent?.trim() === "Archive")!.click();

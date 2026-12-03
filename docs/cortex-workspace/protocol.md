@@ -21,6 +21,14 @@ other typed queries return `unsupported_operation`. Mutations are not dispatched
 through this method. Read replies carry generation, project identity, version,
 public high watermark and a discriminated board/tasks/task/state/task_description/history value.
 
+When the service advertises `native.board.snapshot`, send the same
+`tasks.board` envelope and project target to that method. Its reply contains
+`projection` (the unchanged typed board) and `boardProduct` (the saved
+`product.board` fields). The service reads both at the same project watermark
+and resolves any staged sprint publication against that transaction's receipt.
+The board keeps its 768 KiB projection ceiling, and the combined reply must fit
+the service frame. Older clients and services can use the separate reads.
+
 If a task projection would exceed its 58,000-byte row budget, it keeps
 `description` empty and reports `description_unavailable:page_limit` in its
 warnings. It can include a separate display-only `descriptionPreview` of up to
@@ -34,10 +42,17 @@ bounded projection but cannot edit an omitted description.
 
 Task pages contain at most 50 items and history pages at most 100 consumed source
 rows, bounded to 64 KiB replies. History is task/session-bound and allowlists user
-and coordinator text, plans and selected tool display fields; thoughts, read
-bodies, raw envelopes and private report bodies remain excluded. The native history
-DTO omits the optional worker-shaped activity convenience object; the task timeline
-uses the selected display text. Existing worker-panel reads retain their adapter.
+and coordinator text, plans, selected tool display fields and recorded worker
+dispatches. A dispatch carries the exact worker and attempt identities in
+`workerDispatch` on a system row at its retained sequence and recorded time.
+The first unowned command start of a runtime verification run carries its run
+identity in `verificationStart` at that command's recorded time.
+A coordinator message can carry `questionContextSequence` when the service can bind its complete text to a question on the same recorded turn. The client presents that context before the question. Paging and replay use the original row sequence.
+The same row returns through forward, backward and replay reads. Older history
+without a retained dispatch row is still readable. Worker details are read
+separately by their assignment, with bounded activity pages, reported checks
+and a report reference. Thoughts, read bodies, raw envelopes and private report
+bodies remain excluded.
 Every history page also carries `tailCursor`, an opaque forward cursor at the
 last source row the page consumed (the frozen high-water mark once `nextCursor`
 is null). Sending it as `cursor` reads the rows written after that position, up
@@ -58,14 +73,16 @@ payload, page bound and allowlisted rows. Without a cursor it returns the newest
 `limit` source rows of the session in source order, with `tailCursor` at the
 newest row (the cursor a complete forward read ends with). `prevCursor` names the
 first row the page consumed while earlier rows remain. Sending it as `cursor`
-returns the `limit` rows before that row, with no `tailCursor`. `nextCursor` is
-always null. Each display table is read through its (session, seq) index before
+returns the `limit` rows before that row. A historical page returns its own
+`tailCursor` at the newest consumed source row. An existing `tailCursor` may
+also be passed to `history.earlier` to read a bounded page ending at its
+position. `nextCursor` is always null. Each display table is read through its (session, seq) index before
 the position and the two are merged by position. A page's cost therefore does not
 depend on the length of the history after or before it, and pages read backwards
 put together hold exactly what one forward read holds. The backward cursor is
-bound like the forward one: another project, task, session or page size, or a
-forward cursor, is `invalid_cursor`; a position whose row was removed or written
-again is `history_reset`. This is an added native read under major 2 / mapping 2
+bound like a forward one. Another project, task, session or page size returns
+`invalid_cursor`. A position whose row was removed or written again returns
+`history_reset`. This is an added native read under major 2 / mapping 2
 and an added optional response field. A service that predates it refuses the
 operation as an invalid request, and a window then reads forward from the start.
 A natively hosted project lists `history.page` in its `projects.status`
@@ -85,9 +102,23 @@ from/through decimal sequences and versioned task upserts/removals. An optional
 `historyHeads` array carries at most 64 body-free hints for matching task
 upserts. Each names the bound execution and the display source position in
 that batch's snapshot. An empty-question hint confirms that the execution has
-no decision cards. Missing hints use the ordinary history read. Native
-resynchronization is explicit; disconnect recovery starts a new snapshot and does
-not replay actions. See [consistency and recovery](consistency-and-recovery.md).
+no decision cards. Missing hints use the ordinary history read.
+
+The `nativeTaskDeltas` service capability advertises a `taskChanges` array
+on task batches. If a queued batch lacks that array, the client uses the
+validated task IDs in the batch to reread the affected task details. Each
+entry in `taskChanges` binds to a `taskId` in the same batch and carries
+the boolean fields `history`, `historyReset`, `card`, `decisions` and
+`result`. An append advances the task's history cursor without rebuilding
+its card. A history reset rereads that conversation from a fresh cursor.
+Card, decision and result changes update the addressed task. When an affected
+task is visible, `machine.call` with `op: "product.facts"` and
+`params: { "scoped": true, "taskIds": [...] }` reads facts for up to 64 distinct
+tasks of the active project. Its response carries those tasks' overlays,
+workers, messages and comments. The client can apply adjacent batches together
+after verifying their sequence ranges and entity versions. A missing interval
+or new generation starts a fresh snapshot. Reconnecting does not replay
+actions. See [consistency and recovery](consistency-and-recovery.md).
 
 When advertised, `native.history.follow` opens a dedicated local desktop
 connection for one project, task and execution. The socket accepts a cold
@@ -100,6 +131,14 @@ delivers it from the same snapshot with the same revision. The normal paged
 reads handle an oversized decision set or a history backlog. Closing the pane
 can close its connection. A generation change, removed registration or
 subscription gap ends the stream and requires resynchronization.
+
+Coordinator fragments can carry an optional `replyTurn` identity. The
+Workspace host records a closing system row with the matching identity
+after it drains the prompt's display fragments. The closing row is hidden
+from the transcript. A bounded historical read can report `replyClosed`
+on the fragment when the closing row exists outside the returned page.
+Older history without a turn identity remains visible. A closed reply
+only describes display delivery and carries no result or verification status.
 
 ## Native draft writes through the existing desktop contract
 
@@ -131,13 +170,13 @@ processes do not participate in that fence.
 
 ## Remote transport and version refusals (built, not qualified)
 
-The remote endpoint (`crates/workspace-remote`) serves three ALPNs. `cortex-workspace/pair/1` carries pairing and `cortex-workspace/rpc/1` carries the workspace wire (currently 1.19, the generated `WIRE_MAJOR`.`WIRE_MINOR`; the major must match and the minor is the intersection of both sides). `cortex-workspace/version/1` is a probe that needs no authorization: the client sends one byte (`0x01`) and the host answers one length-prefixed JSON frame of constants only, `{"supported":["cortex-workspace/pair/1","cortex-workspace/rpc/1"],"wire":"1.19"}`, then closes. The reply carries no machine name, identity-derived data, device list or pairing state. After a failed pairing or rpc dial a client may probe once; a well-formed reply (at most 256 bytes) that lacks the requested ALPN is the stable refusal `remote_incompatible_version`; a failed probe, a malformed reply or a reply still listing the ALPN leaves the machine `machine_unreachable`. `service.status` reports the actual wire major and minor.
+The remote endpoint (`crates/workspace-remote`) serves three ALPNs. `cortex-workspace/pair/1` carries pairing and `cortex-workspace/rpc/1` carries the workspace wire (currently 1.23, the generated `WIRE_MAJOR`.`WIRE_MINOR`; the major must match and the minor is the intersection of both sides). `cortex-workspace/version/1` is a probe that needs no authorization: the client sends one byte (`0x01`) and the host answers one length-prefixed JSON frame of constants only, `{"supported":["cortex-workspace/pair/1","cortex-workspace/rpc/1"],"wire":"1.23"}`, then closes. The reply carries no machine name, identity-derived data, device list or pairing state. After a failed pairing or rpc dial a client may probe once; a well-formed reply (at most 256 bytes) that lacks the requested ALPN is the stable refusal `remote_incompatible_version`; a failed probe, a malformed reply or a reply still listing the ALPN leaves the machine `machine_unreachable`. `service.status` reports the actual wire major and minor.
 
 Stable refusal codes on this path: `remote_incompatible_version` (probe-confirmed mismatch), `unsupported_pairing_link_version` (pairing link in an unknown format, refused before dialing), `invalid_pairing_link`, `device_rejected` (not or no longer paired), `machine_unreachable`, `pairing_cancelled`, `remote_operation_refused` (allowlist), `remote_state_corrupt` (damaged saved state keeps remote access off) and `remote_state_unavailable` (an owner decision or revoke could not be saved). Desktop bridge refusals `version_mismatch`, `service_protocol_mismatch`, `bridge_invalid_capabilities` and `unsupported_protocol` are shown with reinstall guidance. See [security](security.md#remote-access-built-not-qualified).
 
 ## Local desktop slice (built)
 
-The first implementation covers only the subset below. It is the contract of [CW-S02](backlog/CW-S02.md) to [CW-S12](backlog/CW-S12.md) and is described in [ADR 0014](adr/0014-local-service-transport.md). The current local wire version is 1.19. A task waiting for files may include `filesWait` with the same-project holder’s Workspace task ID and the release target text. Clients use the holder’s current display title when available and otherwise show `waitReason`.
+The first implementation covers only the subset below. It is the contract of [CW-S02](backlog/CW-S02.md) to [CW-S12](backlog/CW-S12.md) and is described in [ADR 0014](adr/0014-local-service-transport.md). The current local wire version is 1.23. A task waiting for files may include `filesWait` with the same-project holder’s Workspace task ID and the release target text. Wire 1.20 adds an optional list of affected paths for the expandable file list. Clients use the holder’s current display title when available and otherwise show `waitReason`.
 
 **Transport.** The desktop shell reaches the service through a native bridge. The service listens on a Unix domain socket in a private runtime directory. Frames are length-prefixed UTF-8 JSON with a 4-byte big-endian length and an 8 MiB maximum, carrying JSON-RPC 2.0 requests and bounded subscription notifications. ACP keeps its own newline-delimited framing. No TCP, loopback HTTP or WebSocket listener is used. The service serves at most 64 connections at once; a later caller waits in the listen backlog until one ends and is never accepted and dropped. The desktop bridge keeps at most 48 ordinary requests in flight, so `service.status` and the subscription's own `projects.list` resync always find a connection (see [consistency and recovery](consistency-and-recovery.md)).
 
@@ -451,7 +490,7 @@ the frame budget.
 
 **Limits, version 1.** 50 task summaries per page; 100 events or history rows per page; 64 KiB of content per response page; 8 MiB per local JSON frame; 500,000 characters per description, message or answer (wire 1.19; 32,000 before, and a peer that still reports 32,000 is negotiated down to it); request identities of at most 128 characters. Oversized content is marked unavailable or delivered through bounded text pages; it is never silently truncated.
 
-**Version.** The public wire version is 1.19 (prior fingerprints remain in the lock), independent of the product version and of ACP protocol version 1. The schema is canonical JSON Schema 2020-12 with a committed fingerprint. Commands are strict; responses may add fields.
+**Version.** The public wire version is 1.23 (prior fingerprints remain in the lock), independent of the product version and of ACP protocol version 1. The schema is canonical JSON Schema 2020-12 with a committed fingerprint. Commands are strict; responses may add fields. Since 1.21, `tasks.create` accepts `checkout.existingBranch`, an exact local branch name for a standalone task. With checkout kind `main`, Start requires the project folder's symbolic HEAD to name that branch. A change returns `project_branch_changed`. Drafts without a saved branch follow the project folder. With kind `worktree`, Start resolves the corresponding `refs/heads/` ref and requires that branch to be free for a new linked checkout.
 
 
 ### Local project release policy controls

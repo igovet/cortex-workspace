@@ -58,7 +58,9 @@ it("shows one strip status with one icon, a readable cause and a read-only way o
   const p = await mount();
   expect(strip().querySelectorAll(".i")).toHaveLength(1);
   expect(strip().querySelectorAll(".i-help")).toHaveLength(0);
-  const state = [...document.querySelectorAll(".ins-sec")].find(s => s.querySelector(".ins-h")?.textContent === "State")!;
+  document.querySelector<HTMLButtonElement>('.titlebar [aria-label="Work panel"]')!.click();
+  await settle();
+  const state = [...document.querySelectorAll(".work-dock-overview .ins-sec")].find(s => s.querySelector(".ins-h")?.textContent === "State")!;
   expect(state.querySelectorAll(".i")).toHaveLength(1);
   expect(state.textContent).not.toContain("Process state unknown");
   expect(strip().textContent?.match(/Task state not confirmed/g)).toHaveLength(1);
@@ -119,7 +121,9 @@ it("re-check resolves the real interrupted-turn shape without restarting the tas
   expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!.disabled).toBe(false);
   expect(model(world("recovery")).view.task.process).not.toBe("stopped");
   expect(model(world("recovery")).mode).toBe("live");
-  expect(document.body.textContent).toContain("Interrupted");
+  document.querySelector<HTMLButtonElement>('.titlebar [aria-label="Work panel"]')!.click();
+  await settle();
+  expect(document.querySelector(".work-dock-overview")?.textContent).toContain("Interrupted");
   expect(document.body.textContent).not.toMatch(/turn_interrupted|Mark as handled|Working…|Next step is Review/);
   expect(p.commands).toHaveLength(0);
 });

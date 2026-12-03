@@ -5,6 +5,8 @@ import { render } from "solid-js/web";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { emptyWorkspace, LOCAL_MACHINE_ID, type PortCapabilities, type ProjectRepo, type RepoCheckout, type Sprint, type Task, type WorkspaceState } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
+import { buildIndex, decisionOf, sideWord } from "../src/selectors";
+import { sessionModel, stateChip } from "../src/session-model";
 import { flush, projection, scriptedPort, withTask } from "./support";
 
 /** Every lifecycle stop has one obvious next action, and no completion path depends on Git when the project has none. */
@@ -196,7 +198,7 @@ it("a Ready task in a project without Git finishes by closing, with no merge, pu
   expect(control("Merge…")).toBeUndefined();
   expect(control("Create PR…")).toBeUndefined();
   expect(control("Review and merge…")).toBeUndefined();
-  expect(control("Set up Git…")).toBeTruthy();
+  expect(control("Set up Git…")).toBeUndefined();
   const close = control("Close as is…")!;
   expect(close.getAttribute("aria-disabled")).toBeNull();
   close.click(); await settle();
@@ -261,18 +263,28 @@ it("an empty sprint board offers New task for that sprint, already selected", as
 });
 
 it("a new task in a folder without Git works in the folder and offers no branch choices", async () => {
-  await mount(world({}, { hasGit: false }), `/m/${LOCAL_MACHINE_ID}/new?project=p`);
-  const worktree = document.querySelector<HTMLInputElement>('[role="radiogroup"][aria-label="Working folder"] input[type="radio"]')!;
-  expect(worktree.disabled).toBe(true);
-  expect(text()).toContain("A separate worktree needs a Git repository.");
+  const port = await mount(world({}, { hasGit: false }), `/m/${LOCAL_MACHINE_ID}/new?project=p`);
+  expect(document.querySelector('[aria-label="Working branch"]')).toBeNull();
+  expect(document.querySelector('[role="radiogroup"][aria-label="Working folder"]')).toBeNull();
+  expect(text()).not.toContain("A separate worktree needs a Git repository.");
   expect(text()).not.toContain("Merge into");
+  const description = document.querySelector<HTMLTextAreaElement>('[aria-label="Describe the task"]')!;
+  description.value = "Update the project notes";
+  description.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+  document.querySelector<HTMLButtonElement>('[aria-label="Save draft"]')!.click();
+  await settle();
+  expect(port.commands.filter(command => command.payload.type === "create_task").map(command => command.payload))
+    .toMatchObject([{ type: "create_task", checkout: { kind: "main" } }]);
+  expect(port.commands[0].payload).not.toHaveProperty("checkout.existingBranch");
 });
 
 it("Work details and Changes stay reachable when the machine offers no Git operations", async () => {
   await mount(world(ready()), taskPath, { everything: false, operations: ["workspace.accept_result"] });
-  const tabs = [...document.querySelectorAll('nav[aria-label="Task details"] a')].map(t => t.textContent?.trim() ?? "");
-  expect(tabs.some(t => t.startsWith("Work details"))).toBe(true);
-  expect(tabs.some(t => t.startsWith("Changes"))).toBe(true);
+  document.querySelector<HTMLButtonElement>('.titlebar button[aria-label="Work panel"]')!.click(); await settle();
+  const dock = document.querySelector(".work-dock:not([hidden])")!;
+  expect(dock.querySelector('a[aria-label="Work details"]')).toBeTruthy();
+  expect(dock.querySelector('a[aria-label^="Changes"]')).toBeTruthy();
 });
 
 it("a stalled automatic queue names its reason beside the sprint with a way to the blocking task", async () => {
@@ -405,4 +417,36 @@ it("a Hybrid queue hold names its task and pins the same decision card", async (
   expect(card.textContent).toContain("The queue needs your decision");
   expect(card.textContent).toContain(reason);
   expect([...card.querySelectorAll("button")].map(b => b.textContent?.trim())).toEqual(["Close as is…"]);
+});
+
+it("offers only safe closure for an unobservable orphaned command, while a live command stays Checking", async () => {
+  const reason = "Cortex can no longer observe the command after restart. Its outcome is unknown.";
+  const hold = { kind: "settlement_blocked" as const, taskId: "t", code: "task_effects_unsettled", reason,
+    needsOwner: true, nextActor: "owner" as const, ownerActions: ["close_as_is" as const],
+    asks: ["Check the project, then close as is. The command outcome remains unknown."], holdId: "hold-1" };
+  const sp = sprint({ runMode: "automatic", taskIds: ["t"], queueState: "paused", automaticQueue: hold });
+  const state = world({ status: "review", process: "stopped", executionId: "e", sprintId: "sp", workspaceDigest: "d",
+    result: { version: 1, sourceVersion: "1", digest: "d", summary: "Completed work", checks: [], acceptanceAvailable: false } }, {}, [sp]);
+  const index = buildIndex(state, 0), view = index.byId.get("t")!;
+  expect(view.column).toBe("needs");
+  expect(sideWord(view)).toBe("Needs you");
+  expect(decisionOf(view).ask).toBe(reason);
+  expect(stateChip(sessionModel(index, "t")!).text).toBe("Needs you");
+  const running = structuredClone(state);
+  running.sprints[0].automaticQueue = { ...hold, needsOwner: false, nextActor: "runtime", ownerActions: [], asks: [], reason: "Waiting for a running command to settle." };
+  const runningView = buildIndex(running, 0).byId.get("t")!;
+  expect(sideWord(runningView)).toBe("Checking");
+  const port = await mount(state, taskPath);
+  expect(document.querySelector('.chat-review-hold')?.textContent).toContain(reason);
+  expect(document.querySelector('.chat-review-hold')?.textContent).toContain("The command outcome remains unknown");
+  const close = [...document.querySelectorAll<HTMLButtonElement>(".chat-review-hold button")].find(button => button.textContent?.trim() === "Close as is…")!;
+  expect(close?.getAttribute("aria-disabled")).not.toBe("true");
+  expect(control("Try again")).toBeUndefined();
+  close.click(); await settle();
+  expect(document.querySelector("dialog[open]")?.textContent).toContain(reason);
+  const confirm = control("Close as is")!;
+  expect(confirm?.getAttribute("aria-disabled")).not.toBe("true");
+  expect(document.querySelector("dialog[open]")?.textContent).toContain("command outcome unknown");
+  confirm.click(); await settle();
+  expect(port.commands.at(-1)?.payload).toMatchObject({ type: "close_task", taskId: "t", choice: "as_is", confirmed: true });
 });

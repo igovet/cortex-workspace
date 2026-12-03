@@ -30,7 +30,7 @@ for (const tab of ["", "/changes/diff"]) it(`a ready result can be explicitly ac
   expect(p.commands.some(c => c.payload.type === "integrate")).toBe(false);
 });
 
-for (const status of ["review", "done"] as const) it(`shared-branch ${status} state has one honest inspector label`, async () => {
+for (const status of ["review", "done"] as const) it(`shared-branch ${status} state has one honest Work details label`, async () => {
   const s = withTask(emptyWorkspace(), "Shared result"), task = s.tasks[0];
   s.machines[0].connection = "connected";
   Object.assign(task, { status, result:{version:1,digest:"d",summary:"Work summary:" + String.fromCharCode(10,10) + "> Disposable" + String.fromCharCode(92) + "_change inspected.",checks:[]}, workspaceDigest:"d" });
@@ -41,12 +41,13 @@ for (const status of ["review", "done"] as const) it(`shared-branch ${status} st
   dispose = render(() => <Workspace port={p.port}/>,root);
   await settle(); p.emit(projection("1",s)); await settle();
   expect(root.querySelector(".rv-sum")?.textContent).toContain("Disposable_change inspected.");
-  // The state reads in the inspector, not in a title band chip.
+  // The state reads in Work details.
   expect(root.querySelector(".tb-actions .chip")).toBeNull();
-  const shown = root.querySelector(".inspector")?.textContent ?? "";
+  root.querySelector<HTMLAnchorElement>('.work-dock a[href$="/workers"]')!.click(); await settle();
+  const shown = root.querySelector(".work-dock-overview")?.textContent ?? "";
   expect(shown).not.toContain("Ready to merge");
   if (status === "review") expect(shown).toContain("Ready to finish");
-  const state = root.querySelector(".inspector .ins-sec")?.textContent ?? "";
+  const state = root.querySelector(".work-dock-overview .ins-sec")?.textContent ?? "";
   if (status === "done") expect(state.match(/Committed to main/g)).toHaveLength(1);
 });
 
@@ -81,7 +82,7 @@ for (const accepted of [false, true]) for (const known of [false, true]) it(`sam
   expect(root.querySelector(".flow")).toBeNull();
   expect(root.querySelector(".phase-bar")?.textContent ?? "").not.toMatch(/Merged/);
   expect(root.querySelector(".ready")?.textContent).not.toMatch(/merge|squash|pull request/i);
-  expect(root.querySelector(".inspector")?.textContent).not.toMatch(/\bmerge[sd]?\b/i);
+  expect(root.querySelector(".work-dock")?.textContent).not.toMatch(/\bmerge[sd]?\b/i);
   expect(root.querySelector(".task-row[aria-current=page] .sig")?.textContent).toBe("Finish");
   if (known) {
     if (!accepted) expect(labels()).toContain("Accept v1");
@@ -112,4 +113,29 @@ for (const reason of [null, "There is no record of which files this task changed
   expect(card.textContent).not.toMatch(/evidence is unavailable|Task-owned/);
   expect(card.textContent).toContain(reason ?? "Which files this task changed in the project folder could not be confirmed, so they cannot be committed from here.");
   expect([...card.querySelectorAll("button")].map(b => b.textContent?.trim())).toContain("Close as is…");
+});
+
+it("keeps tracked scope and limitations on the committed result card without repeating the request", async () => {
+  const s = withTask(emptyWorkspace(), "Committed result");
+  s.machines[0].connection = "connected";
+  Object.assign(s.tasks[0], { status: "done", work: "merged", workspaceDigest: "d",
+    acceptance: { version: 1, digest: "d", automatic: true },
+    integration: { method: "commit", targetBranch: "main", digest: "d" },
+    result: { version: 1, digest: "d", summary: "Build confirmed", checks: [], originalGoal: "Measure devices",
+      criteria: [{ id: "device", statement: "Measure another device", status: "open" }],
+      openChecks: [{ name: "Android measurements", detail: "Not run" }] } });
+  const p = scriptedPort({ capabilities: { everything: true, operations: [] } });
+  history.replaceState(null, "", "/m/local/t/t/changes");
+  const root = document.createElement("div"); document.body.append(root);
+  dispose = render(() => <Workspace port={p.port} />, root);
+  await settle(); p.emit(projection("1", s)); await settle();
+  const card = [...root.querySelectorAll(".rcard")].find(c => c.textContent?.includes("Build confirmed"));
+  expect(card).toBeDefined();
+  expect(card?.textContent).not.toContain("Measure devices");
+  const criteria = card?.querySelector('[aria-label="Open criteria"]');
+  expect(criteria?.textContent).toContain("Measure another device");
+  expect(criteria?.textContent).toContain("Still open or unassessed");
+  const limitations = card?.querySelector('[aria-label="Remaining checks and limitations"]');
+  expect(limitations?.textContent).toContain("Android measurements");
+  expect(limitations?.textContent).toContain("Not run");
 });

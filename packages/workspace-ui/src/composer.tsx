@@ -2,24 +2,24 @@ import { LoadingBar } from "./skeleton";
 import { shortcutKey } from "./markdown-field";
 import { currentModelId, plainChoice, classifiedPlanningFailure, stoppedPlanningComposerText } from "./selectors";
 import { createEffect, createMemo, createRenderEffect, createSignal, createUniqueId, For, on, onCleanup, onMount, Show, untrack, useContext, type Accessor, type JSX } from "solid-js";
-import { capabilityOf, FEATURES, machineDefaults, machineEffort, orderedEfforts, resolveEffort, type Attachment, type AttachmentInput, type AttachmentRef, type Message, type SessionOptions, type TaskSettings, type WorkspaceCommand } from "@cortex/workspace-domain";
+import { capabilityOf, FEATURES, machineDefaults, machineEffort, orderedEfforts, resolveEffort, type Attachment, type AttachmentInput, type Message, type SessionOptions, type TaskSettings, type WorkspaceCommand } from "@cortex/workspace-domain";
 import { attachmentBytes, attachmentFile, attachmentName, attachmentPreview, attachmentRef, exceedsTextLimit, keepBytes, PASTE_ATTACH_CHARS, pastedText, pastedTextFile, prepareTextSubmission, readAttachments, sizeLabel, textAttachmentNote, textAtSelection, wireAttachments } from "./attachments";
 import { autoGrow } from "./autogrow";
-import { workspaceCopy } from "./copy";
+import { answerInputCopy, workspaceCopy } from "./copy";
 import { useWs } from "./ctx";
 import { setDragPreview } from "./drag-preview";
 import { REQUESTING, RequestStatus } from "./request-feedback";
 import { createTabRetention, createUnsent, onScreen, ScreenActive } from "./freshness";
 import { createLocalDictation } from "./voice";
 import { voiceLanguageName } from "./voice-client";
-import { I, MenuItem, Pop } from "./kit";
+import { I, MenuItem, navigateMenu, Pop } from "./kit";
 import { Action, Whole } from "./layout";
 import { createLocalInput, taskDraftScope } from "./local-drafts";
 import { createSuggest, SUGGEST_HINT, SuggestList, type SlashCommand, type SuggestOptions } from "./suggest";
 import { MarkdownMirror, fenceCompletion, onFenceLine, MIRROR_MAX_CHARS } from "./markdown-field";
 import { acceptBlocked, changesOffered, stale } from "./review-model";
 import type { ResultQuestions } from "./result-questions";
-import { duration, reworkBinding, resumeState, stopLabel, taskSettings, workingNow, type ComposerMode, type SessionModel } from "./session-model";
+import { duration, reworkBinding, resumeState, stopLabel, stopTaskBlocked, taskSettings, workingNow, type ComposerMode, type SessionModel } from "./session-model";
 import { PlanningPlace, usePlanningSprint, useTaskRoutes } from "./task-place";
 
 /** Attached files are uploaded once, as they are added; the draft holds their references until an explicit send or queue action. */
@@ -167,7 +167,17 @@ export function attachmentEvents(a: Attachments, enabled: () => boolean, onRetai
   const refusal = () => ws.can(FEATURES.attachments) ? "Attachments can't be added here right now." : "Attachments are not available on this machine.";
   return {
     onDragOver: (e: DragEvent) => { if (e.dataTransfer?.types.some(t => t === "Files" || t === "text/uri-list")) { e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = can() ? "copy" : "none"; } },
-    onDrop: (e: DragEvent) => { if (!e.dataTransfer) return; const files = [...e.dataTransfer.files]; if (!files.length && !e.dataTransfer.types.includes("text/uri-list")) return; e.preventDefault(); e.stopPropagation(); if (!can()) { a.refuse(refusal()); return; } if (files.length) a.ingest(files); else a.pasteNative(true); },
+    onDrop: (e: DragEvent) => {
+      const transfer = e.dataTransfer;
+      if (!transfer || e.defaultPrevented) return;
+      const files = Array.from(transfer.files ?? []);
+      if (!files.length && !transfer.types.includes("text/uri-list")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!can()) a.refuse(refusal());
+      else if (files.length) a.ingest(files);
+      else a.pasteNative(true);
+    },
     onPaste: (e: ClipboardEvent) => {
       const clip = e.clipboardData;
       if (!clip) return;
@@ -197,20 +207,17 @@ export const AttachmentStatus = (props: { a: Attachments }) => <>
   <Show when={props.a.error()}><div class="cap st-warn" role="alert">{props.a.error()}</div></Show>
 </>;
 /** Attach keeps its place in every composer. When files cannot be added it stays, unusable, with the reason. */
-export function AttachButton(props: { a: Attachments; disabled?: string; describedBy?: string }) {
+export function AttachButton(props: { a: Attachments; icon?: string; label?: string; disabled?: string; describedBy?: string }) {
   const ws = useWs();
   let input!: HTMLInputElement;
   const off = () => props.disabled ?? (ws.can(FEATURES.attachments) ? undefined : "Attachments are not available on this machine.");
   return <>
     <Show when={!off()}><input ref={input} type="file" multiple hidden aria-label="Choose files" onChange={e => { props.a.ingest([...(e.currentTarget.files ?? [])]); e.currentTarget.value = ""; }} /></Show>
-    <button data-tooltip="" type="button" class="ib" aria-label="Attach files" aria-disabled={off() ? "true" : undefined} data-why={off()} aria-describedby={off() ? props.describedBy : undefined} onClick={() => { if (!off()) input.click(); }}><I n="clip" /></button>
+    <button data-tooltip="" type="button" class="ib" aria-label={props.label ?? "Attach files"} aria-disabled={off() ? "true" : undefined} data-why={off()} aria-describedby={off() ? props.describedBy : undefined} onClick={e => { if (!off()) input.click(); }}><I n={props.icon ?? "clip"} /></button>
   </>;
 }
 function AttachChip(props: { file: AttachmentInput; onRemove?: (name: AttachmentInput) => void; open?: boolean }) {
   const ws = useWs();
-  const active = useContext(ScreenActive);
-  let mounted = true;
-  onCleanup(() => { mounted = false; });
   const name = () => attachmentName(props.file);
   const preview = () => attachmentPreview(props.file);
   const face = () => <>
@@ -221,27 +228,15 @@ function AttachChip(props: { file: AttachmentInput; onRemove?: (name: Attachment
   </>;
   // A saved file opens by fetching its bytes then; its chip is drawn from its name and type alone.
   const openable = () => props.open ? attachmentFile(props.file) ?? attachmentRef(props.file) : null;
-  const [opening, setOpening] = createSignal(false), [openError, setOpenError] = createSignal("");
-  const open = async (file: Attachment | AttachmentRef) => {
-    // A previous click on this mounted chip may already have fetched the body.
-    const cached = attachmentFile(file);
-    if (cached) { ws.open({ kind: "attachment", file: cached }); return; }
-    if (!("sha256" in file) || opening()) return;
-    setOpening(true); setOpenError("");
-    try { const read = await ws.store.readAttachment(file); keepBytes(file, read.data); if (mounted && active() && attachmentRef(props.file)?.sha256 === file.sha256) ws.open({ kind: "attachment", file: read }); }
-    catch (e) { setOpenError(e instanceof Error ? e.message : "This file could not be opened."); }
-    finally { setOpening(false); }
-  };
   // A saved row that kept only the name says so when pressed, instead of looking like a file that opens.
   const nameOnly = () => <Show when={props.open} fallback={<span class="ws-att-face">{face()}</span>}>
     <button type="button" class="ws-att-face" aria-label={`${name()}, name only`} aria-disabled="true" data-why="Only the name of this file was kept, so it cannot be opened here.">{face()}</button>
   </Show>;
   return <span class="chip ws-att">
     <Show when={openable()} fallback={nameOnly()}>
-      {file => <button type="button" class="ws-att-face ws-att-open" aria-label={`Open ${name()}`} aria-busy={opening() ? "true" : undefined} onClick={e => { e.currentTarget.focus({ preventScroll: true }); void open(file()); }}>{face()}</button>}
+      {file => <button type="button" class="ws-att-face ws-att-open" aria-label={`Open ${name()}`} onClick={e => { e.currentTarget.focus({ preventScroll: true }); ws.open({ kind: "attachment", file: file() }); }}>{face()}</button>}
     </Show>
     <Show when={props.onRemove}><button type="button" class="ws-att-x" aria-label={`Remove ${name()}`} onClick={() => props.onRemove!(props.file)}><I n="x" s={12} /></button></Show>
-    <Show when={openError()}><span class="cap st-warn" role="alert">{openError()}</span></Show>
   </span>;
 }
 export const AttachChips = (props: { files: AttachmentInput[] | undefined; onRemove?: (name: AttachmentInput) => void; open?: boolean }) => <Show when={props.files?.length}>
@@ -281,7 +276,7 @@ export function CBar(props: { children: JSX.Element }) {
  * Model, effort, then Settings for access and language: the same choices on a new task and in every composer that calls an
  * engine. `compact` leaves Settings out where only the model and effort apply.
  */
-export function RouteBar(props: { id: string; hint?: string; settings: TaskSettings; onChange: (patch: Partial<TaskSettings>) => void; up?: boolean; disabled?: string; compact?: boolean; needs?: WorkspaceCommand["type"]; options?: SessionOptions }) {
+export function RouteBar(props: { id: string; hint?: string; settings: TaskSettings; onChange: (patch: Partial<TaskSettings>) => void; up?: boolean; combined?: boolean; disabled?: string; compact?: boolean; needs?: WorkspaceCommand["type"]; options?: SessionOptions }) {
   const ws = useWs();
   const options = () => props.options ?? ws.store.state().options;
   const effortsFor = (model: string) => {
@@ -306,24 +301,15 @@ export function RouteBar(props: { id: string; hint?: string; settings: TaskSetti
   // Access and language share one Settings control: they are set once per task and rarely changed while writing.
   const settingsOff = () => options().modes.length || options().languages.length ? (props.disabled ?? (props.needs && ws.gate(props.needs) ? ws.t("machineRoute") : undefined)) : ws.t("noOptions");
   const settingsText = () => [options().modes.length ? `Access mode: ${label(options().modes, props.settings.mode)}` : "", options().languages.length ? `Message language: ${label(options().languages, props.settings.language)}` : ""].filter(Boolean).join(", ");
-  return <div class="c-route">
-    {trigger("model", "Coordinator model", "cpu", () => options().models, model)}
-    {trigger("effort", "Reasoning effort", "gauge", efforts, () => effortFor(model()))}
-    <Show when={props.hint}><span class="c-hint" role="status">{props.hint}</span></Show>
-    <Show when={!props.compact}>
-      <button data-tooltip="" type="button" class="ib c-set" popovertarget={settingsOff() ? undefined : `m-set-${props.id}`} aria-disabled={settingsOff() ? "true" : undefined} data-why={settingsOff()} aria-label={`Settings${settingsText() ? `. ${settingsText()}` : ""}`}><I n="sliders" /></button>
-    </Show>
-    <Show when={!props.needs || !ws.gate(props.needs)}>
-    <Pop id={`m-model-${props.id}`} class={cls()} align={align()} label="Coordinator model" style={{ width: "280px" }}>
+  const modelItems = () => <>
       <div class="mi-h">Coordinator model for this task</div>
       <For each={options().models}>{m => <MenuItem label={m.label} sub={m.unavailable ?? m.engine} disabled={m.unavailable} check={m.id === model()} onSelect={() => props.onChange({ model: m.id, effort: effortFor(m.id) })} />}</For>
-    </Pop>
-    <Pop id={`m-effort-${props.id}`} class={cls()} align={align()} label="Effort">
+  </>;
+  const effortItems = () => <>
       <div class="mi-h">Effort</div>
       <For each={efforts()}>{e => <MenuItem label={e.label} sub={e.unavailable} disabled={e.unavailable} check={e.id === effortFor(model())} onSelect={() => props.onChange({ effort: e.id })} />}</For>
-    </Pop>
-    <Show when={!props.compact}>
-      <Pop id={`m-set-${props.id}`} class={cls()} align={align()} label="Settings" style={{ width: "300px" }}>
+  </>;
+  const setItems = () => <>
         <Show when={options().modes.length}>
           <div class="mi-h">Access mode</div>
           <For each={options().modes}>{m => <MenuItem label={m.label} sub={m.sub} check={m.id === props.settings.mode} onSelect={() => props.onChange({ mode: m.id as TaskSettings["mode"] })} />}</For>
@@ -333,6 +319,40 @@ export function RouteBar(props: { id: string; hint?: string; settings: TaskSetti
           <div class="mi-h">Message language</div>
           <For each={options().languages}>{l => <MenuItem label={l.label} check={l.id === props.settings.language} onSelect={() => props.onChange({ language: l.id as TaskSettings["language"] })} />}</For>
         </Show>
+  </>;
+  const name = (items: readonly { id: string; label: string }[], id: string) => items.length && id ? label(items, id) : ws.store.optionsKnown() ? ws.t("optionUnavailable") : ws.t("optionLoading");
+  const modelText = () => name(options().models, model());
+  const effortText = () => name(efforts(), effortFor(model()));
+  const hasChoices = () => options().models.length || efforts().length || options().modes.length || options().languages.length;
+  const combinedOff = () => props.disabled ?? (props.needs && ws.gate(props.needs) ? ws.t("machineRoute") : undefined)
+    ?? (hasChoices() ? undefined : ws.store.optionsKnown() ? ws.t("noOptions") : ws.t("optionLoading"));
+  const combinedId = `m-route-${createUniqueId()}`;
+  if (props.combined) return <div class="c-route c-route-combined">
+    <button class="sel" type="button" popovertarget={combinedOff() ? undefined : combinedId} aria-disabled={combinedOff() ? "true" : undefined} data-why={combinedOff()} aria-label={`Model and effort: ${modelText()}, ${effortText()}`}>
+      <span class="sel-t"><span data-route-model="">{modelText()}</span> · <span data-route-effort="">{effortText()}</span></span><I n="chevron-down" s={12} />
+    </button>
+    <Show when={props.hint}><span class="c-hint" role="status">{props.hint}</span></Show>
+    <Show when={!combinedOff()}><Pop id={combinedId} class={cls()} align={align()} label="Task settings" style={{width: "300px"}}>
+      <Show when={options().models.length}>{modelItems()}</Show><Show when={efforts().length}>{effortItems()}</Show>{setItems()}
+    </Pop></Show>
+  </div>;
+  return <div class="c-route">
+    {trigger("model", "Coordinator model", "cpu", () => options().models, model)}
+    {trigger("effort", "Reasoning effort", "gauge", efforts, () => effortFor(model()))}
+    <Show when={props.hint}><span class="c-hint" role="status">{props.hint}</span></Show>
+    <Show when={!props.compact}>
+      <button data-tooltip="" type="button" class="ib c-set" popovertarget={settingsOff() ? undefined : `m-set-${props.id}`} aria-disabled={settingsOff() ? "true" : undefined} data-why={settingsOff()} aria-label={`Settings${settingsText() ? `. ${settingsText()}` : ""}`}><I n="sliders" /></button>
+    </Show>
+    <Show when={!props.needs || !ws.gate(props.needs)}>
+    <Pop id={`m-model-${props.id}`} class={cls()} align={align()} label="Coordinator model" style={{ width: "280px" }}>
+      {modelItems()}
+    </Pop>
+    <Pop id={`m-effort-${props.id}`} class={cls()} align={align()} label="Effort">
+      {effortItems()}
+    </Pop>
+    <Show when={!props.compact}>
+      <Pop id={`m-set-${props.id}`} class={cls()} align={align()} label="Settings" style={{ width: "300px" }}>
+      {setItems()}
       </Pop>
     </Show>
     </Show>
@@ -406,9 +426,9 @@ export function MicBar(props: { mic: Dictation; onInsert: (text: string) => void
     <Show when={props.mic.fault()}>{f => <div class="micbar" role="alert"><I n="mic" s={14} class="st-warn" /><span class="mic-text">{f()}</span><button class="btn btn-sm" onClick={() => props.mic.clearFault()}>Dismiss</button></div>}</Show>
   </>;
 }
-export function MicButton(props: { mic: Dictation; disabled?: string; describedBy?: string }) {
+export function MicButton(props: { mic: Dictation; label?: string; disabled?: string; describedBy?: string }) {
   const ws = useWs();
-  const off = () => props.disabled ?? (ws.voice || ws.can(FEATURES.voice) ? undefined : ws.t("noVoice"));
+  const off = () => props.disabled ?? (ws.voice || (ws.demo?.dictation && ws.can(FEATURES.voice)) ? undefined : ws.t("noVoice"));
   let button!: HTMLButtonElement;
   const toggle = () => { if (!off()) props.mic.toggle(); };
   const shown = useContext(ScreenActive);
@@ -417,13 +437,13 @@ export function MicButton(props: { mic: Dictation; disabled?: string; describedB
       if (!shown() || e.defaultPrevented || e.repeat || !(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || shortcutKey(e) !== "d") return;
       if (document.activeElement?.closest(".terminal")) return;
       const composer = document.activeElement?.closest(".composer");
-      const first = [...onScreen().querySelectorAll<HTMLButtonElement>('[aria-label="Voice input"]')].find(b => b.getAttribute("aria-disabled") !== "true" && b.getClientRects().length);
+      const first = [...onScreen().querySelectorAll<HTMLButtonElement>('[data-voice-input]')].find(b => b.getAttribute("aria-disabled") !== "true" && b.getClientRects().length);
       if ((composer ? composer === button.closest(".composer") : first === button) && !off()) { e.preventDefault(); toggle(); }
     };
     document.addEventListener("keydown", key); onCleanup(() => document.removeEventListener("keydown", key));
   });
   // Voice keeps its place beside Attach. Where dictation cannot run, it stays, unusable, with the reason.
-  return <button data-tooltip="" ref={button} type="button" class="ib" aria-label="Voice input" aria-pressed={!off() && props.mic.on() && props.mic.phase() === "recording"}
+  return <button data-tooltip="" ref={button} data-voice-input="" type="button" class="ib" aria-label={props.label ?? "Voice input"} aria-pressed={!off() && props.mic.on() && props.mic.phase() === "recording"}
     aria-disabled={off() ? "true" : undefined} data-why={off()} aria-describedby={off() ? props.describedBy : undefined} onClick={toggle}><I n="mic" /></button>;
 }
 
@@ -431,14 +451,17 @@ export function MicButton(props: { mic: Dictation; disabled?: string; describedB
  * The composer's one action button. Usually the paper plane that sends or saves a draft; where a run is controlled from the
  * composer and the field is empty, it is Start, Stop or Resume. It keeps one size and place whatever it is, named for what it does.
  */
-export function SendButton(props: { label: string; why?: string; needs?: WorkspaceCommand["type"]; onClick: () => void; describedBy?: string; icon?: string; shortcut?: string }) {
+export function SendButton(props: { label: string; why?: string; needs?: WorkspaceCommand["type"]; onClick: () => void; describedBy?: string; icon?: string; shortcut?: string; hint?: string; text?: boolean }) {
   const ws = useWs();
   const gated = () => props.needs ? ws.gate(props.needs) : undefined;
   const why = () => gated() || props.why;
-  return <button data-tooltip={props.shortcut ? `${props.label} · ${props.shortcut} to send` : ""} type="button" class="ib mc-send c-send" aria-label={props.label} aria-disabled={why() ? "true" : undefined} data-why={why()} aria-describedby={!gated() && why() ? props.describedBy : undefined} onClick={() => { if (!why()) props.onClick(); }}><I n={props.icon ?? "send"} class={props.icon === "loader" ? "spin" : undefined} /></button>;
+  return <button aria-description={props.hint} data-tooltip={props.hint ?? (props.shortcut ? `${props.label} · ${props.shortcut} to send` : "")} type="button" class="ib mc-send c-send" classList={{ "mc-send-text": props.text }} aria-label={props.label} aria-disabled={why() ? "true" : undefined} data-why={why()} aria-describedby={!gated() && why() ? props.describedBy : undefined} onClick={() => { if (!why()) props.onClick(); }}>
+    <Show when={props.text} fallback={<I n={props.icon ?? "send"} class={props.icon === "loader" ? "spin" : undefined} />}>{props.label}</Show>
+  </button>;
 }
 
 export type MessageComposerProps = {
+  questionTools?: boolean;
   /** The writing area's accessible name. */
   label: string;
   placeholder: string;
@@ -448,6 +471,7 @@ export type MessageComposerProps = {
   mic: Dictation;
   /** Who receives the draft, or what sending changes, said before anything is sent. */
   effect?: JSX.Element;
+  leading?: JSX.Element;
   /** Local, unsent text only. Discarding it leaves attachments and choices alone. */
   draft?: { shown: boolean; discard: () => void; warning?: string | null; label?: string };
   /** Why nothing can be written here now. The draft and its tools stay in place. */
@@ -461,10 +485,10 @@ export type MessageComposerProps = {
   /** Controls before the plane, such as Cancel. */
   extra?: JSX.Element;
   /** The plane. Left out only where a confirmation outside the composer does the sending. */
-  send?: { label: string; why?: string; needs?: WorkspaceCommand["type"]; go: () => void; insertAndSend?: (text: string) => void;
+  send?: { label: string; why?: string; needs?: WorkspaceCommand["type"]; go: () => void; insertAndSend?: (text: string) => void; text?: boolean;
     /** The button runs the task or planning instead of sending (Start, Stop, Resume): its icon, it works while the field is
      *  closed, and Enter never presses it. */
-    run?: { icon: string } };
+    run?: { icon: string; hint?: string } };
   /** The composer's group name, where tests and assistive technology find its action button. */
   group?: string;
   /** Enter sends, Shift+Enter breaks the line; or, on a long description, Ctrl/Cmd+Enter sends. */
@@ -503,6 +527,7 @@ export function MessageComposer(props: MessageComposerProps) {
   // Only an empty, closed writing area shows the reason as its placeholder. A retained draft must remain readable.
   const fieldId = props.inputId ?? createUniqueId();
   const offId = createUniqueId();
+  const answerTools = props.questionTools ? answerInputCopy(navigator.language) : undefined;
   const offWithDraft = () => !!off() && props.text.length > 0;
   const said = () => off() ? (offWithDraft() ? offId : fieldId) : undefined;
   const append = (spoken: string) => props.onText(props.text.trim() ? `${props.text.trimEnd()} ${spoken}` : spoken);
@@ -614,7 +639,12 @@ export function MessageComposer(props: MessageComposerProps) {
     submit();
   };
   const insertAndSend = () => props.send?.insertAndSend && !off() ? (spoken: string) => props.send!.insertAndSend!(props.text.trim() ? `${props.text.trimEnd()} ${spoken}` : spoken) : undefined;
+  const sendControl = () => <Show when={props.send}>{s =>
+    <SendButton label={s().label} why={sendWhy()} needs={s().needs} onClick={submit} describedBy={s().run ? undefined : said()} icon={s().run?.icon} hint={s().run?.hint} text={s().text}
+      shortcut={s().run ? undefined : props.sendKey === "mod-enter" ? "Ctrl/Cmd+Enter" : "Enter"} />
+  }</Show>;
   return <div class={`composer mc${props.class ? ` ${props.class}` : ""}`} style={props.style} role={props.group ? "group" : undefined} aria-label={props.group} {...attachmentEvents(props.files, () => !off() && !props.attachOff, retainPaste)}>
+    {props.leading}
     <Show when={props.effect}><div class="mc-effect">{props.effect}</div></Show>
     <Show when={props.draft?.warning}>{warning => <div class="mc-effect st-warn" role="status">{warning()}</div>}</Show>
     <AttachmentStatus a={props.files} />
@@ -647,7 +677,11 @@ export function MessageComposer(props: MessageComposerProps) {
     </div>
     <SuggestList s={suggest} field={() => field} />
     <CBar>
-      <div class="mc-tools"><AttachButton a={props.files} disabled={off() ?? props.attachOff} describedBy={said()} /><MicButton mic={props.mic} disabled={off() ?? props.voiceOff} describedBy={said()} /></div>
+      <Show when={props.send?.text}>{sendControl()}</Show>
+      <div class="mc-tools">
+        <AttachButton a={props.files} icon={props.questionTools || props.group === "Task composer" ? "plus" : undefined} label={answerTools?.attach} disabled={off() ?? props.attachOff} describedBy={said()} />
+        <MicButton mic={props.mic} label={answerTools?.voice} disabled={off() ?? props.voiceOff} describedBy={said()} />
+      </div>
       {props.route}
       <div class="c-end">
         {props.delivery}
@@ -656,7 +690,7 @@ export function MessageComposer(props: MessageComposerProps) {
           <button class="ib" type="button" aria-label={props.draft?.label ?? workspaceCopy("discardTextDraft")} data-tooltip={props.draft?.label ?? workspaceCopy("discardTextDraft")}
             onClick={() => { props.draft?.discard(); if (!off()) field?.focus(); }}><I n="trash" /></button>
         </Show>
-        <Show when={props.send}>{s => <SendButton label={s().label} why={sendWhy()} needs={s().needs} onClick={submit} describedBy={s().run ? undefined : said()} icon={s().run?.icon} shortcut={s().run ? undefined : props.sendKey === "mod-enter" ? "Ctrl/Cmd+Enter" : "Enter"} />}</Show>
+        <Show when={!props.send?.text}>{sendControl()}</Show>
       </div>
     </CBar>
   </div>;
@@ -669,26 +703,53 @@ export function MessageComposer(props: MessageComposerProps) {
 function QueueRow(props: { message: Accessor<Message>; ids: Accessor<string[]>; mode: Accessor<ComposerMode>; onEdit: (message: Message) => void }) {
   const ws = useWs();
   const id = () => props.message().id;
+  const menuId = createUniqueId();
+  const menuLabel = () => `Actions for queued message ${props.ids().indexOf(id()) + 1}`;
+  let trigger!: HTMLButtonElement;
+  const finish = (command: Extract<WorkspaceCommand, { type: "remove_queued" | "send_queued" }>, editing?: Message) => {
+    const owner = trigger.closest(".task-panel");
+    const queue = trigger.closest(".queue")!;
+    const buttons = [...queue.querySelectorAll<HTMLButtonElement>(".qrow-end > [aria-haspopup=menu]")];
+    const index = buttons.indexOf(trigger);
+    const neighbour = buttons[index + 1] ?? buttons[index - 1];
+    const field = trigger.closest(".composer")?.querySelector("textarea");
+    void ws.run(command).then(receipt => queueMicrotask(() => {
+      if (receipt.ok && editing) { props.onEdit(editing); return; }
+      const current = document.activeElement;
+      if (!owner?.isConnected || owner.closest("[hidden], [data-parked]")) return;
+      if (current !== document.body && current !== trigger && current !== owner.closest("main")) return;
+      const next = receipt.ok ? neighbour : trigger;
+      (next?.isConnected ? next : field)?.focus({ preventScroll: true });
+    }));
+  };
   const canSend = () => props.mode() === "stopping" ? "Available once every worker is confirmed as stopped" : undefined;
-  const edit = () => { const message = props.message(); ws.ok({ type: "remove_queued", messageId: id() }, () => { props.onEdit(message); }); };
+  const edit = () => finish({ type: "remove_queued", messageId: id() }, props.message());
   const move = (by: number) => {
     const ids = props.ids(), at = ids.indexOf(id()), to = at + by;
     if (to < 0 || to >= ids.length) return;
     ws.run({ type: "move_queued", messageId: id(), before: by < 0 ? ids[to] : ids[to + 1] ?? null });
     queueMicrotask(() => onScreen().querySelector<HTMLElement>(`[data-q="${id()}"] .grip`)?.focus());
   };
-  return <div class="qrow" data-q={id()} draggable={true}
+  return <div class="qrow" data-q={id()} draggable={props.ids().length > 1}
     onDragStart={e => { e.dataTransfer?.setData("text/plain", id()); setDragPreview(e); }} onDragOver={e => e.preventDefault()}
-    onDrop={e => { e.preventDefault(); const from = e.dataTransfer?.getData("text/plain"); if (from && from !== id()) ws.run({ type: "move_queued", messageId: from, before: id() }); }}>
-    <button data-tooltip="Drag to reorder" type="button" class="ib grip" aria-label={`Reorder: ${props.message().text}`}
-      onKeyDown={e => { const by = e.key === "ArrowUp" ? -1 : e.key === "ArrowDown" ? 1 : 0; if (by) { e.preventDefault(); move(by); } }}><I n="grip" /></button>
+    onDrop={e => {
+      const from = e.dataTransfer?.getData?.("text/plain");
+      if (!from || !props.ids().includes(from)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (from !== id()) ws.run({ type: "move_queued", messageId: from, before: id() });
+    }}>
+    <Show when={props.ids().length > 1} fallback={<span class="qrow-label">Queued</span>}><button data-tooltip="Drag to reorder" type="button" class="ib grip" aria-label={`Reorder: ${props.message().text}`}
+      onKeyDown={e => { const by = e.key === "ArrowUp" ? -1 : e.key === "ArrowDown" ? 1 : 0; if (by) { e.preventDefault(); move(by); } }}><I n="grip" /></button></Show>
     <Whole class="qrow-t" text={props.message().text} />
-    {/* One row size: Edit, Send now and remove share the composer's control height, so no control looks smaller than its neighbour. */}
     <span class="qrow-end">
-      <Action kind="line" {...ws.needs("remove_queued")} onClick={edit}>Edit</Action>
-      <Action kind="line" why={canSend()} {...ws.needs("send_queued")} onClick={() => ws.run({ type: "send_queued", messageId: id(), resume: true, now: ws.store.clock() })}><I n="send" />Send now</Action>
-      <Action kind="icon" aria-label={`Remove from queue: ${props.message().text}`} {...ws.needs("remove_queued")} onClick={() => ws.run({ type: "remove_queued", messageId: id() })}><I n="x" /></Action>
+      <button ref={trigger} class="ib" type="button" aria-label={menuLabel()} aria-haspopup="menu" popovertarget={menuId} data-tooltip="Message actions"><I n="more" /></button>
     </span>
+    <Pop id={menuId} class="pop" align="right" role="menu" label={menuLabel()} onKeyDown={navigateMenu}>
+      <MenuItem autofocus label="Edit" needs="remove_queued" onSelect={edit} />
+      <MenuItem label="Send now" needs="send_queued" disabled={canSend()} onSelect={() => finish({ type: "send_queued", messageId: id(), resume: true, now: ws.store.clock() })} />
+      <MenuItem label="Remove" needs="remove_queued" onSelect={() => finish({ type: "remove_queued", messageId: id() })} />
+    </Pop>
   </div>;
 }
 
@@ -1014,7 +1075,7 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
     : reworkPending() || reworking() ? null
     : mode() === "draft" ? { label: "Start", icon: "play", needs: "start_task", go: () => void startWithGuidance(), effect: text().trim() || files.files().length ? "Start runs this task, then sends your guidance." : "Start runs this task." }
     : mode() === "stopping" && empty() ? { label: "Stopping", icon: "loader", why: STOPPING, go: () => undefined, effect: "Stopping the task. Send a follow-up to continue after the stop." }
-    : running() && empty() ? { label: stopLabel(resumable()), icon: "stop", needs: "stop_task", go: () => ws.stopTask(id()),
+    : !props.folded && empty() && !stopTaskBlocked(m().view) ? { label: stopLabel(resumable()), icon: "stop", needs: "stop_task", go: () => ws.stopTask(id()),
       effect: resumable() ? "Stop pauses the task and keeps everything; Resume continues it. Write a message to send it instead." : "End run stops this task. Write a message to send it instead." }
     : (mode() === "paused" || automaticPause()) && empty() ? resumeState(m().view)?.action === "continue_task"
       ? { label: "Resume", icon: "play", needs: "continue_task", go: () => void ws.run({ type: "continue_task", taskId: id(), now: now() }), effect: "Resume continues the task. Write a message to send it and resume." }
@@ -1042,7 +1103,7 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
   const effect = () => reviewResult() ? ws.t("resultQuestionEffect") : planning() ? planningEffect() : reworking() ? "Sending reopens this task for rework" : control()?.effect ?? (mode() === "review" ? "Sending requests changes and reopens this task. Acceptance of this result is cleared."
     : mode() === "paused" ? "Sending resumes the task."
     : props.folded ? "To the coordinator, not an answer to the question." : undefined);
-  const placeholder = () => reviewResult() ? questionLabel() : mode() === "stopping" ? "Send instructions to continue after the stop" : SUGGEST_HINT;
+  const placeholder = () => reviewResult() ? questionLabel() : mode() === "stopping" ? "Send instructions to continue after the stop" : planning() ? "Message the planner, tag @files, or use /commands and /skills" : delivery() === "queue" && mode() === "live" ? "Message the coordinator — it will be queued" : SUGGEST_HINT;
   // `/` runs what this screen already offers: the title band's Stop or Resume, the delivery choice, the task's areas and New task.
   const commands = (): SlashCommand[] => {
     if (!props.model()) return [];
@@ -1099,10 +1160,9 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
     if (reason) files.refuse(reason);
   };
   createEffect(() => { if (planning() ? readOnly() : mode() !== "live" && mode() !== "paused") mic.stop(); });
-  return <>
-    <Show when={showQueue()}>
+  const queue = () => <Show when={showQueue()}>
       <div class="queue" role="group" aria-label="Queued messages, not sent">
-        <div class="queue-h"><I n="queue" s={14} class="faint" />Queued {queueIds().length + queueSending().length}, not sent yet<span class="warn">Saved on this machine · not sent</span></div>
+        <Show when={queueSending().length || queueIds().length > 1}><div class="queue-h"><I n="queue" s={14} class="faint" />Queued {queueIds().length + queueSending().length}</div></Show>
         <For each={queueIds()}>{qid => <QueueRow message={() => m().queue.find(q => q.id === qid)!} ids={queueIds} mode={() => m().mode} onEdit={message => { write(text().trim() ? `${text().trimEnd()}\n${message.text}` : message.text); files.add(message.attachments ?? []); queueMicrotask(() => input?.focus()); }} />}</For>
         {/* A message being queued stands at the end of the queue from the press until the machine's row takes its place. */}
         <For each={queueSending().map(e => e.key)}>{key => <Show when={queueSending().find(e => e.key === key)}>{e => <div class="qrow" data-sent={e().state}>
@@ -1117,26 +1177,29 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
           </span>
         </div>}</Show>}</For>
       </div>
-    </Show>
-    {props.team}
-    <Show when={!folded()} fallback={<div class="mc-fold"><button type="button" class="btn btn-line" onClick={() => { setOpened(true); queueMicrotask(() => input?.focus()); }}><I n="message" />Send a separate message</button></div>}>
+    </Show>;
+  return <>
+    <Show when={!planning()}>{props.team}</Show>
+    <Show when={folded()}>{queue()}</Show>
+    <Show when={planning()}>{props.team}</Show>
+    <Show when={!folded()} fallback={<div class="mc-fold"><button type="button" class="btn btn-line" onClick={() => { setOpened(true); queueMicrotask(() => input?.focus()); }}>Send a separate message to the {planning() ? "planner" : "coordinator"}</button></div>}>
       <Show when={!planning() && mode() === "draft"}><RequestStatus text={ws.store.pendingTask("start_task", id()) ? REQUESTING.start_task : undefined} /></Show>
       <Show when={reworkError()}><div class="mc-effect st-bad" role="alert">{reworkError()}</div></Show>
       <Show when={reviewResult() && props.discussion?.error()}><div class="mc-effect st-bad" role="alert">{props.discussion?.error()} <button type="button" class="lnk" onClick={() => props.discussion?.retry()}>{ws.t("resultQuestionsRefresh")}</button></div></Show>
-      <MessageComposer group="Task composer" label={planning() ? "Message the planner" : reviewResult() ? questionLabel() : "Message"}
+      <MessageComposer group="Task composer" leading={queue()} label={planning() ? "Message the planner" : reviewResult() ? questionLabel() : "Message"}
         pasteTarget={planning() || reviewResult() ? undefined : pasteTargetForTask(props.model()?.view)}
         extra={<><Show when={reviewResult() && props.onExitResultQuestion}><button type="button" class="btn btn-line btn-sm" onClick={exceedsTextLimit(text(), PASTE_ATTACH_CHARS) ? moveResultQuestion : props.onExitResultQuestion}>{exceedsTextLimit(text(), PASTE_ATTACH_CHARS) ? "Move text to task message" : ws.t("sendTaskMessage") + "…"}</button></Show><Show when={changesAvailable() && unsent()}><button type="button" class="btn btn-line btn-sm" {...ws.needs("request_changes")} disabled={files.busy() || props.discussion?.pending()} onClick={changeRequest}>{ws.t("resultRequestChanges")}…</button></Show></>} inputId={planning() ? "ws-plan-input" : undefined} placeholder={placeholder()} text={text()} onText={write} files={files} mic={mic}
         suggest={reviewResult() ? undefined : { projectId: planning()?.projectId ?? m().view.project.id, taskId: props.model()?.view.id, commands: props.model() ? commands : undefined, skills: true }}
-        effect={effect()} off={readOnly()} attachOff={mode() === "stopping" ? STOPPING : undefined} voiceOff={mode() === "stopping" ? STOPPING : undefined}
+        effect={control()?.icon === "stop" ? undefined : effect()} off={readOnly()} attachOff={mode() === "stopping" ? STOPPING : undefined} voiceOff={mode() === "stopping" ? STOPPING : undefined}
         draft={{ shown: local.hasDraft(), warning: local.warning() ? ws.t("textDraftStorageUnavailable") : undefined, discard: () => local.set("") }}
         inputRef={el => { input = el; }}
-        route={<Show when={planning()} fallback={<Show when={!reviewResult()}><RouteBar id="task" up needs="set_task_settings" settings={taskSettings(m())} hint={nextTurn() && mode() === "live" ? "Applies from the next turn" : undefined} disabled={readOnly() || mode() === "stopping" ? "Unavailable for this task now" : undefined}
+        route={<Show when={planning()} fallback={<Show when={!reviewResult()}><RouteBar id="task" up combined needs="set_task_settings" settings={taskSettings(m())} hint={nextTurn() && mode() === "live" ? "Applies from the next turn" : undefined} disabled={readOnly() || mode() === "stopping" ? "Unavailable for this task now" : undefined}
           onChange={settings => { setNextTurn(true); void ws.run({ type: "set_task_settings", taskId: id(), settings: { ...taskSettings(m()), ...settings } }); }} /></Show>}>{s =>
           // The planner's model is the sprint's, changed for the planning task and every later planning pass at once.
-          <RouteBar id="task" up needs="set_sprint_settings" settings={props.model() ? taskSettings(m()) : { ...machineDefaults(ws.machine()).settings, ...s().settings }} disabled={(props.model() && readOnly()) || mode() === "stopping" ? "Unavailable for planning now" : undefined}
+          <RouteBar id="task" up combined needs="set_sprint_settings" settings={props.model() ? taskSettings(m()) : { ...machineDefaults(ws.machine()).settings, ...s().settings }} disabled={(props.model() && readOnly()) || mode() === "stopping" ? "Unavailable for planning now" : undefined}
             onChange={settings => ws.run({ type: "set_sprint_settings", sprintId: s().id, settings })} />}</Show>}
         delivery={<Show when={mode() === "live" && !planning()}><Delivery value={delivery()} onChange={setDelivery} off={ws.gate("send_message")} /></Show>}
-        send={control() ? { label: control()!.label, needs: control()!.needs, why: control()!.why, go: control()!.go, run: { icon: control()!.icon } }
+        send={control() ? { label: control()!.label, needs: control()!.needs, why: control()!.why, go: control()!.go, run: { icon: control()!.icon, hint: control()!.effect } }
           : { label: plane().label, needs: plane().needs, why: sendWhy(), go: () => send(text()), insertAndSend: planning() || mode() === "live" || mode() === "review" || mode() === "paused" ? send : undefined }} />
     </Show>
   </>;

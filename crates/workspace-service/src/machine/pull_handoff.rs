@@ -17,7 +17,9 @@ fn key(project: &str, root: &Path) -> String {
 }
 
 fn path(state: &Path, project: &str, root: &Path) -> PathBuf {
-    state.join("pull-resolutions").join(format!("{}.json", key(project, root)))
+    state
+        .join("pull-resolutions")
+        .join(format!("{}.json", key(project, root)))
 }
 
 /// Code shares the checkout claim, not the repository lock held by Fetch or Push.

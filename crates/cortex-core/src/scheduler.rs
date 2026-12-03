@@ -291,6 +291,14 @@ pub fn claim_ready_batch_tx(
     policy: &dyn SchedulingPolicy,
 ) -> CoreResult<ClaimBatch> {
     ownership::check_tx(db, task, owner)?;
+    policy::peer_yield::reconcile_tx(db, task)?;
+    policy::peer_task_wait::reconcile_tx(db, task)?;
+    if policy::peer_task_wait::held(db, task)? {
+        return Ok(ClaimBatch::default());
+    }
+    if policy::peer_yield::held(db, task)? {
+        return Ok(ClaimBatch::default());
+    }
     let stopped: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM task_stopped WHERE task_id=?)",
         [task],
@@ -330,13 +338,17 @@ pub fn claim_ready_batch_tx(
             break;
         }
         if !policy.may_claim(db, task, &node)?
-            || crate::workspace::worktrees::assignments::pending_dependencies(db, task, revision, &node)? {
+            || crate::workspace::worktrees::assignments::pending_dependencies(
+                db, task, revision, &node,
+            )?
+        {
             continue;
         }
         let native = self::policy::NativePolicy::default();
         let isolated = if native.may_claim(db, task, &node)? {
             false
-        } else if stage == "execution" && policy.supports_assignment_worktrees()
+        } else if stage == "execution"
+            && policy.supports_assignment_worktrees()
             && native.may_claim_with_checkout(db, task, &node, true)?
             && crate::workspace::worktrees::assignments::beneficial(db, task, revision, &node)?
         {
@@ -357,9 +369,14 @@ pub fn claim_ready_batch_tx(
             json!({"node":node,"assignment_ref":assignment,"revision":revision}),
         )?;
         if isolated {
-            event_tx(db, task, "ASSIGNMENT_WORKTREE_SELECTED",
-                json!({"node":node,"assignment_ref":assignment,"revision":revision}))?;
+            event_tx(
+                db,
+                task,
+                "ASSIGNMENT_WORKTREE_SELECTED",
+                json!({"node":node,"assignment_ref":assignment,"revision":revision}),
+            )?;
         }
+        self::policy::peer_yield::claimed_tx(db, task, &node, &assignment)?;
         claimed.push(assignment);
         slots -= 1;
     }
@@ -404,17 +421,27 @@ pub fn replace_provider_refused_claim_tx(
     let Some((node, revision)) = row else {
         return refuse("native_provider_retry_claim_changed");
     };
-    let replacement = crate::digest(
-        format!("{task}|{assignment}|{channel}|provider_retry").as_bytes(),
-    );
-    db.execute("UPDATE runtime_nodes SET assignment_ref=? WHERE task_id=? AND assignment_ref=?",
-        (&replacement, task, assignment))?;
-    event_tx(db, task, "NATIVE_PROVIDER_RETRY_CLAIMED", json!({
-        "previous_assignment":assignment,"assignment_ref":replacement,"channel_id":channel,
-        "node":node,"revision":revision
-    }))?;
-    event_tx(db, task, "ASSIGNMENT_CREATED",
-        json!({"node":node,"assignment_ref":replacement,"revision":revision}))?;
+    let replacement =
+        crate::digest(format!("{task}|{assignment}|{channel}|provider_retry").as_bytes());
+    db.execute(
+        "UPDATE runtime_nodes SET assignment_ref=? WHERE task_id=? AND assignment_ref=?",
+        (&replacement, task, assignment),
+    )?;
+    event_tx(
+        db,
+        task,
+        "NATIVE_PROVIDER_RETRY_CLAIMED",
+        json!({
+            "previous_assignment":assignment,"assignment_ref":replacement,"channel_id":channel,
+            "node":node,"revision":revision
+        }),
+    )?;
+    event_tx(
+        db,
+        task,
+        "ASSIGNMENT_CREATED",
+        json!({"node":node,"assignment_ref":replacement,"revision":revision}),
+    )?;
     // The route was already authorized and is not selected again on this retry.
     let route: Option<String> = db.query_row(
         "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='NATIVE_ROUTE_SELECTED'
@@ -555,7 +582,10 @@ mod tests {
             status: "pending".into(),
             dependencies: vec!["_review_1".into()],
         });
-        assert_eq!(dependency_ready(&nodes, "execution").unwrap(), ["_fix_1_step0"]);
+        assert_eq!(
+            dependency_ready(&nodes, "execution").unwrap(),
+            ["_fix_1_step0"]
+        );
 
         nodes.insert(
             0,

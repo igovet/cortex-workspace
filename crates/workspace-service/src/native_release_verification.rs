@@ -4,7 +4,10 @@
 //! a level the owner or an earlier call already set is never changed by a model.
 use cortex_core::{
     channels::{self, Credential},
-    lifecycle::{self, release_qualification::{self, Channel, Policy, Profile}},
+    lifecycle::{
+        self,
+        release_qualification::{self, Channel, Policy, Profile},
+    },
     store::executor::StoreExecutor,
     CoreError, CoreResult, TaskState,
 };
@@ -33,8 +36,9 @@ pub(super) async fn execute(
             if i.role != "coordinator" || i.stage.is_some() {
                 return Err(CoreError::Refused("tool_refused"));
             }
-            let tools = cortex_engine::schema::catalogue(&i.role, i.profile.as_deref(), i.stage.as_deref())
-                .map_err(|_| CoreError::Refused("tool_refused"))?;
+            let tools =
+                cortex_engine::schema::catalogue(&i.role, i.profile.as_deref(), i.stage.as_deref())
+                    .map_err(|_| CoreError::Refused("tool_refused"))?;
             let tool = tools
                 .iter()
                 .find(|t| t["name"] == TOOL)
@@ -46,11 +50,17 @@ pub(super) async fn execute(
             {
                 return Err(CoreError::Refused("release_qualification_not_expected"));
             }
-            if arguments["reason"].as_str().is_none_or(|reason| reason.trim().is_empty()) {
+            if arguments["reason"]
+                .as_str()
+                .is_none_or(|reason| reason.trim().is_empty())
+            {
                 return Err(CoreError::Refused("invalid_arguments"));
             }
             let selected = channel(&arguments)?;
-            let policy = Policy { profile: Profile::CortexDesktopDebV1, channel: selected };
+            let policy = Policy {
+                profile: Profile::CortexDesktopDebV1,
+                channel: selected,
+            };
             release_qualification::bind_tx(db, &i.task, policy)?;
             Ok(json!({
                 "ok": true,

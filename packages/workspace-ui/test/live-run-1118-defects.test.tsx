@@ -137,7 +137,7 @@ describe("a runtime stop question rendered in its task", () => {
     for (let i = 0; i < 8; i++) await flush();
     p.emit(projection("1", state));
     for (let i = 0; i < 8; i++) await flush();
-    expect([...document.querySelectorAll(".ws-dc-targets .btn")].map(b => b.textContent)).toEqual(["Open review findings", "Open task “Other”"]);
+    expect([...document.querySelectorAll(".ws-dc-targets a")].map(b => b.textContent)).toEqual(["Open review findings", "Open task “Other”"]);
     const group = document.querySelector(".dc-opts")!;
     expect(group.classList.contains("dc-opts-rows")).toBe(true);
     const options = [...group.querySelectorAll(".opt")];
@@ -146,7 +146,7 @@ describe("a runtime stop question rendered in its task", () => {
       // The label and its consequence are two blocks of one option, in that order.
       expect([...o.children].map(c => c.className)).toEqual(["n", "t", "sub"]);
     }
-    expect(options[0].querySelector(".t .ws-dc-rec")?.textContent).toBe("Recommended");
+    expect(options[0].querySelector(".t .ws-dc-rec")?.textContent).toBe("suggested");
   });
 });
 

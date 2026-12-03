@@ -1,13 +1,19 @@
-import type { TimelineEntry } from "@cortex/workspace-domain";
+import type { TimelineEntry, WorkerRoute } from "@cortex/workspace-domain";
 import { displayStep, STEP_PREFIX, isHiddenStep, isPlumbingStep, isToolName, tookText, toolLabel, viewOfText, workedText } from "../tool-names";
 
 /** What the runtime's display feed holds for one task, in order. */
-export type FeedRow = { historyId: string; sequence?: string; revision: string; kind: string; text?: string | null; toolStatus?: string | null; recordedAt?: string | null; availability?: string };
-export type Dated = { at: string; entry: TimelineEntry; sequence?: string; orderId: string };
+export type FeedRow = { historyId: string; sequence?: string; revision: string; kind: string; text?: string | null; toolStatus?: string | null; recordedAt?: string | null; availability?: string; workerDispatch?: { workerId: string; attemptId: string; route?: WorkerRoute }; verificationStart?: string; replyTurn?: unknown; replyClosed?: unknown; questionContextSequence?: string };
+export type Dated = { at: string; entry: TimelineEntry; sequence?: string; orderId: string; questionContextSequence?: string; contextOriginalSequence?: string };
 export const ordinal = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 /** Wire decimals are canonical and may exceed Number.MAX_SAFE_INTEGER. */
 export const sequenceOrder = (a: string, b: string) => a.length - b.length || ordinal(a, b);
 const position = (row: FeedRow) => ({ at: row.recordedAt ?? "", sequence: row.sequence, orderId: row.historyId });
+const recordedInstant = (value: string | null | undefined) => {
+  // The host records RFC 3339. A legacy placeholder or an unzoned value does not name an instant.
+  if (!value || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(value)) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+};
 
 export function shownFold(fold: Extract<TimelineEntry, { kind: "fold" }>, showAllTools: boolean) {
   return (showAllTools && fold.all) || fold;
@@ -17,6 +23,8 @@ const STATUS = /\s·\s(pending|in_progress|completed|failed|cancelled)$/;
 /** `call:coordinator:es_1:tc_2` or `verification:1:212:0`: a machine's name for a step, which means nothing to a person. */
 const isIdentifier = (text: string) => /^[A-Za-z_]+:\S+$/.test(text);
 const NOISE = "Display update:";
+const REPLY_CLOSED = "Display update: Reply closed";
+const replyTurnOf = (row: FeedRow) => typeof row.replyTurn === "string" && /^[\da-f]{24}$/.test(row.replyTurn) ? row.replyTurn : undefined;
 /** The runtime's divider row for a completed context compaction (`COMPACTION_DIVIDER` in the core history projection). */
 const COMPACTED = "Context compacted";
 const WAITING_FOR_ANSWER = "[Ended turn: waiting for the owner's answer]";
@@ -85,8 +93,11 @@ export const REPLY_IN_EARLIER_HISTORY = "A reply starts in earlier history. Scro
 
 export function conversationOf(rows: FeedRow[], known: { description: string; answers: string[]; partial?: boolean; hasQuestion?: boolean; breaks?: readonly string[]; noteCutReply?: boolean }): Dated[] {
   // Split ACP updates have one call id. Merge fields without losing the initial input.
-  const calls = new Map<string, FeedRow>(), ordered: FeedRow[] = [];
+  const calls = new Map<string, FeedRow>(), ordered: FeedRow[] = [], closedTurns = new Set<string>();
   for (const row of rows) {
+    const replyTurn = replyTurnOf(row);
+    if (replyTurn && ((row.kind === "system" && row.text === REPLY_CLOSED)
+      || (row.kind === "assistant" && row.replyClosed === true))) closedTurns.add(replyTurn);
     const failedServer = row.kind === "assistant" && LEGACY_MCP_FAILURE.exec(row.text ?? "")?.[1];
     if (failedServer) {
       ordered.push({ ...row, kind: "tool", toolStatus: "failed", text: `MCP server "${failedServer}" was unavailable in this session.` });
@@ -105,7 +116,7 @@ export function conversationOf(rows: FeedRow[], known: { description: string; an
     } else ordered.push(row);
   }
   const out: Dated[] = [], answers = [...known.answers];
-  let text: { row: FeedRow; parts: string[] } | null = null, steps: Steps | null = null;
+  let text: { row: FeedRow; parts: string[]; replyTurn?: string } | null = null, steps: Steps | null = null;
   // With only the latest part of the conversation read (`partial`), its first message or turn of steps may have begun among
   // the rows not read: its text would read cut at its start and its fold would count only part of that work. It is left out
   // until the rows before it are read. An owner's message or an unreadable row ends that first part.
@@ -119,7 +130,11 @@ export function conversationOf(rows: FeedRow[], known: { description: string; an
       // The decision card already owns the question and its answer.
       const waiting = known.hasQuestion && text.row.kind === "assistant" && body === WAITING_FOR_ANSWER;
       if (echoed(body)) out.push({ ...position(text.row), entry: { id, kind: "line", icon: "archive", text: CAPSULE_ECHO, at: null, rule: false } });
-      else if (body && !waiting) out.push({ ...position(text.row), entry: { id, kind: "cortex", text: body } });
+      else if (body && !waiting) {
+        const at = recordedInstant(text.row.recordedAt);
+        const streaming = text.replyTurn !== undefined && !closedTurns.has(text.replyTurn);
+        out.push({ ...position(text.row), questionContextSequence: text.row.questionContextSequence, entry: { id, kind: "cortex", text: body, ...(at === undefined ? {} : { at }), ...(streaming ? { streaming: true } : {}) } });
+      }
     }
     text = null;
   };
@@ -137,6 +152,18 @@ export function conversationOf(rows: FeedRow[], known: { description: string; an
       // The task's own description heads the page, and an answer reads with its question.
       if (answered >= 0) answers.splice(answered, 1);
       else if (said && said !== known.description.trim()) out.push({ ...position(row), entry: { id: `history:${row.historyId}:${row.revision}`, kind: "said", text: said } });
+    } else if (row.kind === "system" && row.workerDispatch) {
+      const { workerId, attemptId, route } = row.workerDispatch;
+      endText(); endSteps(); leading = false;
+      const at = recordedInstant(row.recordedAt);
+      out.push({ ...position(row), entry: { id: `worker-attempt:${attemptId}`, kind: "worker_attempt", workerId, attemptId,
+        ...(at === undefined ? {} : { at }), ...(route === undefined ? {} : { route }) } });
+    } else if (row.kind === "system" && row.verificationStart) {
+      const runId = row.verificationStart;
+      endText(); endSteps(); leading = false;
+      const at = recordedInstant(row.recordedAt);
+      out.push({ ...position(row), entry: { id: `runtime-verification:${runId}`, kind: "runtime_verification", runId,
+        ...(at === undefined ? {} : { at }) } });
     } else if (row.kind === "system" && body === COMPACTED) {
       endText(); endSteps(); leading = false;
       out.push({ ...position(row), entry: { id: `history:${row.historyId}:${row.revision}`, kind: "divider", text: COMPACTED } });
@@ -156,9 +183,11 @@ export function conversationOf(rows: FeedRow[], known: { description: string; an
         else if (!isIdentifier(title) && row.toolStatus !== "completed") reading.names.push(stepName(title));
       }
     } else if (row.text != null) {
+      const replyTurn = row.kind === "assistant" ? replyTurnOf(row) : undefined;
+      if (text && (text.replyTurn !== replyTurn || text.row.questionContextSequence !== row.questionContextSequence)) endText();
       if (!body.trim() && !text) continue;
       endSteps();
-      (text ??= { row, parts: [] }).parts.push(body);
+      (text ??= { row, parts: [], replyTurn }).parts.push(body);
     } else {
       endText(); endSteps(); leading = false;
       out.push({ ...position(row), entry: { id: `history:${row.historyId}:${row.revision}`, kind: "line", icon: "help", text: "Part of this conversation could not be read", at: null, rule: false } });

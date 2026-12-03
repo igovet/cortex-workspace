@@ -5,12 +5,11 @@ pub mod config_read_dispatch;
 pub mod config_read_model;
 pub mod config_refresh;
 mod core_host;
-mod native_store_policy;
 #[doc(hidden)]
 pub mod dev_extraction;
 mod directories;
-mod github_release_evidence;
 mod directory_search;
+mod github_release_evidence;
 #[cfg(test)]
 #[path = "../tests/support/hermetic.rs"]
 mod hermetic;
@@ -19,8 +18,9 @@ pub mod incoming_history;
 pub mod incoming_prompt;
 pub mod launch;
 mod local;
-mod sidebar;
 mod machine;
+mod native_store_policy;
+mod sidebar;
 pub use machine::{settings_api, update_user_defaults};
 /// Trusted same-binary maintenance worker, not a socket or model operation.
 #[doc(hidden)]
@@ -34,11 +34,11 @@ mod native_access;
 #[cfg(test)]
 mod native_account_fixture;
 mod native_activity;
-mod native_history_follow;
 #[doc(hidden)]
 pub mod native_askpass;
 mod native_attachments;
 mod native_batch;
+mod native_cargo;
 mod native_change_set;
 #[doc(hidden)]
 pub mod native_codex_runtime;
@@ -49,19 +49,23 @@ mod native_command_scope;
 #[doc(hidden)]
 pub mod native_command_supervisor;
 mod native_commands;
-mod owner_command_output;
 mod native_context_tools;
 mod native_controls;
 mod native_documents;
 mod native_driver;
 mod native_effects;
-mod native_cargo;
-mod native_shared_verification;
 mod native_engine_policy;
+mod native_history_follow;
 mod native_instructions;
 pub mod native_mcp;
+mod native_output_index;
+#[cfg(feature = "test-observations")]
+mod native_outside_test_gate;
 mod native_owner_controls;
 mod native_owner_decisions;
+mod native_shared_verification;
+mod owner_command_output;
+mod owner_edit_diff;
 // Owner actions: access a task lacks (a login, a token, sudo), resolved by the owner.
 mod native_mcp_signin;
 mod native_owner_actions;
@@ -70,42 +74,42 @@ mod native_pipeline;
 pub mod native_preflight;
 mod native_project;
 mod native_project_ops;
+mod native_publication_language;
 mod native_recovery;
 mod native_related;
 mod native_release_verification;
+mod native_resources;
 mod native_results;
-mod native_publication_language;
 mod native_review_delivery;
 mod native_route_hold;
-mod native_resources;
 pub mod native_routes;
 pub mod native_runtime;
-mod release_failure_log;
-mod release_verification;
 mod native_sandbox;
 pub mod native_sessions;
-mod native_skills;
 mod native_skill_receipts;
+mod native_skills;
 mod native_sources;
 mod native_sprint_plan;
 mod native_sprint_revision;
 mod native_task_proposals;
-mod native_tool_errors;
 mod native_timing;
+mod native_tool_errors;
 mod native_turn_guard;
 mod native_work_set;
 mod notifier;
 mod project_guard;
-mod remote;
-pub mod remote_policy;
 mod project_release_owner;
 mod release_discovery;
-mod storage_retention;
+mod release_failure_log;
+mod release_verification;
+mod remote;
+pub mod remote_policy;
 mod session_bus;
 pub mod short_text_engine;
 pub mod side_chat_files;
-mod terminal;
+mod storage_retention;
 pub mod store_locations;
+mod terminal;
 pub mod tool_path;
 mod voice;
 pub use launch::LaunchSpec;
@@ -159,15 +163,28 @@ async fn accept_disconnect_wait_preserves_next_frame_and_half_close() {
     let (mut peer, socket) = UnixStream::pair().unwrap();
     let (reader, _writer) = socket.into_split();
     peer.write_all(b"x").await.unwrap();
-    assert!(timeout(Duration::from_millis(150), wait_for_accept_disconnect(&reader)).await.is_err());
+    assert!(timeout(
+        Duration::from_millis(150),
+        wait_for_accept_disconnect(&reader)
+    )
+    .await
+    .is_err());
     let mut saved = [0];
     reader.readable().await.unwrap();
     assert_eq!(reader.try_read(&mut saved).unwrap(), 1);
     assert_eq!(&saved, b"x");
     peer.shutdown().await.unwrap();
-    assert!(timeout(Duration::from_millis(150), wait_for_accept_disconnect(&reader)).await.is_err());
+    assert!(timeout(
+        Duration::from_millis(150),
+        wait_for_accept_disconnect(&reader)
+    )
+    .await
+    .is_err());
     drop(peer);
-    timeout(Duration::from_secs(1), wait_for_accept_disconnect(&reader)).await.unwrap().unwrap();
+    timeout(Duration::from_secs(1), wait_for_accept_disconnect(&reader))
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[derive(Clone)]
@@ -461,13 +478,17 @@ impl Service {
         let state = self.state.lock().await;
         let moving = self.moving_history.lock().unwrap();
         Value::Array(
-            state.projects.iter().map(|project| {
-                let mut view = json!(project);
-                if moving.contains(&project.project_id) {
-                    view["movingHistory"] = json!(true);
-                }
-                view
-            }).collect(),
+            state
+                .projects
+                .iter()
+                .map(|project| {
+                    let mut view = json!(project);
+                    if moving.contains(&project.project_id) {
+                        view["movingHistory"] = json!(true);
+                    }
+                    view
+                })
+                .collect(),
         )
     }
     fn engine_setup(&self) -> Value {
@@ -511,7 +532,9 @@ impl Service {
         }
         let failed = state.failures.get(id);
         if self.moving_history.lock().unwrap().contains(id) {
-            return Ok(json!({"ready":false,"state":"starting","recovery":"unknown","movingHistory":true}));
+            return Ok(
+                json!({"ready":false,"state":"starting","recovery":"unknown","movingHistory":true}),
+            );
         }
         let mut reply = if state.activating.contains(id) {
             json!({"ready":false,"state":"starting","recovery":"unknown","reason":failed.map(|f| &f.reason)})
@@ -846,7 +869,13 @@ impl Service {
                 let observe = self.relocation_observer(id.clone());
                 tokio::task::spawn_blocking(move || {
                     let key = native_runtime::key(&root)?.observe_relocation(observe);
-                    native_runtime::Runtime::open_workspace(&root, key, &id, routes, maintenance_state)
+                    native_runtime::Runtime::open_workspace(
+                        &root,
+                        key,
+                        &id,
+                        routes,
+                        maintenance_state,
+                    )
                 })
                 .await
                 .map_err(|_| failure("storage_unavailable"))
@@ -908,7 +937,8 @@ impl Service {
             } else {
                 moving.remove(&project);
             }
-            let _ = events.send(json!({"projectId":project,"type":"project_state","movingHistory":active}));
+            let _ = events
+                .send(json!({"projectId":project,"type":"project_state","movingHistory":active}));
         }
     }
     /// Starts what an earlier activation authorized and the service does not have running: after
@@ -1086,7 +1116,8 @@ impl Service {
         self.accepting()?;
         let project = params["projectId"]
             .as_str()
-            .ok_or_else(|| failure("invalid_project"))?.to_owned();
+            .ok_or_else(|| failure("invalid_project"))?
+            .to_owned();
         params["executionId"]
             .as_str()
             .ok_or_else(|| failure("invalid_execution"))?;
@@ -1098,8 +1129,11 @@ impl Service {
                     Some(Value::Array(items)) if items.is_empty() => None,
                     Some(items) => Some(
                         cortex_core::input::capture_from_wire(
-                            &self.resolved_attachments(json!({"attachments":items})).await?["attachments"],
-                        ).map_err(|e| failure(e.code()))?,
+                            &self
+                                .resolved_attachments(json!({"attachments":items}))
+                                .await?["attachments"],
+                        )
+                        .map_err(|e| failure(e.code()))?,
                     ),
                 };
                 let result = native.control_input(project.clone(), params, capture).await;
@@ -1107,7 +1141,10 @@ impl Service {
                 self.project_changed(&project);
                 return result;
             }
-            let merge = matches!(params["action"].as_str(), Some("inspect_merge" | "request_merge_checks"));
+            let merge = matches!(
+                params["action"].as_str(),
+                Some("inspect_merge" | "request_merge_checks")
+            );
             let result = native.control(project.clone(), params).await;
             if merge {
                 self.notifier.touch(&project);
@@ -1247,7 +1284,9 @@ impl Service {
                 _ => return Err(failure("invalid_request")),
             };
             if request.method == "native.history.follow" {
-                return self.serve_history_follow(reader, writer, request.id, request.params, first_request).await;
+                return self
+                    .serve_history_follow(reader, writer, request.id, request.params, first_request)
+                    .await;
             }
             first_request = false;
             // A paired phone's owner-moment subscription holds the rest of this connection.
@@ -1268,8 +1307,11 @@ impl Service {
             let stopping = request.method == "service.stop" && request.params == json!({});
             let workspace_start =
                 request.method == "workspace" && request.params["operation"] == "tasks.start";
-            let probe = workspace_protocol::mcp_marketplace::is_probe(&request.method, &request.params);
-            let probe_deadline = probe.then(|| tokio::time::Instant::now() + workspace_protocol::mcp_marketplace::SERVICE_BUDGET);
+            let probe =
+                workspace_protocol::mcp_marketplace::is_probe(&request.method, &request.params);
+            let probe_deadline = probe.then(|| {
+                tokio::time::Instant::now() + workspace_protocol::mcp_marketplace::SERVICE_BUDGET
+            });
             let result = match request.method.as_str() {
                 // The remote tunnel allowlists ordinary service.subscribe only.
                 "service.subscribe.code" if request.params == json!({}) => {
@@ -1283,7 +1325,12 @@ impl Service {
                     subscription = Some(self.subscribe());
                     Ok(json!({"subscribed":true}))
                 }
-                _ if probe || workspace_protocol::read::owner_accept_request(&request.method, &request.params) => {
+                _ if probe
+                    || workspace_protocol::read::owner_accept_request(
+                        &request.method,
+                        &request.params,
+                    ) =>
+                {
                     tokio::select! {
                         biased;
                         closed = wait_for_accept_disconnect(&reader) => {
@@ -1312,11 +1359,20 @@ impl Service {
                     } else {
                         let reason = error.to_string();
                         let message = match (workspace_start, reason.as_str()) {
+                            (true, "project_branch_changed") => Some(
+                                "The project folder is no longer on the saved working branch. Switch back or edit the draft to use the current branch.",
+                            ),
                             (true, "worktree_git_required") => Some(
                                 "A separate worktree needs a Git repository. Initialize Git or choose Project folder.",
                             ),
                             (true, "worktree_head_unborn") => Some(
                                 "A separate worktree needs a commit. Make the first commit or choose Project folder.",
+                            ),
+                            (true, "worktree_branch_unavailable") => Some(
+                                "The selected local branch changed or is unavailable. Refresh and retry, or edit the task’s working folder.",
+                            ),
+                            (true, "worktree_branch_occupied") => Some(
+                                "The selected branch is already checked out. Free that branch or edit the task’s working folder.",
                             ),
                             (true, "worktree_git_unavailable") => Some(
                                 "Git is not available. Install Git or choose Project folder.",
@@ -1335,8 +1391,8 @@ impl Service {
             let reply_deadline = probe_deadline
                 .unwrap_or_else(|| tokio::time::Instant::now() + self.config.request_timeout);
             tokio::time::timeout_at(reply_deadline, write_frame(&mut writer, &response))
-            .await
-            .map_err(|_| failure("client_write_timeout"))??;
+                .await
+                .map_err(|_| failure("client_write_timeout"))??;
             if stopping {
                 return Ok(());
             }
@@ -1346,11 +1402,21 @@ impl Service {
         self.accepting()?;
         match method {
             "service.status" if params == json!({}) => Ok(self.status().await),
-            "releaseQualification.status" | "releaseQualification.artifact" | "releaseQualification.log" => {
+            "releaseQualification.status"
+            | "releaseQualification.artifact"
+            | "releaseQualification.log" => {
                 let request: native_runtime::release_qualification::TaskRequest =
                     serde_json::from_value(params).map_err(|_| failure("invalid_params"))?;
-                let runtime = self.state.lock().await.native.get(&request.project_id).cloned();
-                let Some(runtime) = runtime else { return Err(self.inactive(&request.project_id).await) };
+                let runtime = self
+                    .state
+                    .lock()
+                    .await
+                    .native
+                    .get(&request.project_id)
+                    .cloned();
+                let Some(runtime) = runtime else {
+                    return Err(self.inactive(&request.project_id).await);
+                };
                 runtime.release_qualification_status(request, method).await
             }
             "releaseQualification.run" => {
@@ -1358,18 +1424,22 @@ impl Service {
                     serde_json::from_value(params).map_err(|_| failure("invalid_params"))?;
                 let project = request.project_id.clone();
                 let runtime = self.state.lock().await.native.get(&project).cloned();
-                let Some(runtime) = runtime else { return Err(self.inactive(&project).await) };
+                let Some(runtime) = runtime else {
+                    return Err(self.inactive(&project).await);
+                };
                 let result = runtime.run_release_qualification(request).await;
                 self.notifier.touch(&project);
                 result
             }
             "service.stop" if params == json!({}) => Ok(json!({"outcome":"stop_requested"})),
             "service.capabilities" if params == json!({}) => Ok(
-                json!({"channel":workspace_protocol::channel::current().name,"application":workspace_protocol::channel::current().title,"methods":["native.query","native.board","native.history.follow","service.status","service.capabilities","service.subscribe","service.subscribe.code","sidebar.read","sidebar.markSeen","projectRelease.propose","projectRelease.show","projectRelease.approve","projectRelease.run","projectRelease.status","service.stop","projects.list","projects.register","projects.rename","projects.remove","projects.activate","projects.status","workspace","executions.cancel","executions.prompt","executions.control","machine.call","directories.search","directories.cancel","terminal.open","terminal.read","terminal.write","terminal.resize","terminal.close","voice.settings","voice.setLanguage","voice.start","voice.download","voice.read","voice.stop","voice.cancel","remote.status","remote.enable","remote.pairing.start","remote.pairing.cancel","remote.pairing.decide","remote.devices.revoke","remote.relay.set","remote.sudo.set","askpass.list","askpass.answer","owner_actions.list","owner_actions.act","notifications.report","notifications.opened","notifications.take","releaseQualification.run","releaseQualification.status","releaseQualification.artifact","releaseQualification.log"],"releaseQualificationProfiles":[cortex_core::lifecycle::release_qualification::PROFILE_ID],"machine":true,"permissions":false,"sessionOptions":false,
+                json!({"channel":workspace_protocol::channel::current().name,"application":workspace_protocol::channel::current().title,"methods":["native.query","native.board","native.board.snapshot","native.history.follow","service.status","service.capabilities","service.subscribe","service.subscribe.code","sidebar.read","sidebar.markSeen","projectRelease.propose","projectRelease.show","projectRelease.approve","projectRelease.run","projectRelease.status","service.stop","projects.list","projects.register","projects.rename","projects.remove","projects.activate","projects.status","workspace","executions.cancel","executions.prompt","executions.control","machine.call","directories.search","directories.cancel","terminal.open","terminal.read","terminal.write","terminal.resize","terminal.close","voice.settings","voice.setLanguage","voice.start","voice.download","voice.read","voice.stop","voice.cancel","remote.status","remote.enable","remote.pairing.start","remote.pairing.cancel","remote.pairing.decide","remote.devices.revoke","remote.relay.set","remote.sudo.set","askpass.list","askpass.answer","owner_actions.list","owner_actions.act","notifications.report","notifications.opened","notifications.take","releaseQualification.run","releaseQualification.status","releaseQualification.artifact","releaseQualification.log"],"releaseQualificationProfiles":[cortex_core::lifecycle::release_qualification::PROFILE_ID],"machine":true,"nativeTaskDeltas":true,"permissions":false,"sessionOptions":false,
                     "taskWorktrees":true,"resultQa":true,"backgroundGitFetch":true,"codeLsp":true,"pasteProjectFile":true,"codeLspDevOverrides":workspace_protocol::channel::current().is_dev()}),
             ),
             "sidebar.read" | "sidebar.markSeen" => self.sidebar(method, params).await,
-            method if method.starts_with("projectRelease.") => self.project_release_call(method, params).await,
+            method if method.starts_with("projectRelease.") => {
+                self.project_release_call(method, params).await
+            }
             "projects.list" if params == json!({}) => Ok(self.projects().await),
             "projects.register" => {
                 let p: Registration =
@@ -1449,6 +1519,7 @@ impl Service {
                 terminals.call(&project, root, request).await
             }
             "native.query" | "native.board" => self.native_query(params).await,
+            "native.board.snapshot" => self.native_board_snapshot(params).await,
             "workspace" => self.workspace(params).await,
             "executions.control" => self.control_execution(params).await,
             "executions.cancel" => {

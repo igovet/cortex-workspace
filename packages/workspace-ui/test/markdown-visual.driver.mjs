@@ -106,16 +106,26 @@ async function exercise(browser, origin) {
       const field = document.activeElement;
       const b = field.getBoundingClientRect();
       const r = field.parentElement.querySelector(".md-hr").getBoundingClientRect();
-      const c = field.parentElement.querySelector(".md-fence").getBoundingClientRect();
+      const first = field.parentElement.querySelector(".md-box-code.md-first");
+      const last = field.parentElement.querySelector(".md-box-code.md-last");
+      const c = first.getBoundingClientRect();
+      const decoration = getComputedStyle(first, "::before"), closing = getComputedStyle(last, "::before");
+      const paintedLeft = Math.max(b.left, c.left + parseFloat(decoration.left));
+      const paintedRight = Math.min(b.right, c.right - parseFloat(decoration.right));
+      const gutter = { left: c.left - paintedLeft, right: paintedRight - c.right,
+        top: -parseFloat(decoration.top), bottom: -parseFloat(closing.bottom) };
       const plain = [...field.parentElement.querySelectorAll(".md-l")]
         .find(node => !node.textContent && !node.classList.contains("md-code"));
       const n = plain.getBoundingClientRect();
-      return { x: Math.floor(b.left), y: Math.floor(b.top), width: Math.floor(b.width), height: Math.floor(b.height),
+      return { gutter, x: Math.floor(b.left), y: Math.floor(b.top), width: Math.floor(b.width), height: Math.floor(b.height),
         ruleY: Math.floor((r.top + r.bottom) / 2 - Math.floor(b.top)),
         codeY: Math.floor((c.top + c.bottom) / 2 - Math.floor(b.top)),
         plainY: Math.floor((n.top + n.bottom) / 2 - Math.floor(b.top)) };
     }).toString() + ")()");
     const { x, y, width, height, ruleY, codeY, plainY } = metrics;
+    assert.ok(metrics.gutter.left >= 8 && metrics.gutter.right >= 8, "visible fence sides clear the native text column");
+    assert.ok(metrics.gutter.top >= 2 && metrics.gutter.bottom >= 2, "fence markers have space above and below");
+
     const { data } = await page("Page.captureScreenshot", { clip: { x, y, width, height, scale: 1 } });
     const pixels = await evaluate("(" + (async (data, col, rule, code, plain) => {
       const img = new Image();

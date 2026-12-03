@@ -12,17 +12,50 @@ use std::path::Path;
 /// explicit command activates (`/harvest`, `/skill-management`, clear commands) are not offered.
 /// Each id must stay readable by the coordinator (a test enforces it).
 const CORTEX_SKILLS: [(&str, &str); 11] = [
-    ("requirements-intake", "Ask only the material questions before planning a request whose goal is unclear."),
-    ("design-workflow", "Adaptive UI/UX intake, art direction, implementation and visual review."),
-    ("design-intake", "Question bank for design requests: ground choices in project evidence."),
-    ("visual-review", "Evidence-backed visual review of a finished interface."),
-    ("documentation-sync", "Keep documentation in step with changed behavior, commands and links."),
-    ("verification-coverage", "Plan real verification for every changed surface."),
-    ("live-qualification", "Follow the target project's live-check policy and evidence rules."),
-    ("incident", "Work an incident: symptoms, evidence, smallest justified repair."),
-    ("cortex-release", "Release work against the target checkout's ACP documentation and version rules."),
-    ("context-compaction", "Recover durable state after context loss."),
-    ("question-banks", "Situational question prompts for unanswered material questions."),
+    (
+        "requirements-intake",
+        "Ask only the material questions before planning a request whose goal is unclear.",
+    ),
+    (
+        "design-workflow",
+        "Adaptive UI/UX intake, art direction, implementation and visual review.",
+    ),
+    (
+        "design-intake",
+        "Question bank for design requests: ground choices in project evidence.",
+    ),
+    (
+        "visual-review",
+        "Evidence-backed visual review of a finished interface.",
+    ),
+    (
+        "documentation-sync",
+        "Keep documentation in step with changed behavior, commands and links.",
+    ),
+    (
+        "verification-coverage",
+        "Plan real verification for every changed surface.",
+    ),
+    (
+        "live-qualification",
+        "Follow the target project's live-check policy and evidence rules.",
+    ),
+    (
+        "incident",
+        "Work an incident: symptoms, evidence, smallest justified repair.",
+    ),
+    (
+        "cortex-release",
+        "Release work against the target checkout's ACP documentation and version rules.",
+    ),
+    (
+        "context-compaction",
+        "Recover durable state after context loss.",
+    ),
+    (
+        "question-banks",
+        "Situational question prompts for unanswered material questions.",
+    ),
 ];
 
 pub fn list(checkout: &Path) -> Result<Value> {

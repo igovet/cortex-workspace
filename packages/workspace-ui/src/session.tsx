@@ -1,6 +1,6 @@
 import { ProjectCiEvidence } from "./project-release";
 import { ReleaseChecks } from "./release-qualification";
-import { createComputed, createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, onMount, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
 import { capabilityOf, FEATURES, isOpen, type Activity, type Decision, type OwnerHoldAction, type TimelineEntry, type Worker } from "@cortex/workspace-domain";
 import { CodeView } from "./code";
 import { archiveRow, daysLeft } from "./archive-model";
@@ -9,26 +9,30 @@ import { AttachChips, Composer, TaskAttachments } from "./composer";
 import { questionCopy } from "./copy";
 import { useWs } from "./ctx";
 import { Confirmed, createBodyMark, createTicker, ScreenActive } from "./freshness";
-import { A, closePop, Count, createFollow, I, Keyed, MenuItem, Pop, useWantOverview } from "./kit";
+import { A, closePop, Count, createFollow, I, Keyed, Modal, Pop, useWantOverview } from "./kit";
 import { ConflictPanel, ReadyPanel } from "./merge";
 import { Answered, QuestionForm, type Ask, type AskAnswer } from "./questions";
 import { taskDraftScope } from "./local-drafts";
-import { AcceptBlocker, ChangesPanel, ResultCard, type ChangesViewState } from "./review";
-import { ActionBar, Page, StatusLane, Toolbar, Whole, type StripItem } from "./layout";
-import { TaskActions, taskWhyId, titleBlock } from "./task-chrome";
+import { ChangesPanel, ResultCard, type ChangesViewState } from "./review";
+import { ActionBar, Page, StatusLane, Whole, type StripItem } from "./layout";
+import { TaskActions, TaskWorkDetails, taskWhyId, titleBlock } from "./task-chrome";
 import { inConflict, mergeControls, repoOf, sentence, taskCheckout } from "./review-model";
-import type { Route, TaskTab } from "./router";
+import type { Route } from "./router";
 import { age, attemptsSpentOn, automaticFinishBranch, clock, humanStatus, ownerHold, replanStopping, reviewDeadEnd, sprintRoute, stopReason, type OwnerHold } from "./selectors";
-import { inTask, resourceWaitLabel } from "./status-text";
-import { attemptsByNode, closeBlocked, contextOf, coordinatorLine, duration, elapsedOf, isFinished, messageDelivery, reviewLine, workersOutcome, phases, recordedCoordinatorRoute, resumeState, sessionModel, taskSettings, tokens, unconfirmedState, verificationFace, workerLabel, workerState, workingNow, type SessionModel } from "./session-model";
+import { inTask } from "./status-text";
+import { attemptsByNode, closeBlocked, contextOf, coordinatorLine, duration, elapsedOf, isFinished, messageDelivery, reviewLine, workersOutcome, phases, resumeState, sessionModel, taskSettings, tokens, unconfirmedState, verificationFace, workerLabel, workerState, workingNow, type SessionModel } from "./session-model";
 import { externalWaiters } from "./session-model";
-import { CORTEX, ExternalWaitLine, Pill, StopCommand, VERIFICATION, WorkerPane, WaitingIndicator, WorkingIndicator } from "./worker";
-import { hasTaskOwnerAction, TaskOwnerActions } from "./owner-actions";
+import { CORTEX, ExternalWaitLine, Pill, StopCommand, VERIFICATION, WorkerPane, type StreamMemory, WaitingIndicator, WorkingIndicator } from "./worker";
+import { TaskOwnerActions } from "./owner-actions";
 import { SpendLine } from "./task-spend";
 import { createOpenState, Fold, TextSteps } from "./feed";
+import { ConversationAttempt, ConversationVerification } from "./conversation-attempt";
+import "./conversation.css";
 
 import { ResultText, resultPreview } from "./result-text";
-import { ResultScope } from "./result-links";
+import { ReportReader } from "./report-dialog";
+import { ReportLink } from "./report-links";
+import { ResultLink, ResultScope } from "./result-links";
 import { CopySource, MessageTools } from "./message-copy";
 import { SentMessages } from "./sent";
 import { viewOfText } from "./tool-names";
@@ -37,9 +41,11 @@ import { usePlanningSprint, useTaskRoutes } from "./task-place";
 import { conversationReadOf, createFirstView, orderedConversationOf, type FirstRead } from "./first-view";
 import { EdgeStrip, ReserveSkeleton, FirstViewNotice, LoadingStrip, Skeleton, unreachable } from "./skeleton";
 import { firstCard, revealDecision, revealIntent, revealKey, settleReveal } from "./reveal-intent";
-import { createEdgeApproach, createRevealer, nearEdge } from "./edge-pager";
+import { createEdgeApproach, nearEdge } from "./edge-pager";
 import { createRowSlots, sameItems } from "./row-slots";
-import { SideChat, SIDE_CHAT_KEYS, toggleSideChat } from "./side-chat";
+import { createHistoryWindow, historyPosition, saveHistoryPosition, type HistoryPosition } from "./history-window";
+import { SideChat } from "./side-chat";
+import { taskAt, hasTaskPanelDestination, WorkDock, WorkFold, workDockId } from "./work-dock";
 import type { Ws } from "./ctx";
 
 type TaskRoute = Extract<Route, { name: "task" }>;
@@ -50,77 +56,12 @@ const useTicker = () => {
   return now;
 };
 
-const workersNote = (m: SessionModel) => {
-  // A worker last seen running under a task that has ended is named, never counted as active.
-  const stale = m.workers.filter(w => w.stale).length;
-  if (stale) return `${m.finished.length} finished, ${stale} not confirmed (the latest worker facts could not be read)`;
-  if (m.active.length || m.finished.length !== m.workers.length) return `${m.active.length} active of ${m.workers.length}`;
-  return workersOutcome(m.workers, 0).replace(/^0 active, /, "");
-};
-
 /** What the task is doing, in words. No percentage is made up: a phase or the last recorded fact, and the plan's real count. */
-function progressLine(m: SessionModel) {
+export function progressLine(m: SessionModel, includePlan = true) {
   if (m.view.unknown) return "Last recorded activity";
   const now = phases(m).find(p => p.state === "now")?.label.replace(/\s+\d+\/\d+$/, "");
-  const plan = m.session.plan && m.planTotal ? `${m.planDone} of ${m.planTotal} steps done` : "";
+  const plan = includePlan && m.session.plan && m.planTotal ? `${m.planDone} of ${m.planTotal} steps done` : "";
   return [now ?? m.view.fact.text, plan].filter(Boolean).join(", ");
-}
-
-const TASK_AREAS: readonly { id: TaskTab; label: string }[] = [{ id: "workers", label: "Work details" }, { id: "changes", label: "Changes" }, { id: "code", label: "Code" }, { id: "terminal", label: "Terminal" }];
-
-/**
- * The conversation is the task's default view. Work details, Changes, Code and Terminal stay one activation away, each
- * with its own route, and a detail view has one obvious way back. On a narrow pane the entries fold into one Details menu.
- */
-function TaskBar(props: { m: SessionModel; tab: TaskTab | undefined; route: TaskRoute }) {
-  const ws = useWs();
-  const at = (tab?: TaskTab): Route => ({ name: "task", machine: props.route.machine, task: props.route.task, tab });
-  const changes = () => props.m.session.changes;
-  // Each area needs its own capability, never Git fetch: Work details is the runtime's record, Changes the result review, Code the files.
-  // The same entry objects on every read, so a capability reread keeps each link's element (`For` keys by reference).
-  const entries = () => TASK_AREAS.filter(t => t.id === "workers" || ws.store.mode === "demo"
-      || (t.id === "changes" ? ws.can(capabilityOf("accept_result")) || ws.can(capabilityOf("request_changes"))
-        : t.id === "terminal" ? ws.can(FEATURES.terminal) : ws.can(capabilityOf("git_fetch")) || ws.can(FEATURES.editFiles)));
-  const menu = `m-task-details-${props.route.task}`;
-  const progress = () => {
-    const task = props.m.view.task, a = mergeControls(task);
-    if (ws.store.mode === "real") {
-      if (a.uncertain && inConflict(task)) return "Merge outcome unconfirmed";
-      if (a.active) return "App handoff recorded";
-      if (inConflict(task)) return "Task merge needs attention";
-      if (task.merge?.freshChecks?.state === "not_requested") return "Fresh checks not requested";
-      if (task.merge?.freshChecks?.state === "request_unknown") return "Fresh-check request unconfirmed";
-    }
-    return progressLine(props.m);
-  };
-  return <Toolbar small class="taskbar" label="Task progress and details"
-    start={<Show when={props.tab}><A class="btn td-back" to={at()}><I n="arrow-left" />Conversation</A></Show>}
-    mid={<>
-      <Whole class="td-progress" text={progress()} />
-      <Show when={ws.store.mode === "real"}><Confirmed at={props.m.view.task.lastConfirmedAt} /></Show>
-    </>}
-    end={<>
-      <nav class="td-links" aria-label="Task details"><For each={entries()}>{t => <A class="btn td-link" to={at(t.id)} aria-current={props.tab === t.id ? "page" : undefined}>{t.label}
-        <Show when={t.id === "workers" && props.m.workers.length > 0}><span class="n">{workersNote(props.m)}</span></Show>
-        <Show when={t.id === "changes" && changes()}>{c => <span class="tnum n"><span class="add">+{c().add}</span> <span class="del">−{c().del}</span></span>}</Show>
-      </A>}</For></nav>
-      <Show when={ws.store.sideChat}><button type="button" class="btn td-link" aria-pressed={ws.panels.sideChat().open && !ws.panels.sideChat().collapsed ? "true" : "false"}
-        data-tooltip={ws.keys(SIDE_CHAT_KEYS) ? `${ws.t("sideChatNote")} · ${SIDE_CHAT_KEYS}` : ws.t("sideChatNote")} onClick={() => ws.panels.setSideChat(toggleSideChat(ws.panels.sideChat()))}><I n="message" />{ws.t("sideChat")}</button></Show>
-      <button type="button" class="btn td-more" popovertarget={menu} aria-label="Task details"><I n="list" />Details<I n="chevron-down" s={12} /></button>
-      <Pop id={menu} class="pop-anchor" align="right" label="Task details" style={{ width: "220px" }}>
-        <Show when={props.tab}><MenuItem icon="message" label="Conversation" onSelect={() => ws.go(at())} /></Show>
-        <For each={entries()}>{t => <MenuItem label={t.label} check={props.tab === t.id} onSelect={() => ws.go(at(t.id))} />}</For>
-        <Show when={ws.store.sideChat}><MenuItem icon="message" label={ws.t("sideChat")} keys={SIDE_CHAT_KEYS} onSelect={() => ws.panels.setSideChat(toggleSideChat(ws.panels.sideChat()))} /></Show>
-      </Pop>
-    </>} />;
-}
-
-/** A factual one-line summary of a team update, opened in place for the full list. A settled team reads as the header's
- *  outcome line: a cancelled or failed worker is never counted as finished. */
-function teamLine(m: SessionModel, title: string, ids: string[]) {
-  const list = m.workers.filter(w => ids.includes(w.id));
-  const working = list.filter(w => !isFinished(w)).length;
-  return `${title}: ${working ? `${working} of ${list.length} working` : workersOutcome(list, 0).replace(/^0 active, /, "")}`;
 }
 
 /** Why a recorded result is not offered as the current one right now, or null when it is. */
@@ -157,18 +98,20 @@ function Brief(props: { m: SessionModel; active: boolean }) {
   // Above a conversation read only in part, the description stays where it is while earlier rows are put below it: the
   // reading position holds on what the reader looks at, not on this.
   return <div class="brief" data-follow-skip={s().historyEarlier ? "" : undefined}>
-    <Show when={t().descriptionPreview !== undefined} fallback={<ResultText breaks bareNames text={t().description} />}>
-      <Show when={full()} fallback={<>
-        <Show when={t().descriptionPreview}><p class="ws-saved-description">{t().descriptionPreview}…</p></Show>
-        <Show when={detail.loading || currentDetail()?.text !== null}
-          fallback={<div role="alert">The full description could not be read. <button class="btn btn-sm" onClick={() => refetch()}>Retry</button></div>}>
-          <div role="status">Reading the full description…</div>
+    <div class="brief-body">
+      <Show when={t().descriptionPreview !== undefined} fallback={<ResultText breaks bareNames text={t().description} />}>
+        <Show when={full()} fallback={<>
+          <Show when={t().descriptionPreview}><p class="ws-saved-description">{t().descriptionPreview}…</p></Show>
+          <Show when={detail.loading || currentDetail()?.text !== null}
+            fallback={<div role="alert">The full description could not be read. <button class="btn btn-sm" onClick={() => refetch()}>Retry</button></div>}>
+            <div role="status">Reading the full description…</div>
+          </Show>
+        </>}>
+          {text => <div class="ws-saved-description">{text()}</div>}
         </Show>
-      </>}>
-        {text => <div class="ws-saved-description">{text()}</div>}
       </Show>
-    </Show>
-    <TaskAttachments taskId={t().id} />
+      <TaskAttachments taskId={t().id} />
+    </div>
     <div class="meta">
       <Show when={s().createdAt !== null}><span>Created {clock(s().createdAt)}</span></Show>
       <Show when={s().base}>{b => <span>Base <span class="mono">{b().branch}</span> at <span class="mono">{b().commit}</span></span>}</Show>
@@ -180,7 +123,7 @@ function Brief(props: { m: SessionModel; active: boolean }) {
   </div>;
 }
 
-function Plan(props: { m: SessionModel }) {
+function Plan(props: { m: SessionModel; compact?: boolean }) {
   const worker = (id: string | null) => props.m.workers.find(w => w.id === id);
   const plan = () => props.m.session.plan!;
   const label = (w: Worker | undefined) => {
@@ -188,21 +131,37 @@ function Plan(props: { m: SessionModel }) {
     const f = workerState(w);
     return { text: w.status === "completed" && f.tone === "st-ok" ? "Done" : (w.status === "pending" || w.status === "not_started") && !w.waitLabel && !w.resourceWait ? "Pending" : w.status === "working" && f.spin ? "Running" : f.label, tone: f.tone, icon: f.icon, spin: f.spin };
   };
+  const [detail, setDetail] = createSignal<{ heading: string; objective: string }>();
+  const openStep = (index: number, objective: string) => setDetail({ heading: `Plan r${plan().revision} · Step ${index + 1}`, objective });
+  const reader = <Modal open={!!detail()} onClose={() => setDetail(undefined)} label="Plan step" class="ws-report-reader">
+    <div class="dlg-h"><h2>{detail()?.heading}</h2><button class="ib" aria-label="Close plan step" onClick={() => setDetail(undefined)}><I n="x" /></button></div>
+    <div class="dlg-b"><ResultText breaks text={detail()?.objective} /></div>
+  </Modal>;
+  if (props.compact) return <>
+    <Show when={plan().note}><p class="work-dock-plan-note">{plan().note}</p></Show>
+    <ol class="work-dock-plan"><For each={plan().nodes}>{(n, i) => {
+      const state = () => label(worker(n.workerId));
+      return <li><button type="button" class="work-plan-step" aria-haspopup="dialog" onClick={() => openStep(i(), n.title)}>
+        <span class="work-dock-plan-number tnum" aria-hidden="true">{i() + 1}</span>
+        <span class="trunc">{n.title}</span>
+        <span class={`st ${state().tone}`}>{state().text}</span>
+      </button></li>;
+    }}</For></ol>{reader}
+  </>;
   return <div class="surface">
     <Show when={plan().note}><p class="ws-plan-note">{plan().note}</p></Show>
-    <div class="ws-plan-scroll"><For each={plan().nodes}>{n => {
+    <div class="ws-plan-scroll"><For each={plan().nodes}>{(n, i) => {
       const f = () => label(worker(n.workerId));
-      const [expanded, setExpanded] = createSignal(false);
       const long = () => n.title.length > 160;
-      return <div class="node ws-plan-node">
-        <div class="ws-plan-meta">
+      return <button type="button" class="node ws-plan-node" aria-haspopup="dialog" onClick={() => openStep(i(), n.title)}>
+        <span class="ws-plan-meta">
           <span class={`st ${f().tone}`}><I n={f().icon} s={14} class={f().spin ? "spin" : undefined} />{f().text}</span>
           <span class="who">{workerLabel({ role: n.who, roleLabel: n.roleLabel ?? worker(n.workerId)?.roleLabel })}</span>
-        </div>
-        <div class="ws-plan-objective">{long() && !expanded() ? briefLine(n.title, 160) : n.title}</div>
-        <Show when={long()}><button type="button" class="lnk ws-plan-toggle" aria-expanded={expanded()} onClick={() => setExpanded(!expanded())}>{expanded() ? "Show less" : "Show full objective"}</button></Show>
-      </div>;
-    }}</For></div>
+        </span>
+        <span class="ws-plan-objective">{long() ? briefLine(n.title, 160) : n.title}</span>
+        <Show when={long()}><span class="lnk ws-plan-toggle">Show full objective</span></Show>
+      </button>;
+    }}</For></div>{reader}
   </div>;
 }
 
@@ -251,7 +210,6 @@ function WorkerPicker(props: { m: SessionModel; now: number; pick: string; onPic
     <Pop id={menu()} class="ws-worker-pop" label="Choose a worker" ref={el => el.addEventListener("toggle", e => { if ((e as ToggleEvent).newState === "open") el.querySelector("[aria-current]")?.scrollIntoView?.({ block: "nearest" }); })}>
       <div class="wp-h"><span>Workers</span><button type="button" class="ib" popovertarget={menu()} popovertargetaction="hide" aria-label="Close workers"><I n="x" s={14} /></button></div>
       <ul class="wp-list" aria-label="Workers">
-        <Row key={CORTEX} icon="bot" tone={props.m.view.fact.tone} title="Coordinator" state={props.m.mode === "live" ? "Coordinating" : props.m.view.fact.text} line={props.m.session.coordinator.note ? briefLine(props.m.session.coordinator.note) : undefined} route={ws.route(recordedCoordinatorRoute(props.m, ws.store.mode === "demo"))} />
         <For each={props.m.workers.map(w => w.id)}>{id => <Show when={props.m.workers.find(w => w.id === id)}>{w => {
           const f = () => workerState(w());
           return <Row key={id} icon={f().icon} spin={f().spin} tone={f().tone} title={workerLabel(w())} state={f().label}
@@ -265,22 +223,28 @@ function WorkerPicker(props: { m: SessionModel; now: number; pick: string; onPic
 }
 
 /** The worker the team bar names first: the newest one at work, else the newest still active, else the newest one. */
-export const leadWorker = (m: SessionModel): Worker | undefined => m.running[0] ?? m.active[0] ?? m.workers.find(w => !isFinished(w)) ?? m.workers[0];
+const reportingWork = (w: Worker) => !w.stale && !w.superseded && w.replacedIn === undefined && !w.waitsFor && workerState(w).spin === true;
+export const leadWorker = (m: SessionModel): Worker | undefined => m.running.find(reportingWork) ?? m.active[0] ?? m.workers.find(w => !isFinished(w)) ?? m.workers[0];
 
 /**
- * The task's workers, pinned directly above the composer and outside the scrolling feed: who works now reads at a glance, and
- * the whole list opens as a menu in the top layer, so opening it moves neither the feed nor the composer. Rows are keyed by
- * worker id, so a background read updates them in place.
+ * The task's lead worker and the control for the full team and plan, outside the scrolling feed.
+ * Sprint planning keeps its own Workers view and menu.
  */
-function TeamBar(props: { m: SessionModel; now: number; pick: string; onPick: (key: string) => void }) {
+function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number; pick: string; onPick: (key: string) => void }) {
   const ws = useWs();
   const menu = () => `m-team-${props.m.view.id}`;
+  const planning = usePlanningSprint();
+  const dockOpen = () => { const route = ws.router.route(); return route.name === "task" && route.tab === "workers"; };
   const ids = createMemo(() => props.m.workers.map(w => w.id), undefined, { equals: (a, b) => a.length === b.length && a.every((id, i) => id === b[i]) });
   const worker = (id: string) => props.m.workers.find(w => w.id === id);
   const leadId = createMemo(() => leadWorker(props.m)?.id);
   const lead = () => { const id = leadId(); return id === undefined ? undefined : worker(id); };
   const where = () => { const c = props.m.view.task.checkout; return c.kind === "worktree" ? "Same worktree" : "Project folder"; };
-  const others = () => Math.max(0, props.m.running.length - 1);
+  const working = createMemo(() => props.m.running.filter(reportingWork).length);
+  const others = () => Math.max(0, working() - 1);
+  const inProgress = () => props.m.workers.some(w => !isFinished(w));
+  const teamCount = () => inProgress() ? `${working()} of ${props.m.workers.length}` : workersOutcome(props.m.workers, 0).replace(/^0 active, /, "");
+  const teamSummary = () => `Workers: ${teamCount()}${inProgress() ? " working" : ""}`;
   const hasWorkers = () => ids().length > 0;
   const hasPlan = () => !!props.m.session.plan && props.m.planTotal > 0;
   const menuLabel = () => hasWorkers() ? "All workers" : "Task plan";
@@ -289,23 +253,30 @@ function TeamBar(props: { m: SessionModel; now: number; pick: string; onPick: (k
   const runningCommand = (w: Worker) => w.status === "working" ? w.activity.find(a => a.command?.state === "running") : undefined;
   const pick = (id: string, el: Element) => { closePop(el); props.onPick(id); };
   const routes = useTaskRoutes(() => ({ machine: props.m.view.machine.id, id: props.m.view.id }));
-  return <Show when={hasWorkers() || hasPlan()}>
+  return <Show when={hasWorkers() || hasPlan() || props.questionWaiting}>
     <div class="ws-team" role="group" aria-label={hasWorkers() ? "Workers now" : "Plan controls"}>
-      <Show when={lead()}>{w => {
+      <Show when={props.questionWaiting}><span class="ws-waiting ws-team-question" role="status">Waiting for your answer</span></Show>
+      <Show when={!props.questionWaiting && lead()}>{w => {
         const f = () => workerState(w());
         const line = () => w().waitsFor ? `Waits for ${w().waitsFor}` : isFinished(w()) ? resultPreview(w().result?.summary ?? w().goal) : w().now ?? w().goal;
         return <button type="button" class="ws-team-lead" aria-label={`${workerLabel(w())}, ${f().label}. Open its activity`} onClick={e => pick(w().id, e.currentTarget)}>
-          <I n={f().icon} s={14} class={`${f().spin ? "spin " : ""}${f().tone === "st-idle" ? "faint" : f().tone}`} />
+          <Show when={f().tone === "st-run"} fallback={<I n={f().icon} s={14} class={`${f().spin ? "spin " : ""}${f().tone === "st-idle" ? "faint" : f().tone}`} />}>
+            <span class="ws-team-live" aria-hidden="true" />
+          </Show>
           <span class="ws-team-role">{workerLabel(w())}</span><span class={`st ${f().tone}`}>{f().label}</span>
           <span class="ws-team-now trunc">{line()}</span>
         </button>;
       }}</Show>
-      <Show when={others() > 0}><span class="ws-team-more tnum">+{others()} working</span></Show>
-      <button type="button" class="btn btn-sm ws-team-all" popovertarget={menu()} aria-haspopup="dialog" aria-label={menuLabel()}>
-        <I n={menuIcon()} s={14} /><Show when={hasWorkers()} fallback={<span>Plan</span>}><span class="tnum">{teamLine(props.m, "Workers", ids())}</span></Show><I n="chevron-down" s={12} />
-      </button>
+      <Show when={!props.questionWaiting && others() > 0}><span class="ws-team-more tnum">+{others()} working</span></Show>
+      <Show when={hasWorkers() || hasPlan()}><button type="button" class="btn btn-sm ws-team-all"
+        popovertarget={planning() ? menu() : undefined} aria-haspopup={planning() ? "dialog" : undefined}
+        aria-controls={planning() ? undefined : workDockId(props.m.view.id)}
+        aria-expanded={planning() ? undefined : dockOpen()} aria-label={menuLabel()} aria-description={hasWorkers() ? teamSummary() : undefined} data-tooltip={hasWorkers() ? teamSummary() : undefined}
+        onClick={() => { if (!planning()) ws.go(routes.workers()); }}>
+        <I n={menuIcon()} s={14} /><Show when={hasWorkers()} fallback={<span>Plan</span>}><span class="tnum"><span class="ws-sr">Workers: </span>{teamCount()}<Show when={inProgress()}><span class="ws-sr"> working</span></Show></span></Show><Show when={planning()}><I n="chevron-down" s={12} /></Show>
+      </button></Show>
     </div>
-    <Pop id={menu()} class="pop-up ws-team-pop" align="right" label={menuLabel()}>
+    <Show when={planning()}><Pop id={menu()} class="pop-up ws-team-pop" align="right" label={menuLabel()}>
       <div class="wt-h"><I n={menuIcon()} s={14} class="faint" />{hasWorkers() ? "Workers" : "Task plan"}<span class="r">{where()}<Show when={props.m.view.task.checkout.branch}>, <span class="mono">{props.m.view.task.checkout.branch}</span></Show></span></div>
       <Show when={hasPlan()}>
         <details class="ws-team-plan" open><summary><I n="list" s={14} class="faint" />Plan r{props.m.session.plan!.revision}<span class="r">{props.m.planDone} of {props.m.planTotal} done</span></summary><Plan m={props.m} /></details>
@@ -321,8 +292,7 @@ function TeamBar(props: { m: SessionModel; now: number; pick: string; onPick: (k
         <div class="ws-team-foot"><A class="lnk" to={routes.workers()} onClick={e => closePop(e.currentTarget)}>Work details</A></div>
       </Show>
     </Pop>
-    {/* The stop dialog stands outside the menu: a dialog inside a closed popover would never show. */}
-    <StopCommand target={stopping()} onClose={() => setStopping(null)} />
+    <StopCommand target={stopping()} onClose={() => setStopping(null)} /></Show>
   </Show>;
 }
 
@@ -343,7 +313,7 @@ function DecisionCard(props: { m: SessionModel; d: Decision; now: number }) {
   return <Switch>
     {/* A withdrawn question reads as its one-line reason; one the runtime replaced says so, so two stops never read as two different reasons. */}
     <Match when={props.d.withdrawn}><div class="answered"><I n="x" s={14} /><span class="grow">{withdrawnLine(props.d)}</span></div></Match>
-    <Match when={props.d.answer}>{a => <Answered question={p() ? permissionLine(props.d) : props.d.text} answer={a().text} at={a().at} files={a().attachments} icon={props.d.kind === "permission" ? "shield" : "question"} />}</Match>
+    <Match when={props.d.answer}>{a => <Answered question={p() ? permissionLine(props.d) : props.d.text} description={props.d.description} headline={props.d.headline} topic={props.d.topic} options={props.d.kind === "question" ? props.d.options : undefined} answer={a().text} at={a().at} files={a().attachments} />}</Match>
     <Match when={props.m.view.task.closedAs === "unconfirmed"}>
       <div class="answered"><I n="eye" s={14} /><span class="grow">{p() ? permissionLine(props.d) : props.d.text}</span><span class="faint">Kept on record; no answer needed</span></div>
     </Match>
@@ -429,7 +399,7 @@ function PermissionPaths(props: { paths: string[] }) {
 }
 
 /** A question or batch of questions, with one button that sends all answers in the form. */
-function Questions(props: { m: SessionModel; asks: Decision[]; now: number }) {
+function Questions(props: { m: SessionModel; asks: Decision[]; now: number; onSubmitting: (ids: string[], submitted: boolean) => void }) {
   const ws = useWs();
   const decision = (ask: Ask) => props.asks.find(d => d.id === ask.id)!;
   const blocked = (ask: Ask) => {
@@ -447,7 +417,11 @@ function Questions(props: { m: SessionModel; asks: Decision[]; now: number }) {
     if (sprint) return ws.run({ type: "answer_planning", sprintId: sprint.id, decisionId: first.ask.id, answer: first.text, optionId: first.optionId, attachments: first.attachments, now: ws.store.clock(), ...batch });
     return ws.run({ type: "answer_decision", taskId: props.m.view.id, decisionId: first.ask.id, answer: first.text, optionId: first.optionId, attachments: first.attachments, now: ws.store.clock(), ...batch });
   };
-  return <QuestionForm asks={props.asks} needs={planning() ? "answer_planning" : "answer_decision"} blocked={blocked} projectId={props.m.view.project.id}
+  const asks = createMemo(() => props.asks.map(d => {
+    const author = d.workerId && props.m.workers.find(w => w.id === d.workerId);
+    return author && d.from !== "coordinator" && d.from !== "runtime" ? { ...d, from: workerLabel(author) } : d;
+  }));
+  return <QuestionForm asks={asks()} onSubmitting={props.onSubmitting} needs={planning() ? "answer_planning" : "answer_decision"} blocked={blocked} projectId={props.m.view.project.id}
     draftScope={taskDraftScope(props.m.view.task, props.m.view.machine.id)} onSend={send} waiting={ask => ask.at === null ? "" : questionCopy(ask.language).waiting(age(ask.at, props.now))}
     note={ask => <>
       <Show when={blocked(ask) && props.m.mode === "paused"}><div class="cap muted ws-dc-note">{questionCopy(ask.language).paused}</div></Show>
@@ -462,13 +436,14 @@ export const withdrawnLine = (d: Decision) => d.replacedBy ? `Replaced by the qu
 /** What the runtime's stop question names, as places to open: the task holding the files, the review report, the denied path. */
 function StopTargets(props: { m: SessionModel; d: Decision }) {
   const machine = () => props.m.view.machine.id;
-  const routes = useTaskRoutes(() => ({ machine: machine(), id: props.m.view.id }));
-  const report = (id: string): Route => routes.workers(props.m.workers.find(w => w.result?.reportId === id)?.id);
-  return <Show when={props.d.targets?.length}><div class="ws-dc-acts ws-dc-targets">
-    <For each={props.d.targets}>{t => t.kind === "task"
-      ? <A class="btn btn-line btn-sm" to={{ name: "task", machine: machine(), task: t.taskId }}><I n="external" s={12} />Open task{t.title ? ` “${t.title}”` : ""}</A>
+  const targets = createMemo(() => props.d.targets?.filter(t => t.kind !== "task" || t.taskId !== props.m.view.id));
+  return <Show when={targets()?.length}><div class="ws-dc-acts ws-dc-targets">
+    <For each={targets()}>{t => t.kind === "task"
+      ? <A class="lnk" to={{ name: "task", machine: machine(), task: t.taskId }}><I n="external" s={12} /><span>Open task{t.title ? ` “${t.title}”` : ""}</span></A>
       : t.kind === "report"
-      ? <A class="btn btn-line btn-sm" to={report(t.reportId)}><I n="eye" s={12} />{t.role === "code-reviewer" ? "Open review findings" : "Open report"}</A>
+      ? <ReportLink class="lnk" id={t.reportId} caption={t.role === "code-reviewer"
+        ? "Open review findings"
+        : "Open report"} />
       : <span class="cap muted"><I n="shield" s={12} />Writing denied by your rule: <code>{t.path}</code></span>}</For>
   </div></Show>;
 }
@@ -720,13 +695,12 @@ export function createPrepended(ids: Accessor<string[]>) {
 /** The workers, results and messages of a started task on screen: not in yet until a facts read for it has arrived. */
 const factsRead = (ws: Ws, m: SessionModel): FirstRead => ({ section: "workers and results",
   state: m.view.task.executionId !== null && ws.store.factsShown(m.view.project.id, m.view.id) === false ? "pending" : "settled" });
-/** The first reveal waits for both the retained conversation and the scoped facts read. */
+/** The transcript and its decision set must be confirmed together before display. */
 export function conversationReads(ws: Ws, m: SessionModel): FirstRead[] {
   const read = conversationReadOf(m.session);
   const unconfirmed = m.view.task.executionId !== null && ws.store.expectsConversationRead && !read;
   return [
     { section: "the conversation", state: unconfirmed || read?.state === "loading" || m.session.historyRead?.state === "loading" ? "pending" : "settled" },
-    factsRead(ws, m),
   ];
 }
 /** One task's first-reveal gate, for one of its screens (`part`): the same machine, project, task and execution. */
@@ -747,8 +721,90 @@ function createTaskFirstView(ws: Ws, model: Accessor<SessionModel | null>, part:
  * sprint's page (PlanningPlace): the sprint's brief and saved history stay visible while the task's first reads settle.
  * The plan stands for approval on the sprint, so neither a result card nor a task decision is offered here.
  */
+/** Current wait at the end of the conversation; owner decisions take priority over background waits. */
+function ConversationStatus(props: { m: SessionModel; stranded: boolean; questionInDock?: boolean }) {
+  const model = () => props.m;
+  const files = () => model().view.filesWait;
+  const recovery = () => model().view.task.observedPhase === "recovery";
+  const showFiles = () => files() && (!recovery() || model().mode === "automatic");
+  const ownerWaiting = () => model().open.length > 0 && !model().running.length && !props.stranded;
+  const external = () => externalWaiters(model());
+  return <>
+    <For each={external()}>{w => <ExternalWaitLine wait={w.externalWait!} />}</For>
+    <Show when={ownerWaiting()} fallback={<Show when={showFiles()} fallback={<Show when={!recovery() && !external().length}>
+      <Show when={model().view.waitFact && !model().running.length} fallback={<Show when={workingNow(model())}><WorkingIndicator text={coordinatorLine(model())} /></Show>}>
+        <div class="ws-working ws-waiting" role="status"><I n="hourglass" s={12} class="st-warn" /><span>{model().view.waitFact?.text}</span></div>
+      </Show>
+    </Show>}>
+      <FileWaitStatus m={model()} />
+    </Show>}><Show when={!props.questionInDock}><WaitingIndicator /></Show></Show>
+  </>;
+}
+
+/** Wait paths can also be write scopes. Link only an exact file in the waiting task's checkout. */
+function WaitPath(props: { path: string; m: SessionModel }) {
+  const ws = useWs();
+  const projectRoot = () => props.m.view.project.repository;
+  // The service strips the project-root prefix from recorded conflict paths.
+  const projectFolder = () => !props.path || props.path.replace(/\/$/, "") === projectRoot().replace(/\/$/, "");
+  const checkout = () => taskCheckout(ws.store.state(), props.m.view.task);
+  const candidate = createMemo(() => {
+    const current = checkout(), recorded = props.path;
+    if (projectFolder() || !current || current.unavailable || /[*?\[\]{}\\\u0000-\u001f\u007f]/.test(recorded)) return false;
+    const prefix = current.path.replace(/\/$/, "") + "/";
+    const path = recorded.startsWith(prefix) ? recorded.slice(prefix.length) : recorded.replace(/^\.\//, "");
+    if (path.startsWith("~/") || path.split("/").some(part => !part || part === "." || part === "..")) return false;
+    return { checkoutId: current.id, path };
+  }, false, { equals: (old, next) => old === next || (!!old && !!next && old.checkoutId === next.checkoutId && old.path === next.path) });
+  const [verified] = createResource(candidate, async ({ checkoutId, path }) => {
+    const separator = path.lastIndexOf("/");
+    const dir = separator < 0 ? "" : path.slice(0, separator), name = path.slice(separator + 1);
+    try {
+      const listing = await ws.store.listFolders(checkoutId, { dirs: [dir] });
+      const folder = listing.folders.find(item => item.dir === dir);
+      if (folder && "entries" in folder && folder.entries.some(entry => entry.name === name && !entry.dir && !entry.link))
+        return { checkoutId, path };
+    } catch { /* Keep the recorded scope readable when checkout evidence is unavailable. */ }
+  });
+  const file = () => {
+    const match = candidate(), listed = verified();
+    if (match && listed?.checkoutId === match.checkoutId && listed?.path === match.path) return match;
+  };
+  const label = () => <code>{props.path || projectRoot()}</code>;
+  return <Show when={file()} fallback={<>{projectFolder() ? "Project folder: " : ""}{label()}</>}>{match =>
+    <ResultScope.Provider value={() => ({ projectId: props.m.view.project.id, taskId: props.m.view.id, checkoutId: match().checkoutId })}>
+      <ResultLink class="lnk ws-file-wait-link" href="#" reference={{path: match().path}}>{label()}</ResultLink>
+    </ResultScope.Provider>
+  }</Show>;
+}
+
+function FileWaitStatus(props: { m: SessionModel }) {
+  const wait = () => props.m.view.filesWait!;
+  const paths = () => wait().paths ?? [];
+  const [expanded, setExpanded] = createSignal(false);
+  return <div class="ws-working ws-waiting ws-file-wait" role="status"><I n="hourglass" s={14} class="st-warn" /><div>
+    <Show when={paths().length > 0} fallback={<Show when={wait().link} fallback={wait().text}>{link => <>
+      {link().before}<A class="lnk" to={{ name: "task", machine: props.m.view.machine.id, task: link().taskId }}>{link().title}</A>{link().after}
+    </>}</Show>}>
+      <strong class="ws-file-wait-heading">Waiting for file access</strong>
+      <div><Show when={wait().holderTitle} fallback="Another task">{title => <Show when={wait().link} fallback={<>The task “{title()}”</>}>
+        {link => <>The task “<A class="lnk" to={{ name: "task", machine: props.m.view.machine.id, task: link().taskId }}>{title()}</A>”</>}
+      </Show>}</Show>{" is using these paths. Work resumes automatically when they’re free."}</div>
+      <div class="ws-file-wait-path"><WaitPath path={paths()[0]} m={props.m} /></div>
+      <Show when={paths().length > 1}>
+        <details class="ws-file-wait-path" onToggle={event => setExpanded(event.currentTarget.open)}>
+          <summary>{expanded() ? "Hide" : "Show"} {paths().length - 1} more {paths().length === 2 ? "path" : "paths"}</summary>
+          <Show when={expanded()}><ul><For each={paths().slice(1)}>{path => <li><WaitPath path={path} m={props.m} /></li>}</For></ul></Show>
+        </details>
+      </Show>
+    </Show>
+  </div></div>;
+}
+
 export function Conversation(props: {
   model: Accessor<SessionModel | null>; now: number; pick: string; onPick: (key: string) => void; route?: TaskRoute; hidden?: boolean;
+  reviewInDock?: boolean;
+  closeInDock?: boolean;
   /** Sprint content stays visible independently of the first read of its linked runtime task. */
   sprintFeed?: { brief: JSX.Element; saved: (runtimeVisible: Accessor<boolean>) => { tail: JSX.Element; actions: JSX.Element; count: Accessor<number> }; onUnsent: (unsent: boolean) => void };
   actions?: JSX.Element;
@@ -762,23 +818,40 @@ export function Conversation(props: {
   const opened = createOpenState();
   let scroller: HTMLDivElement | undefined;
   // The team is not a feed entry: it stands pinned above the composer (TeamBar), so the feed never ends in a workers block.
-  const allIds = createMemo(() => (props.model()?.session.timeline ?? []).filter(e => e.kind !== "workers").map(e => e.id), undefined, { equals: sameItems });
-  // The first row drawn. What the conversation held when it was shown is drawn at once; rows read above it later (an earlier
-  // page) are drawn a few a frame (createRevealer), into the room the feed keeps above them. New rows below always draw.
-  const [from, setFrom] = createSignal<string | null>(null);
-  const hidden = () => { const f = from(); return f === null ? 0 : Math.max(0, allIds().indexOf(f)); };
-  const ids = createMemo(() => { const all = allIds(), at = hidden(); return at > 0 ? all.slice(at) : all; }, undefined, { equals: sameItems });
-  const entries = createMemo(() => new Map(props.model()?.session.timeline.map(e => [e.id, e])));
-  // Each row reads only its own entry: a page put above, or a streamed update, evaluates the new and changed rows alone.
+  const factsReady = () => !props.model() || factsRead(ws, m()).state !== "pending";
+  const timeline = createMemo(() => {
+    const model = props.model();
+    if (!model) return [];
+    const rows = model.session.timeline;
+    const terminal = model.view.task.status === "done" || model.view.task.status === "closed_unverified"
+      || model.view.task.status === "failed" || model.view.task.status === "cancelled";
+    return ws.panels.showStreamingText() || terminal ? rows
+      : rows.filter(row => row.kind !== "cortex" || !row.streaming);
+  }, undefined, { equals: sameItems });
+  const ids = createMemo(() => timeline().filter(e => e.kind !== "workers" && (e.kind !== "message" || factsReady()) && (e.kind !== "fold" || !!shownFold(e, ws.panels.showAllTools()).text)).map(e => e.id), undefined, { equals: sameItems });
+  const windowed = createHistoryWindow(ids, () => scroller);
+  const entries = createMemo(() => new Map(timeline().map(e => [e.id, e])));
+  const attemptWorkers = createMemo(() => new Map(props.model()?.workers.map(w => [w.id, w])));
+  const attemptWorker = (row: Extract<TimelineEntry, {kind: "worker_attempt"}>) => {
+    const worker = attemptWorkers().get(row.workerId);
+    return worker?.runtimeAttemptId === row.attemptId ? worker : undefined;
+  };
   const slot = createRowSlots(entries);
-  const entry = (id: string) => slot(id)()!;
-  // The records rows look their delivery up in: unchanged records are the same objects, so a read that changed none of them
-  // wakes no row (a new list around the same records is not a change).
   const messages = createMemo(() => props.model()?.messages ?? [], [], { equals: sameItems });
+  const indexedMessages = createMemo(() => new Map(messages().map(message => [message.id, message])));
+  const sentByText = createMemo(() => {
+    const byText = new Map<string, (ReturnType<typeof messages>)[number]>();
+    for (const message of messages()) {
+      if (message.workerId !== null || message.delivery === "queued") continue;
+      const text = message.text.trim();
+      if (!byText.has(text)) byText.set(text, message);
+    }
+    return byText;
+  });
   const paused = createMemo(() => props.model()?.mode === "paused");
   // Earlier rows read above the ones on screen are neither new nor the owner's latest: only entries after them count.
   const older = createPrepended(ids);
-  const historyKey = () => { const v = props.model()?.view; return v ? `${v.id}:${v.task.executionId ?? ""}` : undefined; };
+  const historyKey = () => { const v = props.model()?.view; return v ? JSON.stringify([v.machine.id, v.project.id, v.id, v.task.executionId]) : undefined; };
   const partialTail = createMemo<string | undefined>(previous => {
     const key = historyKey();
     return props.model()?.session.historyEarlier || previous === key ? key : undefined;
@@ -795,7 +868,7 @@ export function Conversation(props: {
     queueMicrotask(() => {
       pendingCheck = false;
       // Rows already read are drawn before more are read.
-      if (disposed || !visibleScreen() || props.hidden || !scroller?.clientHeight || hidden() > 0 || props.model()?.session.historyEarlier?.state !== "available") return;
+      if (disposed || !visibleScreen() || props.hidden || !scroller?.clientHeight || props.model()?.session.historyEarlier?.state !== "available") return;
       // The brief can be tall: measure the boundary (and the reserve above it), not the distance from scrollTop to zero.
       if (!approach.decide(nearEdge(scroller, scroller.querySelector(".ws-earlier"), reserve))) return;
       const asked = `${historyKey()}|${props.model()?.session.historyEarlier?.since}|${ids().length}`;
@@ -814,37 +887,81 @@ export function Conversation(props: {
   // The first-view cache avoids flashing a skeleton on refresh. It cannot authorize feed content for a different execution.
   const loading = () => first.loading() || (!!props.model() && !attested() && !unreachable(ws) && conversationReadOf(m().session)?.state !== "failed");
   const runtimeVisible = () => attested() && !loading();
-  // The first row drawn is taken once the conversation is first shown: what its first reveal holds is drawn whole.
-  createComputed(() => { const all = allIds(), f = from(); if (runtimeVisible() && all.length && (f === null || !all.includes(f))) setFrom(all[0]); });
+  const confirmedExecution = createMemo<string | undefined>(previous => runtimeVisible() ? historyKey() : previous);
+  const keepOwnerActions = () => runtimeVisible() || (confirmedExecution() !== undefined && confirmedExecution() === historyKey());
   const saved = props.sprintFeed?.saved(runtimeVisible);
-  // While earlier conversation exists, the room above the rows that an earlier page takes (FollowEdge in follow.ts).
-  const more = () => { const state = props.model()?.session.historyEarlier?.state; return runtimeVisible() && (hidden() > 0 || state === "available" || state === "loading"); };
-  const follow = createFollow(() => scroller, () => (runtimeVisible() ? ids().length - older() : 0) + (saved?.count() ?? 0), undefined, () => checkEarlier(),
-    { reserve: () => reserve, keep: more });
-  // Rows put above (an earlier page) or below, and the earlier line changing between its note and its skeleton, are in the DOM
-  // when this runs (render effects run first): the reading anchor is restored now, in the same task and before the engine
-  // paints. Left to the ResizeObserver, a page drawn from inside its callback was painted a frame before it was corrected.
-  createEffect(on([ids, () => props.model()?.session.historyEarlier?.state], () => { if (!disposed && !props.hidden) follow.sync(); }, { defer: true }));
-  const draw = createRevealer({ hidden, room: follow.room, reveal: count => {
-    const all = allIds(), at = hidden();
-    // The effect on `ids` above holds the reading anchor as soon as the step is in the DOM.
-    if (at > 0 && visibleScreen() && !props.hidden) setFrom(all[Math.max(0, at - count)]);
-  } });
-  // Show earlier (or Retry) pressed: the page it reads is drawn at once when it arrives, as the owner asked for it.
-  let showPressed = false;
-  createEffect(() => {
-    if (hidden() <= 0 || !visibleScreen() || props.hidden) return;
-    if (!showPressed) { draw(); return; }
-    showPressed = false;
-    queueMicrotask(() => { if (!disposed) setFrom(allIds()[0] ?? null); });
-  });
-  // ResizeObserver covers geometry changes. Also recheck after a history publish or reveal when the size stayed the same.
-  const available = createMemo(() => props.model()?.session.historyEarlier?.state === "available" ? historyKey() : undefined);
-  createEffect(() => {
-    if (!visibleScreen() || props.hidden || available() === undefined) return;
-    // Let keyed rows settle, then pin the end or restore the held row before measuring the boundary.
-    queueMicrotask(() => { if (!disposed && !props.hidden) follow.sync(); });
-  });
+  const more = () => {
+    const state = props.model()?.session.historyEarlier?.state;
+    return runtimeVisible() && (state === "available" || state === "loading");
+  };
+  let restored: string | undefined, bookmark: HistoryPosition | undefined;
+  let restoredExecution: {projectId: string; taskId: string; executionId: string} | undefined;
+  const syncWindow = () => {
+    const position = windowed.sync(follow.following());
+    if (visibleScreen() && !props.hidden && scroller?.clientHeight && restored !== undefined) bookmark = position;
+  };
+  const follow = createFollow(() => scroller, () => (runtimeVisible() ? ids().length - older() : 0) + (saved?.count() ?? 0), undefined, () => {
+    syncWindow();
+    checkEarlier();
+  }, { reserve: () => reserve, keep: more });
+  const saveBookmark = () => {
+    windowed.cancelRestore();
+    if (restored !== undefined) saveHistoryPosition(ws.router, restored, bookmark);
+    if (restoredExecution) ws.store.rememberConversation(restoredExecution.projectId, restoredExecution.taskId, restoredExecution.executionId, bookmark?.id);
+    restored = undefined;
+    restoredExecution = undefined;
+    bookmark = undefined;
+  };
+  const syncHistory = () => {
+    if (disposed || props.hidden || !visibleScreen()) return;
+    const key = historyKey();
+    if (runtimeVisible() && key !== undefined && restored !== key) {
+      saveBookmark();
+      bookmark = historyPosition(ws.router, key);
+      restored = key;
+      const view = m().view;
+      if (view.task.executionId) restoredExecution = {projectId: view.project.id, taskId: view.id, executionId: view.task.executionId};
+      if (bookmark && windowed.restore(bookmark, top => {
+        if (disposed || !shown() || restored !== key || historyKey() !== key) return;
+        if (top !== undefined) follow.restoreAt(top);
+        else if (!props.sprintFeed) follow.jump();
+        else follow.sync();
+      })) return;
+      if (!props.sprintFeed) { follow.jump(); return; }
+    }
+    follow.sync();
+    measureCoordinator();
+  };
+  const shown = () => visibleScreen() && !props.hidden;
+  const enterHistory = (event: KeyboardEvent) => {
+    if (event.key !== "Tab" || event.shiftKey || event.target !== scroller || !scroller) return;
+    const view = scroller.getBoundingClientRect();
+    // The conversation opens at its newest messages. Enter the part the
+    // reader can see before native traversal visits older controls above it.
+    const controls = scroller.querySelectorAll<HTMLElement>("button:not(:disabled), a[href], input:not(:disabled), [tabindex='0']");
+    for (const control of controls) {
+      if (control.tabIndex < 0) continue;
+      const rect = control.getBoundingClientRect();
+      if (rect.height > 0 && rect.top >= view.top && rect.bottom <= view.bottom) {
+        control.focus({ preventScroll: true });
+        if (document.activeElement === control) {
+          event.preventDefault();
+          return;
+        }
+      }
+    }
+  };
+  createEffect(on([ids, () => props.model()?.session.historyEarlier?.state, runtimeVisible, shown], () => {
+    if (!shown()) saveBookmark();
+    else queueMicrotask(syncHistory);
+  }));
+  onCleanup(saveBookmark);
+  const jumpLatest = () => {
+    windowed.cancelRestore();
+    const model = props.model();
+    if (model?.session.historyLater) ws.store.loadLaterHistory(model.view.id, true);
+    follow.jump();
+  };
   // What the owner just sent or answered here, and the work it starts, come into view above the composer and following turns
   // on, even for a reader who had scrolled up: left where it was, the reply's Working line stayed out of view below. It counts
   // from the press. A message that arrives from another window, or a record that takes a send's place, moves nobody.
@@ -857,10 +974,10 @@ export function Conversation(props: {
     );
   };
   let pressedSeen = pressed();
-  createEffect(() => { const n = pressed(); if (n > pressedSeen) follow.jump(); pressedSeen = n; });
+  createEffect(() => { const n = pressed(); if (n > pressedSeen) jumpLatest(); pressedSeen = n; });
   createEffect((was: boolean) => {
     const busy = loading();
-    if (was && !busy) queueMicrotask(() => { if (!disposed) props.sprintFeed ? follow.sync() : follow.jump(); });
+    if (was && !busy) queueMicrotask(() => { if (!disposed) syncHistory(); });
     return busy;
   }, loading());
   // Answer or See what is needed pressed before this conversation showed the card it brings into view: applied once the card
@@ -879,8 +996,10 @@ export function Conversation(props: {
       else if (settled) settleReveal(intent);
     });
   });
-  const decision = (id: string) => m().session.decisions.find(d => d.id === id)!;
-  const message = (id: string) => messages().find(x => x.id === id)!;
+  const indexedDecisions = createMemo(() => new Map(props.model()?.session.decisions.map(d => [d.id, d])));
+  const decision = (id: string) => indexedDecisions().get(id)!;
+  const message = (id: string) => indexedMessages().get(id)!;
+  const entry = (id: string) => slot(id)()!;
   const stranded = () => m().view.column === "needs" && !m().view.unknown && m().open.length === 0;
   // Questions asked together are one form until their answers are recorded.
   const asks = createMemo(() => {
@@ -907,9 +1026,10 @@ export function Conversation(props: {
   // While a decision waits or work runs, no completed result and no Accept stand beside it: the last one stays as history.
   const held = () => m().view.task.result ? resultHeld(m(), asks().length > 0) : null;
   const changesAt = (): Route => ({ name: "task", machine: m().view.machine.id, task: m().view.id, tab: "changes" });
-  const waiting = () => runtimeVisible() && stranded() && m().view.task.observedPhase !== "recovery"
+  const waiting = () => runtimeVisible() && factsReady() && stranded() && m().view.task.observedPhase !== "recovery"
     && (m().view.task.status === "needs_you" || m().view.task.conflict !== "none");
-  const currentResult = () => runtimeVisible() && !!m().view.task.result && !held() && !planning();
+  const currentResult = () => runtimeVisible() && factsReady() && !!m().view.task.result && !held() && !planning();
+  const [resultControls, setResultControls] = createSignal<HTMLElement>();
   const [resultQuestion, setResultQuestion] = createSignal(false);
   createEffect(on(() => props.model()?.view.id, () => setResultQuestion(false), { defer: true }));
   const finalReplyInCard = createMemo(() => {
@@ -921,44 +1041,161 @@ export function Conversation(props: {
       if (row.kind === "cortex") return row.id;
     }
   });
+  // A message can arrive above a tall form while it waits. Give it a direct route without asserting that it belongs to
+  // the question; the history window may need to mount that row before the feed can reveal it.
+  const latestCoordinator = createMemo(() => {
+    const items = ids(), indexed = entries();
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (indexed.get(items[i])?.kind === "cortex" && items[i] !== finalReplyInCard()) return items[i];
+    }
+  });
+  const [coordinatorOutside, setCoordinatorOutside] = createSignal(false);
+  const measureCoordinator = () => {
+    const id = latestCoordinator();
+    if (!scroller || !id || !asks().length) { setCoordinatorOutside(false); return; }
+    const row = windowed.row(id);
+    const viewport = scroller.getBoundingClientRect(), bounds = row?.getBoundingClientRect();
+    setCoordinatorOutside(viewport.height > 0 && (!bounds || bounds.bottom <= viewport.top || bounds.top >= viewport.bottom));
+  };
+  createEffect(on([latestCoordinator, asks], () => queueMicrotask(measureCoordinator)));
+  const showLatestCoordinator = () => { const id = latestCoordinator(); if (id) windowed.show(id, row => {
+    follow.scrollTo(row, "start");
+    // Only the sole new tail row is known to have been shown; other unseen rows keep their counter.
+    const bounds = row.getBoundingClientRect(), viewport = scroller?.getBoundingClientRect();
+    if (follow.missed() === 1 && ids().at(-1) === id && viewport && bounds.top >= viewport.top - 1 && bounds.bottom <= viewport.bottom + 1) follow.acknowledge();
+    measureCoordinator();
+  }); };
+  // A tall new batch can fill more than the whole viewport. When following the end, start at its first question so its
+  // context is readable; never move a reader who scrolled away or is already editing an answer.
+  const introduced = new Set<string>();
+  createEffect(on([() => `${props.model()?.view.id ?? ""}:${props.model()?.view.task.executionId ?? ""}:${actions().filter(g => g.decisions[0].kind === "question").map(g => g.key).join("|")}`, shown, factsReady, keepOwnerActions], () => {
+    const groups = actions().filter(g => g.decisions[0].kind === "question");
+    const fresh = groups.find(g => !introduced.has(`${m().view.id}:${m().view.task.executionId}:${g.key}`));
+    if (!fresh || !shown() || !factsReady() || !keepOwnerActions()) return;
+    for (const group of groups) introduced.add(`${m().view.id}:${m().view.task.executionId}:${group.key}`);
+    if (!follow.following()) return;
+    queueMicrotask(() => {
+      if (disposed || !scroller || !follow.following() || !shown()) return;
+      const focused = document.activeElement;
+      if (focused instanceof HTMLElement && scroller.contains(focused) && (focused.matches("input, textarea, [contenteditable=true]") || focused.closest("[data-question-form]"))) return;
+      const panel = document.getElementById(`decision-${fresh.decisions[0].id}`);
+      const form = panel?.closest<HTMLElement>("[data-question-form]");
+      if (form && form.getBoundingClientRect().height > scroller.clientHeight) follow.scrollTo(form, "start");
+    });
+  }));
   let changeDraft: (() => void) | undefined;
   const discussion = createResultQuestions(ws.store.resultQa, () => {
     if (!ws.can(FEATURES.resultQa) || !props.model() || !currentResult()) return null;
     const result = m().view.task.result;
     return result?.sourceVersion && result.digest ? { taskId: m().view.id, sourceVersion: result.sourceVersion, digest: result.digest, version: result.version } : null;
-  }, () => visibleScreen() && !props.hidden && !planning(), follow.jump);
-  const team = () => <Show when={runtimeVisible()}><TeamBar m={m()} now={props.now} pick={props.pick} onPick={props.onPick} /></Show>;
-  return <section class="task-panel" classList={{ "sp-conv": !!props.sprintFeed }} aria-label="Conversation" hidden={props.hidden}>
-    <div class="timeline" classList={{ "ws-history-end": partialTail() !== undefined }} ref={scroller} aria-busy={loading() ? "true" : undefined} onScroll={() => { follow.onScroll(); checkEarlier(true); }}>
+  }, () => visibleScreen() && !props.hidden && !planning(), jumpLatest);
+  const [finding, setFinding] = createSignal(false), [findText, setFindText] = createSignal(""), [matchAt, setMatchAt] = createSignal(0);
+  let findField: HTMLInputElement | undefined;
+  const matches = createMemo(() => {
+    const query = findText().trim().toLocaleLowerCase();
+    if (!finding() || !query) return [];
+    return ids().filter(id => {
+      const row = entries().get(id);
+      if (!row) return false;
+      const text = row.kind === "message" ? message(row.messageId)?.text
+        : row.kind === "worker_attempt" ? workerLabel(attemptWorker(row) ?? { role: "Worker" })
+        : row.kind === "runtime_verification" ? "Runtime verification"
+        : row.kind === "decision" ? [decision(row.decisionId)?.text, decision(row.decisionId)?.answer?.text].join(" ")
+        : row.kind === "fold" ? shownFold(row, ws.panels.showAllTools()).text
+        : "text" in row ? row.text : "";
+      return text?.toLocaleLowerCase().includes(query);
+    });
+  });
+  const moveMatch = (step: number, from = matchAt()) => {
+    const hits = matches();
+    if (!hits.length) return;
+    const at = ((from + step) % hits.length + hits.length) % hits.length;
+    setMatchAt(at);
+    windowed.show(hits[at], row => follow.scrollTo(row));
+  };
+  onMount(() => {
+    const find = (e: KeyboardEvent) => {
+      if (!visibleScreen() || props.hidden || !runtimeVisible() || e.defaultPrevented || e.altKey || e.shiftKey
+        || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "f"
+        || document.querySelector("dialog[open]") || (e.target as Element | null)?.closest?.("input, textarea, select, [contenteditable=true]")) return;
+      e.preventDefault();
+      setFinding(true);
+      queueMicrotask(() => { findField?.focus(); findField?.select(); });
+    };
+    document.addEventListener("keydown", find);
+    onCleanup(() => document.removeEventListener("keydown", find));
+  });
+  const team = () => <Show when={runtimeVisible() && factsReady()}><TeamBar m={m()} questionWaiting={questionInDock()} now={props.now} pick={props.pick} onPick={props.onPick} /></Show>;
+  const [submittedQuestions, setSubmittedQuestions] = createSignal<ReadonlySet<string>>(new Set());
+  const onSubmitting = (ids: string[], submitted: boolean) => setSubmittedQuestions(current => {
+    const next = new Set(current);
+    for (const id of ids) { if (submitted) next.add(id); else next.delete(id); }
+    return next;
+  });
+  const questionInDock = () => !props.sprintFeed && props.model()?.mode === "live" && m().open.some(d => d.kind === "question" && !d.suspended && !d.unavailable && !submittedQuestions().has(d.id));
+  return <section class="task-panel" classList={{ "sp-conv": !!props.sprintFeed, "task-conversation": !props.sprintFeed }} aria-label="Conversation" hidden={props.hidden}>
+    <Show when={finding()}>
+      <div class="ws-conversation-find">
+        <input ref={findField} class="inp" aria-label="Find in loaded conversation" placeholder="Find in loaded conversation" value={findText()}
+          onInput={e => { setFindText(e.currentTarget.value); setMatchAt(0); moveMatch(0, 0); }}
+          onKeyDown={e => {
+            if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setFinding(false); }
+            if (e.key === "Enter") { e.preventDefault(); moveMatch(e.shiftKey ? -1 : 1); }
+          }} />
+        <span aria-live="polite">{matches().length ? `${Math.min(matchAt() + 1, matches().length)} of ${matches().length}` : findText().trim() ? "No matches" : ""}</span>
+        <button class="lnk" disabled={!matches().length} onClick={() => moveMatch(-1)}>Previous</button>
+        <button class="lnk" disabled={!matches().length} onClick={() => moveMatch(1)}>Next</button>
+        <button class="lnk" onClick={() => setFinding(false)}>Close find</button>
+      </div>
+    </Show>
+    <div class="timeline" role="region" aria-label="Conversation history" tabIndex={0} classList={{ "ws-history-end": partialTail() !== undefined }} ref={scroller} aria-busy={loading() ? "true" : undefined} onKeyDown={enterHistory} onScroll={() => {
+      follow.onScroll(syncWindow);
+      measureCoordinator();
+      checkEarlier(true);
+    }}>
       <div class="tl-in">
         {/* The sprint's brief and saved answers are part of the conversation: while its first reads are out, only the skeleton shows. */}
         <Show when={!loading()}>{props.sprintFeed?.brief}</Show>
         <Show when={loading()}><Skeleton kind="conversation" label="Loading the conversation…" /></Show>
         <Show when={props.model() && !loading()}>
           <Show when={!props.sprintFeed}><Brief m={m()} active={visibleScreen() && !props.hidden} /></Show>
-          <Show when={!props.sprintFeed && m().view.task.releaseQualification}>{qualification => <ReleaseChecks projectId={m().view.task.projectId} taskId={m().view.id} qualification={qualification()} />}</Show>
-          <Show when={!props.sprintFeed && m().view.task.projectReleaseQualification && ws.can(FEATURES.projectRelease) && ws.store.projectRelease}>{port => <ProjectCiEvidence port={port()} taskId={m().view.id} projectId={m().view.task.projectId} started={!!m().view.task.executionId} active={visibleScreen() && !props.hidden} />}</Show>
+          <Show when={factsReady() && !props.sprintFeed && m().view.task.releaseQualification}>{qualification => <ReleaseChecks projectId={m().view.task.projectId} taskId={m().view.id} qualification={qualification()} />}</Show>
+          <Show when={factsReady() && !props.sprintFeed && m().view.task.projectReleaseQualification && ws.can(FEATURES.projectRelease) && ws.store.projectRelease}>{port => <ProjectCiEvidence port={port()} taskId={m().view.id} projectId={m().view.task.projectId} started={!!m().view.task.executionId} active={visibleScreen() && !props.hidden} />}</Show>
           <HistoryState m={m()} />
         </Show>
         <Show when={runtimeVisible()}>
         <Show when={follow.reserving()}><ReserveSkeleton ref={el => (reserve = el)} /></Show>
-        <Earlier m={m()} onShow={() => { showPressed = true; }} />
-        <Show when={m().view.task.workerPlan && !m().session.timeline.some(entry => entry.kind === "plan")}>
+        <Earlier m={m()} />
+        <Show when={factsReady() && m().view.task.workerPlan && !m().session.timeline.some(entry => entry.kind === "plan")}>
           <Fold text={`Plan r${m().session.plan!.revision}: ${m().planDone} of ${m().planTotal} done`} open={opened.is("accepted-plan")} onToggle={() => opened.toggle("accepted-plan")}>
             {() => <Plan m={m()} />}
           </Fold>
         </Show>
-        <For each={ids()}>{id => <Switch>
+        <windowed.Feed onMeasure={syncHistory}>{id => <Switch>
+          <Match when={entry(id).kind === "runtime_verification"}>{(() => {
+            const row = () => entry(id) as Extract<TimelineEntry, {kind: "runtime_verification"}>;
+            return <ConversationVerification row={row()} commands={m().session.verificationCommands ?? []} taskId={m().view.id}
+              state={opened} />;
+          })()}</Match>
+          <Match when={entry(id).kind === "worker_attempt"}>{(() => {
+            const row = () => entry(id) as Extract<TimelineEntry, {kind: "worker_attempt"}>;
+            return <ConversationAttempt row={row()} worker={attemptWorker(row())} identityConflict={attemptWorkers().has(row().workerId) && !attemptWorker(row())}
+              taskId={m().view.id} machine={m().view.machine.id} now={props.now} state={opened} />;
+          })()}</Match>
           <Match when={entry(id).kind === "cortex"}>{(() => {
-            const text = () => (entry(id) as Extract<TimelineEntry, { kind: "cortex" }>).text;
-            return <Show when={id !== finalReplyInCard()}><div class="ai"><ResultText breaks text={text()} /></div><MessageTools text={text()} /></Show>;
+            const row = () => entry(id) as Extract<TimelineEntry, { kind: "cortex" }>;
+            const text = () => row().text;
+            return <Show when={id !== finalReplyInCard()}><div class="conversation-reply" classList={{ "conversation-reply-latest": id === latestCoordinator() && !m().session.historyLater }}>
+              <Show when={!props.sprintFeed}><div class="conversation-author">Coordinator<Show when={row().at !== undefined}><time datetime={new Date(row().at!).toISOString()}>{clock(row().at!)}</time></Show></div></Show>
+              <div class="ai"><ResultText breaks text={text()} /></div><MessageTools text={text()} />
+            </div></Show>;
           })()}</Match>
           <Match when={entry(id).kind === "said"}>{(() => {
             const text = () => (entry(id) as Extract<TimelineEntry, { kind: "said" }>).text;
             // The runtime's record of this message (same text), when the facts carry it: its files and delivery state.
-            const sent = () => messages().find(x => x.workerId === null && x.delivery !== "queued" && x.text.trim() === text().trim());
+            const sent = () => sentByText().get(text().trim());
             return <><div class="mine"><ResultText breaks text={text()} /><AttachChips files={sent()?.attachments} open /></div>
-              <Show when={sent()}>{s => <div class="mine-meta"><I n="check" s={12} />{messageDelivery(s(), paused())}</div>}</Show><MessageTools text={text()} end /></>;
+              <Show when={sent()} fallback={<MessageTools text={text()} end />}>{s => <div class="mine-meta"><I n="check" s={12} />{messageDelivery(s(), paused())}<CopySource text={text()} /></div>}</Show></>;
           })()}</Match>
           <Match when={entry(id).kind === "fold"}>{(() => {
             const f = () => entry(id) as Extract<TimelineEntry, { kind: "fold" }>;
@@ -969,7 +1206,7 @@ export function Conversation(props: {
               </Fold>
             </Show>;
           })()}</Match>
-          <Match when={entry(id).kind === "plan" && m().session.plan}>
+          <Match when={entry(id).kind === "plan" && factsReady() && m().session.plan}>
             <Fold text={`Plan r${m().session.plan!.revision}: ${m().planDone} of ${m().planTotal} done`} open={opened.is(id)} onToggle={() => opened.toggle(id)}>{() => <Plan m={m()} />}</Fold>
           </Match>
           <Match when={entry(id).kind === "message"}>{(() => {
@@ -990,48 +1227,55 @@ export function Conversation(props: {
           <Match when={entry(id).kind === "divider"}>
             <div class="divide" role="separator">{(entry(id) as Extract<TimelineEntry, { kind: "divider" }>).text}</div>
           </Match>
-        </Switch>}</For>
-        <Show when={!props.sprintFeed}><SentMessages place={sentHere()} /></Show>
-        <Show when={m().view.task.result && held() && !planning()}>
+        </Switch>}</windowed.Feed>
+        <Show when={m().session.historyLater}>{later => <div class="ws-later">
+          <Show when={later().state !== "loading"} fallback={<LoadingStrip label="Loading newer conversation…" />}>
+            <Show when={later().state === "failed"}><p role="alert">Newer conversation could not be read.</p></Show>
+            <button type="button" class="lnk" onClick={() => ws.store.loadLaterHistory(m().view.id)}>Show newer</button>
+            <button type="button" class="lnk" onClick={jumpLatest}>Go to latest</button>
+          </Show>
+        </div>}</Show>
+        <Show when={!props.sprintFeed && factsReady()}><SentMessages place={sentHere()} /></Show>
+        <Show when={factsReady() && m().view.task.result && held() && !planning()}>
           <div class="answered ws-prev-result" role="note"><I n="eye" s={14} /><span>Previous result v{m().view.task.result!.version}, read-only. {held()}.</span> <A class="lnk ws-ml4" to={changesAt()}>Open</A></div>
         </Show>
         </Show>
         <Show when={!loading()}>{saved?.tail}</Show>
-        {/* The last line says what the task is doing now, as its header does: waiting for an answer is not working. */}
-        <Show when={runtimeVisible() && m().mode === "live" && m().view.task.observedPhase !== "recovery"}>
-          <For each={externalWaiters(m())}>{w => <ExternalWaitLine wait={w.externalWait!} />}</For>
-          <Show when={(!externalWaiters(m()).length || m().view.liveDecision) && (m().running.length > 0 || !hasTaskOwnerAction(m().view.id))}><Show when={workingNow(m())} fallback={<Show when={!stranded()}><WaitingIndicator /></Show>}><WorkingIndicator text={coordinatorLine(m())} /></Show></Show>
+        <Show when={runtimeVisible() && factsReady() && (m().mode === "live" || (m().mode === "automatic" && m().view.filesWait))}>
+          <ConversationStatus m={m()} stranded={stranded()} questionInDock={questionInDock()} />
         </Show>
         {/* Current controls follow all retained rows, including late messages. The feed can still be scrolled
             independently of the composer; tall batches never take space away from the reading viewport. */}
+        <Show when={runtimeVisible() && !factsReady()}><LoadingStrip label="Loading workers and results…" /></Show>
         <div class="conversation-actions">
-          <Show when={runtimeVisible()}>
+          <Show when={keepOwnerActions()}>
           <div class="conversation-actions" hidden={actions().length === 0 && !waiting() && !currentResult()}>
             <Keyed each={actions()} by={group => group.key}>{group =>
               <Show when={group().decisions[0].kind === "question"} fallback={<DecisionCard m={m()} d={group().decisions[0]} now={props.now} />}>
-                <Questions m={m()} asks={group().decisions} now={props.now} />
+                <Questions m={m()} onSubmitting={onSubmitting} asks={group().decisions} now={props.now} />
               </Show>
             }</Keyed>
             <Show when={waiting()}><Waiting m={m()} /></Show>
-            <Show when={currentResult()}><ResultCard m={m()} askAboutResult={() => setResultQuestion(true)} requestChanges={() => changeDraft ? changeDraft() : ws.open({ kind: "changes", taskId: m().view.id })} /><ResultQuestionHistory discussion={discussion} model={m} /></Show>
+            <Show when={currentResult()}><ResultCard m={m()} reviewInDock={props.reviewInDock} actionsMount={ws.compactControls?.() ? resultControls() : undefined} askAboutResult={() => setResultQuestion(true)} requestChanges={() => changeDraft ? changeDraft() : ws.open({ kind: "changes", taskId: m().view.id })} /><ResultQuestionHistory discussion={discussion} model={m} /></Show>
           </div>
           </Show>
           <Show when={props.route && props.model() && !planning()}><OwnerHoldCard m={m()} route={props.route!} /><UnconfirmedCard m={m()} route={props.route!} recheck={props.recheck} /><DeadEndCard m={m()} /><TaskOwnerActions task={m().view.id} /></Show>
           <Show when={!loading()}>{saved?.actions}</Show>
           {props.actions}
-          <Show when={props.route && props.model() && !planning()}><TaskActions view={m().view} place="conversation" /></Show>
+          <Show when={props.route && props.model() && !planning()}><TaskActions view={m().view} place="conversation" closeInDock={props.closeInDock} /></Show>
         </div>
       </div>
     </div>
     {/* Everything pinned below the feed is in the dock. Latest hangs over the feed, not over a decision card. */}
-    <div class="dock">
-      <Pill follow={follow} />
+    <div class="dock" classList={{ "ws-pending-question": asks().length > 0 }}>
+      <Pill follow={{ ...follow, jump: jumpLatest }} />
+      <Show when={coordinatorOutside()}><button type="button" class="lnk ws-latest-coordinator" onClick={showLatestCoordinator}>Show latest coordinator message</button></Show>
       <FirstViewNotice view={first} />
       {/* The task composer remains present for every retained task state. A stale
           capability/read must not replace the owner's message field with only a
           team bar; MessageComposer preserves the draft and reports a real refusal. */}
       <Show when={!props.sprintFeed || ws.can(capabilityOf("plan_message"))} fallback={team()}>
-        <Composer model={props.model} registerChanges={action => { changeDraft = action; }} discussion={discussion} resultQuestion={resultQuestion()} onExitResultQuestion={() => setResultQuestion(false)} team={team()} folded={props.model()?.open.some(d => d.kind === "question")} onUnsent={props.sprintFeed?.onUnsent} />
+        <Composer model={props.model} registerChanges={action => { changeDraft = action; }} discussion={discussion} resultQuestion={resultQuestion()} onExitResultQuestion={() => setResultQuestion(false)} team={<>{team()}<Show when={!props.sprintFeed}><div class="conversation-result-actions" ref={setResultControls} /></Show></>} folded={props.sprintFeed ? props.model()?.open.some(d => d.kind === "question") : questionInDock()} onUnsent={props.sprintFeed?.onUnsent} />
       </Show>
     </div>
   </section>;
@@ -1042,7 +1286,7 @@ function WorkerCard(props: { w: Worker; now: number; to: Route; selected: boolea
   const f = () => workerState(props.w);
   const line = () => props.w.stopReason ?? (props.w.waitsFor ? `Waits for ${props.w.waitsFor}` : reviewLine(props.w) ?? (isFinished(props.w) ? resultPreview(props.w.result?.summary ?? props.w.goal) : props.w.now ?? props.w.goal));
   const elapsed = () => duration(elapsedOf(props.w, props.now));
-  return <A class="wcard" role="tab" to={props.to} aria-selected={props.selected ? "true" : "false"}>
+  return <A class="wcard" data-worker={props.w.id} role="tab" to={props.to} aria-selected={props.selected ? "true" : "false"}>
     <span class="l1"><span class="ic"><I n={f().icon} s={14} class={`${f().spin ? "spin " : ""}${f().tone === "st-idle" ? "faint" : f().tone}`} /></span>{workerLabel(props.w)}<span class={`st ${f().tone}`}>{f().label}</span></span>
     <span class="l2 trunc" style={{ display: "block" }}>{line()}</span>
     <span class="l3"><Show when={ws.route(props.w.route)}>{route => <span>{route()}</span>}</Show><Show when={elapsed()}><span>{elapsed()}</span></Show>
@@ -1050,8 +1294,8 @@ function WorkerCard(props: { w: Worker; now: number; to: Route; selected: boolea
   </A>;
 }
 
-/** The coordinator, the workers by lane, runtime verification and the finished workers, each opening its activity beside it. */
-export function WorkersList(props: { m: SessionModel; now: number; pick: string }) {
+/** Worker assignments by lane, with earlier attempts grouped under their plan step. */
+export function WorkersList(props: { m: SessionModel; now: number; pick: string; assignmentsOnly?: boolean }) {
   const routes = useTaskRoutes(() => ({ machine: props.m.view.machine.id, id: props.m.view.id }));
   const at = (worker: string): Route => routes.workers(worker);
   const lane = (name: "execution" | "review") => props.m.workers.filter(w => w.lane === name && !isFinished(w));
@@ -1068,10 +1312,6 @@ export function WorkersList(props: { m: SessionModel; now: number; pick: string 
     event.preventDefault();
     tabs[next]?.focus();
   };
-  const coordinator = () => props.m.session.coordinator;
-  const coordinatorElapsed = () => duration(elapsedOf(coordinator(), props.now));
-  const ws = useWs();
-  const route = () => ws.route(recordedCoordinatorRoute(props.m, ws.store.mode === "demo"));
   const check = () => verificationFace(props.m);
   // A component, not a call inside the list: a call would redraw every card whenever the task moved on, and a
   // card replaced between press and release swallows the click.
@@ -1083,21 +1323,16 @@ export function WorkersList(props: { m: SessionModel; now: number; pick: string 
   const Card = (c: { id: string }) => <Show when={workersById().get(c.id)}>{w => <WorkerCard w={w()} now={props.now} to={at(c.id)} selected={props.pick === c.id} />}</Show>;
   return <div class="wlist" onKeyDown={moveFocus} role="tablist" aria-orientation="vertical" aria-label="Workers">
     {/* What the task spent so far, as its engines reported it. */}
-    <SpendLine task={props.m.view.task} />
-    <div class="wg">Coordinator</div>
-    <A class="wcard" role="tab" to={at(CORTEX)} aria-selected={props.pick === CORTEX ? "true" : "false"}>
-      <span class="l1"><span class="ic"><I n="bot" s={14} /></span>Coordinator<span class={`st ${props.m.view.fact.tone}`}>{props.m.mode === "live" ? "Coordinating" : props.m.view.fact.text}</span></span>
-      <Show when={coordinator().note}><span class="l2 trunc" style={{ display: "block" }}>{coordinator().note}</span></Show>
-      <span class="l3"><Show when={route()}><span>{route()}</span></Show><Show when={coordinatorElapsed()}>{elapsed => <span>{elapsed()}</span>}</Show><Show when={contextOf(props.m.session.context)}>{c => <span>Context {c().percent}%</span>}</Show><Show when={coordinator().usage !== null}><span>Usage {tokens(coordinator().usage!)}</span></Show></span>
-    </A>
+    <Show when={!props.assignmentsOnly}><SpendLine task={props.m.view.task} /></Show>
     <Group title="Execution" list={lane("execution")} />
     <Group title="Review" list={lane("review")} />
-    <div class="wg">Verification</div>
-    <A class="wcard lane" role="tab" to={at(VERIFICATION)} aria-selected={props.pick === VERIFICATION ? "true" : "false"}>
+    <Show when={!props.assignmentsOnly}><div class="wg">Verification</div>
+    <A class="wcard lane" data-worker={VERIFICATION} role="tab" to={at(VERIFICATION)} aria-selected={props.pick === VERIFICATION ? "true" : "false"}>
       <span class="l1"><span class="ic"><I n={check().icon} s={14} class={check().spin ? `spin ${check().tone}` : check().tone === "st-idle" ? "faint" : check().tone} /></span><span class="trunc">Runtime verification</span></span>
       <span class={`l2 ws-vstatus st ${check().tone}`}>{check().label}</span>
       <span class="l2 trunc" style={{ display: "block" }}>Automatic, not a worker</span>
     </A>
+    </Show>
     {/* Finished workers by plan step: the newest attempt of each step, its earlier attempts folded under it. */}
     <Show when={props.m.finished.length > 0}>
       <div class="wg">Finished<Count n={props.m.finished.length} /></div>
@@ -1115,7 +1350,7 @@ export function WorkersList(props: { m: SessionModel; now: number; pick: string 
         </>;
       }}</For>
     </Show>
-    <WriteDenials m={props.m} />
+    <Show when={!props.assignmentsOnly}><WriteDenials m={props.m} /></Show>
   </div>;
 }
 
@@ -1150,7 +1385,7 @@ function ChangesTab(props: { m: SessionModel; route: TaskRoute; viewState: Chang
   const held = { installs: 0 };
   const shown = createMemo<SessionModel>(prev => {
     const installs = ws.store.factsInstalls(), now = props.m;
-    if (ws.store.mode === "real" && prev && prev.view.id === now.view.id && !merges(now) && merges(prev) && installs === held.installs) return prev;
+    if (now.view.project.hasGit !== false && ws.store.mode === "real" && prev && prev.view.id === now.view.id && !merges(now) && merges(prev) && installs === held.installs) return prev;
     held.installs = installs;
     return now;
   }, props.m);
@@ -1158,6 +1393,7 @@ function ChangesTab(props: { m: SessionModel; route: TaskRoute; viewState: Chang
   const t = () => m().view.task;
   const unavailable = () => { const c = t().checkout; return c.kind === "worktree" && c.unavailable; };
   return <Switch fallback={<ChangesPanel m={m()} route={props.route} viewState={props.viewState} />}>
+    <Match when={m().view.project.hasGit === false}><ChangesPanel m={m()} route={props.route} viewState={props.viewState} /></Match>
     <Match when={unavailable()}><WorktreeRecovery /><ChangesPanel m={m()} route={props.route} viewState={props.viewState} /></Match>
     <Match when={props.route.sub === "conflict" && (!!t().merge?.conflictId || !m().view.automaticFact)}><ConflictPanel m={m()} route={props.route} /></Match>
     <Match when={props.route.sub === undefined && (inConflict(t()) || !!t().merge?.freshChecks || merges(m()))}><ReadyPanel m={m()} route={props.route} /></Match>
@@ -1169,7 +1405,7 @@ function CodeTab(props: { m: SessionModel; route: TaskRoute }) {
   const repo = () => repoOf(ws.store.state(), props.m.view.project.id);
   const checkout = () => taskCheckout(ws.store.state(), props.m.view.task);
   const at = (file: string, line?: number): Route => ({ name: "task", machine: props.route.machine, task: props.route.task, tab: "code", file, line });
-  const lost = () => { const c = props.m.view.task.checkout; return c.kind === "worktree" && c.unavailable; };
+  const lost = () => { const c = props.m.view.task.checkout; return props.m.view.project.hasGit !== false && c.kind === "worktree" && c.unavailable; };
   return <Show when={repo() && checkout()} fallback={lost() ? <WorktreeRecovery /> : <div class="note-panel task-panel"><span class="w500">No files for this task</span><span>{ws.t(props.m.view.project.hasGit === false ? "noCodeWithoutGit" : "noCode")}</span></div>}>
     <section class="task-panel" aria-label="Code"><CodeView repo={repo()!} checkout={checkout()!} file={props.route.file} line={props.route.line} at={at} /></section>
   </Show>;
@@ -1182,18 +1418,41 @@ export function TaskPage(props: { id: string }) {
   const ws = useWs();
   const changesView: ChangesViewState = {};
   const model = createMemo<SessionModel>(prev => sessionModel(ws.store.index(), props.id) ?? prev!);
-  const route = () => ws.router.route() as TaskRoute;
+  const address = () => ws.router.route() as TaskRoute;
+  const open = ws.panels.rightPanelVisible;
+  const route = createMemo(() => {
+    const current = address();
+    if (!open()) return taskAt(current);
+    return hasTaskPanelDestination(current, !!ws.store.sideChat) ? current : taskAt(current, "workers");
+  });
+  createEffect(on(address, current => {
+    if (current.name === "task" && current.worker === CORTEX) ws.router.go(taskAt(current), { replace: true });
+  }));
   const now = useTicker();
   const tab = () => route().tab;
-  const live = () => tab() === "workers";
   const pick = () => route().worker ?? firstPick(model());
   const workerAt = (worker: string): Route => ({ name: "task", machine: route().machine, task: route().task, tab: "workers", worker });
   const onPick = (key: string) => ws.go(workerAt(key));
   const m = () => model();
-  createBodyMark("tab", () => tab() ?? "conversation");
+  const conversationRoute = createMemo(() => taskAt({ name: "task", machine: m().view.machine.id, task: props.id }));
+  const closeDock = () => ws.panels.setRightPanel(false);
+  const closeInDock = () => {
+    const { task, target, automaticFact } = m().view;
+    return tab() === "changes" && route().sub === undefined && !automaticFact && task.status === "ready_to_merge"
+      && !(task.checkout.kind === "worktree" && task.checkout.unavailable)
+      && task.integrationFacts?.targetBranch === target && task.integrationFacts.alreadyInTarget;
+  };
+  const openChat = () => ws.go(taskAt(route(), "chat"));
+  createBodyMark("tab", () => "conversation");
   createBodyMark("stop", () => ["paused", "stopping"].includes(m().view.task.status) ? "stopped" : undefined);
   // A narrow window holds the sidebar away on every page: the workspace shell does it (workspace.tsx).
   const shown = useContext(ScreenActive);
+  createEffect(on(() => shown() && open() && tab() === "workers", visible => {
+    if (visible) void ws.store.refreshProjectFacts(m().view.project.id, false, props.id, true);
+  }, { defer: true }));
+  createEffect(on(() => shown() && address().tab === "terminal" && ws.terminalAvailable(), openTerminal => {
+    if (openTerminal && !ws.panels.terminalOpen()) ws.toggleTerminal();
+  }));
   createEffect(() => {
     if (!ws.demo?.autoplay() || !shown()) return;
     const timer = setInterval(() => ws.demo?.step(props.id), 3500);
@@ -1222,7 +1481,7 @@ export function TaskPage(props: { id: string }) {
         rechecked() && (ws.store.lastReadFailed?.() || ws.store.readIssue()) ? "Re-check could not read the latest state. Try again, or open " :
         m().mode === "unconfirmed" ? `${rechecked() ? "Still not confirmed. " : ""}The machine is connected, but it cannot confirm whether this task is running or stopped. Re-check, or open ` :
         "This machine cannot be reached. Re-check the connection, or open "}
-      <Show when={!checking()}>Machine settings → <A class="lnk" to={{ name: "settings", machine: m().view.machine.id, section: "diagnostics" }}>Diagnostics</A>.</Show>
+      <Show when={!checking()}>Machine settings → <A class="lnk" to={{ name: "settings", machine: m().view.machine.id, section: "diagnostics" }}>Diagnostics</A>. <Confirmed at={m().view.task.lastConfirmedAt} /></Show>
     </>; },
     action: <button class="btn btn-line btn-sm" aria-busy={checking() ? "true" : undefined} onClick={() => void recheck()}>Re-check state</button> };
   // A recorded recovery reason is shown in words, with the one action that applies (`resumeState`); Stop and Close task stay
@@ -1303,12 +1562,7 @@ export function TaskPage(props: { id: string }) {
     },
   };
   const titleWhy: StripItem = { id: "title-why", tone: "info", icon: <I n="alert" s={14} class="st-warn" />, domId: taskWhyId(props.id), get text() { return titleBlock(m()) ?? ""; } };
-  const filesWait: StripItem = { id: "files-wait", tone: "warn", readable: true, icon: <I n="hourglass" s={14} class="st-warn" />,
-    get text() { return <Show when={m().view.filesWait?.link} fallback={m().view.filesWait?.text}>{link => <>
-      {link().before}<A class="lnk" to={{ name: "task", machine: m().view.machine.id, task: link().taskId }}>{link().title}</A>{link().after}
-    </>}</Show>; } };
   const status = createMemo<StripItem[]>(() => [
-    ...(m().view.filesWait ? [filesWait] : []),
     ...(m().mode === "stopping" ? [stoppingItem] : []),
     ...(m().mode === "archived" ? [archived] : []),
     ...(["offline", "unconfirmed"].includes(m().mode) ? [offline] : []),
@@ -1324,28 +1578,126 @@ export function TaskPage(props: { id: string }) {
     }] : []),
     ...(m().mode !== "stopping" && titleBlock(m()) ? [titleWhy] : []),
   ]);
-  return <ResultScope.Provider value={() => ({ projectId: m().view.project.id, taskId: props.id })}><Page class="l-work l-task" scroll="none" head={<TaskBar m={m()} tab={tab()} route={route()} />} status={<StatusLane items={status()} hideActions={tab() === undefined} />}>
-    <div class="main-body">
-      <Show when={live()} fallback={
-        <div class="task-body">
-          <Show when={tab()}><TaskOwnerActions task={props.id} /></Show>
-          <Switch>
-            <Match when={tab() === undefined}><Conversation model={model} now={now()} pick={pick()} onPick={onPick} route={route()} recheck={offline.action} actions={
+  return <ResultScope.Provider value={() => ({ projectId: m().view.project.id, taskId: props.id })}>
+    <ReportReader projectId={m().view.project.id} taskId={props.id}>
+    <Page class="l-work l-task" scroll="none" status={<StatusLane items={status()} hideActions />}>
+      <div class="main-body task-conversation-workspace">
+        <div class="task-conversation-layout">
+          <div class="task-body task-conversation-column" inert={open() && ws.compactControls?.()}>
+            <Conversation model={model} now={now()} pick={pick()} onPick={onPick} route={conversationRoute()} reviewInDock={tab() === "changes"} closeInDock={closeInDock()} recheck={offline.action} actions={
               <For each={status().filter(item => item.action && (item !== offline || m().mode === "offline"))}>{item =>
                 <ActionBar place="card">{item.action}</ActionBar>
               }</For>
-            } /></Match>
-            <Match when={tab() === "changes"}><ChangesTab m={m()} route={route()} viewState={changesView} /></Match>
-            <Match when={tab() === "code"}><CodeTab m={m()} route={route()} /></Match>
-            <Match when={tab() === "terminal"}><div class="note-panel task-panel"><span class="w500">Terminal</span><span>{ws.t("terminalNote")}</span>
-              <button class="btn btn-line btn-sm" onClick={() => { if (!ws.panels.terminalOpen()) ws.toggleTerminal(); }}>Open the bottom panel</button></div></Match>
-          </Switch>
-        </div>}>
-        <TaskWorkers model={model} now={now()} pick={pick()} onPick={onPick} />
+            } />
+          </div>
+          <Show when={open() && ws.compactControls?.()}><button type="button" class="ws-right-backdrop" tabindex="-1" aria-label="Dismiss work panel" onClick={closeDock} /></Show>
+          <WorkDock open={open()} route={route()} changes={m().session.changes?.files} close={closeDock}>
+            <Show when={shown() && open()}><Switch>
+              <Match when={tab() === "workers"}>
+                <DockWorkers model={model} now={now()} route={route()} />
+              </Match>
+              <Match when={tab() === "changes"}><ChangesTab m={m()} route={route()} viewState={changesView} /></Match>
+              <Match when={tab() === "code"}><CodeTab m={m()} route={route()} /></Match>
+            </Switch></Show>
+            <SideChat taskId={props.id} defaults={() => taskSettings(m())} dock={{ open: () => tab() === "chat", show: openChat, close: closeDock }} />
+          </WorkDock>
+        </div>
+      </div>
+    </Page>
+    </ReportReader>
+  </ResultScope.Provider>;
+}
+
+function WorkOverview(props: { model: Accessor<SessionModel>; now: number; route: TaskRoute; onRoster: () => void }) {
+  const ws = useWs();
+  const first = createTaskFirstView(ws, props.model, "workers", () => [factsRead(ws, props.model())]);
+  return <section class="work-dock-overview" aria-label="Work details" aria-busy={first.loading() || undefined}>
+    <Show when={!first.loading()} fallback={<Skeleton kind="list" label="Loading the workers…" />}>
+      <TaskWorkDetails m={props.model()} now={props.now} progress={progressLine(props.model(), false)} roster={
+        <button type="button" class="work-fold-link work-dock-roster-open" aria-label="Open worker directory" onClick={props.onRoster}>
+          <I n="users" s={14} /><span class="work-fold-label">Workers</span>
+          <span class="work-fold-value">{props.model().workers.length}</span><I n="chevron-right" s={12} />
+        </button>
+      } plan={
+        <Show when={props.model().session.plan}>{plan =>
+          <WorkFold label={`Plan r${plan().revision}`} icon="list" value={`${props.model().planDone} of ${props.model().planTotal} done`}>
+            <Plan m={props.model()} compact />
+          </WorkFold>
+        }</Show>
+      } />
+      <WriteDenials m={props.model()} />
+    </Show>
+    <FirstViewNotice view={first} />
+  </section>;
+}
+
+function DockWorkers(props: { model: Accessor<SessionModel>; now: number; route: TaskRoute }) {
+  const ws = useWs();
+  const first = createTaskFirstView(ws, props.model, "workers", () => [factsRead(ws, props.model())]);
+  const [directory, setDirectory] = createSignal(false);
+  const [lastWorker, setLastWorker] = createSignal("");
+  const positions = new Map<string, StreamMemory>();
+  const picked = () => props.route.worker;
+  let pane!: HTMLDivElement;
+  const focus = (element: HTMLElement | null | undefined) => {
+    if (!element || element.closest("[hidden],[inert]")) return;
+    element.focus({ preventScroll: true });
+    element.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  };
+  const showDirectory = () => {
+    if (picked()) setLastWorker(picked()!);
+    setDirectory(true);
+    if (picked()) ws.go(taskAt(props.route, "workers"));
+    queueMicrotask(() => focus(pane.querySelector<HTMLElement>('.wcard[aria-selected="true"]') ?? pane.querySelector(".wcard") ?? pane.querySelector(".dock-directory-back")));
+  };
+  const showOverview = () => {
+    setDirectory(false);
+    if (picked()) ws.go(taskAt(props.route, "workers"));
+    queueMicrotask(() => focus(pane.querySelector(".work-dock-roster-open")));
+  };
+  createEffect(on(picked, (id, previous) => {
+    if (id) {
+      setLastWorker(id);
+      queueMicrotask(() => focus(pane.querySelector(".dock-worker-back")));
+    } else if (previous && directory()) {
+      queueMicrotask(() => focus(pane.querySelector('.wcard[aria-selected="true"]')));
+    }
+  }, { defer: true }));
+  return <div class="dock-worker-pages" ref={pane!} on:keydown={e => {
+    if (e.key !== "Escape" || e.defaultPrevented || (e.target as HTMLElement).closest("dialog,[popover]")) return;
+    if (!picked() && !directory()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (picked() && picked() !== VERIFICATION) showDirectory(); else showOverview();
+  }}>
+    <Show when={picked()} keyed fallback={
+      <Show when={directory()} fallback={<WorkOverview model={props.model} now={props.now} route={props.route} onRoster={showDirectory} />}>
+        <section class="dock-worker-directory" aria-label="Worker directory">
+          <button type="button" class="btn dock-directory-back" aria-label="Back to Work details" onClick={showOverview}><I n="arrow-left" s={14} />Work details</button>
+          <div class="dock-directory-heading"><h2>Workers <span class="tnum">{props.model().workers.length}</span></h2>
+            <p>{workersOutcome(props.model().workers, props.model().active.length)}</p></div>
+          <Show when={!first.loading()} fallback={<Skeleton kind="list" label="Loading the workers…" />}>
+            <Show when={!props.model().workers.length}><p class="dock-empty">No workers recorded.</p></Show>
+            <WorkersList m={props.model()} now={props.now} pick={lastWorker()} assignmentsOnly />
+          </Show>
+          <FirstViewNotice view={first} />
+        </section>
       </Show>
-    </div>
-    <SideChat taskId={props.id} defaults={() => taskSettings(m())} />
-  </Page></ResultScope.Provider>;
+    }>{id => {
+      const label = () => id === CORTEX ? "Coordinator" : id === VERIFICATION ? "Runtime verification"
+        : workerLabel(props.model().workers.find(w => w.id === id) ?? { role: "Worker" });
+      const loading = () => first.loading() && id !== CORTEX && id !== VERIFICATION;
+      return <section class="livepane dock-worker-detail" data-worker-id={id} aria-label={`${label()} activity`} aria-busy={loading() || undefined}>
+        <button type="button" class="btn dock-worker-back" onClick={id === VERIFICATION ? showOverview : showDirectory} aria-label={id === VERIFICATION ? "Back to Work details" : "Back to all workers"}>
+          <I n="arrow-left" s={14} />{id === VERIFICATION ? "Work details" : `All ${props.model().workers.length} workers`}
+        </button>
+        <Show when={!loading()} fallback={<Skeleton kind="activity" label="Loading activity…" />}>
+          <WorkerPane model={props.model} pick={id} now={props.now} positions={positions} />
+        </Show>
+        <FirstViewNotice view={first} />
+      </section>;
+    }}</Show>
+  </div>;
 }
 
 /** A task's Work details: the list of who works on it, and the picked one's activity beside it. */
@@ -1362,26 +1714,14 @@ export function TaskWorkers(props: { model: Accessor<SessionModel>; now: number;
   const waitsForWorker = () => first.loading() && props.pick !== CORTEX && props.pick !== VERIFICATION;
   return <div class="task-body live">
     <section class="task-panel" aria-label="Workers" aria-busy={first.loading() ? "true" : undefined}>
-      <Show when={!first.loading()} fallback={<Skeleton kind="list" label="Loading the workers…" class="ws-skel-pane" />}><WorkersList m={m()} now={props.now} pick={props.pick} /><WaitingBranches m={m()} /></Show>
+      <Show when={!first.loading()} fallback={<Skeleton kind="list" label="Loading the workers…" class="ws-skel-pane" />}><WorkersList m={m()} now={props.now} pick={props.pick} /></Show>
       <FirstViewNotice view={first} class="ws-skel-pane" />
     </section>
     <section class="livepane" aria-label={`${props.pick === CORTEX ? "Coordinator" : props.pick === VERIFICATION ? "Runtime verification" : pickedWorkerLabel()} activity`} aria-busy={waitsForWorker() ? "true" : undefined}><WorkerPicker m={m()} now={props.now} pick={props.pick} onPick={props.onPick} />
       <Show when={!waitsForWorker()} fallback={<Skeleton kind="activity" label="Loading activity…" />}><WorkerPane model={props.model} pick={props.pick} now={props.now} /></Show></section>
   </div>;
 }
-/** Runtime wait facts belong with the task's work, not the conversation's action notices. */
-function WaitingBranches(props: { m: SessionModel }) {
-  const waits = () => props.m.view.task.orchestrationWaits ?? [];
-  return <Show when={waits().length > 0}><section class="note-panel" aria-label="Waiting branches">
-    <strong>Waiting branches</strong><ul class="ws-wait-list"><For each={waits()}>{wait => <li>
-      <span>{wait.node ?? "Current step"}</span>{": "}{resourceWaitLabel(wait.reason) ?? wait.reason.replace(/_/g, " ")}{" · Next: "}{wait.nextActor === "owner" ? "you" : wait.nextActor === "task" ? "holding task" : "system"}{" · "}
-      {wait.resumeWhen === "memory_recovers" ? "Resumes when memory pressure eases"
-        : wait.resumeWhen === "resource_slot_released" ? "Resumes when a slot opens"
-        : `resumes when ${wait.resumeWhen.replace(/_/g, " ")}`}{wait.recheckAt && <>{" · Recheck "}<time datetime={wait.recheckAt}>{new Date(wait.recheckAt).toLocaleString()}</time></>}{" · Plan revision "}{wait.revision}{wait.assignmentRef && <>{" · Assignment "}{wait.assignmentRef}</>}
-    </li>}</For></ul>
-  </section></Show>;
-}
 /** The worker a Work details view opens on when none is named. */
-export const firstWorker = (m: SessionModel) => firstPick(m);
+export const firstWorker = (m: SessionModel) => m.workers.length ? firstPick(m) : VERIFICATION;
 /** A task session's one-second clock, for elapsed times. */
 export const useSessionClock = useTicker;

@@ -1,7 +1,8 @@
+import { taskBranch } from "./task-branch";
 import { externalWaiters } from "./session-model";
-import { createEffect, createMemo, createSignal, For, on, Show, type JSX } from "solid-js";
-import { capabilityOf, taskRenamable, type Task } from "@cortex/workspace-domain";
-import { asOf, automaticAcceptanceHold, checkCounts, clock, dayClock, engineLimits, humanStatus, nothingToCommit, sameBranch, windowTitle, sprintModeLabel, sprintTitle, type TaskView } from "./selectors";
+import { createEffect, createMemo, createSignal, on, Show, type JSX } from "solid-js";
+import { capabilityOf, taskRenamable, type Activity, type Task, type Worker } from "@cortex/workspace-domain";
+import { asOf, automaticAcceptanceHold, clock, dayClock, engineLimits, humanStatus, nothingToCommit, ownerHold, sameBranch, windowTitle, sprintModeLabel, sprintTitle, type TaskView } from "./selectors";
 import { useWs } from "./ctx";
 import { taskActionsFor } from "./task-actions-model";
 import { TaskMenuButton } from "./task-menu-trigger";
@@ -11,11 +12,13 @@ import { FieldEdit } from "./field-edit";
 
 import { A, FactLine, I, Keyed, Modal, Pop } from "./kit";
 import { ActionBar, revealWhenCut } from "./layout";
-import { behindTarget, conflictLine, finishBlocked, mergeControls, taskCheckout } from "./review-model";
-import { pauseSettingsPage, checkedResult, checksOf, checkWhy, closeBlocked, closeConsequences, contextLine, editedFiles, externalDoneBlocked, externalExitPending, languageLabel, modeLabel, pausedExternalClose, pausedExternalCloseBlocked, resumeState, sessionModel, stateChip, stoppedAt, stopLabel, taskSettings, tokens, unconfirmedState, usesMachineRoute, workerLabel, workerModel, workerState, workersOutcome, type SessionModel } from "./session-model";
-import { CHECK_ICON, VERIFICATION } from "./worker";
+import { behindTarget, checksLine, conflictLine, finishBlocked, mergeControls, taskCheckout } from "./review-model";
+import { pauseSettingsPage, checkedResult, checksOf, closeBlocked, closeConsequences, contextLine, duration, elapsedOf, externalDoneBlocked, externalExitPending, languageLabel, modeLabel, pausedExternalClose, pausedExternalCloseBlocked, resumeState, sessionModel, stateChip, stoppedAt, stopLabel, taskSettings, tokens, unconfirmedState, usesMachineRoute, workerLabel, workerState, type SessionModel } from "./session-model";
+import { StopCommand, VERIFICATION } from "./worker";
 import { archiveBlocked, ARCHIVE_STOP_UNCONFIRMED } from "./git-actions-model";
 import { spendRows, StallBadge, useLiveSpend } from "./task-spend";
+import { CheckRows } from "./review";
+import { WorkFold } from "./work-dock";
 import { LoadingStrip } from "./skeleton";
 
 const useModel = (id: () => string) => {
@@ -43,15 +46,16 @@ export function BranchChip(props: { view: TaskView }) {
   const ws = useWs();
   const m = useModel(() => props.view.id);
   const t = () => props.view.task;
+  const branch = () => taskBranch(props.view);
   const worktree = () => t().checkout.kind === "worktree";
   const terminalReason = () => worktree() ? "The terminal opens in the project folder only. Open it from the project board." : undefined;
   const uncommitted = () => taskCheckout(ws.store.state(), t())?.files.length ?? m()?.session.changes?.files;
-  return <>
-    <button class="chip branch-chip" popovertarget="m-wt" aria-label={`${worktree() ? "Worktree" : "Project folder"}${t().checkout.branch ? ` ${t().checkout.branch}` : ""}`}><I n="branch" s={12} /><span class="w-wide">{worktree() ? "Worktree" : "Project folder"}</span><Show when={t().checkout.branch}><span data-tooltip-cut="" class="mono trunc" style={{ "max-width": "170px" }}>{t().checkout.branch}</span></Show></button>
+  return <Show when={props.view.project.hasGit !== false}>
+    <button class="chip branch-chip" popovertarget="m-wt" aria-label={`${worktree() ? "Worktree" : "Project folder"}${branch() ? ` ${branch()}` : ""}`}><I n="branch" s={12} /><Show when={branch()} fallback={<span>{worktree() ? "Worktree" : "Project folder"}</span>}><span data-tooltip-cut="" class="mono trunc" style={{ "max-width": "170px" }}>{branch()}</span></Show></button>
     <Pop id="m-wt" class="pop-anchor" align="left" label="Checkout" style={{ width: "300px", padding: "10px 12px" }}>
       <div class="st st-idle" style={{ "margin-bottom": "8px" }}><I n="branch" s={12} />{worktree() ? "Separate worktree" : "Project folder"}</div>
       <dl class="kv">
-        <Show when={t().checkout.branch}><dt>Branch</dt><dd class="mono">{t().checkout.branch}</dd></Show>
+        <Show when={branch()}>{name => <><dt>Branch</dt><dd class="mono">{name()}</dd></>}</Show>
         <Show when={m()?.session.base}>{b => <><dt>Base</dt><dd class="mono">{b().branch}</dd></>}</Show>
         <Show when={props.view.target}><dt>{sameBranch(t(), props.view.target) ? "Target branch" : "Merge into"}</dt><dd class="mono">{props.view.target}</dd></Show>
         <Show when={uncommitted() !== undefined}><dt>Uncommitted</dt><dd>{uncommitted() ? `${uncommitted()} files` : "None"}</dd></Show>
@@ -67,7 +71,7 @@ export function BranchChip(props: { view: TaskView }) {
         <Show when={terminalReason()}>{reason => <p id="worktree-terminal-reason" class="cap muted">{reason()}</p>}</Show>
       </Show>
     </Pop>
-  </>;
+  </Show>;
 }
 
 /** The strip on the task page that says why the main action in the title band is off. */
@@ -76,8 +80,9 @@ export const taskWhyId = (id: string) => `task-why-${id}`;
 export function titleBlock(m: SessionModel): string | null {
   const v = m.view, t = v.task;
   if (t.status === "ready_to_merge" && m.mode === "review" && !t.integrationFacts?.alreadyInTarget) {
+    if (v.project.hasGit === false) return closeBlocked(m);
     if (sameBranch(t, v.target)) return t.integrationFacts?.commitAvailable ? finishBlocked(t) : null;
-    return v.project.hasGit !== false ? finishBlocked(t) : closeBlocked(m);
+    return finishBlocked(t);
   }
   if (m.mode === "ended") return closeBlocked(m);
   if (m.mode === "closed") return archiveBlocked(t, v.machine) ?? null;
@@ -89,15 +94,15 @@ export function titleBlock(m: SessionModel): string | null {
  * the Git controls and the task menu. Its state reads in the strip under the tabs, the sidebar and the composer; Start, Stop
  * and Resume are the composer's action button and stay in the menu. Offline and unconfirmed tasks offer nothing that could mislead.
  */
-export function TaskActions(props: { view: TaskView; git?: JSX.Element; place?: "conversation" }) {
+export function TaskActions(props: { view: TaskView; git?: JSX.Element; place?: "conversation"; closeInDock?: boolean }) {
   const ws = useWs();
   const model = useModel(() => props.view.id);
   const actions = createMemo(() => taskActionsFor(props.view, ws));
   const action = (id: string) => actions().find(a => a.id === id);
   const task = () => props.view.task;
   const canMessage = () => ws.can(capabilityOf("send_message"));
-  const closePrimary = () => model()?.mode === "ended" || (model()?.mode === "review" && task().status === "ready_to_merge"
-    && (task().integrationFacts?.alreadyInTarget || (sameBranch(task(), props.view.target) ? !task().integrationFacts?.commitAvailable : props.view.project.hasGit === false)));
+  const closePrimary = () => !props.closeInDock && (model()?.mode === "ended" || (model()?.mode === "review" && task().status === "ready_to_merge"
+    && (props.view.project.hasGit === false || task().integrationFacts?.alreadyInTarget || (sameBranch(task(), props.view.target) && !task().integrationFacts?.commitAvailable))));
   const closeLabel = () => model()?.mode === "ended" || task().integrationFacts?.alreadyInTarget
     || (sameBranch(task(), props.view.target) && nothingToCommit(task())) ? "Close task…" : "Close as is…";
   const Button = (p: { id: string; line?: boolean; css?: string; label?: string; icon?: boolean }) =>
@@ -112,7 +117,7 @@ export function TaskActions(props: { view: TaskView; git?: JSX.Element; place?: 
     </button>}</Show>;
   const conversation = () => {
     const route = ws.router.route();
-    return route.name === "task" && route.task === props.view.id && !route.tab && !route.live;
+    return route.name === "task" && route.task === props.view.id;
   };
   const next = () => <>
     <Show when={closePrimary()}><Button id="close" label={closeLabel()} /></Show>
@@ -138,7 +143,7 @@ export function TaskActions(props: { view: TaskView; git?: JSX.Element; place?: 
         to={{ name: "task", machine: props.view.machine.id, task: props.view.id, tab: "changes", sub: "diff" }}>{a().label}</A>}</Show>
       {next()}
     </Show>
-    <Show when={!task().archive}><Button id="archive" line css="tb-archive" icon /></Show>
+    <Show when={!conversation() && !task().archive}><Button id="archive" line css="tb-archive" icon /></Show>
     {props.git}
     <TaskMenuButton view={props.view} label="Task actions" />
   </>;
@@ -151,15 +156,19 @@ const Kv = (props: { rows: [string, string, boolean?][] }) => {
   const rows = () => { const seen = new Map<string, number>(); return props.rows.filter(r => r[1]).map(r => { const n = seen.get(r[0]) ?? 0; seen.set(r[0], n + 1); return { key: `${r[0]}#${n}`, r }; }); };
   return <dl class="kv"><Keyed each={rows()} by={x => x.key}>{x => <><dt>{x().r[0]}</dt><dd class={x().r[2] ? "mono" : undefined}>{x().r[1]}</dd></>}</Keyed></dl>;
 };
-function SessionPanel(props: { m: SessionModel; pick: string | null }) {
+export function TaskWorkDetails(props: { m: SessionModel; now: number; progress: string; plan?: JSX.Element; roster?: JSX.Element }) {
   const ws = useWs();
   const m = () => props.m;
+  const [stopping, setStopping] = createSignal<{ worker: Worker; item: Activity } | null>(null);
   const t = () => m().view.task;
   const spend = useLiveSpend(t);
   const taskSpendRows = createMemo(() => spendRows(spend()));
   // Rows carry only what is known: a figure nobody reported is left out, and a section with no rows goes with it.
   const usage = (): [string, string][] => {
     const s = m().session, context = contextLine(s.context), rows: [string, string][] = [];
+    const elapsed = duration(elapsedOf(s.coordinator, props.now));
+    if (elapsed) rows.push(["Coordinator elapsed", elapsed]);
+    if (s.coordinator.usage !== null) rows.push(["Coordinator usage", tokens(s.coordinator.usage)]);
     if (context) rows.push(["Context", context]);
     if (s.tokens !== null) rows.push(["Task tokens", tokens(s.tokens)]);
     if (s.planUsage) rows.push(["Plan", `${s.planUsage.percent}%, snapshot ${clock(s.planUsage.observedAt)}`]);
@@ -171,16 +180,25 @@ function SessionPanel(props: { m: SessionModel; pick: string | null }) {
     const seen = asOf(w.observedAt, ws.store.clock());
     return [[windowTitle(r, w), `${w.usedPercent}% of this week${w.resetAt ? `, resets ${dayClock(w.resetAt)}` : ""}${seen?.stale ? `, ${seen.text.toLowerCase()}` : ""}`]];
   }));
-  const chip = () => stateChip(m());
+  const chip = (): ReturnType<typeof stateChip> => {
+    const decision = m().view.liveDecision;
+    if (decision && m().mode === "live") return decision.kind === "permission"
+      ? { icon: "shield", tone: "st-warn", text: "Permission needed" }
+      : { icon: "question", tone: "st-warn", text: "Question for you" };
+    return stateChip(m());
+  };
   const settings = () => taskSettings(m());
   const checks = createMemo(() => checksOf(m()));
-  const counts = () => checkCounts(checks());
+
   const limits = createMemo(() => engineLimits(ws.store.state(), m().view.machine));
   const open = () => m().open.length;
   const paused = () => m().mode === "paused" || m().mode === "stopping";
-  const selected = () => m().workers.find(w => w.id === props.pick) ?? null;
-  const shownChecks = () => checks().filter(c => c.outcome !== "passed").slice(0, 5);
-  const hiddenChecks = () => checks().filter(c => c.outcome !== "passed").length - shownChecks().length;
+  const reportedChecks = createMemo(() => checks().filter(c => c.blocking !== false));
+  const checkSummary = () => reportedChecks().length ? checksLine(reportedChecks()) : "Informational only";
+  const currentWorkers = createMemo(() => m().mode === "live" ? m().active.filter(w => !w.superseded && w.replacedIn === undefined) : []);
+  const hold = () => ownerHold(m().view);
+  const attention = () => (m().mode === "live" && (m().view.liveDecision?.headline || m().view.liveDecision?.text)) || (hold()?.nextActor === "owner" ? humanStatus(hold()!.reason) : "");
+  const showDecision = createMemo(() => !!attention() && taskActionsFor(m().view, ws).find(a => a.id === (m().view.liveDecision ? "answer" : "needed")));
   const checkout = createMemo(() => taskCheckout(ws.store.state(), t()));
   const blocks = () => ws.store.state().tasks.filter(x => x.dependencies.includes(t().id)).length;
   const note = () => {
@@ -190,7 +208,7 @@ function SessionPanel(props: { m: SessionModel; pick: string | null }) {
         : a.active ? "Handoff recorded. Stop requests cancellation; manual actions wait for confirmation."
         : "Open Changes for the available merge actions.";
     }
-    if (m().view.automaticFact) return "";
+    if (m().view.automaticFact || m().view.unknown) return "";
     if (m().view.ownerIntegration) return humanStatus(m().view.ownerIntegration!.reason);
     if (t().conflict === "resolving") return `Handed over by you${t().merge?.handedAt != null ? ` at ${clock(t().merge!.handedAt)}` : ""}. You can stop it and take over at any time.`;
     if (t().conflict !== "none") return "Resolve it yourself, resolve it automatically or abort the merge.";
@@ -201,25 +219,29 @@ function SessionPanel(props: { m: SessionModel; pick: string | null }) {
       return run?.action === "retry_task" ? "Continue lets the coordinator decide the next step from the recorded state; nothing is replayed. Or send a message."
         : run?.kind === "evidence" || run?.kind === "automatic" ? run.why : "";
     }
-    if (t().status === "review") return `Finished. Accepting v${t().result?.version ?? ""} is your decision.`;
+    if (t().status === "review" && t().result) return `Result v${t().result!.version} is ready for your review.`;
     if (t().status === "ready_to_merge") return t().acceptance ? "Waiting for you to confirm." : m().view.project.hasGit === false ? "Review the result before closing the task." : sameBranch(t(), m().view.target) ? "Nothing is committed or closed without your confirmation." : "Nothing merges without your confirmation.";
     if (m().mode === "ended") return resumeState(m().view)?.why || "The run ended. Close task moves it to Done and keeps what was done.";
-    if (m().mode === "closed" && t().status === "done") return "Archive keeps the task and its work without another confirmation.";
     // A pause whose stop or process exit is not confirmed cannot be resumed yet; it says so instead of offering Resume.
     if (m().mode === "paused" && resumeState(m().view)?.kind === "evidence") return resumeState(m().view)!.why;
-    return m().mode === "live" && m().view.sprint?.runMode !== "automatic" ? `${open() ? `${open()} question${open() === 1 ? "" : "s"} for you. ` : ""}${chip().next ? `Next step is ${chip().next}.` : ""}`.trim() : paused() ? "Resume, or send any message. Nothing was deleted." : "";
+    return paused() ? "Resume, or send any message. Nothing was deleted." : "";
   };
   const base = () => { const b = m().session.base; if (!b) return []; const behind = behindTarget(checkout(), b.branch); return [["Base", behind ? `${b.branch}, ${behind} behind` : b.branch, true] as [string, string, boolean]]; };
+  const workerAt = (worker: string) => ({ name: "task" as const, machine: m().view.machine.id, task: m().view.id, tab: "workers" as const, worker });
   const uncommitted = (): [string, string][] => { const c = checkout(); return c ? [["Uncommitted", c.files.length ? `${c.files.length} files` : "None"]] : m().session.changes ? [["Uncommitted", `${m().session.changes!.files} files`]] : []; };
   return <>
-    <div class="ins-sec">
-      <div class="ins-h"><span>State</span></div>
-      <div class={`st ${chip().tone}`} style={{ "margin-bottom": "6px" }}><I n={chip().icon} s={14} class={chip().spin ? "spin" : undefined} />{chip().text}{chip().wide ?? ""}
+    <div class="ins-sec work-now">
+      <div class="ins-h work-eyebrow"><span>State</span></div>
+      <div class="work-now-title"><I n={chip().icon} s={14} class={`${chip().tone}${chip().spin ? " spin" : ""}`} />{chip().text}{chip().wide ?? ""}
         {/* The next step, which the title band no longer shows, unless the note below already names it. */}
-        <Show when={chip().next && !String(note() ?? "").includes(chip().next!)}><I n="chevron-right" s={12} class="faint" /><span class="muted">{chip().next}</span></Show></div>
-      <Show when={note()}><div class="cap muted">{note()}</div></Show>
+        <Show when={chip().next && !attention() && m().mode !== "live" && !String(note() ?? "").includes(chip().next!)}><I n="chevron-right" s={12} class="faint" /><span class="muted">{chip().next}</span></Show></div>
+      <Show when={props.progress && props.progress !== chip().text}><div class="cap muted" aria-label="Runtime phase">{props.progress}</div></Show>
+      <Show when={attention()} fallback={<Show when={note()}><div class="cap muted">{note()}</div></Show>}>
+        {why => <><div class="work-attention" classList={{ "work-attention-preview": !!showDecision() }}>{why()}</div><Show when={showDecision()}>{action =>
+          <button type="button" class="btn btn-line btn-sm" onClick={() => action().run()}>{action().label}</button>}</Show></>}
+      </Show>
       <Show when={pauseSettingsPage(m().view)}>{page => <div class="cap"><A class="lnk" to={{ name: "settings", section: "orchestration", machine: m().view.machine.id, page: page() }}>Open Engines and models</A></div>}</Show>
-      <Show when={!note() && !m().view.unknown && m().view.fact.text !== chip().text + (chip().wide ?? "")}><div class="cap muted"><FactLine fact={m().view.fact} /></div></Show>
+      <Show when={!note() && !attention() && !m().view.unknown && m().view.fact.text !== props.progress && m().view.fact.text.toLowerCase() !== t().observedPhase && m().view.fact.text !== chip().text + (chip().wide ?? "")}><div class="cap muted"><FactLine fact={m().view.fact} /></div></Show>
     </div>
     <Show when={t().archive?.stopUnconfirmed || t().archiveHold === "unconfirmed" && t().process === "unknown"}>
       <div class="cap st-warn">{ARCHIVE_STOP_UNCONFIRMED}</div>
@@ -228,55 +250,70 @@ function SessionPanel(props: { m: SessionModel; pick: string | null }) {
       <div class="ins-sec"><div class="ins-h"><span>Stop effect</span></div>
         <Kv rows={[["Workers", `Stopped${stoppedAt(m()) === null ? "" : ` at ${clock(stoppedAt(m()))}`}`], ["Checkout", "Untouched"], ["Decisions", open() ? `${open()} still open` : "None open"], ["Queue", `${m().queue.length} kept`]]} /></div>
     </Show>
-    <Show when={selected()}>{w => <div class="ins-sec"><div class="ins-h"><span>Selected worker</span></div>
-      <Kv rows={[["Worker", workerLabel(w())], ["State", workerState(w()).label], ["Model", workerModel(w(), ws.route)], ...(w().scope.length ? [["Scope", w().scope.join(", "), true] as [string, string, boolean]] : []), ["Edited", `${editedFiles(w()).files} files, +${editedFiles(w()).add} −${editedFiles(w()).del}`], ["Commands", `${w().activity.filter(a => a.command).length} run`]]} /></div>}</Show>
-    <div class="ins-sec">
-      <div class="ins-h"><span>{t().checkout.kind === "worktree" ? "Worktree" : "Checkout"}</span></div>
-      <Kv rows={[...(t().checkout.kind === "worktree" ? [["Path", (t().checkout as { path: string }).path, true] as [string, string, boolean]] : []), ["Branch", t().checkout.branch, true], ...base(), [sameBranch(t(), m().view.target) ? "Target branch" : "Merge into", m().view.target, true], ...uncommitted(), ["Conflicts", t().merge && t().conflict !== "none" ? (ws.store.mode === "real" && !t().merge!.files.length ? "No paths displayed" : conflictLine(t().merge!)) : "None"]]} />
-    </div>
-    <Show when={m().view.sprint}>{s => <div class="ins-sec"><div class="ins-h"><span>Sprint</span></div>
-      <Kv rows={[["Sprint", sprintTitle(s())], ["Run mode", sprintModeLabel[s().runMode]], ["Blocks", `${blocks()} task${blocks() === 1 ? "" : "s"}`]]} /></div>}</Show>
-    <Show when={checks().length > 0}>
-      <div class="ins-sec"><div class="ins-h"><span>Checks</span></div>
-        <div class="chk-sum">
-          <Show when={counts().passed}><span class="st st-ok"><I n="check-circle" s={12} />{counts().passed} passed</span></Show>
-          <Show when={counts().failed}><span class="st st-bad"><I n="x-circle" s={12} />{counts().failed} failed</span></Show>
-          <Show when={counts().not_run}><span class="st st-idle"><I n="circle" s={12} />{counts().not_run} not run</span></Show>
-          <Show when={counts().unverified}><span class="st st-idle"><I n="help" s={12} />{counts().unverified} unverified</span></Show>
+    <Show when={currentWorkers().length}><section class="ins-sec work-now-workers">
+      <div class="ins-h work-eyebrow"><span>Current workers</span></div>
+        <div>
+          <Keyed each={currentWorkers().slice(0, 3)} by={w => w.id}>{w => {
+            const f = () => workerState(w());
+            const brief = () => (w().waitsFor ? `Waits for ${w().waitsFor}` : w().now ?? w().goal).trim().split("\n")[0];
+            const command = () => w().status === "working" && w().activity.find(a => a.command?.state === "running");
+            return <><A to={workerAt(w().id)} class="work-dock-worker" data-tooltip={brief() || undefined}>
+              <span class="work-dock-worker-line">
+                <strong class="trunc">{workerLabel(w())}</strong><span class={`st ${f().tone}`}>{f().label}</span>
+                <span class="tnum">{duration(elapsedOf(w(), props.now))}</span>
+              </span>
+              <Show when={brief()}><span class="work-dock-worker-goal trunc">{brief()}</span></Show>
+            </A>
+            <Show when={command()}>{item => <div class="work-dock-running-command">
+              <I n="terminal" s={12} /><code class="trunc">{item().text}</code>
+              <button type="button" class="btn btn-line btn-sm" {...ws.needs("stop_command")}
+                onClick={() => { if (!ws.gate("stop_command")) setStopping({ worker: w(), item: item() }); }}>Stop…</button>
+            </div>}</Show>
+            </>;
+          }}</Keyed>
         </div>
-        <For each={shownChecks()}>{c => <><div class="chk"><I n={CHECK_ICON[c.outcome].icon} s={14} class={CHECK_ICON[c.outcome].tone} /><span class="trunc">{c.name}</span><span class="src">{c.outcome === "not_run" ? "Not run" : c.outcome === "unverified" ? "Unverified" : "Failed"}</span></div>
-          <div class="ws-chk-why">{checkWhy(c)}</div></>}</For>
-        <Show when={hiddenChecks() > 0}><div class="cap faint">{hiddenChecks()} more in the result</div></Show>
-      </div>
-    </Show>
-    <Show when={m().workers.length > 0}>
-      <div class="ins-sec"><div class="ins-h"><span>Workers</span><span>{workersOutcome(m().workers, m().active.length)}</span></div>
-        <Keyed each={m().workers} by={w => w.id}>{w => { const f = () => workerState(w()); return <A class="wins ws-wins" to={{ name: "task", machine: m().view.machine.id, task: m().view.id, tab: "workers", worker: w().id }}><I n={f().icon} s={14} class={`${f().spin ? "spin " : ""}${f().tone === "st-idle" ? "faint" : f().tone}`} /><span class="trunc">{workerLabel(w())}</span><span class={`st ${f().tone}`}>{f().label}</span></A>; }}</Keyed>
-      </div>
-    </Show>
-    <div class="ins-sec"><div class="ins-h"><span>Route and access</span></div>
-      {/* Until the task's saved route is read, a placeholder: never the machine's defaults standing in for the task's own. */}
-      <Show when={ws.store.taskRouteKnown?.(m().view.id) ?? true} fallback={<LoadingStrip label="Reading this task's route" class="ws-route-pending" />}>
-        <Kv rows={[["Coordinator model", ws.route(settings()) ?? ""], ...(ws.store.state().options.modes.length ? [["Access", modeLabel(settings().mode)] as [string, string]] : []), ...(ws.store.state().options.languages.length ? [["Language", languageLabel(settings().language)] as [string, string]] : [])]} />
-        <Show when={usesMachineRoute(m()) && ws.route(settings())}><div class="cap faint">What this machine sets for every task.</div></Show>
-      </Show></div>
-    {/* What the task spent, as its engines reported it (`native_progress`). */}
-    <Show when={taskSpendRows().length > 0}>
-      <div class="ins-sec"><div class="ins-h"><span>Spend</span></div><Kv rows={taskSpendRows()} /></div>
-    </Show>
-    <Show when={usage().length > 0}>
-      <div class="ins-sec"><div class="ins-h"><span>Usage</span></div><Kv rows={usage()} /></div>
-    </Show>
-    <Show when={limitRows().length > 0}>
-      <div class="ins-sec"><div class="ins-h"><span>Engine limits</span></div><Kv rows={limitRows()} /></div>
-    </Show>
+      <Show when={currentWorkers().length > 3}><span class="cap muted">{currentWorkers().length - 3} more in the worker list</span></Show>
+    </section></Show>
+    <div class="work-folds">
+      {props.plan}
+      {props.roster}
+      <WorkFold defer label={t().result ? `Checks · v${t().result!.version}` : checks().length ? "Worker checks" : "Verification"} icon="check-circle" value={checks().length ? checkSummary() : undefined}
+        tone={reportedChecks().some(c => c.kind !== "manual" && c.outcome === "failed") ? "st-bad" : undefined}>
+        <Show when={checks().length}><div class="work-check-source">{t().result ? `Result v${t().result!.version}` : "Worker reports"}</div>
+          <CheckRows checks={checks()} all foldPassed />
+        </Show>
+        <A class="lnk" to={workerAt(VERIFICATION)}>Runtime verification</A>
+      </WorkFold>
+      <Show when={m().view.project.hasGit !== false}><WorkFold label={t().checkout.kind === "worktree" ? "Worktree" : "Checkout"} icon="branch" value={t().checkout.branch}>
+        <Kv rows={[...(t().checkout.kind === "worktree" ? [["Path", (t().checkout as { path: string }).path, true] as [string, string, boolean]] : []), ["Branch", t().checkout.branch, true], ...base(), [sameBranch(t(), m().view.target) ? "Target branch" : "Merge into", m().view.target, true], ...uncommitted(), ["Conflicts", t().conflict === "none" ? "None" : t().merge?.files.length ? conflictLine(t().merge!) : "No paths displayed"]]} />
+        <Show when={ws.terminalAvailable() && t().checkout.kind === "main"}>
+          <button class="btn btn-line btn-sm ws-mt8" type="button" onClick={() => { if (!ws.panels.terminalOpen()) ws.toggleTerminal(); }}>Open terminal here</button>
+        </Show>
+      </WorkFold></Show>
+      <WorkFold label="Run details" icon="settings">
+        <Show when={m().view.sprint}>{s => <div class="ins-sec"><div class="ins-h"><span>Sprint</span></div>
+          <Kv rows={[["Sprint", sprintTitle(s())], ["Run mode", sprintModeLabel[s().runMode]], ["Blocks", `${blocks()} task${blocks() === 1 ? "" : "s"}`]]} /></div>}</Show>
+        <div class="ins-sec"><div class="ins-h"><span>Route and access</span></div>
+          {/* Until the task's saved route is read, a placeholder: never the machine's defaults standing in for the task's own. */}
+          <Show when={ws.store.taskRouteKnown?.(m().view.id) ?? true} fallback={<LoadingStrip label="Reading this task's route" class="ws-route-pending" />}>
+            <Kv rows={[["Coordinator model", ws.route(settings()) ?? ""], ...(ws.store.state().options.modes.length ? [["Access", modeLabel(settings().mode)] as [string, string]] : []), ...(ws.store.state().options.languages.length ? [["Language", languageLabel(settings().language)] as [string, string]] : [])]} />
+            <Show when={usesMachineRoute(m()) && ws.route(settings())}><div class="cap faint">What this machine sets for every task.</div></Show>
+          </Show></div>
+        {/* What the task spent, as its engines reported it (`native_progress`). */}
+        <Show when={taskSpendRows().length > 0}>
+          <div class="ins-sec"><div class="ins-h"><span>Spend</span></div><Kv rows={taskSpendRows()} /></div>
+        </Show>
+        <Show when={usage().length > 0}>
+          <div class="ins-sec"><div class="ins-h"><span>Usage</span></div><Kv rows={usage()} /></div>
+        </Show>
+        <Show when={limitRows().length > 0}>
+          <div class="ins-sec"><div class="ins-h"><span>Engine limits</span></div><Kv rows={limitRows()} /></div>
+        </Show>
+      </WorkFold>
+    </div>
+    <StopCommand target={stopping()} onClose={() => setStopping(null)} />
   </>;
 }
-export function TaskInspector(props: { id: string; pick: string | null }) {
-  const m = useModel(() => props.id);
-  return <Show when={m()}>{model => <SessionPanel m={model()} pick={props.pick === VERIFICATION ? null : props.pick} />}</Show>;
-}
-
 /** External completion is an owner record, never a check, acceptance or Git operation. */
 export function ExternalDoneDialog(props: { taskId: string | null; how: "external" | "already_in_target"; onClose: () => void }) {
   const ws = useWs();
@@ -351,13 +388,14 @@ export function CloseDialog(props: { taskId: string | null; onClose: () => void;
     setChoice("as_is");
     setRefused(null);
     const model = m();
-    setReviewedHold(id && model && (automaticAcceptanceHold(model.view) || unconfirmedState(model)?.kind === "records") ? signature(model) : null);
+    setReviewedHold(id && model && (automaticAcceptanceHold(model.view) || ownerHold(model.view)?.code === "task_effects_unsettled" || unconfirmedState(model)?.kind === "records") ? signature(model) : null);
   }));
   const paused = () => m()?.mode === "paused";
   // A failed or cancelled run has nothing left to stop or keep working on.
   const ended = () => m()?.mode === "ended";
   const records = () => !!m() && unconfirmedState(m()!)?.kind === "records";
   const automaticHold = () => !!m() && automaticAcceptanceHold(m()!.view);
+  const unknownEffect = () => { const hold = m() && ownerHold(m()!.view); return hold?.code === "task_effects_unsettled" && hold.nextActor === "owner" ? hold : null; };
   const [closing, setClosing] = createSignal(false);
   const blocked = () => {
     const model = m();
@@ -388,20 +426,20 @@ export function CloseDialog(props: { taskId: string | null; onClose: () => void;
     <Show when={m()}>{model => <>
       <div class="dlg-h"><h2>Close “{model().view.task.title}”?</h2><button data-tooltip="" class="ib" aria-label="Keep working" onClick={() => props.onClose()}><I n="x" /></button></div>
       <div class="dlg-b">
-        <ul class="conseq"><Keyed each={closeConsequences(model())} by={l => `${l.icon}:${l.text}`}>{l => <li><I n={l().icon} s={14} /><span>{l().text}</span></li>}</Keyed></ul>
-        <Show when={!records()}><div style={{ display: "grid", gap: "6px" }}>
+        <Show when={unknownEffect()} fallback={<ul class="conseq"><Keyed each={closeConsequences(model())} by={l => `${l.icon}:${l.text}`}>{l => <li><I n={l().icon} s={14} /><span>{l().text}</span></li>}</Keyed></ul>}>{hold => <div class="note-box plain"><I n="alert" s={14} /><span>{hold().reason} Closing as is keeps the command outcome unknown and records the task as not verified.</span></div>}</Show>
+        <Show when={!records() && !unknownEffect()}><div style={{ display: "grid", gap: "6px" }}>
           <label class="rc"><input type="radio" name="close-choice" checked={choice() === "as_is"} onChange={() => setChoice("as_is")} /><span><span class="t">Close as is</span><span class="d">{automaticHold() ? "This finishes the dependency and lets Automatic start the next ready task." : checkedResult(model()) ? "Keep what was done. The checked result and its evidence stay on record, and the task moves to Done." : "Keep what was done and decide about merging later. The result carries a lasting Not verified warning."}</span></span></label>
           <label class="rc danger"><input type="radio" name="close-choice" checked={choice() === "cancel"} onChange={() => setChoice("cancel")} /><span><span class="t">Cancel task</span><span class="d">Nothing from this task is needed. The task moves to Done as Cancelled. The checkout stays until you delete it.{automaticHold() ? " Cancelled dependencies can still keep later queued tasks blocked." : ""}</span></span></label>
         </div></Show>
-        <Show when={!ended() && !automaticHold() && !records()}><Show when={paused()} fallback={<Show when={ws.can(capabilityOf("continue_task"))}><div class="note-box plain"><I n="pause" s={14} /><span>Only want to pause? <button class="lnk" {...ws.needs("stop_task")} onClick={() => { const id = props.taskId!; props.onClose(); ws.stopTask(id); }}>Stop</button> keeps everything and can be resumed. It needs no confirmation.</span></div></Show>}>
+        <Show when={!ended() && !automaticHold() && !records() && !unknownEffect()}><Show when={paused()} fallback={<Show when={ws.can(capabilityOf("continue_task"))}><div class="note-box plain"><I n="pause" s={14} /><span>Only want to pause? <button class="lnk" {...ws.needs("stop_task")} onClick={() => { const id = props.taskId!; props.onClose(); ws.stopTask(id); }}>Stop</button> keeps everything and can be resumed. It needs no confirmation.</span></div></Show>}>
           <div class="note-box plain"><I n="pause" s={14} /><span>Only want to pause? This task is already stopped, and Resume picks it up again.</span></div>
         </Show></Show>
         <Show when={refusal()}>{r => <div class="note-box st-bad" role="alert"><I n="alert" s={14} /><span>{r().message}</span></div>}</Show>
       </div>
       <RequestStatus text={props.taskId && ws.store.pendingTask("close_task", props.taskId) ? REQUESTING.close_task : undefined} />
-      <ActionBar place="dialog" hint={blocked() ?? (automaticHold() || records() ? undefined : "Closing keeps the work. Deleting it is a separate, explicit step in the Archive.")}>
-        <button class="btn btn-line btn-lg" data-autofocus onClick={() => props.onClose()}>{paused() ? "Keep it paused" : ended() || records() ? "Keep it open" : "Keep working"}</button>
-        <Show when={records() || choice() === "as_is"} fallback={<button class="btn btn-danger btn-lg" disabled={closing()} aria-disabled={blocked() ? "true" : undefined} data-why={blocked() ?? undefined} onClick={close}>Cancel task</button>}><button class="btn btn-primary btn-lg" disabled={closing()} aria-disabled={blocked() ? "true" : undefined} data-why={blocked() ?? undefined} onClick={close}>{records() ? "Close as is" : automaticHold() ? "Close as is and continue" : "Close task"}</button></Show>
+      <ActionBar place="dialog" hint={blocked() ?? (automaticHold() || records() || unknownEffect() ? undefined : "Closing keeps the work. Deleting it is a separate, explicit step in the Archive.")}>
+        <button class="btn btn-line btn-lg" data-autofocus onClick={() => props.onClose()}>{paused() ? "Keep it paused" : ended() || records() || unknownEffect() ? "Keep it open" : "Keep working"}</button>
+        <Show when={records() || choice() === "as_is"} fallback={<button class="btn btn-danger btn-lg" disabled={closing()} aria-disabled={blocked() ? "true" : undefined} data-why={blocked() ?? undefined} onClick={close}>Cancel task</button>}><button class="btn btn-primary btn-lg" disabled={closing()} aria-disabled={blocked() ? "true" : undefined} data-why={blocked() ?? undefined} onClick={close}>{records() || unknownEffect() ? "Close as is" : automaticHold() ? "Close as is and continue" : "Close task"}</button></Show>
       </ActionBar>
     </>}</Show>
   </Modal>;

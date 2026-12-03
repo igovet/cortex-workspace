@@ -9,16 +9,40 @@ fn startup_skill_pages_follow_project_read_authority() {
         ("worker", Some("worker-general"), Some("execution"), true),
         ("worker", Some("worker-code-reviewer"), Some("review"), true),
         ("worker", Some("worker-explorer"), Some("execution"), true),
-        ("worker", Some("worker-senior-consultant"), Some("execution"), false),
+        (
+            "worker",
+            Some("worker-senior-consultant"),
+            Some("execution"),
+            false,
+        ),
     ] {
         let tools = cortex_engine::schema::catalogue(role, profile, stage).unwrap();
-        let list = tools.iter().find(|tool| tool["name"] == "list_project_skills");
+        let list = tools
+            .iter()
+            .find(|tool| tool["name"] == "list_project_skills");
         assert_eq!(list.is_some(), expected, "{role} {profile:?} {stage:?}");
-        let skill = tools.iter().find(|tool| tool["name"] == "read_skill").unwrap();
-        assert_eq!(skill["description"].as_str().unwrap().contains("startup catalogue"), expected);
+        let skill = tools
+            .iter()
+            .find(|tool| tool["name"] == "read_skill")
+            .unwrap();
+        assert_eq!(
+            skill["description"]
+                .as_str()
+                .unwrap()
+                .contains("startup catalogue"),
+            expected
+        );
         if let Some(list) = list {
-            assert!(cortex_engine::schema::validate(&list["inputSchema"], &serde_json::json!({"cursor":"exact"})).is_ok());
-            assert!(cortex_engine::schema::validate(&list["inputSchema"], &serde_json::json!({"path":"."})).is_err());
+            assert!(cortex_engine::schema::validate(
+                &list["inputSchema"],
+                &serde_json::json!({"cursor":"exact"})
+            )
+            .is_ok());
+            assert!(cortex_engine::schema::validate(
+                &list["inputSchema"],
+                &serde_json::json!({"path":"."})
+            )
+            .is_err());
         }
     }
 }
@@ -28,7 +52,8 @@ fn sprint_planning_questions_are_grounded_in_project_rules_and_evidence() {
     let tools = cortex_engine::schema::catalogue("coordinator", None, None).unwrap();
     for name in ["user_question_request", "sprint_plan_submit"] {
         let description = tools.iter().find(|tool| tool["name"] == name).unwrap()["description"]
-            .as_str().unwrap();
+            .as_str()
+            .unwrap();
         assert!(description.contains("applicable project rules"));
         assert!(description.contains("implementation"));
         assert!(description.contains("mandatory independent review"));
@@ -41,11 +66,13 @@ fn fresh_execution_and_review_fixes_only_offer_canonical_roles() {
     let schema: Value = serde_json::from_str(include_str!("../schema/tools.json")).unwrap();
     let tools = schema["tools"].as_object().unwrap();
     let plan = tools.values().find(|t| t["name"] == "plan_submit").unwrap();
-    let roles = &plan["inputSchema"]["properties"]["plan"]["properties"]["tasks"]["items"]["properties"]["role"]["enum"];
+    let roles = &plan["inputSchema"]["properties"]["plan"]["properties"]["tasks"]["items"]
+        ["properties"]["role"]["enum"];
     assert_eq!(roles, &serde_json::json!(["explorer", "general"]));
     let mut fix_selectors = 0;
     for tool in tools.values() {
-        let role = &tool["inputSchema"]["properties"]["findings"]["items"]["properties"]["role"]["enum"];
+        let role =
+            &tool["inputSchema"]["properties"]["findings"]["items"]["properties"]["role"]["enum"];
         if !role.is_null() {
             assert_eq!(role, &serde_json::json!(["general"]));
             fix_selectors += 1;
@@ -55,7 +82,8 @@ fn fresh_execution_and_review_fixes_only_offer_canonical_roles() {
     let routing = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../skills/orchestrator/references/worker-routing.md"),
-    ).unwrap();
+    )
+    .unwrap();
     assert!(routing.contains("live plan schema and routing menu"));
 }
 
@@ -161,5 +189,8 @@ fn project_write_offers_binary_content_as_base64() {
         .expect("project_write");
     let description = write["description"].as_str().unwrap();
     assert!(description.contains("base64"), "{description}");
-    assert_eq!(write["inputSchema"]["properties"]["encoding"]["enum"], serde_json::json!(["utf8","base64"]));
+    assert_eq!(
+        write["inputSchema"]["properties"]["encoding"]["enum"],
+        serde_json::json!(["utf8", "base64"])
+    );
 }

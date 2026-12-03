@@ -3,7 +3,7 @@ import type { Task as WireTask } from "@cortex/workspace-contract";
 import { isAutomaticContinuation, isAutomaticQueue, isSprintRunMode, type Sprint, type Task, type TaskOverlay } from "@cortex/workspace-domain";
 import type { ProjectLocator } from "./real";
 
-export type BoardStorage = Pick<Storage, "getItem" | "setItem">;
+export type BoardStorage = Pick<Storage, "getItem" | "setItem"> & Partial<Pick<Storage, "removeItem">>;
 export type CachedBoard = { project: ProjectLocator; items: WireTask[]; product: { tasks: Record<string, TaskOverlay>; sprints: Sprint[] } };
 const KEY = "cw.confirmed-board.v1", MAX = 2_000_000;
 type ArchiveStatus = NonNullable<Task["archive"]>["previousStatus"];
@@ -20,7 +20,8 @@ function board(raw: unknown, legacy = false): CachedBoard {
   const p = raw.project;
   if (![p.projectId,p.name,p.repository,p.openBranch,p.defaultBranch].every(text) || !String(p.repository).startsWith("/") || typeof p.activated !== "boolean") throw Error("cache");
   const project = p as ProjectLocator, items = raw.items.map(t => validate("Task",t));
-  if (new Set(items.map(t => t.taskId)).size !== items.length
+  const taskIds = new Set(items.map(t => t.taskId));
+  if (taskIds.size !== items.length
     || items.some(t => t.automaticContinuation !== undefined && !isAutomaticContinuation(t.automaticContinuation))) throw Error("cache");
   const product = raw.product;
   if (!object(product.tasks) || !Array.isArray(product.sprints) || product.sprints.length > 100) throw Error("cache");
@@ -28,6 +29,8 @@ function board(raw: unknown, legacy = false): CachedBoard {
   for (const [id,value] of Object.entries(product.tasks)) {
     if (!object(value)) throw Error("cache");
     const overlay: TaskOverlay = text(value.title) ? {title:value.title,titleState:"generated"} : {};
+    if (text(value.checkoutBranch)) overlay.checkoutBranch = value.checkoutBranch;
+    if (text(value.checkoutBranchSelection)) overlay.checkoutBranchSelection = value.checkoutBranchSelection;
     if (ids(value.dependencies)) overlay.dependencies=value.dependencies;
     if (typeof value.planning === "boolean") overlay.planning=value.planning;
     if (typeof value.purged === "boolean") overlay.purged=value.purged;
@@ -58,7 +61,7 @@ function board(raw: unknown, legacy = false): CachedBoard {
     if (s.automaticQueue !== undefined && (legacy || (s.runMode !== "automatic" && s.runMode !== "hybrid") || !isAutomaticQueue(s.automaticQueue))) throw Error("cache");
     const hold = isAutomaticQueue(s.automaticQueue) ? s.automaticQueue : null;
     // A member the service already deleted is never on the board again.
-    if (s.taskIds.some(id => tasks[id]?.purged !== true && !items.some(t => t.taskId === id))) throw Error("incomplete cache");
+    if (s.taskIds.some(id => tasks[id]?.purged !== true && !taskIds.has(id))) throw Error("incomplete cache");
     const deletion = object(s.deletion) && typeof s.deletion.total === "number" && Number.isSafeInteger(s.deletion.total) && s.deletion.total >= 0 && ids(s.deletion.left)
       ? {deletion:{total:s.deletion.total,left:s.deletion.left,...(text(s.deletion.reason)?{reason:s.deletion.reason}:{})}} : {};
     return {id:s.id,projectId:project.projectId,description:s.description,title:text(s.title)?s.title:null,
@@ -75,9 +78,21 @@ function board(raw: unknown, legacy = false): CachedBoard {
   });
   return {project,items,product:{tasks,sprints}};
 }
-export function readBoards(storage: BoardStorage | undefined, actor: string): CachedBoard[] {
+const indexKey = (actor: string) => `cw.confirmed-board.v2:${encodeURIComponent(actor)}`;
+const projectKey = (actor: string, project: string) => `${indexKey(actor)}:${encodeURIComponent(project)}`;
+
+function index(storage: BoardStorage, actor: string): string[] | null {
+  const raw = storage.getItem(indexKey(actor));
+  if (raw === null) return null;
+  if (raw.length > 14_000) throw Error("cache");
+  const value: unknown = JSON.parse(raw);
+  if (!ids(value) || value.length > 100 || new Set(value).size !== value.length) throw Error("cache");
+  return value;
+}
+
+function legacyBoards(storage: BoardStorage, actor: string): CachedBoard[] {
   try {
-    const raw = storage?.getItem(KEY);
+    const raw = storage.getItem(KEY);
     if (!raw || raw.length > MAX) return [];
     const value: unknown = JSON.parse(raw);
     if (!object(value) || value.actor !== actor || !Array.isArray(value.boards) || value.boards.length > 100) return [];
@@ -85,9 +100,81 @@ export function readBoards(storage: BoardStorage | undefined, actor: string): Ca
     return value.boards.map(b => board(b, value.sprintRunModeVersion === undefined));
   } catch { return []; }
 }
-export function writeBoards(storage: BoardStorage | undefined, actor: string, boards: CachedBoard[]) {
+
+export function readBoards(storage: BoardStorage | undefined, actor: string): CachedBoard[] {
+  if (!storage) return [];
   try {
-    const safe = boards.map(b => board(b)), raw = JSON.stringify({actor,sprintRunModeVersion:1,boards:safe});
-    if (raw.length <= MAX) storage?.setItem(KEY,raw);
+    const projects = index(storage, actor);
+    if (!projects) return legacyBoards(storage, actor);
+    return projects.flatMap(project => {
+      try {
+        const raw = storage.getItem(projectKey(actor, project));
+        if (!raw || raw.length > MAX) return [];
+        const value: unknown = JSON.parse(raw);
+        if (!object(value) || value.actor !== actor) return [];
+        const cached = board(value.board);
+        return cached.project.projectId === project ? [cached] : [];
+      } catch { return []; }
+    });
+  } catch { return []; }
+}
+
+function cacheBoard(storage: BoardStorage, actor: string, cached: CachedBoard): boolean {
+  const project = cached.project.projectId;
+  if (!idText(project)) return false;
+  const raw = JSON.stringify({actor, board:board(cached)});
+  if (raw.length > MAX) return false;
+  const key = projectKey(actor, project);
+  if (storage.getItem(key) !== raw) storage.setItem(key, raw);
+  return true;
+}
+
+function writeIndex(storage: BoardStorage, actor: string, projects: string[]) {
+  storage.setItem(indexKey(actor), JSON.stringify(projects));
+}
+
+function forget(storage: BoardStorage, key: string) {
+  if (storage.removeItem) storage.removeItem(key);
+  else storage.setItem(key, "");
+}
+
+function prepareIndex(storage: BoardStorage, actor: string): string[] {
+  try {
+    const projects = index(storage, actor);
+    if (projects) return projects;
+  } catch {
+    writeIndex(storage, actor, []);
+    return [];
+  }
+  const migrated = legacyBoards(storage, actor);
+  const projects = [...new Set(migrated.flatMap(cached => cacheBoard(storage, actor, cached) ? [cached.project.projectId] : []))];
+  writeIndex(storage, actor, projects);
+  if (migrated.length) forget(storage, KEY);
+  return projects;
+}
+
+export function writeBoard(storage: BoardStorage | undefined, actor: string, cached: CachedBoard) {
+  if (!storage) return;
+  try {
+    const projects = prepareIndex(storage, actor);
+    const project = cached.project.projectId, known = projects.includes(project);
+    if ((known || projects.length < 100) && cacheBoard(storage, actor, cached) && !known) {
+      writeIndex(storage, actor, [...projects, project]);
+    }
   } catch { /* A corrupt or quota-limited cache never replaces live data or blocks it. */ }
+}
+
+export function removeBoard(storage: BoardStorage | undefined, actor: string, project: string) {
+  if (!storage) return;
+  try {
+    const projects = prepareIndex(storage, actor);
+    if (projects.includes(project)) {
+      writeIndex(storage, actor, projects.filter(id => id !== project));
+      forget(storage, projectKey(actor, project));
+    }
+  } catch { /* The registry still gates all live project reads. */ }
+}
+
+export function writeBoards(storage: BoardStorage | undefined, actor: string, boards: CachedBoard[]) {
+  for (const cached of boards) writeBoard(storage, actor, cached);
 }

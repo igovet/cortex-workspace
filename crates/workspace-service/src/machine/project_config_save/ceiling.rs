@@ -384,13 +384,12 @@ pub(super) fn save(root: &Path, config: &crate::Config, params: &Value) -> Resul
     if let Some(c) = &candidate {
         narrow(c, &user)?;
     }
-    let store = context::open(root, OpenMode::RuntimeValidate)?
-        .ok_or_else(|| {
-            refuse(
-                "project_store_missing",
-                "The project store refused the request.",
-            )
-        })?;
+    let store = context::open(root, OpenMode::RuntimeValidate)?.ok_or_else(|| {
+        refuse(
+            "project_store_missing",
+            "The project store refused the request.",
+        )
+    })?;
     let mut effect = false;
     store.write(|db|{
         let current=row(db,root)?;

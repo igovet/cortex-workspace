@@ -60,7 +60,11 @@ pub fn dispatch() {
 
 /// Newline-delimited JSON-RPC over the given streams until the input ends.
 pub fn serve(root: &Path, input: impl BufRead, mut output: impl Write) -> i32 {
-    let Some(root) = root.canonicalize().ok().filter(|r| r.is_dir() && r.is_absolute()) else {
+    let Some(root) = root
+        .canonicalize()
+        .ok()
+        .filter(|r| r.is_dir() && r.is_absolute())
+    else {
         return 66;
     };
     for line in input.lines() {
@@ -70,10 +74,15 @@ pub fn serve(root: &Path, input: impl BufRead, mut output: impl Write) -> i32 {
         }
         let reply = match serde_json::from_str::<Value>(&line) {
             Ok(request) => handle(&root, &request),
-            Err(_) => Some(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}})),
+            Err(_) => Some(
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}),
+            ),
         };
         if let Some(reply) = reply {
-            if writeln!(output, "{reply}").and_then(|_| output.flush()).is_err() {
+            if writeln!(output, "{reply}")
+                .and_then(|_| output.flush())
+                .is_err()
+            {
                 return 1;
             }
         }
@@ -129,7 +138,11 @@ pub fn codex_cheat_sheet() -> String {
             .collect();
         let mut args = Vec::new();
         let mut example = Vec::new();
-        for (arg, spec) in tool["inputSchema"]["properties"].as_object().into_iter().flatten() {
+        for (arg, spec) in tool["inputSchema"]["properties"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
             let kind = spec["type"].as_str().unwrap_or("string");
             let needed = required.contains(&arg.as_str());
             args.push(format!(
@@ -181,13 +194,17 @@ pub fn handle(root: &Path, request: &Value) -> Option<Value> {
             };
             ok(json!({"content":[{"type":"text","text":text}],"isError":error}))
         }
-        _ => Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"method not found"}})),
+        _ => Some(
+            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"method not found"}}),
+        ),
     }
 }
 
 fn private_component(path: &str) -> bool {
-    path.split('/')
-        .any(|p| crate::machine::short_text::private_name(p) || crate::native_engine_policy::project_private(Path::new(p)))
+    path.split('/').any(|p| {
+        crate::machine::short_text::private_name(p)
+            || crate::native_engine_policy::project_private(Path::new(p))
+    })
 }
 /// The checked absolute path of `relative`, inside `root`.
 pub fn resolve(root: &Path, relative: &str) -> Result<PathBuf, String> {
@@ -197,13 +214,19 @@ pub fn resolve(root: &Path, relative: &str) -> Result<PathBuf, String> {
     if relative != "." && private_component(relative) {
         return Err("private_path".into());
     }
-    let full = if relative == "." { root.to_owned() } else { root.join(relative) };
+    let full = if relative == "." {
+        root.to_owned()
+    } else {
+        root.join(relative)
+    };
     let real = full.canonicalize().map_err(|_| "not_found".to_owned())?;
     if !real.starts_with(root) {
         return Err("outside_checkout".into());
     }
     if real != root {
-        let inside = real.strip_prefix(root).map_err(|_| "outside_checkout".to_owned())?;
+        let inside = real
+            .strip_prefix(root)
+            .map_err(|_| "outside_checkout".to_owned())?;
         if private_component(&inside.to_string_lossy()) {
             return Err("private_path".into());
         }
@@ -229,7 +252,9 @@ fn text_of(path: &Path, max: u64) -> Result<String, String> {
         return Err("too_large".into());
     }
     let mut bytes = Vec::new();
-    file.take(max + 1).read_to_end(&mut bytes).map_err(|_| "unreadable".to_owned())?;
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "unreadable".to_owned())?;
     if bytes.contains(&0) {
         return Err("binary".into());
     }
@@ -262,7 +287,11 @@ fn read_file(root: &Path, args: &Value) -> Result<String, String> {
         .collect();
     let end = (start - 1 + shown.len()).max(start - 1);
     Ok(clip(
-        format!("{path}: lines {start}-{end} of {}\n{}", lines.len(), shown.join("\n")),
+        format!(
+            "{path}: lines {start}-{end} of {}\n{}",
+            lines.len(),
+            shown.join("\n")
+        ),
         MAX_REPLY,
     ))
 }
@@ -273,7 +302,12 @@ fn listed(root: &Path, dir: &Path) -> Vec<(String, bool)> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_str()?.to_owned();
-            let relative = e.path().strip_prefix(root).ok()?.to_string_lossy().into_owned();
+            let relative = e
+                .path()
+                .strip_prefix(root)
+                .ok()?
+                .to_string_lossy()
+                .into_owned();
             if crate::native_project::safe(&relative).is_err() || private_component(&relative) {
                 return None;
             }
@@ -307,7 +341,11 @@ fn search_files(root: &Path, args: &Value) -> Result<String, String> {
         .filter(|p| !p.is_empty() && p.len() <= 200)
         .ok_or("pattern_required")?;
     let fold = args["ignore_case"] == true;
-    let needle = if fold { pattern.to_lowercase() } else { pattern.to_owned() };
+    let needle = if fold {
+        pattern.to_lowercase()
+    } else {
+        pattern.to_owned()
+    };
     let start = resolve(root, args["path"].as_str().unwrap_or("."))?;
     let (mut matches, mut files, mut stack) = (Vec::new(), 0usize, vec![start]);
     while let Some(next) = stack.pop() {
@@ -325,12 +363,26 @@ fn search_files(root: &Path, args: &Value) -> Result<String, String> {
             continue;
         }
         files += 1;
-        let Ok(text) = text_of(&next, MAX_SEARCH_FILE) else { continue };
-        let relative = next.strip_prefix(root).unwrap_or(&next).to_string_lossy().into_owned();
+        let Ok(text) = text_of(&next, MAX_SEARCH_FILE) else {
+            continue;
+        };
+        let relative = next
+            .strip_prefix(root)
+            .unwrap_or(&next)
+            .to_string_lossy()
+            .into_owned();
         for (i, line) in text.lines().enumerate() {
-            let hay = if fold { line.to_lowercase() } else { line.to_owned() };
+            let hay = if fold {
+                line.to_lowercase()
+            } else {
+                line.to_owned()
+            };
             if hay.contains(&needle) {
-                matches.push(format!("{relative}:{}: {}", i + 1, clip(line.to_owned(), MAX_MATCH_LINE)));
+                matches.push(format!(
+                    "{relative}:{}: {}",
+                    i + 1,
+                    clip(line.to_owned(), MAX_MATCH_LINE)
+                ));
                 if matches.len() >= MAX_MATCHES {
                     break;
                 }
@@ -352,9 +404,17 @@ mod tests {
     use std::os::unix::fs::DirBuilderExt;
 
     fn checkout() -> PathBuf {
-        let base = std::env::temp_dir().join(format!("cw-side-files-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let base = std::env::temp_dir().join(format!(
+            "cw-side-files-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         let _ = fs::remove_dir_all(&base);
-        fs::DirBuilder::new().mode(0o700).recursive(true).create(base.join("project/src")).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(base.join("project/src"))
+            .unwrap();
         let root = base.join("project").canonicalize().unwrap();
         fs::write(root.join("src/lib.rs"), "fn upload() {}\nfn retry() {}\n").unwrap();
         fs::write(root.join(".env"), "TOKEN=x\n").unwrap();
@@ -369,7 +429,10 @@ mod tests {
     fn call(root: &Path, name: &str, arguments: Value) -> (String, bool) {
         let reply = handle(root, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}})).unwrap();
         let r = &reply["result"];
-        (r["content"][0]["text"].as_str().unwrap().to_owned(), r["isError"] == true)
+        (
+            r["content"][0]["text"].as_str().unwrap().to_owned(),
+            r["isError"] == true,
+        )
     }
 
     #[test]
@@ -377,27 +440,51 @@ mod tests {
         let sheet = codex_cheat_sheet();
         for tool in tools().as_array().unwrap() {
             let name = tool["name"].as_str().unwrap();
-            assert!(sheet.contains(&format!("tools.mcp__{SERVER}__{name}(")), "{name}");
+            assert!(
+                sheet.contains(&format!("tools.mcp__{SERVER}__{name}(")),
+                "{name}"
+            );
             assert!(sheet.contains(tool["description"].as_str().unwrap()));
         }
-        assert!(sheet.contains("path (string, required)") && sheet.contains("offset (integer, optional)"));
-        assert!(sheet.contains("read_file({path: \"...\"})") && sheet.contains("search_files({pattern: \"...\"})"));
+        assert!(
+            sheet.contains("path (string, required)")
+                && sheet.contains("offset (integer, optional)")
+        );
+        assert!(
+            sheet.contains("read_file({path: \"...\"})")
+                && sheet.contains("search_files({pattern: \"...\"})")
+        );
         assert!(sheet.contains("ALL_TOOLS"));
     }
 
     #[test]
     fn reads_lists_and_searches_inside_the_checkout_only() {
         let root = checkout();
-        let names: Vec<String> = handle(&root, &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap()["result"]["tools"]
-            .as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+        let names: Vec<String> = handle(
+            &root,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .unwrap()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
         assert_eq!(names, ["read_file", "list_directory", "search_files"]);
         let (text, error) = call(&root, "read_file", json!({"path":"src/lib.rs","offset":2}));
-        assert!(!error && text.contains("fn retry()") && !text.contains("fn upload()"), "{text}");
+        assert!(
+            !error && text.contains("fn retry()") && !text.contains("fn upload()"),
+            "{text}"
+        );
         let (text, error) = call(&root, "list_directory", json!({"path":"."}));
         assert!(!error, "{text}");
         // A symlink is named, never followed (reading it is refused below).
         assert_eq!(text, "link.txt\nsrc/");
-        let (text, _) = call(&root, "search_files", json!({"pattern":"RETRY","ignore_case":true}));
+        let (text, _) = call(
+            &root,
+            "search_files",
+            json!({"pattern":"RETRY","ignore_case":true}),
+        );
         assert_eq!(text, "src/lib.rs:2: fn retry() {}");
         let (text, _) = call(&root, "search_files", json!({"pattern":"TOKEN"}));
         assert_eq!(text, "No matches.");
@@ -407,21 +494,51 @@ mod tests {
     #[test]
     fn escapes_private_paths_credentials_and_writes_are_refused() {
         let root = checkout();
-        for path in ["../outside.txt", "/etc/passwd", "link.txt", ".env", ".cortex/cortex.sqlite3", ".git/config", "src/../../outside.txt", "absent.txt"] {
+        for path in [
+            "../outside.txt",
+            "/etc/passwd",
+            "link.txt",
+            ".env",
+            ".cortex/cortex.sqlite3",
+            ".git/config",
+            "src/../../outside.txt",
+            "absent.txt",
+        ] {
             let (text, error) = call(&root, "read_file", json!({"path":path}));
             assert!(error && text.starts_with("Refused:"), "{path}: {text}");
         }
         for path in [".cortex", ".git", ".."] {
-            assert!(call(&root, "list_directory", json!({"path":path})).1, "{path}");
+            assert!(
+                call(&root, "list_directory", json!({"path":path})).1,
+                "{path}"
+            );
         }
-        for tool in ["write_file", "edit_file", "delete_file", "run_command", "project_write"] {
+        for tool in [
+            "write_file",
+            "edit_file",
+            "delete_file",
+            "run_command",
+            "project_write",
+        ] {
             let (text, error) = call(&root, tool, json!({"path":"src/lib.rs","content":"x"}));
             assert!(error && text.contains("unknown_tool"), "{tool}");
         }
-        assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(), "fn upload() {}\nfn retry() {}\n");
+        assert_eq!(
+            fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            "fn upload() {}\nfn retry() {}\n"
+        );
         // A notification gets no reply; an unknown method is an error.
-        assert!(handle(&root, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
-        assert!(handle(&root, &json!({"jsonrpc":"2.0","id":2,"method":"resources/list"})).unwrap()["error"].is_object());
+        assert!(handle(
+            &root,
+            &json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+        )
+        .is_none());
+        assert!(handle(
+            &root,
+            &json!({"jsonrpc":"2.0","id":2,"method":"resources/list"})
+        )
+        .unwrap()["error"]
+            .is_object());
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
@@ -433,10 +550,20 @@ mod tests {
                      {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/lib.rs\"}}}\n";
         let mut out = Vec::new();
         assert_eq!(serve(&root, input.as_bytes(), &mut out), 0);
-        let lines: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
         assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0]["result"]["capabilities"]["tools"]["listChanged"], false);
-        assert!(lines[1]["result"]["content"][0]["text"].as_str().unwrap().contains("fn upload()"));
+        assert_eq!(
+            lines[0]["result"]["capabilities"]["tools"]["listChanged"],
+            false
+        );
+        assert!(lines[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("fn upload()"));
         assert_eq!(serve(&root.join("absent"), "".as_bytes(), Vec::new()), 66);
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }

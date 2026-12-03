@@ -8,6 +8,7 @@ mod hermetic;
 
 use cortex_core::{ownership::OwnerEpoch, OpenMode, ProjectKey, Store, StoreChannel};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{os::unix::fs::DirBuilderExt, path::PathBuf};
 use workspace_service::native_sessions::NativeHost;
 
@@ -139,6 +140,66 @@ fn sandbox_ran(s: &Store) -> bool {
         println!("native verification sandbox unavailable: scenario not run");
     }
     !unavailable
+}
+
+/// A real read-only verifier on a shared Git checkout retains a witness tied to
+/// its actual command receipt. This exercises the service boundary used by the
+/// cross-task handoff; a failure alone does not establish a handoff.
+#[tokio::test]
+async fn shared_checkout_verifier_retains_real_branch_and_manifest_witness() {
+    let p = Project::new("peer-witness");
+    let (h, o, s) = verifying(&p, "fail").await;
+    let _peer = h
+        .create("peer".into(), "Peer fixture".into(), "peer-owner".into())
+        .await
+        .unwrap();
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='peer'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    reconcile(&h, &o).await;
+    if sandbox_ran(&s) {
+        let failed = latest(&s, "VERIFICATION_FAILED");
+        assert_eq!(failed["checks"][0]["exit_code"], 1);
+        let witness: Value = s.read(|db| {
+            let raw: String = db.query_row(
+                "SELECT result_json FROM runtime_requests WHERE task_id='t' AND actor='native-verifier-witness' AND operation='verification_witness'",
+                [], |r| r.get(0))?;
+            Ok(serde_json::from_str(&raw)?)
+        }).unwrap();
+        let branch = std::process::Command::new("/usr/bin/git")
+            .args(["symbolic-ref", "--quiet", "HEAD"])
+            .current_dir(&p.0)
+            .output()
+            .unwrap();
+        assert!(branch.status.success());
+        assert_eq!(
+            witness["branch"],
+            String::from_utf8(branch.stdout).unwrap().trim()
+        );
+        assert_eq!(
+            witness["cwd"],
+            p.0.canonicalize().unwrap().to_str().unwrap()
+        );
+        assert_eq!(witness["receipt_ref"], failed["checks"][0]["receipt_ref"]);
+        assert_eq!(
+            witness["checkout_digest"],
+            failed["observed_checkout_digest"]
+        );
+        assert_eq!(
+            witness["files"]["check.sh"],
+            format!(
+                "{:x}",
+                Sha256::digest(std::fs::read(p.0.join("check.sh")).unwrap())
+            )
+        );
+        assert!(witness["manifest"]["check.sh"].is_string());
+    }
+    close(h).await;
 }
 
 /// cortex t_e308 274436/274464: a bare program the verifier did not find (exit 127)

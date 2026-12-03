@@ -1,7 +1,10 @@
 //! Explicitly opted-in desktop askpass for SSH in confined commands. SSH reads the
 //! owner's real configuration and agent; no configuration copy or credential capture.
 use super::*;
-use std::{ffi::OsStr, os::unix::fs::{MetadataExt, PermissionsExt}};
+use std::{
+    ffi::OsStr,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+};
 
 fn display(env: &BTreeMap<OsString, OsString>) -> BTreeMap<OsString, OsString> {
     let mut out = BTreeMap::new();

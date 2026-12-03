@@ -91,6 +91,112 @@ async fn sessions_configure_stream_and_cancel_without_replay() {
     }
     e.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn slow_event_consumer_keeps_order_permissions_and_cancellation() {
+    for (mode, stop_reason) in [
+        ("event-burst-permission", "end_turn"),
+        ("event-burst-cancel", "cancelled"),
+        ("event-burst-exit", "end_turn"),
+    ] {
+        let e = launch(mode).await;
+        e.initialize(D).await.unwrap();
+        let s = e
+            .start_session(&std::env::current_dir().unwrap(), vec![], D)
+            .await
+            .unwrap();
+        tokio::time::timeout(D, async {
+            let prompt = e.prompt(&s, "review");
+            tokio::pin!(prompt);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut prompt)
+                    .await
+                    .is_err()
+            );
+            if stop_reason == "cancelled" {
+                // Send cancellation before making any space in the event queue.
+                e.cancel(&s).await.unwrap();
+            }
+            let mut chunks = Vec::new();
+            let reply = loop {
+                tokio::select! {
+                    biased;
+                    reply = &mut prompt => break reply.unwrap(),
+                    event = e.next_event() => match event {
+                        Some(Event::Update(params)) => chunks.push(params),
+                        other => panic!("unexpected burst event: {other:?}"),
+                    },
+                }
+            };
+            let mut closed = false;
+            for event in e.drain_events().await {
+                match event {
+                    Event::Update(params) if !closed => chunks.push(params),
+                    Event::TransportClosed if mode == "event-burst-exit" && !closed => {
+                        closed = true
+                    }
+                    other => panic!("unexpected queued event: {other:?}"),
+                }
+            }
+            let actual: Vec<_> = chunks
+                .iter()
+                .map(|params| {
+                    assert_eq!(params["sessionId"], s.id());
+                    params["update"]["content"]["text"].as_str().unwrap()
+                })
+                .collect();
+            let mut expected: Vec<_> = (0..384).map(|sequence| sequence.to_string()).collect();
+            if mode == "event-burst-permission" {
+                expected.push("approved".into());
+            }
+            assert_eq!(actual, expected);
+            assert_eq!(reply["stopReason"], stop_reason);
+            if mode == "event-burst-exit" {
+                e.exited().await;
+                if !closed {
+                    assert!(matches!(e.next_event().await, Some(Event::TransportClosed)));
+                }
+                assert!(e.next_event().await.is_none());
+            }
+        })
+        .await
+        .unwrap();
+        if mode != "event-burst-exit" {
+            assert_eq!(e.diagnostics().snapshot().transport_close, None);
+        }
+        e.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn engine_shutdown_completes_without_draining_a_full_event_queue() {
+    let e = launch("event-burst-cancel").await;
+    e.initialize(D).await.unwrap();
+    let s = e
+        .start_session(&std::env::current_dir().unwrap(), vec![], D)
+        .await
+        .unwrap();
+    {
+        let prompt = e.prompt(&s, "review");
+        tokio::pin!(prompt);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut prompt)
+                .await
+                .is_err()
+        );
+    }
+    let diagnostics = e.diagnostics();
+    tokio::time::timeout(D, e.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        diagnostics.snapshot().transport_close,
+        Some("host_shutdown")
+    );
+    assert!(diagnostics.snapshot().exit.is_some());
+}
+
 /// A route's `thought_level` effort is sent under each engine's own advertised
 /// option id (codex-acp `reasoning_effort`, claude-agent-acp `effort`), as
 /// Python's codex/claude option mappings do; never under the category name.
@@ -342,18 +448,18 @@ async fn unknown_creation_and_initialize_never_retry() {
     e.shutdown().await.unwrap();
 }
 #[tokio::test]
-async fn closed_malformed_and_overflow_are_not_success() {
-    for input in ["exit", "malformed", "flood"] {
+async fn closed_and_malformed_transports_are_not_success() {
+    for input in ["exit", "malformed"] {
         let e = launch("").await;
         e.initialize(D).await.unwrap();
         let s = e
             .start_session(&std::env::current_dir().unwrap(), vec![], D)
             .await
             .unwrap();
-        assert!(tokio::time::timeout(D, e.prompt(&s, input))
-            .await
-            .unwrap()
-            .is_err());
+        assert!(matches!(
+            tokio::time::timeout(D, e.prompt(&s, input)).await,
+            Ok(Err(Error::Closed))
+        ));
         tokio::time::timeout(D, e.shutdown())
             .await
             .unwrap()

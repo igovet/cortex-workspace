@@ -250,10 +250,15 @@ pub fn read<T>(root: &str, body: impl FnOnce(&Connection) -> Result<T, Fail>) ->
     outcome.unwrap_or(Err(Fail::Sql))
 }
 
-pub(crate) fn project_key(root: &str, channel: StoreChannel) -> cortex_core::CoreResult<ProjectKey> {
+pub(crate) fn project_key(
+    root: &str,
+    channel: StoreChannel,
+) -> cortex_core::CoreResult<ProjectKey> {
     let environment = workspace_service::native_routes::RouteEnvironment::for_user()?;
     let state = if channel == StoreChannel::Dev {
-        workspace_protocol::channel::dev().state_dir(&environment.state).join("state")
+        workspace_protocol::channel::dev()
+            .state_dir(&environment.state)
+            .join("state")
     } else {
         environment.state
     };

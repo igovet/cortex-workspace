@@ -72,7 +72,6 @@ async function open(worker: string) {
 }
 const text = (selector: string) => document.querySelector(selector)?.textContent ?? "";
 const card = (role: string) => [...document.querySelectorAll(".wcard")].find(c => c.textContent?.includes(role))?.textContent ?? "";
-const selectedWorker = () => [...document.querySelectorAll(".inspector .ins-sec")].find(s => s.textContent?.startsWith("Selected worker"))?.textContent ?? "";
 
 describe("a worker's own route", () => {
   it("labels a recorded route with its engine and that engine's model name, and an unconfirmed one honestly", () => {
@@ -102,32 +101,31 @@ describe("a worker's own route", () => {
     expect(text(".livepane .d-title")).toContain("Backend dev");
     expect(text(".livepane .d-grid")).toContain("Codex · Sol, Medium");
     expect(text(".livepane .d-grid")).not.toContain("Fable");
-    expect(selectedWorker()).toContain("ModelCodex · Sol, Medium");
-    expect(selectedWorker()).not.toContain("Fable");
-    // The task's route is named as the coordinator's, never as the selected worker's model.
-    expect(text(".inspector")).toContain("Coordinator modelFable 5.2, High");
+    document.querySelector<HTMLButtonElement>(".dock-worker-back")!.click(); await settled();
     expect(card("Backend dev")).toContain("Codex · Sol, Medium");
     expect(card("Code reviewer")).toContain("Claude · Sonnet, High");
-    expect(card("Coordinator")).toContain("Fable 5.2, High");
+    expect(card("Coordinator")).toBe("");
     for (const role of ["Backend dev", "Code reviewer", "Docs writer", "Test engineer"]) expect(card(role)).not.toContain("Fable");
+    document.querySelector<HTMLButtonElement>('[aria-label="Back to Work details"]')!.click();
+    await settled();
+    expect(text(".work-dock-overview")).toContain("Coordinator modelFable 5.2, High");
     dispose?.(); document.body.innerHTML = "";
 
     await open("w2");
     expect(text(".livepane .d-grid")).toContain("Claude · Sonnet, High");
-    expect(selectedWorker()).toContain("ModelClaude · Sonnet, High");
     expect(text(".livepane .d-grid")).not.toContain("Fable");
     dispose?.(); document.body.innerHTML = "";
 
     await open("cortex");
-    expect(text(".livepane .d-title")).toContain("Coordinator");
-    expect(text(".livepane .d-grid")).toContain("Fable 5.2, High");
+    expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/task-1`);
+    expect(document.querySelector(".task-conversation-column")).not.toBeNull();
+    expect(document.querySelector(".livepane")).toBeNull();
   });
 
   it("shows an unconfirmed or not yet started worker's route as unknown, never the coordinator's", async () => {
     await open("w3");
     expect(text(".livepane .d-grid")).toContain("Not confirmed");
     expect(text(".livepane .d-grid")).not.toContain("Fable");
-    expect(selectedWorker()).toContain("ModelNot confirmed");
     dispose?.(); document.body.innerHTML = "";
 
     await open("w4");

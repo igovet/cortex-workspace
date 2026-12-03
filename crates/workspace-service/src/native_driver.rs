@@ -19,7 +19,9 @@ struct VerificationLease<'a> {
 }
 impl Drop for VerificationLease<'_> {
     fn drop(&mut self) {
-        if let Ok(mut running) = self.running.lock() { running.remove(&self.task); }
+        if let Ok(mut running) = self.running.lock() {
+            running.remove(&self.task);
+        }
     }
 }
 impl scheduler::SchedulingPolicy for WorkspaceScheduling {
@@ -42,7 +44,8 @@ fn require_producer_outputs_tx(
     task: &str,
     completing: bool,
 ) -> CoreResult<bool> {
-    let Some(issue) = cortex_core::deliverables::producer_issue(store, db, task, completing)? else {
+    let Some(issue) = cortex_core::deliverables::producer_issue(store, db, task, completing)?
+    else {
         return Ok(true);
     };
     lifecycle::event_tx(db, task, "SPRINT_OUTPUT_REQUIRED", issue)?;
@@ -78,7 +81,9 @@ pub(crate) fn assignment_brief(
     )?;
     if let Some(mut contract) = cortex_core::deliverables::runtime_contract(db, task)? {
         if stage == "execution" {
-            if let Some(owned) = cortex_core::deliverables::assigned_outputs(db, task, revision, node)? {
+            if let Some(owned) =
+                cortex_core::deliverables::assigned_outputs(db, task, revision, node)?
+            {
                 contract["produces"] = serde_json::to_value(owned)?;
             }
         }
@@ -132,22 +137,34 @@ fn retry_stopped_workers(db: &rusqlite::Transaction<'_>, task: &str) -> CoreResu
             preserved_wait |= wait["status"] == "open";
         }
     }
-    let stopped = db.prepare(
-        "SELECT n.assignment_ref,p.attempt_id FROM runtime_nodes n
+    let stopped = db
+        .prepare(
+            "SELECT n.assignment_ref,p.attempt_id FROM runtime_nodes n
         JOIN runtime_tasks t USING(task_id)
         JOIN delegation_provisioning p ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
         WHERE n.task_id=? AND n.revision=t.revision AND n.status='running' AND n.result_json IS NULL
         AND p.status='terminated'",
-    )?
-        .query_map([task], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        )?
+        .query_map([task], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     for (assignment, attempt) in stopped {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| CoreError::Refused("clock_unavailable"))?.as_secs_f64();
-        match scheduler::retry::retry_lost_tx(db, task, &scheduler::retry::RetryObservation {
-            assignment: &assignment, attempt: Some(&attempt), process: ProcessObservation::ConfirmedExited,
-            now, window: crate::native_runtime::retry_window(),
-        }) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| CoreError::Refused("clock_unavailable"))?
+            .as_secs_f64();
+        match scheduler::retry::retry_lost_tx(
+            db,
+            task,
+            &scheduler::retry::RetryObservation {
+                assignment: &assignment,
+                attempt: Some(&attempt),
+                process: ProcessObservation::ConfirmedExited,
+                now,
+                window: crate::native_runtime::retry_window(),
+            },
+        ) {
             // This refusal precedes any retry mutation; other stopped siblings
             // can still continue in the same transaction.
             Err(error) if error.code() == "worker_wait_not_ready" => preserved_wait = true,
@@ -158,11 +175,57 @@ fn retry_stopped_workers(db: &rusqlite::Transaction<'_>, task: &str) -> CoreResu
     Ok(preserved_wait)
 }
 
+#[derive(PartialEq)]
+enum ExecutionPreparation {
+    Ready,
+    Inactive,
+    CheckoutWait,
+}
+
+fn prepare_execution(
+    store: &cortex_core::Store,
+    machine_state: Option<&std::path::Path>,
+    task: &str,
+    owner: &OwnerEpoch,
+    expected_revision: Option<i64>,
+) -> CoreResult<ExecutionPreparation> {
+    let current = store.read(|db| {
+        ownership::check_tx(db, task, owner)?;
+        let (state, revision) = domain::task_tx(db, task)?;
+        Ok(state == TaskState::Executing
+            && expected_revision.is_none_or(|expected| expected == revision)
+            && !lifecycle::automatic::held(db, task)?)
+    })?;
+    if !current {
+        return Ok(ExecutionPreparation::Inactive);
+    }
+    match crate::machine::settle_assignment_checkouts(store, machine_state, task, owner) {
+        Ok(()) => Ok(ExecutionPreparation::Ready),
+        Err(error)
+            if matches!(
+                error.code(),
+                "assignment_worktree_target_busy" | "assignment_worktree_not_settled"
+            ) =>
+        {
+            Ok(ExecutionPreparation::CheckoutWait)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn claim_ready(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+    owner: &OwnerEpoch,
+    scheduling: WorkspaceScheduling,
+) -> CoreResult<Vec<String>> {
+    scheduler::claim_ready_tx(db, task, owner, "native-host", &scheduling)
+}
+
 impl NativeHost {
     /// Claim only newly-ready execution nodes after one worker releases a slot.
-    /// This deliberately avoids the full `advance_step` path, which observes the
-    /// checkout and reconciles review state. The caller already has a live execution
-    /// batch, so a refill must be a small, owner-checked transaction.
+    /// Settle isolated predecessors first, then claim using the ordinary
+    /// scheduling policy while the sibling turns continue.
     pub(super) async fn refill_execution(
         &self,
         t: String,
@@ -182,53 +245,60 @@ impl NativeHost {
             return Err(CoreError::Refused("busy"));
         }
         let _driver = self.driver.lock().await;
-        recv(self.executor.publication(move |store| store.write(|db| {
-            ownership::check_tx(db, &t, &o)?;
-            let (state, revision) = domain::task_tx(db, &t)?;
-            if state != TaskState::Executing || revision != expected_revision {
-                return Ok(Vec::new());
-            }
-            cortex_core::deliverables::continue_tx(store, db, &t)?;
-            retry_stopped_workers(db, &t)?;
-            // Publish localized obstacle state even when owner steering prevents a
-            // refill; only the next claim must wait for that steering boundary.
-            lifecycle::obstacles::classify_failed_tx(db, &t)?;
-            if !lifecycle::steering::pending(db, &t)?.is_empty() {
-                return Ok(Vec::new());
-            }
-            lifecycle::obstacles::retry_unblocked_tx(db, &t)?;
-            let localized = lifecycle::obstacles::has_local_handoff_failure(db, &t)?;
-            if localized {
-                lifecycle::obstacles::return_handoff_to_coordinator_tx(db, &t)?;
-            }
-            if lifecycle::obstacles::unparked_failure(db, &t)?
-                && !localized
-                && !lifecycle::obstacles::parked(db, &t)?.iter()
-                    .any(|(_, class, _)| class == lifecycle::obstacles::OWNER_DECISION)
+        let machine_state = self.workspace_state.clone();
+        let scheduling = WorkspaceScheduling(machine_state.is_some());
+        recv(self.executor.publication(move |store| {
+            if prepare_execution(store, machine_state.as_deref(), &t, &o, Some(expected_revision))?
+                == ExecutionPreparation::Inactive
             {
                 return Ok(Vec::new());
             }
-            let claimed = scheduler::claim_ready_tx(
-                db,
-                &t,
-                &o,
-                "native-host",
-                &scheduler::policy::NativePolicy::default(),
-            )?;
-            if !claimed.is_empty() {
-                lifecycle::progress::spend_tx(db, &t, lifecycle::progress::PROGRESS_BUDGET)?;
-            }
-            let mut assignments = Vec::new();
-            for assignment_ref in claimed {
-                let (node, role, objective, scope): (String, String, String, String) = db.query_row(
-                    "SELECT node_id,role,objective,scope_json FROM runtime_nodes WHERE task_id=? AND revision=? AND assignment_ref=? AND stage='execution' AND status='running'",
-                    (&t, revision, &assignment_ref),
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )?;
-                assignments.push(assignment_brief(db, &t, &assignment_ref, &node, &role, &objective, &scope, "execution")?);
-            }
-            Ok(assignments)
-        }))?)
+            // A temporarily blocked checkout cannot release its dependents.
+            // The common claim policy can still admit independent siblings.
+            store.write(|db| {
+                ownership::check_tx(db, &t, &o)?;
+                let (state, revision) = domain::task_tx(db, &t)?;
+                if state != TaskState::Executing || revision != expected_revision
+                    || lifecycle::automatic::held(db, &t)?
+                {
+                    return Ok(Vec::new());
+                }
+                cortex_core::deliverables::continue_tx(store, db, &t)?;
+                retry_stopped_workers(db, &t)?;
+                // Publish localized obstacle state even when owner steering prevents a
+                // refill; only the next claim must wait for that steering boundary.
+                lifecycle::obstacles::classify_failed_tx(db, &t)?;
+                if !lifecycle::steering::pending(db, &t)?.is_empty() {
+                    return Ok(Vec::new());
+                }
+                lifecycle::obstacles::retry_unblocked_tx(db, &t)?;
+                let localized = lifecycle::obstacles::has_local_handoff_failure(db, &t)?;
+                if localized {
+                    lifecycle::obstacles::return_handoff_to_coordinator_tx(db, &t)?;
+                }
+                if lifecycle::obstacles::unparked_failure(db, &t)?
+                    && !localized
+                    && !lifecycle::obstacles::parked(db, &t)?.iter()
+                        .any(|(_, class, _)| class == lifecycle::obstacles::OWNER_DECISION)
+                {
+                    return Ok(Vec::new());
+                }
+                let claimed = claim_ready(db, &t, &o, scheduling)?;
+                if !claimed.is_empty() {
+                    lifecycle::progress::spend_tx(db, &t, lifecycle::progress::PROGRESS_BUDGET)?;
+                }
+                let mut assignments = Vec::new();
+                for assignment_ref in claimed {
+                    let (node, role, objective, scope): (String, String, String, String) = db.query_row(
+                        "SELECT node_id,role,objective,scope_json FROM runtime_nodes WHERE task_id=? AND revision=? AND assignment_ref=? AND stage='execution' AND status='running'",
+                        (&t, revision, &assignment_ref),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )?;
+                    assignments.push(assignment_brief(db, &t, &assignment_ref, &node, &role, &objective, &scope, "execution")?);
+                }
+                Ok(assignments)
+            })
+        })?)
         .await
     }
 
@@ -252,23 +322,56 @@ impl NativeHost {
         recheck_after_verification: bool,
     ) -> CoreResult<Value> {
         let mut driver = self.driver.lock().await;
+        let mut observe_execution = false;
         for _ in 0..8 {
             let t = task.clone();
             let o = owner.clone();
-            let state = recv(self.executor.publication(move |store| store.write(|db| {
-                ownership::check_tx(db, &t, &o)?;
-                let state = domain::task_tx(db, &t)?.0;
-                if matches!(state, TaskState::PlanReady | TaskState::Executing | TaskState::Reviewing
-                    | TaskState::Verifying | TaskState::Reconciling | TaskState::AnswerReady)
-                {
-                    cortex_core::deliverables::continue_tx(store, db, &t)?;
-                }
-                let waiting = matches!(state, TaskState::Reviewing | TaskState::Verifying)
-                    && scheduler::policy::review_writer_tx(db, &t)?.is_some();
-                Ok((state, lifecycle::automatic::held(db, &t)?, waiting))
-            }))?)
+            let state = recv(self.executor.publication(move |store| {
+                store.write(|db| {
+                    ownership::check_tx(db, &t, &o)?;
+                    let (state, revision) = domain::task_tx(db, &t)?;
+                    scheduler::policy::peer_yield::reconcile_tx(db, &t)?;
+                    scheduler::policy::peer_task_wait::reconcile_tx(db, &t)?;
+                    let peer_task_wait = state == TaskState::Executing
+                        && scheduler::policy::peer_task_wait::held(db, &t)?;
+                    let peer_hold = state == TaskState::Executing
+                        && scheduler::policy::peer_yield::held(db, &t)?;
+                    if !peer_hold
+                        && !peer_task_wait
+                        && matches!(
+                            state,
+                            TaskState::PlanReady
+                                | TaskState::Executing
+                                | TaskState::Reviewing
+                                | TaskState::Verifying
+                                | TaskState::Reconciling
+                                | TaskState::AnswerReady
+                        )
+                    {
+                        cortex_core::deliverables::continue_tx(store, db, &t)?;
+                    }
+                    let waiting = matches!(state, TaskState::Reviewing | TaskState::Verifying)
+                        && scheduler::policy::review_writer_tx(db, &t)?.is_some();
+                    Ok((
+                        state,
+                        revision,
+                        lifecycle::automatic::held(db, &t)?,
+                        waiting,
+                        peer_hold,
+                        peer_task_wait,
+                    ))
+                })
+            })?)
             .await?;
-            let (state, automatic_hold, waiting) = state;
+            let (state, revision, automatic_hold, waiting, peer_hold, peer_task_wait) = state;
+            if peer_task_wait {
+                return Ok(
+                    json!({"state":state,"revision":revision,"assignments":[],"peerTaskWait":true}),
+                );
+            }
+            if peer_hold {
+                return Ok(json!({"state":state,"assignments":[],"peerYieldHold":true}));
+            }
             if waiting {
                 return Ok(json!({"state":state,"assignments":[],"writeConflict":true}));
             }
@@ -281,30 +384,22 @@ impl NativeHost {
                         let t = task.clone();
                         let o = owner.clone();
                         let machine_state = self.workspace_state.clone();
-                        let integration = recv(self.executor.publication(move |store| {
-                            crate::machine::settle_assignment_checkouts(store, machine_state.as_deref(), &t, &o)
-                        })?).await;
-                        match integration {
-                            Ok(()) => {}
-                            Err(error) if matches!(error.code(), "assignment_worktree_target_busy" | "assignment_worktree_not_settled") => {
-                                return Ok(json!({"state":state,"assignments":[],"obstacleWait":true}));
-                            }
-                            Err(error) => return Err(error),
+                        let settled = recv(self.executor.publication(move |store| {
+                            prepare_execution(store, machine_state.as_deref(), &t, &o, None)
+                        })?)
+                        .await?;
+                        if settled != ExecutionPreparation::Ready {
+                            return Ok(json!({"state":state,"assignments":[],"obstacleWait":true}));
                         }
                     }
-                    // PlanReady establishes the baseline and claims execution nodes.
-                    // Executing can enter review and claim its reviewer in this same
-                    // step, so both it and Reviewing need the raw review hashes.
                     let checkout = self.execution_checkout(&task, &owner).await?;
-                    let review_root = checkout.path().to_owned();
-                    let (mut e, baseline_manifest, raw_manifest) =
-                        if state == TaskState::PlanReady {
-                            let (snapshot, manifest) =
-                                native_effects::observe_manifest(review_root.clone()).await?;
-                            (snapshot, manifest, Default::default())
-                        } else {
-                            native_effects::observe_review_manifest(review_root.clone()).await?
-                        };
+                    let (mut e, baseline_manifest) = if state == TaskState::PlanReady
+                        || (state == TaskState::Executing && observe_execution)
+                    {
+                        native_effects::observe_manifest(checkout.path().to_owned()).await?
+                    } else {
+                        (completion::EvidenceSnapshot::default(), None)
+                    };
                     e.checkout_evidence = checkout.evidence(owner.epoch);
                     let t = task.clone();
                     let o = owner.clone();
@@ -312,6 +407,14 @@ impl NativeHost {
                     let step=recv(self.executor.publication(move |store| store.write(|db| {
                         ownership::check_tx(db,&t,&o)?;
                         if domain::task_tx(db,&t)?.0!=state{return Err(CoreError::Refused("native_state_changed"));}
+                        scheduler::policy::peer_yield::reconcile_tx(db, &t)?;
+                        scheduler::policy::peer_task_wait::reconcile_tx(db, &t)?;
+                        if state == TaskState::Executing && scheduler::policy::peer_task_wait::held(db, &t)? {
+                            return Ok(json!({"state":state,"revision":revision,"assignments":[],"peerTaskWait":true}));
+                        }
+                        if state == TaskState::Executing && scheduler::policy::peer_yield::held(db, &t)? {
+                            return Ok(json!({"state":state,"assignments":[],"peerYieldHold":true}));
+                        }
                         cortex_core::deliverables::continue_tx(store, db, &t)?;
                         let preserved_wait = retry_stopped_workers(db, &t)?;
                         let active:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM capacity_reservations WHERE task_id=? AND kind=\'worker\' AND state!=\'released\')",[&t],|r|r.get(0))?;
@@ -358,6 +461,9 @@ impl NativeHost {
                                 }
                                 else if !unfinished&&!active{
                                     if scheduler::policy::review_writer_tx(db,&t)?.is_some(){return Ok(json!({"state":state,"assignments":[],"writeConflict":true}));}
+                                    if !observe_execution {
+                                        return Ok(json!({"observeExecution":true}));
+                                    }
                                     if !require_producer_outputs_tx(store, db, &t, false)? {
                                         return Ok(json!({"continue":true}));
                                     }
@@ -373,6 +479,9 @@ impl NativeHost {
                                 if !active{
                                     if review_status=="completed"{review::advance_tx(db,&t)?;}
                                     else if review_status=="failed"{
+                                        if lifecycle::obstacles::retry_review_diagnostic_tx(db,&t)? {
+                                            return Ok(json!({"continue":true}));
+                                        }
                                         if lifecycle::obstacles::park_failed_review_tx(db,&t)? {
                                             if !lifecycle::obstacles::retry_unblocked_tx(db,&t)?.is_empty() {
                                                 // A pending review reserves the checkout again. Observe its
@@ -386,9 +495,10 @@ impl NativeHost {
                                 }
                             },_=>unreachable!()
                         }
-                        let current=domain::task_tx(db,&t)?.0;
+                        let (current, revision)=domain::task_tx(db,&t)?;
                         if !matches!(current,TaskState::Executing|TaskState::Reviewing){return Ok(json!({"continue":true}));}
-                        scheduler::claim_ready_tx(db,&t,&o,"native-host",&scheduling)?;
+                        let claim_started = scheduler::policy::NativePolicy::default().now_seconds;
+                        claim_ready(db, &t, &o, scheduling)?;
                         let rows=db.prepare("SELECT n.assignment_ref,n.node_id,n.role,n.objective,n.scope_json,n.stage FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
                             WHERE n.task_id=? AND n.revision=t.revision AND n.status='running'
                             AND NOT EXISTS(SELECT 1 FROM delegation_provisioning p WHERE p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref)
@@ -400,41 +510,8 @@ impl NativeHost {
                             .collect::<Result<Vec<_>,_>>()?;
                         let mut assignments=Vec::new();
                         for (a,node,role,objective,scope,stage) in rows{
-                            let mut item=assignment_brief(db,&t,&a,&node,&role,&objective,&scope,&stage)?;
-                            // A reviewer is told exactly what the work changed and how much
-                            // predecessor evidence there is to read.
-                            if stage=="review" && !lifecycle::sprint_impact::is_revision_review(&node){
-                                let mut packet=lifecycle::reconciliation::review_packet_tx(db,&t,&node,baseline_manifest.as_ref(),e.ignored_digest.as_deref(),&raw_manifest)?;
-                                // What the review binds is kept with the recorded packet,
-                                // not in the reviewer's brief.
-                                let binding=packet.as_object_mut().and_then(|p|p.remove("review_binding")).unwrap_or(Value::Null);
-                                // Required reading is bounded to this review's round
-                                // (`assignment_brief::review_reports`); older reports are optional.
-                                review_reading(db,&t,&node,&mut packet)?;
-                                let base=crate::native_project::review_base(db,&t,&packet)?;
-                                let bytes=crate::native_project::add_review_lines(&review_root,base.as_deref(),&mut packet);
-                                let risk=cortex_core::strategy::review_strategy(db,&t,&mut packet,bytes)?;
-                                completion::mark_reviewed_before(db,&t,&a,&mut packet)?;
-                                item["review_packet"]=packet.clone();
-                                // Persist the exact authoritative packet used for this
-                                // reviewer.  Result submission must validate coverage
-                                // against this packet, not against a model's recollection.
-                                let recorded:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='REVIEW_PACKET' AND json_extract(payload_json,'$.assignment_ref')=?)",(&t,&a),|r|r.get(0))?;
-                                if !recorded {
-                                    lifecycle::event_tx(db,&t,"REVIEW_PACKET",serde_json::json!({"assignment_ref":a,"node":node,"packet":packet,"binding":binding}))?;
-                                    review::escalate_for_observed_risk_tx(db,&t,risk)?;
-                                }
-                                // The review binds its packet's binding: the task files' current
-                                // bytes, or the whole checkout.
-                                let bound:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='REVIEW_STARTED' AND json_extract(payload_json,'$.assignment_ref')=?)",
-                                    (&t,&a),|r|r.get(0))?;
-                                if !bound{
-                                    if let Some(paths)=completion::review_bound_files(db,&t,&a)? {
-                                        e.task_files.extend(crate::native_change_set::identify(&review_root,paths.into_iter().collect()));
-                                    }
-                                    completion::start_review_tx(db,&t,&a,&e)?;
-                                }
-                            } else if stage=="review" {
+                            let item=assignment_brief(db,&t,&a,&node,&role,&objective,&scope,&stage)?;
+                            if stage=="review" && lifecycle::sprint_impact::is_revision_review(&node) {
                                 // A sprint revision judges an immutable proposal, not the
                                 // checkout. Its empty task-file binding tolerates unrelated edits.
                                 let bound:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='REVIEW_STARTED' AND json_extract(payload_json,'$.assignment_ref')=?)",
@@ -449,60 +526,97 @@ impl NativeHost {
                             assignments.push(item);
                         }
                         // Keep the stage and graph intact while the driver waits.
+                        let retry_at = if assignments.is_empty() {
+                            let stage = if current == TaskState::Executing { "execution" } else { "review" };
+                            scheduler::policy::ready_retry_deadline_tx(db, &t, revision, stage, claim_started)?
+                        } else { None };
                         if assignments.is_empty() && !active && !lifecycle::obstacles::parked(db,&t)?.is_empty() {
-                            return Ok(json!({"state":current,"assignments":[],"obstacleWait":true}));
+                            return Ok(json!({"state":current,"revision":revision,"assignments":[],"obstacleWait":true,"retryNotBefore":retry_at}));
                         }
                         if assignments.is_empty() && preserved_wait {
                             return Ok(json!({"state":current,"assignments":[],"preservedWait":true}));
                         }
                         let conflict = assignments.is_empty() && scheduler::policy::write_conflict_tx(db,&t)?.is_some();
-                        Ok(json!({"state":current,"revision":domain::task_tx(db,&t)?.1,"assignments":assignments,"writeConflict":conflict}))
+                        Ok(json!({"state":current,"revision":revision,"assignments":assignments,"writeConflict":conflict,"retryNotBefore":retry_at}))
                     }))?).await?;
+                    if step["observeExecution"] == true {
+                        observe_execution = true;
+                        continue;
+                    }
+                    observe_execution = false;
                     if step["continue"] == true {
                         continue;
+                    }
+                    let mut step = step;
+                    let revision = step["revision"].as_i64();
+                    if let Some(items) = step["assignments"].as_array_mut() {
+                        let mut retry = false;
+                        for item in items {
+                            if item["stage"] != "review" {
+                                continue;
+                            }
+                            let (Some(revision), Some(node), Some(assignment)) = (
+                                revision,
+                                item["node"].as_str(),
+                                item["assignment_ref"].as_str(),
+                            ) else {
+                                return Err(CoreError::Refused("review_assignment_unavailable"));
+                            };
+                            if lifecycle::sprint_impact::is_revision_review(node) {
+                                continue;
+                            }
+                            let Some(packet) = self
+                                .prepare_review_packet(&task, &owner, revision, node, assignment)
+                                .await?
+                            else {
+                                retry = true;
+                                break;
+                            };
+                            item["review_packet"] = packet;
+                        }
+                        if retry {
+                            continue;
+                        }
                     }
                     return Ok(step);
                 }
                 TaskState::Verifying => {
+                    // The VERIFYING state reserves the checkout against conflicting writers.
+                    // This lease prevents a second driver from resuming the same task's intent.
+                    {
+                        let mut running = self
+                            .verification_running
+                            .lock()
+                            .map_err(|_| CoreError::Refused("verification_guard_unavailable"))?;
+                        if !running.insert(task.clone()) {
+                            return Ok(
+                                json!({"state":"VERIFYING","assignments":[],"verificationRunning":true}),
+                            );
+                        }
+                    }
+                    let lease = VerificationLease {
+                        running: &self.verification_running,
+                        task: task.clone(),
+                    };
                     let t = task.clone();
                     let o = owner.clone();
-                    let outputs_ready = recv(self.executor.publication(move |store| store.write(|db| {
-                        ownership::check_tx(db, &t, &o)?;
-                        if domain::task_tx(db, &t)?.0 != TaskState::Verifying {
-                            return Ok(false);
-                        }
-                        require_producer_outputs_tx(store, db, &t, false)
-                    }))?).await?;
+                    let outputs_ready = recv(self.executor.publication(move |store| {
+                        store.write(|db| {
+                            ownership::check_tx(db, &t, &o)?;
+                            if domain::task_tx(db, &t)? != (TaskState::Verifying, revision) {
+                                return Ok(false);
+                            }
+                            require_producer_outputs_tx(store, db, &t, false)
+                        })
+                    })?)
+                    .await?;
                     if !outputs_ready {
                         continue;
                     }
-                    // The host-wide scheduling lock must not serialize independent
-                    // tasks' physical checks. A task-local lease still prevents a
-                    // second caller from settling its live intent as interrupted.
-                    {
-                        let mut running = self.verification_running.lock()
-                            .map_err(|_| CoreError::Refused("verification_guard_unavailable"))?;
-                        if !running.insert(task.clone()) {
-                            return Ok(json!({"state":"VERIFYING","assignments":[],"verificationRunning":true}));
-                        }
-                    }
-                    let lease = VerificationLease { running:&self.verification_running, task:task.clone() };
-                    let checking = task.clone();
-                    let isolated = recv(self.executor.read(move |db| {
-                        let raw:String=db.query_row("SELECT plan_json FROM runtime_tasks WHERE task_id=?",[&checking],|r|r.get(0))?;
-                        let commands=cortex_core::lifecycle::plan::verification(&serde_json::from_str::<Value>(&raw)?["verification"])?;
-                        Ok(!commands.is_empty() && commands.iter().all(|argv|
-                            argv.first().map(String::as_str)==Some("cortex-verify-container")))
-                    })?).await?;
-                    let verified = if isolated {
-                        drop(driver);
-                        let result = self.verify_plan(&task, &owner).await;
-                        driver = self.driver.lock().await;
-                        result
-                    } else {
-                        self.verify_plan(&task, &owner).await
-                    };
+                    drop(driver);
+                    let verified = self.verify_plan(&task, &owner, revision).await;
                     drop(lease);
+                    driver = self.driver.lock().await;
                     if let Verified::Waiting(left) = verified? {
                         // The runtime's own wait for the verifier's environment: no
                         // model call. The progress loop comes back after a short pause
@@ -526,12 +640,23 @@ impl NativeHost {
                     let root = checkout.path().to_owned();
                     let (mut e, manifest) = native_effects::observe_manifest(root.clone()).await?;
                     let release_task = task.clone();
-                    if let Some(policy) = recv(self.executor.read(move |db|
+                    if let Some(policy) = recv(self.executor.read(move |db| {
                         lifecycle::project_release::policy_for(db, &release_task)
-                    )?).await? {
-                        let valid = crate::project_release_owner::validate_source_policy(&root, &policy).await.is_ok()
-                            && crate::project_release_owner::clean_snapshot(&root, &policy.reference).await
-                                .is_ok_and(|(_, clean)| clean.head == e.head && clean.project_digest == e.project_digest);
+                    })?)
+                    .await?
+                    {
+                        let valid =
+                            crate::project_release_owner::validate_source_policy(&root, &policy)
+                                .await
+                                .is_ok()
+                                && crate::project_release_owner::clean_snapshot(
+                                    &root,
+                                    &policy.reference,
+                                )
+                                .await
+                                .is_ok_and(|(_, clean)| {
+                                    clean.head == e.head && clean.project_digest == e.project_digest
+                                });
                         if !valid {
                             e.head = None;
                         }
@@ -614,16 +739,19 @@ impl NativeHost {
                                 return Err(error);
                             }
                             let saved:Option<String>=db.query_row("SELECT synthesis FROM runtime_tasks WHERE task_id=?",[&t],|r|r.get(0))?;
-                            let synthesis=if let Some(saved)=saved { saved } else {
+                            if saved.is_none() {
                                 // Only the clean fast path may compose without a coordinator.
-                                match lifecycle::reconciliation::compose_runtime_synthesis_tx(db,&t,manifest.as_ref(),ignored.as_deref())?{
-                                    Some(text)=>text,
-                                    None=>return Ok((false,false)),
+                                if lifecycle::reconciliation::compose_runtime_synthesis_tx(db,&t,manifest.as_ref(),ignored.as_deref())?.is_none() {
+                                    return Ok((false,false));
                                 }
-                            };
+                            }
                             let certification = if state==TaskState::AnswerReady { lifecycle::reconciliation::close_answer_tx(db,&t,&e) }
                                 else { completion::complete_tx(db,&t,&e) };
                             match certification {
+                                Err(CoreError::Refused("sprint_plan_completion_required")) => {
+                                    db.execute("UPDATE runtime_tasks SET synthesis=NULL WHERE task_id=?", [&t])?;
+                                    return Ok((false,false));
+                                }
                                 Err(CoreError::Refused("completion_unresolved_prior_worker_check")) => {
                                     if !domain::return_to_coordinator_tx(db,&t,"unresolved_prior_worker_check")? {
                                         domain::stop_tx(db,&t,"unresolved_prior_worker_check")?;
@@ -654,6 +782,10 @@ impl NativeHost {
                                 }
                                 result => result?,
                             }
+                            if domain::task_tx(db, &t)?.0 == TaskState::Planning {
+                                return Ok((true, false)); // Completion was invalidated by checkout drift.
+                            }
+                            let synthesis:String=db.query_row("SELECT synthesis FROM runtime_tasks WHERE task_id=?",[&t],|r|r.get(0))?;
                             let sessions=db.prepare("SELECT session_id FROM acp_host_sessions WHERE task_id=?
                                 AND json_extract(client_info,'$.name')='cortex-rust-acp'")?
                                 .query_map([&t],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
@@ -692,7 +824,8 @@ impl NativeHost {
     }
 }
 
-mod verification;
+pub(super) mod review_packet;
+pub(super) mod verification;
 use verification::Verified;
 
 #[cfg(test)]

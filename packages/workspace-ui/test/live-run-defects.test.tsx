@@ -4,8 +4,6 @@ import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, type ResultQaPort, type
 import { Workspace } from "../src";
 import { conversationOf } from "../src/port/history";
 import { editDiff, STEP_PREFIX, viewOfText } from "../src/tool-names";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { flush, projection, scriptedPort, withTask } from "./support";
 
 // Defects seen in a paid live run of the dev build in a real window: edit rows without a diff, two messages run together,
@@ -53,7 +51,7 @@ it("opens a Conversation edit row on its diff, with its counts on the row", asyn
   expect(fold.entry.text).toBe("Edited 1 file");
   await mount(world([fold.entry]));
   await openFold();
-  const edit = stepRow("Edit");
+  const edit = stepRow("Edited");
   expect(edit.tagName).toBe("BUTTON");
   expect(edit.querySelector(".step-t")?.textContent).toBe("ARCHITECTURE.md");
   expect(edit.querySelector(".step-r")?.textContent).toBe("+3 −0");
@@ -64,13 +62,15 @@ it("opens a Conversation edit row on its diff, with its counts on the row", asyn
   expect([...box.querySelectorAll(".a")].map(l => l.textContent)).toEqual(["+# Architecture", "+", "+- src/cli.js: entry point"]);
 });
 
-it("keeps an edit with no recorded text a plain row that opens its file, never an empty diff", async () => {
+it("explains missing historical lines when an edit path is clicked", async () => {
   const bare = step({ title: "worker-technical-writer: mcp__cortex__project_edit", callId: "xa_w:e1", kind: "other", status: "completed", path: "README.md" });
   await mount(world([{ id: "history:f:1", kind: "fold", text: "Edited 1 file", steps: [bare] }]));
   await openFold();
-  const edit = stepRow("Edit");
-  expect(edit.tagName).toBe("DIV");
-  expect(edit.querySelector("button.step-t")?.textContent).toBe("README.md");
+  const edit = stepRow("Edited");
+  expect(edit.tagName).toBe("BUTTON");
+  expect(edit.querySelector(".step-t")?.textContent).toBe("README.md");
+  edit.click(); await settle();
+  expect(edit.closest(".step")!.textContent).toContain("Changed lines were not recorded");
   expect(document.querySelector('.timeline [aria-label="Edit"]')).toBeNull();
 });
 
@@ -85,13 +85,15 @@ const writer = (activity: Worker["activity"], patch: Partial<Worker> = {}): Work
   now: null, waitsFor: null, scope: [], route: null, attempt: null, elapsedMs: null, runningSince: null, context: null, usage: null, activity,
   result: { summary: "Created ARCHITECTURE.md.", checks: [{ name: "node test/counter.test.js", outcome: "passed", detail: "", source: "worker" }] }, ...patch } as Worker);
 
-it("never draws an empty Diff box on a worker's page: no lines means counts on a plain row", async () => {
+it("opens a counts-only edit without substituting the current file for unrecorded lines", async () => {
   await mount(world([], { status: "review" }, [writer([editActivity([])])]), `/m/${LOCAL_MACHINE_ID}/t/t/workers/w`);
   document.querySelector<HTMLButtonElement>(".livepane button.fold")!.click(); await settle();
-  const edit = stepRow("Edit", ".livepane");
-  expect(edit.tagName).toBe("DIV");
+  const edit = stepRow("Edited", ".livepane");
+  expect(edit.tagName).toBe("BUTTON");
   expect(edit.querySelector(".step-r")?.textContent).toBe("+21 −0");
-  expect(edit.querySelector("button.step-t")?.textContent).toBe("ARCHITECTURE.md");
+  expect(edit.querySelector(".step-t")?.textContent).toBe("ARCHITECTURE.md");
+  edit.click(); await settle();
+  expect(edit.closest(".step")!.textContent).toContain("Changed lines were not recorded");
   expect(document.querySelector('.livepane [aria-label="Diff"]')).toBeNull();
 });
 
@@ -99,10 +101,10 @@ it("opens a worker's recorded edit on its changed lines", async () => {
   const lines = ["@@ -0,0 +1,2 @@", "+# Architecture", "+"];
   await mount(world([], { status: "review" }, [writer([editActivity(lines)])]), `/m/${LOCAL_MACHINE_ID}/t/t/workers/w`);
   document.querySelector<HTMLButtonElement>(".livepane button.fold")!.click(); await settle();
-  const edit = stepRow("Edit", ".livepane");
+  const edit = stepRow("Edited", ".livepane");
   expect(edit.tagName).toBe("BUTTON");
   edit.click(); await settle();
-  const box = document.querySelector('.livepane [aria-label="Diff"]')!;
+  const box = document.querySelector('.livepane .ws-out.diff')!;
   expect([...box.children].map(l => [l.className, l.textContent])).toEqual([["h", "@@ -0,0 +1,2 @@"], ["a", "+# Architecture"], ["a", "+"]]);
 });
 
@@ -153,7 +155,7 @@ it("says why the runtime refused a change, in words, on the failed row", async (
   expect(fold.entry.text).toBe("Edited 1 file, 1 tool call needs attention");
   await mount(world([fold.entry]));
   await openFold();
-  const plan = stepRow("Edit");
+  const plan = stepRow("Edit failed");
   expect(plan.tagName).toBe("BUTTON");
   expect(plan.querySelector(".i.st-bad")).not.toBeNull();
   expect(plan.querySelector(".i-chevron-right")).not.toBeNull();
@@ -163,30 +165,35 @@ it("says why the runtime refused a change, in words, on the failed row", async (
   expect(document.querySelector(".timeline .step-sub")!.textContent).not.toMatch(/[{}"]|recorded":/);
 });
 
-it("counts a stopped worker as cancelled on the team line, as the header does", async () => {
+it("counts a stopped worker as cancelled on the team line, as Work details does", async () => {
   const cancelled = writer([], { id: "w", role: "backend-dev", status: "cancelled", result: null });
   await mount(world([{ id: "workers", kind: "workers", title: "Workers", workerIds: ["w"] }], { status: "needs_you" }, [cancelled]));
   // The team line stands in the bar pinned above the composer, not in the feed.
   const team = document.querySelector<HTMLButtonElement>(".task-panel .dock .ws-team-all")!;
   expect(team.textContent).toBe("Workers: 0 finished, 1 cancelled");
   expect(document.querySelector(".timeline .ws-team")).toBeNull();
-  expect(document.querySelector(".taskbar")!.textContent).toContain("0 finished, 1 cancelled");
+  team.click(); await settle();
+  document.querySelector<HTMLButtonElement>(".work-dock-roster-open")!.click(); await settle();
+  expect(document.querySelector(".dock-worker-directory")!.textContent).toContain("0 active, 0 finished, 1 cancelled");
 });
 
 const question: Decision = { id: "d1", kind: "question", from: "Coordinator", workerId: null, at: null, text: "How to continue after the stop?", options: [{ label: "Finish with the checks", optionId: "o1" }, { label: "Close as is", optionId: "o2" }], answer: null, withdrawn: false };
 
 it("keeps the answer line in place when an option is chosen, so the page does not move", async () => {
   await mount(world([{ id: "e-d1", kind: "decision", decisionId: "d1" }], {}, [], [question]));
-  const line = () => [...document.querySelectorAll(".timeline .dc-answer > .mc-effect")];
+  const line = () => [...document.querySelectorAll(".timeline .dc-selection > [aria-live]")];
   expect(line().map(l => l.textContent)).toEqual(["Answer: not chosen yet"]);
   const before = line()[0];
+  const field = document.querySelector(".timeline .dc-answer textarea");
   document.querySelector<HTMLButtonElement>(".timeline .opt")!.click(); await settle();
   expect(line().map(l => l.textContent)).toEqual(["Answer: Finish with the checks"]);
   expect(line()[0]).toBe(before);
-  // One line high whatever the option says (workspace.css).
-  const src = ["src", join("packages", "workspace-ui", "src")].find(dir => existsSync(join(dir, "workspace.css")))!;
-  const css = readFileSync(join(src, "workspace.css"), "utf8");
-  expect(css).toMatch(/\.dc-answer > \.mc-effect \{[^}]*white-space: nowrap/);
+  expect(document.querySelector(".timeline .dc-answer textarea")).toBe(field);
+  const clear = document.querySelector<HTMLButtonElement>(".timeline .dc-clear-choice")!;
+  expect(clear.disabled).toBe(false);
+  clear.click(); await settle();
+  expect(line().map(l => l.textContent)).toEqual(["Answer: not chosen yet"]);
+  expect(clear.disabled).toBe(true);
 });
 
 it.each(["message", "result question", "request changes"])("brings the owner's %s into view above the composer after scrolling up, and nothing from elsewhere moves the reader", async mode => {

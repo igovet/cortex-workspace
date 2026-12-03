@@ -127,3 +127,130 @@ it.each([false, true])("only deferred observations start an immediate settling r
   expect([deferred, settled]).toEqual(quiet);
   expect(store.state().tasks.find(x => x.id === "t")?.result?.summary).toBe("Wrote the HTTPS setup.");
 });
+
+it("shows open obligations and puts reported criteria and passed checks behind disclosures", async () => {
+  const s = scriptedPort({ capabilities: { everything: true, operations: [] } });
+  history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/t`);
+  const root = document.createElement("div"); document.body.append(root);
+  dispose = render(() => <Workspace port={s.port} />, root);
+  await settle();
+  const state = withTask(emptyWorkspace(), "Device checks");
+  state.machines[0].connection = "connected";
+  Object.assign(state.tasks[0], { status: "ready_to_merge", executionId: "e", workspaceDigest: "d1",
+    acceptance: { version: 1, digest: "d1", automatic: true, open: { failed: 0, not_run: 0, unverified: 0 } },
+    result: { ...result, digest: "d1", summary: "Build 47 delivered", checks: [passed],
+      originalGoal: "Measure performance on iOS and Android.",
+      warnings: ["The reviewer runs on the same model as the work it reviews.", "The runtime's own verification of this version passed. 1 self-reported check it does not cover is shown for information and does not block acceptance:", "Reviewer check “Android speed and memory”: measurements were not run.", "Independent blocking warning"],
+      criteria: [
+        { id: "phone", statement: "Verify iPhone 11 Pro Max", status: "reported_done", evidence: "Owner confirmed build 47" },
+        { id: "ios", statement: "Measure iOS devices with 6 GB or more", status: "open" },
+        { id: "retired", statement: "Measure the retired device", status: "owner_closed" },
+      ],
+      openChecks: [{ name: "Android speed and memory", detail: "measurements were not run" }] } });
+  s.emit(projection("1", state)); await settle();
+  const card = root.querySelector(".rcard");
+  expect(card?.textContent).toContain("accepted automatically");
+  expect(card?.querySelector('[aria-label="Original request"]')).toBeNull();
+  expect(card?.textContent).not.toContain("Measure performance on iOS and Android");
+  const openCriteria = card?.querySelector('[aria-label="Open criteria"]')?.textContent;
+  expect(openCriteria).toContain("Measure iOS devices with 6 GB or more");
+  expect(openCriteria).toContain("Still open or unassessed");
+  expect(openCriteria).not.toContain("Verify iPhone 11 Pro Max");
+  const closedCriteria = [...card!.querySelectorAll("details")].find(detail => detail.querySelector("summary")?.textContent?.includes("Reported and closed criteria"));
+  expect(closedCriteria?.open).toBe(false);
+  expect(closedCriteria?.textContent).toContain("Verify iPhone 11 Pro Max");
+  expect(closedCriteria?.textContent).toContain("Reported done");
+  expect(closedCriteria?.textContent).toContain("Owner confirmed build 47");
+  expect(closedCriteria?.textContent).toContain("Closed as is by owner, unfinished");
+  const checks = [...card!.querySelectorAll("details")].find(detail => detail.querySelector("summary")?.textContent?.includes("Passed checks"));
+  expect(checks?.open).toBe(false);
+  expect(checks?.textContent).toContain(passed.name);
+  const reviewNote = [...card!.querySelectorAll("details")].find(detail => detail.querySelector("summary")?.textContent === "Verification notes");
+  expect(reviewNote?.open).toBe(false);
+  expect(reviewNote?.textContent).toContain("The reviewer runs on the same model");
+  expect(card?.querySelector('[aria-label="Remaining checks and limitations"]')?.textContent).toContain("Android speed and memory");
+  expect(card?.textContent?.match(/measurements were not run/g)).toHaveLength(1);
+  expect(card?.querySelector('[aria-label="Remaining checks and limitations"]')?.textContent).toContain("Reviewer check.");
+  expect(card?.querySelector(".st-warn")?.textContent).toContain("Independent blocking warning");
+});
+
+it("shows only recorded failed-check handoffs and links the receiving task when available", async () => {
+  const s = scriptedPort({ capabilities: { everything: true, operations: [] } });
+  history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/t`);
+  const root = document.createElement("div"); document.body.append(root);
+  dispose = render(() => <Workspace port={s.port} />, root);
+  await settle();
+  const state = withTask(emptyWorkspace(), "Transferred verification");
+  state.machines[0].connection = "connected";
+  Object.assign(state.tasks[0], { status: "done", executionId: "e", workspaceDigest: "d1",
+    result: { ...result, digest: "d1", summary: "Completed work", checks: [passed], confirmedHandoffs: [
+      { recipientTaskId: "other-task", recipientRuntimeTaskId: "runtime-other", argv: ["cargo", "test", "affected"] },
+      { recipientTaskId: null, recipientRuntimeTaskId: "runtime-unregistered", argv: ["npm", "test"] },
+    ] } });
+  s.emit(projection("1", state)); await settle();
+  const section = root.querySelector('[aria-label="Checks handed to another task"]');
+  expect(section?.textContent).toContain("cargo test affected");
+  expect(section?.textContent).toContain("The check failed and was handed to another task");
+  expect(section?.textContent).toContain("Its outcome is not established here");
+  expect(section?.querySelector("a")?.getAttribute("href")).toContain("other-task");
+  expect(section?.textContent).toContain("runtime-unregistered");
+  expect(section?.querySelectorAll("a")).toHaveLength(1);
+  const updated = { ...state, tasks: state.tasks.map(task => ({ ...task, result: task.result ? { ...task.result, confirmedHandoffs: undefined } : null })) };
+  s.emit(projection("2", updated)); await settle();
+  expect(root.querySelector('[aria-label="Checks handed to another task"]')).toBeNull();
+});
+
+
+it("opens two independently titled report references from a result without navigating, and explains an unavailable report", async () => {
+  const first = "r_612d9c365c9c", second = "r_32a0f4813e56", missing = "r_59161f227ca0";
+  const titles: Record<string, string> = { [first]: "Device measurements", [second]: "Independent review" };
+  const s = scriptedPort({ capabilities: { everything: true, operations: [] } });
+  const calls: string[][] = [];
+  s.port.readReport = async (taskId, id, cursor, limit) => {
+    expect(taskId).toBe("t");
+    if (limit === 1) {
+      if (!titles[id]) throw new Error(`Unavailable ${id}`);
+      return { reportId: id, title: titles[id], sha256: "a".repeat(64), markdown: "#",
+        totalCharacters: id === first ? 33 : 21, nextCursor: "metadata", partial: true };
+    }
+    calls.push([taskId, id, cursor ?? ""]);
+    if (!titles[id]) throw new Error(`Unavailable ${id}`);
+    const twoPages = id === first && !cursor;
+    return { reportId: id, title: titles[id], sha256: (id === first ? "a" : "b").repeat(64),
+      markdown: twoPages ? "# Measurement\n\n" : id === first ? "The tablet sample." : "Independent findings.",
+      totalCharacters: id === first ? 33 : 21, nextCursor: twoPages ? "tail" : null, partial: twoPages };
+  };
+  history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/t`);
+  const root = document.createElement("div"); document.body.append(root);
+  dispose = render(() => <Workspace port={s.port} />, root);
+  await settle();
+  const state = withTask(emptyWorkspace(), "Device checks");
+  state.machines[0].connection = "connected";
+  Object.assign(state.tasks[0], { status: "ready_to_merge", executionId: "e", workspaceDigest: "d1",
+    result: { ...result, digest: "d1", summary: `See ${first}. The peer assessment is \`${second}\`.`, checks: [],
+      criteria: [{ id: "phone", statement: "Measure phone speed", status: "open", evidence: `Pending ${missing}` }],
+      openChecks: [{ name: "Recheck radio", detail: `Evidence: ${second}` }] } });
+  s.emit(projection("1", state)); await settle();
+  const card = root.querySelector(".rcard")!;
+  const link = (title: string, region: ParentNode = card) => [...region.querySelectorAll<HTMLAnchorElement>('a[aria-haspopup="dialog"]')].find(link => link.textContent === title)!;
+  expect(card.textContent).not.toMatch(/r_[0-9a-f]{12}/);
+  const route = location.href;
+  const dialog = root.querySelector<HTMLDialogElement>('dialog[data-dialog="Worker report"]')!;
+  const close = () => dialog.querySelector<HTMLButtonElement>('[aria-label="Close report"]')!.click();
+  const a = link(titles[first]);
+  a.click(); await settle();
+  expect(dialog.textContent).toContain("The tablet sample.");
+  expect(dialog.textContent).not.toContain("Independent findings.");
+  expect(calls).toEqual([["t", first, ""], ["t", first, "tail"]]);
+  close(); await settle();
+  expect(document.activeElement).toBe(a);
+  link(titles[second], card.querySelector('[aria-label="Remaining checks and limitations"]')!).click(); await settle();
+  expect(dialog.textContent).toContain("Independent findings.");
+  expect(calls.at(-1)).toEqual(["t", second, ""]);
+  close(); await settle();
+  link("Report", card.querySelector('[aria-label="Open criteria"]')!).click(); await settle();
+  expect(dialog.querySelector('[role="alert"]')?.textContent).toContain("This report could not be opened.");
+  expect(dialog.textContent).not.toContain(missing);
+  expect(calls.at(-1)).toEqual(["t", missing, ""]);
+  expect(location.href).toBe(route);
+});

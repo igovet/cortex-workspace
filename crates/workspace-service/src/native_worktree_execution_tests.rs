@@ -361,7 +361,10 @@ fn worktree_file_effects_require_checkout_bound_coverage_and_receipts() {
     )
     .unwrap();
     assert_eq!(edited["structuredContent"]["outcome"], "written");
-    assert_eq!(fs::read_to_string(root.join("linked.txt")).unwrap(), "private");
+    assert_eq!(
+        fs::read_to_string(root.join("linked.txt")).unwrap(),
+        "private"
+    );
     assert_eq!(fs::read_to_string(&external).unwrap(), "shared");
     use std::os::unix::fs::MetadataExt;
     assert_eq!(fs::metadata(root.join("linked.txt")).unwrap().nlink(), 1);

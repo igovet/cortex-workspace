@@ -4,6 +4,9 @@ import type { FileRead } from "@cortex/workspace-domain";
 import { Code } from "./diff";
 import { I } from "./kit";
 import { ResultText } from "./result-text";
+import { safeHtml } from "./static-html";
+
+export { safeHtml } from "./static-html";
 
 /**
  * How one file is shown in Code. Text kinds have a formatted preview beside their source; pictures, video and sound
@@ -103,49 +106,6 @@ function Json(props: { path: string; text: string }) {
 }
 
 // ---- HTML -------------------------------------------------------------------------------------------------------
-/**
- * The page is parsed into an inert document (nothing runs or loads there) and rebuilt element by element from a short
- * list of structural tags. No script, style, form, frame, link or event attribute is ever copied, and an image is kept
- * only from inline bytes, so the preview can neither run code nor reach the network or the app.
- */
-const HTML_KEEP = new Set(["p", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "dl", "dt", "dd", "blockquote", "pre", "code", "em", "strong", "b", "i", "u", "s",
-  "del", "ins", "sub", "sup", "small", "mark", "span", "div", "section", "article", "header", "footer", "main", "nav", "aside", "table", "thead", "tbody", "tfoot", "tr", "th", "td",
-  "caption", "figure", "figcaption", "a", "img", "abbr", "kbd", "q", "cite", "details", "summary", "time", "address"]);
-const HTML_DROP = new Set(["script", "style", "template", "iframe", "frame", "frameset", "object", "embed", "applet", "link", "meta", "base", "form", "input", "button", "textarea", "select",
-  "option", "noscript", "svg", "math", "video", "audio", "source", "track", "canvas", "head", "title", "portal", "dialog"]);
-const MAX_NODES = 20000;
-export function safeHtml(text: string): { node: DocumentFragment; partial: boolean } {
-  const inert = new DOMParser().parseFromString(text, "text/html");
-  const out = document.createDocumentFragment();
-  let budget = MAX_NODES, partial = false;
-  const copy = (from: Node, to: Node) => {
-    for (const child of Array.from(from.childNodes)) {
-      if (budget-- <= 0) { partial = true; return; }
-      if (child.nodeType === Node.TEXT_NODE) { to.appendChild(document.createTextNode(child.textContent ?? "")); continue; }
-      if (child.nodeType !== Node.ELEMENT_NODE) continue;
-      const el = child as Element, tag = el.tagName.toLowerCase();
-      if (HTML_DROP.has(tag)) continue;
-      if (!HTML_KEEP.has(tag)) { copy(el, to); continue; }
-      if (tag === "img") {
-        const src = el.getAttribute("src") ?? "", alt = el.getAttribute("alt") ?? "";
-        if (/^data:image\/(png|jpe?g|gif|webp|bmp|avif);base64,[a-z0-9+/=\s]+$/i.test(src)) {
-          const img = document.createElement("img"); img.src = src; img.alt = alt; to.appendChild(img);
-        } else to.appendChild(Object.assign(document.createElement("span"), { className: "fv-alt", textContent: alt ? `[image: ${alt}]` : "[image]" }));
-        continue;
-      }
-      const made = document.createElement(tag);
-      // A link keeps its words only: its target is neither followed nor shown as a hover title.
-      if (tag === "a") made.className = "fv-link";
-      if (tag === "td" || tag === "th") for (const a of ["colspan", "rowspan"]) { const v = el.getAttribute(a); if (v && /^\d{1,3}$/.test(v)) made.setAttribute(a, v); }
-      if (tag === "ol") { const v = el.getAttribute("start"); if (v && /^-?\d{1,6}$/.test(v)) made.setAttribute("start", v); }
-      if (tag === "details" && el.hasAttribute("open")) made.setAttribute("open", "");
-      to.appendChild(made);
-      copy(el, made);
-    }
-  };
-  copy(inert.body, out);
-  return { node: out, partial };
-}
 function Html(props: { text: string }) {
   const built = createMemo(() => safeHtml(props.text));
   return <>
@@ -204,7 +164,7 @@ export function FilePreview(props: { path: string; plan: ViewPlan; text: string 
   const needsText = () => !isMedia(kind()) && kind() !== "pdf" && kind() !== "binary";
   return <div class="ebody fv-body" data-view-kind={kind()} ref={el => el.addEventListener("click", stay)}>
     <Show when={!needsText() || props.text !== null} fallback={fallback(props.reason ?? "This file has no text to preview.")}>
-      {kind() === "markdown" ? <div class="fv-doc"><ResultText inertLinks text={props.text!} /></div>
+      {kind() === "markdown" ? <div class="fv-doc"><ResultText inertLinks baseFile={props.path} text={props.text!} /></div>
         : kind() === "csv" ? <Table text={props.text!} sep="," />
         : kind() === "tsv" ? <Table text={props.text!} sep={"\t"} />
         : kind() === "json" ? <Json path={props.path} text={props.text!} />

@@ -512,7 +512,9 @@ pub(super) fn effort_rank(value: &str) -> (usize, String) {
 }
 /// Choose the nearest advertised effort; the ordered list favors lower effort on ties.
 pub(super) fn nearest_effort<'a>(values: &'a [String], preferred: Option<&str>) -> Option<&'a str> {
-    let preferred = preferred.filter(|v| is_concrete_effort(v)).unwrap_or("medium");
+    let preferred = preferred
+        .filter(|v| is_concrete_effort(v))
+        .unwrap_or("medium");
     if let Some(exact) = values.iter().find(|v| *v == preferred) {
         return Some(exact);
     }

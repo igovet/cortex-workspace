@@ -10,6 +10,13 @@ it("reads the coordinator's messages as before when the service has left the wor
   const out = conversationOf([say(1, "Запускаю воркера."), say(2, "\n\nГотово.")], { description: "", answers: [] }).map(d => d.entry);
   expect(out).toHaveLength(1);
   expect((out[0] as { text: string }).text).toBe("Запускаю воркера.\n\nГотово.");
+  expect(out[0]).toMatchObject({ at: Date.parse(at(1)) });
+});
+
+it.each([null, "now", "2026-11-15T10:00:01", "0"])("leaves a reply untimed when its first stored chunk has %s", recordedAt => {
+  const out = conversationOf([{ ...say(1, "First chunk,"), recordedAt }, say(2, " last chunk.")], { description: "", answers: [] });
+  expect(out).toHaveLength(1);
+  expect(out[0].entry).not.toHaveProperty("at");
 });
 
 it("shows a worker's narration on its own page as note rows between its tool steps, in order", () => {
@@ -21,6 +28,23 @@ it("shows a worker's narration on its own page as note rows between its tool ste
   const feed = feedOf(rows as never);
   expect(feed).toHaveLength(3);
   expect(feed.findIndex(f => "item" in f && f.item.kind === "note")).toBe(1);
+});
+
+it("keeps retained worker dispatches between coordinator turns and uses the exact attempt identity", () => {
+  const dispatch = (n: number, workerId: string, attemptId: string): FeedRow => ({
+    historyId: `w${n}`, sequence: String(n), revision: "1", kind: "system", text: null,
+    recordedAt: at(n), workerDispatch: { workerId, attemptId },
+  });
+  const verification: FeedRow = {
+    historyId: "verify", sequence: "4", revision: "1", kind: "system", text: null,
+    recordedAt: at(4), verificationStart: "run-a",
+  };
+  const out = conversationOf([say(1, "Starting the work."), dispatch(2, "worker-a", "attempt-a"),
+    dispatch(3, "worker-b", "attempt-b"), verification, say(5, "The run is open.")], { description: "", answers: [] });
+  expect(out.map(row => row.entry.kind)).toEqual(["cortex", "worker_attempt", "worker_attempt", "runtime_verification", "cortex"]);
+  expect(out[1].entry).toEqual({ id: "worker-attempt:attempt-a", kind: "worker_attempt", workerId: "worker-a", attemptId: "attempt-a", at: Date.parse(at(2)) });
+  expect(out[2].entry).toEqual({ id: "worker-attempt:attempt-b", kind: "worker_attempt", workerId: "worker-b", attemptId: "attempt-b", at: Date.parse(at(3)) });
+  expect(out[3].entry).toEqual({ id: "runtime-verification:run-a", kind: "runtime_verification", runId: "run-a", at: Date.parse(at(4)) });
 });
 
 const wait = "[Ended turn: waiting for the owner's answer]";

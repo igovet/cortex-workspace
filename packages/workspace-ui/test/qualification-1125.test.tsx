@@ -183,8 +183,13 @@ describe("3. the context menu opened by a right press", () => {
   });
 });
 
-describe("6. the inspector's route of a task", () => {
-  const route = () => [...document.querySelectorAll(".ins-sec")].find(e => e.querySelector(".ins-h")?.textContent === "Route and access")!;
+async function openWorkDetails() {
+  document.querySelector<HTMLButtonElement>('.titlebar button[aria-label="Work panel"]')!.click();
+  await settle();
+}
+
+describe("6. the recorded route in Work details", () => {
+  const route = () => [...document.querySelectorAll(".work-dock-overview .ins-sec")].find(e => e.querySelector(".ins-h")?.textContent === "Route and access")!;
   /** The project's facts are read, then a task is created: the board shows it before a facts read has its saved record. */
   async function created() {
     const before = world({ status: "done", process: "stopped" });
@@ -196,6 +201,7 @@ describe("6. the inspector's route of a task", () => {
     after.tasks.push({ ...after.tasks[0], id: "n", title: "Just created", status: "working", process: "live", executionId: "e" });
     p.emit(projection("2", after));
     await settle();
+    await openWorkDetails();
     return p;
   }
 
@@ -220,6 +226,7 @@ describe("6. the inspector's route of a task", () => {
 
   it("shows the machine's route at once for a task that was on the board when its project's facts were read", async () => {
     const p = await mount(`/m/${machine}/t/t`, world({ status: "working", process: "live", executionId: "e" }));
+    await openWorkDetails();
     expect(route().querySelector(".ws-skel-strip")).toBeNull();
     p.emit({ kind: "facts", facts: facts({}) });
     await settle();
@@ -249,7 +256,10 @@ describe("9. one worker's state", () => {
     const s = world({ status: "needs_you", process: "live", executionId: "e" });
     s.workers = [w];
     await mount(`/m/${machine}/t/t`, s);
-    const inspector = [...document.querySelectorAll(".ins-sec")].find(e => e.querySelector(".ins-h")?.textContent?.startsWith("Workers"))!;
+    await openWorkDetails();
+    document.querySelector<HTMLButtonElement>(".work-dock-roster-open")!.click(); await settle();
+    const roster = document.querySelector(".dock-worker-directory")!;
+    const inspector = roster.querySelector('a[href$="/workers/w1"]')!;
     expect(inspector.textContent).toContain("Could not run here");
     expect(inspector.textContent).not.toMatch(/Failed|Cancelled/);
   });

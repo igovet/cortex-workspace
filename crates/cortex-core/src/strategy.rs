@@ -52,34 +52,43 @@ impl Risk {
 }
 
 fn sensitive_path(path: &str) -> bool {
-    path.split('/').any(|part| {
-        let part = part.to_ascii_lowercase();
-        [
-            "auth",
-            "credential",
-            "permission",
-            "access",
-            "policy",
-            "security",
-            "sandbox",
-            "migration",
-            "schema",
-            "storage",
-            "store",
-            "concurren",
-            "scheduler",
-            "ownership",
-            "transaction",
-            "mutex",
-            "semaphore",
-            "lock",
-        ]
-        .iter()
-        .any(|marker| {
-            part.split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|component| component.starts_with(marker))
+    path.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|name| {
+            let component = name.to_ascii_lowercase();
+            // Recognize the auth abbreviation at a word boundary and the names of
+            // authentication and authorization mechanisms, including inflections.
+            matches!(component.as_str(), "auth" | "oauth" | "oauth2")
+                || (name.starts_with("auth") || name.starts_with("Auth"))
+                    && name.as_bytes().get(4).is_some_and(u8::is_ascii_uppercase)
+                || [
+                    "authenticat",
+                    "authoriz",
+                    "authoris",
+                    "authority",
+                    "authorities",
+                    "authn",
+                    "authz",
+                    "credential",
+                    "permission",
+                    "access",
+                    "policy",
+                    "security",
+                    "sandbox",
+                    "migration",
+                    "schema",
+                    "storage",
+                    "store",
+                    "concurren",
+                    "scheduler",
+                    "ownership",
+                    "transaction",
+                    "mutex",
+                    "semaphore",
+                    "lock",
+                ]
+                .iter()
+                .any(|marker| component.starts_with(marker))
         })
-    })
 }
 
 /// A test file wherever it lives: under a `tests`/`test` folder, or named like a
@@ -135,12 +144,15 @@ fn documentation_or_test(path: &str) -> bool {
 }
 
 fn high_work(node: &Value) -> bool {
-    let role = node["role"].as_str().map(|role| role.trim_start_matches("worker-"));
+    let role = node["role"]
+        .as_str()
+        .map(|role| role.trim_start_matches("worker-"));
     node["complexity"] == "high"
         || matches!(role, Some("security-auditor" | "database-architect"))
         || matches!(role, Some("explorer" | "general"))
             && node["competencies"].as_array().is_some_and(|ids| {
-                ids.iter().any(|id| matches!(id.as_str(), Some("security" | "database")))
+                ids.iter()
+                    .any(|id| matches!(id.as_str(), Some("security" | "database")))
             })
         || node["scope"]
             .as_array()
@@ -362,8 +374,36 @@ mod tests {
     }
 
     #[test]
+    fn authorship_docs_and_sensitive_mechanisms_route_by_path_components() {
+        for (path, mode, risk) in [
+            ("docs/authors.md", Mode::Fast, Risk::Low),
+            ("docs/authorship.md", Mode::Fast, Risk::Low),
+            ("docs/authors-guide.md", Mode::Fast, Risk::Low),
+            ("docs/authoring/guide.md", Mode::Fast, Risk::Low),
+            ("docs/AUTHORSHIP.md", Mode::Fast, Risk::Low),
+            ("docs/AuthorGuide.md", Mode::Fast, Risk::Low),
+            ("auth/authors.md", Mode::Deep, Risk::High),
+            ("crates/core/auth.rs", Mode::Deep, Risk::High),
+            ("crates/core/authMiddleware.rs", Mode::Deep, Risk::High),
+            ("docs/authentication/guide.md", Mode::Deep, Risk::High),
+            ("docs/authorization.md", Mode::Deep, Risk::High),
+            ("docs/authorisation.md", Mode::Deep, Risk::High),
+            ("docs/permissions.md", Mode::Deep, Risk::High),
+            ("src/permissions/config.rs", Mode::Deep, Risk::High),
+            ("src/permissions.conf", Mode::Deep, Risk::High),
+        ] {
+            let plan = json!({"tasks":[{"role":"worker-general","scope":[path]}]});
+            assert_eq!(plan_mode(&plan), mode, "{path}");
+            assert_eq!(path_risk([path].into_iter()), risk, "{path}");
+        }
+    }
+
+    #[test]
     fn canonical_modules_keep_the_same_upward_risk_as_their_legacy_roles() {
-        for (legacy, module) in [("security-auditor", "security"), ("database-architect", "database")] {
+        for (legacy, module) in [
+            ("security-auditor", "security"),
+            ("database-architect", "database"),
+        ] {
             for role in ["worker-explorer", "worker-general"] {
                 for complexity in ["low", "normal", "high"] {
                     let prior = json!({"role":legacy,"scope":["."],"complexity":complexity});
@@ -373,10 +413,18 @@ mod tests {
                 }
             }
         }
-        for modules in [json!([]), json!(["data","backend","testing"]), json!(["security-adjacent"])] {
-            assert!(!high_work(&json!({"role":"worker-general","competencies":modules,"scope":["."]})));
+        for modules in [
+            json!([]),
+            json!(["data", "backend", "testing"]),
+            json!(["security-adjacent"]),
+        ] {
+            assert!(!high_work(
+                &json!({"role":"worker-general","competencies":modules,"scope":["."]})
+            ));
         }
-        assert!(!high_work(&json!({"role":"worker-backend-dev","competencies":["security"],"scope":["."]})));
+        assert!(!high_work(
+            &json!({"role":"worker-backend-dev","competencies":["security"],"scope":["."]})
+        ));
     }
 
     #[test]

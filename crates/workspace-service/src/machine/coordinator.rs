@@ -281,7 +281,8 @@ fn page(
             return invalid();
         };
         if cortex_core::projections::is_legacy_language_notice(
-            row["kind"].as_str().unwrap_or_default(), row["text"].as_str(),
+            row["kind"].as_str().unwrap_or_default(),
+            row["text"].as_str(),
         ) {
             consumed = seq;
             continue;
@@ -580,7 +581,11 @@ pub(super) fn read(db: &Connection, project: &str, params: &Value) -> CoreResult
         _ => "unknown",
     };
     let (elapsed, running_since, usage) = match e["runtime_task_id"].as_str() {
-        Some(runtime) => coordinator_metrics(db, runtime, &crate::notifier::progress::attempt_tokens(db, runtime)?)?,
+        Some(runtime) => coordinator_metrics(
+            db,
+            runtime,
+            &crate::notifier::progress::attempt_tokens(db, runtime)?,
+        )?,
         None => (None, None, None),
     };
     let mut item = json!({"id":params["workerId"],"taskId":task,"executionId":e["execution_id"],"role":"coordinator","lane":"execution",
@@ -669,12 +674,42 @@ mod tests {
             ).unwrap();
         }
         for (task, attempt, seq, basis, tokens) in [
-            ("task", "co_old", 1, "engine_reported", json!({"totalTokens":0})),
-            ("task", "co_new", 1, "engine_reported", json!({"inputTokens":8,"outputTokens":3})),
+            (
+                "task",
+                "co_old",
+                1,
+                "engine_reported",
+                json!({"totalTokens":0}),
+            ),
+            (
+                "task",
+                "co_new",
+                1,
+                "engine_reported",
+                json!({"inputTokens":8,"outputTokens":3}),
+            ),
             ("task", "co_new", 2, "unknown", json!({})),
-            ("task", "worker", 1, "engine_reported", json!({"totalTokens":32})),
-            ("task", "consultant", 1, "engine_reported", json!({"totalTokens":19})),
-            ("elsewhere", "co_new", 1, "engine_reported", json!({"totalTokens":999})),
+            (
+                "task",
+                "worker",
+                1,
+                "engine_reported",
+                json!({"totalTokens":32}),
+            ),
+            (
+                "task",
+                "consultant",
+                1,
+                "engine_reported",
+                json!({"totalTokens":19}),
+            ),
+            (
+                "elsewhere",
+                "co_new",
+                1,
+                "engine_reported",
+                json!({"totalTokens":999}),
+            ),
         ] {
             db.execute(
                 "INSERT INTO usage_records(id,task_id,attempt_id,engine_session_ref,call_sequence,basis,tokens_json,created_at)
@@ -690,8 +725,15 @@ mod tests {
         let (elapsed, since, usage) = coordinator_metrics(&db, "task", &totals).unwrap();
         assert_eq!((elapsed, usage), (None, Some(11)));
         assert!(since.is_some());
-        db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE attempt_id='co_new'", []).unwrap();
-        assert_eq!(coordinator_metrics(&db, "task", &totals).unwrap(), (Some(7000), None, Some(11)));
+        db.execute(
+            "UPDATE delegation_provisioning SET status='terminated' WHERE attempt_id='co_new'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            coordinator_metrics(&db, "task", &totals).unwrap(),
+            (Some(7000), None, Some(11))
+        );
     }
 
     #[test]
@@ -701,16 +743,29 @@ mod tests {
         db.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
         for (seq, kind, text) in [
             (0, "agent_message", "Результат готов."),
-            (1, "agent_message", "\n[Часть сообщения скрыта: ответ был дан на другом языке.]\n"),
+            (
+                1,
+                "agent_message",
+                "\n[Часть сообщения скрыта: ответ был дан на другом языке.]\n",
+            ),
             (2, "agent_message", "Проверка завершена."),
         ] {
             db.execute(
                 "INSERT INTO host_transcript (session_id,seq,kind,text,message_id,created_at)
                  VALUES ('s',?,?,?,'xa_c:message','2026-11-24T01:00:00Z')",
                 (seq, kind, text),
-            ).unwrap();
+            )
+            .unwrap();
         }
-        let result = page(&db, "p", "draft", &json!("s"), &Value::Null, &json!("runtime")).unwrap();
+        let result = page(
+            &db,
+            "p",
+            "draft",
+            &json!("s"),
+            &Value::Null,
+            &json!("runtime"),
+        )
+        .unwrap();
         let items = result["activity"].as_array().unwrap();
         assert_eq!(items.len(), 2, "{result}");
         assert_eq!(items[0]["sequence"], 1);
@@ -728,8 +783,20 @@ mod tests {
         let update = json!({"sessionUpdate":"tool_call","toolCallId":"cortex-broker:xa_1:native-command:cmd",
             "title":"mcp__cortex__outside_command","kind":"execute","status":"completed",
             "commandOutputRef":reference,"large_output_id":"lo_private"});
-        db.execute("INSERT INTO host_updates VALUES ('s',0,?,'2026-11-24T01:00:00Z')", [update.to_string()]).unwrap();
-        let result = page(&db,"p","draft",&json!("s"),&Value::Null,&json!("runtime")).unwrap();
+        db.execute(
+            "INSERT INTO host_updates VALUES ('s',0,?,'2026-11-24T01:00:00Z')",
+            [update.to_string()],
+        )
+        .unwrap();
+        let result = page(
+            &db,
+            "p",
+            "draft",
+            &json!("s"),
+            &Value::Null,
+            &json!("runtime"),
+        )
+        .unwrap();
         let row = &result["activity"][0];
         assert_eq!(row["commandOutputRef"], reference);
         assert!(!row.to_string().contains("lo_private"));
@@ -756,7 +823,15 @@ mod tests {
             )
             .unwrap();
         }
-        let result = page(&db, "p", "draft", &json!("s"), &Value::Null, &json!("runtime")).unwrap();
+        let result = page(
+            &db,
+            "p",
+            "draft",
+            &json!("s"),
+            &Value::Null,
+            &json!("runtime"),
+        )
+        .unwrap();
         let args = |index: usize| -> Value {
             let row = &result["activity"][index];
             assert_eq!(row["kind"], "command");

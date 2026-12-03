@@ -244,3 +244,25 @@ it("opens a collapsed project tree when its name is clicked as well as navigatin
   document.querySelector<HTMLAnchorElement>(".sidebar .proj")!.click(); await settle();
   expect(tree()).not.toBeNull();
 });
+
+it.each([
+  { status: "draft", count: 0, conflict: false, label: "", icon: "" },
+  { status: "needs_you", count: 1, conflict: false, label: "Needs you 1", icon: "question" },
+  { status: "needs_you", count: 3, conflict: false, label: "Needs you 3", icon: "question" },
+  { status: "review", count: 2, conflict: false, label: "In review 2", icon: "eye" },
+  { status: "ready_to_merge", count: 1, conflict: false, label: "Ready to finish 1", icon: "merge" },
+  { status: "working", count: 2, conflict: true, label: "Conflicts 2", icon: "alert" },
+] as const)("labels the project badge for $count $status tasks, conflict=$conflict", async sample => {
+  const state = world(), base = state.tasks[0];
+  state.tasks = Array.from({ length: sample.count }, (_, i) => ({
+    ...base, id: "count-" + i, status: sample.status, conflict: sample.conflict ? "conflict" : "none",
+  }));
+  await mount(state, `/m/${LOCAL_MACHINE_ID}`);
+  const badge = document.querySelector(".sidebar .proj .sig");
+  if (!sample.count) { expect(badge).toBeNull(); return; }
+  expect(badge?.getAttribute("role")).toBe("img");
+  expect(badge?.getAttribute("aria-label")).toBe(sample.label);
+  expect(badge?.getAttribute("data-tooltip")).toBe(sample.label);
+  expect(badge?.querySelector(".i-" + sample.icon)).toBeTruthy();
+  expect(badge?.lastChild?.textContent).toBe(String(sample.count));
+});

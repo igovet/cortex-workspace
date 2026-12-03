@@ -9,6 +9,7 @@ export default defineConfig({
   // Tauri serves the embedded frontend from the origin root, including on a deep-link reload.
   base: "/",
   publicDir: at("../cortex-workspace-desktop/public"),
+  server: { fs: { allow: [at("../..")] } },
   resolve: {
     alias: [
       { find: /^@cortex\/workspace-contract$/, replacement: at("../../packages/workspace-contract/index.js") },

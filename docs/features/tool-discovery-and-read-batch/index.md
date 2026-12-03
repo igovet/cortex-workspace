@@ -1,7 +1,15 @@
 # Tool discovery and read batches
 
 Source: the advertised tool schemas in `crates/cortex-engine/src/schema.rs`, the brokered gateway in `crates/cortex-engine/src/gateway.rs`, and the native handlers in `crates/workspace-service/src/native_documents.rs` (discovery) and `native_batch.rs` with `CorePolicy::batch` in `native_sessions.rs` (batches).
-Focused coverage: the `cortex-engine` gateway tests, the `workspace-service` `native_batch` unit test and the `native_sessions` gateway scenario `recovery_project_operations_and_structured_tool_errors`.
+Focused coverage includes the `cortex-engine` gateway tests, the
+`workspace-service` `native_batch` unit test and the `native_sessions` gateway
+scenarios `recovery_project_operations_and_structured_tool_errors` and
+`read_batch_original_size_and_image_delivery`.
+
+The broker's tool-list receipt compares observed names with the authenticated
+channel's current role, profile, stage, and host-supported tools. A missing
+expected name, malformed list, or unavailable channel expectation makes the
+receipt incomplete; a correctly restricted list is complete.
 
 ## Additive, not an evaluator
 
@@ -9,6 +17,9 @@ Focused coverage: the `cortex-engine` gateway tests, the `workspace-service` `na
 Cortex `tools/list` record, including current role/stage narrowing and engine
 metadata. Unknown and unoffered names have the same value-free error. Discovery
 never inspects external MCP servers or grants permission to call a tool.
+The Codex code-mode cheat sheet lists every tool served on the channel within
+its byte budget. Use `tools_discover` for the live schema of an entry without a
+signature.
 For external tools, consult the engine's session tool list or search if offered.
 Use the name, description and schema advertised there, not the Cortex namespace
 or a tool's display title. An absent code-index tool calls for the applicable
@@ -78,10 +89,12 @@ Argument contracts and units live in the advertised schemas. Current limits:
   compact UTF-8 request bytes and 16 container levels.
 - Native data objects: at most 6,144 compact UTF-8 bytes inline per item and
   65,536 bytes for the structured batch envelope (above it the batch is the
-  `result_too_large` tool error). Larger item results are retained whole as
-  owner-private output and the item is `deferred` with its `large_output_id`,
-  `byte_count` and `result_sha256`, readable with `read_large_output`. Nothing is
-  silently cut to fit. A `read_large_output` member fits a source-byte prefix
+  `result_too_large` tool error). The batch measures the native result before
+  applying any direct-call deferral. Cortex retains larger item results up to
+  1 MiB as owner-private output and marks the item `deferred` with its `large_output_id`,
+  `byte_count` and `result_sha256`, readable with `read_large_output`. A result
+  above 1 MiB is a `result_too_large` item error. A `read_large_output` member
+  fits a source-byte prefix
   to the inline result budget, accounting for JSON escaping and encoding. It
   stays inline and does not retain a second copy, even with the default limit.
 - Five seconds is a monotonic admission budget, not an interruptible read timeout.
@@ -97,14 +110,17 @@ inside that item's result. For retained output, read `chunk` using each page's
 a final page starting after offset zero does not claim whole-output coverage.
 The caller can compare the assembled bytes against the original byte count and,
 for a deferred item, the original result hash. Fitting the page does not hide an
-underlying truncation or integrity failure.
+underlying truncation or integrity failure. For indexed native command logs,
+`integrity_verified` covers the blocks that supply the returned page. Legacy
+native logs retain full-file verification on each read. The tool accepts byte
+offsets up to 9,007,199,254,740,991.
 
 Every member retains its id/tool and `ok`, `error`, `deferred` or `not_run`
 status; an `error` item carries the member's structured error (`code`, `field`
-when known, `hint`). The envelope reports executed, returned and deferred counts
-and complete/incomplete. A `deferred` item is a normal outcome, not a batch
-error. Read a large result with its `large_output_id`; for an image, call the
-original tool directly. Only an `error` or
+when known, `hint`). The envelope's `executed_count` includes every member that
+ran. Its `returned_count` counts inline `ok` results and `deferred_count` counts
+all deferred items, including images. Read a large result with its
+`large_output_id`. For an image, call the original tool directly. Only an `error` or
 `not_run` item makes the batch incomplete and the outer MCP response an error
 (`isError: true` with the full envelope); successful siblings are
 still usable evidence, never proof of the failed item. Complete describes batch
@@ -205,20 +221,25 @@ A supervised `command_run` that continues beyond five seconds after its launch h
 
 Workers can use `command_wait` for a running command from their own attempt and
 end the turn. The runtime waits for the supervisor, reads the retained outcome
-and continues the assignment. No worker status loop is needed. A host command
+and continues the assignment. If it loses the command monitor, it checks the
+supervisor's finished receipt before continuing. A later `command_status` or
+`command_wait` can recover the same receipt when its monitor is gone. No worker
+status loop is needed. A host command
 started through `outside_command` can opt into this behavior with `allow_wait`.
+If the worker reply is still pending when its budget expires, Cortex returns the original request key and delivers the terminal receipt in a continuation of that assignment.
 The original host permission applies to the foreground process. A failed exit,
 cancellation or lost outcome stays visible. An execution with an unknown
 outcome is never automatically run a second time to obtain a receipt. If a pause or restart ends the worker session, recovery retires its open or undelivered command wait. A replacement worker for the same node and revision receives the original command reference and recorded outcome in its recovery context.
 
-If a detached descendant keeps stdout or stderr open after the immutable receipt
-is settled, the receipt remains explicitly `output_complete:false`. The runtime
-retains a separate, bounded `late_output_id` diagnostic (at most 1 MiB); it is
-not part of the receipt and cannot establish completion or verification. While
-the producer is still draining, reading that ID returns `late_output_pending`.
-Once both pipes close, the diagnostic is hash-bound and can be read with
-`read_large_output`; a bounded diagnostic reports `late_output_truncated` and
-still never changes the original receipt.
+If stdout or stderr remains open two seconds after the host command exits, the
+runtime freezes the main output and records `output_complete:false`. It signals
+the command's process group and observed descendants, then gives the pipes one
+more second before closing them and releasing command scratch. Any output
+received in the last window goes to a separate, hash-bound `late_output_id`
+diagnostic capped at 1 MiB. `read_large_output` reports
+`late_output_incomplete` if a pipe still held open or `late_output_truncated`
+if the diagnostic exceeded its cap. A command that fails preparation or spawn
+settles with `launched:false` and a cause.
 
 The no-paid native service probes cover completion of the foreground process
 and recovery after a service restart. They require the command backend on the
@@ -238,6 +259,19 @@ checkout. After a waiting response, the worker ends its turn. The runtime
 performs the bounded checks and continues the same assignment with its
 observation. An identical retry returns the current retained state. The wait leaves
 unrelated work running and grants no authority to start, restart, or cancel the job.
+
+Plans that depend on an external run should identify a status producer that can
+publish updates while the worker is idle. Use a read-only assignment for passive
+monitoring and keep notes in its private report. It takes no checkout write
+reservation, so an independent review can proceed while the run continues.
+Choose a status source outside the review's inputs. A status file whose updates
+change the review's bound snapshot can still invalidate a verdict.
+When a wait window reaches its deadline, the live read-only worker can open another
+window for the same status path and run using a new request key. Reusing the
+earlier key returns the earlier receipt. When the source is missing or depends
+on the worker polling it, establish a compatible publication route before
+assigning a passive wait. An in-progress observation alone does not establish a
+failure or justify reassigning the same monitoring work.
 
 A producer can publish a JSON object of up to 64 KiB atomically or append
 LF-terminated JSONL records. Each record identifies the run and declares it

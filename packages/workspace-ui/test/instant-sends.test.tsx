@@ -114,21 +114,47 @@ it("queues a message at once and its saved row replaces it, by the send's identi
   expect(all(".queue .qrow").map(r => r.querySelector(".qrow-t")?.textContent)).toEqual(["Then add the test"]);
 });
 
+it.each(["Edit", "Send now", "Remove"])("applies the queue menu’s %s to the chosen message only", async action => {
+  const full = "Line one\n" + "Keep every word of the original draft. ".repeat(9);
+  const queued: Message[] = ["Keep this", full, "Keep this too"].map((text, i) => ({
+    id: `q${i}`, taskId: "t", workerId: null, text, mode: "queue", delivery: "queued", at: i, deliveredAt: null, failure: null,
+  }));
+  const port = await mount(world(live, [], [], queued));
+  const row = $('.queue [data-q="q1"]')!;
+  const trigger = row.querySelector<HTMLButtonElement>('.qrow-end > button')!;
+  expect(trigger.getAttribute("aria-haspopup")).toBe("menu");
+  expect(row.querySelector(".qrow-t")?.textContent).toBe(full);
+  expect(row.querySelectorAll(".qrow-end > button")).toHaveLength(1);
+  trigger.click();
+  const menu = document.getElementById(trigger.getAttribute("popovertarget")!)!;
+  const items = [...menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+  expect(items.map(b => b.textContent)).toEqual(["Edit", "Send now", "Remove"]);
+  items.find(b => b.textContent === action)!.click();
+  expect(port.commands.map(c => c.payload)).toEqual([expect.objectContaining({
+    type: action === "Send now" ? "send_queued" : "remove_queued", messageId: "q1",
+  })]);
+  port.receipt(); await settle();
+  expect($<HTMLTextAreaElement>(".dock textarea")?.value).toBe(action === "Edit" ? full : "");
+});
+
 it("reads an answer as given at the press, keeps it through a refusal, and settles once on the record", async () => {
   const p = await mount(world(live, [], [question()]));
   all(".dc-panel .opt").find(o => o.textContent?.includes("50 parallel"))!.click(); await settle();
   $<HTMLElement>('.dc [aria-label="Send answer"]')!.click();
+  expect($(".ws-team-question")).toBeNull();
   expect(all(".dc .qa-a").map(a => a.textContent)).toEqual(["50 parallel"]);
-  expect($('.dc [role="status"]')?.textContent).toBe("Sending the answer…");
+  expect($('.dc [role="status"]')?.textContent).toBe("Sending…");
   expect($<HTMLElement>(".dc-panel")!.hidden).toBe(true);
   p.receipt(false); await settle();
+  expect($(".ws-team-question")?.textContent).toBe("Waiting for your answer");
   expect(all(".dc .qa")).toEqual([]);
   expect(all(".opt").filter(o => o.getAttribute("aria-checked") === "true").map(o => o.querySelector(".t")?.textContent)).toEqual(["50 parallel"]);
   named("Retry", ".dc")!.click(); await settle();
   expect(p.commands.filter(c => c.payload.type === "answer_decision")).toHaveLength(2);
+  expect($(".ws-team-question")).toBeNull();
   expect(all(".dc .qa-a").map(a => a.textContent)).toEqual(["50 parallel"]);
   p.receipt(); await settle();
-  expect($('.dc [role="status"]')?.textContent).toBe("Answer sent; work continues with it.");
+  expect($('.dc [role="status"]')?.textContent).toBe("Answer sent");
   p.emit(projection(String(++version), world(live, [], [question({ answer: { text: "50 parallel", at: 2 } })]))); await settle();
   expect(all(".timeline .qa-a").map(a => a.textContent)).toEqual(["50 parallel"]);
   expect($(".dc-panel")).toBeNull();

@@ -3,19 +3,20 @@ import { sidebarSnapshot, type SidebarPort } from "../sidebar-seen";
 import { wireAttachments as checkedAttachments } from "../attachments";
 import { capabilities as localCapabilities, decodeResponse, negotiate, PROTOCOL, validate } from "@cortex/workspace-contract";
 import type { Answer as WireAnswer, Decision as WireDecision, Receipt as WireReceipt, Result as WireResult, Task as WireTask, HistoryRow, WireTypes } from "@cortex/workspace-contract";
-import { ACCESS_MODES, readRemoteStatus, readSudoPrompts, capabilityOf, checksPassed, coordinatorAllowed, DomainError, effortLabel, ENGINE_KEYS, engineLabel, FEATURES, LANGUAGES, LOCAL_MACHINE_ID, MACHINE_COMMANDS, mapDecision, mapProjectSlice, orderedEfforts, parseLiveSprintGraph, readableCheckReason, routeIdOf, emptySession, overlayTask, validatePlan, WIRE_OPERATIONS } from "@cortex/workspace-domain";
+import { ACCESS_MODES, readRemoteStatus, readSudoPrompts, capabilityOf, checksPassed, coordinatorAllowed, DomainError, effortLabel, ENGINE_KEYS, engineLabel, FEATURES, LANGUAGES, LOCAL_MACHINE_ID, MACHINE_COMMANDS, mapDecision, mapProjectSlice, orderedEfforts, parseLiveSprintGraph, readableCheckReason, routeIdOf, emptySession, withoutConversation, overlayTask, validatePlan, WIRE_OPERATIONS } from "@cortex/workspace-domain";
 import { nativeDelta, nativeVersion } from "./native";
 import { followPage, type FollowHistory, type FollowPage, type HistoryFollowRequest } from "./history-follow";
 import { readOwnerActionReply, readOwnerActions, type OwnerActionRequests } from "@cortex/workspace-domain";
-import { applyNativeTaskDelta, weeklyUsage } from "@cortex/workspace-domain";
-import type { NativeHistoryHead, NativeTaskDelta, NativeTaskSnapshot } from "@cortex/workspace-domain";
+import { applyNativeTaskDelta, nativeTaskAt as nativeTask, weeklyUsage } from "@cortex/workspace-domain";
+import type { NativeHistoryHead, NativeTaskDelta, NativeTaskDeltaScope, NativeTaskSnapshot } from "@cortex/workspace-domain";
 import { conversationOf, ordinal, sequenceOrder, shownFold, type Dated } from "./history";
 import { firstWindowEntries, slowRead, type SessionReads } from "../first-view";
 import { CODE_LANGUAGE, CodeRefusal, type CodeEvent, type CodeFile, type LocalCodePort } from "../code-support";
 import { same } from "../stable";
+import { FactsReadOrder, type ScopedProjectFacts } from "../facts-order";
 import { plainReason } from "../status-text";
 import { classifiedPlanningFailure } from "../selectors";
-import { readBoards, writeBoards, type BoardStorage, type CachedBoard } from "./board-cache";
+import { readBoards, removeBoard, writeBoard, type BoardStorage, type CachedBoard } from "./board-cache";
 import { liveMembers, presentSprint, unreadMembers, type SavedSprint } from "./sprint-members";
 import { createProjectReleasePort } from "./project-release";
 import { createSideChatPort, createResultQaPort } from "./side-chat";
@@ -47,9 +48,7 @@ export type RealPortOptions = { transport: RealTransport; actorId: string; proje
   firstWindow?: () => number };
 /** What this port adds to a facts read: the tasks whose worker rows it was read for. A screen showing one of them knows its
  *  workers, results and messages are in once a read naming it has arrived; until then an empty list is not "none". */
-export type ScopedFacts = ProjectFacts & { workerScope?: string[];
-  /** The execution each task of `workerScope` had when this read began: its workers are those of that execution. */
-  workerExecutions?: Record<string, string | null> };
+export type ScopedFacts = ScopedProjectFacts;
 /** What the real port offers beyond the shared port contract, for a screen's first reveal (`first-view.ts`). */
 export type FirstViewPort = {
   /** Whether facts reads carry `workerScope`. Null until the real port has negotiated capabilities. */
@@ -79,7 +78,7 @@ export const CONTROL_ACTIONS = ["pause", "resume", "retry", "worker_message", "w
 export const MACHINE_OPS = ["overview", "logs.folder", "maintenance", "workflow.describe", "engine.connection", "machine.update", "diagnostics.run", "cleanup.run", "config.read", "config.save", "config.action", "config.mcp.discover",
   "config.mcp.marketplace.search", "config.mcp.marketplace.card",
   "config.mcp.marketplace.probe", "config.mcp.marketplace.install",
-  "project.config.read", "project.config.save", "project.paste_file", "repo.snapshot", "repo.file", "repo.file.save", "repo.list", "repo.skills", "git", "workers", "command.output",
+  "project.config.read", "project.config.save", "project.paste_file", "repo.snapshot", "repo.file", "repo.file.save", "repo.list", "repo.skills", "git", "workers", "command.output", "edit.diff",
   "repo.file.lease.acquire", "repo.file.lease.renew", "repo.file.lease.release",
   "repo.lsp.open", "repo.lsp.change", "repo.lsp.close", "repo.lsp.status", "repo.lsp.definition",
   "product.read", "product.board", "product.facts", "product.task", "product.integrate", "product.sprint", "product.message", "product.comment", "product.attachment"] as const;
@@ -99,29 +98,97 @@ const HISTORY_RETRY_MS = 3_000, HISTORY_AGAIN_MS = 120;
 const HISTORY_FIRST_ROWS = 150;
 /** The largest page a history read may ask for, and the page size of a conversation read forward from its beginning. */
 const HISTORY_PAGE_ROWS = 100;
+/** A sparse tail can hold hundreds of streamed fragments or hidden worker updates. Bound the deeper cold read by
+ * requests, including pages that return no display rows. */
+const HISTORY_REPLY_PAGES = 20;
+type ReplySearch = "bounded" | "continuing";
+function mergeOrdered<T>(first: T[], second: T[], compare: (a: T, b: T) => number): T[] {
+  if (!second.length) return first;
+  if (!first.length || compare(first[first.length - 1], second[0]) <= 0) return [...first, ...second];
+  let a = 0, b = 0;
+  const merged: T[] = [];
+  while (a < first.length && b < second.length) {
+    if (compare(first[a], second[b]) <= 0) merged.push(first[a++]);
+    else merged.push(second[b++]);
+  }
+  return merged.concat(first.slice(a), second.slice(b));
+}
+
+const historyOrder = (a: HistoryRow, b: HistoryRow) => sequenceOrder(a.sequence, b.sequence) || ordinal(a.historyId, b.historyId);
+const historyIndexes = new WeakMap<HistoryRow[], Map<string, number>>();
+function indexHistory(rows: HistoryRow[]) {
+  let index = historyIndexes.get(rows);
+  if (!index) {
+    index = new Map(rows.map((row, i) => [row.historyId, i]));
+    historyIndexes.set(rows, index);
+  }
+  return index;
+}
+function orderedHistory(rows: HistoryRow[]) {
+  const unique = indexHistory(rows);
+  if (unique.size !== rows.length) rows = [...unique.values()].map(i => rows[i]);
+  if (rows.some((row, i) => i > 0 && historyOrder(rows[i - 1], row) > 0)) return [...rows].sort(historyOrder);
+  return rows;
+}
+
 /** Use the same conversation and decision projection for display and for measuring prepend progress. */
 function projectedConversation(rows: HistoryRow[], description: string, decisions: WireDecision[], partial: boolean, ordered: boolean, pinned?: ReadonlySet<string>) {
-  const retained = ordered ? [...new Map(rows.map(row => [row.historyId, row])).values()]
-    .sort((a, b) => sequenceOrder(a.sequence, b.sequence) || ordinal(a.historyId, b.historyId)) : rows;
-  const first = partial ? retained[0]?.sequence : undefined;
-  const stamp = partial ? Date.parse(retained.find(r => typeof r.recordedAt === "string")?.recordedAt ?? "") : NaN;
+  const first = partial ? rows[0]?.sequence : undefined;
+  const stamp = partial ? Date.parse(rows.find(r => typeof r.recordedAt === "string")?.recordedAt ?? "") : NaN;
   const since = Number.isFinite(stamp) ? stamp : null;
   // Settled decisions outside the loaded range come in with their history. Pending decisions are always actionable.
   const before = (at: unknown) => since !== null && typeof at === "string" && Date.parse(at) < since;
   const cards = decisions.filter(d => d.status === "pending" || pinned?.has(d.decisionId) || (ordered
     ? first === undefined || sequenceOrder(d.conversationSequence!, first) >= 0 : !before(d.createdAt)));
-  const dated: Dated[] = [
-    ...conversationOf(retained, { description, partial, noteCutReply: true, hasQuestion: cards.some(d => d.kind === "question"),
-      answers: decisions.flatMap(d => typeof d.answerText === "string" && !before(d.answeredAt ?? d.createdAt) ? [d.answerText.trim()] : []),
-      ...(ordered ? { breaks: cards.map(d => d.conversationSequence!).filter(pos => first === undefined || sequenceOrder(pos, first) >= 0).sort(sequenceOrder) } : {}) }),
-    ...cards.map(d => ({ at: typeof d.createdAt === "string" ? d.createdAt : "", sequence: d.conversationSequence,
-      orderId: d.conversationTieBreaker ?? d.decisionId, entry: { id: `decision:${d.decisionId}`, kind: "decision" as const, decisionId: d.decisionId } })),
-  ];
-  // Old peers do not speak the ordering contract. Never use this timestamp fallback for a 1.12 snapshot.
-  const isCard = (d: Dated) => Number(d.entry.kind === "decision");
-  dated.sort(ordered ? (a,b) => sequenceOrder(a.sequence!, b.sequence!) || isCard(a) - isCard(b)
-    || ordinal(a.orderId, b.orderId) || ordinal(a.entry.id, b.entry.id) : (a,b) => a.at.localeCompare(b.at));
+  const cardEntries: Dated[] = cards.map(d => ({ at: typeof d.createdAt === "string" ? d.createdAt : "", sequence: d.conversationSequence,
+    orderId: d.conversationTieBreaker ?? d.decisionId, entry: { id: `decision:${d.decisionId}`, kind: "decision", decisionId: d.decisionId } }));
+  const rank = (d: Dated) => d.entry.kind === "decision" ? 2 : d.contextOriginalSequence ? 1 : 0;
+  const order = ordered ? (a: Dated, b: Dated) => sequenceOrder(a.sequence!, b.sequence!) || rank(a) - rank(b)
+    || (a.contextOriginalSequence && b.contextOriginalSequence ? sequenceOrder(a.contextOriginalSequence, b.contextOriginalSequence) : 0)
+    || ordinal(a.orderId, b.orderId) || ordinal(a.entry.id, b.entry.id) : (a: Dated, b: Dated) => a.at.localeCompare(b.at);
+  cardEntries.sort(order);
+  const entries = conversationOf(rows, { description, partial, noteCutReply: true, hasQuestion: cards.some(d => d.kind === "question"),
+    answers: decisions.flatMap(d => typeof d.answerText === "string" && !before(d.answeredAt ?? d.createdAt) ? [d.answerText.trim()] : []),
+    ...(ordered ? { breaks: cardEntries.map(d => d.sequence!).filter(pos => first === undefined || sequenceOrder(pos, first) >= 0) } : {}) });
+  // Ordered peers already deliver rows in conversation order. Only older
+  // peers with non-monotonic timestamps need to sort the merged transcript.
+  // Only service-attested same-turn context is placed before its question. Keep the original cursor sequence for
+  // paging and all unrelated rows; if the card is outside this window, retain the recorded position.
+  const groupsAtAnchor = new Map<string, Set<string>>();
+  for (const card of cards) {
+    if (card.kind !== "question" || card.conversationSequence === undefined) continue;
+    const groups = groupsAtAnchor.get(card.conversationSequence) ?? new Set<string>();
+    groups.add(card.batchId === null ? `question:${card.decisionId}` : `batch:${card.batchId}`);
+    groupsAtAnchor.set(card.conversationSequence, groups);
+  }
+  // Two independent openings can share a frontier; their sequence alone cannot identify which one owns the text.
+  const anchors = new Set([...groupsAtAnchor].filter(([, groups]) => groups.size === 1).map(([sequence]) => sequence));
+  const contextOrder = (d: Dated) => d.entry.kind === "cortex" && d.questionContextSequence && anchors.has(d.questionContextSequence)
+    ? { ...d, sequence: d.questionContextSequence, contextOriginalSequence: d.sequence } : d;
+  const adjusted = ordered ? entries.map(contextOrder) : entries;
+  // A streaming row can have been read before the turn settled, before its association could be attested. In that case
+  // keep every confirmed pre-answer row ahead of the answer card, without labelling any of them as its context. Strict
+  // timestamp bounds leave ambiguous/equal timestamps and genuinely subsequent replies in their recorded order.
+  const adjustedCards = ordered ? cardEntries.map(card => {
+    const decision = cards.find(d => d.decisionId === (card.entry.kind === "decision" ? card.entry.decisionId : ""));
+    const answerAt = typeof decision?.answeredAt === "string" ? Date.parse(decision.answeredAt) : NaN;
+    if (decision?.kind !== "question" || decision.status !== "answered" || !card.sequence || !Number.isFinite(answerAt)
+      || (anchors.has(card.sequence) && adjusted.some(entry => entry.questionContextSequence === card.sequence))) return card;
+    const afterQuestion = entries.filter(entry => entry.sequence && sequenceOrder(entry.sequence, card.sequence!) > 0
+      && Number.isFinite(Date.parse(entry.at)) && Date.parse(entry.at) < answerAt);
+    if (!afterQuestion.some(entry => entry.entry.kind === "cortex")) return card;
+    const last = afterQuestion.at(-1);
+    return last?.sequence ? { ...card, sequence: last.sequence } : card;
+  }) : cardEntries;
+  const repositioned = adjusted.some((entry, i) => entry !== entries[i]) || adjustedCards.some((entry, i) => entry !== cardEntries[i]);
+  const dated = repositioned || (!ordered && entries.some((entry, i) => i > 0 && order(entries[i - 1], entry) > 0))
+    ? [...adjusted, ...adjustedCards].sort(order) : mergeOrdered(entries, cardEntries, order);
   return { dated, since };
+}
+
+function hasCoordinatorReply(rows: HistoryRow[], entries: Dated[]) {
+  const replies = new Set(entries.filter(({entry}) => entry.kind === "cortex").map(({orderId}) => orderId));
+  return replies.size > 0 && rows.some(row => row.kind === "assistant" && replies.has(row.historyId));
 }
 
 /** New visible text, a settled decision, or a visible tool turn. A split call can change a fold's ID without changing
@@ -195,6 +262,9 @@ const refusalOf = (requestId: string, error: unknown): CommandReceipt => {
   if (text === "service_request_failed" || text === "bridge_request_refused") return { requestId, ok: false, outcome: "refused", message: "The machine refused this request. Nothing changed." };
   const compatibility = compatibilityRefusal(text);
   if (compatibility) return { requestId, ok: false, outcome: "refused", message: compatibility };
+  if (text === "project_branch_changed" || text === "refused:project_branch_changed") {
+    return { requestId, ok: false, outcome: "project_branch_changed", message: plainReason("project_branch_changed") };
+  }
   if (text.startsWith(REFUSED)) return { requestId, ok: false, outcome: "refused", message: text.slice(REFUSED.length) };
   return { requestId, ok: false, outcome: "unknown_outcome", message: OUTCOME_WORDS.unknown_outcome };
 };
@@ -210,6 +280,9 @@ const unsupported = (requestId: string): CommandReceipt => ({ requestId, ok: fal
  */
 export const GIT_VISIBLE_REFRESH_MS = 30_000, FOCUS_STALE_MS = 10_000, MACHINE_POLL_MS = 300_000;
 export const GIT_BACKGROUND_FETCH_MS = 180_000;
+/** Heavy per-task data is disposable once its task leaves every visible screen. */
+export const INACTIVE_TASK_CACHE_TTL_MS = 60_000;
+export const MAX_INACTIVE_TASK_CACHES = 32;
 /** First retry delay of a failed repository read; doubles per failure up to `REPO_RETRY_MAX_MS`, while a Git screen is on view. */
 export const REPO_RETRY_MS = 3_000, REPO_RETRY_MAX_MS = 30_000;
 /**
@@ -342,11 +415,25 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   const recheckConfirmations = () => { for (const check of [...confirmations]) check(); };
   const tasks = new Map<string, { projectId: string; version: string; executionId?: string | null; runtimeState?: WireTask["runtimeState"] }>(), decisions = new Map<string, { projectId: string; wire: WireDecision }>();
   const nativeSnapshots = new Map<string, NativeTaskSnapshot>();
+  const nativeGenerations = new Map<string, string>();
+  const nativeBoardProducts = new WeakMap<NativeTaskSnapshot, {product: Product; readOrder: number}>();
   const boardTasks = new Map<string, Set<string>>();
+  const unconfirmedMembership = new Set<string>();
   const nativeWork = new Map<string, { pending: NativeTaskDelta[]; epoch: number }>();
   const nativeEpoch = new Map<string, number>();
-  const wireDecisions = new Map<string, WireDecision[]>(), wireResults = new Map<string, WireResult[]>();
+  const wireDecisions = new Map<string, Map<string, WireDecision[]>>();
+  const wireResults = new Map<string, Map<string, WireResult>>();
+  const projectAsked = (id: string) => [...(wireDecisions.get(id)?.values() ?? [])].flat();
+  const projectResultRows = (id: string) => [...(wireResults.get(id)?.values() ?? [])];
+  function rememberDecisions(projectId: string, executionId: string, items: WireDecision[]) {
+    let byExecution = wireDecisions.get(projectId);
+    if (!byExecution) wireDecisions.set(projectId, byExecution = new Map());
+    for (const prior of byExecution.get(executionId) ?? []) decisions.delete(prior.decisionId);
+    if (items.length) byExecution.set(executionId, items); else byExecution.delete(executionId);
+    for (const wire of items) decisions.set(wire.decisionId, {projectId, wire});
+  }
   const slices = new Map<string, ProjectSlice>(), localDrafts = new Map<string, string>();
+  const presentedCards = new Map<string, Map<string, ProjectSlice["tasks"][number]>>();
   /** Durable queue and exact-attempt guidance read from the machine. */
   const messages: Message[] = [];
   const workerTasks = new Map<string, string>();
@@ -363,10 +450,11 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   let factsBegun = 0;
   // The facts each project's screens last received, by the coherent read or the poll. A poll sends only what differs.
   const sent = new Map<string, ScopedFacts>();
+  const factOrder = new FactsReadOrder();
   function rememberFacts(facts: ScopedFacts): boolean {
-    const order = facts.readOrder, previous = sent.get(facts.projectId)?.readOrder;
-    if (order !== undefined && previous !== undefined && order < previous) return false;
-    sent.set(facts.projectId, facts);
+    const accepted = factOrder.accept(sent.get(facts.projectId), facts);
+    if (!accepted) return false;
+    sent.set(facts.projectId, accepted.aggregate);
     return true;
   }
   /** What the owner chose for a task, shown at once and kept over any read that began before the service confirmed it
@@ -408,6 +496,12 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   /** The tasks the screens on view show, per project, counted. A watched project's facts carry worker rows only for these:
    *  a worker row holds its whole recent activity, and the finished workers of every other task are not on screen. */
   const shownTasks = new Map<string, Map<string, number>>();
+  // Last time a task was attached to a visible screen. Board projections and
+  // runtime state remain durable; this clock only governs heavyweight history,
+  // result and detail caches for tasks no screen is interested in.
+  const taskCacheKey = (projectId: string, taskId: string) => `${projectId}\u0000${taskId}`;
+  const taskInterestAt = new Map<string, number>();
+  let inactiveCacheTimer: ReturnType<typeof setTimeout> | undefined;
   /** The tasks whose workers a facts read of this project carries: every started one for a project no screen shows (an
    *  explicit read), only the shown ones for a project on view. */
   const workerScope = (projectId: string, started: string[]) => {
@@ -415,8 +509,62 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     const shown = shownTasks.get(projectId);
     return started.filter(id => (shown?.get(id) ?? 0) > 0);
   };
+  const taskHasInterest = (projectId: string, taskId: string) =>
+    (shownTasks.get(projectId)?.get(taskId) ?? 0) > 0 || (followInterest.get(JSON.stringify([projectId, taskId])) ?? 0) > 0;
+  function sweepInactiveTaskCaches() {
+    inactiveCacheTimer = undefined;
+    if (!observers.size) return;
+    const now = Date.now();
+    const candidates = new Map<string, { projectId: string; taskId: string; at: number }>();
+    const add = (projectId: string, taskId: string) => {
+      if (!taskHasInterest(projectId, taskId)) candidates.set(taskCacheKey(projectId, taskId), { projectId, taskId, at: taskInterestAt.get(taskCacheKey(projectId, taskId)) ?? 0 });
+    };
+    for (const [taskId, held] of historyReads) add(held.projectId, taskId);
+    for (const [projectId, results] of wireResults) for (const taskId of results.keys()) add(projectId, taskId);
+    for (const [taskId, pending] of detailReads) add(pending.project.projectId, taskId);
+    const ordered = [...candidates.values()].sort((a, b) => a.at - b.at);
+    const expired = ordered.filter(({at}) => now - at >= INACTIVE_TASK_CACHE_TTL_MS).length;
+    const overLimit = Math.max(0, candidates.size - MAX_INACTIVE_TASK_CACHES);
+    const selected = new Map<string, Set<string>>();
+    for (const {projectId, taskId} of ordered.slice(0, Math.max(overLimit, expired))) {
+      let ids = selected.get(projectId);
+      if (!ids) selected.set(projectId, ids = new Set());
+      ids.add(taskId);
+    }
+    for (const [projectId, taskIds] of selected) for (const taskId of taskIds) {
+      const held = historyReads.get(taskId);
+      if (held?.projectId === projectId && !taskHasInterest(projectId, taskId)) discardClosedHistory(taskId);
+      wireResults.get(projectId)?.delete(taskId);
+      detailReads.delete(taskId);
+      taskInterestAt.delete(taskCacheKey(projectId, taskId));
+      clearTimeout(historyRetries.get(taskId)); historyRetries.delete(taskId);
+      clearTimeout(historyTrailing.get(taskId)); historyTrailing.delete(taskId);
+      historyAgain.delete(JSON.stringify([held?.projectId ?? "", taskId]));
+    }
+    for (const [projectId, taskIds] of selected) {
+      const facts = sent.get(projectId);
+      if (!facts) continue;
+      sent.set(projectId, { ...facts,
+        workers: facts.workers.filter(row => !taskIds.has(row.taskId)),
+        reviews: facts.reviews.filter(row => !taskIds.has(row.taskId)),
+        messages: facts.messages?.filter(row => !taskIds.has(row.taskId)),
+        workerScope: facts.workerScope?.filter(id => !taskIds.has(id)),
+        ...(facts.workerExecutions ? { workerExecutions: Object.fromEntries(Object.entries(facts.workerExecutions).filter(([id]) => !taskIds.has(id))) } : {}) });
+    }
+    if (candidates.size) inactiveCacheTimer = setTimeout(sweepInactiveTaskCaches, INACTIVE_TASK_CACHE_TTL_MS);
+  }
+  const planInactiveCacheSweep = () => {
+    // Do not restart the deadline on every tab switch: continuous navigation
+    // must still reach the idle sweep. The sweep itself schedules the next one.
+    if (!observers.size || inactiveCacheTimer !== undefined) return;
+    inactiveCacheTimer = setTimeout(sweepInactiveTaskCaches, INACTIVE_TASK_CACHE_TTL_MS);
+  };
   /** Screens showing the machine overview. It is reread on the machine poll only while one is on view. */
   let overviewWatchers = 0;
+  // A workspace/board query is an explicit demand for project summaries and
+  // decision badges. It does not imply that task result bodies are visible.
+  let boardDemand = false;
+  const projectSummaryDemand = (projectId: string) => boardDemand || watched(projectId);
   /** A Git screen came on view: its periodic refresh starts (see `subscribe`). */
   const gitShown = new Set<() => void>();
   const projectReleaseAvailable = () => ["projectRelease.propose", "projectRelease.show", "projectRelease.approve", "projectRelease.status", "projectRelease.run"].every(method => serviceMethods.includes(method));
@@ -679,30 +827,34 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   /** `settle` false (every read but `settleFacts`) asks the machine not to wait for its slow parts: a task in Ready to
    *  merge whose files are still being checked, or a result whose check against the project folder has not finished, comes
    *  marked pending, and one settling read follows (`settleFacts`). */
-  async function factsOf(project: ProjectLocator, fresh = false, git = true, settle = false): Promise<ScopedFacts> {
-    const id = project.projectId;
-    if (serviceMethods.includes("native.board")) await presentations.get(id);
+  async function factsOf(project: ProjectLocator, fresh = false, git = true, settle = false, only?: ReadonlySet<string>): Promise<ScopedFacts> {
+    const id = project.projectId, sourceEpoch = nativeEpoch.get(id);
+    if (serviceMethods.includes("native.board") && (!only || !boardTasks.has(id))) await presentations.get(id);
     const readOrder = ++factsBegun;
     const before = boardTasks.get(id);
-    const started = [...tasks].filter(([, t]) => t.projectId === id && t.executionId).map(([taskId]) => taskId);
+    const started = only ? [...only].filter(taskId => tasks.get(taskId)?.executionId)
+      : [...tasks].filter(([, t]) => t.projectId === id && t.executionId).map(([taskId]) => taskId);
     const cachedRepo = repoReads.get(id);
-    const scope = project.activated === false ? [] : workerScope(id, started);
+    const scope = project.activated === false ? [] : only ? started : workerScope(id, started);
     const workerExecutions = Object.fromEntries(scope.map(taskId => [taskId, tasks.get(taskId)?.executionId ?? null]));
     // Independent reads overlap; neither Git nor workers delays sending the product read.
     const [bundle, repository] = await Promise.all([
-      machine<{ product: Product; workers: Worker[] }>("product.facts", id, { taskIds: scope, ...(settle ? {} : { defer: true }) }),
-      git || !cachedRepo ? repositoryFacts(id, fresh) : cachedRepo,
+      machine<{ product: Product; workers: Worker[] }>("product.facts", id, { taskIds: only ? [...only] : scope,
+        ...(only && {scoped:true}), ...(settle ? {} : { defer: true }) }),
+      only ? cachedRepo : git || !cachedRepo ? repositoryFacts(id, fresh) : cachedRepo,
     ]);
+    if (sourceEpoch !== nativeEpoch.get(id)) throw new BoardPending();
+    const previous = sent.get(id);
     const unsettledRead = !settle && unsettled(bundle.product);
     const { workers } = bundle;
     // A deferring read answers a result it is still checking in a pending shape (no check notes, warnings or digest).
     // About the same result that is no news: the last settled facts stay until a settled answer or another version comes.
-    const product = keepSettled(bundle.product, sent.get(id));
-    factsReadAt.set(id, Date.now());
-    const issue = await issueOf(project);
+    const product = keepSettled(bundle.product, previous);
+    if (!only) factsReadAt.set(id, Date.now());
+    const issue = only ? previous?.issue : await issueOf(project);
     // A facts read started before a newly presented task cannot use the absence of a link to reclassify it.
     // The newer board already has the saved facts it needs; the next enrichment can start from that board.
-    if (serviceMethods.includes("native.board")) {
+    if (!only && serviceMethods.includes("native.board")) {
       const confirmed = boardTasks.get(id);
       if (!confirmed || (confirmed !== before && [...confirmed].some(taskId => !before?.has(taskId)))) throw new BoardPending();
       // A member the service already deleted is never on the board again; only the members that still exist must be.
@@ -712,8 +864,8 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         throw new BoardPending();
       }
     }
-    rememberSprints(id, product);
-    const read = repository.value;
+    if (!only) rememberSprints(id, product);
+    const read = repository?.value ?? null;
     // A copy, never the cached read itself: the next reads share that one, and the poll compares these facts with the last sent.
     const repo = read && { ...read, checkouts: read.checkouts.map(c => ({ ...c, draft: localDrafts.get(c.id) ?? c.draft })) };
     for (const w of workers) {
@@ -721,7 +873,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       if (w.result) w.result = {...w.result, checks:w.result.checks.map(c => ({...c, detail:readableCheckReason(c.detail)}))};
     }
     const ownMessages = [...(product.messages ?? []), ...workers.flatMap(w => w.messages ?? [])];
-    for (let i = messages.length - 1; i >= 0; i--) if (tasks.get(messages[i].taskId)?.projectId === id) messages.splice(i, 1);
+    for (let i = messages.length - 1; i >= 0; i--) if (only ? only.has(messages[i].taskId) : tasks.get(messages[i].taskId)?.projectId === id) messages.splice(i, 1);
     messages.push(...ownMessages);
     // A task closed as is keeps its changes where they are, so its Changes tab keeps showing them. In the shared project
     // folder only the files its workers recorded writing are its own; without such a record nothing is attributed to it.
@@ -733,13 +885,23 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       return files.filter(f => own.has(f.path));
     };
     const reviewed = (taskId: string) => product.tasks[taskId]?.status !== "done" || (product.tasks[taskId]?.closedAs === "as_is" && (!!repo?.taskDiffs?.[taskId] || recorded(taskId).size > 0));
-    const reviewIssue = repository.read.status === "error" ? repository.read.message :
+    const reviewIssue = repository?.read.status === "error" ? repository.read.message :
       !repo ? "Repository details are updating or unavailable. Refresh Code or inspect Git before reviewing changes." : undefined;
     const reviews: TaskChanges[] = started.filter(reviewed).map(taskId => ({ taskId, sha: "", unavailableReason: repo?.taskDiffs?.[taskId]?.reason ?? reviewIssue, files: repo?.taskDiffs?.[taskId]?.files ?? (product.tasks[taskId]?.status === "done" ? keptFiles(taskId) : changesOf(repo, taskId, product.tasks[taskId])), scopes: [], comments: product.comments?.[taskId] ?? [] }));
     // After this read is published: a settling read of the same project follows it (`settleFacts`).
-    if (unsettledRead) queueMicrotask(() => settleFacts(project));
-    return { projectId: id, hasGit: product.hasGit, issue, openBranch: repo?.openBranch ?? "", defaultBranch: repo?.defaultBranch ?? "", repo, workers, reviews, overlays: product.tasks, sprints: product.sprints.map(s => withPlanning(presentSprint(product.tasks, s))), messages: messages.filter(m => tasks.get(m.taskId)?.projectId === id),
-      heldAnswers: Object.fromEntries([...held.values()].flatMap(batch => [...batch].filter(([decisionId]) => decisions.get(decisionId)?.projectId === id).map(([decisionId, answer]) => [decisionId, answer.answer.text]))), readOrder, workerScope: scope, workerExecutions };
+    if (unsettledRead) queueMicrotask(() => settleFacts(project, only));
+    const withSelected = <T extends {taskId: string}>(previous: T[] | undefined, current: T[]) =>
+      only ? [...(previous ?? []).filter(value => !only.has(value.taskId)), ...current] : current;
+    const overlays = only ? {...previous?.overlays} : product.tasks;
+    if (only) for (const taskId of only) {
+      if (Object.hasOwn(product.tasks, taskId)) overlays[taskId] = product.tasks[taskId];
+      else delete overlays[taskId];
+    }
+    return { projectId: id, hasGit: product.hasGit ?? previous?.hasGit, issue, openBranch: repo?.openBranch ?? previous?.openBranch ?? "", defaultBranch: repo?.defaultBranch ?? previous?.defaultBranch ?? "",
+      repo:only && previous ? previous.repo : repo,
+      workers:withSelected(previous?.workers, workers), reviews:withSelected(previous?.reviews, reviews), overlays,
+      sprints: only ? previous?.sprints ?? [] : product.sprints.map(s => withPlanning(presentSprint(product.tasks, s))), messages: messages.filter(m => tasks.get(m.taskId)?.projectId === id),
+      heldAnswers: Object.fromEntries([...held.values()].flatMap(batch => [...batch].filter(([decisionId]) => decisions.get(decisionId)?.projectId === id).map(([decisionId, answer]) => [decisionId, answer.answer.text]))), readOrder, workerScope: scope, workerExecutions, ...(only && {taskScope:[...only]}) };
   }
 
   const configBases = new Map<string, Record<string, unknown>>();
@@ -798,11 +960,29 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     return { machineId: LOCAL_MACHINE_ID, patch: { ghAvailable, reclamationFailures, retentionDays, autoArchiveDays, automaticArchivePurge, unreferencedAttachmentRetentionDays, worktreeRoot, defaultWorktreeRoot, version, diskMb, storage, cleanup, diagnostics } };
   }
 
-  async function nativeRead(projectId: string, operation: string, payload: unknown) {
-    const raw = await transport.request(operation === "tasks.board" ? "native.board" : "native.query", { protocol: { major: 2, mapping: 2 }, requestId: `native-${operation}-${projectId}`, projectId, operation, payload });
+  function nativeReply(projectId: string, raw: unknown) {
     const reply = raw as { protocol?: { major?: number; mapping?: number }; generation?: string; projectId?: string; highWatermark?: string; version?: string; data?: { type?: string; value?: unknown } };
     if (reply?.protocol?.major !== 2 || reply.protocol.mapping !== 2 || reply.projectId !== projectId || !reply.generation || !nativeVersion(reply.highWatermark) || !nativeVersion(reply.version) || !reply.data) throw new Error("Invalid native read reply");
     return reply as { generation: string; projectId: string; highWatermark: string; version: string; data: { type: string; value: unknown } };
+  }
+  function nativeQuery(projectId: string, operation: string, payload: unknown) {
+    return { protocol: { major: 2, mapping: 2 }, requestId: `native-${operation}-${projectId}`, projectId, operation, payload };
+  }
+  async function nativeRead(projectId: string, operation: string, payload: unknown) {
+    const raw = await transport.request(operation === "tasks.board" ? "native.board" : "native.query", nativeQuery(projectId, operation, payload));
+    return nativeReply(projectId, raw);
+  }
+  const combinedBoard = () => machineOn && serviceMethods.includes("native.board.snapshot");
+  async function nativeBoardWithProduct(projectId: string) {
+    const raw = await transport.request("native.board.snapshot", nativeQuery(projectId, "tasks.board", {id:projectId})) as {projection?: unknown; boardProduct?: Product};
+    const product = raw?.boardProduct;
+    if (!product || !product.tasks || typeof product.tasks !== "object" || Array.isArray(product.tasks)
+      || !Array.isArray(product.sprints) || product.sprints.some(sprint =>
+        !sprint || typeof sprint.id !== "string" || sprint.projectId !== projectId
+        || !Array.isArray(sprint.taskIds) || sprint.taskIds.some((id: unknown) => typeof id !== "string"))) {
+      throw new Error("Invalid saved board");
+    }
+    return {reply:nativeReply(projectId, raw.projection), product:usableProduct(product)};
   }
   const read = async <K extends keyof WireTypes>(type: K, operation: string, message: unknown): Promise<WireTypes[K]> => {
     const m = message as { projectId?: string; target?: string; cursor?: string; limit?: number };
@@ -814,7 +994,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     return decodeResponse(type, await transport.request(operation, message)).value;
   };
 
-  let negotiated = false, orderedConversations = false, initialTaskTitle = false;
+  let negotiated = false, orderedConversations = false, initialTaskTitle = false, existingTaskBranch = false, branchReadAvailable = false;
   async function capabilitiesGet(): Promise<PortCapabilities> {
     try {
       return await negotiateCapabilities();
@@ -825,11 +1005,13 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     }
   }
 
+  let typedTaskDeltas = false;
   async function negotiateCapabilities(): Promise<PortCapabilities> {
     if (options.registry) {
-      const service = await transport.request("service.capabilities", {}) as { methods?: unknown; codeLsp?: unknown; backgroundGitFetch?: unknown; pasteProjectFile?: unknown; releaseQualificationProfiles?: unknown };
+      const service = await transport.request("service.capabilities", {}) as { methods?: unknown; codeLsp?: unknown; backgroundGitFetch?: unknown; pasteProjectFile?: unknown; releaseQualificationProfiles?: unknown; nativeTaskDeltas?: unknown };
       if (!Array.isArray(service.methods) || !service.methods.every(m => typeof m === "string")) throw new Error("Invalid service capabilities");
       serviceMethods = service.methods;
+      typedTaskDeltas = service.nativeTaskDeltas === true;
       backgroundGitFetch = options.localCode === true && service.backgroundGitFetch === true;
       setSidebarAvailability(["sidebar.read", "sidebar.markSeen"].every(method => serviceMethods.includes(method)) ? "shared" : "legacy");
       codeLanguageOn = options.localCode === true && service.codeLsp === true;
@@ -849,8 +1031,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       });
       for (const p of projects) if (!next.some(current => current.projectId === p.projectId && current.repository === p.repository)) forgetRepository(p.projectId);
       projects.splice(0, projects.length, ...next);
-      for (const [id,b] of cachedBoards) if (!next.some(p => p.projectId === id && p.repository === b.project.repository)) cachedBoards.delete(id);
-      writeBoards(options.boardStorage,actorId,[...cachedBoards.values()]);
+      for (const [id,b] of cachedBoards) if (!next.some(p => p.projectId === id && p.repository === b.project.repository)) {
+        cachedBoards.delete(id);
+        removeBoard(options.boardStorage, actorId, id);
+      }
       recheckConfirmations();
       for (const notify of observers) notify({kind:"registry",projectIds:next.map(p => p.projectId)});
       if (relocationReset <= relocationSeen) {
@@ -874,22 +1058,37 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     negotiated = true;
     orderedConversations = shared.protocol.minor >= 12 && offered.includes("history.page") && offered.includes("decisions.list");
     initialTaskTitle = shared.protocol.minor >= 17 && offered.includes("tasks.create");
+    existingTaskBranch = taskWorktrees && shared.protocol.minor >= 21 && offered.includes("tasks.create");
+    branchReadAvailable = machineOn && shared.protocol.minor >= 21;
     attachmentSupport = remote.attachments === true;
-    return { everything: false, operations: [...(pasteProjectFileOn ? ["workspace.paste_project_file"] : []), ...(initialTaskTitle ? [FEATURES.initialTaskTitle] : []), ...(attachmentSupport ? ["workspace.attachments"] : []), ...WIRE_OPERATIONS.filter(operation => offered.includes(operation)), ...(serviceMethods.includes("native.pick_folder") ? ["workspace.pick_folder"] : []), ...(serviceMethods.includes("directories.search") ? ["workspace.search_folders"] : []), ...(serviceMethods.includes("projects.register") ? ["workspace.add_project"] : []), ...(serviceMethods.includes("projects.rename") ? ["workspace.rename_project"] : []), ...(serviceMethods.includes("projects.activate") ? ["workspace.activate_project"] : []), ...(serviceMethods.includes("projects.remove") ? ["workspace.remove_project"] : []), ...(serviceMethods.includes("native.open_editor") ? ["workspace.open_editor"] : []), ...(serviceMethods.includes("native.open_editor.vscode") ? ["workspace.open_vscode"] : []), ...(serviceMethods.includes("native.reveal_file") ? ["workspace.reveal_file"] : []), ...(serviceMethods.includes("native.open_logs") ? ["workspace.open_logs"] : []), ...(serviceMethods.includes("native.open_pull_request") ? ["workspace.open_pull_request"] : []), ...(serviceMethods.includes("remote.status") ? [FEATURES.remoteAccess] : []), ...(machineOn ? [...MACHINE_COMMANDS.map(capabilityOf), ...(options.localCode ? [FEATURES.editFiles] : []), ...(codeLanguageOn ? [CODE_LANGUAGE] : []), "workspace.worker_messages", ...(serviceMethods.includes("native.query") ? [] : [FEATURES.workerAttachments]), ...(resultQaOn ? [FEATURES.resultQa] : []), ...(releaseQualificationOn ? [FEATURES.releaseQualification] : []), ...(options.localCode && serviceMethods.includes("releaseQualification.log") ? [FEATURES.releaseLog] : []), ...(projectReleaseAvailable() ? [FEATURES.projectRelease] : []), ...(taskWorktrees ? ["workspace.task_worktrees"] : []), "workspace.task_route"] : [])] };
+    return { everything: false, operations: [...(pasteProjectFileOn ? ["workspace.paste_project_file"] : []), ...(initialTaskTitle ? [FEATURES.initialTaskTitle] : []), ...(existingTaskBranch ? [FEATURES.existingTaskBranch] : []), ...(attachmentSupport ? ["workspace.attachments"] : []), ...WIRE_OPERATIONS.filter(operation => offered.includes(operation)), ...(serviceMethods.includes("native.pick_folder") ? ["workspace.pick_folder"] : []), ...(serviceMethods.includes("directories.search") ? ["workspace.search_folders"] : []), ...(serviceMethods.includes("projects.register") ? ["workspace.add_project"] : []), ...(serviceMethods.includes("projects.rename") ? ["workspace.rename_project"] : []), ...(serviceMethods.includes("projects.activate") ? ["workspace.activate_project"] : []), ...(serviceMethods.includes("projects.remove") ? ["workspace.remove_project"] : []), ...(serviceMethods.includes("native.open_editor") ? ["workspace.open_editor"] : []), ...(serviceMethods.includes("native.open_editor.vscode") ? ["workspace.open_vscode"] : []), ...(serviceMethods.includes("native.reveal_file") ? ["workspace.reveal_file"] : []), ...(serviceMethods.includes("native.open_logs") ? ["workspace.open_logs"] : []), ...(serviceMethods.includes("native.open_pull_request") ? ["workspace.open_pull_request"] : []), ...(serviceMethods.includes("remote.status") ? [FEATURES.remoteAccess] : []), ...(machineOn ? [...MACHINE_COMMANDS.map(capabilityOf), ...(options.localCode ? [FEATURES.editFiles] : []), ...(codeLanguageOn ? [CODE_LANGUAGE] : []), "workspace.worker_messages", ...(serviceMethods.includes("native.query") ? [] : [FEATURES.workerAttachments]), ...(resultQaOn ? [FEATURES.resultQa] : []), ...(releaseQualificationOn ? [FEATURES.releaseQualification] : []), ...(options.localCode && serviceMethods.includes("releaseQualification.log") ? [FEATURES.releaseLog] : []), ...(projectReleaseAvailable() ? [FEATURES.projectRelease] : []), ...(taskWorktrees ? ["workspace.task_worktrees"] : []), "workspace.task_route"] : [])] };
   }
 
   async function projectTasks(project: ProjectLocator, cached = false) {
     if (serviceMethods.includes("native.query")) {
+      const epoch = nativeEpoch.get(project.projectId);
       const held = nativeSnapshots.get(project.projectId);
       if (cached && held) return { version: held.highWatermark, watermark: held.highWatermark, eventCursor: null, items: held.items };
       if (serviceMethods.includes("native.board")) {
-        const reply = await nativeRead(project.projectId, "tasks.board", {id:project.projectId});
+        const readOrder = ++factsBegun;
+        const {reply, product} = combinedBoard() ? await nativeBoardWithProduct(project.projectId)
+          : {reply:await nativeRead(project.projectId, "tasks.board", {id:project.projectId}), product:undefined};
         if (reply.data.type !== "board") throw new Error("Native board type mismatch");
         const value = reply.data.value as {items?: unknown[];nextCursor?: unknown;highWatermark?: unknown};
         if (!Array.isArray(value.items) || value.items.length > 1000 || value.nextCursor !== null || value.highWatermark !== reply.highWatermark) throw new Error("Incomplete native board");
         const items = value.items.map(t => validate("Task",t));
         if (new Set(items.map(t => t.taskId)).size !== items.length) throw new Error("Duplicate task identities");
         const snapshot = {projectId:project.projectId,generation:reply.generation,highWatermark:reply.highWatermark,version:reply.version,items};
+        if (product) {
+          const ids = new Set(items.map(task => task.taskId));
+          const unread = unreadMembers(product.tasks, product.sprints, id => ids.has(id));
+          if (unread) throw new Error(`Sprint membership could not be read completely. ${unread}`);
+          const current = nativeSnapshots.get(project.projectId);
+          if (current?.generation === snapshot.generation
+            && BigInt(current.highWatermark) > BigInt(snapshot.highWatermark)) throw new BoardPending();
+          nativeBoardProducts.set(snapshot, {product, readOrder});
+        }
+        if (nativeEpoch.get(project.projectId) !== epoch) throw new BoardPending();
         nativeSnapshots.set(project.projectId,snapshot);
         return {version:reply.highWatermark,watermark:reply.highWatermark,eventCursor:null,items};
       }
@@ -904,6 +1103,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         cursor = value.nextCursor;
         if (cursor === null) break;
       }
+      if (nativeEpoch.get(project.projectId) !== epoch) throw new BoardPending();
       if (cursor !== null || !snapshot) throw new Error("Task history exceeds the read budget");
       if (new Set(snapshot.items.map(t => t.taskId)).size !== snapshot.items.length) throw new Error("Duplicate task identities");
       const current = nativeSnapshots.get(project.projectId);
@@ -990,6 +1190,15 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     }
     return items;
   }
+  const onDemandResults = () => typedTaskDeltas || combinedBoard();
+  function resultsOnBoard(projectId: string, items: WireTask[]) {
+    const held = wireResults.get(projectId);
+    if (!held?.size) return [];
+    return items.flatMap(task => {
+      const result = held.get(task.taskId);
+      return result && task.phase === "result" && result.executionId === task.executionId ? [result] : [];
+    });
+  }
   async function projectResults(project: ProjectLocator, items: WireTask[]): Promise<WireResult[]> {
     if (!offered.includes("results.get")) return [];
     const ended = items.filter(task => task.phase === "result");
@@ -1010,7 +1219,75 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   type HistoryCoverage = { generation: string; highWatermark: string };
   const coversHistory = (covered: HistoryCoverage | undefined, needed: HistoryCoverage) =>
     covered?.generation === needed.generation && BigInt(covered.highWatermark) >= BigInt(needed.highWatermark);
-  const historyReads = new Map<string, { projectId: string; version: string; executionId: string; rows: HistoryRow[]; tail?: string | null; earlier?: string | null; limit?: number; reset?: boolean; cards?: DecisionSnapshot; pinnedCards?: ReadonlySet<string>; coverage?: HistoryCoverage; position?: string }>();
+  type PageAnchor = { sequence: string; cursor: string };
+  type HistoryWindow = { rows: HistoryRow[]; tail: string | null; earlier: string | null; limit?: number; decisionRevision?: string;
+    coverage?: HistoryCoverage; position?: string; anchors?: PageAnchor[]; later?: boolean; seekingReply?: ReplySearch };
+  const pageAnchor = (rows: HistoryRow[], cursor: string | null) => rows.length && cursor ? [{sequence:rows[rows.length - 1].sequence, cursor}] : [];
+  const historyReads = new Map<string, { projectId: string; version: string; executionId: string; rows: HistoryRow[]; tail?: string | null; earlier?: string | null; limit?: number; reset?: boolean; cards?: DecisionSnapshot; pinnedCards?: ReadonlySet<string>; coverage?: HistoryCoverage; position?: string; anchors?: PageAnchor[]; later?: boolean; seekingReply?: ReplySearch }>();
+  // The working set of closed views keeps the exact server cursors. Larger histories
+  // leave a bounded bookmark so the same range can be rebuilt with current cursors.
+  const closedHistories = new Map<string, { rows: number; bytes: number }>();
+  const historyBookmarks = new Map<string, {projectId: string; executionId: string; cursor: string; limit: number; sequence: string}>();
+  function setHistoryBookmark(taskId: string, bookmark: NonNullable<ReturnType<typeof historyBookmarks.get>>) {
+    historyBookmarks.delete(taskId);
+    historyBookmarks.set(taskId, bookmark);
+    if (historyBookmarks.size > 128) historyBookmarks.delete(historyBookmarks.keys().next().value!);
+  }
+  function rememberConversation(projectId: string, taskId: string, executionId: string, rowId?: string) {
+    const held = historyReads.get(taskId);
+    if (held?.projectId !== projectId || held.executionId !== executionId) return;
+    historyBookmarks.delete(taskId);
+    if (!rowId || !held.limit) return;
+    const rowKey = rowId.startsWith("history:cut-reply:") ? rowId.slice("history:cut-reply:".length)
+      : rowId.startsWith("history:") ? rowId.slice("history:".length, rowId.lastIndexOf(":")) : undefined;
+    const at = rowKey === undefined ? undefined : indexHistory(held.rows).get(rowKey);
+    const card = rowId.startsWith("decision:") ? held.cards?.items.find(d => d.decisionId === rowId.slice("decision:".length)) : undefined;
+    const sequence = at === undefined ? card?.conversationSequence : held.rows[at].sequence;
+    if (sequence === undefined) return;
+    const markers = held.anchors ?? [];
+    const nearest = markers.findIndex(anchor => sequenceOrder(anchor.sequence, sequence) >= 0);
+    const marker = nearest < 0 ? undefined : markers[nearest + 1] ?? markers[nearest];
+    if (marker) setHistoryBookmark(taskId, {projectId, executionId, cursor:marker.cursor, limit:held.limit, sequence});
+  }
+  const CLOSED_HISTORY_ROWS = 2_000, CLOSED_HISTORY_BYTES = 4 * 1024 * 1024, CLOSED_HISTORIES = 8;
+  function closeHistory(projectId: string, taskId: string) {
+    if (!perTaskHistory() || conversationShown(projectId, taskId)) return;
+    const held = historyReads.get(taskId);
+    if (!held || held.projectId !== projectId) return;
+    let bytes = 0;
+    for (const row of held.rows) {
+      // The serialized payload accounts for variable-size text and command metadata.
+      bytes += 2 * JSON.stringify(row).length;
+      if (bytes > CLOSED_HISTORY_BYTES) break;
+    }
+    closedHistories.delete(taskId);
+    if (held.rows.length > CLOSED_HISTORY_ROWS || bytes > CLOSED_HISTORY_BYTES) {
+      discardClosedHistory(taskId);
+      return;
+    }
+    closedHistories.set(taskId, {rows:held.rows.length, bytes});
+    let heldRows = 0, heldBytes = 0;
+    for (const size of closedHistories.values()) { heldRows += size.rows; heldBytes += size.bytes; }
+    for (const [id, size] of closedHistories) {
+      if (heldRows <= CLOSED_HISTORY_ROWS && heldBytes <= CLOSED_HISTORY_BYTES && closedHistories.size <= CLOSED_HISTORIES) break;
+      closedHistories.delete(id);
+      heldRows -= size.rows; heldBytes -= size.bytes;
+      discardClosedHistory(id);
+    }
+  }
+  function discardClosedHistory(id: string) {
+    const cached = historyReads.get(id);
+    closedHistories.delete(id);
+    if (!cached) return;
+    historyReads.delete(id);
+    earlierReads.delete(id); laterReads.delete(id);
+    clearTimeout(historyRetries.get(id));
+    historyRetries.delete(id); historyDue.delete(id); historyDeltaDue.delete(id); historyStreamStarted.delete(id);
+    historyIssues.delete(id); historyFailures.delete(id);
+    const slice = slices.get(cached.projectId);
+    if (slice) slices.set(cached.projectId, { ...slice, sessions: slice.sessions.map(session => session.taskId === id ? withoutConversation(session) : session) });
+    for (const notify of observers) notify({ kind:"conversation_evicted", projectId:cached.projectId, taskId:id, executionId:cached.executionId });
+  }
   const historyDeltaDue = new Map<string, HistoryCoverage & { streaming?: boolean }>();
   // A change makes a held conversation due for a reread, never unread. A board read, which reads no conversation, keeps the
   // rows already confirmed until the details read that follows it replaces them: dropping them would empty a running task's
@@ -1039,7 +1316,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
    *  slow page is waited for. `limit` is the page size `from` was read with
    *  (absent: the service's default), asked for by every page of this read. */
   async function readHistory(projectId: string, taskId: string, from: string | null = null, limit?: number, current?: () => boolean) {
-    const rows: HistoryRow[] = [];
+    const rows: HistoryRow[] = [], anchors: PageAnchor[] = [];
     const seen = new Set<string>();
     let cursor: string | null = from, tail: string | null = null, decisionRevision: string | undefined;
     let coverage: HistoryCoverage | undefined, position: string | undefined;
@@ -1063,10 +1340,11 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       rows.push(...next.items); cursor = next.nextCursor;
       const forward = (next as { tailCursor?: unknown }).tailCursor;
       tail = typeof forward === "string" ? forward : null;
+      anchors.push(...pageAnchor(next.items, tail));
       if (cursor === null) break;
       if (seen.has(cursor)) throw new Error("The conversation read stopped moving forward");
     }
-    return { rows, tail, decisionRevision, coverage, position };
+    return { rows, tail, decisionRevision, coverage, position, anchors };
   }
   /** Whether conversations are read from their end (`history.earlier`): a native service that refuses the operation does not. */
   let readsBack = true;
@@ -1083,40 +1361,59 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   }
   /** A conversation read afresh: its latest part from a service that reads backwards, else all of it. */
   /** The entries the conversation on screen would show for these rows: what one screen of it is measured in. */
-  const fillsFirstWindow = (projectId: string, taskId: string, rows: HistoryRow[], screen: number) => {
-    const description = nativeSnapshots.get(projectId)?.items.find(t => t.taskId === taskId)?.description ?? "";
+  const firstWindowReading = (description: string, rows: HistoryRow[]) => {
     const entries = conversationOf(rows, { description, partial: true, noteCutReply: true, answers: [] });
     // A dense run of owner messages can fill the viewport even when the most
     // recent coordinator reply is just before it. Give the reply the same
     // bounded lookback as a reply already known to cross the page boundary.
-    const reply = entries.some(({ entry }) => entry.kind === "cortex");
-    const cut = entries.some(({ entry }) => entry.id.startsWith("history:cut-reply:"));
-    return (reply || !orderedConversations && !cut)
-      && entries.filter(({ entry }) => entry.kind !== "fold" || !!shownFold(entry, false).text).length >= screen;
+    return {
+      reply: hasCoordinatorReply(rows, entries),
+      cut: entries.some(({ entry }) => entry.id.startsWith("history:cut-reply:")),
+      count: entries.filter(({ entry }) => entry.kind !== "fold" || !!shownFold(entry, false).text).length,
+    };
   };
   const firstWindow = () => Math.max(1, options.firstWindow?.() ?? firstWindowEntries());
-  async function readLatest(projectId: string, taskId: string, current: () => boolean): Promise<{ rows: HistoryRow[]; tail: string | null; earlier: string | null; limit?: number; decisionRevision?: string; coverage?: HistoryCoverage; position?: string }> {
+  async function readLatest(projectId: string, taskId: string, current: () => boolean): Promise<HistoryWindow> {
     if (backward()) {
       try {
-        const rows: HistoryRow[] = [], seen = new Set<string>(), screen = firstWindow();
-        // Each page asks for one screen's worth of rows, so a dense conversation opens on about one screen, never a whole
-        // page of a hundred; when its rows make fewer entries than that (tool steps fold together), further pages of the same
-        // size are read. The size never changes along the chain: the service refuses a cursor asked for with another.
-        const limit = Math.min(HISTORY_PAGE_ROWS, screen), pages = Math.ceil(HISTORY_FIRST_ROWS / limit);
+        const description = nativeSnapshots.get(projectId)?.items.find(t => t.taskId === taskId)?.description ?? "";
+        const screen = firstWindow(), normalLimit = Math.min(HISTORY_PAGE_ROWS, screen);
+        const normalPages = Math.ceil(HISTORY_FIRST_ROWS / normalLimit);
+        let rows: HistoryRow[] = [], anchors: PageAnchor[] = [], seen = new Set<string>();
         let earlier: string | null = null, tail: string | null = null, decisionRevision: string | undefined;
-        let coverage: HistoryCoverage | undefined, position: string | undefined;
-        for (let page = 0; page < pages; page++) {
+        let coverage: HistoryCoverage | undefined, position: string | undefined, limit = normalLimit;
+        let lookingForReply = false;
+        for (let page = 0, pages = normalPages; page < pages; page++) {
           const next: Awaited<ReturnType<typeof readBackPage>> = await readBackPage(projectId, taskId, earlier, seen, limit);
           if (!current()) throw new ConversationChanged();
           requireRevision(decisionRevision, next.decisionRevision);
           decisionRevision = next.decisionRevision;
           rows.unshift(...next.rows);
+          anchors.unshift(...pageAnchor(next.rows, next.tail));
           if (page === 0) { tail = next.tail; coverage = next.coverage; position = next.position; }
           earlier = next.earlier;
-          // About one screen is enough to open on: the rest is read as the owner scrolls up to it.
-          if (earlier === null || rows.length >= HISTORY_FIRST_ROWS || fillsFirstWindow(projectId, taskId, rows, screen)) break;
+          if (earlier === null) break;
+          const { reply, cut, count } = firstWindowReading(description, rows);
+          if (lookingForReply) {
+            if (reply) break;
+          } else if ((reply || !orderedConversations && !cut) && count >= screen) {
+            break;
+          } else if (page + 1 === pages && !reply && (cut || orderedConversations &&
+              (rows.length < (page + 1) * limit || rows.some(row => row.kind !== "user")))) {
+            lookingForReply = true;
+            pages = HISTORY_REPLY_PAGES;
+            // Cursors bind to their page size. Start a fresh walk instead of joining independently read ranges.
+            if (limit !== HISTORY_PAGE_ROWS) {
+              limit = HISTORY_PAGE_ROWS;
+              page = -1;
+              rows = []; anchors = []; seen = new Set<string>();
+              earlier = null; decisionRevision = undefined;
+            }
+          }
         }
-        return { rows, tail, earlier, limit, decisionRevision, coverage, position };
+        const seekingReply = earlier !== null && !firstWindowReading(description, rows).reply
+          ? lookingForReply ? "continuing" : orderedConversations ? "bounded" : undefined : undefined;
+        return { rows, tail, earlier, limit, decisionRevision, coverage, position, anchors, seekingReply };
       }
       catch (error) {
         // An older service does not know the operation: it is read forward from the beginning, as before.
@@ -1124,19 +1421,71 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         readsBack = false;
       }
     }
-    return { ...await readHistory(projectId, taskId, null, undefined, current), earlier: null };
+    return { ...await readHistory(projectId, taskId, null, undefined, current), earlier: null, limit: HISTORY_PAGE_ROWS };
   }
   /** The service could not continue from a held position: the history was reset, or the position belongs to another session. */
   const historyMoved = (error: unknown) => error instanceof Error && /history_reset|invalid_cursor/.test(error.message);
-  /** The rows held, then the ones read after them. A row already held (the same identity) is never added twice. */
+  async function readBookmarked(projectId: string, taskId: string, bookmark: NonNullable<ReturnType<typeof historyBookmarks.get>>, current: () => boolean): Promise<HistoryWindow | undefined> {
+    const {cursor, limit, sequence} = bookmark;
+    const seen = new Set<string>();
+    const first = await readBackPage(projectId, taskId, cursor, seen, limit);
+    if (!current()) throw new ConversationChanged();
+    if (!first.tail) return;
+    const rows = first.rows.slice(), anchors = pageAnchor(first.rows, first.tail);
+    let earlier = first.earlier;
+    let found = rows.some(row => row.sequence === sequence);
+    // At most two more bounded pages provide the context immediately before
+    // the saved row. Remaining history can be read in either direction.
+    for (let i = 0; i < 2 && earlier !== null; i++) {
+      const next = await readBackPage(projectId, taskId, earlier, seen, limit);
+      if (!current()) throw new ConversationChanged();
+      requireRevision(first.decisionRevision, next.decisionRevision);
+      rows.unshift(...next.rows);
+      anchors.unshift(...pageAnchor(next.rows, next.tail));
+      earlier = next.earlier;
+      found ||= next.rows.some(row => row.sequence === sequence);
+      if (found && rows.some(row => sequenceOrder(row.sequence, sequence) < 0 && row.kind === "user")) break;
+    }
+    if (!found) return;
+    return { ...first, rows, anchors, earlier, limit, later:true };
+  }
+  /** Apply revisions by history identity. Forward pages normally add a unique ordered suffix. */
   const appended = (held: HistoryRow[], rows: HistoryRow[]) => {
-    const seen = new Set(held.map(r => r.historyId));
-    return rows.some(r => !seen.has(r.historyId)) ? [...held, ...rows.filter(r => !seen.has(r.historyId))] : held;
+    if (!rows.length) return held;
+    const index = indexHistory(held);
+    const additions: HistoryRow[] = [];
+    let updated: HistoryRow[] | undefined, reposition = false;
+    for (const row of orderedConversations ? orderedHistory(rows) : rows) {
+      const i = index.get(row.historyId);
+      if (i === undefined) { additions.push(row); continue; }
+      // A repeated snapshot identity with the same revision carries the same row.
+      if (sequenceOrder(held[i].revision, row.revision) >= 0) continue;
+      (updated ??= held.slice())[i] = row;
+      reposition ||= orderedConversations && historyOrder(held[i], row) !== 0;
+    }
+    const original = updated ?? held;
+    if (reposition) return orderedHistory(original.concat(additions));
+    if (orderedConversations && additions.length && original.length && historyOrder(original[original.length - 1], additions[0]) > 0) {
+      return mergeOrdered(original, additions, historyOrder);
+    }
+    if (!additions.length && !updated) return held;
+    const next = additions.length ? original.concat(additions) : original;
+    // The old array is immutable for its in-flight readers. Transfer the index
+    // with the active version, rebuilding it only if an old reader needs it.
+    historyIndexes.delete(held);
+    for (const [i, row] of additions.entries()) index.set(row.historyId, original.length + i);
+    historyIndexes.set(next, index);
+    return next;
   };
   /** One conversation brought up to date: only what was written after the rows held when the service can read forward
    *  from them, else the whole of it again (the first read, another execution, a history that was reset). */
-  async function updateHistory(projectId: string, task: WireTask, current: () => boolean) {
+  async function updateHistory(projectId: string, task: WireTask, current: () => boolean): Promise<HistoryWindow & {continued: ReturnType<typeof historyReads.get> | null}> {
     const held = historyReads.get(task.taskId);
+    if (held?.later && !held.reset && held.executionId === task.executionId && held.projectId === projectId) {
+      const latest = await readBackPage(projectId, task.taskId, null, new Set(), 1);
+      if (!current()) throw new ConversationChanged();
+      return { ...latest, rows: [], tail: held.tail ?? null, earlier: null, limit: held.limit, continued: held, anchors: [], later: true };
+    }
     if (held?.tail && !held.reset && held.executionId === task.executionId && held.projectId === projectId
       && (!orderedConversations || held.cards?.revision !== undefined)) {
       try {
@@ -1146,11 +1495,22 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       } catch (error) { if (!historyMoved(error)) throw error; }
     }
     if (!current()) throw new ConversationChanged();
-    return { ...await readLatest(projectId, task.taskId, current), continued:null };
+    const bookmark = historyBookmarks.get(task.taskId);
+    if (backward() && bookmark?.projectId === projectId && bookmark.executionId === task.executionId) {
+      try {
+        const restored = await readBookmarked(projectId, task.taskId, bookmark, current);
+        if (restored) return {...restored, continued:null};
+      } catch (error) {
+        if (!historyMoved(error) && !(error instanceof Error && /invalid_request|unsupported_operation/.test(error.message))) throw error;
+      }
+    }
+    return {...await readLatest(projectId, task.taskId, current), continued:null};
   }
   /** Whether a conversation is read in the background: its task is on view (`interest`). With no screen declaring what it
    *  shows (a headless store), every conversation is. Another conversation is read when it is opened, from where it was. */
   let explicitConversationViews = false;
+  const conversationTurns = new Map<string, number>();
+  let conversationTurn = 0;
   const conversationShown = (projectId: string, taskId: string) =>
     explicitConversationViews ? followInterest.has(JSON.stringify([projectId, taskId]))
       : !interests.size || (shownTasks.get(projectId)?.get(taskId) ?? 0) > 0;
@@ -1169,7 +1529,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   // Record this only while that history is due. A failed read or a view that closes restores the independent read.
   const decisionsFollowingHistory = new Set<string>();
   const boardDecisions = (projectId: string, executionId: string | null) =>
-    (wireDecisions.get(projectId) ?? []).filter(d => d.executionId === executionId);
+    executionId === null ? [] : wireDecisions.get(projectId)?.get(executionId) ?? [];
   const perTaskHistory = () => serviceMethods.includes("native.board") && offered.includes("history.page");
   function historyStale(task: WireTask) {
     const held = historyReads.get(task.taskId);
@@ -1209,16 +1569,20 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     if (continued && ((continued.position !== undefined && BigInt(page.highWatermark) < BigInt(continued.position))
       || (page.items.length && packet.fromCursor === page.tailCursor))) throw Error("Conversation tail did not advance");
     if (continued && page.items.length) {
-      const ids = new Set(page.items.map(row => row.historyId));
-      if (continued.rows.some(row => ids.has(row.historyId))) throw Error("Replayed conversation page");
+      const ids = indexHistory(continued.rows);
+      if (page.items.some(row => {
+        const at = ids.get(row.historyId);
+        return at !== undefined && sequenceOrder(continued.rows[at].revision, row.revision) >= 0;
+      })) throw Error("Replayed conversation page");
     }
-    const rows = continued ? (page.items.length ? [...continued.rows, ...page.items] : continued.rows) : page.items;
+    const rows = continued ? appended(continued.rows, page.items) : orderedHistory(page.items);
     const coverage = {generation:packet.generation, highWatermark:packet.throughSequence};
     const pinnedCards = new Set(continued?.pinnedCards);
     for (const card of cards.items) if (card.status === "pending") pinnedCards.add(card.decisionId);
     const record = { projectId:project.projectId, executionId:watch.request.executionId, version:task.version,
       rows, cards, pinnedCards, earlier:continued ? continued.earlier : page.prevCursor ?? null,
-      tail:page.tailCursor, limit:watch.request.limit, coverage, position:page.highWatermark };
+      tail:page.tailCursor, limit:watch.request.limit, coverage, position:page.highWatermark,
+      anchors: [...(continued?.anchors ?? []), ...pageAnchor(page.items, page.tailCursor)] };
     // An older-page read keeps the same held object while prepending to it.
     if (continued) Object.assign(continued, record); else historyReads.set(task.taskId, record);
     historyIssues.delete(task.taskId);
@@ -1229,17 +1593,16 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     // Install addressable decision identities before exposing buttons for the pushed revision.
     const previous = boardDecisions(project.projectId, task.executionId);
     if (!same(previous, cards.items)) {
-      const keep = (wireDecisions.get(project.projectId) ?? []).filter(d => d.executionId !== task.executionId);
-      wireDecisions.set(project.projectId, [...keep, ...cards.items]);
-      for (const decision of previous) decisions.delete(decision.decisionId);
-      for (const wire of cards.items) decisions.set(wire.decisionId, {projectId:project.projectId, wire});
+      rememberDecisions(project.projectId, watch.request.executionId, cards.items);
+      return true;
     }
+    return false;
   }
   function followTask(project: ProjectLocator, task: WireTask): boolean {
     const projectId = project.projectId, key = JSON.stringify([projectId, task.taskId]);
     const snapshot = nativeSnapshots.get(projectId), execution = task.executionId;
     const open = transport.followHistory;
-    if (!open || !orderedConversations || !serviceMethods.includes("native.history.follow") || !execution || !snapshot
+    if (!open || historyReads.get(task.taskId)?.later || !orderedConversations || !serviceMethods.includes("native.history.follow") || !execution || !snapshot
       || !followInterest.has(key) || !observers.size || !boardTasks.get(projectId)?.has(task.taskId)) return false;
     const identity = JSON.stringify([snapshot.generation, execution]);
     let current = follows.get(key);
@@ -1268,14 +1631,15 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     };
     const drain = () => {
       const board = installedBoards.get(projectId), native = nativeSnapshots.get(projectId);
-      const latest = native?.items.find(item => item.taskId === task.taskId);
+      const latest = native && nativeTask(native, task.taskId);
       if (!board || native?.generation !== watch.generation || board.generation !== watch.generation
         || board.version !== native.highWatermark || latest?.executionId !== execution) return;
-      let changed = false;
+      let changed = false, decisionsChanged = false;
       while (watch.pending.length && BigInt(watch.pending[0].throughSequence) <= BigInt(board.version)) {
-        acceptFollow(project, latest, watch, watch.pending.shift()!);
+        decisionsChanged = acceptFollow(project, latest, watch, watch.pending.shift()!) || decisionsChanged;
         changed = true;
       }
+      if (typedTaskDeltas && decisionsChanged) publishEnrichment(taskPatch(project, native, new Set([task.taskId])));
       if (changed) void publishHistory(project, task.taskId).catch(fail);
       if (!watch.pending.length && watch.through !== undefined) { clearTimeout(watch.timer); watch.timer = undefined; }
     };
@@ -1324,22 +1688,24 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     const work = (async () => {
       do {
         historyAgain.delete(key);
-        const snapshot = nativeSnapshots.get(project.projectId);
+        const snapshot = nativeSnapshots.get(project.projectId), sourceEpoch = nativeEpoch.get(project.projectId);
         if (!snapshot) return;
         // A conversation never read comes first, then the most recently active ones.
         const unread = (t: WireTask) => historyReads.get(t.taskId)?.executionId === t.executionId ? 1 : 0;
         const started = Date.now();
-        const wanted = snapshot.items.filter(t => (taskId === undefined || taskId === t.taskId) && t.executionId !== null && !follows.has(JSON.stringify([project.projectId, t.taskId])) && !historyRetries.has(t.taskId) && conversationShown(project.projectId, t.taskId) && historyStale(t))
+        const selected = taskId === undefined ? snapshot.items : [nativeTask(snapshot, taskId)].filter((task): task is WireTask => !!task);
+        const wanted = selected.filter(t => t.executionId !== null && !follows.has(JSON.stringify([project.projectId, t.taskId])) && !historyRetries.has(t.taskId) && laterReads.get(t.taskId)?.state !== "loading" && conversationShown(project.projectId, t.taskId) && historyStale(t))
           .sort((a, b) => unread(a) - unread(b) || String(b.lastConfirmedAt ?? "").localeCompare(String(a.lastConfirmedAt ?? "")));
         clearTimeout(historyTrailing.get(key));
         historyTrailing.delete(key);
         let trailingAt = Infinity;
         for (const task of wanted) {
           if (!observers.size) return;
+          const viewTurn = conversationTurns.get(task.taskId);
           const stillCurrent = () => {
             const latest = nativeSnapshots.get(project.projectId);
-            return conversationShown(project.projectId, task.taskId) && latest?.generation === snapshot.generation &&
-              latest.items.find(t => t.taskId === task.taskId)?.executionId === task.executionId;
+            return conversationTurns.get(task.taskId) === viewTurn && conversationShown(project.projectId, task.taskId) && latest?.generation === snapshot.generation &&
+              nativeTask(latest, task.taskId)?.executionId === task.executionId;
           };
           if (!stillCurrent()) continue;
           const due = historyDue.get(task.taskId), epoch = commandEpoch;
@@ -1355,14 +1721,14 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
           try {
             const cached = historyReads.get(task.taskId);
             const before = cached?.executionId === task.executionId ? cached : undefined;
-            const rowsBefore = before?.rows, confirmed = before?.cards;
+            const rowsBefore = before?.rows, tailBefore = before?.tail, confirmed = before?.cards;
             const readCards = () => executionDecisions(project, task.executionId!);
             // Start the cold reads together. After that, pure streaming with the same revision needs no decision reread.
             const [page, firstCards] = await Promise.allSettled([updateHistory(project.projectId, task, stillCurrent),
               !confirmed && offered.includes("decisions.list") ? readCards() : undefined]);
             if (page.status === "rejected") throw page.reason;
             if (firstCards.status === "rejected") throw firstCards.reason;
-            const { rows: readRows, tail, earlier, limit, continued, decisionRevision, coverage, position } = page.value;
+            const { rows: readRows, tail, earlier, limit, continued, decisionRevision, coverage, position, anchors, later, seekingReply } = page.value;
             const read = firstCards.value ?? (orderedConversations && confirmed && confirmed.revision === decisionRevision ? confirmed
               : offered.includes("decisions.list") ? await readCards() : { items: [] });
             const cards = confirmed && same(read, confirmed) ? confirmed : read;
@@ -1372,8 +1738,8 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
             if (epoch !== commandEpoch) { historyAgain.add(key); continue; }
             const current = historyReads.get(task.taskId);
             // A reply in flight when an earlier cursor was refused must not restore the position that was dropped.
-            if (continued && (current !== continued || continued.reset)) { historyAgain.add(key); continue; }
-            const rows = continued ? appended(continued.rows, readRows) : readRows;
+            if (continued && (current !== continued || continued.reset || continued.tail !== tailBefore || laterReads.get(task.taskId)?.state === "loading")) { historyAgain.add(key); continue; }
+            const rows = continued ? appended(continued.rows, readRows) : orderedConversations ? orderedHistory(readRows) : readRows;
             // Pending cards may have opened before the held window. Keep them in place after they're answered.
             let pinnedCards = before?.pinnedCards;
             if (orderedConversations && cards !== confirmed) {
@@ -1382,22 +1748,29 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
             }
             // Keep the older boundary through a forward read. A fresh position doesn't inherit the previous failure.
             const now = nativeSnapshots.get(project.projectId)!;
-            const latest = now.items.find(t => t.taskId === task.taskId)!;
+            const latest = nativeTask(now, task.taskId)!;
             const version = coversHistory(coverage, now) ? latest.version : task.version;
-            if (continued) Object.assign(continued, {version, rows, tail, cards, pinnedCards, coverage, position});
+            if (continued) Object.assign(continued, {version, rows, tail, cards, pinnedCards, coverage, position,
+              anchors: anchors?.length ? [...(continued.anchors ?? []), ...anchors] : continued.anchors});
             else {
               if ((current?.earlier !== earlier || current?.executionId !== task.executionId) && earlierReads.get(task.taskId)?.state === "failed") earlierReads.delete(task.taskId);
-              historyReads.set(task.taskId, {projectId:project.projectId, version, executionId:task.executionId!, rows, tail, earlier, limit, cards, pinnedCards, coverage, position});
+              historyReads.set(task.taskId, {projectId:project.projectId, version, executionId:task.executionId!, rows, tail, earlier, limit, cards, pinnedCards, coverage, position, anchors, later, seekingReply});
+              historyBookmarks.delete(task.taskId);
+              laterReads.delete(task.taskId);
             }
             const deltaDue = historyDeltaDue.get(task.taskId);
             if (deltaDue && (deltaDue.generation !== now.generation || coversHistory(coverage, deltaDue))) historyDeltaDue.delete(task.taskId);
             const currentTurn = historyDue.get(task.taskId) === due && !historyDeltaDue.has(task.taskId);
             if (historyDue.get(task.taskId) === due) historyDue.delete(task.taskId);
+            if (typedTaskDeltas && orderedConversations && currentTurn && !same(boardDecisions(project.projectId, task.executionId), cards.items)) {
+              rememberDecisions(project.projectId, task.executionId!, cards.items);
+              publishEnrichment(taskPatch(project, now, new Set([task.taskId])));
+            }
             if (decisionsFollowingHistory.has(task.taskId)) {
               if (!same(boardDecisions(project.projectId, task.executionId), cards.items)) {
                 decisionsFollowingHistory.delete(task.taskId);
                 // Start the board's independent read when history shows that its cards no longer agree.
-                queueEnrichment(project);
+                queueEnrichment(project, new Set([task.taskId]));
               } else if (currentTurn) decisionsFollowingHistory.delete(task.taskId);
             }
             const failed = historyIssues.delete(task.taskId); historyFailures.delete(task.taskId);
@@ -1413,12 +1786,15 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
             if (!slow && !crossing) historyIssues.set(task.taskId, {executionId:task.executionId!, reason:readCause(error)});
             const delay = crossing ? HISTORY_AGAIN_MS : Math.min(HISTORY_RETRY_MS * 2 ** Math.max(0, failures - 1), 30_000);
             historyRetries.set(task.taskId, setTimeout(() => { historyRetries.delete(task.taskId); queueHistories(project); }, delay));
-            if (decisionsFollowingHistory.delete(task.taskId)) queueEnrichment(project);
+            if (decisionsFollowingHistory.delete(task.taskId)) queueEnrichment(project, new Set([task.taskId]));
             if (crossing) continue;
           }
           if (!observers.size) return;
           await publishHistory(project, task.taskId);
-          if (stillCurrent()) followTask(project, task);
+          if (stillCurrent()) {
+            followTask(project, task);
+            resumeReplySearch(task.taskId);
+          }
         }
         if (Number.isFinite(trailingAt) && observers.size) {
           historyTrailing.set(key, setTimeout(() => {
@@ -1487,6 +1863,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     })();
     session.timeline = projected.timeline;
     session.decisions = projected.decisions;
+    if (held?.later) session.historyLater = {...(laterReads.get(task.taskId) ?? {state:"available"}), until:historyStamp(held.rows) ?? null};
     if (partial) session.historyEarlier = {...(earlierReads.get(task.taskId) ?? {state:"available" as const}), since:projected.since};
   }
 
@@ -1494,8 +1871,8 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   async function publishHistory(project: ProjectLocator, taskId: string) {
     const id = project.projectId;
     const base = nativeSnapshots.get(id);
-    const task = base?.items.find(t => t.taskId === taskId);
-    const previous = slices.get(id)?.tasks.find(t => t.id === taskId);
+    const task = base && nativeTask(base, taskId);
+    const previous = presentedCards.get(id)?.get(taskId);
     const saved = sent.get(id);
     const planning = task?.planningSprintId || saved?.overlays[taskId]?.planning || saved?.sprints.some(s => s.planningTaskId === taskId);
     if (orderedConversations && base && task?.executionId && previous?.executionId === task.executionId
@@ -1504,11 +1881,11 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       const session = emptySession(taskId) as ReturnType<typeof emptySession> & SessionReads;
       session.decisions = asked.map(mapDecision);
       renderConversation(id, task, asked, session);
-      const { timeline, decisions, historyRead, historyEarlier, conversationRead, orderedConversation } = session;
+      const { timeline, decisions, historyRead, historyEarlier, historyLater, conversationRead, orderedConversation } = session;
       const history = historyReads.get(taskId);
       const confirmedAt = history?.executionId === task.executionId && history.projectId === id ? historyStamp(history.rows) : undefined;
       for (const notify of observers) notify({ kind:"conversation", projectId:id, executionId:task.executionId, version:base.highWatermark,
-        confirmedAt, conversation:{taskId, timeline, decisions, historyRead, historyEarlier, conversationRead, orderedConversation} });
+        confirmedAt, conversation:{taskId, timeline, decisions, historyRead, historyEarlier, historyLater, conversationRead, orderedConversation} });
       return;
     }
     const update = await snapshotOf(project, new Set()).catch(() => null);
@@ -1517,43 +1894,70 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
 
   /** One earlier read per conversation. Keep the starting cursor until the whole prepend can be published. */
   const earlierReads = new Map<string, { state: "loading" } | { state: "failed"; reason: string }>();
-  function loadEarlierHistory(taskId: string, showAllTools = () => false) {
+  function resumeReplySearch(taskId: string) {
+    const held = historyReads.get(taskId), turn = conversationTurns.get(taskId);
+    if (!held?.seekingReply || earlierReads.has(taskId)) return;
+    setTimeout(() => {
+      if (historyReads.get(taskId) === held && held.seekingReply && turn === conversationTurns.get(taskId)
+        && !earlierReads.has(taskId)) loadEarlierHistory(taskId, undefined, true);
+    }, 0);
+  }
+  function loadEarlierHistory(taskId: string, showAllTools = () => false, automatic = false) {
     const held = historyReads.get(taskId), project = projects.find(p => p.projectId === held?.projectId);
-    if (!held || !project || typeof held.earlier !== "string" || earlierReads.get(taskId)?.state === "loading") return;
+    if (!held || !project || typeof held.earlier !== "string" || earlierReads.get(taskId)?.state === "loading"
+      || !conversationShown(project.projectId, taskId)) return;
     const from = held.earlier;
+    const search = automatic ? held.seekingReply : undefined;
+    const turn = conversationTurns.get(taskId), generation = nativeSnapshots.get(project.projectId)?.generation;
     const active = {state:"loading"} as const;
     earlierReads.set(taskId, active);
     const currentTask = () => {
       const task = nativeSnapshots.get(project.projectId)?.items.find(t => t.taskId === taskId);
       return earlierReads.get(taskId) === active && historyReads.get(taskId) === held &&
+        generation === nativeSnapshots.get(project.projectId)?.generation && turn === conversationTurns.get(taskId) &&
+        conversationShown(project.projectId, taskId) &&
         task?.executionId === held.executionId ? task : undefined;
     };
     void (async () => {
       await publishHistory(project, taskId);
       try {
-        const batches: HistoryRow[][] = [], cursors = new Set<string>();
-        let cursor: string | null = from, revision: string | undefined;
+        const batches: HistoryRow[][] = [], markers: PageAnchor[] = [], cursors = new Set<string>();
+        let cursor: string | null = from, revision: string | undefined, pages = 0;
         while (cursor !== null && observers.size && currentTask()) {
-          const { rows, earlier, decisionRevision }: Awaited<ReturnType<typeof readBackPage>> = await readBackPage(project.projectId, taskId, cursor, cursors, held.limit ?? HISTORY_PAGE_ROWS);
+          const { rows, earlier, tail, decisionRevision }: Awaited<ReturnType<typeof readBackPage>> = await readBackPage(project.projectId, taskId, cursor, cursors, held.limit ?? HISTORY_PAGE_ROWS);
           const task = currentTask();
           if (!task || !observers.size) break;
           requireRevision(revision, decisionRevision);
           requireRevision(held.cards?.revision, decisionRevision);
           revision = decisionRevision;
-          if (rows.length) batches.push(rows);
+          if (rows.length) {
+            batches.push(rows);
+            markers.unshift(...pageAnchor(rows, tail));
+          }
           cursor = earlier;
-          if (!rows.length && cursor !== null) continue;
+          const batchDone = search && ++pages >= HISTORY_REPLY_PAGES;
+          if (!rows.length && cursor !== null && !batchDone) continue;
 
           // Compare against the same current tail both times. Rows streamed during this read are not prepend progress.
-          const seen = new Set(held.rows.map(r => r.historyId));
+          const heldIds = indexHistory(held.rows), seen = new Set<string>();
           const older = batches.slice().reverse().flat().filter(r => {
-            if (seen.has(r.historyId)) return false;
+            if (heldIds.has(r.historyId) || seen.has(r.historyId)) return false;
             seen.add(r.historyId); return true;
           });
-          const candidate = older.length ? [...older, ...held.rows] : held.rows;
+          const candidate = orderedConversations ? mergeOrdered(orderedHistory(older), held.rows, historyOrder) : older.length ? [...older, ...held.rows] : held.rows;
           const cards = held.cards?.items ?? [];
-          if (cursor !== null && (!older.length || !addsVisibleHistory(held.rows, candidate, task.description, cards, showAllTools(), orderedConversations, held.pinnedCards))) continue;
+          if (search) {
+            const { dated } = projectedConversation(candidate, task.description, cards, cursor !== null, orderedConversations, held.pinnedCards);
+            const reply = hasCoordinatorReply(candidate, dated);
+            if (!reply && cursor !== null && !batchDone) continue;
+            const cut = dated.some(({entry}) => entry.id.startsWith("history:cut-reply:"));
+            held.seekingReply = !reply && cursor !== null && (search === "continuing" || cut) ? "continuing" : undefined;
+            // A dense owner tail alone is inconclusive. Keep the existing
+            // viewport and cursor when a speculative probe finds no reply.
+            if (search === "bounded" && !reply && !held.seekingReply) break;
+          } else if (cursor !== null && (!older.length || !addsVisibleHistory(held.rows, candidate, task.description, cards, showAllTools(), orderedConversations, held.pinnedCards))) continue;
           held.rows = candidate;
+          if (markers.length) held.anchors = [...markers, ...(held.anchors ?? [])];
           held.earlier = cursor;
           break;
         }
@@ -1565,8 +1969,71 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
           if (historyMoved(error) || error instanceof ConversationChanged) retryHistory(taskId);
         }
       } finally {
+        const resume = currentTask() && held.seekingReply;
         if (earlierReads.get(taskId) === active) earlierReads.delete(taskId);
-        if (observers.size) await publishHistory(project, taskId);
+        if (observers.size && conversationShown(project.projectId, taskId)) {
+          await publishHistory(project, taskId);
+          if (resume) resumeReplySearch(taskId);
+        }
+      }
+    })();
+  }
+  const laterReads = new Map<string, {state:"loading"; latest:boolean} | {state:"failed"; reason:string}>();
+  function loadLaterHistory(taskId: string, latest = false) {
+    const held = historyReads.get(taskId), project = projects.find(p => p.projectId === held?.projectId);
+    const pending = laterReads.get(taskId);
+    if (!held?.later || !held.tail || !project || !conversationShown(project.projectId, taskId)
+      || pending?.state === "loading" && (!latest || pending.latest)) return;
+    const active = {state:"loading", latest} as const;
+    const from = held.tail, generation = nativeSnapshots.get(project.projectId)?.generation;
+    laterReads.set(taskId, active);
+    const currentTask = () => {
+      const now = nativeSnapshots.get(project.projectId);
+      const task = now && nativeTask(now, taskId);
+      return laterReads.get(taskId) === active && conversationShown(project.projectId, taskId)
+        && historyReads.get(taskId) === held && held.tail === from && now?.generation === generation
+        && task?.executionId === held.executionId ? task : undefined;
+    };
+    void (async () => {
+      try {
+        await publishHistory(project, taskId);
+        if (!currentTask()) return;
+        const page = latest ? await readLatest(project.projectId, taskId, () => !!currentTask()) : await (async (): Promise<HistoryWindow> => {
+          const {page, coverage} = await nativeHistory(project.projectId, "history.page", taskId, from, held.limit ?? HISTORY_PAGE_ROWS);
+          const tail = typeof page.tailCursor === "string" ? page.tailCursor : null;
+          if (!tail || page.nextCursor !== null && tail === from) throw Error("The conversation read stopped moving forward");
+          return {rows:page.items, tail, earlier:held.earlier ?? null, limit:held.limit, decisionRevision:page.decisionRevision,
+            coverage, position:page.highWatermark, anchors:pageAnchor(page.items, tail), later:page.nextCursor !== null};
+        })();
+        if (!currentTask()) return;
+        const cards = held.cards?.revision === page.decisionRevision ? held.cards
+          : offered.includes("decisions.list") ? await executionDecisions(project, held.executionId) : undefined;
+        requireRevision(page.decisionRevision, cards?.revision);
+        const task = currentTask();
+        if (!task) return;
+        const rows = latest ? orderedConversations ? orderedHistory(page.rows) : page.rows : appended(held.rows, page.rows);
+        const anchors = latest ? page.anchors : [...(held.anchors ?? []), ...(page.anchors ?? [])];
+        const pinnedCards = new Set(held.pinnedCards);
+        for (const card of cards?.items ?? []) if (card.status === "pending") pinnedCards.add(card.decisionId);
+        Object.assign(held, {...page, earlier:latest ? page.earlier : held.earlier, rows, anchors, cards, pinnedCards,
+          version:task.version, later:page.later === true});
+        if (latest) earlierReads.delete(taskId);
+        if (!held.later) historyChanged(taskId);
+      } catch (error) {
+        if (currentTask()) {
+          laterReads.set(taskId, {state:"failed", reason:readCause(error)});
+          if (!latest && historyMoved(error)) {
+            held.reset = true;
+            retryHistory(taskId);
+          }
+        }
+      } finally {
+        if (laterReads.get(taskId) === active) laterReads.delete(taskId);
+        if (observers.size && conversationShown(project.projectId, taskId)) {
+          await publishHistory(project, taskId);
+          resumeReplySearch(taskId);
+          if (!held.later) queueHistories(project);
+        }
       }
     })();
   }
@@ -1581,6 +2048,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     else for (const notify of observers) notify({kind:"refresh",projectId:project.projectId});
   }
   async function readSnapshot(project: ProjectLocator, changed?: Set<string>, details = false): Promise<ProjectionUpdate> {
+    const sourceEpoch = nativeEpoch.get(project.projectId);
+    const requireCurrentSource = () => {
+      if (sourceEpoch !== nativeEpoch.get(project.projectId)) throw new BoardPending();
+    };
     const boardOnly = serviceMethods.includes("native.board") && !details;
     // A project whose Cortex is away still has a page, with its reason on it. A store keeps what it
     // last confirmed, because version zero is never newer. The machine stays connected for the rest.
@@ -1606,17 +2077,39 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       }
       if (!complete) for (const [id, cached] of historyReads) if (cached.projectId === project.projectId) historyChanged(id);
     }
+    requireCurrentSource();
     historyPositions.set(project.projectId, {watermark, cursor:eventCursor});
     const selected = changed ? items.filter(t => changed.has(t.taskId)) : items;
     const native = nativeSnapshots.get(project.projectId);
     const coverage = native?.highWatermark === watermark ? native : undefined;
-    const freshAsked = boardOnly ? wireDecisions.get(project.projectId) ?? [] : project.activated === false || away ? [] : await projectDecisions(project, selected, coverage), freshResults = boardOnly ? wireResults.get(project.projectId) ?? [] : away ? [] : await projectResults(project, selected);
+    if (coverage && !changed) {
+      const id = project.projectId, previous = nativeGenerations.get(id);
+      if (previous !== undefined && previous !== coverage.generation) {
+        for (const [taskId, task] of tasks) if (task.projectId === id) tasks.delete(taskId);
+        for (const execution of wireDecisions.get(id)?.keys() ?? []) rememberDecisions(id, execution, []);
+        wireResults.delete(id);
+        for (const [taskId, history] of historyReads) if (history.projectId === id) {
+          history.reset = true;
+          historyChanged(taskId);
+        }
+      }
+      nativeGenerations.set(id, coverage.generation);
+    }
+    const freshAsked = boardOnly ? projectAsked(project.projectId) : project.activated === false || away ? [] : await projectDecisions(project, selected, coverage);
     const unchangedExecutions = new Set(items.filter(t => changed && !changed.has(t.taskId)).map(t => t.executionId));
-    const asked = [...(!boardOnly && changed ? (wireDecisions.get(project.projectId) ?? []).filter(d => unchangedExecutions.has(d.executionId)) : []), ...freshAsked];
-    const results = [...(!boardOnly && changed ? (wireResults.get(project.projectId) ?? []).filter(r => unchangedExecutions.has(r.executionId)) : []), ...freshResults];
+    const asked = [...(!boardOnly && changed ? projectAsked(project.projectId).filter(d => unchangedExecutions.has(d.executionId)) : []), ...freshAsked];
+    // Native boards hydrate result bodies through their separate task reads.
+    // Read the latest held entries after the decision read has settled.
+    const retainResults = boardOnly || onDemandResults();
+    const results = retainResults ? resultsOnBoard(project.projectId, items) : [
+      ...(changed ? projectResultRows(project.projectId).filter(r => unchangedExecutions.has(r.executionId)) : []),
+      ...(away ? [] : await projectResults(project, selected)),
+    ];
 
+    requireCurrentSource();
     const histories = new Map<string, HistoryRow[]>();
     for (const [id, held] of historyReads) if (held.projectId === project.projectId && !items.some(t => t.taskId === id && t.executionId !== null)) {
+      closedHistories.delete(id); historyBookmarks.delete(id); conversationTurns.delete(id);
       historyReads.delete(id); historyDue.delete(id); historyDeltaDue.delete(id); historyStreamStarted.delete(id); historyIssues.delete(id); earlierReads.delete(id); decisionsFollowingHistory.delete(id);
     }
     for (const task of items) { const held = historyReads.get(task.taskId); if (held?.executionId === task.executionId) histories.set(task.taskId, held.rows); }
@@ -1630,16 +2123,22 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       const { rows, decisionRevision } = await readHistory(project.projectId, task.taskId);
       const cards = orderedConversations ? await executionDecisions(project, task.executionId!) : undefined;
       if (cards) requireRevision(decisionRevision, cards.revision);
+      requireCurrentSource();
       histories.set(task.taskId, rows);
-      historyReads.set(task.taskId, {projectId:project.projectId, version:task.version, executionId:task.executionId!, rows, cards});
+      historyReads.set(task.taskId, {projectId:project.projectId, version:task.version, executionId:task.executionId!, rows:orderedConversations ? orderedHistory(rows) : rows, cards});
       if (historyDue.get(task.taskId) === due) historyDue.delete(task.taskId);
     }
     // Questions and results read here are at least as new as the snapshot they were read for, so they are kept even when a
     // newer snapshot supersedes this details read. A running task moves the watermark all the time: discarding them made an
     // answered question stay "Needs you" on the board and in the sidebar for as long as the task kept streaming.
-    wireDecisions.set(project.projectId, asked); wireResults.set(project.projectId, results);
-    for (const [key, value] of decisions) if (value.projectId === project.projectId) decisions.delete(key);
-    for (const wire of asked) decisions.set(wire.decisionId, { projectId: project.projectId, wire });
+    for (const execution of wireDecisions.get(project.projectId)?.keys() ?? []) rememberDecisions(project.projectId, execution, []);
+    const byExecution = new Map<string, WireDecision[]>();
+    for (const wire of asked) {
+      const own = byExecution.get(wire.executionId);
+      if (own) own.push(wire); else byExecution.set(wire.executionId, [wire]);
+    }
+    for (const [execution, own] of byExecution) rememberDecisions(project.projectId, execution, own);
+    wireResults.set(project.projectId, new Map(results.map(result => [result.taskId, result])));
     if (details && nativeSnapshots.get(project.projectId)?.highWatermark !== watermark) throw new DetailsSuperseded("Native snapshot changed during details read");
     for (const wire of items) {
       // An older read may settle after a mutation acknowledged its newer version.
@@ -1665,7 +2164,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       renderConversation(project.projectId, task, asked, session);
     }
     slices.set(project.projectId, slice);
-    return { kind: "projection", version, scope: "project", slice, ...(project.activated === false || away ? { standIn: true as const } : {}) };
+    presentedCards.set(project.projectId, new Map(slice.tasks.map(task => [task.id, task])));
+    return { kind: "projection", version, scope: "project", slice, ...(coverage && {generation:coverage.generation}),
+      ...(project.activated === false || away ? { standIn: true as const } : {}) };
   }
 
   // Registry identity and read health do not depend on opening a project's store.
@@ -1727,8 +2228,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     const values: T[] = [], pending = new Set(wanted);
     let deferred = false, timer: ReturnType<typeof setTimeout> | undefined;
     const work = wanted.map(async project => {
+      const sourceEpoch = nativeEpoch.get(project.projectId);
       try {
         const value = await read(project);
+        if (sourceEpoch !== nativeEpoch.get(project.projectId)) return;
         // Begun before an owner action: discarded. The project is read again after the action, together with the read the
         // action itself causes, never as a second read of its own (`readAfterCommands`).
         if (epoch !== commandEpoch) {
@@ -1745,6 +2248,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         if (deferred) batch(() => { const update = publish(value); for (const notify of observers) notify(update); });
         else values.push(value);
       } catch (error) {
+        if (sourceEpoch !== nativeEpoch.get(project.projectId)) return;
         const key = `${project.projectId}:${scope}`;
         // Pending, or only slow: not a failure of this project. It is read again, and nothing says it failed.
         const failures = (readFailures.get(key) ?? 0) + (error instanceof BoardPending || slowRead(error) ? 0 : 1);
@@ -1769,28 +2273,36 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     return values;
   }
   const factReads = new Map<string, Promise<ProjectFacts>>();
-  function factsRead(project: ProjectLocator, fresh?: boolean, git = true) {
+  function factsRead(project: ProjectLocator, fresh?: boolean, git = true, only?: ReadonlySet<string>) {
     // A read with Git also answers one without it; one without Git never stands in for a Git read.
     // The tasks shown are part of what is read: a read begun for other tasks does not stand in for this one.
-    const scope = [...(shownTasks.get(project.projectId)?.keys() ?? [])].sort().join(",");
-    const key = `${project.projectId}|${git}|${scope}`, current = factReads.get(`${project.projectId}|true|${scope}`) ?? factReads.get(key);
+    const scope = [...(only ?? shownTasks.get(project.projectId)?.keys() ?? [])].sort().join(",");
+    const key = `${project.projectId}|${git}|${only ? "scoped" : "project"}|${scope}`;
+    const current = (!only ? factReads.get(`${project.projectId}|true|project|${scope}`) : undefined) ?? factReads.get(key);
     if (current) return current;
-    const next = factsOf(project, fresh, git);
+    const next = factsOf(project, fresh, git, false, only);
     factReads.set(key, next);
     void next.finally(() => { if (factReads.get(key) === next) factReads.delete(key); }).catch(() => {});
     return next;
   }
-  /** Read membership after the native board. An earlier product read can omit newly committed members. */
-  async function boardFacts(project: ProjectLocator): Promise<ProjectFacts> {
+  /** Legacy services read membership after the native board so they can observe newly committed members. */
+  async function boardFacts(project: ProjectLocator): Promise<ScopedFacts> {
     const snapshot = nativeSnapshots.get(project.projectId);
-    const readOrder = ++factsBegun;
-    const product = await machine<Product>("product.board", project.projectId);
+    const paired = snapshot && nativeBoardProducts.get(snapshot);
+    if (project.activated !== false && combinedBoard() && !paired) throw new Error("snapshot_expired");
+    const readOrder = paired?.readOrder ?? ++factsBegun;
+    const product = paired?.product ?? await machine<Product>("product.board", project.projectId);
     rememberSprints(project.projectId, product);
     // A member the service already deleted (a sprint deletion that stopped part-way) is never on the board again.
-    const unread = project.activated === false ? null : unreadMembers(product.tasks, product.sprints, id => !!snapshot?.items.some(t => t.taskId === id));
+    const ids = new Set(snapshot?.items.map(task => task.taskId));
+    const unread = paired || project.activated === false ? null : unreadMembers(product.tasks, product.sprints, id => ids.has(id));
     if (unread) throw new Error(`Sprint membership could not be read completely. ${unread}`);
     const shown = {...product, sprints: product.sprints.map(s => presentSprint(product.tasks, s))};
-    if (snapshot) {cachedBoards.set(project.projectId,{project,items:snapshot.items,product:shown});writeBoards(options.boardStorage,actorId,[...cachedBoards.values()]);}
+    if (snapshot) {
+      const cached = {project,items:snapshot.items,product:shown};
+      cachedBoards.set(project.projectId, cached);
+      writeBoard(options.boardStorage, actorId, cached);
+    }
     const previous = sent.get(project.projectId);
     const executions = new Map(snapshot?.items.map(task => [task.taskId, task.executionId]));
     // The board read carries each task's saved record, not what only a facts read knows (its result, review, integration
@@ -1810,7 +2322,8 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         ...(known.spend !== undefined ? { spend: known.spend } : {}),
         ...(known.coordinatorMetrics !== undefined ? { coordinatorMetrics: known.coordinatorMetrics } : {}), ...(known.verificationCommands !== undefined ? { verificationCommands: known.verificationCommands } : {}), ...saved }];
     }));
-    return {...previous,projectId:project.projectId,openBranch:previous?.openBranch ?? "",defaultBranch:previous?.defaultBranch ?? "",
+    // A project board owns every task overlay, even if the cached worker rows came from a selected task.
+    return {...previous,taskScope:undefined,projectId:project.projectId,hasGit:product.hasGit ?? previous?.hasGit,openBranch:previous?.openBranch ?? "",defaultBranch:previous?.defaultBranch ?? "",
       repo:previous?.repo ?? null,workers:previous?.workers ?? [],reviews:previous?.reviews ?? [],
       overlays,sprints:shown.sprints.map(withPlanning),
       // Detail-only fields are retained above. The board's own fields (including route and acceptance) are a new
@@ -1820,15 +2333,31 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   function queueEnrichment(project: ProjectLocator, changed?: ReadonlySet<string>) {
     const base = nativeSnapshots.get(project.projectId), confirmed = boardTasks.get(project.projectId);
     if (machineOn && base?.items.some(t => !confirmed?.has(t.taskId))) return;
+    if (typedTaskDeltas && base && perTaskHistory() && orderedConversations) {
+      queueHistories(project);
+      for (const taskId of changed ?? []) {
+        if (!taskHasInterest(project.projectId, taskId)) continue;
+        queueTaskDetails(project, base, {taskId, history:false, card:false, decisions:true,
+          result:nativeTask(base, taskId)?.phase === "result"});
+      }
+      return;
+    }
+    if (base && onDemandResults()) {
+      const id = project.projectId;
+      for (const taskId of changed ?? shownTasks.get(id)?.keys() ?? []) {
+        const task = nativeTask(base, taskId);
+        if (task) queueResultDetails(project, base, task, changed?.has(taskId) === true);
+      }
+    }
     // Any visible non-result execution with a confirmed decision revision can
     // check its decisions through its own history read, including while waiting
     // for the owner. Results and tasks missing that evidence need the full read.
     const byHistory = changed?.size && orderedConversations && perTaskHistory() && [...changed].every(id => {
       const task = base?.items.find(t => t.taskId === id), held = historyReads.get(id);
       if (task && task.phase !== "result" && follows.has(JSON.stringify([project.projectId, id]))
-        && !(wireResults.get(project.projectId) ?? []).some(result => result.taskId === id)) return true;
+        && !wireResults.get(project.projectId)?.has(id)) return true;
       return task && task.phase !== "result" && held?.executionId === task.executionId && held.projectId === project.projectId
-        && !held.reset && !(wireResults.get(project.projectId) ?? []).some(result => result.taskId === id)
+        && !held.reset && !wireResults.get(project.projectId)?.has(id)
         && held.cards?.revision !== undefined && !historyRetries.has(id) && conversationShown(project.projectId, id)
         && same(boardDecisions(project.projectId, task.executionId), held.cards.items);
     });
@@ -1836,6 +2365,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       if (changed!.has(task.taskId) && historyStale(task)) decisionsFollowingHistory.add(task.taskId);
     }
     queueHistories(project);
+    // Without a visible project/task (or an explicit Git/status interest), the
+    // board delta is sufficient. Do not turn an offscreen event into a
+    // whole-project details read; board/decision paths still feed notifications.
+    if (!projectSummaryDemand(project.projectId)) return;
     // Git and machine facts follow on their own throttle (`streamFacts`); the details never wait for them, and a details read
     // already in flight does not hold back the facts of a task whose state just moved.
     if (machineOn) streamFacts(project);
@@ -1923,19 +2456,20 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
    *  checking is known, and its facts replace the pending ones. There is no timer: a pending read that arrives while one
    *  runs is settled once more after it. Only for a project some screen on view shows. */
   const settling = new Map<string, { again: boolean }>();
-  function settleFacts(project: ProjectLocator) {
+  function settleFacts(project: ProjectLocator, only?: ReadonlySet<string>) {
     const id = project.projectId;
     if (!observers.size || !machineOn || !watched(id)) return;
-    const running = settling.get(id);
+    const key = only ? JSON.stringify([id, [...only].sort()]) : id;
+    const running = settling.get(key);
     if (running) { running.again = true; return; }
     const gate = { again: false }, epoch = commandEpoch;
-    settling.set(id, gate);
-    void factsOf(project, false, false, true).then(facts => {
+    settling.set(key, gate);
+    void factsOf(project, false, false, true, only).then(facts => {
       if (!observers.size || epoch !== commandEpoch) return;
       if (rememberFacts(facts)) for (const notify of observers) notify({ kind: "facts", facts });
     }).catch(() => {}).finally(() => {
-      settling.delete(id);
-      if (gate.again) settleFacts(project);
+      settling.delete(key);
+      if (gate.again) settleFacts(project, only);
     });
   }
   /** The board states a project's worker facts follow. */
@@ -1946,6 +2480,14 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   function streamFacts(project: ProjectLocator) {
     const id = project.projectId;
     if (!watched(id)) return;
+    if (typedTaskDeltas && !wantsGit(id)) {
+      if (showsGit(id) && !repoReads.get(id)?.running && (!repoReads.has(id) || repoStale(id))) {
+        void repositoryFacts(id);
+      }
+      const shown = shownTasks.get(id);
+      if (shown?.size) queueTaskFacts(project, new Set(shown.keys()));
+      return;
+    }
     // A board with no task on view needs no worker rows: its cards come from the board and its events.
     if (!showsGit(id) && !shownTasks.get(id)?.size) return;
     const gate = factsThrottle.get(id) ?? { ended: 0, running: false };
@@ -1982,16 +2524,234 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     if (due === 0) run(); else gate.timer = setTimeout(run, due);
   }
   const reads = new Map<string, Promise<ProjectionUpdate>>();
-  /** The owner action count (`commandEpoch`) when each project's read in `reads` was asked for. */
-  const readsAsked = new Map<string, number>();
+  const readsAsked = new Map<string, {command: number; source?: number}>();
   function snapshotOf(project: ProjectLocator, changed?: Set<string>): Promise<ProjectionUpdate> {
-    const previous = reads.get(project.projectId);
-    // A read asked for before an owner action never stands in for one asked for after it: it may not show the action.
-    if (previous && !changed && readsAsked.get(project.projectId) === commandEpoch) return previous;
-    const next = (previous ?? Promise.resolve()).catch(() => {}).then(() => readSnapshot(project, changed));
-    reads.set(project.projectId,next); readsAsked.set(project.projectId, commandEpoch);
+    const id = project.projectId, source = nativeEpoch.get(id), asked = readsAsked.get(id);
+    const previous = asked?.source === source ? reads.get(id) : undefined;
+    if (previous && !changed && asked?.command === commandEpoch) return previous;
+    const next = (previous ?? Promise.resolve()).catch(() => {}).then(() => {
+      if (source !== nativeEpoch.get(id)) throw new BoardPending();
+      return readSnapshot(project, changed);
+    });
+    reads.set(id,next); readsAsked.set(id, {command:commandEpoch, source});
     void next.finally(() => { if (reads.get(project.projectId) === next) reads.delete(project.projectId); }).catch(() => {});
     return next;
+  }
+
+  const scopedFactWork = new Map<string, {pending: Set<string>; epoch: number; generation?: string}>();
+  function queueTaskFacts(project: ProjectLocator, affected: ReadonlySet<string>) {
+    const id = project.projectId, epoch = commandEpoch, generation = nativeSnapshots.get(id)?.generation;
+    const existing = scopedFactWork.get(id);
+    if (existing?.epoch === epoch && existing.generation === generation) {
+      for (const taskId of affected) existing.pending.add(taskId);
+      return;
+    }
+    const pending = new Set(affected), gate = {pending, epoch, generation};
+    scopedFactWork.set(id, gate);
+    const current = () => observers.size && scopedFactWork.get(id) === gate
+      && generation === nativeSnapshots.get(id)?.generation && epoch === commandEpoch;
+    void (async () => {
+      while (current() && pending.size) {
+        const selected = [...pending].filter(taskId => shownTasks.get(id)?.has(taskId));
+        const scope = new Set(selected.slice(0, 32));
+        for (const taskId of pending) if (scope.has(taskId) || !shownTasks.get(id)?.has(taskId)) pending.delete(taskId);
+        if (!scope.size) return;
+        try {
+          const facts = await factsOf(project, false, false, true, scope);
+          if (!current()) return;
+          const changedExecution = [...scope].some(taskId => (tasks.get(taskId)?.executionId ?? null) !== (facts.workerExecutions?.[taskId] ?? null));
+          if (changedExecution) {
+            for (const taskId of scope) pending.add(taskId);
+          } else if (rememberFacts(facts)) {
+            for (const notify of observers) notify({kind:"facts", facts});
+          }
+        } catch { /* The regular focused facts read retains and retries its own visible state. */ }
+      }
+    })().finally(() => { if (scopedFactWork.get(id) === gate) scopedFactWork.delete(id); });
+  }
+
+  function taskPatch(project: ProjectLocator, snapshot: NativeTaskSnapshot, changed: ReadonlySet<string>, refreshDecisions = false): ProjectionUpdate {
+    const id = project.projectId, prior = slices.get(id), cardsById = presentedCards.get(id);
+    if (!prior || !cardsById) throw new Error("Native presentation unavailable");
+    const mappedTasks: ProjectSlice["tasks"] = [], sessions: ProjectSlice["sessions"] = [];
+    let confirmedAt = prior.project.confirmedAt;
+    for (const taskId of changed) {
+      const wire = nativeTask(snapshot, taskId), old = cardsById.get(taskId);
+      if (!wire) { cardsById.delete(taskId); continue; }
+      const asked = boardDecisions(id, wire.executionId), result = wireResults.get(id)?.get(taskId);
+      const mapped = mapProjectSlice(prior.project, [wire], asked, result?.executionId === wire.executionId ? [result] : []);
+      mappedTasks.push(...mapped.tasks);
+      cardsById.set(taskId, mapped.tasks[0]);
+      if (refreshDecisions || old?.executionId !== wire.executionId || !perTaskHistory() || !orderedConversations) {
+        const session = mapped.sessions[0] ?? emptySession(taskId);
+        renderConversation(id, wire, asked, session);
+        if (refreshDecisions) session.decisions = asked.map(mapDecision);
+        sessions.push(session);
+      }
+      const at = Date.parse(wire.lastConfirmedAt ?? "");
+      if (Number.isFinite(at)) confirmedAt = Math.max(confirmedAt ?? -Infinity, at);
+    }
+    const card = { ...prior.project, confirmedAt };
+    if (confirmedAt !== prior.project.confirmedAt) slices.set(id, {...prior, project:card});
+    return { kind:"projection", scope:"project", version:snapshot.highWatermark, generation:snapshot.generation, patchedTaskIds:[...changed],
+      slice:{project:card, tasks:mappedTasks, sessions} };
+  }
+
+  const bootDetails = new Map<string, NativeTaskSnapshot>();
+  function queueInitialDetails(project: ProjectLocator, snapshot: NativeTaskSnapshot) {
+    const id = project.projectId;
+    if (bootDetails.get(id) === snapshot) return;
+    bootDetails.set(id, snapshot);
+    const epoch = nativeEpoch.get(id), owner = commandEpoch;
+    // Board questions must appear even if their conversations are closed. Results
+    // are fetched only for visible executions during initial board presentation.
+    // Closed tasks still contribute their board/question badges through the
+    // saved projection. Decision cards are also needed for board/sidebar
+    // notifications, so queue them for every started task; result payloads
+    // remain heavyweight task-detail work and are limited to visible tasks.
+    const queued = snapshot.items.filter(task => task.executionId !== null);
+    let at = 0;
+    async function readNext() {
+      while (at < queued.length && observers.size && epoch === nativeEpoch.get(id) && owner === commandEpoch && bootDetails.get(id) === snapshot) {
+        const taskId = queued[at++].taskId;
+        const latest = nativeSnapshots.get(id);
+        const task = latest && nativeTask(latest, taskId);
+        if (!task?.executionId || latest?.generation !== snapshot.generation || detailWork.has(taskId)) continue;
+        await queueTaskDetails(project, latest, {taskId, history:false, card:false, decisions:true,
+          result:task.phase === "result" && shownTasks.get(id)?.has(taskId) === true});
+      }
+    }
+    void Promise.all(Array.from({length: Math.min(4, queued.length)}, readNext));
+  }
+
+  function queueResultDetails(project: ProjectLocator, snapshot: NativeTaskSnapshot, task: WireTask, refresh = false) {
+    if (!offered.includes("results.get") || task.phase !== "result" || !task.executionId) return;
+    // Result bodies are task-detail work. Board and notification surfaces use
+    // the saved summary; fetch the body only for a task with visible interest.
+    if (!refresh && !taskHasInterest(project.projectId, task.taskId)) return;
+    if (!refresh && wireResults.get(project.projectId)?.get(task.taskId)?.executionId === task.executionId) return;
+    const pending = detailReads.get(task.taskId);
+    if (pending?.scope.result && pending.snapshot.generation === snapshot.generation
+      && nativeTask(pending.snapshot, task.taskId)?.version === task.version) return;
+    void queueTaskDetails(project, snapshot, {taskId:task.taskId, history:false, card:false, decisions:false, result:true});
+  }
+  const detailReads = new Map<string, { snapshot: NativeTaskSnapshot; project: ProjectLocator; scope: NativeTaskDeltaScope; failures: number }>();
+  const detailWork = new Set<string>();
+  function queueTaskDetails(project: ProjectLocator, snapshot: NativeTaskSnapshot, scope: NativeTaskDeltaScope) {
+    const taskId = scope.taskId;
+    // Decision cards may be needed by board/sidebar notifications, but an
+    // offscreen result body must not trigger a detail request.
+    const pending = detailReads.get(taskId);
+    if (pending?.snapshot.generation === snapshot.generation
+      && nativeTask(pending.snapshot, taskId)?.executionId === nativeTask(snapshot, taskId)?.executionId) {
+      scope = {...scope, decisions:scope.decisions || pending.scope.decisions, result:scope.result || pending.scope.result};
+    }
+    detailReads.set(taskId, {project, snapshot, scope, failures:0});
+    if (detailWork.has(taskId)) return;
+    detailWork.add(taskId);
+    return (async () => {
+      while (observers.size && detailReads.has(taskId)) {
+        const request = detailReads.get(taskId)!;
+        const id = request.project.projectId, wire = nativeTask(request.snapshot, taskId);
+        const epoch = nativeEpoch.get(id), owner = commandEpoch;
+        const latest = () => {
+          const next = nativeSnapshots.get(id);
+          return observers.size && next?.generation === request.snapshot.generation && epoch === nativeEpoch.get(id)
+            && owner === commandEpoch && nativeTask(next, taskId)?.executionId === wire?.executionId ? next : undefined;
+        };
+        try {
+          if (!wire?.executionId || !latest()) continue;
+          const [asked, result] = await Promise.all([
+            request.scope.decisions ? projectDecisions(request.project, [wire], request.snapshot) : undefined,
+            request.scope.result ? projectResults(request.project, [wire]) : undefined,
+          ]);
+          const next = latest();
+          if (!next || detailReads.get(taskId) !== request) continue;
+          const held = historyReads.get(taskId);
+          const confirmed = asked && held?.executionId === wire.executionId && !held.reset && coversHistory(held.coverage, next)
+            ? held.cards?.items ?? asked : asked;
+          const decisionsChanged = confirmed !== undefined && !same(boardDecisions(id, wire.executionId), confirmed);
+          const resultChanged = result?.[0] !== undefined && nativeTask(next, taskId)?.phase === "result"
+            && !same(wireResults.get(id)?.get(taskId), result[0]);
+          if (decisionsChanged) rememberDecisions(id, wire.executionId, confirmed);
+          if (resultChanged && result?.[0]) {
+            let index = wireResults.get(id);
+            if (!index) wireResults.set(id, index = new Map());
+            index.set(taskId, result[0]);
+          }
+          if (decisionsChanged || resultChanged) {
+            publishEnrichment(taskPatch(project, next, new Set([taskId]), decisionsChanged));
+          }
+          if (request.failures) projectState(project, "details", null);
+        } catch (error) {
+          if (!latest() || detailReads.get(taskId) !== request) continue;
+          if (request.failures < 2) {
+            await new Promise(resolve => setTimeout(resolve, 750));
+            if (latest() && detailReads.get(taskId) === request) {
+              detailReads.set(taskId, {...request,failures:request.failures + 1});
+              continue;
+            }
+          } else projectState(project, "details", "Task details could not be read.", error);
+        } finally {
+          if (detailReads.get(taskId) === request) detailReads.delete(taskId);
+        }
+      }
+    })().finally(() => detailWork.delete(taskId));
+  }
+
+  function publishTaskDeltas(project: ProjectLocator, before: NativeTaskSnapshot, next: NativeTaskSnapshot,
+    scopes: ReadonlyMap<string, NativeTaskDeltaScope>, heads: ReadonlyMap<string, NativeHistoryHead>, listener: (update: PortUpdate) => void) {
+    const id = project.projectId, cards = new Set<string>(), conversations: WireTask[] = [];
+    const factsMoved = new Set<string>();
+    for (const [taskId, scope] of scopes) {
+      const prior = nativeTask(before, taskId), task = nativeTask(next, taskId);
+      const known = tasks.get(taskId), executionMoved = prior?.executionId !== task?.executionId;
+      if (executionMoved && prior?.executionId) rememberDecisions(id, prior.executionId, []);
+      if (executionMoved || !task || task.phase !== "result") wireResults.get(id)?.delete(taskId);
+      if (!task) {
+        stopFollow(JSON.stringify([id, taskId]));
+        tasks.delete(taskId);
+        boardTasks.get(id)?.delete(taskId);
+        historyReads.delete(taskId);
+        historyDeltaDue.delete(taskId);
+        closedHistories.delete(taskId);
+        historyBookmarks.delete(taskId);
+        cards.add(taskId);
+        continue;
+      }
+      if (!known || BigInt(task.version) >= BigInt(known.version)) {
+        tasks.set(taskId, {projectId:id, version:task.version, executionId:task.executionId, runtimeState:task.runtimeState});
+      }
+      if (scope.card || executionMoved) {
+        cards.add(taskId);
+        if (shownTasks.get(id)?.has(taskId)) factsMoved.add(taskId);
+      }
+      const held = historyReads.get(taskId);
+      if (scope.historyReset) {
+        stopFollow(JSON.stringify([id, taskId]));
+        if (held) held.reset = true;
+        historyChanged(taskId);
+      }
+      if (scope.history && task.executionId && conversationShown(id, taskId)) {
+        const head = heads.get(taskId);
+        if (held?.executionId === task.executionId && !held.reset && (coversHistory(held.coverage, next)
+          || (!scope.decisions && head?.executionId === held.executionId && held.position === head.position))) {
+          held.version = task.version;
+        } else {
+          historyDeltaDue.set(taskId, {generation:next.generation, highWatermark:next.highWatermark, streaming:!scope.card});
+        }
+        conversations.push(task);
+      }
+      if (scope.decisions || scope.result) queueTaskDetails(project, next, scope);
+    }
+    listener({kind:"delta", update:taskPatch(project, next, cards)});
+    installedBoards.set(id, {generation:next.generation, version:next.highWatermark});
+    for (const task of conversations) if (!followTask(project, task)) scheduleHistories(project, task.taskId);
+    if (factsMoved.size && machineOn) {
+      if (typedTaskDeltas) queueTaskFacts(project, factsMoved);
+      else streamFacts(project);
+    }
+    recheckConfirmations();
   }
 
   /** Only a running task whose wire state is identical can share a projection with the preceding batch.
@@ -2002,7 +2762,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     return delta.batch.changes.every(change => {
       if (change.kind !== "task" || change.operation.type !== "upsert" || seen.has(change.id)) return false;
       seen.add(change.id);
-      const prior = snapshot.items.find(task => task.taskId === change.id);
+      const prior = nativeTask(snapshot, change.id);
       if (prior?.executionState !== "running" || prior.executionId === null) return false;
       const { version: _priorVersion, lastConfirmedAt: _priorTime, ...before } = prior;
       const { version: _nextVersion, lastConfirmedAt: _nextTime, ...after } = change.operation.data.data;
@@ -2020,6 +2780,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     const refresh = () => { invalidated.add(id); listener({ kind:"refresh", projectId:id }); };
     void (async () => {
       try {
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
         // Keep batch boundaries until a snapshot already in flight settles: it can contain a prefix of the queue.
         while (drain.pending.length) {
           await reads.get(id)?.catch(() => {});
@@ -2034,6 +2795,44 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
             const first = batches[i++];
             let next = applyNativeTaskDelta(snapshot, first);
             if (next === snapshot) continue;
+            if ((typedTaskDeltas || first.taskChanges) && slices.has(id) && perTaskHistory() && orderedConversations) {
+              const scopes = new Map<string, NativeTaskDeltaScope>(), heads = new Map<string, NativeHistoryHead>();
+              const mark = (batch: NativeTaskDelta) => {
+                // Optional scope hints can be absent on a queued batch. Its
+                // validated task changes still identify exactly what to reread.
+                const affected = batch.taskChanges ?? batch.batch.changes.filter(change => change.kind === "task").map(change => ({
+                  taskId:change.id, history:true, historyReset:false, card:true, decisions:true,
+                  result:change.operation.type === "upsert" && change.operation.data.data.phase === "result",
+                }));
+                for (const scope of affected) {
+                  const before = scopes.get(scope.taskId);
+                  scopes.set(scope.taskId, before ? {taskId:scope.taskId, history:before.history || scope.history,
+                    historyReset:before.historyReset || scope.historyReset, card:before.card || scope.card,
+                    decisions:before.decisions || scope.decisions, result:before.result || scope.result} : scope);
+                  heads.delete(scope.taskId);
+                }
+                for (const head of batch.historyHeads ?? []) heads.set(head.taskId, head);
+              };
+              mark(first);
+              while (i < batches.length && (typedTaskDeltas || batches[i].taskChanges)) {
+                try {
+                  const merged = applyNativeTaskDelta(next, batches[i]);
+                  if (merged !== next) mark(batches[i]);
+                  next = merged;
+                  i++;
+                } catch { break; }
+              }
+              nativeSnapshots.set(id, next);
+              const confirmed = boardTasks.get(id);
+              if (machineOn && (unconfirmedMembership.has(id)
+                || [...scopes.keys()].some(taskId => nativeTask(next, taskId) && !confirmed?.has(taskId)))) {
+                unconfirmedMembership.add(id);
+                refresh();
+                continue;
+              }
+              publishTaskDeltas(project, snapshot, next, scopes, heads, listener);
+              continue;
+            }
             const changed = new Set<string>();
             const heads = new Map<string, NativeHistoryHead>();
             const mark = (batch: NativeTaskDelta) => {
@@ -2097,8 +2896,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         }
       } catch {
         if (!current()) return;
+        resetFollows(id);
         nativeEpoch.set(id, epoch + 1);
         nativeSnapshots.delete(id);
+        unconfirmedMembership.delete(id);
         refresh();
       } finally {
         if (nativeWork.get(id) === drain) nativeWork.delete(id);
@@ -2113,7 +2914,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       if (command.projectReleaseQualification && (command.releaseQualification || !projectReleaseAvailable())) return null;
       if (command.releaseQualification && !releaseQualificationOn) return null;
       if (command.draftTitle !== undefined && !initialTaskTitle) return null;
-      return { operation: "tasks.create", message: { ...base, projectId: command.projectId, target: command.projectId, operation: "tasks.create", expectedVersion: "0", ownerEpoch: null, payload: { description: command.description, ...(command.draftTitle !== undefined ? { draftTitle: command.draftTitle } : {}), ...(command.projectReleaseQualification ? {projectReleaseQualification:command.projectReleaseQualification} : {}), ...(command.releaseQualification ? {releaseQualification:command.releaseQualification} : {}), ...(command.attachments?.length ? {attachments:wireAttachments(command.attachments)} : {}), ...(command.settings?.model ? { settings: command.settings } : {}), checkout: { kind: command.checkout.kind } } } };
+      const selectedBranch = command.checkout.existingBranch;
+      if (selectedBranch !== undefined && !existingTaskBranch) return null;
+      return { operation: "tasks.create", message: { ...base, projectId: command.projectId, target: command.projectId, operation: "tasks.create", expectedVersion: "0", ownerEpoch: null, payload: { description: command.description, ...(command.draftTitle !== undefined ? { draftTitle: command.draftTitle } : {}), ...(command.projectReleaseQualification ? {projectReleaseQualification:command.projectReleaseQualification} : {}), ...(command.releaseQualification ? {releaseQualification:command.releaseQualification} : {}), ...(command.attachments?.length ? {attachments:wireAttachments(command.attachments)} : {}), ...(command.settings?.model ? { settings: command.settings } : {}), checkout: { kind: command.checkout.kind, ...(selectedBranch !== undefined ? { existingBranch: selectedBranch } : {}) } } } };
     }
     if (command.type === "start_task") {
       const task = tasks.get(command.taskId);
@@ -2203,7 +3006,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     // that same identity, including an explicit null that clears an older result.
     const displayedResult = (taskId: string) => {
       const id = task(taskId), result = sent.get(id)?.overlays[taskId]?.result;
-      return result !== undefined ? result : slices.get(id)?.tasks.find(t => t.id === taskId)?.result ?? undefined;
+      return result !== undefined ? result : presentedCards.get(id)?.get(taskId)?.result ?? undefined;
     };
     const execution = (taskId: string) => { const e = tasks.get(taskId)?.executionId; if (!e) throw new Refusal("not_started", "This task has not started."); return e; };
     const prompt = async (taskId: string, text: string, key = requestId, attachments?: Message["attachments"]) => { historyChanged(taskId); const r = await transport.request("executions.prompt", { projectId: task(taskId), executionId: execution(taskId), text, requestId:key, ...(attachments?.length ? {attachments:wireAttachments(attachments)} : {}) }) as {outcome?:string}; if (r.outcome !== "recorded") throw new Refusal("unknown_outcome", OUTCOME_WORDS.unknown_outcome); return ok(); };
@@ -2220,7 +3023,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     const local = async (patch: unknown) => { await machine("machine.update", undefined, { patch }); return ok(); };
     const dirty = async <T>(run: Promise<T>) => { try { return await run; } finally { configRead = null; } };
     switch (command.type) {
-      case "open_editor": await transport.request("native.open_editor", {projectId:command.projectId, ...(command.checkoutId ? {checkoutId:command.checkoutId} : {}), ...(command.file ? {file:command.file} : {}), ...(command.line ? {line:command.line} : {})}); return ok();
+      case "open_editor": await transport.request("native.open_editor", {projectId:command.projectId, ...(command.checkoutId ? {checkoutId:command.checkoutId} : {}), ...(command.file ? {file:command.file} : {}), ...(command.line ? {line:command.line} : {}), ...(command.column ? {column:command.column} : {})}); return ok();
       case "reveal_file": await transport.request("native.reveal_file", {projectId:command.projectId, checkoutId:command.checkoutId, file:command.file}); return ok();
       case "remove_project": {
         if (!command.confirmed) return {requestId,ok:false,outcome:"invalid_request",message:"Confirm removing the project first."};
@@ -2228,6 +3031,8 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         projects.splice(0,projects.length,...projects.filter(p => p.projectId !== command.projectId));
         forgetRepository(command.projectId);
         slices.delete(command.projectId);
+        presentedCards.delete(command.projectId);
+        nativeGenerations.delete(command.projectId);
         return ok();
       }
       case "stop_task": return control(command.taskId, {action:"pause",expectedVersion:tasks.get(command.taskId)?.version});
@@ -2325,7 +3130,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       case "set_task_settings": {
         const id = task(command.taskId), taskId = command.taskId;
         // No read first: the settings on screen (or the owner's last choice) are the base, so the command never waits for Git.
-        const shown = chosenSettings.get(taskId)?.settings ?? sent.get(id)?.overlays[taskId]?.settings ?? slices.get(id)?.tasks.find(t => t.id === taskId)?.settings;
+        const shown = chosenSettings.get(taskId)?.settings ?? sent.get(id)?.overlays[taskId]?.settings ?? presentedCards.get(id)?.get(taskId)?.settings;
         const settings: TaskSettings = { model: "", effort: "", mode: "guarded", language: "auto", ...shown, ...command.settings };
         const before = sent.get(id)?.overlays[taskId]?.settings, mine: ChosenSettings = { settings };
         const publish = (value: TaskSettings | undefined) => {
@@ -2359,6 +3164,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       }
       case "create_task": {
         if (!command.sprintId) return null;
+        if (command.checkout.existingBranch !== undefined) {
+          throw new Refusal("worktree_branch_sprint_conflict", "This task follows its sprint's checkout.");
+        }
         const sprint = (await machine<Product>("product.read", command.projectId)).sprints.find(s => s.id === command.sprintId);
         if (!sprint || sprint.archivedAt || sprint.planning !== "created") throw new Refusal("sprint_unavailable", "Choose an open sprint with created tasks.");
         const made = await send({...envelope,payload:{...command,checkout:{kind:(sprint.checkout ?? command.checkout).kind}}});
@@ -2502,7 +3310,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       case "git_commit": { const result = await git(command.checkoutId, { action: "commit", message: command.message, amend: command.amend }); if (localDrafts.get(command.checkoutId) === command.message) localDrafts.delete(command.checkoutId); return result; }
       case "git_fetch": await machine("git", command.projectId, { requestId, action: "fetch" }); return ok();
       // One native owner operation, bound to the command identity; never replay an uncertain Git effect.
-      case "git_init": await machine("git", command.projectId, { requestId, action: "git_init", confirmed: command.confirmed }); return ok();
+      case "git_init":
+        await machine("git", command.projectId, { requestId, action: "git_init", confirmed: command.confirmed });
+        void repositoryFacts(command.projectId, true, true);
+        return ok();
       case "git_pull": {
         const reply = await machine<{ state?: string }>("git", projectOfCheckout(command.checkoutId), {
           action: "pull", requestId, checkoutId: command.checkoutId,
@@ -2723,8 +3534,8 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       const files = new Map(payload.answers.map(a => [a.decisionId, a.attachments?.length ? a.attachments : undefined]));
       const at = new Date().toISOString();
       const mark = (d: WireDecision): WireDecision => answered.has(d.decisionId) && d.status === "pending" ? { ...d, status: "answered", answerText: answered.get(d.decisionId), answeredAt: at, ...(files.get(d.decisionId) ? { answerAttachments: files.get(d.decisionId) } : {}) } : d;
-      wireDecisions.set(projectId, (wireDecisions.get(projectId) ?? []).map(mark));
-      for (const [id, held] of decisions) if (answered.has(id)) decisions.set(id, { ...held, wire: mark(held.wire) });
+      const affected = new Set([...answered.keys()].flatMap(id => decisions.get(id)?.wire.executionId ?? []));
+      for (const execution of affected) rememberDecisions(projectId, execution, boardDecisions(projectId, execution).map(mark));
     }
     return result;
   }
@@ -2841,7 +3652,11 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       if (operation === "machine.overview") return (machineOn ? machineOverview().then(f => [f]) : Promise.resolve([])) as Promise<QueryResults[O]>;
       const { projectId } = parameters as QueryParameters["project.snapshot"];
       // A refresh caused by one project's events rereads that project, not every project on the machine.
-      if (operation === "project.snapshot" && !projectId) { readScope = (parameters as QueryParameters["project.snapshot"]).full ? new Set() : invalidated; invalidated = new Set(); }
+      if (operation === "project.snapshot" && !projectId) {
+        boardDemand = true;
+        readScope = (parameters as QueryParameters["project.snapshot"]).full ? new Set() : invalidated;
+        invalidated = new Set();
+      }
       // A read of one project consumes that project's invalidation: a later event-scoped read need not read it again.
       if (operation === "project.snapshot" && projectId) invalidated.delete(projectId);
       const wanted = (p: ProjectLocator) => projectId ? p.projectId === projectId : !readScope.size || readScope.has(p.projectId);
@@ -2849,19 +3664,28 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       if (operation === "project.facts") {
         presentationRead++;
         const facts = machineOn ? projectReads(projects.filter(wanted), "facts", async p => {
-          const { fresh, git } = parameters as QueryParameters["project.facts"];
+          const { fresh, git, taskId, onOpen } = parameters as QueryParameters["project.facts"];
+          const only = typedTaskDeltas && taskId && (git === false || onOpen) && projectId === p.projectId
+            ? new Set([taskId]) : undefined;
+          // A cached checkout also supplies branch and action labels outside the Git screen.
+          const checkCachedOnOpen = onOpen && git === false && repoReads.has(p.projectId);
+          if (checkCachedOnOpen || (git === true && (only || onOpen && combinedBoard()))) void repositoryFacts(p.projectId, fresh);
           // A Git tab's first snapshot does not need a successfully loaded task board.
           const startGit = wantsGit(p.projectId) && !repoReads.has(p.projectId);
           if (startGit) void repositoryFacts(p.projectId);
           // An independent facts request must not expose sprint membership while
           // the first coherent board is still waiting for its task read.
           if (serviceMethods.includes("native.board")) {
-            await presentations.get(p.projectId);
+            if (!only || !boardTasks.has(p.projectId)) await presentations.get(p.projectId);
             if (!boardTasks.has(p.projectId)) throw new BoardPending();
           // Asked for together with the task read: the facts it prepares are these, never a second read of them.
           } else await presentations.get(p.projectId)?.catch(() => {});
+          if (only) return factsRead(p, fresh, false, only);
           const prepared = presentationFacts.get(p.projectId);
           presentationFacts.delete(p.projectId);
+          if (onOpen && !taskId && combinedBoard()) {
+            return prepared ?? sent.get(p.projectId) ?? boardFacts(p);
+          }
           return prepared && !fresh ? Promise.resolve(prepared) : factsRead(p, fresh, git !== false && !startGit);
         }, facts => { rememberFacts(facts); return {kind:"facts",facts}; }) : Promise.resolve([]);
         if (!projectId) readScope = new Set();
@@ -2869,18 +3693,25 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       }
       const epoch = commandEpoch;
       return projectReads(projects.filter(wanted), "snapshot", p => {
+        const sourceEpoch = nativeEpoch.get(p.projectId);
         const work = (async () => {
         const update = await snapshotOf(p);
+        if (sourceEpoch !== nativeEpoch.get(p.projectId)) throw new BoardPending();
         // Do not expose newly visible tasks with product facts read before those tasks were observed.
         if (machineOn) {
           const facts = serviceMethods.includes("native.board") ? await boardFacts(p) : await factsRead(p, false, showsGit(p.projectId));
+          if (sourceEpoch !== nativeEpoch.get(p.projectId)) throw new BoardPending();
           if (epoch === commandEpoch) presentationFacts.set(p.projectId, facts);
         }
         if (serviceMethods.includes("native.board")) {
           if (update.scope === "project") {
             boardTasks.set(p.projectId,new Set(update.slice.tasks.map(t => t.id)));
             const native = nativeSnapshots.get(p.projectId);
-            if (native && native.highWatermark === update.version) installedBoards.set(p.projectId,{generation:native.generation,version:update.version});
+            if (native?.highWatermark === update.version) {
+              installedBoards.set(p.projectId,{generation:native.generation,version:update.version});
+              unconfirmedMembership.delete(p.projectId);
+              if (typedTaskDeltas && perTaskHistory() && orderedConversations && observers.size) queueInitialDetails(p, native);
+            }
           }
           queueEnrichment(p);
         }
@@ -2986,6 +3817,15 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     async cancelDirectorySearch(machineId, session) {
       if (machineId === LOCAL_MACHINE_ID && serviceMethods.includes("directories.cancel")) await transport.request("directories.cancel", { session }).catch(() => undefined);
     },
+    async readCheckoutFileDiff(projectId, checkoutId, path) {
+      const repo = await machine<RepoRead | null>("repo.snapshot", projectId);
+      const checkout = repo?.checkouts.find(c => c.id === checkoutId && !c.unavailable);
+      if (!checkout) throw new Error("Checkout unavailable");
+      return checkout.files.filter(file => file.path === path);
+    },
+    async readEditDiff({ projectId, ...params }) {
+      return machine<import("@cortex/workspace-domain").EditDiffPage>("edit.diff", projectId, params);
+    },
     async readCommandOutput({ projectId, ...params }) {
       return machine<CommandOutput>("command.output", projectId, params);
     },
@@ -3074,7 +3914,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       return wireAttachments(await transport.request("native.clipboard_image", {}) as Message["attachments"]) as Attachment[];
     },
     retryHistory,
+    rememberConversation,
     loadEarlierHistory,
+    loadLaterHistory,
     readsConversation: true,
     declareConversationViews: () => { explicitConversationViews = true; },
     scopesFacts: () => negotiated ? machineOn : null,
@@ -3082,7 +3924,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     interest(projectId, kind, taskId, conversation) {
       if (conversation !== undefined) explicitConversationViews = true;
       const viewKey = JSON.stringify([projectId, taskId]);
-      if (conversation && taskId) followInterest.set(viewKey, (followInterest.get(viewKey) ?? 0) + 1);
+      if (conversation && taskId) {
+        followInterest.set(viewKey, (followInterest.get(viewKey) ?? 0) + 1);
+        closedHistories.delete(taskId);
+      }
       const wasOpen = watched(projectId);
       const key = `${projectId}|${kind}`;
       interests.set(key, (interests.get(key) ?? 0) + 1);
@@ -3090,10 +3935,17 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       if (kind === "git") planRepositoryRetry(projectId);
       if (!wasOpen) void fetchOpenProject(projectId);
       if (taskId) { const shown = shownTasks.get(projectId) ?? new Map<string, number>(); shownTasks.set(projectId, shown.set(taskId, (shown.get(taskId) ?? 0) + 1)); }
+      if (taskId) taskInterestAt.set(taskCacheKey(projectId, taskId), Date.now());
       if (kind === "git") for (const plan of gitShown) plan();
       // A conversation comes on view: it is read now, or continued from the rows already held.
       const opened = taskId ? projects.find(p => p.projectId === projectId) : undefined;
-      if (opened) queueHistories(opened);
+      if (opened) {
+        queueHistories(opened);
+        if (taskId) resumeReplySearch(taskId);
+        const snapshot = nativeSnapshots.get(projectId);
+        const task = snapshot && taskId ? nativeTask(snapshot, taskId) : undefined;
+        if (onDemandResults() && snapshot && task) queueResultDetails(opened, snapshot, task);
+      }
       let released = false;
       return () => {
         if (released) return;
@@ -3111,10 +3963,27 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         if (conversation && taskId) {
           const n = (followInterest.get(viewKey) ?? 1) - 1;
           if (n > 0) followInterest.set(viewKey, n);
-          else { followInterest.delete(viewKey); stopFollow(viewKey); refusedFollows.delete(viewKey); }
+          else {
+            followInterest.delete(viewKey); stopFollow(viewKey); refusedFollows.delete(viewKey);
+            conversationTurns.set(taskId, ++conversationTurn);
+            const cancelEarlier = earlierReads.get(taskId)?.state === "loading";
+            const cancelLater = laterReads.get(taskId)?.state === "loading";
+            if (cancelEarlier) earlierReads.delete(taskId);
+            if (cancelLater) laterReads.delete(taskId);
+            queueMicrotask(() => {
+              closeHistory(projectId, taskId);
+              if ((cancelEarlier || cancelLater) && opened && historyReads.has(taskId) && observers.size) {
+                void publishHistory(opened, taskId);
+              }
+            });
+          }
+        }
+        if (taskId) {
+          taskInterestAt.set(taskCacheKey(projectId, taskId), Date.now());
+          planInactiveCacheSweep();
         }
         if (opened && taskId && !conversationShown(projectId, taskId) && decisionsFollowingHistory.delete(taskId) && observers.size) {
-          queueEnrichment(opened);
+          queueEnrichment(opened, new Set([taskId]));
         }
         if (kind === "git") for (const plan of gitShown) plan();
       };
@@ -3195,11 +4064,11 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       if (!row) throw new Refusal("worker_unavailable", "This worker attempt is no longer available.");
       return {activity:row.activity,activityCursor:row.activityCursor,messages:row.messages};
     },
-    async readReport(taskId, reportId, cursor) {
+    async readReport(taskId, reportId, cursor, limit = 4000) {
       const projectId = projectOfTask(taskId);
       if (!projectId) throw new Refusal("unknown_task", "Unknown task.");
       let reply: unknown;
-      try { reply = await transport.request("reports.read", request(projectId, "reports.read", {target:reportId,limit:4000,...(cursor ? {cursor} : {})})); }
+      try { reply = await transport.request("reports.read", request(projectId, "reports.read", {target:reportId,limit,...(cursor ? {cursor} : {})})); }
       catch (error) {
         // A read is never shown as a raw service refusal.
         const text = error instanceof Error ? error.message : "";
@@ -3208,6 +4077,30 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       const result = decodeResponse("ReportPage", reply).value;
       if (result.reportId !== reportId) throw new Error("Report identity mismatch.");
       return result;
+    },
+    async readBranch(projectId, branch, location) {
+      if (!negotiated || !branchReadAvailable) throw new Error("Branch browsing requires a newer machine service.");
+      const value = await machine<unknown>("repo.snapshot", projectId, { branch, ...location });
+      const result = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+      const head = result?.headSha;
+      const identity = result?.branch === branch && typeof head === "string" && /^[0-9a-f]{40,64}$/.test(head)
+        && (!location.headSha || location.headSha === head);
+      const shape = location.file !== undefined
+        ? result?.path === location.file && (typeof result?.text === "string" || result?.text === null)
+        : result?.directory === (location.directory ?? "") && Array.isArray(result?.entries) && Array.isArray(result?.commits)
+          && result.entries.every((entry: unknown) => {
+            if (!entry || typeof entry !== "object") return false;
+            const item = entry as Record<string, unknown>;
+            return typeof item.name === "string" && item.name.length > 0 && !item.name.includes("/")
+              && item.path === [location.directory, item.name].filter(Boolean).join("/")
+              && typeof item.kind === "string" && ["file", "directory", "symlink", "submodule"].includes(item.kind);
+          }) && result.commits.every((commit: unknown) => {
+            if (!commit || typeof commit !== "object") return false;
+            const item = commit as Record<string, unknown>;
+            return typeof item.sha === "string" && /^[0-9a-f]{4,64}$/.test(item.sha) && typeof item.message === "string";
+          });
+      if (!identity || !shape) throw new Error("The machine returned an invalid branch view. Update the service and retry.");
+      return result as import("@cortex/workspace-domain").BranchRead;
     },
     async readFile(checkoutId, file) {
       if (!machineOn) return { text: null };
@@ -3274,7 +4167,12 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       /** One facts read of a project on screen, with a fresh repository when `git`; sent only when something differs. */
       const readShown = (project: ProjectLocator, git: boolean) => once(project.projectId, () => {
         const generation = presentationRead;
-        return factsOf(project, git, git).then(facts => {
+        const shown = shownTasks.get(project.projectId);
+        const statusOnly = combinedBoard() && !wantsGit(project.projectId);
+        if (git && statusOnly) void repositoryFacts(project.projectId, true);
+        if (statusOnly && !shown?.size && boardTasks.has(project.projectId)) return Promise.resolve();
+        const scope = (!git || statusOnly) && typedTaskDeltas && shown?.size ? new Set([...shown.keys()].slice(0, 32)) : undefined;
+        return factsOf(project, git, git && !statusOnly, false, scope).then(facts => {
           if (!active || generation !== presentationRead || sameFacts(sent.get(project.projectId), facts) || !rememberFacts(facts)) return;
           listener({ kind: "facts", facts });
         });
@@ -3319,7 +4217,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         fetchOpenProjects();
         if (machineOn && gitVisible()) for (const project of projects.filter(p => watched(p.projectId))) {
           const id = project.projectId, old = (at: number | undefined) => at === undefined || Date.now() - at >= FOCUS_STALE_MS;
-          const git = showsGit(id) && old(repoReads.get(id)?.at);
+          const git = (showsGit(id) || repoReads.has(id)) && old(repoReads.get(id)?.at);
           if (git || old(factsReadAt.get(id))) void readShown(project, git);
         }
         planGit();
@@ -3334,20 +4232,47 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       planGit();
       // The startup read usually came first: line up with what it showed.
       if (lastObserved) machineRead(lastObserved); else planMachine();
+      const invalidateStream = () => {
+        resetFollows();
+        for (const id of new Set([...projects.map(project => project.projectId), ...reads.keys(), ...nativeWork.keys()])) {
+          nativeEpoch.set(id, (nativeEpoch.get(id) ?? 0) + 1);
+        }
+        nativeSnapshots.clear();
+        unconfirmedMembership.clear();
+        presentationFacts.clear();
+        factReads.clear();
+        decisionReads.clear();
+        detailReads.clear();
+        bootDetails.clear();
+        invalidated.clear();
+      };
       const stop = transport.subscribe(event => {
         if (event.type === "connection") {
           if (event.state !== "connected") {
-            resetFollows();
+            invalidateStream();
             relocationReset = ++relocationEventRevision;
             relocationEvents.clear();
             for (const projectId of movingHistory) publishProjectMigration(projectId, false);
           }
           listener({ kind: "connection", connection: { state: event.state, reason: event.reason ?? null, at: Date.now() } }); return;
         }
-        if (event.type === "refresh") { resetFollows(); for (const id of nativeWork.keys()) nativeEpoch.set(id, (nativeEpoch.get(id) ?? 0) + 1); nativeSnapshots.clear(); listener({ kind: "refresh" }); return; }
+        if (event.type === "refresh") {
+          invalidateStream();
+          listener({ kind: "refresh", full:true });
+          return;
+        }
         if (event.type === "native_delta") {
           const checked = nativeDelta(event), project = projects.find(p => p.projectId === event.projectId);
-          if (!checked || !project) return;
+          if (!project) return;
+          if (!checked) {
+            resetFollows(project.projectId);
+            nativeEpoch.set(project.projectId, (nativeEpoch.get(project.projectId) ?? 0) + 1);
+            nativeSnapshots.delete(project.projectId);
+            unconfirmedMembership.delete(project.projectId);
+            invalidated.add(project.projectId);
+            listener({kind:"refresh", projectId:project.projectId});
+            return;
+          }
           enqueueDelta(project, checked, listener, () => active);
           return;
         }
@@ -3355,6 +4280,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
           resetFollows(event.projectId);
           nativeEpoch.set(event.projectId, (nativeEpoch.get(event.projectId) ?? 0) + 1);
           nativeSnapshots.delete(event.projectId);
+          unconfirmedMembership.delete(event.projectId);
           invalidated.add(event.projectId);
           listener({ kind: "refresh", projectId: event.projectId }); return;
         }
@@ -3387,6 +4313,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         active = false;
         observers.delete(listener);
         if (!observers.size) {
+          clearTimeout(inactiveCacheTimer); inactiveCacheTimer = undefined;
+          detailReads.clear();
+          bootDetails.clear();
+          scopedFactWork.clear();
           for (const retry of [...projectRetries.values(), ...historyRetries.values(), ...historyTrailing.values()]) clearTimeout(retry);
           for (const retry of repoRetries.values()) clearTimeout(retry.timer);
           repoRetries.clear();

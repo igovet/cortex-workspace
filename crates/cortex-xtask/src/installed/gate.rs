@@ -19,7 +19,10 @@ fn remove_gate_container(
     mut docker: impl FnMut(&[&str], Duration) -> Res<Captured>,
 ) -> Res<Option<String>> {
     require(
-        id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')),
+        id.len() == 64
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')),
         "invalid disposable gate container ID",
     )?;
     let error = match docker(&["docker", "rm", "--force", id], Duration::from_secs(120)) {
@@ -27,11 +30,22 @@ fn remove_gate_container(
         Err(error) => error,
     };
     match docker(
-        &["docker", "inspect", "--type", "container", "--format", "{{.Id}}", id],
+        &[
+            "docker",
+            "inspect",
+            "--type",
+            "container",
+            "--format",
+            "{{.Id}}",
+            id,
+        ],
         Duration::from_secs(30),
     ) {
         Err(observation)
-            if observation == format!("docker failed (exit 1): Error response from daemon: No such container: {id}") =>
+            if observation
+                == format!(
+                    "docker failed (exit 1): Error response from daemon: No such container: {id}"
+                ) =>
         {
             Ok(Some(error))
         }
@@ -217,7 +231,9 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
     let archive = archive
         .canonicalize()
         .map_err(|e| format!("archive: {e}"))?;
-    let prior = prior.map(|p| p.canonicalize()).transpose()
+    let prior = prior
+        .map(|p| p.canonicalize())
+        .transpose()
         .map_err(|e| format!("prior archive: {e}"))?;
     find_root(cli)?;
     let evidence = if evidence.is_absolute() {
@@ -244,7 +260,9 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
         format!("native fake engine peer is required beside the archive (or --native-engine): {e}")
     })?;
     let engine_hash = sha_file(&native_engine)?;
-    let archives: Vec<&Path> = std::iter::once(archive.as_path()).chain(prior.as_deref()).collect();
+    let archives: Vec<&Path> = std::iter::once(archive.as_path())
+        .chain(prior.as_deref())
+        .collect();
     require_archives(channel, &archives)?;
     let mut depends = depends_of(&archive)?;
     if let Some(prior) = prior.as_deref() {
@@ -321,7 +339,10 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
         ("channel", s(&channel.name)),
         ("package", s(&channel.package)),
         ("archive_sha256", s(&archive_hash)),
-        ("prior_sha256", prior_hash.as_deref().map(s).unwrap_or(Value::Null)),
+        (
+            "prior_sha256",
+            prior_hash.as_deref().map(s).unwrap_or(Value::Null),
+        ),
         ("upgrade_requested", b(prior.is_some())),
         ("image", s(image_id)),
         ("harness_sha256", harness),
@@ -337,7 +358,11 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
         } else {
             vec![display]
         };
-        let modes: &[&str] = if prior.is_some() { &["clean", "upgrade"] } else { &["clean"] };
+        let modes: &[&str] = if prior.is_some() {
+            &["clean", "upgrade"]
+        } else {
+            &["clean"]
+        };
         for backend in backends {
             for &mode in modes {
                 let folder = evidence.join(format!("{backend}-{mode}"));
@@ -352,7 +377,9 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
                 };
                 let candidate_mount = mount(&archive, "/archives/candidate.deb", true);
                 let evidence_mount = mount(&folder, "/evidence", false);
-                let prior_mount = prior.as_deref().map(|p| mount(p, "/archives/prior.deb", true));
+                let prior_mount = prior
+                    .as_deref()
+                    .map(|p| mount(p, "/archives/prior.deb", true));
                 let mut argv = vec![
                     "docker",
                     "run",
@@ -375,10 +402,7 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
                     argv.extend(["--mount", prior_mount]);
                 }
                 argv.push(&image);
-                let id = run_ok(&argv)?
-                .stdout
-                .trim()
-                .to_string();
+                let id = run_ok(&argv)?.stdout.trim().to_string();
                 let scenario = (|| -> Res<()> {
                     let cycles = close_cycles.to_string();
                     let code = run_logged(
@@ -429,7 +453,8 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
             }
         }
         require(
-            sha_file(&archive)? == archive_hash && prior.as_deref().map(sha_file).transpose()? == prior_hash,
+            sha_file(&archive)? == archive_hash
+                && prior.as_deref().map(sha_file).transpose()? == prior_hash,
             "archive changed during check",
         )?;
         require(
@@ -447,7 +472,9 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
         )?;
         Ok(())
     })();
-    let complete = outcome.is_ok() && only.is_none() && display == "both"
+    let complete = outcome.is_ok()
+        && only.is_none()
+        && display == "both"
         && scenarios.len() == if prior.is_some() { 4 } else { 2 };
     result.set("scenarios", arr(scenarios));
     result.set("accepted", b(complete && prior.is_some()));
@@ -468,12 +495,21 @@ mod tests {
     fn clean_only_requires_an_explicit_dev_choice_and_no_prior() {
         let dev = Channel::new("dev").unwrap();
         let release = Channel::new("release").unwrap();
-        let parse = |args: &[&str]| Cli::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        let parse = |args: &[&str]| {
+            Cli::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+        };
         assert!(upgrade_archive(&parse(&[]), &dev).is_err());
-        assert_eq!(upgrade_archive(&parse(&["--upgrade", "skip"]), &dev).unwrap(), None);
+        assert_eq!(
+            upgrade_archive(&parse(&["--upgrade", "skip"]), &dev).unwrap(),
+            None
+        );
         assert!(upgrade_archive(&parse(&["--upgrade", "skip"]), &release).is_err());
         assert!(upgrade_archive(&parse(&["--upgrade", "maybe"]), &dev).is_err());
-        assert!(upgrade_archive(&parse(&["--upgrade", "skip", "--prior-archive", "previous.deb"]), &dev).is_err());
+        assert!(upgrade_archive(
+            &parse(&["--upgrade", "skip", "--prior-archive", "previous.deb"]),
+            &dev
+        )
+        .is_err());
         for channel in [dev, release] {
             assert_eq!(
                 upgrade_archive(&parse(&["--prior-archive", "previous.deb"]), &channel).unwrap(),
@@ -485,12 +521,28 @@ mod tests {
     #[test]
     fn removal_error_requires_exact_docker_confirmation_of_absence() {
         let id = "a".repeat(64);
-        let absent = |other: &str| format!(
-            "docker failed (exit 1): Error response from daemon: No such container: {other}"
-        );
+        let absent = |other: &str| {
+            format!(
+                "docker failed (exit 1): Error response from daemon: No such container: {other}"
+            )
+        };
         for (observed, expected) in [
-            (Ok(Captured { code: 0, stdout: id.clone(), stderr: String::new() }), false),
-            (Ok(Captured { code: 0, stdout: String::new(), stderr: String::new() }), false),
+            (
+                Ok(Captured {
+                    code: 0,
+                    stdout: id.clone(),
+                    stderr: String::new(),
+                }),
+                false,
+            ),
+            (
+                Ok(Captured {
+                    code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }),
+                false,
+            ),
             (Err("\"docker\" timed out".into()), false),
             (Err(absent(&"b".repeat(64))), false),
             (Err(absent(&id)), true),
@@ -498,11 +550,21 @@ mod tests {
             let mut calls = [Err("\"docker\" timed out".into()), observed].into_iter();
             let mut asked = Vec::new();
             let result = remove_gate_container(&id, |argv, deadline| {
-                asked.push((argv[1].to_owned(), argv.last().unwrap().to_string(), deadline.as_secs()));
+                asked.push((
+                    argv[1].to_owned(),
+                    argv.last().unwrap().to_string(),
+                    deadline.as_secs(),
+                ));
                 calls.next().unwrap()
             });
             assert_eq!(result.is_ok(), expected, "{result:?}");
-            assert_eq!(asked, [("rm".into(), id.clone(), 120), ("inspect".into(), id.clone(), 30)]);
+            assert_eq!(
+                asked,
+                [
+                    ("rm".into(), id.clone(), 120),
+                    ("inspect".into(), id.clone(), 30)
+                ]
+            );
         }
     }
 

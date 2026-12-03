@@ -28,7 +28,7 @@ export function KnowledgePage(props: { summary: ProjectSummary }) {
     } });
   const button = (text: string, run: () => void) => <button class="btn btn-line btn-sm" aria-disabled={off() ? "true" : undefined} data-why={off()} onClick={() => { if (!off()) run(); }}>{text}</button>;
   return <div class="page"><div class="page-in">
-    <div class="page-h"><div><h1>Knowledge and skills</h1><p>Each of these creates an ordinary task, with the usual review and Ready to merge. You start it.</p></div></div>
+    <div class="page-h"><div><h1>Knowledge and skills</h1><p>Each of these creates an ordinary task, with the usual review. You start it.</p></div></div>
     <div class="surface">
       <Srow t="Harvest project knowledge" d="Reads the project and writes what future tasks should know into its docs.">{button("Collect knowledge…", () => ask("Collect project knowledge", "Scope, optional", "harvest", "Scope, optional. Leave it empty to cover the whole project…", true))}</Srow>
       <Srow t="Refresh knowledge" d="Updates the existing docs from the current source.">{button("Refresh knowledge…", () => ask("Refresh project knowledge", "Scope, optional", "harvest-refresh", "Scope, optional. Leave it empty to cover the whole project…", true))}</Srow>
@@ -46,13 +46,13 @@ export function ProjectSettingsPage(props: { summary: ProjectSummary }) {
     <div class="page-h"><div><h1>Project settings</h1><p>What sets this project apart from its machine.</p></div></div>
     <div class="surface">
       <Srow t="Name" d="A new project starts with its folder's name."><FieldEdit class="ws-name-edit" label="Project name" value={p().name} off={ws.gate("rename_project")} save={name => ws.run({ type: "rename_project", projectId: p().id, name })} /></Srow>
-      <Srow t="Repository" d="Folder on this machine."><span class="mono">{p().repository}</span></Srow>
-      <Srow t="Open branch" d="Currently checked out."><span style={{ "max-width": "24ch", "min-width": "0" }}><Whole class="mono" text={p().openBranch} /></span></Srow>
-      <Srow t="Git default branch" d="Tasks merge here unless you pick another target."><span class="mono">{p().defaultBranch}</span></Srow>
+      <Srow t="Project folder" d="Folder on this machine."><span class="mono">{p().repository}</span></Srow>
+      <Show when={p().hasGit !== false}><Srow t="Open branch" d="Currently checked out."><span style={{ "max-width": "24ch", "min-width": "0" }}><Whole class="mono" text={p().openBranch} /></span></Srow>
+      <Srow t="Git default branch" d="Tasks merge here unless you pick another target."><span class="mono">{p().defaultBranch}</span></Srow></Show>
       <Srow t="Machine" d="Where this project lives."><OverviewShown inline><A class="lnk" to={{ name: "settings", section: "overview", machine: m().id }}>{m().name}</A></OverviewShown></Srow>
-      <Srow t="Worktrees" d="New worktrees for this project go under the machine's folder."><OverviewShown inline><A class="lnk mono" to={{ name: "settings", section: "worktrees", machine: m().id }}>{m().worktreeRoot}</A></OverviewShown></Srow>
+      <Show when={p().hasGit !== false}><Srow t="Worktrees" d="New worktrees for this project go under the machine's folder."><OverviewShown inline><A class="lnk mono" to={{ name: "settings", section: "worktrees", machine: m().id }}>{m().worktreeRoot}</A></OverviewShown></Srow></Show>
     </div>
-    <Show when={ws.can(FEATURES.projectRelease) && ws.store.projectRelease}>{port => <ProjectReleaseSettings port={port()} projectId={p().id} offline={props.summary.offline} />}</Show>
+    <Show when={p().hasGit !== false && ws.can(FEATURES.projectRelease) && ws.store.projectRelease}>{port => <ProjectReleaseSettings port={port()} projectId={p().id} offline={props.summary.offline} />}</Show>
     <SetH title="Orchestration" />
     <div class="surface"><Srow t="Project override" d={own() ? `This project has ${own()}.` : "Follows the machine."}>
       <button class="btn btn-line btn-sm" onClick={() => { ws.settings.setScope(p().id); ws.go({ name: "settings", section: "orchestration", machine: m().id, page: "routing" }); }}><I n="sliders" s={12} />Open overrides</button>

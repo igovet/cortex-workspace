@@ -121,6 +121,7 @@ it("uses the same action ids and disabled reasons in list, board, Home, sidebar,
   const expected = menu();
   expect(expected.map(([id]) => id)).toEqual(expect.arrayContaining(["answer", "stop", "resume", "archive", "pin", "open_editor", "copy_branch", "diagnostics"]));
   expect(expected.find(([id]) => id === "resume")?.[1]).toBe("This task is not paused");
+  expect(expected.find(([id]) => id === "preview")?.[1]).toBe("This screen has no inspector");
   key(document, "k", { ctrlKey: true });
   await settle();
   expect(entries('[role="option"][data-task-action]')).toEqual(expected);
@@ -133,7 +134,44 @@ it("uses the same action ids and disabled reasons in list, board, Home, sidebar,
   ] satisfies [Route, string][]) {
     await mount(route);
     get<HTMLButtonElement>(`${selector} button[aria-label="Actions for Unified controls"]`).click();
-    expect(menu(), selector).toEqual(expected);
+    const reason = route.name === "task" ? "This screen has no inspector" : undefined;
+    expect(menu(), selector).toEqual(expected.map(([id, why]) => [id, id === "preview" ? reason : why]));
+  }
+});
+
+it.each([false, true])("keeps task overflow actions available in the %s compact layout", async compact => {
+  vi.stubGlobal("matchMedia", (query: string) => Object.assign(new EventTarget(), { matches: compact && query.includes("819.98") }));
+  await mount(taskRoute);
+  expect(document.querySelector(".titlebar .hs-open")).toBeNull();
+  if (compact) {
+    expect(get('[aria-label="More actions"]')).toBeTruthy();
+    expect(get("#compact-web-actions [aria-label='Task actions']")).toBeTruthy();
+  }
+  get<HTMLButtonElement>(compact ? "#compact-web-actions [aria-label='Task actions']" : '.titlebar [aria-label="Task actions"]').click();
+  expect(get('#m-task [data-task-action="open_editor"]')).toBeTruthy();
+  expect(get('#m-task [data-task-action="archive"]')).toBeTruthy();
+  expect(get('#m-task [aria-label="Copy task ID"]')).toBeTruthy();
+  expect(get('#m-task [popovertarget="m-machine"]')).toBeTruthy();
+  vi.unstubAllGlobals();
+});
+
+it("opens and closes the task work panel from the command palette", async () => {
+  await mount(taskRoute);
+  const taskPath = location.pathname;
+  const panel = get<HTMLElement>(".work-dock");
+  const toggle = get<HTMLButtonElement>('.titlebar button[aria-label="Work panel"]');
+  for (const [label, open] of [["Show work panel", true], ["Hide work panel", false]] as const) {
+    key(document, "k", { ctrlKey: true }); await settle();
+    const search = get<HTMLInputElement>(".ws-pal-in");
+    search.value = `> ${label}`; search.dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+    const option = get<HTMLElement>('.ws-pal-o[role="option"]');
+    expect(option.textContent).toContain(label);
+    expect(option.getAttribute("aria-disabled")).toBeNull();
+    option.click(); await settle();
+    expect(panel.hidden).toBe(!open);
+    expect(toggle.getAttribute("aria-pressed")).toBe(String(open));
+    expect(location.pathname).toBe(taskPath);
   }
 });
 

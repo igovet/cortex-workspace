@@ -16,6 +16,20 @@ describe("native port", () => {
     expect(updates).toEqual([{type:"connection",state:"connecting"},{type:"connection",state:"connected"}]);
     native.dispose();
   });
+  it("forwards saved-product invalidations from the raw Web subscription", () => {
+    let event!: (e: unknown) => void;
+    const native = createDesktopTransport({invoke:vi.fn(),listen:async f => {event=f;return () => {};}});
+    const updates: unknown[] = [];
+    native.transport.subscribe(e => updates.push(e));
+    event({type:"invalidation",projectId:"p",source:"runtime"});
+    event({type:"public_events",projectId:"p"});
+    event({type:"invalidation",projectId:42});
+    expect(updates).toEqual([
+      {type:"invalidated",projectId:"p"},
+      {type:"invalidated",projectId:"p",source:"runtime"},
+    ]);
+    native.dispose();
+  });
   it("forwards checked native deltas and queries, requesting resync for malformed patches", async () => {
     let event: (e: unknown) => void = () => {};
     const invoke = vi.fn(async () => ({native:true}));
@@ -187,7 +201,7 @@ it("ships no remote capabilities, generic plugin or network escape", () => {
 it("bundles the design faces as files the closed CSP can load", async () => {
   const result: any = await build({root:fileURLToPath(new URL("..", import.meta.url)),build:{write:false},logLevel:"silent"});
   const names = result.output.filter((o: any) => o.type === "asset").map((o: any) => o.fileName as string);
-  for (const face of ["noto-sans-latin-wght","noto-sans-cyrillic-wght","cousine-latin-400","cousine-cyrillic-400"])
+  for (const face of ["inter-latin-wght","inter-cyrillic-wght","charter_regular","noto-serif-cyrillic-wght","jetbrains-mono-latin-wght","jetbrains-mono-cyrillic-wght"])
     expect(names.some((n: string) => n.includes(face) && n.endsWith(".woff2")), face).toBe(true);
   const css = result.output.find((o: any) => String(o.fileName).endsWith(".css")).source as string;
   expect(css).not.toMatch(/url\(["']?data:font|data:application\/font/);

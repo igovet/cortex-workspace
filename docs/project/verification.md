@@ -9,6 +9,19 @@ and run it. Run Rust builds and tests under `umask 022` with `~/.cargo/bin/cargo
 
 ## Verification coverage
 
+### Credential-file review coverage
+
+Changed credential files, including `.env` variants, are never sent to a
+reviewer as complete text. The review packet marks them
+`review_content: "sensitive_properties"`. A reviewer may use
+`project_read` with `metadata_only: true` (optionally naming
+`property_names`); the runtime hashes the exact file and records only property
+names and boolean presence. Values are not returned, retained in receipts, or
+included in diagnostics. A normal or partial `project_read` does not satisfy
+this requirement. If the hash-bound property receipt is absent or stale, the
+file remains a missing review item; if the required properties cannot be
+checked, the final result must disclose that limitation as unverified.
+
 Plan a real check for every changed surface before work starts; the
 [orchestrator reference](../../skills/orchestrator/references/verification-coverage.md)
 sets out portable GUI, installation, runtime and documentation coverage using
@@ -35,6 +48,25 @@ a gap. Discarded candidates remain ineligible.
 
 A worker's failed check is closed only by an exact later passing rerun of the same argv and cwd; that exact rerun may cross between `command_run` and `outside_command` in either direction, preserving both receipts and their operation/profile provenance, while a same-operation profile change still never matches. A supported syntax, regex, or statically proven literal-expectation error in the worker's own bounded, self-contained standalone Python probe may instead be retracted by a later verified passing correction; the failure stays as `retracted` history and is never a pass. A supported standalone-Python probe mistake or a direct Python script's argparse startup error (exit code 2) may instead be superseded by an explicit `command_correction` (`superseded` history, never a pass). A complete whole-tree `git diff --check` whose whitespace diagnostics name only paths reserved by sibling writers of the same plan revision is `not_attributable` and does not fail the submitting check. Runtime verification failures and real project test/lint/build failures are never retracted (see [check history](../features/orchestration/index.md#check-history-and-current-outcome)). The Rust check-history, correction, retraction and evidence-strength cases are in `cargo test -p cortex-core --lib worker_checks` and `cargo test -p cortex-core --test lifecycle_parity resolved_check_history_is_rederived_at_completion`.
 
+The task capsule records Git status at startup in `environment.facts.git.status`.
+For `not_a_repository`, workers use filesystem checks for file claims. If the
+checkout changes during the task, workers check its current repository status
+before choosing a Git-dependent probe. If a worker nevertheless runs `git check-ignore`
+in a non-Git folder and Git returns exit 128 with `not a git repository`, the
+receipt is retained as a technical environment limitation, not as a verified
+check failure and never as a pass. The open check remains in the acceptance
+gate; the worker must not repeat the inapplicable argv. Any applicable
+replacement is a separate check with an explicit reason and its own receipt.
+This is distinct from a normal `git check-ignore` result (exit 1 for a path that
+is not ignored) or a malformed Git command, both of which remain real failures.
+
+Opaque shells and other commands whose external effects cannot be reconciled
+are not given an unconditional retry merely because they returned nonzero. An
+HTTP conflict or another unknown external outcome retains its original failure;
+the worker may submit `assignment_outcome: failed` with a concrete blocker, but
+must not report a passed check. A repeat is allowed only after the receipt and
+authorization establish that the exact command is safe and idempotent.
+
 For runtime verification with the owner's pinned Cargo, Cortex can observe the
 artifact from a literal locked, offline `cargo test` command targeting one
 named package and either its library or one named integration test. Cargo's
@@ -57,6 +89,12 @@ Executable Bash receipts that overwrite a captured failure (`%n`, variable-expan
 remain unverified on `result_submit`, while safe `echo`/`tail` wrappers retain status
 propagation and exact-rerun coverage.
 See [check closure](../features/orchestration/index.md#check-history-and-current-outcome).
+
+The no-paid `native_desktop` test's `verification-command-stop-probe` stops a
+runtime verifier, refuses a rerun after a source edit, and stops a fresh
+execution of the original argv after restoring the source. It checks the
+checkout digest and distinct command references and requires the second stop
+to remain incomplete.
 
 A writing execution worker that submits a failed assignment with an open, verified
 failed check receives one repair opportunity in that attempt. Read-only workers retain the failure and
@@ -746,6 +784,9 @@ for that boundary. Do not copy credentials or use owner projects or stores.
 
 ### Standalone Cortex Workspace desktop
 
+In the installed desktop window, **Ctrl+Shift+F12** opens the local WebKit inspector through GTK, including in the Release package. Check that the inspector displays the current document and that closing it returns to the same Workspace window. Plain F12 in the code editor remains Go to definition.
+
+
 Use the [fast web loop](#fast-workspace-web-loop) for functional checks first.
 As a final step, build and qualify one fresh Dev desktop archive when the change
 affects packaging or package composition, the Tauri/native desktop shell, installation,
@@ -824,6 +865,9 @@ approval reference with the qualification result.
   default over the run's own socket, then clicks the window with XTEST and keeps a
   screenshot. It sends no prompt and makes no paid call. The GitHub CLI login is
   recorded as a fact, not a smoke requirement.
+  Add `--verify-service-restart` to smoke to exercise replacement of the extracted
+  service before those checks. This records the original and replacement process
+  identities and the new verifier receipt without starting a task.
 - `drive` additionally runs a trusted absolute foreground executable (an absolute
   interpreter and script are fine) for an explicitly authorized paid scenario,
   bounded to 40 minutes. It receives HOME, the private XDG values, DISPLAY,
@@ -839,6 +883,19 @@ approval reference with the qualification result.
   the [exact-arguments digest](../features/mcp-marketplace/index.md#verification),
   matching call and answer channel, and durable `COMPLETED` state. The direct-answer observer rejects a missing or different answer actor: the persisted `ANSWER_SUBMITTED` payload actor must match the exact settled coordinator channel. Never answer
   a question or launch a second task to make a failing cell pass.
+  For restart qualification, add `--restart-service-once` to `drive`. The
+  driver must observe the exact live task, execution and durable steering event
+  before atomically publishing `request.json` in the private `CWQ_RESTART_DIR`.
+  The request contains `taskId`, `executionId` and `steeringEventId`. The
+  launcher stops its extracted service and starts the same executable with
+  the same private state and configuration. It verifies the replacement owns
+  the listening socket using Linux peer credentials (Perl Unix socket support)
+  and has produced a fresh nested-verifier receipt, then
+  publishes `restarted.json` in the control directory and retains the same
+  record as `service-restart.json` in the evidence directory. The driver
+  must observe reconnection in the same window and verify the original task
+  continues without pressing Resume. The launcher fails on a missing or
+  repeated request and cleans up both service process groups.
   `--capture-opener` puts an `xdg-open` recorder first on the desktop's
   PATH: it records one SHA-256 per HTTPS argument in `opener.sha256` (compare them
   with an independent GitHub URL readback) and proves handoff, not navigation; an
@@ -1353,8 +1410,9 @@ They cover pairing, the tunnel, refusals, revoke, restart, private-file permissi
 - `cargo test --locked` covers the default member, the headless protocol crate. Focused service checks use `cargo test --locked -p workspace-service`; headless native bridge checks use `cargo test --locked -p cortex-workspace-desktop --no-default-features`. Full native-feature tests require the Docker builder, not host development packages.
 - `scripts/cortex-xtask.sh build-deb --test-workspace` (or the `scripts/build-dev-deb.sh` wrapper with the same option) builds the `.deb` for the dev channel in the Docker builder image and runs the locked Cargo workspace tests there. It requires Docker usable without sudo and creates artifacts under `.workspace-build/`. `--release` requires a GitHub Actions manual workflow on clean `main`; `--ci-dev` requires the same on clean `dev`. Local builds default to dev. Explicit owner-run `./scripts/build-prod-deb.sh --check-install` selects `--local-release`, accepts `local-owner-test` at the Rust and packaging guards, and produces a non-official production-channel archive under `.workspace-build/local-prod/build-*/`. Its version ends in `.local` and cannot pass the GitHub publisher's version check. The install smoke is not release-channel installed desktop acceptance; that handoff remains unqualified.
 - `scripts/cortex-xtask.sh build-deb --check-install` also runs `scripts/cortex-xtask.sh check-install --artifacts <build>/artifacts` in a clean Ubuntu 26.04 container without build tools or a checkout. It installs runtime dependencies through apt, runs the bundled unit ExecStart as a normal user, checks activation and data-preserving removal, and rehearses upgrading the former archive shape. It attempts a user manager and app-driven start; an unavailable manager and denied namespaces are explicitly unverified, never a pass. Synthetic adapter discovery stubs installation/model refresh and is not live engine qualification.
-- The native fake-engine journey and visual audit run in a disposable no-network Docker container through `scripts/cortex-xtask.sh check-rendered --artifacts <build>/artifacts`, after a Docker build. `<build>/artifacts` is the build's artifact directory: it holds `cortex-workspace-dev`, `cortex-workspace-service-dev` and `native-fake-engine` (the build container emits the last beside the archive) and optionally `voice-model/` and `voice-fixture.wav`. The default `--display x11` runs the whole journey on a private Xvfb with Openbox and then a separate native Wayland frame and control stage; `--display wayland` runs the whole journey on headless GNOME Mutter instead (the `--journey-wayland yes` spelling is also accepted). `--only common|lifecycle|controls|wayland|terminal|voice|attachments` runs one stage, which is for iteration and is never a complete series run; `--build-image no` reuses the image and `--image` names another tag. The harness is the `cortex-xtask` binary itself, copied into the container, so the container needs no interpreter; it runs `--cap-drop=ALL` with seccomp and AppArmor unconfined and `--security-opt=systempaths=unconfined` (the worker sandbox mounts `--proc /proc`), mounts the artifacts and the checkout read-only, and has no network.
-- Inside, the harness makes a disposable account (home, config, state and runtime directories under a scratch tree, a private session bus), writes the same engine connection, defaults, routing and catalog files the installed gate writes so the no-paid peer is the only engine, starts the native service with the two-argument form (`<service> <home> <checkout>`) and launches the unmodified desktop binary with a preload compiled in the image, which adds a request file to its web view: computed styles and rectangles are read from the real page and the product carries no inspector. Keyboard and pointer input is XTEST through xdotool on X11 and Mutter's remote-desktop session on Wayland, and controls are found in the accessibility tree of the exact process group the harness spawned. The stages are: the common screens with no project in dark and light, window controls and edges (X11 pointer; Wayland through its own stage), project registration through the add-project dialog and its inertness (only `.cortex-dev/owner.json`), activation, task form and draft, a second project, task start, the coordinator question and a multi-line answer, reopening during the question, the result, requesting changes and the second result, a held worker (streaming survives a window close, queue, edit and steer), worker, command and guidance controls, the project views, a Git refusal that stays readable in its form, the offline and disconnected screens, a terminal on a real PTY (resize, theme, retained across a window close, reaped), attachments and the voice round trip. Every screen is audited in the design font (`Noto Sans Variable` for the interface, `Cousine` for code), against the theme surface and the title-band geometry, for unstyled native controls, strong shadows, dashes standing for data, clipped control text and plain icons. Any regression exits 1.
+- The native fake-engine journey and visual audit run in a disposable no-network Docker container through `scripts/cortex-xtask.sh check-rendered --artifacts <build>/artifacts`, after a Docker build. `<build>/artifacts` is the build's artifact directory: it holds `cortex-workspace-dev`, `cortex-workspace-service-dev` and `native-fake-engine` (the build container emits the last beside the archive) and optionally `voice-model/` and `voice-fixture.wav`. The default `--display x11` runs the whole journey on a private Xvfb with Openbox and then a separate native Wayland frame and control stage; `--display wayland` runs the whole journey on headless GNOME Mutter instead (the `--journey-wayland yes` spelling is also accepted). `--only common|typography|conversation-workers|lifecycle|controls|wayland|terminal|voice|attachments` runs one stage, which is for iteration and is never a complete series run; `--build-image no` reuses the image and `--image` names another tag. The harness is the `cortex-xtask` binary itself, copied into the container, so the container needs no interpreter; it runs `--cap-drop=ALL` with seccomp and AppArmor unconfined and `--security-opt=systempaths=unconfined` (the worker sandbox mounts `--proc /proc`), mounts the artifacts and the checkout read-only, and has no network.
+- Inside, the harness makes a disposable account (home, config, state and runtime directories under a scratch tree, a private session bus), writes the same engine connection, defaults, routing and catalog files the installed gate writes so the no-paid peer is the only engine, starts the native service with the two-argument form (`<service> <home> <checkout>`) and launches the unmodified desktop binary with a preload compiled in the image, which adds a request file to its web view: the harness reads computed styles and rectangles from the real page while the local WebKit inspector stays closed. Keyboard and pointer input is XTEST through xdotool on X11 and Mutter's remote-desktop session on Wayland, and controls are found in the accessibility tree of the exact process group the harness spawned. The stages are: the common screens with no project in dark and light, window controls and edges (X11 pointer; Wayland through its own stage), project registration through the add-project dialog and its inertness (only `.cortex-dev/owner.json`), activation, task form and draft, a second project, task start, the coordinator question and a multi-line answer, reopening during the question, the result, requesting changes and the second result, a held worker (streaming survives a window close, queue, edit and steer), worker, command and guidance controls, the project views, a Git refusal that stays readable in its form, the offline and disconnected screens, a terminal on a real PTY (resize, theme, retained across a window close, reaped), attachments and the voice round trip. Every screen is audited against the Concept E font order for interface, prose and code. Latin and Cyrillic WebKit metrics check the named system faces before fallback. The probe records which specimens resolve to a named system face and which use a bundled face. A separate forced-font probe loads each bundled fallback from the build and measures its supported scripts. Missing or indistinguishable font evidence cannot establish that a specific system face rendered. It checks each screen against the theme surface and the title-band geometry, for unstyled native controls, strong shadows, dashes standing for data, clipped control text and plain icons. Any regression exits 1.
+- The focused `conversation-workers` stage uses the native service and fixture peer to record an edit and two worker deliveries. It physically opens the worker rows in retained delivery order and checks that each link, route and visible panel agree on the assignment. A primary click on the recorded file reveals the exact inline diff. A secondary click opens the file menu and its Code action opens that file.
 - The attachment stage runs on its own `attachments` project and window and drives the New task composer with real OS transfer on either display. File drop: a separate GTK window (`cortex-xtask installed-drag-source`, the installed gate's drag source) offers a fixture file as `text/uri-list`, and the real pointer drags it onto the composer; on Wayland Mutter's own Super+Right and Super+Left tiling places the app and the source side by side, because Wayland has no client positioning. The drop target is calibrated by where the page reports the real pointer landed. Clipboard: an independent owner (`wl-copy --type image/png` on Wayland, `xclip -target image/png` on X11) holds a generated PNG, which is read back byte for byte before the real Ctrl+V; the composer must show an image chip. File picker: a real pointer press on Attach files must open the system file chooser in the owned app's accessibility tree, driven with the real keyboard (Ctrl+L, the path, Return); an enabled Attach files that opens no chooser is a failure. Each surface must leave the typed description unchanged. The draft is then saved, the task page must read every file back as an openable chip, and Start must deliver them: the no-paid peer records each prompt it receives while the project holds `record-prompts`, and the coordinator's prompt must carry the exact PNG as an `image/png` block and each text file's body. The project store must retain each file in `source_blocks` by name, SHA-256 and size, and no runtime event may carry the image's bytes. The peer's recorder writes into the project folder and treats a failed write as fatal, while the reviewer works there read-only, so the harness removes `record-prompts` once the coordinator's prompt is in hand; the task must then reach `COMPLETED`. A page that offers attachments where any of this fails is a failure.
 - A host capability that is absent is `not_applicable` with the page's own words, never a pass: task worktrees ("A separate worktree per task is not available yet. Tasks work in the project folder."), attachments when the host reports them unavailable ("Attachments are not available on this machine."), and the voice round trip when the artifacts carry no `voice-model/` or `voice-fixture.wav`. Each run records how the desktop process, its WebKit web process and the compositor ended: exit code or signal, stderr reduced to marker counts, and any core by name and size. A real death of any of them is a hard failure. Each requested window close logs exactly one `terminated_by_api` (the product ends the web process on close): the harness counts its requested closes, accepts exactly that many `terminated_by_api` records and nothing else, and reports a missing, extra or differently-caused termination as `web_process_terminated`. The only tolerated accessibility condition is a node the page replaced while every process is alive and the page answers; the action is repeated and logged as `accessibility_node_stale`.
 - `scripts/cortex-xtask.sh journey-series --artifacts <build>/artifacts --logs <directory> --runs 5` runs the Wayland journey one run at a time and prints each result on one line; `--display x11` runs the X11 journey. A series run is complete only with exit 0, a valid binary SHA-256, at least one passing screen audit, and exactly one consistent native-evidence/visual-summary/cleanup sequence. Failed or unfinished steps, missing observations, duplicate terminal records, contradictory native evidence and truncated JSON records block completion; `evidence_errors` explains rejected evidence and `not_applicable` lists the steps the host could not offer. Add `--expect-sha256 <digest>` to bind the run to an expected desktop binary. Outcomes are text only; the default and series runs do not capture pixels. It does not replace the owner's review of an installed window. Its workers come from the no-paid native peer's own scenarios (`hold`, `guidance`, `stop-siblings`, `command-restart-1`, `reconcile-question`) through the real service, so it exercises the screens and the owner's controls over real worker processes, not a real engine's delegation.

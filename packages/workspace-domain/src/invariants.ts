@@ -204,7 +204,7 @@ export const checksPassed = (checks: Check[]) => checks.length > 0 && checks.eve
 export function checkAcceptanceBlocker(checks: Check[]): string | null {
   if (!checks.length) return "No checks reported. Run the required checks";
   if (checks.some(c => c.running)) return "Checks are running; wait for the recorded outcome";
-  if (checks.some(c => c.kind !== "manual" && c.outcome !== "passed" && !c.technicalReason?.trim())) return "Run the unpassed checks first. Only a recorded technical blocker permits acceptance";
+  if (checks.some(c => c.blocking !== false && c.kind !== "manual" && c.outcome !== "passed" && !c.technicalReason?.trim())) return "Run the unpassed checks first. Only a recorded technical blocker permits acceptance";
   return null;
 }
 export function dependencyReady(task: Task, mode?: SprintRunMode) {

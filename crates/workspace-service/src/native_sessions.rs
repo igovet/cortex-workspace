@@ -1,10 +1,10 @@
 //! Native session composition. Desktop activation does not select this host yet.
 //! One StoreExecutor owns its project lease; never compose it beside a child scheduler.
+#[path = "native_worker_question.rs"]
+pub(super) mod worker_question;
 #[cfg(test)]
 #[path = "native_worktree_execution_tests.rs"]
 mod worktree_execution_tests;
-#[path = "native_worker_question.rs"]
-pub(super) mod worker_question;
 use cortex_core::{
     channels::{self, Credential, Identity, Principal},
     lifecycle::{
@@ -287,9 +287,23 @@ pub trait ClientPermissions: Send + Sync {
 #[cfg(feature = "test-observations")]
 type ProjectReadObserver = Arc<dyn Fn(&str) + Send + Sync>;
 
-type WorkerStops = Arc<tokio::sync::Mutex<std::collections::HashMap<String, (
-    tokio::sync::watch::Sender<bool>, tokio::sync::watch::Receiver<bool>,
-)>>>;
+type WorkerStops = Arc<
+    tokio::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            (
+                tokio::sync::watch::Sender<bool>,
+                tokio::sync::watch::Receiver<bool>,
+            ),
+        >,
+    >,
+>;
+
+#[cfg(test)]
+pub(super) type ReviewPacketBarrier = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 pub struct NativeHost {
     pub(super) workspace_state: Option<PathBuf>,
@@ -315,6 +329,8 @@ pub struct NativeHost {
     pub(super) guidance_question_wait: tokio::sync::Notify,
     #[cfg(test)]
     pub(super) refill_busy_faults: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    pub(super) review_packet_barrier: std::sync::Mutex<Option<ReviewPacketBarrier>>,
     // Set to None before sharing the host to opt in to resource admission.
     #[cfg(test)]
     pub(super) fixture_engine_startup: Option<tokio::sync::Semaphore>,
@@ -328,20 +344,31 @@ impl NativeHost {
     }
 
     pub(super) async fn execution_checkout(
-        &self, task: &str, owner: &OwnerEpoch,
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
     ) -> CoreResult<cortex_core::workspace::worktrees::ExecutionCheckout> {
         self.execution_checkout_for(task, owner, None).await
     }
 
     async fn execution_checkout_for(
-        &self, task: &str, owner: &OwnerEpoch, assignment: Option<&str>,
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
+        assignment: Option<&str>,
     ) -> CoreResult<cortex_core::workspace::worktrees::ExecutionCheckout> {
         let task = task.to_owned();
         let owner = owner.clone();
         let assignment = assignment.map(str::to_owned);
         receive(self.executor.publication(move |store| {
-            cortex_core::workspace::worktrees::resolve_for_assignment(store, &task, &owner, assignment.as_deref())
-        })?).await
+            cortex_core::workspace::worktrees::resolve_for_assignment(
+                store,
+                &task,
+                &owner,
+                assignment.as_deref(),
+            )
+        })?)
+        .await
     }
 
     /// The trusted owner-client decision transport for native permission cards.
@@ -359,7 +386,9 @@ impl NativeHost {
     /// Desktop composition supplies the machine state location. It stays
     /// independent of the project key and the bound execution checkout.
     pub fn open_workspace(
-        key: ProjectKey, mcp: crate::native_mcp::Registry, state: PathBuf,
+        key: ProjectKey,
+        mcp: crate::native_mcp::Registry,
+        state: PathBuf,
     ) -> CoreResult<Self> {
         let mut host = Self::open_for_recovery(key, mcp)?;
         host.workspace_state = Some(state);
@@ -452,6 +481,8 @@ impl NativeHost {
             guidance_question_wait: Default::default(),
             #[cfg(test)]
             refill_busy_faults: Default::default(),
+            #[cfg(test)]
+            review_packet_barrier: Default::default(),
             #[cfg(test)]
             fixture_engine_startup: Some(tokio::sync::Semaphore::new(2)),
         })
@@ -595,7 +626,8 @@ impl NativeHost {
         route: SessionRoute,
         wait: Option<WorkerLaunch>,
     ) -> CoreResult<SessionDriver> {
-        self.dispatch_managed(task, owner, who, route, wait, None).await
+        self.dispatch_managed(task, owner, who, route, wait, None)
+            .await
     }
 
     pub(super) async fn dispatch_managed(
@@ -619,9 +651,15 @@ impl NativeHost {
         }
         let assignment = match &who {
             SessionRole::Worker { assignment } => Some(assignment.clone()),
-            SessionRole::Coordinator | SessionRole::ActiveSteering | SessionRole::OwnerDecision { .. } | SessionRole::Handoff { .. } => None,
+            SessionRole::Coordinator
+            | SessionRole::ActiveSteering
+            | SessionRole::PeerCoordination { .. }
+            | SessionRole::OwnerDecision { .. }
+            | SessionRole::Handoff { .. } => None,
         };
-        let checkout = self.execution_checkout_for(&task, &owner, assignment.as_deref()).await?;
+        let checkout = self
+            .execution_checkout_for(&task, &owner, assignment.as_deref())
+            .await?;
         let root = checkout.path().to_path_buf();
         let worktree = checkout.worktree.as_ref().map(|tree| tree.id.clone());
         let engine_kind = route.launch.engine;
@@ -635,6 +673,10 @@ impl NativeHost {
         }
         let limit = route.connection_limit;
         let steering = matches!(who, SessionRole::ActiveSteering);
+        let peer = match &who {
+            SessionRole::PeerCoordination { through } => Some(*through),
+            _ => None,
+        };
         let decision = match &who {
             SessionRole::OwnerDecision { obstacle } => Some(obstacle.clone()),
             _ => None,
@@ -643,10 +685,11 @@ impl NativeHost {
             SessionRole::Handoff { node } => Some(node.clone()),
             _ => None,
         };
-        let deciding = decision.is_some() || handoff.is_some();
+        let deciding = decision.is_some() || handoff.is_some() || peer.is_some();
         if let Some(wait) = &wait {
             wait.ticket.as_ref().unwrap().select(
-                &route.connection, managed.as_ref().map(|(attempt, _)| attempt.key()),
+                &route.connection,
+                managed.as_ref().map(|(attempt, _)| attempt.key()),
             );
         }
         let mut queued = false;
@@ -665,15 +708,17 @@ impl NativeHost {
             let route_wake = hold_changed.notified();
             tokio::pin!(route_wake);
             route_wake.as_mut().enable();
-            if let Some(error) = managed.as_ref().and_then(|(_, watches)| watches.interruption())
+            if let Some(error) = managed
+                .as_ref()
+                .and_then(|(_, watches)| watches.interruption())
                 .or_else(|| wait.as_ref().and_then(WorkerLaunch::interruption))
             {
                 break Err(error);
             }
             let admission = managed.as_mut().map_or(Admission::Ready, |(attempt, _)| {
-                let first = wait.as_ref().is_none_or(|w| {
-                    w.ticket.as_ref().unwrap().first_for_route(attempt.key())
-                });
+                let first = wait
+                    .as_ref()
+                    .is_none_or(|w| w.ticket.as_ref().unwrap().first_for_route(attempt.key()));
                 attempt.admit(first)
             });
             let (reason, until) = match admission {
@@ -702,15 +747,23 @@ impl NativeHost {
             };
             let wait_id_for_tx = wait_id.clone();
             let already_waiting = provider_wait.is_some();
-            let eligible = wait.as_ref().is_none_or(|w| {
-                w.ticket.as_ref().unwrap().first_on(&route.connection)
-            });
-            let (task, owner, assignment, connection) =
-                (task.clone(), owner.clone(), assignment.clone(), route.connection.clone());
-            let interrupts = managed.as_ref().map(|(_, w)| w.clone())
+            let eligible = wait
+                .as_ref()
+                .is_none_or(|w| w.ticket.as_ref().unwrap().first_on(&route.connection));
+            let (task, owner, assignment, connection) = (
+                task.clone(),
+                owner.clone(),
+                assignment.clone(),
+                route.connection.clone(),
+            );
+            let interrupts = managed
+                .as_ref()
+                .map(|(_, w)| w.clone())
                 .or_else(|| wait.as_ref().map(|w| w.interrupts.clone()));
             let model = route.model.clone();
-            let gate = managed.as_ref().map(|(attempt, _)| attempt.reservation_gate());
+            let gate = managed
+                .as_ref()
+                .map(|(attempt, _)| attempt.reservation_gate());
             let decision = decision.clone();
             let handoff = handoff.clone();
             let launch_checkout = worktree.clone();
@@ -721,6 +774,7 @@ impl NativeHost {
                 let principal = match &assignment {
                     Some(assignment) => Principal::Worker { assignment },
                     None if steering => Principal::ActiveSteering,
+                    None if peer.is_some() => Principal::PeerCoordination { through: peer.unwrap() },
                     None => match (decision.as_deref(), handoff.as_deref()) {
                         (Some(obstacle), _) => Principal::OwnerDecision { obstacle },
                         (_, Some(node)) => Principal::Handoff { node },
@@ -743,7 +797,7 @@ impl NativeHost {
                     )? {
                             return Err(CoreError::Refused("native_task_interrupted"));
                         }
-                    } else if handoff.is_some() {
+                    } else if handoff.is_some() || peer.is_some() {
                         // A local handoff is issued by the runtime pump while the task keeps
                         // EXECUTING (independent branches stay live); `issue_tx` verifies the
                         // exact open trigger.
@@ -917,18 +971,28 @@ impl NativeHost {
         }
         if let (Some(assignment), true) = (assignment.as_ref(), queued) {
             crate::native_timing::record(
-                &self.executor, &task, Scope::Assignment(assignment.clone()), Category::CapacityWait,
-                crate::native_timing::outcome(&admitted), slot_wait,
-            ).await;
+                &self.executor,
+                &task,
+                Scope::Assignment(assignment.clone()),
+                Category::CapacityWait,
+                crate::native_timing::outcome(&admitted),
+                slot_wait,
+            )
+            .await;
         }
         if let (Err(error), true, Some(assignment)) = (&admitted, queued, assignment.clone()) {
             let (task, outcome) = (task.clone(), error.code().to_owned());
             let closed = async {
                 receive(self.executor.write(move |db| {
                     if capacity_wait_open(db, &task, &assignment)? {
-                        lifecycle::event_tx(db, &task, "NATIVE_WORKER_CAPACITY_WAIT_ENDED", json!({
-                            "assignment_ref":assignment,"outcome":outcome
-                        }))?;
+                        lifecycle::event_tx(
+                            db,
+                            &task,
+                            "NATIVE_WORKER_CAPACITY_WAIT_ENDED",
+                            json!({
+                                "assignment_ref":assignment,"outcome":outcome
+                            }),
+                        )?;
                     }
                     Ok(())
                 })?)
@@ -949,30 +1013,48 @@ impl NativeHost {
             let (task, outcome) = (task.clone(), error.code());
             if let Err(record) = async {
                 receive(self.executor.write(move |db| {
-                    lifecycle::event_tx(db, &task, "NATIVE_PROVIDER_ROUTE_WAIT_ENDED", json!({
-                        "wait_id":id, "outcome":outcome
-                    }))?;
+                    lifecycle::event_tx(
+                        db,
+                        &task,
+                        "NATIVE_PROVIDER_ROUTE_WAIT_ENDED",
+                        json!({
+                            "wait_id":id, "outcome":outcome
+                        }),
+                    )?;
                     Ok(())
-                })?).await
-            }.await {
-                eprintln!("workspace-service: provider wait end was not recorded ({})", record.code());
+                })?)
+                .await
+            }
+            .await
+            {
+                eprintln!(
+                    "workspace-service: provider wait end was not recorded ({})",
+                    record.code()
+                );
             }
         }
         let (credential, reservation, instructions, competency_modules, automatic) = admitted?;
-        if let Some(error) = managed.as_ref().and_then(|(_, watches)| watches.interruption())
+        if let Some(error) = managed
+            .as_ref()
+            .and_then(|(_, watches)| watches.interruption())
             .or_else(|| wait.as_ref().and_then(WorkerLaunch::interruption))
         {
             self.settle_unstarted(credential, reservation).await?;
             return Err(error);
         }
         if let Some(id) = &worktree {
-            let current = self.execution_checkout_for(&task, &owner, assignment.as_deref()).await.and_then(|current| {
-                if current.path() != root || current.worktree.as_ref().map(|w| &w.id) != Some(id) {
-                    Err(CoreError::Refused("worktree_binding_invalid"))
-                } else {
-                    Ok(())
-                }
-            });
+            let current = self
+                .execution_checkout_for(&task, &owner, assignment.as_deref())
+                .await
+                .and_then(|current| {
+                    if current.path() != root
+                        || current.worktree.as_ref().map(|w| &w.id) != Some(id)
+                    {
+                        Err(CoreError::Refused("worktree_binding_invalid"))
+                    } else {
+                        Ok(())
+                    }
+                });
             if let Err(error) = current {
                 self.settle_unstarted(credential, reservation).await?;
                 return Err(error);
@@ -995,7 +1077,14 @@ impl NativeHost {
             protected_roots: {
                 let mut roots = vec![route.launch.credential_directory.clone()];
                 if worktree.is_none() {
-                    roots.push(route.launch.executable.parent().unwrap_or(&route.launch.executable).to_path_buf());
+                    roots.push(
+                        route
+                            .launch
+                            .executable
+                            .parent()
+                            .unwrap_or(&route.launch.executable)
+                            .to_path_buf(),
+                    );
                 }
                 roots
             },
@@ -1060,12 +1149,18 @@ impl NativeHost {
                 return Err(error);
             }
         };
-        if crate::native_skills::project_files(&identity.role, identity.profile.as_deref(), identity.stage.as_deref()) {
+        if crate::native_skills::project_files(
+            &identity.role,
+            identity.profile.as_deref(),
+            identity.stage.as_deref(),
+        ) {
             let checkout = root.clone();
             let channel = credential.channel_id.clone();
-            let catalogue = tokio::task::spawn_blocking(move || crate::native_skills::StartupCatalogue::capture(&checkout, &channel))
-                .await
-                .unwrap_or_else(|_| crate::native_skills::StartupCatalogue::unavailable());
+            let catalogue = tokio::task::spawn_blocking(move || {
+                crate::native_skills::StartupCatalogue::capture(&checkout, &channel)
+            })
+            .await
+            .unwrap_or_else(|_| crate::native_skills::StartupCatalogue::unavailable());
             let _ = policy.project_skills.set(Arc::new(catalogue));
         }
         if let Some(error) = wait.as_ref().and_then(WorkerLaunch::interruption) {
@@ -1080,7 +1175,10 @@ impl NativeHost {
         };
         // Later parts go before a closing output rule, which stays the last text.
         let mut instructions = instructions;
-        crate::native_instructions::append(&mut instructions, &format!("\n\n{}", route.instructions));
+        crate::native_instructions::append(
+            &mut instructions,
+            &format!("\n\n{}", route.instructions),
+        );
         if worktree.is_some() {
             crate::native_instructions::append(&mut instructions, "\n\nThis task uses a linked checkout. Use advertised Cortex project file tools for assigned repository edits. External MCP servers are not attached to this checkout.");
         }
@@ -1089,31 +1187,48 @@ impl NativeHost {
         let mut launch_backoff = Duration::from_secs(1);
         let (session, engine, broker, external) = loop {
             let authorize = || async {
-                if let Some(error) = managed.as_ref().and_then(|(_, watches)| watches.interruption())
+                if let Some(error) = managed
+                    .as_ref()
+                    .and_then(|(_, watches)| watches.interruption())
                     .or_else(|| wait.as_ref().and_then(WorkerLaunch::interruption))
                 {
                     return Err(error);
                 }
-                crate::native_resources::launch_authority(&self.executor, &task, &owner, &credential).await
+                crate::native_resources::launch_authority(
+                    &self.executor,
+                    &task,
+                    &owner,
+                    &credential,
+                )
+                .await
             };
-            let admit_host = || crate::native_resources::admit(
-                &self.executor, &task, assignment.as_deref(), owner.epoch,
-                crate::native_resources::Work::Engine, &authorize,
-            );
+            let admit_host = || {
+                crate::native_resources::admit(
+                    &self.executor,
+                    &task,
+                    assignment.as_deref(),
+                    owner.epoch,
+                    crate::native_resources::Work::Engine,
+                    &authorize,
+                )
+            };
             #[cfg(not(test))]
             let admission = admit_host().await;
             #[cfg(test)]
             let admission = async {
                 if let Some(slot) = &self.fixture_engine_startup {
                     authorize().await?;
-                    let permit = slot.acquire().await
+                    let permit = slot
+                        .acquire()
+                        .await
                         .map_err(|_| CoreError::Refused("fixture_engine_startup_closed"))?;
                     authorize().await?;
                     Ok((None, Some(permit)))
                 } else {
                     Ok((Some(admit_host().await?), None))
                 }
-            }.await;
+            }
+            .await;
             let _startup = match admission {
                 Ok(permit) => permit,
                 Err(error) => {
@@ -1329,7 +1444,8 @@ impl NativeHost {
                 Category::EngineLaunch,
                 crate::native_timing::outcome(&started),
                 launch_started.elapsed(),
-            ).await;
+            )
+            .await;
             let error = match started {
                 Ok(s) => break (s, engine.unwrap(), broker.unwrap(), external),
                 Err(error) => error,
@@ -1345,7 +1461,11 @@ impl NativeHost {
             // external server) is started.
             let never_spawned = engine.is_none()
                 && (phase == "broker"
-                    || (phase == "launch" && matches!(error, Error::Invalid | Error::InvalidField { .. } | Error::Forbidden)));
+                    || (phase == "launch"
+                        && matches!(
+                            error,
+                            Error::Invalid | Error::InvalidField { .. } | Error::Forbidden
+                        )));
             let diagnostics = engine.as_ref().map(Engine::diagnostics);
             let mut observation = if let Some(e) = engine.take() {
                 if e.shutdown().await.is_ok() {
@@ -1376,7 +1496,8 @@ impl NativeHost {
             // One bounded retry: a transport that closed while configuring an unbound
             // session whose process (and relays) confirmably exited. A fresh process,
             // broker and relays start under the same channel; both attempts are recorded.
-            let retry = !deciding && attempt == 1
+            let retry = !deciding
+                && attempt == 1
                 && !bound
                 && matches!(error, Error::Closed | Error::Io)
                 && matches!(phase, "configure" | "access_mode")
@@ -1384,8 +1505,10 @@ impl NativeHost {
             // The catalogue producer recognizes this same ACP authentication-required
             // response during session discovery. Unclassified transport failures keep
             // their generic startup diagnostic; no inference from engine text.
-            let explicit_auth =
-                automatic && !deciding && phase == "session_new" && matches!(error, Error::Rpc(-32000));
+            let explicit_auth = automatic
+                && !deciding
+                && phase == "session_new"
+                && matches!(error, Error::Rpc(-32000));
             let invalid_launch = matches!(phase, "broker" | "launch")
                 && never_spawned
                 && broker_settled
@@ -1401,9 +1524,13 @@ impl NativeHost {
             } else {
                 blocker
             };
-            let provider_limit = (managed.is_some() && observation == ProcessObservation::ConfirmedExited
-                && broker_settled && !bound && phase == "session_new")
-                .then(|| error.provider_limit()).flatten();
+            let provider_limit = (managed.is_some()
+                && observation == ProcessObservation::ConfirmedExited
+                && broker_settled
+                && !bound
+                && phase == "session_new")
+                .then(|| error.provider_limit())
+                .flatten();
             let failure = StartFailure {
                 attempt,
                 phase,
@@ -1426,7 +1553,9 @@ impl NativeHost {
                     }
                     _ => None,
                 },
-                diagnostics: diagnostics.filter(|_| provider_limit.is_none()).map(|d| d.snapshot()),
+                diagnostics: diagnostics
+                    .filter(|_| provider_limit.is_none())
+                    .map(|d| d.snapshot()),
                 withheld: if withheld_recorded {
                     vec![]
                 } else {
@@ -1439,7 +1568,8 @@ impl NativeHost {
             // A launch refused because an engine file or the launcher is missing or unusable is
             // transient (a package upgrade replaces the files while this service still runs):
             // wait with backoff and start again, recording nothing, for up to a minute.
-            if !deciding && phase == "launch"
+            if !deciding
+                && phase == "launch"
                 && transient_launch_refusal(&error)
                 && observation == ProcessObservation::ConfirmedExited
                 && broker_settled
@@ -1458,26 +1588,46 @@ impl NativeHost {
                 attempt.limited(limit, credential.channel_id.clone());
             }
             let recorded = record_start_failure(&self.executor, &credential, failure).await;
-            settle(&self.executor, credential.clone(), reservation, observation, provider_limit).await?;
+            settle(
+                &self.executor,
+                credential.clone(),
+                reservation,
+                observation,
+                provider_limit,
+            )
+            .await?;
             if observation == ProcessObservation::ConfirmedExited {
                 self.capacity_changed.notify_waiters();
             }
             recorded?;
-            if engine_kind == cortex_engine::environment::EngineKind::Claude && phase == "session_new"
-                && matches!(error, Error::Rpc(-32000)) && managed.is_some() && broker_settled
-                && !bound && observation == ProcessObservation::ConfirmedExited
+            if engine_kind == cortex_engine::environment::EngineKind::Claude
+                && phase == "session_new"
+                && matches!(error, Error::Rpc(-32000))
+                && managed.is_some()
+                && broker_settled
+                && !bound
+                && observation == ProcessObservation::ConfirmedExited
             {
                 if let Some(assignment) = assignment.clone() {
                     let task = identity.task.clone();
                     let attempt = identity.attempt.clone();
                     receive(self.executor.write(move |db| {
                         cortex_core::scheduler::retry::record_attempt_ending_tx(
-                            db, &task, &assignment, &attempt, "engine_authentication_required_before_work",
-                            "authorization_loss", &json!({"phase":"session_new","auth_replay_safe":true}),
-                        ).map(|_| ())
-                    })?).await?;
+                            db,
+                            &task,
+                            &assignment,
+                            &attempt,
+                            "engine_authentication_required_before_work",
+                            "authorization_loss",
+                            &json!({"phase":"session_new","auth_replay_safe":true}),
+                        )
+                        .map(|_| ())
+                    })?)
+                    .await?;
                 }
-                return Err(CoreError::Refused("engine_authentication_required_before_work"));
+                return Err(CoreError::Refused(
+                    "engine_authentication_required_before_work",
+                ));
             }
             if explicit_auth && observation == ProcessObservation::ConfirmedExited {
                 let t = identity.task.clone();
@@ -1512,6 +1662,7 @@ impl NativeHost {
             engine_kind,
             policy,
             active_steering: steering,
+            ordinary_coordinator: matches!(who, SessionRole::Coordinator),
             delivered_attachments: std::sync::Mutex::new(std::collections::HashSet::new()),
             refusal_is_degenerate: std::sync::atomic::AtomicBool::new(false),
             dispatched_prompts: std::sync::atomic::AtomicI64::new(0),
@@ -1524,7 +1675,14 @@ impl NativeHost {
         credential: Credential,
         reservation: String,
     ) -> CoreResult<()> {
-        settle(&self.executor, credential, reservation, ProcessObservation::ConfirmedExited, None).await?;
+        settle(
+            &self.executor,
+            credential,
+            reservation,
+            ProcessObservation::ConfirmedExited,
+            None,
+        )
+        .await?;
         self.capacity_changed.notify_waiters();
         Ok(())
     }
@@ -1583,14 +1741,24 @@ impl LaunchTicket {
 
     fn select(&self, connection: &str, route: Option<&crate::native_route_hold::RouteKey>) {
         let mut queue = self.order.queue.lock().unwrap();
-        let (_, selection) = queue.iter_mut().find(|(a, _)| a == &self.assignment).unwrap();
-        *selection = Some(LaunchSelection { connection: connection.into(), route: route.cloned(), held: false });
+        let (_, selection) = queue
+            .iter_mut()
+            .find(|(a, _)| a == &self.assignment)
+            .unwrap();
+        *selection = Some(LaunchSelection {
+            connection: connection.into(),
+            route: route.cloned(),
+            held: false,
+        });
         self.changed.notify_waiters();
     }
 
     fn set_held(&self, held: bool) {
         let mut queue = self.order.queue.lock().unwrap();
-        let (_, selection) = queue.iter_mut().find(|(a, _)| a == &self.assignment).unwrap();
+        let (_, selection) = queue
+            .iter_mut()
+            .find(|(a, _)| a == &self.assignment)
+            .unwrap();
         let selection = selection.as_mut().unwrap();
         if selection.held != held {
             selection.held = held;
@@ -1603,7 +1771,10 @@ impl LaunchTicket {
             if assignment == &self.assignment {
                 return true;
             }
-            if selection.as_ref().is_none_or(|s| s.route.as_ref() == Some(route)) {
+            if selection
+                .as_ref()
+                .is_none_or(|s| s.route.as_ref() == Some(route))
+            {
                 return false;
             }
         }
@@ -1614,7 +1785,10 @@ impl LaunchTicket {
             if assignment == &self.assignment {
                 return true;
             }
-            if route.as_ref().is_none_or(|s| !s.held && s.connection == connection) {
+            if route
+                .as_ref()
+                .is_none_or(|s| !s.held && s.connection == connection)
+            {
                 return false;
             }
         }
@@ -1690,6 +1864,7 @@ impl WorkerLaunch {
 pub enum SessionRole {
     Coordinator,
     ActiveSteering,
+    PeerCoordination { through: i64 },
     OwnerDecision { obstacle: String },
     Handoff { node: String },
     Worker { assignment: String },
@@ -1706,11 +1881,17 @@ pub struct SessionRoute {
     pub instructions: String,
     pub deadline: Duration,
 }
+#[derive(Debug)]
 pub struct Turn {
     pub stop_reason: String,
     pub updates: usize,
     pub compacted: bool,
     pub(crate) steering_confirmed: bool,
+}
+#[derive(Debug)]
+pub struct SettledWaitDelivery {
+    /// There may be durable delivery evidence even when the ACP reply was lost.
+    pub turn: Option<Turn>,
 }
 
 #[derive(Clone, Copy)]
@@ -1761,6 +1942,7 @@ pub struct SessionDriver {
     engine_kind: cortex_engine::environment::EngineKind,
     policy: Arc<CorePolicy>,
     active_steering: bool,
+    ordinary_coordinator: bool,
     /// Retained attachment bodies already delivered to this engine session.
     delivered_attachments: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Whether an ACP `refusal` stop ends a turn as degenerate (set for runtime-driven
@@ -1855,10 +2037,16 @@ impl SessionDriver {
     pub fn session_id(&self) -> &str {
         self.session.id()
     }
-    fn provider_refusal(&self) -> Option<(
-        cortex_engine::ProviderLimit, Arc<std::sync::atomic::AtomicBool>,
+    fn provider_refusal(
+        &self,
+    ) -> Option<(
+        cortex_engine::ProviderLimit,
+        Arc<std::sync::atomic::AtomicBool>,
     )> {
-        self.provider_refusal.lock().unwrap().map(|limit| (limit, self.policy.activity.clone()))
+        self.provider_refusal
+            .lock()
+            .unwrap()
+            .map(|limit| (limit, self.policy.activity.clone()))
     }
 
     /// Drain ACP updates concurrently. Chat/end_turn never become tool authority.
@@ -1870,16 +2058,26 @@ impl SessionDriver {
         self.prompt_inner(text, guidance, None).await
     }
 
-    pub(super) async fn prompt_active_steering(&self, text: &str, input: SteeringPrompt) -> CoreResult<Turn> {
+    pub(super) async fn prompt_active_steering(
+        &self,
+        text: &str,
+        input: SteeringPrompt,
+    ) -> CoreResult<Turn> {
         self.prompt_inner(text, &[], Some(input)).await
     }
 
-    async fn prompt_inner(&self, text: &str, guidance: &[Value], steering: Option<SteeringPrompt>) -> CoreResult<Turn> {
+    async fn prompt_inner(
+        &self,
+        text: &str,
+        guidance: &[Value],
+        steering: Option<SteeringPrompt>,
+    ) -> CoreResult<Turn> {
         if self.active_steering != steering.is_some() {
             return Err(CoreError::Refused("active_steering_prompt_mismatch"));
         }
         let guided = !guidance.is_empty();
-        let identity = self.policy
+        let identity = self
+            .policy
             .prompt_identity(guided)
             .await
             .map_err(|_| CoreError::Refused("channel_authority_refused"))?;
@@ -1888,9 +2086,19 @@ impl SessionDriver {
         let prepared_from = std::time::Instant::now();
         let identity_task = identity.task.clone();
         let coordinator = identity.role == "coordinator";
+        let reply_turn = coordinator
+            .then(|| crate::native_effects::identity().map(|id| id[..24].to_owned()))
+            .transpose()?;
         let c = self.credential.clone();
-        let (delivery, capsule, owner_evidence, live_steering, handoff, language, timing_category, reconciling_coordinator) = receive(self.executor.write(move |db| {
+        let ordinary_coordinator = self.ordinary_coordinator;
+        let (delivery, capsule, owner_evidence, live_steering, handoff,
+            (ordinary_handoff, ordinary_messages), peer_messages, language, timing_category, reconciling_coordinator) = receive(self.executor.write(move |db| {
             let (delivery, capsule) = cortex_core::recovery_context::delivery_tx(db, &c)?;
+            let ordinary_steering = if ordinary_coordinator {
+                lifecycle::steering::hand_ordinary_tx(db, &identity_task, &c.channel_id)?
+            } else {
+                (None, Vec::new())
+            };
             let timing_category = crate::native_timing::turn_category(db, &identity_task, &identity.role, identity.stage.as_deref())?;
             let reconciling_coordinator = coordinator && db.query_row(
                 "SELECT state='RECONCILING' FROM runtime_tasks WHERE task_id=?",
@@ -1902,6 +2110,11 @@ impl SessionDriver {
             let owner_evidence = if identity.stage.as_deref() == Some(lifecycle::obstacles::DECISION_STAGE) {
                 Some(cortex_core::recovery_context::decision_inline(db, &identity_task)?)
             } else { None };
+            let peer_messages = if coordinator {
+                cortex_core::scheduler::policy::handoff_tx(db, &identity, &c.channel_id)?
+            } else {
+                Vec::new()
+            };
             let mut section = String::new();
             let mut handoff = None;
             if let Some(input) = steering {
@@ -1933,11 +2146,31 @@ impl SessionDriver {
                     json!({"plan":proposal,"plan_digest":digest,
                            "locked_nodes":locked,"live_attempts":workers,"owner_messages":messages}));
             }
-            Ok((delivery, capsule, owner_evidence, section, handoff, language, timing_category, reconciling_coordinator))
+            Ok((delivery, capsule, owner_evidence, section, handoff, ordinary_steering,
+                peer_messages, language, timing_category, reconciling_coordinator))
         })?).await?;
         let evidence_text = match &owner_evidence {
-            Some(entries) => format!("Complete prior owner answers (runtime data):\n{}\n\n", serde_json::to_string(entries)?),
+            Some(entries) => format!(
+                "Complete prior owner answers (runtime data):\n{}\n\n",
+                serde_json::to_string(entries)?
+            ),
             None => String::new(),
+        };
+        let ordinary_steering = if ordinary_messages.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{}\n\n",
+                lifecycle::steering::guidance_prompt(&ordinary_messages)
+            )
+        };
+        let peer_steering = if peer_messages.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{}\n\n",
+                cortex_core::scheduler::policy::guidance_prompt(&peer_messages)
+            )
         };
         let display_locale = language.unwrap_or("en");
         // The owner's coordinator chat withholds mismatched prose for one correction;
@@ -1947,14 +2180,22 @@ impl SessionDriver {
         } else {
             display_language::Stream::new(display_locale)
         };
+        let mut question_narration = QuestionNarration::default();
         let brief = match language {
             Some(language) => {
-                let directive = crate::native_instructions::coordinator_language_directive(language);
-                format!("{directive}\n\n{evidence_text}{text}{live_steering}")
+                let directive =
+                    crate::native_instructions::coordinator_language_directive(language);
+                format!("{directive}\n\n{evidence_text}{ordinary_steering}{peer_steering}{text}{live_steering}")
             }
-            None => format!("{evidence_text}{text}{live_steering}"),
+            None => {
+                format!("{evidence_text}{ordinary_steering}{peer_steering}{text}{live_steering}")
+            }
         };
-        let project_context = self.policy.project_skills.get().map_or("", |catalogue| catalogue.prompt.as_str());
+        let project_context = self
+            .policy
+            .project_skills
+            .get()
+            .map_or("", |catalogue| catalogue.prompt.as_str());
         let mut prompt = format!("{project_context}\n\n{capsule}\n\n{brief}");
         if self.engine_kind == EngineKind::OpenCode {
             prompt = format!("{}\n\n{prompt}", self.instructions);
@@ -1966,12 +2207,16 @@ impl SessionDriver {
             .map_err(engine_error_to_core)?;
         let worker = identity.role == "worker";
         if worker {
-            prompt = format!("{}\n\n{prompt}", crate::native_instructions::WORKER_LANGUAGE_DIRECTIVE);
+            prompt = format!(
+                "{}\n\n{prompt}",
+                crate::native_instructions::WORKER_LANGUAGE_DIRECTIVE
+            );
         }
         // This worktree's engine is restricted to read-only mode and all
         // native permission requests and external MCP effects are refused.
         // Changes through its Cortex tools have their own receipts.
-        let writer = worker && self.policy.worktree.is_none()
+        let writer = worker
+            && self.policy.worktree.is_none()
             && !crate::native_engine_policy::read_only(&identity);
         let mut usage = PromptUsage {
             executor: &self.executor,
@@ -2037,6 +2282,9 @@ impl SessionDriver {
             if let Some(entries) = owner_evidence {
                 cortex_core::recovery_context::record_decision_inline_tx(db,&i.task,&c.channel_id,&transmitted,&entries)?;
             }
+            cortex_core::scheduler::policy::confirm_delivery_tx(
+                db, &i, &c.channel_id, &peer_messages,
+            )?;
             // What this prompt gave the engine stays verifiable afterwards (digests only).
             let tools=cortex_engine::schema::catalogue(&i.role,i.profile.as_deref(),i.stage.as_deref()).unwrap_or_default();
             let catalogue=crate::native_project::digest(&serde_json::to_vec(&tools)?);
@@ -2065,221 +2313,291 @@ impl SessionDriver {
         let mut round = blocks;
         let mut completed_turn = None;
         let result = loop {
-        let result = {
-            let call = &usage.call;
-            let session_ref = &usage.session;
-            let pending = self
-                .engine
-                .prompt_content_observed(&self.session, std::mem::take(&mut round), || {
-                    let _ = dispatched_at.set(std::time::Instant::now());
-                    let sequence = self
-                        .dispatched_prompts
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                        + 1;
-                    let id = format!(
-                        "{}{session_ref}:{sequence}",
-                        crate::notifier::progress::NATIVE_USAGE_PREFIX,
-                    );
-                    let _ = call.set((id, sequence));
-                });
-            tokio::pin!(pending);
-            // A worker turn whose authority the runtime has revoked can do nothing more,
-            // yet the engine may keep generating for minutes while the attempt's capacity
-            // stays reserved and recovery waits for it. Once the revocation is observed on
-            // an active prompt, ask the engine to cancel; a prompt that does not reply
-            // within the grace ends here with its outcome unknown, and the caller's
-            // shutdown terminates and settles the session process.
-            let revocation = tokio::time::sleep(REVOCATION_POLL);
-            tokio::pin!(revocation);
-            let mut cancel_sent = false;
-            let mut revoked_since: Option<tokio::time::Instant> = None;
-            // The degenerate-turn watchdog (see `degenerate`) reads every agent message of
-            // this turn as it streams. A trip records which rule fired, cancels the turn
-            // through the same bounded cancel-and-grace path as a revoked worker, and keeps
-            // the rest of the degenerate text out of the conversation.
-            loop {
-                tokio::select! {
-                    // The reader can enqueue EOF immediately after delivering the final
-                    // reply. Settle the ready reply before consuming that close event.
-                    biased;
-                    result=&mut pending=>break result,
-                    _=&mut revocation, if worker || cancel_sent=>{
-                        if cancel_sent {
-                            break Err(Error::Closed);
-                        }
-                        // Cancelling before the prompt is active would poison the session.
-                        // A revoked turn first gets a short chance to end by itself: the
-                        // revocation is often the turn's own accepted request (a replan or
-                        // escalation), and its closing reply should not be cut off.
-                        let next = if self.prompt_active() && self.authority_revoked().await {
-                            let since = *revoked_since.get_or_insert_with(tokio::time::Instant::now);
-                            if since.elapsed() >= REVOKED_FINISH_GRACE {
-                                let _ = self.engine.cancel(&self.session).await;
-                                cancel_sent = true;
-                                REVOKED_CANCEL_GRACE
+            let result = {
+                let call = &usage.call;
+                let session_ref = &usage.session;
+                let pending = self.engine.prompt_content_observed(
+                    &self.session,
+                    std::mem::take(&mut round),
+                    || {
+                        let _ = dispatched_at.set(std::time::Instant::now());
+                        let sequence = self
+                            .dispatched_prompts
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            + 1;
+                        let id = format!(
+                            "{}{session_ref}:{sequence}",
+                            crate::notifier::progress::NATIVE_USAGE_PREFIX,
+                        );
+                        let _ = call.set((id, sequence));
+                    },
+                );
+                tokio::pin!(pending);
+                // A worker turn whose authority the runtime has revoked can do nothing more,
+                // yet the engine may keep generating for minutes while the attempt's capacity
+                // stays reserved and recovery waits for it. Once the revocation is observed on
+                // an active prompt, ask the engine to cancel; a prompt that does not reply
+                // within the grace ends here with its outcome unknown, and the caller's
+                // shutdown terminates and settles the session process.
+                let revocation = tokio::time::sleep(REVOCATION_POLL);
+                tokio::pin!(revocation);
+                let mut cancel_sent = false;
+                let mut revoked_since: Option<tokio::time::Instant> = None;
+                // The degenerate-turn watchdog (see `degenerate`) reads every agent message of
+                // this turn as it streams. A trip records which rule fired, cancels the turn
+                // through the same bounded cancel-and-grace path as a revoked worker, and keeps
+                // the rest of the degenerate text out of the conversation.
+                loop {
+                    tokio::select! {
+                        // The reader can enqueue EOF immediately after delivering the final
+                        // reply. Settle the ready reply before consuming that close event.
+                        biased;
+                        result=&mut pending=>break result,
+                        _=&mut revocation, if worker || cancel_sent=>{
+                            if cancel_sent {
+                                break Err(Error::Closed);
+                            }
+                            // Cancelling before the prompt is active would poison the session.
+                            // A revoked turn first gets a short chance to end by itself: the
+                            // revocation is often the turn's own accepted request (a replan or
+                            // escalation), and its closing reply should not be cut off.
+                            let next = if self.prompt_active() && self.authority_revoked().await {
+                                let since = *revoked_since.get_or_insert_with(tokio::time::Instant::now);
+                                if since.elapsed() >= REVOKED_FINISH_GRACE {
+                                    let _ = self.engine.cancel(&self.session).await;
+                                    cancel_sent = true;
+                                    REVOKED_CANCEL_GRACE
+                                } else {
+                                    REVOCATION_POLL
+                                }
                             } else {
                                 REVOCATION_POLL
-                            }
-                        } else {
-                            REVOCATION_POLL
-                        };
-                        revocation.as_mut().reset(tokio::time::Instant::now() + next);
-                    }
-                    // A turn that repeats refused calls, re-reads an unchanged result, calls
-                    // tools without end or goes silent trips like a degenerate message.
-                    _=self.policy.turn_guard.tripped(), if !tripped=>{
-                        if let Some(trip) = self.policy.turn_guard.take_trip() {
-                            tripped = true;
-                            self.record_degenerate(&trip, worker).await?;
-                            if self.prompt_active() {
-                                let _ = self.engine.cancel(&self.session).await;
-                            }
-                            cancel_sent = true;
-                            revocation.as_mut().reset(tokio::time::Instant::now() + REVOKED_CANCEL_GRACE);
+                            };
+                            revocation.as_mut().reset(tokio::time::Instant::now() + next);
                         }
-                    }
-                    _=silence_tick.tick(), if !tripped=>{
-                        if let Some(trip) = self.policy.turn_guard.check_silence() {
-                            tripped = true;
-                            self.record_degenerate(&trip, worker).await?;
-                            if self.prompt_active() {
-                                let _ = self.engine.cancel(&self.session).await;
+                        // A turn that repeats refused calls, re-reads an unchanged result, calls
+                        // tools without end or goes silent trips like a degenerate message.
+                        _=self.policy.turn_guard.tripped(), if !tripped=>{
+                            if let Some(trip) = self.policy.turn_guard.take_trip() {
+                                tripped = true;
+                                self.record_degenerate(&trip, worker).await?;
+                                if self.prompt_active() {
+                                    let _ = self.engine.cancel(&self.session).await;
+                                }
+                                cancel_sent = true;
+                                revocation.as_mut().reset(tokio::time::Instant::now() + REVOKED_CANCEL_GRACE);
                             }
-                            cancel_sent = true;
-                            revocation.as_mut().reset(tokio::time::Instant::now() + REVOKED_CANCEL_GRACE);
                         }
-                    }
-                    event=self.engine.next_event()=>{
-                        match event {
-                            Some(Event::Update(params))=>{
-                                let Some(params) = normalize_mcp_notice(params, self.engine_kind, display_locale) else { continue; };
-                                updates+=1;
-                                self.policy.turn_guard.touch();
-                                if !tripped && params["sessionId"] == self.session.id() {
-                                    if let Some(trip) = watch.observe(&params["update"]) {
-                                        tripped = true;
-                                        self.record_degenerate(&trip, worker).await?;
-                                        if self.prompt_active() {
-                                            let _ = self.engine.cancel(&self.session).await;
+                        _=silence_tick.tick(), if !tripped=>{
+                            if let Some(trip) = self.policy.turn_guard.check_silence() {
+                                tripped = true;
+                                self.record_degenerate(&trip, worker).await?;
+                                if self.prompt_active() {
+                                    let _ = self.engine.cancel(&self.session).await;
+                                }
+                                cancel_sent = true;
+                                revocation.as_mut().reset(tokio::time::Instant::now() + REVOKED_CANCEL_GRACE);
+                            }
+                        }
+                        event=self.engine.next_event()=>{
+                            match event {
+                                Some(Event::Update(params))=>{
+                                    let Some(params) = normalize_mcp_notice(params, self.engine_kind, display_locale) else { continue; };
+                                    updates+=1;
+                                    self.policy.turn_guard.touch();
+                                    if !tripped && params["sessionId"] == self.session.id() {
+                                        if let Some(trip) = watch.observe(&params["update"]) {
+                                            tripped = true;
+                                            self.record_degenerate(&trip, worker).await?;
+                                            if self.prompt_active() {
+                                                let _ = self.engine.cancel(&self.session).await;
+                                            }
+                                            cancel_sent = true;
+                                            revocation.as_mut().reset(tokio::time::Instant::now() + REVOKED_CANCEL_GRACE);
+                                            continue;
                                         }
-                                        cancel_sent = true;
-                                        revocation.as_mut().reset(tokio::time::Instant::now() + REVOKED_CANCEL_GRACE);
+                                    }
+                                    if tripped && degenerate::agent_text(&params["update"]) {
                                         continue;
                                     }
+                                    let visible = if suppress_reconciling_coordinator_prose(
+                                        reconciling_coordinator, handoff, &params,
+                                    ) {
+                                        Vec::new()
+                                    } else if tripped { vec![params] } else {
+                                        question_narration
+                                            .push(params, self.policy.turn_guard.question_published())
+                                            .into_iter().flat_map(|update| display_language.push(update)).collect()
+                                    };
+                                    for update in visible {
+                                        compacted |= self.record_prompt_update(update, handoff, &mut reply_chunk, reply_turn.as_deref()).await?;
+                                    }
                                 }
-                                if tripped && degenerate::agent_text(&params["update"]) {
-                                    continue;
-                                }
-                                let visible = if suppress_reconciling_coordinator_prose(
-                                    reconciling_coordinator, handoff, &params,
-                                ) {
-                                    Vec::new()
-                                } else if tripped { vec![params] } else { display_language.push(params) };
-                                for update in visible {
-                                    compacted |= self.record_prompt_update(update, handoff, &mut reply_chunk).await?;
-                                }
+                                Some(Event::TransportClosed)|None=>break Err(Error::Closed),
+                                _=>{}
                             }
-                            Some(Event::TransportClosed)|None=>break Err(Error::Closed),
-                            _=>{}
                         }
                     }
                 }
+            };
+            if let Ok(reply) = &result {
+                usage.reason = reply["stopReason"].as_str().map(str::to_owned);
+                usage.tokens = crate::notifier::progress::prompt_reported_tokens(&reply["usage"]);
             }
-        };
-        if let Ok(reply) = &result {
-            usage.reason = reply["stopReason"].as_str().map(str::to_owned);
-            usage.tokens = crate::notifier::progress::prompt_reported_tokens(&reply["usage"]);
-        }
-        // The prompt reply may win select while earlier notifications remain
-        // queued. Persist those too; never count a reply as activity evidence.
-        for event in self.engine.drain_events().await {
-            if let Event::Update(params) = event {
-                let Some(params) = normalize_mcp_notice(params, self.engine_kind, display_locale) else { continue; };
-                updates += 1;
-                if !tripped && params["sessionId"] == self.session.id() {
-                    if let Some(trip) = watch.observe(&params["update"]) {
-                        tripped = true;
-                        self.record_degenerate(&trip, worker).await?;
+            // The prompt reply may win select while earlier notifications remain
+            // queued. Persist those too; never count a reply as activity evidence.
+            for event in self.engine.drain_events().await {
+                if let Event::Update(params) = event {
+                    let Some(params) =
+                        normalize_mcp_notice(params, self.engine_kind, display_locale)
+                    else {
+                        continue;
+                    };
+                    updates += 1;
+                    if !tripped && params["sessionId"] == self.session.id() {
+                        if let Some(trip) = watch.observe(&params["update"]) {
+                            tripped = true;
+                            self.record_degenerate(&trip, worker).await?;
+                            continue;
+                        }
+                    }
+                    if tripped && degenerate::agent_text(&params["update"]) {
                         continue;
                     }
-                }
-                if tripped && degenerate::agent_text(&params["update"]) {
-                    continue;
-                }
-                let visible = if suppress_reconciling_coordinator_prose(
-                    reconciling_coordinator, handoff, &params,
-                ) {
-                    Vec::new()
-                } else if tripped { vec![params] } else { display_language.push(params) };
-                for update in visible {
-                    compacted |= self.record_prompt_update(update, handoff, &mut reply_chunk).await?;
-                }
-            }
-        }
-        if !tripped {
-            for update in display_language.finish() {
-                compacted |= self.record_prompt_update(update, handoff, &mut reply_chunk).await?;
-            }
-        }
-        if let Some((original_result, original_usage, originals)) = completed_turn.take() {
-            let stop = result.as_ref().ok().and_then(|reply| reply["stopReason"].as_str());
-            let replacement = display_language.take_restatement(stop, tripped);
-            usage.failed = replacement.is_none();
-            usage = original_usage; // Drop accounts for the separate correction call.
-            for update in replacement.unwrap_or(originals) {
-                compacted |= self.record_prompt_update(update, handoff, &mut reply_chunk).await?;
-            }
-            tripped = false;
-            break original_result;
-        }
-        if tripped {
-            break result;
-        }
-        let mut originals = Vec::new();
-        let ended = result.as_ref().is_ok_and(|reply| reply["stopReason"] == "end_turn");
-        if let (Some(language), true) = (language, ended) {
-            if let Some((text, held)) = display_language.begin_correction() {
-                if self.request_language_correction(language, text.len()).await? {
-                    // The first prompt is settled; the correction prompt gets its own usage record.
-                    let (task, attempt, session) =
-                        (usage.task.clone(), usage.attempt.clone(), usage.session.clone());
-                    usage.failed = false;
-                    let correction_usage = PromptUsage {
-                        executor: &self.executor,
-                        runtime: tokio::runtime::Handle::current(),
-                        session,
-                        task,
-                        attempt,
-                        call: std::sync::OnceLock::new(),
-                        reason: None,
-                        tokens: None,
-                        failed: true,
+                    let visible = if suppress_reconciling_coordinator_prose(
+                        reconciling_coordinator,
+                        handoff,
+                        &params,
+                    ) {
+                        Vec::new()
+                    } else if tripped {
+                        vec![params]
+                    } else {
+                        question_narration
+                            .push(params, self.policy.turn_guard.question_published())
+                            .into_iter()
+                            .flat_map(|update| display_language.push(update))
+                            .collect()
                     };
-                    let correction = crate::native_instructions::chat_language_correction(language, &text);
-                    round = vec![json!({"type":"text","text":correction})];
-                    completed_turn = Some((result, std::mem::replace(&mut usage, correction_usage), held));
-                    watch = degenerate::Watch::default();
-                    self.policy.turn_guard.begin_turn();
-                    continue;
+                    for update in visible {
+                        compacted |= self
+                            .record_prompt_update(
+                                update,
+                                handoff,
+                                &mut reply_chunk,
+                                reply_turn.as_deref(),
+                            )
+                            .await?;
+                    }
                 }
-                originals = held;
             }
-        }
-        // No correction is possible (the turn did not end normally or its channel is
-        // no longer live): show the withheld prose unchanged.
-        originals.extend(display_language.release());
-        for update in originals {
-            compacted |= self.record_prompt_update(update, handoff, &mut reply_chunk).await?;
-        }
-        break result;
+            if !tripped {
+                let mut visible: Vec<_> = question_narration
+                    .finish()
+                    .into_iter()
+                    .flat_map(|update| display_language.push(update))
+                    .collect();
+                visible.extend(display_language.finish());
+                for update in visible {
+                    compacted |= self
+                        .record_prompt_update(
+                            update,
+                            handoff,
+                            &mut reply_chunk,
+                            reply_turn.as_deref(),
+                        )
+                        .await?;
+                }
+            }
+            if let Some((original_result, original_usage, originals)) = completed_turn.take() {
+                let stop = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|reply| reply["stopReason"].as_str());
+                let replacement = display_language.take_restatement(stop, tripped);
+                usage.failed = replacement.is_none();
+                usage = original_usage; // Drop accounts for the separate correction call.
+                for update in replacement.unwrap_or(originals) {
+                    compacted |= self
+                        .record_prompt_update(
+                            update,
+                            handoff,
+                            &mut reply_chunk,
+                            reply_turn.as_deref(),
+                        )
+                        .await?;
+                }
+                tripped = false;
+                break original_result;
+            }
+            if tripped {
+                break result;
+            }
+            let mut originals = Vec::new();
+            let ended = result
+                .as_ref()
+                .is_ok_and(|reply| reply["stopReason"] == "end_turn");
+            if let (Some(language), true) = (language, ended) {
+                if let Some((text, held)) = display_language.begin_correction() {
+                    if self
+                        .request_language_correction(language, text.len())
+                        .await?
+                    {
+                        // The first prompt is settled; the correction prompt gets its own usage record.
+                        let (task, attempt, session) = (
+                            usage.task.clone(),
+                            usage.attempt.clone(),
+                            usage.session.clone(),
+                        );
+                        usage.failed = false;
+                        let correction_usage = PromptUsage {
+                            executor: &self.executor,
+                            runtime: tokio::runtime::Handle::current(),
+                            session,
+                            task,
+                            attempt,
+                            call: std::sync::OnceLock::new(),
+                            reason: None,
+                            tokens: None,
+                            failed: true,
+                        };
+                        let correction =
+                            crate::native_instructions::chat_language_correction(language, &text);
+                        round = vec![json!({"type":"text","text":correction})];
+                        completed_turn = Some((
+                            result,
+                            std::mem::replace(&mut usage, correction_usage),
+                            held,
+                        ));
+                        watch = degenerate::Watch::default();
+                        self.policy.turn_guard.begin_turn();
+                        continue;
+                    }
+                    originals = held;
+                }
+            }
+            // No correction is possible (the turn did not end normally or its channel is
+            // no longer live): show the withheld prose unchanged.
+            originals.extend(display_language.release());
+            for update in originals {
+                compacted |= self
+                    .record_prompt_update(update, handoff, &mut reply_chunk, reply_turn.as_deref())
+                    .await?;
+            }
+            break result;
         };
         if let (Some(category), Some(started)) = (timing_category, dispatched_at.get()) {
             let elapsed = started.elapsed();
             if worker && usage.call.get().is_some_and(|(_, sequence)| *sequence == 1) {
                 crate::native_timing::record(
-                    &self.executor, &usage.task, Scope::Channel(self.credential.channel_id.clone()),
-                    Category::HandoffPreparation, Outcome::Returned, started.duration_since(prepared_from),
-                ).await;
+                    &self.executor,
+                    &usage.task,
+                    Scope::Channel(self.credential.channel_id.clone()),
+                    Category::HandoffPreparation,
+                    Outcome::Returned,
+                    started.duration_since(prepared_from),
+                )
+                .await;
             }
             crate::native_timing::record(
                 &self.executor,
@@ -2288,7 +2606,8 @@ impl SessionDriver {
                 category,
                 crate::native_timing::outcome(&result),
                 elapsed,
-            ).await;
+            )
+            .await;
         }
         // A degenerate turn is never settled as an ordinary reply, whether the engine
         // answered the cancel or the grace ran out; the caller retries it once in a
@@ -2297,10 +2616,26 @@ impl SessionDriver {
         // content was degenerate. Without a reply its effects remain unsettled.
         self.settle_writer_turn(window.as_ref(), result.is_ok())
             .await?;
+        if let Some(turn) = reply_turn.as_ref().filter(|_| tripped || result.is_err()) {
+            // The observation loop ended, so this channel can deliver no more
+            // fragments for this prompt. This display boundary certifies no
+            // outcome for the failed or interrupted turn.
+            let turn = turn.clone();
+            let task = usage.task.clone();
+            receive(
+                self.executor
+                    .write(move |db| crate::native_activity::close_reply_tx(db, &task, &turn))?,
+            )
+            .await?;
+        }
         if tripped {
             return Err(CoreError::Refused("native_turn_degenerate"));
         }
-        if let Some(limit) = result.as_ref().err().and_then(Error::provider_limit_before_work) {
+        if let Some(limit) = result
+            .as_ref()
+            .err()
+            .and_then(Error::provider_limit_before_work)
+        {
             use std::sync::atomic::Ordering::SeqCst;
             // Replaying a prompt after output or effects could repeat an action.
             // Only the first direct refusal, without native/gateway activity or
@@ -2321,8 +2656,10 @@ impl SessionDriver {
             Ok(result) => result,
             Err(Error::PromptAuthenticationRequired { before_work }) => {
                 use std::sync::atomic::Ordering::SeqCst;
-                let untouched = before_work && self.dispatched_prompts.load(SeqCst) == 1
-                    && !self.policy.activity.load(SeqCst) && self.external.is_empty();
+                let untouched = before_work
+                    && self.dispatched_prompts.load(SeqCst) == 1
+                    && !self.policy.activity.load(SeqCst)
+                    && self.external.is_empty();
                 return Err(CoreError::Refused(if untouched {
                     "engine_authentication_required_before_work"
                 } else {
@@ -2341,7 +2678,9 @@ impl SessionDriver {
         let recorded = reason.clone();
         let usage_id = usage.call.get().map(|(id, _)| id.clone());
         let refusal_is_degenerate = reason == "refusal"
-            && self.refusal_is_degenerate.load(std::sync::atomic::Ordering::SeqCst);
+            && self
+                .refusal_is_degenerate
+                .load(std::sync::atomic::Ordering::SeqCst);
         usage.failed = refusal_is_degenerate;
         // Queue the insert before settlement can invalidate display snapshots.
         // Drop still records interrupted calls, but cannot enqueue this call again.
@@ -2361,7 +2700,16 @@ impl SessionDriver {
                 settled["handoff"] = json!(handoff);
                 settled["reply_chunk"] = json!(reply_chunk);
             }
+            if let Some(handoff) = ordinary_handoff {
+                settled["ordinary_handoff"] = json!(handoff);
+            }
             let reply = lifecycle::event_tx(db, &task, "NATIVE_TURN_SETTLED", settled)?;
+            if let Some(turn) = reply_turn {
+                crate::native_activity::close_reply_tx(db, &task, &turn)?;
+            }
+            if ordinary_handoff.is_some() && recorded == "end_turn" {
+                lifecycle::steering::confirm_ordinary_tx(db, &task, reply)?;
+            }
             let answered = !matches!(recorded.as_str(), "cancelled" | "refusal");
             // A receipt can be queued behind unrelated writes past the prompt's
             // deadline. Recheck the deadline and authority inside the writer lane.
@@ -2402,7 +2750,12 @@ impl SessionDriver {
         let c = self.credential.clone();
         let t = turn.clone();
         let checkout = self.policy.worktree_receipt();
-        if checkout.is_some() { self.policy.identity(true).await.map_err(engine_error_to_core)?; }
+        if checkout.is_some() {
+            self.policy
+                .identity(true)
+                .await
+                .map_err(engine_error_to_core)?;
+        }
         let started_checkout = checkout.clone();
         let since = receive(self.executor.write(move |db| {
             let task: String = db.query_row(
@@ -2410,16 +2763,13 @@ impl SessionDriver {
                 [&c.channel_id],
                 |r| r.get(0),
             )?;
-            lifecycle::event_tx(
-                db,
-                &task,
-                "NATIVE_WRITER_TURN_STARTED",
-                {
-                    let mut event = json!({"channel_id":c.channel_id,"turn":t});
-                    if let Some(binding) = started_checkout { event["checkout"] = binding; }
-                    event
-                },
-            )
+            lifecycle::event_tx(db, &task, "NATIVE_WRITER_TURN_STARTED", {
+                let mut event = json!({"channel_id":c.channel_id,"turn":t});
+                if let Some(binding) = started_checkout {
+                    event["checkout"] = binding;
+                }
+                event
+            })
         })?)
         .await?;
         let before = crate::native_change_set::snapshot(self.policy.root.clone()).await;
@@ -2439,7 +2789,11 @@ impl SessionDriver {
         };
         let valid_checkout = window.checkout.is_none()
             || self.policy.identity(true).await.is_ok()
-            || (ended && matches!(self.policy.completed_prompt(self.session.id()).await, Ok(true)));
+            || (ended
+                && matches!(
+                    self.policy.completed_prompt(self.session.id()).await,
+                    Ok(true)
+                ));
         let record = if valid_checkout {
             let after = crate::native_change_set::snapshot(self.policy.root.clone()).await;
             let mut observed = crate::native_change_set::record(&window.before, &after);
@@ -2484,19 +2838,34 @@ impl SessionDriver {
         })?)
         .await
     }
-    async fn record_prompt_update(&self, params: Value, handoff: Option<i64>, reply_chunk: &mut Option<i64>) -> CoreResult<bool> {
+    async fn record_prompt_update(
+        &self,
+        params: Value,
+        handoff: Option<i64>,
+        reply_chunk: &mut Option<i64>,
+        reply_turn: Option<&str>,
+    ) -> CoreResult<bool> {
         if let Some(handoff) = handoff.filter(|_| reply_chunk.is_none()) {
             let update = &params["update"];
-            if update["sessionUpdate"] == "agent_message_chunk" && update["content"]["type"] == "text"
-                && update["content"]["text"].as_str().is_some_and(|text| !text.trim().is_empty())
+            if update["sessionUpdate"] == "agent_message_chunk"
+                && update["content"]["type"] == "text"
+                && update["content"]["text"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty())
             {
                 *reply_chunk = crate::native_activity::record_steering_reply(
-                    &self.executor, &self.credential, self.session.id(), handoff, &params,
-                ).await?;
+                    &self.executor,
+                    &self.credential,
+                    self.session.id(),
+                    handoff,
+                    &params,
+                    reply_turn,
+                )
+                .await?;
                 return Ok(false);
             }
         }
-        self.record_update(params).await
+        self.record_update(params, reply_turn).await
     }
 
     /// Fence the exact expired channel before spending time on process cleanup.
@@ -2519,7 +2888,7 @@ impl SessionDriver {
         }).await
     }
 
-    async fn record_update(&self, params: Value) -> CoreResult<bool> {
+    async fn record_update(&self, params: Value, reply_turn: Option<&str>) -> CoreResult<bool> {
         if params["sessionId"] != self.session.id() {
             return Err(CoreError::Refused("native_activity_session_mismatch"));
         }
@@ -2576,13 +2945,26 @@ impl SessionDriver {
             }
             return Ok(fresh);
         }
-        crate::native_activity::record(&self.executor, &self.credential, self.session.id(), self.engine_kind, params)
-            .await?;
+        crate::native_activity::record_in_turn(
+            &self.executor,
+            &self.credential,
+            self.session.id(),
+            self.engine_kind,
+            params,
+            reply_turn,
+        )
+        .await?;
         Ok(false)
     }
-    pub(crate) async fn needs_compaction_continuation(&self) -> CoreResult<bool> {
+    pub(crate) async fn compaction_continuation(
+        &self,
+        turn: &Turn,
+    ) -> CoreResult<Option<&'static str>> {
+        if !turn.compacted {
+            return Ok(None);
+        }
         let c = self.credential.clone();
-        receive(self.executor.write(move |db| {
+        let needs_continuation = receive(self.executor.write(move |db| {
             let Ok(i) = channels::authenticate(db, &c.channel_id, c.secret(), true) else {
                 return Ok(false);
             };
@@ -2594,8 +2976,12 @@ impl SessionDriver {
                     .is_none()
             })
         })?)
-        .await
+        .await?;
+        Ok(needs_continuation.then_some(
+            "Continue from the rebuilt recovery capsule after observed compaction. Do not replay effects.",
+        ))
     }
+
     /// Resolves when this session's engine process has exited.
     pub(crate) async fn process_exited(&self) {
         self.engine.exited().await
@@ -2672,14 +3058,19 @@ impl SessionDriver {
                 }
                 Err(error) => return Err(error),
             };
-            if !wait || !pending.is_empty() { return Ok(pending); }
+            if !wait || !pending.is_empty() {
+                return Ok(pending);
+            }
             #[cfg(test)]
             self.policy.guidance_read_idle.notify_one();
             wake.await;
         }
     }
 
-    pub(crate) async fn forward_coordinator_guidance(&self, mut pending: Vec<Value>) -> CoreResult<()> {
+    pub(crate) async fn forward_coordinator_guidance(
+        &self,
+        mut pending: Vec<Value>,
+    ) -> CoreResult<()> {
         while !pending.is_empty() {
             let input: Vec<&str> = pending.iter().filter_map(|g| g["text"].as_str()).collect();
             let prompt = format!(
@@ -2690,7 +3081,9 @@ impl SessionDriver {
                 // Publication or owner cancellation can fence the target just before
                 // the replacement prompt. Never inject into a different attempt.
                 Err(e) if e.code() == "channel_authority_refused" => return Ok(()),
-                other => { other?; }
+                other => {
+                    other?;
+                }
             }
             pending = self.coordinator_guidance(false).await?;
         }
@@ -2751,16 +3144,25 @@ impl SessionDriver {
     /// Record the turn's single chat-language correction request when this coordinator
     /// channel is still live (not revoked, stopped or superseded). Only sizes are kept,
     /// never the withheld text.
-    async fn request_language_correction(&self, language: &'static str, withheld: usize) -> CoreResult<bool> {
+    async fn request_language_correction(
+        &self,
+        language: &'static str,
+        withheld: usize,
+    ) -> CoreResult<bool> {
         let c = self.credential.clone();
         receive(self.executor.write(move |db| {
             let Ok(identity) = channels::authenticate(db, &c.channel_id, c.secret(), true) else {
                 return Ok(false);
             };
-            lifecycle::event_tx(db, &identity.task, "NATIVE_CHAT_LANGUAGE_CORRECTION",
-                json!({"channel_id":c.channel_id,"language":language,"withheld_bytes":withheld}))?;
+            lifecycle::event_tx(
+                db,
+                &identity.task,
+                "NATIVE_CHAT_LANGUAGE_CORRECTION",
+                json!({"channel_id":c.channel_id,"language":language,"withheld_bytes":withheld}),
+            )?;
             Ok(true)
-        })?).await
+        })?)
+        .await
     }
     async fn authority_revoked(&self) -> bool {
         let channel = self.credential.channel_id.clone();
@@ -2791,6 +3193,7 @@ impl SessionDriver {
     pub(crate) async fn command_continuation(
         &self,
         after: i64,
+        include_regular: bool,
     ) -> CoreResult<Option<(i64, String)>> {
         let channel = self.credential.channel_id.clone();
         let pending = session_state_read(&self.executor, true, move |db| {
@@ -2800,13 +3203,15 @@ impl SessionDriver {
                  JOIN runtime_nodes n ON n.task_id=c.task_id AND n.assignment_ref=c.assignment_id
                  JOIN runtime_events e ON e.task_id=c.task_id
                  WHERE c.channel_id=? AND c.revoked_at IS NULL AND n.status='running' AND n.result_json IS NULL
-                   AND e.id>? AND e.type IN ('NATIVE_COMMAND_PENDING_REPLY','WORKER_RESULT_REFUSED')
+                   AND e.id>? AND (e.type='NATIVE_OUTSIDE_REPLY_DEFERRED'
+                     OR (? AND e.type IN ('NATIVE_COMMAND_PENDING_REPLY','WORKER_RESULT_REFUSED')))
                    AND json_extract(e.payload_json,'$.channel_id')=c.channel_id
                    AND json_extract(e.payload_json,'$.attempt')=c.attempt_id ORDER BY e.id")?;
-            let mut rows = events.query((&channel, after))?;
+            let mut rows = events.query((&channel, after, include_regular))?;
             let mut cursor = after;
             let mut task = None;
             let mut refs = std::collections::BTreeSet::new();
+            let mut deferred = std::collections::BTreeSet::new();
             let mut refusal_code: Option<(String, Vec<String>)> = None;
             while let Some(row) = rows.next()? {
                 cursor = row.get(0)?;
@@ -2815,6 +3220,8 @@ impl SessionDriver {
                 let detail: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
                 if kind == "NATIVE_COMMAND_PENDING_REPLY" {
                     refs.insert(detail["ref"].as_str().ok_or(CoreError::Refused("invalid_command_handle"))?.to_owned());
+                } else if kind == "NATIVE_OUTSIDE_REPLY_DEFERRED" {
+                    deferred.insert((waits_ref(&detail, "attempt")?.to_owned(), waits_ref(&detail, "request_key")?.to_owned()));
                 } else if detail["code"] == "command_not_settled" {
                     refs.extend(serde_json::from_value::<Vec<String>>(detail["command_refs"].clone())?);
                 } else {
@@ -2844,11 +3251,11 @@ impl SessionDriver {
                 [&channel], |r| r.get(0),
             )?;
             let latest: i64 = db.query_row("SELECT coalesce(max(id),0) FROM runtime_events", [], |r| r.get(0))?;
-            Ok((cursor, refs, task, refusal_code, open, latest))
+            Ok((cursor, refs, deferred, task, refusal_code, open, latest))
         }).await?;
-        let (id, refs, task, refusal_code, open, latest) = pending;
+        let (id, mut refs, deferred, task, refusal_code, open, latest) = pending;
         let Some(task) = task else {
-            return Ok(open.then(|| (latest, String::from(
+            return Ok((open && include_regular).then(|| (latest, String::from(
                 "Your turn ended, but this assignment has no recorded result yet. Finish it in this session: complete every part you can within your role and permissions, then submit the complete result. Report a part as not done only for a genuine dead end, with its blocker as the result_submit schema describes."
             ))));
         };
@@ -2877,8 +3284,32 @@ impl SessionDriver {
             }
             message
         });
+        let mut messages = Vec::new();
+        let outside_channel = self.credential.channel_id.clone();
+        for (attempt, key) in deferred {
+            let (task, channel) = (task.clone(), outside_channel.clone());
+            let read = move |db: &rusqlite::Connection| {
+                crate::native_access::deferred_outside_receipt(db, &task, &channel, &attempt, &key)
+            };
+            loop {
+                match session_state_read(&self.executor, true, read.clone()).await {
+                    Ok(Some(receipt)) => {
+                        if let Some(reference) = receipt["tool_call_ref"].as_str() {
+                            refs.remove(reference);
+                        }
+                        messages.push(format!("A host command you requested has settled. Use this original receipt: {receipt}"));
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(CoreError::Refused("outside_reply_binding_lost")) => break,
+                    Err(error) => return Err(error),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
         if refs.is_empty() {
-            return Ok(correction.map(|message| (id, message)));
+            messages.extend(correction);
+            return Ok((!messages.is_empty()).then(|| (id, messages.join("\n"))));
         }
         let channel = self.credential.channel_id.clone();
         let receipts = receive(self.executor.read(move |db| {
@@ -2905,9 +3336,9 @@ impl SessionDriver {
             "Commands launched during your turn have now settled. Their final receipts: {}. Inspect their output with command_status and submit the result with the observed outcomes.",
             json!(receipts)
         );
-        if let Some(correction) = correction {
+        for addition in messages.into_iter().chain(correction) {
             message.push('\n');
-            message.push_str(&correction);
+            message.push_str(&addition);
         }
         Ok(Some((id, message)))
     }
@@ -2960,7 +3391,9 @@ impl SessionDriver {
                 _ => SessionWait::None,
             }, command))
         })?).await?;
-        let Some(pending) = pending else { return Ok(state) };
+        let Some(pending) = pending else {
+            return Ok(state);
+        };
         if pending["kind"] == "external_job" {
             return self.observe_external_job(&pending).await;
         }
@@ -2969,32 +3402,57 @@ impl SessionDriver {
             waits_ref(&pending, "assignment_ref")?.to_owned(),
             waits_ref(&pending, "tool_call_ref")?.to_owned(),
         );
-        let monitor = self.policy.commands.lock().await.get(&reference)
-            .filter(|command| command.task == task).map(|command| command.done.clone());
+        let monitor = self
+            .policy
+            .commands
+            .lock()
+            .await
+            .get(&reference)
+            .filter(|command| command.task == task)
+            .map(|command| command.done.clone());
         if let Some(done) = monitor.filter(|done| !*done.borrow()) {
             return Ok(SessionWait::Command(done));
         }
-        // Removal/closure of the owned monitor follows its settlement attempt.
-        // Check the durable receipt again before treating missing evidence as unknown.
-        receive(self.executor.write(move |db| {
-            let Some(mut wait) = waits::current_tx(db, &task, &assignment)? else { return Ok(SessionWait::None) };
-            if wait["kind"] != "command" || wait["tool_call_ref"] != reference { return Ok(SessionWait::None); }
-            waits::refresh_command_tx(db, &mut wait, true)?;
-            Ok(match wait["status"].as_str() {
-                Some("ready") => SessionWait::Ready,
-                Some("open") => SessionWait::Open(None),
-                _ => SessionWait::None,
+        // A monitor can end before importing the supervisor's durable status.
+        // Try the bound status before making the continuation outcome unknown.
+        let channel = waits_ref(&pending, "channel_id")?.to_owned();
+        receive(self.executor.publication(move |store| {
+            let _ =
+                crate::native_command_handles::import_finished(store, &task, &channel, &reference);
+            store.write(|db| {
+                let Some(mut wait) = waits::current_tx(db, &task, &assignment)? else {
+                    return Ok(SessionWait::None);
+                };
+                if wait["kind"] != "command"
+                    || wait["tool_call_ref"] != reference
+                    || wait["channel_id"] != channel
+                {
+                    return Ok(SessionWait::None);
+                }
+                waits::refresh_command_tx(db, &mut wait, true)?;
+                Ok(match wait["status"].as_str() {
+                    Some("ready") => SessionWait::Ready,
+                    Some("open") => SessionWait::Open(None),
+                    _ => SessionWait::None,
+                })
             })
-        })?).await
+        })?)
+        .await
     }
     async fn observe_external_job(&self, wait: &Value) -> CoreResult<SessionWait> {
         use crate::external_job_artifact::{self, Observation};
         fn clock_ms() -> i64 {
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default().as_millis().try_into().unwrap_or(i64::MAX)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .try_into()
+                .unwrap_or(i64::MAX)
         }
         fn timestamp(wait: &Value, name: &str) -> CoreResult<i64> {
-            wait[name].as_i64().ok_or(CoreError::Refused("invalid_worker_wait"))
+            wait[name]
+                .as_i64()
+                .ok_or(CoreError::Refused("invalid_worker_wait"))
         }
         if wait["continuation_required"] == true {
             return Ok(SessionWait::None);
@@ -3003,13 +3461,20 @@ impl SessionDriver {
         let deadline = timestamp(wait, "deadline_ms")?;
         let next = timestamp(wait, "next_probe_ms")?.min(deadline);
         if now < next {
-            return Ok(SessionWait::ExternalJob(Duration::from_millis((next - now) as u64)));
+            return Ok(SessionWait::ExternalJob(Duration::from_millis(
+                (next - now) as u64,
+            )));
         }
-        let identity = self.policy.identity(true).await.map_err(|error| match error {
-            Error::Refused(code) => CoreError::Refused(code),
-            _ => CoreError::Refused("external_job_authority_unavailable"),
-        })?;
-        if wait["task_id"] != identity.task || wait["attempt_id"] != identity.attempt
+        let identity = self
+            .policy
+            .identity(true)
+            .await
+            .map_err(|error| match error {
+                Error::Refused(code) => CoreError::Refused(code),
+                _ => CoreError::Refused("external_job_authority_unavailable"),
+            })?;
+        if wait["task_id"] != identity.task
+            || wait["attempt_id"] != identity.attempt
             || wait["assignment_ref"].as_str() != identity.assignment.as_deref()
         {
             return Ok(SessionWait::None);
@@ -3019,13 +3484,19 @@ impl SessionDriver {
         let (state, reason) = if now >= deadline {
             ("deadline", Some("external_job_deadline"))
         } else {
-            let path = wait["job"]["path"].as_str().ok_or(CoreError::Refused("invalid_worker_wait"))?.to_owned();
+            let path = wait["job"]["path"]
+                .as_str()
+                .ok_or(CoreError::Refused("invalid_worker_wait"))?
+                .to_owned();
             let run = waits_ref(&wait["job"], "run_id")?.to_owned();
             let probe_root = root.clone();
             let observation = tokio::time::timeout(
                 Duration::from_millis((deadline - now).min(3_000) as u64),
-                tokio::task::spawn_blocking(move || external_job_artifact::observe(&probe_root, &path, &run)),
-            ).await;
+                tokio::task::spawn_blocking(move || {
+                    external_job_artifact::observe(&probe_root, &path, &run)
+                }),
+            )
+            .await;
             match observation {
                 Ok(Ok(Observation::Pending(reason))) => ("pending", Some(reason)),
                 Ok(Ok(Observation::Running)) => ("running", None),
@@ -3037,23 +3508,41 @@ impl SessionDriver {
         };
         let event_id = timestamp(wait, "event_id")?;
         let wait_id = waits_ref(wait, "wait_id")?.to_owned();
-        let assignment = identity.assignment.clone().ok_or(CoreError::Refused("worker_required"))?;
+        let assignment = identity
+            .assignment
+            .clone()
+            .ok_or(CoreError::Refused("worker_required"))?;
         let c = self.credential.clone();
         let observed = receive(self.executor.write(move |db| {
             let current = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
             if current != identity || crate::native_project::identity_root(db, &current)? != root {
                 return Err(CoreError::Refused("channel_identity_changed"));
             }
-            waits::observe_external_job_tx(db, &current.task, &assignment, &wait_id, event_id, state, reason)
-        })?).await?;
-        let Some(observed) = observed else { return Ok(SessionWait::ExternalJob(Duration::from_millis(200))); };
+            waits::observe_external_job_tx(
+                db,
+                &current.task,
+                &assignment,
+                &wait_id,
+                event_id,
+                state,
+                reason,
+            )
+        })?)
+        .await?;
+        let Some(observed) = observed else {
+            return Ok(SessionWait::ExternalJob(Duration::from_millis(200)));
+        };
         if observed["status"] == "ready" {
             return Ok(SessionWait::Ready);
         }
         let next = timestamp(&observed, "next_probe_ms")?.min(deadline);
-        Ok(SessionWait::ExternalJob(Duration::from_millis(next.saturating_sub(clock_ms()).max(0) as u64)))
+        Ok(SessionWait::ExternalJob(Duration::from_millis(
+            next.saturating_sub(clock_ms()).max(0) as u64,
+        )))
     }
-    pub async fn continue_answer(&self) -> CoreResult<bool> {
+    /// Deliver the ready wait and settle its exact receipt before the runtime
+    /// applies ordinary post-turn handling to any observed ACP reply.
+    pub async fn deliver_wait(&self) -> CoreResult<Option<SettledWaitDelivery>> {
         let c = self.credential.clone();
         let session = self.session.id().to_owned();
         let coordinator = self.credential.clone();
@@ -3068,8 +3557,8 @@ impl SessionDriver {
         })?)
         .await?;
         if let Some(text) = next {
-            self.prompt(&text).await?;
-            return Ok(true);
+            let turn = self.prompt(&text).await?;
+            return Ok(Some(SettledWaitDelivery { turn: Some(turn) }));
         }
         let claimed = receive(self.executor.write(move |db| {
             let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
@@ -3085,7 +3574,7 @@ impl SessionDriver {
         })?)
         .await?;
         let Some((delivery, before)) = claimed else {
-            return Ok(false);
+            return Ok(None);
         };
         let text = delivery["answer"]
             .as_str()
@@ -3093,9 +3582,16 @@ impl SessionDriver {
             .unwrap_or_else(|| delivery["answer"].to_string());
         let result = self.prompt(&text).await;
         let c = self.credential.clone();
-        let delivered = result
-            .as_ref()
-            .is_ok_and(|turn| turn.stop_reason == "end_turn");
+        // A limit reply on this exact prompt can settle delivery when the adapter
+        // also reported completed compaction during that turn.
+        let delivered = result.as_ref().is_ok_and(|turn| {
+            turn.stop_reason == "end_turn"
+                || turn.compacted
+                    && matches!(
+                        turn.stop_reason.as_str(),
+                        "max_tokens" | "max_turn_requests"
+                    )
+        });
         let settled = receive(self.executor.write(move |db| {
             let task: String = db.query_row(
                 "SELECT task_id FROM trusted_channels WHERE channel_id=?",
@@ -3156,7 +3652,7 @@ impl SessionDriver {
         if !settled {
             return Err(CoreError::Refused("native_answer_delivery_unconfirmed"));
         }
-        Ok(true)
+        Ok(Some(SettledWaitDelivery { turn: result.ok() }))
     }
     pub async fn shutdown(self) -> CoreResult<()> {
         self.shutdown_managed(None).await
@@ -3216,9 +3712,13 @@ impl SessionDriver {
                 // There may have been a command preparing as the fence committed.
                 // Its own authority check prevents late starts; check its receipt too.
                 stop_channel_commands(&policy.commands, &channel).await;
-                matches!(session_state_read(&executor, true, move |db| {
-                    domain::coordinator_stop_commands_settled(db, &task, &channel)
-                }).await, Ok(true))
+                matches!(
+                    session_state_read(&executor, true, move |db| {
+                        domain::coordinator_stop_commands_settled(db, &task, &channel)
+                    })
+                    .await,
+                    Ok(true)
+                )
             }
             Ok(None) => true,
             Err(_) => false,
@@ -3227,14 +3727,22 @@ impl SessionDriver {
             observation = ProcessObservation::Unknown;
         }
         let provider_limit = refusal.and_then(|(limit, activity)| {
-            (observation == ProcessObservation::ConfirmedExited && broker_result.is_ok()
+            (observation == ProcessObservation::ConfirmedExited
+                && broker_result.is_ok()
                 && !activity.load(std::sync::atomic::Ordering::SeqCst))
-                .then_some(limit)
+            .then_some(limit)
         });
         if let (Some(attempt), Some(limit)) = (attempt, provider_limit) {
             attempt.limited(limit, credential.channel_id.clone());
         }
-        settle(&executor, credential, reservation, observation, provider_limit).await?;
+        settle(
+            &executor,
+            credential,
+            reservation,
+            observation,
+            provider_limit,
+        )
+        .await?;
         if observation == ProcessObservation::ConfirmedExited {
             capacity_changed.notify_waiters();
         }
@@ -3245,6 +3753,65 @@ impl SessionDriver {
             return Err(CoreError::Refused("native_shutdown_unconfirmed"));
         }
         Ok(())
+    }
+}
+
+/// Only buffer a possible standalone acknowledgement after a tool published
+/// an owner question on this turn. As soon as any substantive text arrives,
+/// release the entire original message in its original chunks.
+#[derive(Default)]
+struct QuestionNarration {
+    identity: Option<(Value, Value)>,
+    held: Vec<Value>,
+    text: String,
+    passthrough: bool,
+}
+
+impl QuestionNarration {
+    fn push(&mut self, params: Value, published: bool) -> Vec<Value> {
+        let update = &params["update"];
+        let is_text =
+            update["sessionUpdate"] == "agent_message_chunk" && update["content"]["type"] == "text";
+        if !is_text {
+            // Interleaving does not prove that the engine ended the message.
+            // Preserve a candidate before publishing any other visible event.
+            self.passthrough |= !self.held.is_empty();
+            let mut visible = std::mem::take(&mut self.held);
+            visible.push(params);
+            return visible;
+        }
+        let identity = (params["sessionId"].clone(), update["messageId"].clone());
+        let mut visible = Vec::new();
+        if self.identity.as_ref() != Some(&identity) {
+            visible = self.finish();
+            self.identity = Some(identity);
+        }
+        if !published || self.passthrough {
+            self.passthrough = true;
+            visible.push(params);
+            return visible;
+        }
+        let text = update["content"]["text"].as_str().unwrap_or_default();
+        if self.held.len() < 128 && self.text.len() + text.len() <= 256 {
+            self.text.push_str(text);
+            if cortex_core::question_narration::possible_acknowledgement(&self.text) {
+                self.held.push(params);
+                return visible;
+            }
+        }
+        self.passthrough = true;
+        visible.append(&mut self.held);
+        visible.push(params);
+        visible
+    }
+
+    fn finish(&mut self) -> Vec<Value> {
+        let next = std::mem::take(self);
+        if cortex_core::question_narration::is_acknowledgement(&next.text) {
+            Vec::new()
+        } else {
+            next.held
+        }
     }
 }
 
@@ -3267,15 +3834,83 @@ fn suppress_reconciling_coordinator_prose(
 mod reconciling_delivery_tests {
     use super::*;
 
+    #[test]
+    fn published_question_filters_only_the_entire_acknowledgement_on_this_turn() {
+        use crate::native_turn_guard::{Outcome, TurnGuard, TurnLimits};
+        let guard = TurnGuard::new(TurnLimits::default(), false);
+        let call = guard.enter("user_question_request").unwrap();
+        call.finish(
+            "user_question_request",
+            1,
+            Outcome::Refused("invalid_question"),
+        );
+        assert!(!guard.question_published());
+        let receipt = json!({"structuredContent":{"state":"WAITING_USER","question_id":"q"}});
+        call.finish("user_question_request", 2, Outcome::Result(&receipt));
+        assert!(guard.question_published());
+
+        let chunk = |part| {
+            json!({"sessionId":"s","update":{
+                "sessionUpdate":"agent_message_chunk","messageId":"m",
+                "content":{"type":"text","text":part}
+            }})
+        };
+        let first = chunk("Я задал вам вопрос о том, ");
+        let second = chunk("как продолжать задачу.");
+        let progress = chunk("\n\nПроверки на тестовом сервере уже завершились.");
+        let mut filter = QuestionNarration::default();
+        assert!(filter
+            .push(first.clone(), guard.question_published())
+            .is_empty());
+        assert!(filter
+            .push(second.clone(), guard.question_published())
+            .is_empty());
+        assert!(filter.finish().is_empty());
+
+        assert!(filter.push(first.clone(), true).is_empty());
+        assert!(filter.push(second.clone(), true).is_empty());
+        assert_eq!(
+            filter.push(progress.clone(), true),
+            vec![first.clone(), second.clone(), progress],
+        );
+        assert!(filter.finish().is_empty());
+
+        // The continuation after the owner's answer starts a new turn.
+        guard.begin_turn();
+        call.finish("user_question_request", 2, Outcome::Result(&receipt));
+        assert!(!guard.question_published());
+        assert_eq!(
+            filter.push(first.clone(), guard.question_published()),
+            vec![first]
+        );
+        assert_eq!(
+            filter.push(second.clone(), guard.question_published()),
+            vec![second]
+        );
+        assert!(filter.finish().is_empty());
+    }
+
     fn message() -> Value {
         json!({"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"draft"}}})
     }
 
     #[test]
     fn suppresses_only_unsteered_coordinator_prose() {
-        assert!(suppress_reconciling_coordinator_prose(true, None, &message()));
-        assert!(!suppress_reconciling_coordinator_prose(false, None, &message()));
-        assert!(!suppress_reconciling_coordinator_prose(true, Some(7), &message()));
+        assert!(suppress_reconciling_coordinator_prose(
+            true,
+            None,
+            &message()
+        ));
+        assert!(!suppress_reconciling_coordinator_prose(
+            false,
+            None,
+            &message()
+        ));
+        assert!(!suppress_reconciling_coordinator_prose(
+            true,
+            Some(7),
+            &message()
+        ));
         assert!(!suppress_reconciling_coordinator_prose(
             true,
             None,
@@ -3348,7 +3983,9 @@ async fn session_state_write<T: Send + 'static>(
     loop {
         match executor.write(body.clone()) {
             Ok(receipt) => return receive(receipt).await,
-            Err(error) if error.code() == "busy" => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(error) if error.code() == "busy" => {
+                tokio::time::sleep(Duration::from_millis(50)).await
+            }
             Err(error) => return Err(error),
         }
     }
@@ -3422,7 +4059,9 @@ async fn settle(
 }
 /// Concrete default-deny composition. Unsupported tools are not advertised.
 fn waits_ref<'a>(arguments: &'a Value, key: &str) -> CoreResult<&'a str> {
-    arguments[key].as_str().filter(|v| !v.is_empty() && v.chars().count() <= 128)
+    arguments[key]
+        .as_str()
+        .filter(|v| !v.is_empty() && v.chars().count() <= 128)
         .ok_or(CoreError::Refused("invalid_worker_wait"))
 }
 
@@ -3463,9 +4102,11 @@ struct CorePolicy {
 }
 impl CorePolicy {
     fn worktree_receipt(&self) -> Option<Value> {
-        self.worktree.as_ref().map(|id| json!({
-            "id":id,"root":self.root,"logical":self.logical,"owner_epoch":self.owner.epoch,
-        }))
+        self.worktree.as_ref().map(|id| {
+            json!({
+                "id":id,"root":self.root,"logical":self.logical,"owner_epoch":self.owner.epoch,
+            })
+        })
     }
 
     async fn prompt_identity(&self, guided: bool) -> cortex_engine::Result<Identity> {
@@ -3475,7 +4116,9 @@ impl CorePolicy {
         let c = self.credential.clone();
         session_state_read(&self.executor, true, move |db| {
             channels::authenticate(db, &c.channel_id, c.secret(), true)
-        }).await.map_err(engine_error)
+        })
+        .await
+        .map_err(engine_error)
     }
 
     async fn check(&self, ready: bool) -> cortex_engine::Result<Identity> {
@@ -3518,9 +4161,10 @@ fn auto_channel_allow(
         let input = &call["rawInput"];
         let schema = &input["schema"];
         let standalone = i.session.as_deref().is_some_and(|session| {
-            call["toolCallId"].as_str().and_then(|id| {
-                id.strip_prefix(&format!("elicitation:{session}:cortex:"))
-            }).is_some_and(|sequence| sequence.parse::<u64>().is_ok_and(|n| n > 0))
+            call["toolCallId"]
+                .as_str()
+                .and_then(|id| id.strip_prefix(&format!("elicitation:{session}:cortex:")))
+                .is_some_and(|sequence| sequence.parse::<u64>().is_ok_and(|n| n > 0))
         });
         if standalone
             && call["kind"] == "execute"
@@ -3531,7 +4175,9 @@ fn auto_channel_allow(
             && input["description"].is_string()
             && (input.get("schema").is_some_and(Value::is_null)
                 || (schema["type"] == "object"
-                    && schema["properties"].as_object().is_some_and(|p| p.is_empty())))
+                    && schema["properties"]
+                        .as_object()
+                        .is_some_and(|p| p.is_empty())))
         {
             return permission::allow_option(request).filter(|option| option == "allow_once");
         }
@@ -3613,12 +4259,14 @@ impl PermissionPolicy for CorePolicy {
                      WHERE c.channel_id=?1 AND p.engine_session_ref=?2 AND c.owner_epoch=?3 AND o.owner_ref=?4
                        AND c.role='worker' AND c.revoked_at IS NOT NULL AND p.status='ready'
                        AND (c.expires_at IS NULL OR c.expires_at>?5)
-                       AND n.status='completed' AND n.result_json IS NOT NULL
+                       AND n.status IN ('completed','failed') AND n.result_json IS NOT NULL
                        AND t.state IN ('EXECUTING','REVIEWING')
                        AND NOT EXISTS(SELECT 1 FROM task_stopped WHERE task_id=c.task_id)
-                       AND EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=c.task_id AND e.type='WORKER_COMPLETED'
+                       AND EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=c.task_id
+                         AND e.type=CASE n.status WHEN 'failed' THEN 'WORKER_FAILED' ELSE 'WORKER_COMPLETED' END
                          AND json_extract(e.payload_json,'$.assignment_ref')=c.assignment_id
-                         AND json_extract(e.payload_json,'$.attempt_id')=c.attempt_id)
+                         AND json_extract(e.payload_json,'$.attempt_id')=c.attempt_id
+                         AND json_extract(e.payload_json,'$.result.report_ref')=json_extract(n.result_json,'$.report_ref'))
                        AND EXISTS(SELECT 1 FROM runtime_requests r WHERE r.task_id=c.task_id AND r.actor=c.channel_id
                          AND r.operation='result_submit' AND json_extract(r.result_json,'$.assignment_ref')=c.assignment_id
                          AND json_extract(r.result_json,'$.report_ref')=json_extract(n.result_json,'$.report_ref')
@@ -3647,7 +4295,8 @@ impl PermissionPolicy for CorePolicy {
         request: &'a Value,
     ) -> FutureResult<'a, PermissionDecision> {
         Box::pin(async move {
-            self.activity.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.activity
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             use cortex_engine::permission::{self, Action, Fallback};
             let c = self.credential.clone();
             let expected_session = session.to_owned();
@@ -3874,10 +4523,12 @@ impl GatewayCore for CorePolicy {
             || crate::native_documents::read_only(name)
             || matches!(name, "read_skill" | "list_route_options")
             || (name == "read_capsule" && arguments["review_coverage"] == true)
-            || (name == "project_read" && arguments["path"].as_str().is_some_and(|path| {
-                !path.starts_with('/') && crate::native_project::safe(path).is_ok()
-                    && crate::native_project::protected(&self.root, path).is_none()
-            }))
+            || (name == "project_read"
+                && arguments["path"].as_str().is_some_and(|path| {
+                    !path.starts_with('/')
+                        && crate::native_project::safe(path).is_ok()
+                        && crate::native_project::protected(&self.root, path).is_none()
+                }))
     }
     fn authenticate<'a>(&'a self, credentials: &'a Credentials) -> FutureResult<'a, Channel> {
         Box::pin(async move {
@@ -3893,7 +4544,8 @@ impl GatewayCore for CorePolicy {
     }
     fn call_rejected(&self, name: &str, arguments: &Value, code: &str) {
         let key = crate::native_turn_guard::call_key(name, arguments);
-        self.turn_guard.finish(name, key, crate::native_turn_guard::Outcome::Refused(code));
+        self.turn_guard
+            .finish(name, key, crate::native_turn_guard::Outcome::Refused(code));
     }
     fn execute<'a>(
         &'a self,
@@ -3906,7 +4558,8 @@ impl GatewayCore for CorePolicy {
         // Enforcement is unchanged; a non-authority failure after channel
         // authentication is reported as a structured, correctable tool error.
         Box::pin(async move {
-            self.activity.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.activity
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             // A turn that keeps repeating a refused call, re-reads an unchanged result or
             // calls tools without end is ended (see `native_turn_guard`).
             let key = crate::native_turn_guard::call_key(name, &arguments);
@@ -3936,8 +4589,10 @@ impl GatewayCore for CorePolicy {
                 use crate::native_turn_guard::Outcome;
                 match &result {
                     Ok(v) if v["isError"] == true => {
-                        let code = v["structuredContent"]["code"].as_str()
-                            .or_else(|| v["structuredContent"]["error"].as_str()).unwrap_or("tool_error");
+                        let code = v["structuredContent"]["code"]
+                            .as_str()
+                            .or_else(|| v["structuredContent"]["error"].as_str())
+                            .unwrap_or("tool_error");
                         in_flight.finish(name, key, Outcome::Refused(code));
                     }
                     Ok(v) => in_flight.finish(name, key, Outcome::Result(v)),
@@ -4000,51 +4655,35 @@ impl CorePolicy {
         }).await.map_err(|_| CoreError::Refused("active_worker_stop_outcome_unknown"))?
     }
 
-    /// Before a result is submitted, this worker's own commands that are still running
-    /// and that no check of the result cites are superseded: the runtime stops them
-    /// through the same stop path the owner uses and waits (bounded) for each receipt to
-    /// settle, so a forgotten background command never refuses the result.
-    async fn supersede_uncited_commands(&self, arguments: &Value) {
-        let cited: Vec<String> = arguments["checks"]
-            .as_array()
-            .map(|checks| {
-                checks
-                    .iter()
-                    .filter_map(|c| c["tool_call_ref"].as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let (c, task_scope) = (self.credential.clone(), self.credential.channel_id.clone());
-        let Ok(rx) = self.executor.read(move |db| {
-            let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
-            let mut s = db.prepare(
-                "SELECT json_extract(result_json,'$.tool_call_ref') FROM runtime_requests WHERE task_id=? AND actor=? AND operation='command_run'
-                 AND json_type(result_json,'$.handle')='object' AND json_extract(result_json,'$.settled') IS NOT 1",
-            )?;
-            let rows = s
-                .query_map((&i.task, &task_scope), |r| r.get::<_, Option<String>>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok((i.task, rows.into_iter().flatten().collect::<Vec<_>>()))
-        }) else {
-            return;
-        };
-        let Ok((task, active)) = receive(rx).await else { return };
-        stop_uncited(&self.commands, &task, &active, &cited).await;
-    }
     /// Channel authentication that keeps the precise refusal code.
     async fn identity(&self, ready: bool) -> cortex_engine::Result<Identity> {
         let c = self.credential.clone();
         if let Some(expected) = self.worktree.clone() {
             let owner = self.owner.clone();
             let root = self.root.clone();
-            return receive(self.executor.publication(move |store| {
-                let i = store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), ready))?;
-                let current = cortex_core::workspace::worktrees::resolve_for_assignment(store, &i.task, &owner, i.assignment.as_deref())?;
-                if current.path() != root || current.worktree.as_ref().map(|w| &w.id) != Some(&expected) {
-                    return Err(CoreError::Refused("worktree_binding_invalid"));
-                }
-                Ok(i)
-            }).map_err(tool_error)?).await.map_err(tool_error);
+            return receive(
+                self.executor
+                    .publication(move |store| {
+                        let i = store.read(|db| {
+                            channels::authenticate(db, &c.channel_id, c.secret(), ready)
+                        })?;
+                        let current = cortex_core::workspace::worktrees::resolve_for_assignment(
+                            store,
+                            &i.task,
+                            &owner,
+                            i.assignment.as_deref(),
+                        )?;
+                        if current.path() != root
+                            || current.worktree.as_ref().map(|w| &w.id) != Some(&expected)
+                        {
+                            return Err(CoreError::Refused("worktree_binding_invalid"));
+                        }
+                        Ok(i)
+                    })
+                    .map_err(tool_error)?,
+            )
+            .await
+            .map_err(tool_error);
         }
         receive(
             self.executor
@@ -4067,9 +4706,13 @@ impl CorePolicy {
             return Err(Error::Refused("channel_identity_changed"));
         }
         let c = self.credential.clone();
-        receive(self.executor.write(move |db| {
-            crate::native_skill_receipts::record(db, &c, &i, actions)
-        }).map_err(tool_error)?).await.map_err(tool_error)
+        receive(
+            self.executor
+                .write(move |db| crate::native_skill_receipts::record(db, &c, &i, actions))
+                .map_err(tool_error)?,
+        )
+        .await
+        .map_err(tool_error)
     }
 
     async fn observe_project_read(
@@ -4079,8 +4722,11 @@ impl CorePolicy {
     ) -> cortex_engine::Result<Option<crate::native_project::ProjectRead>> {
         use crate::native_project::{PreparedRead, ProjectRead};
 
-        let Some(path) = args["path"].as_str() else { return Ok(None) };
-        if path == "." || crate::native_project::safe(path).is_err()
+        let Some(path) = args["path"].as_str() else {
+            return Ok(None);
+        };
+        if path == "."
+            || crate::native_project::safe(path).is_err()
             || crate::native_project::protected(&self.root, path).is_some()
         {
             return Ok(None);
@@ -4088,26 +4734,33 @@ impl CorePolicy {
         let path = path.to_owned();
         let (c, expected) = (self.credential.clone(), expected.clone());
         let (root, worktree) = (self.root.clone(), self.worktree.clone());
-        let (authority, root, binding, folder) = receive(self.executor.read_store(move |store| {
-            let i = store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))?;
-            if !same(&i, &expected) {
-                return Err(CoreError::Refused("channel_identity_changed"));
-            }
-            let Some(worktree) = worktree else {
-                let root = store.key().checkout_root().to_owned();
-                let folder = crate::native_project::open_project_root(&root)?;
-                return Ok((i, root, None, folder));
-            };
-            let binding = crate::native_project::checkout_binding(store, &i)?
-                .ok_or(CoreError::Refused("worktree_binding_invalid"))?;
-            if binding["root"].as_str().map(std::path::Path::new) != Some(root.as_path())
-                || binding["id"].as_str() != Some(worktree.as_str())
-            {
-                return Err(CoreError::Refused("worktree_binding_invalid"));
-            }
-            let folder = crate::native_project::open_project_root(&root)?;
-            Ok((i, root, Some(binding), folder))
-        }).map_err(tool_error)?).await.map_err(tool_error)?;
+        let (authority, root, binding, folder) = receive(
+            self.executor
+                .read_store(move |store| {
+                    let i = store
+                        .read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))?;
+                    if !same(&i, &expected) {
+                        return Err(CoreError::Refused("channel_identity_changed"));
+                    }
+                    let Some(worktree) = worktree else {
+                        let root = store.key().checkout_root().to_owned();
+                        let folder = crate::native_project::open_project_root(&root)?;
+                        return Ok((i, root, None, folder));
+                    };
+                    let binding = crate::native_project::checkout_binding(store, &i)?
+                        .ok_or(CoreError::Refused("worktree_binding_invalid"))?;
+                    if binding["root"].as_str().map(std::path::Path::new) != Some(root.as_path())
+                        || binding["id"].as_str() != Some(worktree.as_str())
+                    {
+                        return Err(CoreError::Refused("worktree_binding_invalid"));
+                    }
+                    let folder = crate::native_project::open_project_root(&root)?;
+                    Ok((i, root, Some(binding), folder))
+                })
+                .map_err(tool_error)?,
+        )
+        .await
+        .map_err(tool_error)?;
         let io_root = root.clone();
         let io_path = path.clone();
         #[cfg(feature = "test-observations")]
@@ -4119,12 +4772,24 @@ impl CorePolicy {
             }
             PreparedRead::capture(&io_root, &folder, &io_path)
         })
-            .await
-            .map_err(|_| Error::Refused("project_read_interrupted"))?;
+        .await
+        .map_err(|_| Error::Refused("project_read_interrupted"))?;
         Ok(match file {
             Ok(None) => None,
-            Ok(Some(file)) => Some(ProjectRead { authority, root, path, binding, file: Ok(file) }),
-            Err(error) => Some(ProjectRead { authority, root, path, binding, file: Err(error) }),
+            Ok(Some(file)) => Some(ProjectRead {
+                authority,
+                root,
+                path,
+                binding,
+                file: Ok(file),
+            }),
+            Err(error) => Some(ProjectRead {
+                authority,
+                root,
+                path,
+                binding,
+                file: Err(error),
+            }),
         })
     }
 
@@ -4136,13 +4801,20 @@ impl CorePolicy {
         observed: crate::native_project::ProjectRead,
     ) -> cortex_engine::Result<Value> {
         let (c, expected) = (self.credential.clone(), expected.clone());
-        let result = receive(self.executor.publication(move |store| {
-            let i = store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))?;
-            if !same(&i, &expected) {
-                return Err(CoreError::Refused("channel_identity_changed"));
-            }
-            observed.deliver(store, &i, &c, &args, batched)
-        }).map_err(tool_error)?).await.map_err(tool_error)?;
+        let result = receive(
+            self.executor
+                .publication(move |store| {
+                    let i = store
+                        .read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))?;
+                    if !same(&i, &expected) {
+                        return Err(CoreError::Refused("channel_identity_changed"));
+                    }
+                    observed.deliver(store, &i, &c, &args, batched)
+                })
+                .map_err(tool_error)?,
+        )
+        .await
+        .map_err(tool_error)?;
         Ok(match result {
             Ok(value) => crate::native_tool_errors::enrich(value),
             Err(error) => crate::native_tool_errors::reply(error.code()),
@@ -4161,13 +4833,19 @@ impl CorePolicy {
                 Some("project_read") => call["arguments"]["path"].as_str().is_some_and(|path| {
                     path != "." && crate::native_project::safe(path).is_ok() && paths.insert(path)
                 }),
-                Some("read_report") => call["arguments"]["report_id"].as_str()
+                Some("read_report") => call["arguments"]["report_id"]
+                    .as_str()
                     .is_some_and(|id| reports.insert(id)),
-                Some("read_draft" | "list_reports" | "tools_discover" | "list_route_options" | "read_skill") => true,
+                Some(
+                    "read_draft" | "list_reports" | "tools_discover" | "list_route_options"
+                    | "read_skill",
+                ) => true,
                 Some("read_capsule") => call["arguments"]["review_coverage"] == true,
                 _ => false,
             };
-            if !independent { break; }
+            if !independent {
+                break;
+            }
             count += 1;
         }
         count.max(1)
@@ -4195,7 +4873,9 @@ impl CorePolicy {
         .collect::<Vec<_>>();
         if let Err((code, field, member)) = crate::native_batch::preflight(&offered, &arguments) {
             return Ok(match member {
-                Some((tool, reason)) => crate::native_tool_errors::batch_member_arguments(&field, tool, reason),
+                Some((tool, reason)) => {
+                    crate::native_tool_errors::batch_member_arguments(&field, tool, reason)
+                }
                 None => reply_at(code, &field),
             });
         }
@@ -4221,20 +4901,31 @@ impl CorePolicy {
                     let reply = if tool == "project_read" {
                         match self.observe_project_read(channel, &call["arguments"]).await {
                             Ok(read) => BatchMember::ProjectRead(read),
-                            Err(error) => BatchMember::Reply(crate::native_tool_errors::finish(Err(error))?),
+                            Err(error) => {
+                                BatchMember::Reply(crate::native_tool_errors::finish(Err(error))?)
+                            }
                         }
                     } else {
                         // Box the recursive dispatch: a direct dispatch can enter batch.
-                        BatchMember::Reply(crate::native_tool_errors::finish(Box::pin(self.dispatch_call(
-                            credentials, channel, tool, call["arguments"].clone(), true,
-                        )).await)?)
+                        BatchMember::Reply(crate::native_tool_errors::finish(
+                            Box::pin(self.dispatch_call(
+                                credentials,
+                                channel,
+                                tool,
+                                call["arguments"].clone(),
+                                true,
+                            ))
+                            .await,
+                        )?)
                     };
                     let i = self.identity(true).await?;
                     if !same(&i, channel) {
                         return Err(Error::Refused("channel_identity_changed"));
                     }
                     Ok(Some(reply))
-                })).await?.into_iter();
+                }))
+                .await?
+                .into_iter();
             }
             let id = &call["id"];
             let tool = call["tool"].as_str().unwrap_or_default().to_owned();
@@ -4248,8 +4939,20 @@ impl CorePolicy {
                     // Publish coverage in request order for precisely the returned page.
                     let arguments = call["arguments"].clone();
                     let reply = match observed {
-                        Some(read) => self.commit_project_read(channel, arguments, true, read).await,
-                        None => Box::pin(self.dispatch_call(credentials, channel, &tool, arguments, true)).await,
+                        Some(read) => {
+                            self.commit_project_read(channel, arguments, true, read)
+                                .await
+                        }
+                        None => {
+                            Box::pin(self.dispatch_call(
+                                credentials,
+                                channel,
+                                &tool,
+                                arguments,
+                                true,
+                            ))
+                            .await
+                        }
                     };
                     let reply = crate::native_tool_errors::finish(reply)?;
                     if !same(&self.identity(true).await?, channel) {
@@ -4263,15 +4966,18 @@ impl CorePolicy {
             if reply["isError"] == true {
                 item["status"] = json!("error");
                 item["error"] = item_error(&reply);
-            } else if reply["structuredContent"]["image_deferred"] == true
-            {
+            } else if reply["structuredContent"]["image_deferred"] == true {
                 item["status"] = json!("deferred");
                 item["reason"] = json!("image_requires_individual_read");
-                item["hint"] = json!(format!("Call {tool} individually with the same arguments to receive the image."));
+                item["hint"] = json!(format!(
+                    "Call {tool} individually with the same arguments to receive the image."
+                ));
                 item["result"] = reply["structuredContent"].clone();
             } else {
                 let mut data = reply["structuredContent"].clone();
-                let skill = (tool == "read_skill").then(|| body_metadata(&data)).flatten();
+                let skill = (tool == "read_skill")
+                    .then(|| body_metadata(&data))
+                    .flatten();
                 let mut bytes = serde_json::to_vec(&data)
                     .map_err(CoreError::from)
                     .map_err(tool_error)?;
@@ -4283,8 +4989,11 @@ impl CorePolicy {
                     }
                     item["status"] = json!("ok");
                     item["result"] = data;
-                } else if tool == "read_large_output" {
-                    // The retained-output reader fits its own page; never spill it again.
+                } else if tool == "read_large_output"
+                    || bytes.len() > crate::native_batch::RETAINED_ITEM_BYTES
+                {
+                    // The retained-output reader fits its own page. Only native results
+                    // within the retained-item bound may be spilled.
                     item["status"] = json!("error");
                     item["error"] = crate::native_tool_errors::reply("result_too_large")
                         ["structuredContent"]
@@ -4299,7 +5008,6 @@ impl CorePolicy {
                             .map_err(CoreError::from)
                             .map_err(tool_error)?;
                     }
-                    let result_sha256 = crate::native_project::digest(&bytes);
                     // A deferred context or capsule keeps the plan outcomes inline: the coordinator
                     // needs them to replan, and the deferred body may not fit any batch item.
                     let outcomes = matches!(tool.as_str(), "task_get_context" | "read_capsule")
@@ -4316,12 +5024,12 @@ impl CorePolicy {
                                 if !same(&i, &expected) {
                                     return Err(CoreError::Refused("channel_identity_changed"));
                                 }
-                                // Already classified as deferred.
-                                if retain_skill {
-                                    crate::native_commands::defer_skill(store, &i, &c.channel_id, data)
-                                } else {
-                                    crate::native_commands::defer_json_over(store, &i, data, 0)
-                                }
+                                crate::native_commands::retain_batch_json(
+                                    store,
+                                    &i,
+                                    &bytes,
+                                    retain_skill.then_some(c.channel_id.as_str()),
+                                )
                             })
                             .map_err(tool_error)?,
                     )
@@ -4330,9 +5038,12 @@ impl CorePolicy {
                     item["status"] = json!("deferred");
                     item["large_output_id"] = deferred["large_output_id"].clone();
                     item["byte_count"] = deferred["byte_count"].clone();
-                    item["result_sha256"] = json!(result_sha256);
+                    item["result_sha256"] = deferred["result_sha256"].clone();
                     if let Some(skill) = skill {
-                        skill_deliveries.push(Delivery::Deferred { skill, output: item.clone() });
+                        skill_deliveries.push(Delivery::Deferred {
+                            skill,
+                            output: item.clone(),
+                        });
                     }
                     if let Some(outcomes) = outcomes {
                         crate::native_context_tools::merge(&mut item, outcomes);
@@ -4357,7 +5068,8 @@ impl CorePolicy {
         {
             return Ok(crate::native_tool_errors::reply("result_too_large"));
         }
-        self.record_skill_delivery(channel, skill_deliveries).await?;
+        self.record_skill_delivery(channel, skill_deliveries)
+            .await?;
         if !same(&self.identity(true).await?, channel) {
             return Err(Error::Refused("channel_identity_changed"));
         }
@@ -4365,6 +5077,14 @@ impl CorePolicy {
             json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":!complete}),
         )
     }
+    async fn command_monitor_active(&self, reference: &str) -> bool {
+        self.commands
+            .lock()
+            .await
+            .get(reference)
+            .is_some_and(|command| !*command.done.borrow())
+    }
+
     async fn dispatch_call(
         &self,
         credentials: &Credentials,
@@ -4381,6 +5101,9 @@ impl CorePolicy {
                 return Err(Error::Forbidden);
             }
             let coverage = name == "read_capsule" && arguments["review_coverage"] == true;
+            if name == "read_capsule" && arguments.get("coverage_cursor").is_some() && !coverage {
+                return Err(Error::Refused("invalid_review_coverage_cursor"));
+            }
             if !coverage {
                 self.identity(false).await?;
             }
@@ -4390,20 +5113,39 @@ impl CorePolicy {
             if crate::native_publication_language::guarded(name) {
                 let (credential, expected) = (self.credential.clone(), channel.clone());
                 let (operation, args) = (name.to_owned(), arguments.clone());
-                let mismatch = receive(self.executor.read(move |db| {
-                    let i = channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
-                    if !same(&i, &expected) {
-                        return Err(CoreError::Refused("channel_identity_changed"));
-                    }
-                    crate::native_publication_language::live_mismatch(db, &i, &credential.channel_id, &operation, &args)
-                }).map_err(tool_error)?).await.map_err(tool_error)?;
+                let mismatch = receive(
+                    self.executor
+                        .read(move |db| {
+                            let i = channels::authenticate(
+                                db,
+                                &credential.channel_id,
+                                credential.secret(),
+                                true,
+                            )?;
+                            if !same(&i, &expected) {
+                                return Err(CoreError::Refused("channel_identity_changed"));
+                            }
+                            crate::native_publication_language::live_mismatch(
+                                db,
+                                &i,
+                                &credential.channel_id,
+                                &operation,
+                                &args,
+                            )
+                        })
+                        .map_err(tool_error)?,
+                )
+                .await
+                .map_err(tool_error)?;
                 if let Some((language, field)) = mismatch {
                     return Ok(crate::native_publication_language::reply(language, &field));
                 }
             }
             if coverage {
-                let (credential, expected, root) = (self.credential.clone(), channel.clone(), self.root.clone());
+                let (credential, expected, root) =
+                    (self.credential.clone(), channel.clone(), self.root.clone());
                 let (owner, worktree) = (self.owner.clone(), self.worktree.clone());
+                let cursor = arguments["coverage_cursor"].as_str().map(str::to_owned);
                 let result = receive(self.executor.read_store(move |store| store.read(|db| {
                     let i = channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
                     if !same(&i, &expected) {
@@ -4417,44 +5159,101 @@ impl CorePolicy {
                             return Err(CoreError::Refused("worktree_binding_invalid"));
                         }
                     }
-                    crate::native_context_tools::review_coverage(db, &i, &root)
+                    crate::native_context_tools::review_coverage(db, &i, &root, cursor.as_deref())
                 })).map_err(tool_error)?).await;
-                return crate::native_tool_errors::outcome(result.map(crate::native_sources::reply));
+                return crate::native_tool_errors::outcome(
+                    result.map(crate::native_sources::reply),
+                );
             }
             if name == "read_batch" {
                 return self.batch(credentials, channel, arguments).await;
             }
             if name == "steer_worker_stop" {
                 return crate::native_tool_errors::outcome(
-                    self.steer_worker_stop(channel, arguments).await.map(crate::native_sources::reply),
+                    self.steer_worker_stop(channel, arguments)
+                        .await
+                        .map(crate::native_sources::reply),
                 );
             }
             if name == cortex_core::scheduler::policy::SHARED_FILE_COORDINATION {
-                if arguments["path"].as_str().is_some_and(|path| crate::native_project::protected(&self.root, path).is_some()) {
-                    return Ok(crate::native_tool_errors::reply("invalid_shared_file_coordination"));
+                if arguments["path"].as_str().is_some_and(|path| {
+                    crate::native_project::protected(&self.root, path).is_some()
+                }) {
+                    return Ok(crate::native_tool_errors::reply(
+                        "invalid_shared_file_coordination",
+                    ));
                 }
                 let (credential, expected) = (self.credential.clone(), channel.clone());
-                let result = receive(self.executor.write(move |db| {
-                    let identity = channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
-                    if !same(&identity, &expected) {
-                        return Err(CoreError::Refused("channel_identity_changed"));
-                    }
-                    cortex_core::scheduler::policy::shared_file_coordination(db, &identity, &credential.channel_id, &arguments)
-                }).map_err(tool_error)?).await;
-                return crate::native_tool_errors::outcome(result.map(crate::native_sources::reply));
+                let result = receive(
+                    self.executor
+                        .write(move |db| {
+                            let identity = channels::authenticate(
+                                db,
+                                &credential.channel_id,
+                                credential.secret(),
+                                true,
+                            )?;
+                            if !same(&identity, &expected) {
+                                return Err(CoreError::Refused("channel_identity_changed"));
+                            }
+                            cortex_core::scheduler::policy::shared_file_coordination(
+                                db,
+                                &identity,
+                                &credential.channel_id,
+                                &arguments,
+                            )
+                        })
+                        .map_err(tool_error)?,
+                )
+                .await;
+                return crate::native_tool_errors::outcome(
+                    result.map(crate::native_sources::reply),
+                );
             }
             if name == "command_wait" {
                 let (c, expected) = (self.credential.clone(), channel.clone());
-                let result = receive(self.executor.write(move |db| {
-                    let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
-                    if !same(&i, &expected) {
-                        return Err(CoreError::Refused("channel_identity_changed"));
-                    }
-                    let session = i.session.as_deref().ok_or(CoreError::Refused("stale_worker_authority"))?;
-                    waits::request_command_tx(db, &i, &c.channel_id, session,
-                        waits_ref(&arguments, "tool_call_ref")?, waits_ref(&arguments, "request_key")?)
-                }).map_err(tool_error)?).await;
-                return crate::native_tool_errors::outcome(result.map(crate::native_sources::reply));
+                let reference = waits_ref(&arguments, "tool_call_ref").map_err(tool_error)?;
+                let monitor_active = self.command_monitor_active(reference).await;
+                let result = receive(
+                    self.executor
+                        .publication(move |store| {
+                            let i = store.read(|db| {
+                                channels::authenticate(db, &c.channel_id, c.secret(), true)
+                            })?;
+                            if !same(&i, &expected) {
+                                return Err(CoreError::Refused("channel_identity_changed"));
+                            }
+                            let session = i
+                                .session
+                                .as_deref()
+                                .ok_or(CoreError::Refused("stale_worker_authority"))?;
+                            let reference = waits_ref(&arguments, "tool_call_ref")?;
+                            if i.role == "worker" {
+                                crate::native_command_handles::import_unobserved(
+                                    store,
+                                    &i.task,
+                                    &c.channel_id,
+                                    reference,
+                                    monitor_active,
+                                )?;
+                            }
+                            store.write(|db| {
+                                waits::request_command_tx(
+                                    db,
+                                    &i,
+                                    &c.channel_id,
+                                    session,
+                                    reference,
+                                    waits_ref(&arguments, "request_key")?,
+                                )
+                            })
+                        })
+                        .map_err(tool_error)?,
+                )
+                .await;
+                return crate::native_tool_errors::outcome(
+                    result.map(crate::native_sources::reply),
+                );
             }
             if name == "external_job_wait" {
                 let path = arguments["path"].as_str().ok_or(Error::Invalid)?;
@@ -4463,28 +5262,54 @@ impl CorePolicy {
                 }
                 let root = self.root.clone();
                 let (c, expected) = (self.credential.clone(), channel.clone());
-                let result = receive(self.executor.write(move |db| {
-                    let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
-                    if !same(&i, &expected) || crate::native_project::identity_root(db, &i)? != root {
-                        return Err(CoreError::Refused("channel_identity_changed"));
-                    }
-                    let offered = cortex_engine::schema::catalogue(&i.role, i.profile.as_deref(), i.stage.as_deref())
-                        .map_err(engine_error_to_core)?;
-                    if !offered.iter().any(|tool| tool["name"] == "project_read") {
-                        return Err(CoreError::Refused("tool_not_offered"));
-                    }
-                    let session = i.session.as_deref().ok_or(CoreError::Refused("stale_worker_authority"))?;
-                    waits::request_external_job_tx(db, &i, &c.channel_id, session,
-                        arguments["path"].as_str().ok_or(CoreError::Refused("external_job_path_refused"))?,
-                        waits_ref(&arguments,"run_id")?, waits_ref(&arguments,"request_key")?,
-                        arguments["timeout_seconds"].as_u64().unwrap_or(600))
-                }).map_err(tool_error)?).await;
-                return crate::native_tool_errors::outcome(result.map(crate::native_sources::reply));
+                let result = receive(
+                    self.executor
+                        .write(move |db| {
+                            let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+                            if !same(&i, &expected)
+                                || crate::native_project::identity_root(db, &i)? != root
+                            {
+                                return Err(CoreError::Refused("channel_identity_changed"));
+                            }
+                            let offered = cortex_engine::schema::catalogue(
+                                &i.role,
+                                i.profile.as_deref(),
+                                i.stage.as_deref(),
+                            )
+                            .map_err(engine_error_to_core)?;
+                            if !offered.iter().any(|tool| tool["name"] == "project_read") {
+                                return Err(CoreError::Refused("tool_not_offered"));
+                            }
+                            let session = i
+                                .session
+                                .as_deref()
+                                .ok_or(CoreError::Refused("stale_worker_authority"))?;
+                            waits::request_external_job_tx(
+                                db,
+                                &i,
+                                &c.channel_id,
+                                session,
+                                arguments["path"]
+                                    .as_str()
+                                    .ok_or(CoreError::Refused("external_job_path_refused"))?,
+                                waits_ref(&arguments, "run_id")?,
+                                waits_ref(&arguments, "request_key")?,
+                                arguments["timeout_seconds"].as_u64().unwrap_or(600),
+                            )
+                        })
+                        .map_err(tool_error)?,
+                )
+                .await;
+                return crate::native_tool_errors::outcome(
+                    result.map(crate::native_sources::reply),
+                );
             }
             if name == "ask_question" && channel.role == "worker" {
                 return match self.worker_question(channel, &arguments).await {
-                    Err(Error::Refused(code @ ("worker_question_mediation_unavailable" | "worker_question_mediation_too_large"))) =>
-                        Ok(crate::native_tool_errors::reply(code)),
+                    Err(Error::Refused(
+                        code @ ("worker_question_mediation_unavailable"
+                        | "worker_question_mediation_too_large"),
+                    )) => Ok(crate::native_tool_errors::reply(code)),
                     result => result,
                 };
             }
@@ -4522,10 +5347,12 @@ impl CorePolicy {
                 }
                 return crate::native_tool_errors::outcome(
                     crate::native_context_tools::preflight(
-                        self.root.clone(), self.worktree.as_ref().map(|_| self.logical.clone()), &arguments,
+                        self.root.clone(),
+                        self.worktree.as_ref().map(|_| self.logical.clone()),
+                        &arguments,
                     )
-                        .await
-                        .map(crate::native_sources::reply),
+                    .await
+                    .map(crate::native_sources::reply),
                 );
             }
             if crate::native_context_tools::supports(&name) {
@@ -4540,6 +5367,11 @@ impl CorePolicy {
                             if !same(&i, &expected) {
                                 return Err(CoreError::Refused("channel_identity_changed"));
                             }
+                            if name == "peer_coordination" {
+                                return crate::native_context_tools::peer_coordination(
+                                    store, &c, &i, &arguments,
+                                );
+                            }
                             if matches!(name.as_str(), "sprint_graph" | "sprint_task_result") {
                                 return crate::native_context_tools::sprint_read(
                                     store,
@@ -4552,9 +5384,14 @@ impl CorePolicy {
                                 );
                             }
                             if name == "task_get_context" {
-                                crate::native_context_tools::task_context(store, &i, &c.channel_id)
+                                crate::native_context_tools::task_context(
+                                    store,
+                                    &i,
+                                    &c.channel_id,
+                                    batched,
+                                )
                             } else {
-                                crate::native_context_tools::capsule(store, &i, &arguments)
+                                crate::native_context_tools::capsule(store, &i, &arguments, batched)
                             }
                         })
                         .map_err(tool_error)?,
@@ -4596,7 +5433,9 @@ impl CorePolicy {
             }
             if name == "project_read" && !batched {
                 if let Some(observed) = self.observe_project_read(channel, &arguments).await? {
-                    return self.commit_project_read(channel, arguments, false, observed).await;
+                    return self
+                        .commit_project_read(channel, arguments, false, observed)
+                        .await;
                 }
             }
             if crate::native_project::supports(&name) || crate::native_sources::supports(&name) {
@@ -4605,20 +5444,42 @@ impl CorePolicy {
                 // decided by the runtime first; the admission covers only this call.
                 // A batched read never waits for an owner: there a protected path keeps
                 // its refusal, and a direct project_read asks.
-                let protection = (!batched && matches!(name.as_str(), "project_read" | "project_write" | "project_edit"))
-                    .then(|| arguments["path"].as_str())
-                    .flatten()
-                    .and_then(|path| crate::native_project::protected(&root, path).map(|p| (path.to_owned(), p)));
+                let protection = (!batched
+                    && matches!(
+                        name.as_str(),
+                        "project_read" | "project_write" | "project_edit"
+                    ))
+                .then(|| arguments["path"].as_str())
+                .flatten()
+                .and_then(|path| {
+                    crate::native_project::protected(&root, path).map(|p| (path.to_owned(), p))
+                });
                 if let Some((_, protection)) = &protection {
                     if let Err(e) = crate::native_access::admit_protected(
-                        self.executor.clone(), self.credential.clone(), root.clone(),
-                        self.permissions.clone(), &name, &arguments, *protection,
-                    ).await {
+                        self.executor.clone(),
+                        self.credential.clone(),
+                        root.clone(),
+                        self.permissions.clone(),
+                        &name,
+                        &arguments,
+                        *protection,
+                    )
+                    .await
+                    {
                         return Ok(crate::native_tool_errors::reply(e.code()));
                     }
                 }
                 let admitted = protection.map(|(path, _)| path);
                 let audit_output = !batched && name == "read_large_output";
+                let command_status = if name == "command_status" {
+                    let reference = waits_ref(&arguments, "tool_call_ref").map_err(tool_error)?;
+                    Some((
+                        reference.to_owned(),
+                        self.command_monitor_active(reference).await,
+                    ))
+                } else {
+                    None
+                };
                 let result = receive(
                     self.executor
                         .publication(move |store| {
@@ -4628,6 +5489,15 @@ impl CorePolicy {
                             if !same(&i, &expected) {
                                 return Err(CoreError::Refused("channel_identity_changed"));
                             }
+                            if let Some((reference, monitor_active)) = command_status {
+                                crate::native_command_handles::import_unobserved(
+                                    store,
+                                    &i.task,
+                                    &c.channel_id,
+                                    &reference,
+                                    monitor_active,
+                                )?;
+                            }
                             if crate::native_project::supports(&name) {
                                 let _admitted = admitted
                                     .as_deref()
@@ -4636,7 +5506,14 @@ impl CorePolicy {
                                     store, &i, &c, &name, &arguments, batched, &root, scoped,
                                 )
                             } else {
-                                crate::native_sources::execute(store, &i, &c.channel_id, &name, &arguments, batched)
+                                crate::native_sources::execute(
+                                    store,
+                                    &i,
+                                    &c.channel_id,
+                                    &name,
+                                    &arguments,
+                                    batched,
+                                )
                             }
                         })
                         .map_err(tool_error)?,
@@ -4644,7 +5521,9 @@ impl CorePolicy {
                 .await;
                 if audit_output {
                     if let Ok(result) = &result {
-                        if let Some(page) = crate::native_skill_receipts::output_page(&result["structuredContent"]) {
+                        if let Some(page) =
+                            crate::native_skill_receipts::output_page(&result["structuredContent"])
+                        {
                             self.record_skill_delivery(channel, vec![page]).await?;
                         }
                     }
@@ -4661,8 +5540,11 @@ impl CorePolicy {
                     self.executor.clone(),
                     self.credential.clone(),
                     arguments,
-                ).await;
-                return crate::native_tool_errors::outcome(result.map(crate::native_sources::reply));
+                )
+                .await;
+                return crate::native_tool_errors::outcome(
+                    result.map(crate::native_sources::reply),
+                );
             }
             if crate::native_sprint_revision::supports(&name) {
                 return crate::native_sprint_revision::execute(
@@ -4706,24 +5588,49 @@ impl CorePolicy {
                     return Err(tool_error(CoreError::Refused("channel_identity_changed")));
                 }
                 let result = crate::native_task_proposals::execute(
-                    &self.executor, self.workspace_state.clone(), self.credential.clone(),
-                    identity, &name, arguments,
-                ).await;
-                return crate::native_tool_errors::outcome(result.map(crate::native_sources::reply));
+                    &self.executor,
+                    self.workspace_state.clone(),
+                    self.credential.clone(),
+                    identity,
+                    &name,
+                    arguments,
+                )
+                .await;
+                return crate::native_tool_errors::outcome(
+                    result.map(crate::native_sources::reply),
+                );
             }
             if name == crate::native_related::TOOL {
                 let state = self.workspace_state.clone();
-                let result = receive(self.executor.read_store(move |store| {
-                    let i = store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))?;
-                    if !same(&i, &expected) {
-                        return Err(CoreError::Refused("channel_identity_changed"));
-                    }
-                    crate::native_documents::validate(&i, crate::native_related::TOOL, &arguments)?;
-                    let value = crate::native_related::read(store, state.as_deref(), &i, &arguments)?;
-                    crate::native_documents::authenticate(store, &c, &i)?;
-                    Ok(value)
-                }).map_err(tool_error)?).await;
-                return crate::native_tool_errors::outcome(result.map(crate::native_sources::reply));
+                let result = receive(
+                    self.executor
+                        .read_store(move |store| {
+                            let i = store.read(|db| {
+                                channels::authenticate(db, &c.channel_id, c.secret(), true)
+                            })?;
+                            if !same(&i, &expected) {
+                                return Err(CoreError::Refused("channel_identity_changed"));
+                            }
+                            crate::native_documents::validate(
+                                &i,
+                                crate::native_related::TOOL,
+                                &arguments,
+                            )?;
+                            let value = crate::native_related::read(
+                                store,
+                                state.as_deref(),
+                                &i,
+                                &arguments,
+                            )?;
+                            crate::native_documents::authenticate(store, &c, &i)?;
+                            Ok(value)
+                        })
+                        .map_err(tool_error)?,
+                )
+                .await;
+                return crate::native_tool_errors::outcome(
+                    result.map(crate::native_sources::reply),
+                );
             }
             if crate::native_documents::read_only(&name) {
                 // A read tool runs on the reader pool, never queued behind the writer
@@ -4733,16 +5640,28 @@ impl CorePolicy {
                 let state = self.workspace_state.clone();
                 let (rc, rexpected, rname, rarguments) =
                     (c.clone(), expected.clone(), name.clone(), arguments.clone());
-                let read = receive(self.executor.read_store(move |store| {
-                    let i = store.read(|db| channels::authenticate(db, &rc.channel_id, rc.secret(), true))?;
-                    if !same(&i, &rexpected) {
-                        return Err(CoreError::Refused("channel_identity_changed"));
-                    }
-                    let (value, receipt) = crate::native_documents::workspace_read_tool(
-                        store, state.as_deref(), &rc, &i, &rname, &rarguments,
-                    )?;
-                    Ok((i, value, receipt))
-                }).map_err(tool_error)?).await;
+                let read = receive(
+                    self.executor
+                        .read_store(move |store| {
+                            let i = store.read(|db| {
+                                channels::authenticate(db, &rc.channel_id, rc.secret(), true)
+                            })?;
+                            if !same(&i, &rexpected) {
+                                return Err(CoreError::Refused("channel_identity_changed"));
+                            }
+                            let (value, receipt) = crate::native_documents::workspace_read_tool(
+                                store,
+                                state.as_deref(),
+                                &rc,
+                                &i,
+                                &rname,
+                                &rarguments,
+                            )?;
+                            Ok((i, value, receipt))
+                        })
+                        .map_err(tool_error)?,
+                )
+                .await;
                 match read {
                     Err(e) if e.code() == "storage_read_lane" => {}
                     Err(e) => return Err(tool_error(e)),
@@ -4750,7 +5669,9 @@ impl CorePolicy {
                         if let Some(receipt) = receipt {
                             let required = receipt.required();
                             if required && batched {
-                                return Err(tool_error(CoreError::Refused("required_report_direct_read")));
+                                return Err(tool_error(CoreError::Refused(
+                                    "required_report_direct_read",
+                                )));
                             }
                             let committed = self
                                 .executor
@@ -4760,9 +5681,11 @@ impl CorePolicy {
                                 receive(committed).await.map_err(tool_error)?;
                             }
                         }
-                        // The inline budget of `native_commands::defer_json`: only an
-                        // oversized reply needs the writer, to store its deferred body.
-                        let value = if serde_json::to_vec(&value).map_or(0, |b| b.len()) <= 32768 {
+                        // Only an oversized direct reply needs the writer here. A batch
+                        // measures the original structured result at its own boundary.
+                        let value = if batched
+                            || serde_json::to_vec(&value).map_or(0, |b| b.len()) <= 32768
+                        {
                             value
                         } else {
                             receive(
@@ -4792,14 +5715,28 @@ impl CorePolicy {
                                 return Err(CoreError::Refused("channel_identity_changed"));
                             }
                             if crate::native_documents::read_only(&name) {
-                                crate::native_documents::execute_workspace_read(store, state.as_deref(), &c, &i, &name, &arguments, batched)
+                                crate::native_documents::execute_workspace_read(
+                                    store,
+                                    state.as_deref(),
+                                    &c,
+                                    &i,
+                                    &name,
+                                    &arguments,
+                                    batched,
+                                )
                             } else {
-                                match crate::native_documents::execute(store, &c, &i, &name, &arguments) {
-                                    Err(CoreError::Refused(code @ ("deliverable_output_missing" | "deliverable_output_wrong_node" | "deliverable_output_duplicate"))) => {
-                                        Ok(crate::native_results::refusal_reply_with(code, None))
-                                    }
+                                match crate::native_documents::execute(
+                                    store, &c, &i, &name, &arguments,
+                                ) {
+                                    Err(CoreError::Refused(
+                                        code @ ("deliverable_output_missing"
+                                        | "deliverable_output_wrong_node"
+                                        | "deliverable_output_duplicate"),
+                                    )) => Ok(crate::native_results::refusal_reply_with(code, None)),
                                     Err(CoreError::Refused("publication_language_mismatch")) => {
-                                        use crate::native_publication_language::{REPORT_LANGUAGE, reply};
+                                        use crate::native_publication_language::{
+                                            reply, REPORT_LANGUAGE,
+                                        };
                                         Ok(reply(REPORT_LANGUAGE, "report"))
                                     }
                                     result => result,
@@ -4851,7 +5788,9 @@ impl CorePolicy {
                     return Err(Error::Refused("channel_identity_changed"));
                 }
                 let Some(catalogue) = self.project_skills.get() else {
-                    return Ok(crate::native_tool_errors::reply("project_skills_unavailable"));
+                    return Ok(crate::native_tool_errors::reply(
+                        "project_skills_unavailable",
+                    ));
                 };
                 return Ok(match catalogue.page(&arguments) {
                     Ok(page) => crate::native_sources::reply(page),
@@ -4900,7 +5839,12 @@ impl CorePolicy {
                 let result = tokio::task::spawn_blocking(move || {
                     let skill = arguments["skill"].as_str().unwrap_or("");
                     if valid {
-                        crate::native_skills::read_published(&root, &profile, skill, catalogue.as_deref().filter(|_| project))
+                        crate::native_skills::read_published(
+                            &root,
+                            &profile,
+                            skill,
+                            catalogue.as_deref().filter(|_| project),
+                        )
                     } else {
                         crate::native_skills::invalid(skill, &profile, project)
                     }
@@ -4908,8 +5852,14 @@ impl CorePolicy {
                 .await
                 .map_err(|_| Error::Unknown)?;
                 if !batched && result["isError"] == false {
-                    if let Some(skill) = crate::native_skill_receipts::body_metadata(&result["structuredContent"]) {
-                        self.record_skill_delivery(channel, vec![crate::native_skill_receipts::Delivery::Inline(skill)]).await?;
+                    if let Some(skill) =
+                        crate::native_skill_receipts::body_metadata(&result["structuredContent"])
+                    {
+                        self.record_skill_delivery(
+                            channel,
+                            vec![crate::native_skill_receipts::Delivery::Inline(skill)],
+                        )
+                        .await?;
                     }
                 }
                 return Ok(result);
@@ -4950,18 +5900,18 @@ impl CorePolicy {
                     "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?)",
                     (&task,&actor,&key),|r|r.get::<_,bool>(0))?)).map_err(tool_error)?).await.map_err(tool_error)?;
                 if !replay {
-                    if let Err(error) =
-                        crate::native_effects::plan_preflight(
-                            self.root.clone(), self.worktree.as_ref().map(|_| self.logical.clone()), &arguments["plan"],
-                        )
-                            .await
+                    if let Err(error) = crate::native_effects::plan_preflight(
+                        self.root.clone(),
+                        self.worktree.as_ref().map(|_| self.logical.clone()),
+                        &arguments["plan"],
+                    )
+                    .await
                     {
                         return Ok(content_refusal("plan", error, Some(&arguments["plan"])));
                     }
                 }
             }
             if name == "result_submit" {
-                self.supersede_uncited_commands(&arguments).await;
                 let mut evidence = if channel.stage.as_deref() == Some("review")
                     || arguments["checks"]
                         .as_array()
@@ -4984,78 +5934,120 @@ impl CorePolicy {
                 }
                 let delivery_root = self.root.clone();
                 let delivery_scoped = self.worktree.is_some();
-                let outcome = receive(
-                    self.executor
-                        .publication(move |store| {
-                            let i = store.read(|db| {
-                                channels::authenticate(db, &c.channel_id, c.secret(), true)
-                            })?;
-                            if !same(&i, &expected) {
-                                return Err(CoreError::Refused("channel_identity_changed"));
-                            }
-                            let submitted = (|| {
-                                let tools = cortex_engine::schema::catalogue(
-                                    &i.role,
-                                    i.profile.as_deref(),
-                                    i.stage.as_deref(),
-                                )
-                                .map_err(engine_error_to_core)?;
-                                let tool = tools
-                                    .iter()
-                                    .find(|t| t["name"] == name)
-                                    .ok_or(CoreError::Refused("tool_refused"))?;
-                                cortex_engine::schema::validate(&tool["inputSchema"], &arguments)
-                                    .map_err(|_| CoreError::Refused("invalid_arguments"))?;
-                                crate::native_results::submit(store, &c, &i, &arguments, evidence)
-                            })();
-                            // A refusal names exactly what is missing: report sections, or
-                            // the items the worker still has to do in this same session.
-                            let missing = match &submitted {
-                                Err(error) => crate::native_results::refusal_missing(
-                                    store,
-                                    &c,
-                                    &i,
-                                    &arguments,
-                                    error.code(),
-                                ),
-                                _ => None,
-                            };
-                            // Every refusal of an authenticated worker's result is retained
-                            // by its code and named items, so the owner can see why no
-                            // result exists and a continuation can repeat what is open.
-                            if let Err(error) = &submitted {
-                                let _ = crate::native_results::record_refusal(
-                                    store,
-                                    &c,
-                                    &i,
-                                    error.code(),
-                                    missing.as_deref(),
-                                );
-                            }
-                            // A review coverage refusal carries the current pages of what is
-                            // missing, read for the reviewer on its channel (counts as read).
-                            let inline = match (&submitted, missing.as_deref()) {
-                                (Err(error), Some(items)) => crate::native_review_delivery::inline(
-                                    store, &c, &i, &delivery_root, delivery_scoped, error.code(), items,
-                                ),
-                                _ => None,
-                            };
-                            Ok((submitted, missing, inline))
-                        })
-                        .map_err(tool_error)?,
-                )
+                let cited: Vec<String> = arguments["checks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|check| check["tool_call_ref"].as_str().map(str::to_owned))
+                    .collect();
+                let cleanup_channel = c.channel_id.clone();
+                let commands = self.commands.clone();
+                let superseded_commands = commands
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|(reference, command)| {
+                        command.channel == cleanup_channel && !cited.contains(reference)
+                    })
+                    .map(|(reference, _)| reference.clone())
+                    .collect::<Vec<_>>();
+                let outcome = self
+                    .executor
+                    .publication(move |store| {
+                        let i = store.read(|db| {
+                            channels::authenticate(db, &c.channel_id, c.secret(), true)
+                        })?;
+                        if !same(&i, &expected) {
+                            return Err(CoreError::Refused("channel_identity_changed"));
+                        }
+                        let submitted = (|| {
+                            let tools = cortex_engine::schema::catalogue(
+                                &i.role,
+                                i.profile.as_deref(),
+                                i.stage.as_deref(),
+                            )
+                            .map_err(engine_error_to_core)?;
+                            let tool = tools
+                                .iter()
+                                .find(|t| t["name"] == name)
+                                .ok_or(CoreError::Refused("tool_refused"))?;
+                            cortex_engine::schema::validate(&tool["inputSchema"], &arguments)
+                                .map_err(|_| CoreError::Refused("invalid_arguments"))?;
+                            crate::native_results::submit(
+                                store,
+                                &c,
+                                &i,
+                                &arguments,
+                                evidence,
+                                &superseded_commands,
+                            )
+                        })();
+                        // A refusal names exactly what is missing: report sections, or
+                        // the items the worker still has to do in this same session.
+                        let missing = match &submitted {
+                            Err(error) => crate::native_results::refusal_missing(
+                                store,
+                                &c,
+                                &i,
+                                &arguments,
+                                error.code(),
+                            ),
+                            _ => None,
+                        };
+                        // Every refusal of an authenticated worker's result is retained
+                        // by its code and named items, so the owner can see why no
+                        // result exists and a continuation can repeat what is open.
+                        if let Err(error) = &submitted {
+                            let _ = crate::native_results::record_refusal(
+                                store,
+                                &c,
+                                &i,
+                                error.code(),
+                                missing.as_deref(),
+                                &superseded_commands,
+                            );
+                        }
+                        // A review coverage refusal carries the current pages of what is
+                        // missing, read for the reviewer on its channel (counts as read).
+                        let inline = match (&submitted, missing.as_deref()) {
+                            (Err(error), Some(items)) => crate::native_review_delivery::inline(
+                                store,
+                                &c,
+                                &i,
+                                &delivery_root,
+                                delivery_scoped,
+                                error.code(),
+                                items,
+                            ),
+                            _ => None,
+                        };
+                        Ok((submitted, missing, inline))
+                    })
+                    .map_err(tool_error)?;
+                // Once the result commits it revokes this exact attempt channel.
+                // Keep cleanup owned even if the submitting call disconnects.
+                let (outcome, missing, inline) = tokio::spawn(async move {
+                    let outcome = receive(outcome).await?;
+                    if outcome.0.is_ok() {
+                        stop_uncited(&commands, &cleanup_channel, &cited).await;
+                    }
+                    Ok::<_, CoreError>(outcome)
+                })
                 .await
+                .map_err(|_| Error::Unknown)?
                 .map_err(tool_error)?;
-                let (outcome, missing, inline) = outcome;
                 return match outcome {
                     Ok(value) => Ok(json!({"content":[{"type":"text","text":value.to_string()}],
                         "structuredContent":value,"isError":false})),
                     // A correctable content refusal goes back to the worker with its code
                     // and correction, so it can submit again in the same turn.
                     Err(error) if crate::native_results::correctable(error.code()) => {
-                        let reply = crate::native_results::refusal_reply_with(error.code(), missing);
+                        let reply =
+                            crate::native_results::refusal_reply_with(error.code(), missing);
                         Ok(match inline {
-                            Some(delivery) => crate::native_review_delivery::attach(reply, delivery),
+                            Some(delivery) => {
+                                crate::native_review_delivery::attach(reply, delivery)
+                            }
                             None => reply,
                         })
                     }
@@ -5067,13 +6059,18 @@ impl CorePolicy {
             let synthesis = matches!(name.as_str(), "synthesis_submit" | "answer_submit");
             // A plan that drops or rewords an outcome of the plan in force is answered with
             // the exact outcomes to carry, so the coordinator corrects it in the same turn.
-            let outcome_plan = (matches!(name.as_str(), "plan_submit" | "steer_plan") && channel.role == "coordinator")
-                .then(|| arguments.get("plan").cloned()).flatten();
+            let outcome_plan = (matches!(name.as_str(), "plan_submit" | "steer_plan")
+                && channel.role == "coordinator")
+                .then(|| arguments.get("plan").cloned())
+                .flatten();
             let steering_source = (name == "steer_plan")
                 .then(|| arguments["source_request"].as_str().map(str::to_owned))
                 .flatten();
             let targeted_steering = name == "steer_plan" && arguments.get("changes").is_some();
-            let outcome_key = arguments["request_key"].as_str().unwrap_or_default().to_owned();
+            let outcome_key = arguments["request_key"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
             let outcome_relief = name == "plan_submit";
             let execution_root = self.root.clone();
             let execution_checkout = self.worktree_receipt();
@@ -5103,7 +6100,8 @@ impl CorePolicy {
                         .await
                         .map_err(tool_error)?;
                     if let Some(checkout) = self.worktree_receipt() {
-                        evidence.checkout_evidence = Some(json!({"checkout":checkout,"cwd":execution_root}));
+                        evidence.checkout_evidence =
+                            Some(json!({"checkout":checkout,"cwd":execution_root}));
                     }
                     Some(evidence)
                 } else {
@@ -5198,7 +6196,7 @@ impl CorePolicy {
                                 if let Some(evidence) = answer_evidence.as_mut() {
                                     crate::native_change_set::bind_task_files_tx(db, &execution_root, &i.task, evidence)?;
                                 }
-                                gap_reply(db, &i.task, lifecycle::reconciliation::submit_answer_tx(db,&i.task,&c.channel_id,key,&arguments,answer_evidence.as_ref()))
+                                gap_reply(db, &i.task, lifecycle::reconciliation::submit_answer_tx(db,&i.task,&c.channel_id,key,&arguments,answer_evidence.as_ref()), answer_evidence.as_ref())
                             }
                             _ => Err(CoreError::Refused("tool_refused")),
                         }
@@ -5212,13 +6210,30 @@ impl CorePolicy {
                         let code = *code;
                         let c = self.credential.clone();
                         let expected = channel.clone();
-                        receive(self.executor.write(move |db| {
-                            let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
-                            if !same(&i, &expected) {
-                                return Err(CoreError::Refused("channel_identity_changed"));
-                            }
-                            lifecycle::steering::record_amendment_refusal_tx(db, &i, &c.channel_id, &source, code)
-                        }).map_err(tool_error)?).await.map_err(tool_error)?;
+                        receive(
+                            self.executor
+                                .write(move |db| {
+                                    let i = channels::authenticate(
+                                        db,
+                                        &c.channel_id,
+                                        c.secret(),
+                                        true,
+                                    )?;
+                                    if !same(&i, &expected) {
+                                        return Err(CoreError::Refused("channel_identity_changed"));
+                                    }
+                                    lifecycle::steering::record_amendment_refusal_tx(
+                                        db,
+                                        &i,
+                                        &c.channel_id,
+                                        &source,
+                                        code,
+                                    )
+                                })
+                                .map_err(tool_error)?,
+                        )
+                        .await
+                        .map_err(tool_error)?;
                     }
                     Ok(receipt) if receipt["changed"] == true => {
                         crate::native_pipeline::publish(&self.executor, &channel.task, None).await;
@@ -5227,9 +6242,19 @@ impl CorePolicy {
                 }
             }
             let value = match value {
-                Err(CoreError::Refused("owner_decision_prior_answer_incomplete")) =>
-                    return Ok(crate::native_tool_errors::reply("owner_decision_prior_answer_incomplete")),
-                Err(CoreError::Refused(code @ ("plan_outcome_dropped" | "plan_outcome_statement_required" | "plan_outcome_uncovered" | "plan_outcome_unknown" | "plan_outcome_deferral_conflict" | "plan_outcome_deferral_reason_required"))) if outcome_plan.is_some() => {
+                Err(CoreError::Refused("owner_decision_prior_answer_incomplete")) => {
+                    return Ok(crate::native_tool_errors::reply(
+                        "owner_decision_prior_answer_incomplete",
+                    ))
+                }
+                Err(CoreError::Refused(
+                    code @ ("plan_outcome_dropped"
+                    | "plan_outcome_statement_required"
+                    | "plan_outcome_uncovered"
+                    | "plan_outcome_unknown"
+                    | "plan_outcome_deferral_conflict"
+                    | "plan_outcome_deferral_reason_required"),
+                )) if outcome_plan.is_some() => {
                     let i = self.identity(true).await?;
                     let plan = outcome_plan.unwrap_or_default();
                     let c = self.credential.clone();
@@ -5251,12 +6276,25 @@ impl CorePolicy {
                         .await.map_err(tool_error)?;
                     return Ok(reply);
                 }
-                Err(error) if targeted_steering && matches!(error.code(),
-                    "active_plan_changed" | "active_plan_duplicate_change" | "active_plan_unknown_task" |
-                    "active_plan_node_already_claimed" | "active_plan_outcome_already_exists" |
-                    "plan_outcome_uncovered" | "plan_outcome_unknown" | "plan_outcome_deferral_conflict" |
-                    "plan_outcome_deferral_reason_required" | "dependency_cycle" | "unknown_dependency") =>
-                    return Ok(content_refusal("steering amendment", error, None)),
+                Err(error)
+                    if targeted_steering
+                        && matches!(
+                            error.code(),
+                            "active_plan_changed"
+                                | "active_plan_duplicate_change"
+                                | "active_plan_unknown_task"
+                                | "active_plan_node_already_claimed"
+                                | "active_plan_outcome_already_exists"
+                                | "plan_outcome_uncovered"
+                                | "plan_outcome_unknown"
+                                | "plan_outcome_deferral_conflict"
+                                | "plan_outcome_deferral_reason_required"
+                                | "dependency_cycle"
+                                | "unknown_dependency"
+                        ) =>
+                {
+                    return Ok(content_refusal("steering amendment", error, None))
+                }
                 other => other.map_err(tool_error)?,
             };
             if synthesis || value["isError"] == true {
@@ -5303,8 +6341,20 @@ fn content_refusal(what: &str, error: CoreError, plan: Option<&Value>) -> Value 
         "message": format!("No {what} was recorded ({code}).{hint} Correct the proposal and submit it again."),
     });
     // The items to fix, named (uncovered, unknown_delivers, ...), like the outcome refusals.
-    if let (Some(plan), true) = (plan, matches!(code, "plan_outcome_uncovered" | "plan_outcome_unknown" | "plan_outcome_deferral_conflict" | "plan_outcome_deferral_reason_required")) {
-        if let (Some(extra), Some(fields)) = (lifecycle::plan::outcome_diagnosis(plan).as_object(), value.as_object_mut()) {
+    if let (Some(plan), true) = (
+        plan,
+        matches!(
+            code,
+            "plan_outcome_uncovered"
+                | "plan_outcome_unknown"
+                | "plan_outcome_deferral_conflict"
+                | "plan_outcome_deferral_reason_required"
+        ),
+    ) {
+        if let (Some(extra), Some(fields)) = (
+            lifecycle::plan::outcome_diagnosis(plan).as_object(),
+            value.as_object_mut(),
+        ) {
             fields.extend(extra.clone());
             fields.insert("field".into(), json!("plan.outcomes"));
         }
@@ -5321,11 +6371,19 @@ fn outcome_refusal(
     plan: &Value,
 ) -> CoreResult<Value> {
     let previous: Option<Value> = db
-        .query_row("SELECT plan_json FROM runtime_tasks WHERE task_id=?", [task], |r| {
-            r.get::<_, Option<String>>(0)
-        })?
+        .query_row(
+            "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
+            [task],
+            |r| r.get::<_, Option<String>>(0),
+        )?
         .and_then(|p| serde_json::from_str(&p).ok());
-    let value = if matches!(code, "plan_outcome_uncovered" | "plan_outcome_unknown" | "plan_outcome_deferral_conflict" | "plan_outcome_deferral_reason_required") {
+    let value = if matches!(
+        code,
+        "plan_outcome_uncovered"
+            | "plan_outcome_unknown"
+            | "plan_outcome_deferral_conflict"
+            | "plan_outcome_deferral_reason_required"
+    ) {
         let mut value = lifecycle::plan::outcome_diagnosis(plan);
         value["code"] = json!(code);
         value["recorded"] = json!(false);
@@ -5343,7 +6401,9 @@ fn outcome_refusal(
             "missing_outcomes":previous.as_ref().map(|p| lifecycle::plan::dropped_outcomes(p, plan)).unwrap_or_default(),
             "message":"Nothing was recorded. The plan in force names these goal outcomes and the new plan drops or rewords them (missing_outcomes, verbatim). Keep each with its exact id and statement, or send only {\"id\":...} (plus deferred when no task delivers it) and the runtime fills the recorded statement; add a new outcome instead of rewording one. Submit the corrected plan again now; after three identical refusals the runtime keeps the missing outcomes itself (deferred, still owed)."})
     };
-    Ok(json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":true}))
+    Ok(
+        json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":true}),
+    )
 }
 fn engine_error_to_core(_: Error) -> CoreError {
     CoreError::Refused("invalid_native_tool")
@@ -5360,6 +6420,7 @@ fn synthesis_reply(
         db,
         task,
         lifecycle::reconciliation::submit_synthesis_tx(db, task, arguments),
+        None,
     )
 }
 /// `synthesis_submit` and `answer_submit` share their disclosure refusals; both
@@ -5368,9 +6429,18 @@ fn gap_reply(
     db: &rusqlite::Transaction<'_>,
     task: &str,
     submitted: CoreResult<Value>,
+    answer_evidence: Option<&EvidenceSnapshot>,
 ) -> CoreResult<Value> {
     let (value, is_error) = match submitted {
         Ok(value) => (value, false),
+        Err(CoreError::Refused("sprint_plan_completion_required")) => (
+            json!({
+                "code":"sprint_plan_completion_required",
+                "recorded":false,
+                "message":"Submit the sprint plan with sprint_plan_submit using the study evidence. Once its newest submission passes independent review and verification, submit the synthesis."
+            }),
+            true,
+        ),
         Err(CoreError::Refused("answer_project_revision_changed")) => (
             json!({
                 "code":"answer_project_revision_changed",
@@ -5380,7 +6450,7 @@ fn gap_reply(
             true,
         ),
         Err(CoreError::Refused("synthesis_gaps_undisclosed")) => {
-            let names = lifecycle::reconciliation::gaps(db, task)?
+            let names = lifecycle::reconciliation::answer_gaps(db, task, answer_evidence)?
                 .into_values()
                 .collect::<Vec<_>>();
             (
@@ -5393,11 +6463,16 @@ fn gap_reply(
                 true,
             )
         }
-        Err(CoreError::Refused(code @ ("completion_goal_not_met" | "final_outcomes_required" | "final_outcome_unknown"))) => {
+        Err(CoreError::Refused(
+            code
+            @ ("completion_goal_not_met" | "final_outcomes_required" | "final_outcome_unknown"),
+        )) => {
             let context: Value = db
-                .query_row("SELECT plan_json FROM runtime_tasks WHERE task_id=?", [task], |r| {
-                    r.get::<_, Option<String>>(0)
-                })?
+                .query_row(
+                    "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
+                    [task],
+                    |r| r.get::<_, Option<String>>(0),
+                )?
                 .and_then(|p| serde_json::from_str::<Value>(&p).ok())
                 .unwrap_or(Value::Null);
             (
@@ -5474,16 +6549,29 @@ pub(super) mod display_language {
         /// Worker narration: prose that is not English is not shown.
         pub(crate) fn new(language: &'static str) -> Self {
             Self {
-                language, identity: None, pending: String::new(), chunks: Vec::new(),
-                at_line_start: true, fence: None, quote: None, coordinator: false,
-                held: Vec::new(), held_bytes: 0, correcting: false, replacement: None, line_has_text: false,
+                language,
+                identity: None,
+                pending: String::new(),
+                chunks: Vec::new(),
+                at_line_start: true,
+                fence: None,
+                quote: None,
+                coordinator: false,
+                held: Vec::new(),
+                held_bytes: 0,
+                correcting: false,
+                replacement: None,
+                line_has_text: false,
             }
         }
 
         /// The owner's coordinator chat in the selected language: mismatched prose is
         /// withheld for one correction request (see [`Stream::begin_correction`]).
         pub(crate) fn coordinator(language: &'static str) -> Self {
-            Self { coordinator: true, ..Self::new(language) }
+            Self {
+                coordinator: true,
+                ..Self::new(language)
+            }
         }
 
         /// Start the turn's single correction: take the withheld prose and its
@@ -5496,8 +6584,10 @@ pub(super) mod display_language {
             self.replacement = Some(Vec::new());
             self.held_bytes = 0;
             let held = std::mem::take(&mut self.held);
-            let text = held.iter()
-                .filter_map(|v| v["update"]["content"]["text"].as_str()).collect();
+            let text = held
+                .iter()
+                .filter_map(|v| v["update"]["content"]["text"].as_str())
+                .collect();
             Some((text, held))
         }
 
@@ -5508,12 +6598,19 @@ pub(super) mod display_language {
             std::mem::take(&mut self.held)
         }
 
-        pub(crate) fn take_restatement(&mut self, stop: Option<&str>, tripped: bool) -> Option<Vec<Value>> {
+        pub(crate) fn take_restatement(
+            &mut self,
+            stop: Option<&str>,
+            tripped: bool,
+        ) -> Option<Vec<Value>> {
             let updates = self.replacement.take()?;
             if stop != Some("end_turn") || tripped {
                 return None;
             }
-            let text: String = updates.iter().filter_map(|v| v["update"]["content"]["text"].as_str()).collect();
+            let text: String = updates
+                .iter()
+                .filter_map(|v| v["update"]["content"]["text"].as_str())
+                .collect();
             let marker = crate::native_instructions::CHAT_LANGUAGE_CORRECTION;
             (!text.trim().is_empty() && !text.contains(marker) && !marker.starts_with(text.trim()))
                 .then_some(updates)
@@ -5523,10 +6620,13 @@ pub(super) mod display_language {
             let update = &params["update"];
             let text = (update["sessionUpdate"] == "agent_message_chunk"
                 && update["content"]["type"] == "text")
-                .then(|| update["content"]["text"].as_str()).flatten();
+                .then(|| update["content"]["text"].as_str())
+                .flatten();
             let Some(text) = text else {
-                let mut visible = if matches!(update["sessionUpdate"].as_str(),
-                    Some("tool_call" | "tool_call_update")) {
+                let mut visible = if matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some("tool_call" | "tool_call_update")
+                ) {
                     self.finish()
                 } else {
                     Vec::new()
@@ -5555,13 +6655,16 @@ pub(super) mod display_language {
                 let sentence = character.is_whitespace()
                     && self.pending.ends_with(['.', '?', '!'])
                     && !self.pending.trim_start().starts_with('>')
-                    && quotation_after(&self.pending, self.quote.clone(), self.line_has_text).is_none();
+                    && quotation_after(&self.pending, self.quote.clone(), self.line_has_text)
+                        .is_none();
                 self.pending.push(character);
                 chunk += character.len_utf8();
                 let code = self.fence.is_some() || self.fence_marker().is_some();
                 // A line break inside an open inline quotation does not end the segment.
                 let line = character == '\n'
-                    && (code || quotation_after(&self.pending, self.quote.clone(), self.line_has_text).is_none());
+                    && (code
+                        || quotation_after(&self.pending, self.quote.clone(), self.line_has_text)
+                            .is_none());
                 if line || self.pending.len() >= MAX_TAIL || (sentence && !code) {
                     self.chunks.push(std::mem::take(&mut chunk));
                     self.flush(character == '\n', &mut visible);
@@ -5592,7 +6695,10 @@ pub(super) mod display_language {
                 return None;
             }
             let line = self.pending.trim_start();
-            let marker = line.as_bytes().first().copied()
+            let marker = line
+                .as_bytes()
+                .first()
+                .copied()
                 .filter(|b| matches!(b, b'`' | b'~'))?;
             let width = line.bytes().take_while(|b| *b == marker).count();
             (width >= 3).then(|| (marker, width, &line[width..]))
@@ -5606,7 +6712,9 @@ pub(super) mod display_language {
             let mut code = self.fence.is_some();
             if let Some((mark, width, rest)) = marker {
                 match self.fence {
-                    Some((open_mark, open_width)) if mark == open_mark && width >= open_width && rest.trim().is_empty() => {
+                    Some((open_mark, open_width))
+                        if mark == open_mark && width >= open_width && rest.trim().is_empty() =>
+                    {
                         self.fence = None;
                     }
                     None if mark == b'~' || !rest.contains('`') => {
@@ -5622,7 +6730,8 @@ pub(super) mod display_language {
                 false
             } else {
                 let mut open = self.quote.take();
-                let mismatch = mismatch_from(self.language, &self.pending, &mut open, self.line_has_text);
+                let mismatch =
+                    mismatch_from(self.language, &self.pending, &mut open, self.line_has_text);
                 self.quote = open;
                 mismatch
             };
@@ -5636,7 +6745,8 @@ pub(super) mod display_language {
                 segment.push(self.message(self.pending[offset..offset + length].to_owned()));
                 offset += length;
             }
-            let shown = !mismatch || self.correcting
+            let shown = !mismatch
+                || self.correcting
                 || (self.coordinator && self.held_bytes + self.pending.len() > MAX_HELD);
             if shown {
                 visible.extend(segment);
@@ -5649,7 +6759,10 @@ pub(super) mod display_language {
         }
 
         fn message(&self, text: String) -> Value {
-            let (session, id) = self.identity.as_ref().expect("pending text has an identity");
+            let (session, id) = self
+                .identity
+                .as_ref()
+                .expect("pending text has an identity");
             let mut update = json!({"sessionUpdate":"agent_message_chunk",
                 "content":{"type":"text","text":text}});
             if !id.is_null() {
@@ -5664,23 +6777,37 @@ pub(super) mod display_language {
         use super::*;
 
         fn shown(updates: &[Value]) -> String {
-            updates.iter().filter_map(|v| v["update"]["content"]["text"].as_str()).collect()
+            updates
+                .iter()
+                .filter_map(|v| v["update"]["content"]["text"].as_str())
+                .collect()
         }
 
         #[test]
         fn worker_narration_in_another_language_is_not_shown() {
             let mut stream = Stream::new("en");
-            assert!(stream.push(chunk("one", "Проверьте отчёт и выберите вариант.")).is_empty());
+            assert!(stream
+                .push(chunk("one", "Проверьте отчёт и выберите вариант."))
+                .is_empty());
             assert!(stream.finish().is_empty());
             assert!(stream.begin_correction().is_none());
             assert!(stream.release().is_empty());
         }
 
         #[test]
-        fn mismatched_coordinator_prose_is_withheld_for_one_correction_and_the_restatement_is_shown() {
+        fn mismatched_coordinator_prose_is_withheld_for_one_correction_and_the_restatement_is_shown(
+        ) {
             for (language, text, restated) in [
-                ("ru", "Please review the report.", "Проверьте, пожалуйста, отчёт."),
-                ("en", "Проверьте отчёт и выберите вариант.", "Please review the report and choose an option."),
+                (
+                    "ru",
+                    "Please review the report.",
+                    "Проверьте, пожалуйста, отчёт.",
+                ),
+                (
+                    "en",
+                    "Проверьте отчёт и выберите вариант.",
+                    "Please review the report and choose an option.",
+                ),
             ] {
                 let mut stream = Stream::coordinator(language);
                 assert!(stream.push(chunk("one", text)).is_empty());
@@ -5692,15 +6819,22 @@ pub(super) mod display_language {
                 let (withheld, originals) = stream.begin_correction().unwrap();
                 assert_eq!(withheld, format!("{text}{text}"));
                 assert_eq!(shown(&originals), withheld);
-                assert!(originals.iter().all(|v| v["update"]["messageId"].is_string()));
-                let prompt = crate::native_instructions::chat_language_correction(language, &withheld);
+                assert!(originals
+                    .iter()
+                    .all(|v| v["update"]["messageId"].is_string()));
+                let prompt =
+                    crate::native_instructions::chat_language_correction(language, &withheld);
                 assert!(prompt.starts_with(crate::native_instructions::CHAT_LANGUAGE_CORRECTION));
                 assert!(prompt.ends_with(&withheld));
                 // The restatement reaches the feed; no internal notice is ever shown.
                 assert!(updates_not_visible_until_completed(&mut stream, restated));
                 let updates = stream.take_restatement(Some("end_turn"), false).unwrap();
                 assert_eq!(shown(&updates), restated);
-                for notice in ["Часть сообщения скрыта", "Part of the message was withheld", "correction"] {
+                for notice in [
+                    "Часть сообщения скрыта",
+                    "Part of the message was withheld",
+                    "correction",
+                ] {
                     assert!(!shown(&updates).contains(notice));
                 }
                 // Bounded: no second correction in the same turn.
@@ -5711,10 +6845,15 @@ pub(super) mod display_language {
         #[test]
         fn a_restatement_that_still_mismatches_is_shown_unchanged_without_another_correction() {
             let mut stream = Stream::coordinator("ru");
-            assert!(stream.push(chunk("one", "Please review the report.")).is_empty());
+            assert!(stream
+                .push(chunk("one", "Please review the report."))
+                .is_empty());
             stream.finish();
             assert!(stream.begin_correction().is_some());
-            assert!(updates_not_visible_until_completed(&mut stream, "Please review the attached report."));
+            assert!(updates_not_visible_until_completed(
+                &mut stream,
+                "Please review the attached report."
+            ));
             let updates = stream.take_restatement(Some("end_turn"), false).unwrap();
             assert_eq!(shown(&updates), "Please review the attached report.");
             assert!(stream.begin_correction().is_none());
@@ -5746,7 +6885,10 @@ pub(super) mod display_language {
                     assert!(stream.push(chunk("two", part)).is_empty());
                 }
                 assert!(stream.finish().is_empty());
-                assert_eq!(shown(&stream.take_restatement(stop, tripped).unwrap_or(held)), original);
+                assert_eq!(
+                    shown(&stream.take_restatement(stop, tripped).unwrap_or(held)),
+                    original
+                );
                 assert!(stream.begin_correction().is_none());
             }
         }
@@ -5777,16 +6919,44 @@ pub(super) mod display_language {
             updates.extend(stream.finish());
             let (withheld, _) = stream.begin_correction().unwrap();
             assert!(withheld.len() <= MAX_HELD);
-            assert_eq!(withheld.len() + shown(&updates).len(), sentence.len() * count);
+            assert_eq!(
+                withheld.len() + shown(&updates).len(),
+                sentence.len() * count
+            );
             assert!(!shown(&updates).is_empty());
         }
 
         #[test]
         fn multiline_inline_quotations_stay_evidence_across_chunks_lines_and_bounded_flushes() {
             for (language, parts, prose) in [
-                ("ru", vec!["Цитата: «The tests passed and the rep", "ort\nis ready for you", " to review.»\n", "Готово."], "Please review the report."),
-                ("ru", vec!["Цитата: “The tests passed.\n", "The report ", "is ready for you to review.” Готово.\n"], "Please review the report."),
-                ("en", vec!["Quote: «Проверка завершена, и отчёт\n", "готов для вашей ", "проверки.» Done.\n"], "Проверьте отчёт и выберите вариант."),
+                (
+                    "ru",
+                    vec![
+                        "Цитата: «The tests passed and the rep",
+                        "ort\nis ready for you",
+                        " to review.»\n",
+                        "Готово.",
+                    ],
+                    "Please review the report.",
+                ),
+                (
+                    "ru",
+                    vec![
+                        "Цитата: “The tests passed.\n",
+                        "The report ",
+                        "is ready for you to review.” Готово.\n",
+                    ],
+                    "Please review the report.",
+                ),
+                (
+                    "en",
+                    vec![
+                        "Quote: «Проверка завершена, и отчёт\n",
+                        "готов для вашей ",
+                        "проверки.» Done.\n",
+                    ],
+                    "Проверьте отчёт и выберите вариант.",
+                ),
             ] {
                 let mut stream = Stream::coordinator(language);
                 let mut updates = Vec::new();
@@ -5796,7 +6966,11 @@ pub(super) mod display_language {
                 // Prose after the quotation is still checked.
                 updates.extend(stream.push(chunk("one", &format!("\n{prose}"))));
                 updates.extend(stream.finish());
-                assert_eq!(shown(&updates), format!("{}\n", parts.concat()), "{language}");
+                assert_eq!(
+                    shown(&updates),
+                    format!("{}\n", parts.concat()),
+                    "{language}"
+                );
                 let (withheld, _) = stream.begin_correction().unwrap();
                 assert_eq!(withheld, prose);
             }
@@ -5848,7 +7022,10 @@ pub(super) mod display_language {
                 updates.extend(stream.push(chunk("one", part)));
             }
             updates.extend(stream.finish());
-            assert_eq!(shown(&updates), format!("{}Итог готов. ", parts[..4].concat()));
+            assert_eq!(
+                shown(&updates),
+                format!("{}Итог готов. ", parts[..4].concat())
+            );
             let (withheld, _) = stream.begin_correction().unwrap();
             assert_eq!(withheld, "The report is ready and can be downloaded.");
         }
@@ -5863,22 +7040,36 @@ pub(super) mod display_language {
             let mut stream = Stream::coordinator("ru");
             let mut updates = Vec::new();
             for text in [
-                "``", "`text\n", "The checks finished and the dashboard is ready.\n",
-                "```\n", "The import ", "was scheduled after all the checks finished.\n",
+                "``",
+                "`text\n",
+                "The checks finished and the dashboard is ready.\n",
+                "```\n",
+                "The import ",
+                "was scheduled after all the checks finished.\n",
                 "Готово. `result.json`",
             ] {
                 updates.extend(stream.push(chunk("message", text)));
             }
             updates.extend(stream.finish());
-            let shown: String = updates.iter()
-                .filter_map(|v| v["update"]["content"]["text"].as_str()).collect();
-            assert!(shown.contains("```text\nThe checks finished and the dashboard is ready.\n```"), "{shown}");
+            let shown: String = updates
+                .iter()
+                .filter_map(|v| v["update"]["content"]["text"].as_str())
+                .collect();
+            assert!(
+                shown.contains("```text\nThe checks finished and the dashboard is ready.\n```"),
+                "{shown}"
+            );
             assert!(!shown.contains("Часть сообщения скрыта"), "{shown}");
             assert!(!shown.contains("The import"), "{shown}");
             assert!(shown.contains("Готово. `result.json`"), "{shown}");
-            assert!(updates.iter().all(|v| v["update"]["messageId"] == "message"));
+            assert!(updates
+                .iter()
+                .all(|v| v["update"]["messageId"] == "message"));
             let (withheld, _) = stream.begin_correction().unwrap();
-            assert_eq!(withheld, "The import was scheduled after all the checks finished.\n");
+            assert_eq!(
+                withheld,
+                "The import was scheduled after all the checks finished.\n"
+            );
         }
     }
 }
@@ -5892,20 +7083,32 @@ pub(super) mod display_language {
 /// Claude's installed ACP adapter identifies its fallback MCP startup notice
 /// explicitly when this host offers no rich notice capability. Normalize it
 /// before inspecting model prose. Keep the typed status, never its CLI hint.
-pub(super) fn normalize_mcp_notice(mut params: Value, engine: EngineKind, language: &str) -> Option<Value> {
-    if let Some(meta) = params.get_mut("update").and_then(|u| u.get_mut("_meta")).and_then(Value::as_object_mut) {
+pub(super) fn normalize_mcp_notice(
+    mut params: Value,
+    engine: EngineKind,
+    language: &str,
+) -> Option<Value> {
+    if let Some(meta) = params
+        .get_mut("update")
+        .and_then(|u| u.get_mut("_meta"))
+        .and_then(Value::as_object_mut)
+    {
         meta.remove("cortexMcpServerStatus");
     }
     let update = &params["update"];
     let meta = &update["_meta"]["claudeCode"];
-    if engine != EngineKind::Claude || update["sessionUpdate"] != "agent_message_chunk"
+    if engine != EngineKind::Claude
+        || update["sessionUpdate"] != "agent_message_chunk"
         || meta["kind"] != "mcpServerStatus"
     {
         return Some(params);
     }
     let server = meta["server"].as_str().filter(|server| {
-        !server.is_empty() && server.len() <= 128
-            && server.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        !server.is_empty()
+            && server.len() <= 128
+            && server
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
     })?;
     let notice = meta["status"].as_str()?;
     let title = match (language, notice) {
@@ -6223,46 +7426,45 @@ pub(crate) mod degenerate {
 async fn stop_channel_commands(commands: &crate::native_commands::Running, channel: &str) {
     let waits = {
         let commands = commands.lock().await;
-        commands.values().filter(|command| command.channel == channel).map(|command| {
-            command.cancel.send_replace(true);
-            command.done.clone()
-        }).collect::<Vec<_>>()
+        commands
+            .values()
+            .filter(|command| command.channel == channel)
+            .map(|command| {
+                request_command_stop(&command.cancel);
+                command.done.clone()
+            })
+            .collect::<Vec<_>>()
     };
     let _ = tokio::time::timeout(Duration::from_secs(6), async {
         for mut done in waits {
             let _ = done.wait_for(|done| *done).await;
         }
-    }).await;
+    })
+    .await;
 }
 
-/// Stops the commands of `task` named in `active` that `cited` does not name, through
-/// the owner's stop path, and waits (bounded) for each to report done.
-async fn stop_uncited(
-    commands: &crate::native_commands::Running,
-    task: &str,
-    active: &[String],
-    cited: &[String],
-) {
-    let mut waits = Vec::new();
-    {
+fn request_command_stop(cancel: &tokio::sync::watch::Sender<bool>) {
+    cancel.send_if_modified(|stopped| !std::mem::replace(stopped, true));
+}
+
+async fn stop_uncited(commands: &crate::native_commands::Running, channel: &str, cited: &[String]) {
+    let waits = {
         let commands = commands.lock().await;
-        for reference in active.iter().filter(|r| !cited.contains(r)) {
-            if let Some(running) = commands.get(reference).filter(|r| r.task == task) {
-                running.cancel.send_replace(true);
-                waits.push(running.done.clone());
-            }
+        commands
+            .iter()
+            .filter(|(reference, command)| command.channel == channel && !cited.contains(reference))
+            .map(|(_, command)| {
+                request_command_stop(&command.cancel);
+                command.done.clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        for mut done in waits {
+            let _ = done.wait_for(|done| *done).await;
         }
-    }
-    for mut done in waits {
-        let _ = tokio::time::timeout(Duration::from_secs(5), async {
-            while !*done.borrow_and_update() {
-                if done.changed().await.is_err() {
-                    break;
-                }
-            }
-        })
-        .await;
-    }
+    })
+    .await;
 }
 
 #[cfg(test)]
@@ -6274,14 +7476,23 @@ mod supersede_tests {
     fn running(task: &str) -> (RunningCommand, watch::Receiver<bool>, watch::Sender<bool>) {
         let (cancel, observed) = watch::channel(false);
         let (done_tx, done) = watch::channel(false);
-        (RunningCommand { task: task.into(), channel: String::new(), cancel, done }, observed, done_tx)
+        (
+            RunningCommand {
+                task: task.into(),
+                channel: task.into(),
+                cancel,
+                done,
+            },
+            observed,
+            done_tx,
+        )
     }
 
     #[tokio::test]
     async fn result_submit_stops_only_uncited_own_commands_and_waits_for_them() {
         let map: crate::native_commands::Running = Default::default();
         let (cited, cited_cancel, _c) = running("t");
-        let (stray, stray_cancel, stray_done) = running("t");
+        let (stray, mut stray_cancel, stray_done) = running("t");
         let mut watcher = stray_cancel.clone();
         let (foreign, foreign_cancel, _f) = running("other");
         {
@@ -6295,12 +7506,19 @@ mod supersede_tests {
             watcher.changed().await.unwrap();
             stray_done.send_replace(true);
         });
-        let active: Vec<String> = ["cited", "stray", "foreign"].map(|n| format!("native-command:{n}")).to_vec();
-        stop_uncited(&map, "t", &active, &["native-command:cited".to_owned()]).await;
-        assert!(*stray_cancel.borrow(), "uncited command stopped");
+        stop_uncited(&map, "t", &["native-command:cited".to_owned()]).await;
+        assert!(*stray_cancel.borrow_and_update(), "uncited command stopped");
         assert!(!*cited_cancel.borrow(), "cited command left running");
         assert!(!*foreign_cancel.borrow(), "another task untouched");
-        assert!(*map.lock().await["native-command:stray"].done.borrow(), "waited for settlement");
+        assert!(
+            *map.lock().await["native-command:stray"].done.borrow(),
+            "waited for settlement"
+        );
+        stop_uncited(&map, "t", &["native-command:cited".to_owned()]).await;
+        assert!(
+            !stray_cancel.has_changed().unwrap(),
+            "stop signal issued once"
+        );
     }
 }
 
@@ -6325,11 +7543,23 @@ mod batch_scheduling_tests {
         let report = |id| json!({"tool":"read_report","arguments":{"report_id":id}});
         let list = json!({"tool":"list_reports","arguments":{}});
         let git = json!({"tool":"project_git","arguments":{"kind":"status","request_key":"git"}});
-        assert_eq!(CorePolicy::batch_group(&[file("a"), file("b"), file("c"), file("d")]), 3);
-        assert_eq!(CorePolicy::batch_group(&[file("a"), list.clone(), report("r")]), 3);
-        assert_eq!(CorePolicy::batch_group(&[file("a"), file("a"), file("b")]), 1);
+        assert_eq!(
+            CorePolicy::batch_group(&[file("a"), file("b"), file("c"), file("d")]),
+            3
+        );
+        assert_eq!(
+            CorePolicy::batch_group(&[file("a"), list.clone(), report("r")]),
+            3
+        );
+        assert_eq!(
+            CorePolicy::batch_group(&[file("a"), file("a"), file("b")]),
+            1
+        );
         assert_eq!(CorePolicy::batch_group(&[report("r"), report("r")]), 1);
-        assert_eq!(CorePolicy::batch_group(&[report("r"), git.clone(), list.clone()]), 1);
+        assert_eq!(
+            CorePolicy::batch_group(&[report("r"), git.clone(), list.clone()]),
+            1
+        );
         assert_eq!(CorePolicy::batch_group(&[git, list]), 1);
     }
 }

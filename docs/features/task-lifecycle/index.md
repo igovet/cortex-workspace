@@ -79,7 +79,10 @@ The no-stop recovery ladder also covers a worker failure whose next action belon
 to another role. The runtime parks the failed assignment and starts one scoped
 handoff-coordinator attempt on a separately authenticated channel. The attempt is
 bound to the current task revision and node; it cannot cancel unrelated work or
-silently retry the same handoff. If the handoff is unsupported, ends without its
+silently retry the same handoff. Review-created repairs can be retried under
+the same rules. When essential writes exceed the failed node's authority, the
+handoff records the reason and the required paths for the next planning turn.
+If the handoff is unsupported, ends without its
 required action, or fails repeatedly, the task returns to ordinary coordinator
 recovery (or a durable terminal fallback) with the failure recorded.
 
@@ -109,7 +112,11 @@ service restart. The runtime fences the old worker and records a replacement con
 with the saved decision; it does not revive the engine or transfer access grants.
 Resume continues from the saved state: open and ready worker waits and pending
 coordinator or worker questions stay answerable, and work that Pause interrupted
-resumes through lost-worker retry or coordinator recovery. It never interrupts,
+resumes through lost-worker retry or coordinator recovery. If Pause interrupts
+delivery of a recorded command exit, the affected branch's replacement receives
+that outcome in its recovery context. This includes nonzero exits and preserves
+the current revision and other completed work. Resume never reruns that command.
+It never interrupts,
 cancels or replans, and never invents a user message or answer. Only explicit Retry
 and an owner message to a waiting, held or reopened task replan at once; a message to
 a working task interrupts nothing and reaches the coordinator at its next boundary
@@ -237,7 +244,25 @@ Every structural gate passed; none compared the result with the goal.
   Each outcome is delivered by a task (`delivers`) or explicitly `deferred` with its
   reason (`plan_outcome_uncovered`, `plan_outcome_unknown`,
   `plan_outcome_deferral_reason_required`, `plan_outcome_deferral_conflict`). A
-  deferred outcome stays owed. A replan, a steering amendment (`steer_plan`) or a
+  deferred outcome stays owed. A deferral may additionally set
+  `after_verification: true` when it has a reason and the plan declares
+  verification commands. A new plan with such a deferral lists the outcome IDs
+  its verification commands require in `verification_requires_outcomes`. Tool
+  preflights that need no outcomes use an empty list. A check that needs the
+  finished audio belongs in the phase that produces it. Admission rejects a
+  required input that is scheduled after the check. Publication can be deferred
+  until the local work passes its checks and still requires its usual authorization.
+  An exact independent approval can then
+  proceed to those checks; only a complete, non-truncated pass bound to that
+  approval records `VERIFIED_OUTCOMES_PENDING` and returns planning to the
+  coordinator specifically for the deferred outcomes. Their later execution
+  still needs its ordinary consent, review and verification. An ordinary
+  deferral remains an unmet outcome and the approval returns to planning without
+  running verification. For accepted legacy plans without the versioned outcome
+  contract, the runtime recognizes only explicit recorded deferrals when at
+  least one other outcome was delivered and every remaining outcome was deferred;
+  runtime-restored dropped outcomes and incomplete cases do not qualify. A replan,
+  a steering amendment (`steer_plan`) or a
   continuation keeps every outcome of the plan in force with the same id and
   statement and may add new ones (`plan_outcome_dropped`), so an owner message can
   add an outcome but a plan can never drop one. A changed statement is refused like a
@@ -353,13 +378,12 @@ REVIEW_CHANGES_REQUESTED is a repair, not the initial review itself. Verificatio
 failure/revision, reopened work and returns to the coordinator are conservative
 fallbacks too.
 
-The deterministic user-facing text says the work is done, quotes the submitted
-execution summaries, then lists changed file paths when there are any. Summaries
-are attributed as the work summary, not promoted to runtime-verified semantic
-facts. Their whitespace is flattened and Markdown punctuation escaped; review
-prose, report bodies and internal check records are not included. The runtime
-keeps detailed evidence in the task record and reports. Labels follow the selected
-English or Russian chat language; quoted summaries retain their submitted language.
+The deterministic result starts with the submitted execution summaries and then
+lists changed file paths when there are any. The task record identifies the
+summaries as worker submissions. The runtime flattens their whitespace and
+escapes Markdown punctuation. The task record and reports retain review prose,
+report bodies and internal check records. The changed-files label follows the
+selected English or Russian chat language. Summaries retain their submitted language.
 Missing/blank summaries, summaries over 1,600 characters in total, or non-whitespace
 control/format characters keep coordinator synthesis rather than discarding result
 content or caveats. Filenames containing backticks, control/format characters or
@@ -550,7 +574,7 @@ A task that an Automatic sprint started is bound at start to `AUTOMATIC_POLICY_B
 
 The service records `planningSprintId` with the planning draft, so native task reads identify it even before the sprint links it as `planningTaskId`. This field is not sprint membership and does not start planning. Existing linked drafts without it continue to use the sprint's link. Workspace uses both signals to keep planners out of public task lists, including on the cached board, and shows planning history and recovery in one sprint Conversation.
 
-A sprint's planning task is bound at Start to the runtime's sprint planning policy (`SPRINT_PLANNING_BOUND`), a trusted host option that commands, plans and model tools cannot set. The runtime refuses a plan with a writing role (`read_only_task_writer_refused`) and every project write of the task; its study plan may name no verification commands. Its coordinator submits the sprint plan with `sprint_plan_submit` at a coordinator turn (PLANNING or RECONCILING, no worker running). A large plan arrives in ordered parts (`SPRINT_PLAN_PART`; a first part discards an unfinished draft; the planning request directs the coordinator to submit large plans this way and refers to the tool's advertised limits); the final part validates the whole assembled plan (`SPRINT_PLAN_SUBMITTED`). The runtime refuses an unchanged plan, and schedules a mandatory independent plan review (`SPRINT_PLAN_REVIEW_SCHEDULED`) within the usual review-cycle budget, moving the task to REVIEWING. Findings record `SPRINT_PLAN_CHANGES_REQUESTED` and return the task to its coordinator under the bounded coordinator returns; repeated findings, the round limit or exhausted returns continue it on the strategy ladder. The continuation after a round-limit stop (`AUTOMATIC_CONTINUATION` with reason `review_cycle_limit`, once resumed), or an owner answer to an earlier version's round-limit stop, gives the next submitted plan a fresh review budget. After approval the runtime verification passes only for the newest, approved plan (`VERIFICATION_PASSED` with `runtime: sprint_plan`); otherwise it records `SPRINT_PLAN_PENDING` and completion stays refused. The task then completes through the ordinary gate. A planning task that ends terminally is classified from recorded runtime evidence as owner stop, an evidenced limit or an unknown cause. The first Retry after a limit starts a replacement task that plans in small parts from the outset; if the replacement meets the same limit, the service recommends Change request and refuses another plain Retry. Unfinished parts are not carried into a replacement task. See [sprint planning limits](../../cortex-workspace/local-task-execution.md#sprint-planning-limits).
+A sprint's planning task is bound at Start to the runtime's sprint planning policy (`SPRINT_PLANNING_BOUND`), a trusted host option that commands, plans and model tools cannot set. The runtime refuses a plan with a writing role (`read_only_task_writer_refused`) and every project write of the task; its study plan may name no verification commands. Its coordinator submits the sprint plan with `sprint_plan_submit` at a coordinator turn (PLANNING or RECONCILING, no worker running). A large plan arrives in ordered parts (`SPRINT_PLAN_PART`; a first part discards an unfinished draft; the planning request directs the coordinator to submit large plans this way and refers to the tool's advertised limits); the final part validates the whole assembled plan (`SPRINT_PLAN_SUBMITTED`). The runtime refuses an unchanged plan, and schedules a mandatory independent plan review (`SPRINT_PLAN_REVIEW_SCHEDULED`) within the usual review-cycle budget, moving the task to REVIEWING. Structured findings in a sprint plan review identify a key from the exact submitted plan; findings in a sprint revision review identify a member or new key from the exact submitted changes. These proposal-level findings may have an empty file list; any listed paths must be safe relative paths. Findings record `SPRINT_PLAN_CHANGES_REQUESTED` and return the task to its coordinator under the bounded coordinator returns. A rejecting verdict remains rejecting at the review-cycle limit: its findings stay available for coordinator and delta review, and only approval bound to the newest submitted plan can satisfy sprint-plan verification. If the plan specifies auxiliary commands, their verified receipts are also required for that binding. Repeated findings, the round limit or exhausted returns continue it on the strategy ladder. The continuation after a round-limit stop (`AUTOMATIC_CONTINUATION` with reason `review_cycle_limit`, once resumed), or an owner answer to an earlier version's round-limit stop, gives the next submitted plan a fresh review budget. After approval the runtime verification passes only for the newest, approved plan (`VERIFICATION_PASSED` with `runtime: sprint_plan`); otherwise it records `SPRINT_PLAN_PENDING` and completion stays refused. The task then completes through the ordinary gate. A planning task that ends terminally is classified from recorded runtime evidence as owner stop, an evidenced limit or an unknown cause. The first Retry after a limit starts a replacement task that plans in small parts from the outset; if the replacement meets the same limit, the service recommends Change request and refuses another plain Retry. Unfinished parts are not carried into a replacement task. See [sprint planning limits](../../cortex-workspace/local-task-execution.md#sprint-planning-limits).
 
 The first review rebind provides a bounded inline reread of required files
 whose current bytes still lack coverage. The reviewer assesses those bytes and
@@ -567,7 +591,12 @@ while its return budget remains ([coordinator return budget](../orchestration/in
 every original plan task a fix
 (see [targeted review fixes](../orchestration/index.md#targeted-review-fixes)). Verification is a
 runtime command observation, independent of model review. Nonzero exit, incomplete
-output or project drift prevents a passing verification event. A failed verification
+output or project drift prevents a passing verification event. Ordinary host checks
+retain the observed exit against the active review. Their checkout observations
+cannot establish what the command read, even when both observations agree.
+[Offline container checks](../../project/shared-verification.md) can retain an
+exact source digest because Cargo reads directly from a read-only snapshot of
+the complete observed checkout, including dependencies outside the review scope. A failed verification
 records, per failed command, a bounded excerpt of what failed (`diagnostics`: failing
 steps, panics with their next lines, assertion values, compiler errors and test
 failures; at most 40 lines and 4,000 characters each), and the coordinator's and
@@ -692,12 +721,19 @@ equivalent written in the task's selected chat language). An Automatic sprint ta
 a not-run check outside the verification plan whose blocker starts with that phrase
 (or the Russian "платная живая проверка не запрошена владельцем"), optionally
 followed by more detail, as an informational note rather than an owner hold.
+An explicit live or listening requirement in the admitted goal or current plan
+keeps its skipped check open, including a manual requirement with no command.
+An older report's offline-only disclosure can also be informational when
+both the admitted goal and current plan require offline testing and documenting
+a live procedure, and no later owner instruction needs reconciliation.
 
 Workspace result facts expose current skipped checks individually in `result.checks`
 with outcome `not_run` and the recorded reason in `detail`; technical or policy
 rows also provide `technicalReason` where applicable. Accept and Finish show
 these as **Not run**, not as passing evidence. Displaying an unrequested paid
 qualification does not add it to the verification plan or change acceptance rules.
+The result keeps the reason for an informational skip and marks the row
+`blocking: false`, so a separate acceptance hold does not ask to waive it.
 A limitation the runtime itself disclosed (`source: "runtime"`: unread files, an
 earlier failed check, an owner-accepted gap) is never read as a policy restriction
 from the words of its explanation; it is a manual note that an Automatic sprint

@@ -82,8 +82,11 @@ fn recorded_paths(root: &Path, project: &str, task: &str) -> Vec<String> {
 }
 
 fn same_close(original: &Value, current: &Value) -> bool {
-    current["status"] == "done" && current["closedAs"] == "as_is"
-        && ["doneAt", "reworkEvent"].iter().all(|key| original[key] == current[key])
+    current["status"] == "done"
+        && current["closedAs"] == "as_is"
+        && ["doneAt", "reworkEvent"]
+            .iter()
+            .all(|key| original[key] == current[key])
 }
 
 #[cfg(test)]
@@ -190,7 +193,13 @@ async fn run(
     let mut add = vec!["add", "-A", "--"];
     add.extend(literal.iter().map(String::as_str));
     git.out(root, &add).await?;
-    let mut commit = vec!["commit", "--only", "-m", "Close task as is (not verified)", "--"];
+    let mut commit = vec![
+        "commit",
+        "--only",
+        "-m",
+        "Close task as is (not verified)",
+        "--",
+    ];
     commit.extend(literal.iter().map(String::as_str));
     if let Err(error) = git.out(root, &commit).await {
         // Leave the index as it was for these paths: nothing is half-committed.

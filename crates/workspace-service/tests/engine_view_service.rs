@@ -95,14 +95,29 @@ async fn the_service_starts_its_catalogue_helper_with_the_owners_native_account(
     fs::create_dir(&root).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     let mut f = Fixture { root, child: None };
-    for name in ["config", "state", "runtime", "bin", "assets/.git", "projects"] {
+    for name in [
+        "config",
+        "state",
+        "runtime",
+        "bin",
+        "assets/.git",
+        "projects",
+    ] {
         f.write(&f.root.join(name).join(".keep"), b"", 0o600);
     }
     std::os::unix::fs::symlink("/usr/bin/git", f.root.join("bin/git")).unwrap();
     let root = f.root.to_str().unwrap().to_owned();
     // The synthetic native account and the owner's other files around it.
-    f.write(&f.root.join("home/.codex/auth.json"), b"synthetic-auth", 0o600);
-    f.write(&f.root.join("home/.codex/sessions/owner.jsonl"), b"owner", 0o600);
+    f.write(
+        &f.root.join("home/.codex/auth.json"),
+        b"synthetic-auth",
+        0o600,
+    );
+    f.write(
+        &f.root.join("home/.codex/sessions/owner.jsonl"),
+        b"owner",
+        0o600,
+    );
     f.write(&f.root.join("home/owner-sentinel"), b"owner", 0o600);
     f.write(&f.root.join("home/.cache/.keep"), b"", 0o600);
     f.write(&f.root.join("outside-sentinel"), b"host", 0o600);

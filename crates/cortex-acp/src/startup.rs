@@ -573,7 +573,8 @@ mod tests {
                 let _ = fs::remove_dir_all(&self.0);
             }
         }
-        let path = std::env::temp_dir().join(format!("cortex-startup-preset-{}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("cortex-startup-preset-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
         let scratch = Scratch(path);
         let environment = |scope: &str| RouteEnvironment {
@@ -590,7 +591,10 @@ mod tests {
             fs::read(&history).unwrap(),
             workspace_service::native_runtime::bundled_preset_baseline().unwrap()
         );
-        assert_eq!(fs::metadata(&history).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&history).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         let prior = br#"{"baseline":"sha256:prior","reviewed":"sha256:prior"}"#;
         fs::write(&history, prior).unwrap();

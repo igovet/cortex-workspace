@@ -94,10 +94,22 @@ impl Gestures {
 
 #[cfg(feature = "desktop")]
 pub fn install(view: &webkit2gtk::WebView, gestures: Gestures) {
+    use gtk::gdk::{keys::constants::F12, ModifierType};
     use gtk::prelude::WidgetExt;
+    use webkit2gtk::{WebInspectorExt, WebViewExt};
     let press = gestures.clone();
     view.connect_key_press_event(move |view, event| {
         press.clear();
+        // Keep the inspector reachable when the page cannot handle DOM events.
+        let modifiers = event.state() & gtk::accelerator_get_default_mod_mask();
+        if event.keyval() == F12
+            && modifiers == (ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK)
+        {
+            if let Some(inspector) = view.inspector() {
+                inspector.show();
+                return gtk::glib::Propagation::Stop;
+            }
+        }
         normalize(view, event, Some(&press))
     });
     view.connect_key_release_event(|view, event| normalize(view, event, None));

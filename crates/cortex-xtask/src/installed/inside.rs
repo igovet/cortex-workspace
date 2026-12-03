@@ -207,10 +207,12 @@ fn install(path: &str) -> Res<Captured> {
     Ok(done)
 }
 
-fn git_commit(project: &Path, message: &str, file: &str) -> Res<()> {
+fn git_commit(project: &Path, message: &str, files: &[&str]) -> Res<()> {
     let p = project.to_string_lossy().into_owned();
     run_ok(&["git", "-C", &p, "init", "-q", "-b", "main"])?;
-    run_ok(&["git", "-C", &p, "add", file])?;
+    let mut add = vec!["git", "-C", &p, "add", "--"];
+    add.extend_from_slice(files);
+    run_ok(&add)?;
     run_ok(&[
         "git",
         "-C",
@@ -482,10 +484,16 @@ pub fn run(
         &fixture_conf,
         &format!("[Service]\nExecStart=\nExecStart={exec}\n"),
     )?;
-    let journey = native::prepare(&home, channel, "journey", "reconcile-question")?;
-    git_commit(&journey, "Disposable acceptance fixture", "work.txt")?;
+    let journey = native::prepare(&home, channel, "journey", "reconcile-question-file-menu")?;
+    super::file_menu::seed(&journey)?;
+    git_commit(
+        &journey,
+        "Disposable acceptance fixture",
+        &["work.txt", super::file_menu::FILE],
+    )?;
+    super::git_branches::seed(&journey)?;
     let native_project = native::prepare(&home, channel, "native-journey", "")?;
-    git_commit(&native_project, "Disposable native fixture", "work.txt")?;
+    git_commit(&native_project, "Disposable native fixture", &["work.txt"])?;
     chown_tree(&home, "1001:1001")?;
     ctl(&["daemon-reload"])?;
     ctl(&["start", &unit])?;

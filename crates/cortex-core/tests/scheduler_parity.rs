@@ -66,6 +66,146 @@ fn names(s: &Store, refs: &[String]) -> Vec<String> {
     })
     .unwrap()
 }
+
+#[test]
+fn peer_messages_bind_both_tasks_and_reply_without_owner_steering() {
+    use cortex_core::channels::Identity;
+    let (_p, store, _) = setup();
+    for task in ["b", "c", "outside"] {
+        TaskMachine::new(&store)
+            .create(task, &format!("Objective of {task}"), "owner")
+            .unwrap();
+    }
+    store.write(|db| {
+        for project in ["p", "other"] {
+            db.execute("INSERT INTO workspace_projects(project_id,project_root,activated_by,activated_at)
+                        VALUES (?1,?1,'owner','now')", [project])?;
+        }
+        for (task,project) in [("t","p"), ("b","p"), ("c","p"), ("outside","other")] {
+            let workspace = format!("wt_{task}");
+            let execution = format!("exec_{task}");
+            db.execute("INSERT INTO workspace_tasks(task_id,project_id,execution_id,description,created_at)
+                        VALUES (?,?,?,?,'now')", (&workspace, project, &execution, task))?;
+            db.execute("INSERT INTO workspace_executions(execution_id,task_id,runtime_task_id,acp_session_id,owner_epoch,bound_at)
+                        VALUES (?1,?2,?3,?1,1,'now')",(&execution,&workspace,task))?;
+        }
+        let call = |task: &str, args: serde_json::Value| {
+            let identity = Identity {
+                task: task.into(), attempt:format!("attempt-{task}"), principal:format!("thread-{task}"),
+                epoch:1, role:"coordinator".into(), profile:None, stage:Some("planning".into()),
+                read_only:false, assignment:None, session:None,
+            };
+            peer_coordination(db,&identity,&format!("channel-{task}"),&args)
+        };
+        let discover=call("t",json!({"action":"discover","limit":1}))?;
+        assert_eq!(discover["tasks"][0]["task_id"],"wt_b");
+        let page=call("t",json!({"action":"discover","cursor":discover["next_cursor"]}))?;
+        assert_eq!(page["tasks"].as_array().unwrap().len(),1);
+        assert_eq!(page["tasks"][0]["task_id"],"wt_c");
+        db.execute("INSERT INTO workspace_task_options(task_id,options_json) VALUES (?,?)",
+            ("wt_b",json!({"sprintWorktree":{"sprintId":"sprint-one"}}).to_string()))?;
+        db.execute("INSERT INTO workspace_task_options(task_id,options_json) VALUES (?,?)",
+            ("wt_c",json!({"sprintDeliverables":{"sprintId":"sprint-two"}}).to_string()))?;
+        for (sprint, expected) in [("sprint-one","wt_b"),("sprint-two","wt_c")] {
+            let scoped=call("t",json!({"action":"discover","sprint_id":sprint}))?;
+            assert_eq!(scoped["tasks"].as_array().unwrap().len(),1);
+            assert_eq!(scoped["tasks"][0]["task_id"],expected);
+        }
+        let context=call("t",json!({"action":"context","target_task_id":"wt_b"}))?;
+        assert_eq!(context["summary"]["goal"],"Objective of b");
+        let message=json!({"action":"send","request_key":"ask","target_task_id":"wt_b","body":"Ready?"});
+        let sent=call("t",message.clone())?;
+        assert_eq!(sent,call("t",message.clone())?);
+        let mut changed=message.clone();
+        changed["body"]=json!("Another question");
+        assert_eq!(call("t",changed).unwrap_err().code(),"payload_conflict");
+        let inbox=call("b",json!({"action":"inbox"}))?;
+        assert_eq!(inbox["messages"][0]["source_task_id"],"t");
+        assert_eq!(inbox["messages"][0]["in_reply_to"],serde_json::Value::Null);
+        let reply=json!({"action":"reply","message_id":sent["message_id"],"request_key":"reply","body":"Ready."});
+        assert_eq!(call("c",reply.clone()).unwrap_err().code(),"peer_message_not_found");
+        let answered=call("b",reply.clone())?;
+        assert_eq!(answered,call("b",reply)?);
+        let response=call("t",json!({"action":"inbox"}))?;
+        assert_eq!(response["messages"][0]["source_task_id"],"b");
+        assert_eq!(response["messages"][0]["in_reply_to"],sent["message_id"]);
+        for action in ["context","send"] {
+            assert_eq!(call("t",json!({"action":action,"target_task_id":"wt_outside","body":"x","request_key":"outside"})).unwrap_err().code(),"peer_target_outside_project");
+        }
+        assert_eq!(db.query_row("SELECT count(*) FROM peer_messages",[],|r|r.get::<_,i64>(0))?, 2);
+        db.execute("UPDATE task_owners SET owner_ref='different-owner' WHERE task_id='c'",[])?;
+        assert_eq!(call("t",json!({"action":"context","target_task_id":"wt_c"})).unwrap_err().code(),"peer_target_outside_project");
+        let same_owner=call("t",json!({"action":"discover"}))?;
+        assert_eq!(same_owner["tasks"].as_array().unwrap().len(),1);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn peer_delivery_is_attempt_bound_and_reclaims_after_session_restart() {
+    let (_p, store, _) = setup();
+    TaskMachine::new(&store)
+        .create("source", "source", "owner")
+        .unwrap();
+    let coordinator = |session: &str| cortex_core::channels::Identity {
+        task: "t".into(),
+        attempt: "attempt-t".into(),
+        principal: "thread-t".into(),
+        epoch: 1,
+        role: "coordinator".into(),
+        profile: Some("orchestrator".into()),
+        stage: Some("planning".into()),
+        read_only: false,
+        assignment: None,
+        session: Some(session.into()),
+    };
+    store.write(|db| {
+        db.execute("INSERT INTO peer_messages(message_id,request_key,source_task_id,source_attempt_id,source_channel_id,source_owner_epoch,target_task_id,kind,body,state,created_at) VALUES ('pm-restart','key','source','attempt-source','channel-source',1,'t','inform','hello','pending','now')", [])?;
+        let first = cortex_core::scheduler::policy::handoff_tx(db, &coordinator("session-1"), "channel-t")?;
+        assert_eq!(first.len(), 1);
+        // A duplicate read in the same live session does not create another turn.
+        assert!(cortex_core::scheduler::policy::handoff_tx(db, &coordinator("session-1"), "channel-t")?.is_empty());
+        // A socket/process failure before transmission leaves the message pending;
+        // a restarted session can safely reclaim it.
+        assert_eq!(db.query_row("SELECT state FROM peer_messages WHERE message_id='pm-restart'", [], |r| r.get::<_, String>(0))?, "pending");
+        let reclaimed = cortex_core::scheduler::policy::handoff_tx(db, &coordinator("session-2"), "channel-t")?;
+        assert_eq!(reclaimed.len(), 1);
+        cortex_core::scheduler::policy::confirm_delivery_tx(db, &coordinator("session-2"), "channel-t", &reclaimed)?;
+        assert_eq!(db.query_row("SELECT state FROM peer_messages WHERE message_id='pm-restart'", [], |r| r.get::<_, String>(0))?, "read");
+        assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='PEER_MESSAGE_DELIVERED'", [], |r| r.get::<_, i64>(0))?, 1);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn peer_coordination_never_authorizes_worker_as_owner() {
+    let (_p, store, _) = setup();
+    store
+        .write(|db| {
+            let worker = cortex_core::channels::Identity {
+                task: "t".into(),
+                attempt: "attempt".into(),
+                principal: "worker".into(),
+                epoch: 1,
+                role: "worker".into(),
+                profile: Some("worker-backend-dev".into()),
+                stage: Some("execution".into()),
+                read_only: false,
+                assignment: Some("assignment".into()),
+                session: Some("session".into()),
+            };
+            let error = cortex_core::scheduler::policy::peer_coordination(
+                db,
+                &worker,
+                "channel",
+                &json!({"action":"send","request_key":"k","target_task_id":"t","body":"owner"}),
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), "wrong_channel");
+            Ok(())
+        })
+        .unwrap();
+}
 // Mirrors tests/test_runtime_task_machine.py::test_scheduler_serializes_overlapping_write_scopes.
 #[test]
 fn native_policy_cannot_be_bypassed_by_permissive_adapter() {
@@ -105,25 +245,47 @@ fn declared_reader_leaves_nested_writer_scopes_available_and_plan_warns_writers(
     s.write(|db| {
         node(db, "t", "qa", "worker-qa-engineer", &["."], &[])?;
         node(db, "t", "wide", "worker-backend-dev", &[".cache/x/**"], &[])?;
-        node(db, "t", "nested", "worker-backend-dev", &[".cache/x/legal/**"], &[])?;
-        node(db, "t", "ordered", "worker-backend-dev", &[".cache/x/**"], &["wide","nested"])?;
+        node(
+            db,
+            "t",
+            "nested",
+            "worker-backend-dev",
+            &[".cache/x/legal/**"],
+            &[],
+        )?;
+        node(
+            db,
+            "t",
+            "ordered",
+            "worker-backend-dev",
+            &[".cache/x/**"],
+            &["wide", "nested"],
+        )?;
         event_tx(db, "t", "PLAN_ACCEPTED", json!({"revision":1,"plan":plan}))?;
-        assert_eq!(plan_scope_warnings(db, "t", &plan)?, vec![json!({
-            "reason":"independent_write_scope_overlap", "node":"nested", "peer_node":"wide",
-            "paths":[".cache/x/legal/**",".cache/x/**"]
-        })]);
+        assert_eq!(
+            plan_scope_warnings(db, "t", &plan)?,
+            vec![json!({
+                "reason":"independent_write_scope_overlap", "node":"nested", "peer_node":"wide",
+                "paths":[".cache/x/legal/**",".cache/x/**"]
+            })]
+        );
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let claims = claim_ready(&s, "t", &o, "c", &Allow).unwrap();
     let claimed = names(&s, &claims);
     assert_eq!(claimed.len(), 2);
     let qa = &claims[claimed.iter().position(|n| n == "qa").unwrap()];
     s.write(|db| {
         use cortex_core::channels;
-        let channel = channels::issue_tx(db, "t", &o, channels::Principal::Worker { assignment: qa })?;
-        assert!(channels::authenticate(db, &channel.channel_id, channel.secret(), false)?.read_only);
+        let channel =
+            channels::issue_tx(db, "t", &o, channels::Principal::Worker { assignment: qa })?;
+        assert!(
+            channels::authenticate(db, &channel.channel_id, channel.secret(), false)?.read_only
+        );
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 // Mirrors tests/test_runtime_task_machine.py::test_scheduler_respects_dependencies_and_the_session_worker_cap.
@@ -173,7 +335,9 @@ fn measured_scheduler_selects_a_long_node_over_three_short_nodes() {
         let (_p, s, o) = setup();
         let measured_task = "history";
         if measured {
-            TaskMachine::new(&s).create(measured_task, "prior work", "owner").unwrap();
+            TaskMachine::new(&s)
+                .create(measured_task, "prior work", "owner")
+                .unwrap();
         }
         s.write(|db| {
             let long_role = "worker-devops-engineer";
@@ -217,11 +381,14 @@ fn measured_scheduler_selects_a_long_node_over_three_short_nodes() {
             measured.then_some(300_000),
         );
         let order = names(&s, &claim_ready(&s, "t", &o, "c", &Allow).unwrap());
-        assert_eq!(order, if measured {
-            ["long", "short1", "z", "a"]
-        } else {
-            ["short1", "long", "z", "a"]
-        });
+        assert_eq!(
+            order,
+            if measured {
+                ["long", "short1", "z", "a"]
+            } else {
+                ["short1", "long", "z", "a"]
+            }
+        );
     }
 }
 // Mirrors tests/test_runtime_task_machine.py::test_finished_node_holds_scope_until_engine_absence_is_observed.
@@ -374,19 +541,15 @@ fn symlinks_private_paths_and_outside_paths_are_runtime_denials() {
     // 2026-11-25); each write there is still decided by the runtime.
     for (i, path) in [".cortex/file", ".git/hooks"].iter().enumerate() {
         let decision = s
-            .write(|db| request_access_tx(db, "t", "c", &format!("protected{i}"), &[(*path).into()]))
+            .write(|db| {
+                request_access_tx(db, "t", "c", &format!("protected{i}"), &[(*path).into()])
+            })
             .unwrap();
         assert_eq!(decision["status"], "granted", "{path}");
     }
-    for (i, path) in [
-        "link/file",
-        "../escape",
-        "/tmp/outside",
-        "a*b",
-        "a\\b",
-    ]
-    .iter()
-    .enumerate()
+    for (i, path) in ["link/file", "../escape", "/tmp/outside", "a*b", "a\\b"]
+        .iter()
+        .enumerate()
     {
         let decision = s
             .write(|db| request_access_tx(db, "t", "c", &format!("unsafe{i}"), &[(*path).into()]))
@@ -427,7 +590,7 @@ fn access_conflict_wait_rechecks_once_per_deadline_and_resumes_same_attempt() {
     s.write(|db| {
         let old = projection_tx(db, "t")?.pop().unwrap();
         reconcile_access_tx(db, "t", old["created_at"].as_str().unwrap())?;
-        assert_eq!(projection_tx(db, "t")?[0]["retry_attempt"], 0);
+        assert!(projection_tx(db, "t")?[0]["retry_at"].is_string());
         db.execute(
             "UPDATE runtime_nodes SET status='completed' WHERE assignment_ref='b'",
             [],
@@ -451,50 +614,83 @@ fn access_conflict_wait_rechecks_once_per_deadline_and_resumes_same_attempt() {
 #[test]
 fn shared_file_waiters_are_visible_to_the_exact_same_owner_holder() {
     let (_p, store, _) = setup();
-    TaskMachine::new(&store).create("u", "other task", "owner").unwrap();
-    TaskMachine::new(&store).create("v", "private task", "other-owner").unwrap();
-    store.write(|db| {
-        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1", [])?;
-        node(db, "t", "hold", "worker-backend-dev", &["scripts"], &[])?;
-        node(db, "u", "wait", "worker-backend-dev", &["src"], &[])?;
-        node(db, "v", "private", "worker-backend-dev", &["private"], &[])?;
-        bind(db, "t", "hold", "a", "xa", "ca")?;
-        bind(db, "u", "wait", "b", "xb", "cb")?;
-        bind(db, "v", "private", "d", "xd", "cd")?;
-        let path = "scripts/check.sh";
-        let paths = [path.into(), "unrelated/new.rs".into()];
-        let pending = request_access_tx(db, "u", "cb", "shared", &paths)?;
-        assert_eq!(pending["status"], "pending");
-        assert_eq!(pending["shared_file_holders"], json!([{
-            "paths":[path],"holder_task":"t","holder_assignment":"a",
-            "holder_node":"hold","holder_role":"worker-backend-dev"
-        }]));
-        let unrelated = request_access_tx(db, "v", "cd", "private", &[path.into()])?;
-        assert_eq!(unrelated["status"], "pending");
-        assert!(unrelated.get("shared_file_holders").is_none());
-        let notices = |path| cortex_core::scheduler::policy::shared_file_waiters(db, "t", "a", path);
-        assert_eq!(notices(path)?, vec![json!({"task_id":"u","assignment_ref":"b","path":path})]);
-        assert!(notices("scripts/other.sh")?.is_empty());
-        assert!(cortex_core::scheduler::policy::shared_file_waiters(db, "t", "other", path)?.is_empty());
-        db.execute("UPDATE trusted_channels SET revoked_at='now' WHERE channel_id='cb'", [])?;
-        assert!(notices(path)?.is_empty());
-        Ok(())
-    }).unwrap();
+    TaskMachine::new(&store)
+        .create("u", "other task", "owner")
+        .unwrap();
+    TaskMachine::new(&store)
+        .create("v", "private task", "other-owner")
+        .unwrap();
+    store
+        .write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1", [])?;
+            node(db, "t", "hold", "worker-backend-dev", &["scripts"], &[])?;
+            node(db, "u", "wait", "worker-backend-dev", &["src"], &[])?;
+            node(db, "v", "private", "worker-backend-dev", &["private"], &[])?;
+            bind(db, "t", "hold", "a", "xa", "ca")?;
+            bind(db, "u", "wait", "b", "xb", "cb")?;
+            bind(db, "v", "private", "d", "xd", "cd")?;
+            let path = "scripts/check.sh";
+            let paths = [path.into(), "unrelated/new.rs".into()];
+            let pending = request_access_tx(db, "u", "cb", "shared", &paths)?;
+            assert_eq!(pending["status"], "pending");
+            assert_eq!(
+                pending["shared_file_holders"],
+                json!([{
+                    "paths":[path],"holder_task":"t","holder_assignment":"a",
+                    "holder_node":"hold","holder_role":"worker-backend-dev"
+                }])
+            );
+            let unrelated = request_access_tx(db, "v", "cd", "private", &[path.into()])?;
+            assert_eq!(unrelated["status"], "pending");
+            assert!(unrelated.get("shared_file_holders").is_none());
+            let notices =
+                |path| cortex_core::scheduler::policy::shared_file_waiters(db, "t", "a", path);
+            assert_eq!(
+                notices(path)?,
+                vec![json!({"task_id":"u","assignment_ref":"b","path":path})]
+            );
+            assert!(notices("scripts/other.sh")?.is_empty());
+            assert!(
+                cortex_core::scheduler::policy::shared_file_waiters(db, "t", "other", path)?
+                    .is_empty()
+            );
+            db.execute(
+                "UPDATE trusted_channels SET revoked_at='now' WHERE channel_id='cb'",
+                [],
+            )?;
+            assert!(notices(path)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
 fn shared_file_clarification_is_exact_idempotent_and_private() {
     use cortex_core::{channels::Identity, scheduler::policy::shared_file_coordination};
     let (_p, store, _) = setup();
-    TaskMachine::new(&store).create("u", "waiting", "owner").unwrap();
-    TaskMachine::new(&store).create("v", "different owner", "private").unwrap();
+    TaskMachine::new(&store)
+        .create("u", "waiting", "owner")
+        .unwrap();
+    TaskMachine::new(&store)
+        .create("v", "different owner", "private")
+        .unwrap();
     let worker = |task: &str, assignment: &str, attempt: &str| Identity {
-        task: task.into(), assignment: Some(assignment.into()), attempt: attempt.into(),
-        principal: "thread".into(), role: "worker".into(), epoch: 1, read_only: false,
-        profile: Some("worker-backend-dev".into()), stage: Some("execution".into()),
+        task: task.into(),
+        assignment: Some(assignment.into()),
+        attempt: attempt.into(),
+        principal: "thread".into(),
+        role: "worker".into(),
+        epoch: 1,
+        read_only: false,
+        profile: Some("worker-backend-dev".into()),
+        stage: Some("execution".into()),
         session: Some(format!("es-{attempt}")),
     };
-    let (holder, asker, stranger) = (worker("t", "a", "xa"), worker("u", "b", "xb"), worker("v", "c", "xc"));
+    let (holder, asker, stranger) = (
+        worker("t", "a", "xa"),
+        worker("u", "b", "xb"),
+        worker("v", "c", "xc"),
+    );
     store.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1", [])?;
         node(db, "t", "hold", "worker-backend-dev", &["scripts"], &[])?;
@@ -544,12 +740,15 @@ fn conflict_stays_queued_past_the_old_retry_limit_and_survives_restart() {
     .unwrap();
     drop(s);
     let s = p.open();
-    for i in 0..8 {
+    let original = s
+        .read(|db| Ok(projection_tx(db, "t")?.pop().unwrap()))
+        .unwrap();
+    for _ in 0..8 {
         s.write(|db| {
             let w = projection_tx(db, "t")?.pop().unwrap();
-            assert_eq!(w["retry_attempt"], i);
             assert_eq!(w["status"], "open");
             reconcile_access_tx(db, "t", w["retry_at"].as_str().unwrap())?;
+            assert_eq!(projection_tx(db, "t")?.pop().unwrap(), original);
             Ok(())
         })
         .unwrap();
@@ -558,7 +757,7 @@ fn conflict_stays_queued_past_the_old_retry_limit_and_survives_restart() {
         .write(|db| Ok(projection_tx(db, "t")?.pop().unwrap()))
         .unwrap();
     assert_eq!(w["status"], "open");
-    assert_eq!(w["retry_attempt"], 8);
+    assert_eq!(w["event_id"], original["event_id"]);
     assert_eq!(count(&s, "pending_questions"), 0);
     // Once the holder frees the path the same wait is granted, never refused.
     s.write(|db| {
@@ -972,44 +1171,83 @@ fn finished_deleted_or_settled_work_holds_no_files_for_other_tasks() {
 #[test]
 fn completed_work_without_attributed_changes_does_not_hold_or_wait_in_review() {
     let (_p, s, o) = setup();
-    let writer = TaskMachine::new(&s).create("u", "other work", "owner").unwrap();
+    let writer = TaskMachine::new(&s)
+        .create("u", "other work", "owner")
+        .unwrap();
     s.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1", [])?;
         node(db, "t", "done", "worker-backend-dev", &["one"], &[])?;
-        db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='t'", [])?;
-        event_tx(db, "t", "NATIVE_WRITER_TURN_STARTED", json!({"turn":"observed-turn"}))?;
-        event_tx(db, "t", "NATIVE_WRITER_TURN_CHANGES", json!({
-            "turn":"observed-turn","changed_paths_complete":true,"changed_paths":[]
-        }))?;
+        db.execute(
+            "UPDATE runtime_nodes SET status='completed' WHERE task_id='t'",
+            [],
+        )?;
+        event_tx(
+            db,
+            "t",
+            "NATIVE_WRITER_TURN_STARTED",
+            json!({"turn":"observed-turn"}),
+        )?;
+        event_tx(
+            db,
+            "t",
+            "NATIVE_WRITER_TURN_CHANGES",
+            json!({
+                "turn":"observed-turn","changed_paths_complete":true,"changed_paths":[]
+            }),
+        )?;
         node(db, "u", "active", "worker-backend-dev", &["one"], &[])
-    }).unwrap();
-    assert_eq!(names(&s, &claim_ready(&s, "u", &writer, "c", &Allow).unwrap()), ["active"]);
+    })
+    .unwrap();
+    assert_eq!(
+        names(&s, &claim_ready(&s, "u", &writer, "c", &Allow).unwrap()),
+        ["active"]
+    );
     s.write(|db| {
         assert!(write_conflict_tx(db, "t")?.is_none());
-        event_tx(db, "t", "NATIVE_WRITER_TURN_STARTED", json!({"turn":"unsettled-turn"}))?;
+        event_tx(
+            db,
+            "t",
+            "NATIVE_WRITER_TURN_STARTED",
+            json!({"turn":"unsettled-turn"}),
+        )?;
         assert_eq!(write_conflict_tx(db, "t")?.unwrap()["holder_task"], "u");
-        event_tx(db, "t", "NATIVE_WRITER_TURN_CHANGES", json!({
-            "turn":"unsettled-turn","changed_paths_complete":true,"changed_paths":[]
-        }))?;
+        event_tx(
+            db,
+            "t",
+            "NATIVE_WRITER_TURN_CHANGES",
+            json!({
+                "turn":"unsettled-turn","changed_paths_complete":true,"changed_paths":[]
+            }),
+        )?;
         node(db, "t", "_review_1", "worker-code-reviewer", &["**"], &[])?;
         db.execute(
             "UPDATE runtime_nodes SET stage='review' WHERE task_id='t' AND node_id='_review_1'",
             [],
         )?;
-        db.execute("UPDATE runtime_tasks SET state='REVIEWING' WHERE task_id='t'", [])?;
+        db.execute(
+            "UPDATE runtime_tasks SET state='REVIEWING' WHERE task_id='t'",
+            [],
+        )?;
         assert!(review_writer_tx(db, "t")?.is_none());
         let obstacles = claim_obstacles_tx(db, "t", NativePolicy::default().now_seconds)?;
         assert_eq!(obstacles[0]["reason"], "claimable");
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let claimed = claim_ready(&s, "t", &o, "c", &Allow).unwrap();
     assert_eq!(names(&s, &claimed), ["_review_1"]);
     s.write(|db| {
         // A retained legacy binding explicitly covers the entire checkout.
-        event_tx(db, "t", "REVIEW_STARTED", json!({"assignment_ref":claimed[0]}))?;
+        event_tx(
+            db,
+            "t",
+            "REVIEW_STARTED",
+            json!({"assignment_ref":claimed[0]}),
+        )?;
         assert_eq!(review_writer_tx(db, "t")?.unwrap()["holder_task"], "u");
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 #[test]
@@ -1026,6 +1264,12 @@ fn shared_checkout_review_waits_for_active_writers_and_queues_new_writers() {
             [],
         )?;
         event_tx(db, "t", "NATIVE_PROJECT_WRITTEN", json!({"path":"one"}))?;
+        event_tx(
+            db,
+            "t",
+            "NATIVE_WRITER_TURN_STARTED",
+            json!({"turn":"unknown-scope"}),
+        )?;
         node(db, "u", "active", "worker-backend-dev", &["two"], &[])?;
         bind(db, "u", "active", "a", "x", "c")?;
         assert_eq!(write_conflict_tx(db, "t")?.unwrap()["holder_task"], "u");
@@ -1035,7 +1279,10 @@ fn shared_checkout_review_waits_for_active_writers_and_queues_new_writers() {
             "UPDATE runtime_nodes SET stage='review' WHERE task_id='t' AND node_id='_review_1'",
             [],
         )?;
-        db.execute("UPDATE runtime_tasks SET state='REVIEWING' WHERE task_id='t'", [])?;
+        db.execute(
+            "UPDATE runtime_tasks SET state='REVIEWING' WHERE task_id='t'",
+            [],
+        )?;
         assert!(!policy.may_claim(db, "t", "_review_1")?);
         let obstacles = claim_obstacles_tx(db, "t", policy.now_seconds)?;
         assert_eq!(obstacles[0]["reason"], "held");
@@ -1104,6 +1351,341 @@ fn shared_checkout_review_waits_for_active_writers_and_queues_new_writers() {
 }
 
 #[test]
+fn a_queued_checkout_review_cannot_block_the_writer_it_is_waiting_for() {
+    for review_node_exists in [false, true] {
+        check_queued_review_against_waiting_writer(review_node_exists);
+    }
+}
+
+fn check_queued_review_against_waiting_writer(review_node_exists: bool) {
+    let (project, store, reviewer) = setup();
+    let writer = TaskMachine::new(&store)
+        .create("u", "running writer", "owner")
+        .unwrap();
+    let downstream = TaskMachine::new(&store)
+        .create("v", "downstream writer", "owner")
+        .unwrap();
+    let added = [
+        "src/quiz.rs".to_owned(),
+        "src/quiz_test.rs".to_owned(),
+        "tests/quiz.rs".to_owned(),
+    ];
+    store
+        .write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1", [])?;
+            node(
+                db,
+                "u",
+                "quiz_logic",
+                "worker-backend-dev",
+                &["src/quiz_logic.rs"],
+                &[],
+            )?;
+            node(
+                db,
+                "v",
+                "monitor",
+                "worker-backend-dev",
+                &[".cache/monitor/**"],
+                &[],
+            )?;
+            node(db, "t", "fix", "worker-backend-dev", &["src/quiz.rs"], &[])?;
+            db.execute(
+                "UPDATE runtime_nodes SET status='completed' WHERE task_id='t'",
+                [],
+            )?;
+            event_tx(
+                db,
+                "t",
+                "NATIVE_PROJECT_WRITTEN",
+                json!({"path":"src/quiz.rs"}),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let writer_assignment = &claim_ready(&store, "u", &writer, "c", &Allow).unwrap()[0];
+    let channel = store
+        .write(|db| {
+            use cortex_core::channels::{self, Principal};
+            let channel = channels::issue_tx(
+                db,
+                "u",
+                &writer,
+                Principal::Worker {
+                    assignment: writer_assignment,
+                },
+            )?;
+            channels::bind_session_tx(db, &channel, "quiz-session")?;
+            node(db, "t", "review1", "worker-code-reviewer", &["**"], &[])?;
+            db.execute(
+                "UPDATE runtime_nodes SET stage='review' WHERE task_id='t' AND node_id='review1'",
+                [],
+            )?;
+            db.execute(
+                "UPDATE runtime_tasks SET state='REVIEWING' WHERE task_id='t'",
+                [],
+            )?;
+            Ok(channel.channel_id)
+        })
+        .unwrap();
+    let active_review = claim_ready(&store, "t", &reviewer, "c", &Allow).unwrap();
+    assert_eq!(names(&store, &active_review), ["review1"]);
+    let pending = store.write(|db| {
+        event_tx(db, "t", "REVIEW_PACKET", json!({"assignment_ref":active_review[0],
+            "binding":{"kind":"task_files","paths":["src/quiz.rs"]}}))?;
+        let reply = request_access_tx(db, "u", &channel, "add-quiz", &added)?;
+        assert_eq!(reply["status"], "pending");
+        reconcile_access_tx(db, "u", "2099-01-01T00:00:00.000000+00:00")?;
+        assert_eq!(projection_tx(db, "u")?[0]["status"], "open");
+        // The first review ended. A pending follow-up has incomplete writer
+        // attribution and must reserve the full checkout before it can enter.
+        db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='t' AND node_id='review1'", [])?;
+        if review_node_exists {
+            node(db, "t", "review2", "worker-code-reviewer", &["**"], &[])?;
+            db.execute("UPDATE runtime_nodes SET stage='review' WHERE task_id='t' AND node_id='review2'", [])?;
+        } else {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'", [])?;
+        }
+        event_tx(db, "t", "NATIVE_WRITER_TURN_CHANGES", json!({"turn":"uncertain","native_mutation":true,
+            "changed_paths_complete":false,"changed_paths_reason":"turn_outcome_unknown"}))?;
+        Ok(reply)
+    }).unwrap();
+    drop(store);
+    let store = project.open();
+    assert!(claim_ready(&store, "t", &reviewer, "c", &Allow)
+        .unwrap()
+        .is_empty());
+    assert!(claim_ready(&store, "v", &downstream, "c", &Allow)
+        .unwrap()
+        .is_empty());
+    store.write(|db| {
+        assert_eq!(review_writer_tx(db, "t")?.unwrap()["holder_assignment"], *writer_assignment);
+        assert_eq!(write_conflict_tx(db, "v")?.unwrap()["holder_task"], "t");
+        reconcile_access_tx(db, "u", "2099-01-01T00:00:00.000000+00:00")?;
+        let delivery = claim_tx(db, "u", writer_assignment, "quiz-session")?.unwrap();
+        assert_eq!(delivery["wait"]["wait_id"], pending["wait_id"]);
+        assert_eq!(delivery["wait"]["access_decision"]["status"], "granted");
+        assert_eq!(delivery["wait"]["access_decision"]["added_paths"], json!(added));
+        assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='u' AND type='ACCESS_GRANTED'", [], |row| row.get::<_, u32>(0))?, 1);
+        assert_eq!(review_writer_tx(db, "t")?.unwrap()["holder_assignment"], *writer_assignment);
+        db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='u'", [])?;
+        event_tx(db, "u", "WORKER_RELEASED", json!({"assignment_ref":writer_assignment,"observed_session":"absent"}))?;
+        if !review_node_exists {
+            node(db, "t", "review2", "worker-code-reviewer", &["**"], &[])?;
+            db.execute("UPDATE runtime_nodes SET stage='review' WHERE task_id='t' AND node_id='review2'", [])?;
+            db.execute("UPDATE runtime_tasks SET state='REVIEWING' WHERE task_id='t'", [])?;
+        }
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        names(
+            &store,
+            &claim_ready(&store, "t", &reviewer, "c", &Allow).unwrap()
+        ),
+        ["review2"]
+    );
+    assert!(claim_ready(&store, "v", &downstream, "c", &Allow)
+        .unwrap()
+        .is_empty());
+    assert_eq!(count(&store, "pending_questions"), 0);
+}
+
+#[test]
+fn external_read_only_observation_can_outlast_independent_review() {
+    for attribution_complete in [true, false] {
+        check_external_observation_during_review(attribution_complete);
+    }
+}
+
+fn check_external_observation_during_review(attribution_complete: bool) {
+    let (project, store, reviewer) = setup();
+    let observer = TaskMachine::new(&store)
+        .create("u", "observe run", "owner")
+        .unwrap();
+    let writer = TaskMachine::new(&store)
+        .create("v", "edit reviewed input", "owner")
+        .unwrap();
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1", [])?;
+        node(db, "u", "monitor", "worker-backend-dev", &["ci/status.jsonl"], &[])?;
+        event_tx(db, "u", "PLAN_ACCEPTED", json!({"revision":1,"plan":{"tasks":[
+            {"id":"monitor","read_only":true}
+        ]}}))?;
+        node(db, "v", "edit", "worker-backend-dev", &["src/import.rs"], &[])?;
+        node(db, "t", "fix", "worker-backend-dev", &["src/import.rs"], &[])?;
+        db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='t'", [])?;
+        event_tx(db, "t", "NATIVE_PROJECT_WRITTEN", json!({"path":"src/import.rs"}))?;
+        if !attribution_complete {
+            event_tx(db, "t", "NATIVE_WRITER_TURN_CHANGES", json!({
+                "turn":"interrupted-turn", "native_mutation":true,
+                "changed_paths_complete":false, "changed_paths_reason":"turn_outcome_unknown"
+            }))?;
+        }
+        Ok(())
+    }).unwrap();
+    let claims = claim_ready(&store, "u", &observer, "c", &Allow).unwrap();
+    let assignment = &claims[0];
+    let original = store
+        .write(|db| {
+            use cortex_core::channels::{self, Principal};
+            let channel = channels::issue_tx(db, "u", &observer, Principal::Worker { assignment })?;
+            channels::bind_session_tx(db, &channel, "monitor-session")?;
+            let identity = channels::authenticate(db, &channel.channel_id, channel.secret(), true)?;
+            assert!(identity.read_only);
+            request_external_job_tx(
+                db,
+                &identity,
+                &channel.channel_id,
+                "monitor-session",
+                "ci/status.jsonl",
+                "run-118",
+                "wait-118",
+                3600,
+            )
+        })
+        .unwrap();
+    assert_eq!(original["state"], "waiting");
+    drop(store);
+    let store = project.open();
+    store
+        .write(|db| {
+            let retained = current_tx(db, "u", assignment)?.unwrap();
+            assert_eq!(retained["wait_id"], original["wait_id"]);
+            assert_eq!(
+                retained["job"],
+                json!({"path":"ci/status.jsonl","run_id":"run-118"})
+            );
+            assert_eq!(retained["status"], "open");
+            assert!(review_writer_tx(db, "t")?.is_none());
+            node(db, "t", "_review_1", "worker-code-reviewer", &["**"], &[])?;
+            db.execute(
+                "UPDATE runtime_nodes SET stage='review' WHERE task_id='t' AND node_id='_review_1'",
+                [],
+            )?;
+            db.execute(
+                "UPDATE runtime_tasks SET state='REVIEWING' WHERE task_id='t'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let review = claim_ready(&store, "t", &reviewer, "c", &Allow).unwrap();
+    assert_eq!(names(&store, &review), ["_review_1"]);
+    assert!(claim_ready(&store, "v", &writer, "c", &Allow)
+        .unwrap()
+        .is_empty());
+    store
+        .write(|db| {
+            let held = write_conflict_tx(db, "v")?.unwrap();
+            assert_eq!(held["holder_task"], "t");
+            let held_path = if attribution_complete {
+                project.0.join("src/import.rs")
+            } else {
+                project.0.clone()
+            };
+            assert_eq!(held["paths"], json!([held_path]));
+            let retained = current_tx(db, "u", assignment)?.unwrap();
+            observe_external_job_tx(
+                db,
+                "u",
+                assignment,
+                retained["wait_id"].as_str().unwrap(),
+                retained["event_id"].as_i64().unwrap(),
+                "success",
+                None,
+            )?;
+            let delivery = claim_tx(db, "u", assignment, "monitor-session")?.unwrap();
+            assert_eq!(delivery["wait"]["wait_id"], original["wait_id"]);
+            assert_eq!(delivery["wait"]["job"], retained["job"]);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn shared_checkout_review_reserves_its_files_while_disjoint_work_can_run() {
+    let (p, s, reviewer) = setup();
+    let writer = TaskMachine::new(&s)
+        .create("u", "other work", "owner")
+        .unwrap();
+    s.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1", [])?;
+        node(
+            db,
+            "t",
+            "done",
+            "worker-backend-dev",
+            &["src/shared.rs"],
+            &[],
+        )?;
+        db.execute(
+            "UPDATE runtime_nodes SET status='completed' WHERE task_id='t'",
+            [],
+        )?;
+        event_tx(
+            db,
+            "t",
+            "NATIVE_PROJECT_WRITTEN",
+            json!({"path":"src/shared.rs"}),
+        )?;
+        node(
+            db,
+            "u",
+            "disjoint",
+            "worker-backend-dev",
+            &["src/other.rs"],
+            &[],
+        )?;
+        node(
+            db,
+            "u",
+            "overlap",
+            "worker-backend-dev",
+            &["src/shared.rs"],
+            &[],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        names(&s, &claim_ready(&s, "u", &writer, "c", &Allow).unwrap()),
+        ["disjoint"]
+    );
+    s.write(|db| {
+        assert!(review_writer_tx(db, "t")?.is_none());
+        let overlap = write_conflict_tx(db, "u")?.unwrap();
+        assert_eq!(overlap["holder_task"], "t");
+        assert_eq!(overlap["paths"], json!([p.0.join("src/shared.rs")]));
+        node(db, "t", "_review_1", "worker-code-reviewer", &["**"], &[])?;
+        db.execute(
+            "UPDATE runtime_nodes SET stage='review' WHERE task_id='t' AND node_id='_review_1'",
+            [],
+        )?;
+        db.execute(
+            "UPDATE runtime_tasks SET state='REVIEWING' WHERE task_id='t'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let claimed = claim_ready(&s, "t", &reviewer, "c", &Allow).unwrap();
+    assert_eq!(names(&s, &claimed), ["_review_1"]);
+    s.write(|db| {
+        event_tx(db, "t", "REVIEW_PACKET", json!({
+            "assignment_ref":claimed[0], "binding":{"kind":"task_files","paths":["src/shared.rs"]}
+        }))?;
+        assert!(review_writer_tx(db, "t")?.is_none());
+        assert_eq!(write_conflict_tx(db, "u")?.unwrap()["holder_task"], "t");
+        // Host verification can read the entire tree and must wait for the other writer.
+        db.execute("UPDATE runtime_tasks SET state='VERIFYING' WHERE task_id='t'", [])?;
+        assert_eq!(review_writer_tx(db, "t")?.unwrap()["holder_task"], "u");
+        db.execute("UPDATE runtime_tasks SET state='COMPLETED' WHERE task_id='t'", [])?;
+        assert!(NativePolicy::default().may_claim(db, "u", "overlap")?);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn sprint_revision_review_preserves_the_verified_checkout_hold_without_waiting() {
     let (_p, s, _) = setup();
     TaskMachine::new(&s)
@@ -1118,7 +1700,10 @@ fn sprint_revision_review_preserves_the_verified_checkout_hold_without_waiting()
             "UPDATE runtime_nodes SET stage='review' WHERE task_id='t' AND node_id=?",
             [review],
         )?;
-        db.execute("UPDATE runtime_tasks SET state='REVIEWING' WHERE task_id='t'", [])?;
+        db.execute(
+            "UPDATE runtime_tasks SET state='REVIEWING' WHERE task_id='t'",
+            [],
+        )?;
         node(db, "u", "next", "worker-backend-dev", &["two"], &[])?;
         let policy = NativePolicy::default();
 
@@ -1167,16 +1752,147 @@ fn runtime_verified_sprint_plan_review_does_not_hold_the_checkout() {
             "VERIFICATION_PASSED",
             json!({"revision": 1, "runtime": "sprint_plan"}),
         )?;
-        node(db, "t", "_plan_review_2", "worker-code-reviewer", &["**"], &[])?;
+        node(
+            db,
+            "t",
+            "_plan_review_2",
+            "worker-code-reviewer",
+            &["**"],
+            &[],
+        )?;
         db.execute(
             "UPDATE runtime_nodes SET stage='review' WHERE task_id='t'",
             [],
         )?;
-        db.execute("UPDATE runtime_tasks SET state='REVIEWING' WHERE task_id='t'", [])?;
+        db.execute(
+            "UPDATE runtime_tasks SET state='REVIEWING' WHERE task_id='t'",
+            [],
+        )?;
         node(db, "u", "next", "worker-backend-dev", &["two"], &[])?;
         assert!(NativePolicy::default().may_claim(db, "u", "next")?);
         assert!(write_conflict_tx(db, "u")?.is_none());
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+fn peer_yield_keeps_exact_custody_and_honors_owner_pause_across_reopen() {
+    use cortex_core::scheduler::policy::peer_yield;
+    let (project, store, holder) = setup();
+    let waiter = TaskMachine::new(&store)
+        .create("u", "first writer", "owner")
+        .unwrap();
+    let next = TaskMachine::new(&store)
+        .create("v", "next writer", "owner")
+        .unwrap();
+    let (offer, later) = store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1", [])?;
+        node(db, "t", "working", "worker-backend-dev", &["src/shared.rs"], &[])?;
+        node(db, "u", "uses_shared", "worker-backend-dev", &["src/shared.rs"], &[])?;
+        node(db, "v", "later", "worker-backend-dev", &["src/shared.rs"], &[])?;
+        bind(db, "t", "working", "holder-claim", "holder-attempt", "holder-channel")?;
+        db.execute("INSERT INTO capacity_reservations VALUES
+          ('holder-cap','conn','t','holder-claim','holder-attempt','worker','reserved','0','0',NULL)", [])?;
+        let first = peer_yield::offer_tx(db, "u", "t")?;
+        let later = peer_yield::offer_tx(db, "v", "t")?;
+        assert_eq!(peer_yield::offer_tx(db, "u", "t")?, first);
+        assert!(peer_yield::offer_tx(db, "t", "t").is_err());
+        assert_eq!(peer_yield::accept_tx(db, "t", later["offer_id"].as_i64().unwrap())
+            .unwrap_err().code(), "peer_yield_earlier_waiter");
+        let accepted = peer_yield::accept_tx(db, "t", first["offer_id"].as_i64().unwrap())?;
+        assert_eq!(accepted["status"], "accepted");
+        assert!(!peer_yield::reconcile_tx(db, "t")?);
+        Ok((first["offer_id"].as_i64().unwrap(), later["offer_id"].as_i64().unwrap()))
+    }).unwrap();
+    drop(store);
+    let store = project.open();
+    assert!(claim_ready(&store, "u", &waiter, "c", &Allow)
+        .unwrap()
+        .is_empty());
+    assert!(claim_ready(&store, "v", &next, "c", &Allow)
+        .unwrap()
+        .is_empty());
+    store.write(|db| {
+        db.execute("UPDATE runtime_nodes SET status='completed',result_json='{}' WHERE assignment_ref='holder-claim'", [])?;
+        assert!(!peer_yield::reconcile_tx(db, "t")?, "result does not release a live worker");
+        db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE attempt_id='holder-attempt'", [])?;
+        db.execute("UPDATE capacity_reservations SET state='released',release_observation='process_exited' WHERE attempt_id='holder-attempt'", [])?;
+        db.execute("INSERT INTO runtime_requests VALUES ('t','still-supervised','holder-channel','outside_command','fixture','{}')", [])?;
+        assert!(!peer_yield::reconcile_tx(db, "t")?, "engine exit does not settle a supervised command");
+        db.execute("UPDATE runtime_requests SET result_json='{\"settled\":true}' WHERE request_key='still-supervised'", [])?;
+        assert!(peer_yield::reconcile_tx(db, "t")?);
+        assert!(peer_yield::held(db, "t")?);
+        assert!(write_conflict_tx(db, "u")?.is_none());
+        Ok(())
+    }).unwrap();
+    assert!(claim_ready(&store, "v", &next, "c", &Allow)
+        .unwrap()
+        .is_empty());
+    let claims = claim_ready(&store, "u", &waiter, "c", &Allow).unwrap();
+    assert_eq!(names(&store, &claims), ["uses_shared"]);
+    assert!(claim_ready(&store, "u", &waiter, "c", &Allow)
+        .unwrap()
+        .is_empty());
+    store
+        .write(|db| {
+            use cortex_core::channels::{self, Principal};
+            let channel = channels::issue_tx(
+                db,
+                "u",
+                &waiter,
+                Principal::Worker {
+                    assignment: &claims[0],
+                },
+            )?;
+            channels::bind_session_tx(db, &channel, "worker-session")?;
+            let active = channels::authenticate(db, &channel.channel_id, channel.secret(), true)?;
+            db.execute(
+                "INSERT INTO capacity_reservations VALUES
+          ('waiter-cap','conn','u',?,?,'worker','reserved','0','0',NULL)",
+                (&claims[0], &active.attempt),
+            )?;
+            assert!(!peer_yield::reconcile_tx(db, "t")?);
+            assert_eq!(
+                peer_yield::decline_tx(db, "t", offer).unwrap_err().code(),
+                "peer_yield_transfer_running"
+            );
+            assert_eq!(
+                peer_yield::decline_tx(db, "t", later)?["status"],
+                "declined"
+            );
+            cortex_core::lifecycle::domain::owner_pause_tx(
+                db,
+                "t",
+                &holder,
+                "manual-pause",
+                false,
+                0,
+            )?;
+            db.execute(
+                "UPDATE runtime_nodes SET status='completed',result_json='{}' WHERE task_id='u'",
+                [],
+            )?;
+            db.execute(
+                "UPDATE delegation_provisioning SET status='terminated' WHERE attempt_id=?",
+                [&active.attempt],
+            )?;
+            db.execute(
+                "UPDATE capacity_reservations SET state='released',release_observation='process_exited' WHERE attempt_id=?",
+                [&active.attempt],
+            )?;
+            assert!(peer_yield::reconcile_tx(db, "t")?);
+            assert!(!peer_yield::held(db, "t")?);
+            assert_eq!(
+                db.query_row(
+                    "SELECT state FROM runtime_tasks WHERE task_id='t'",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )?,
+                "PAUSED"
+            );
+            assert!(!peer_yield::reconcile_tx(db, "t")?);
+            Ok(())
+        })
+        .unwrap();
 }

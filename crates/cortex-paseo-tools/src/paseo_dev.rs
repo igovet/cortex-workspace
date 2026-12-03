@@ -828,7 +828,11 @@ mod tests {
 
         let name = format!(".cortex-xvfb-probe-{}", std::process::id());
         let lock = Path::new("/tmp").join(&name);
-        match fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+        {
             Ok(file) => {
                 drop(file);
                 fs::remove_file(&lock).unwrap();
@@ -845,9 +849,9 @@ mod tests {
                 fs::remove_file(&socket).unwrap();
                 None
             }
-            Err(e) if matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem) => {
-                Some(format!("cannot bind filesystem X11 socket in /tmp/.X11-unix: {e}"))
-            }
+            Err(e) if matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem) => Some(format!(
+                "cannot bind filesystem X11 socket in /tmp/.X11-unix: {e}"
+            )),
             Err(_) => None,
         }
     }

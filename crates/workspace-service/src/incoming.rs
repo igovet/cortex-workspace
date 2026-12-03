@@ -1,7 +1,8 @@
 //! Trusted incoming-client facade over the same native runtime used by Desktop.
 //! No ACP framing here, no alternative scheduler or legacy mutation fallback.
 use crate::{
-    actor, identity, local::core_failure as err,
+    actor, identity,
+    local::core_failure as err,
     native_runtime::{self, NativeRoutes, Runtime},
 };
 use cortex_core::{CoreError, CoreResult};
@@ -139,7 +140,8 @@ impl IncomingHost {
             return Err(io::Error::other("incoming_worktree_unavailable"));
         }
         let derived_project = format!("acp-{}", key.identity());
-        let (runtime, project) = Runtime::open_shared(root, &derived_project, routes).map_err(err)?;
+        let (runtime, project) =
+            Runtime::open_shared(root, &derived_project, routes).map_err(err)?;
         Ok(Self {
             runtime: Arc::new(runtime),
             project,
@@ -751,7 +753,13 @@ impl IncomingHost {
     pub async fn answer_option(&self, sid: &str, question: &str, option: &str) -> io::Result<()> {
         self.answer_decision(sid, question, "", Some(option)).await
     }
-    async fn answer_decision(&self, sid: &str, question: &str, answer: &str, option: Option<&str>) -> io::Result<()> {
+    async fn answer_decision(
+        &self,
+        sid: &str,
+        question: &str,
+        answer: &str,
+        option: Option<&str>,
+    ) -> io::Result<()> {
         let b = self.session(sid).await?;
         let decisions = self.decisions(sid).await?;
         let d = decisions["items"]

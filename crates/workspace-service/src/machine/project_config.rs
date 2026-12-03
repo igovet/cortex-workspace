@@ -325,7 +325,10 @@ fn validate_user(config: &crate::Config) -> Result<()> {
 /// the next save could silently replace.
 pub(super) fn project_mcp(root: &Path, config: &crate::Config) -> (Value, String) {
     let broken = |message: String, token: String| {
-        (json!({"servers":[],"overrides":{},"problem":message}), token)
+        (
+            json!({"servers":[],"overrides":{},"problem":message}),
+            token,
+        )
     };
     let path = match project_config_save::user_mcp::project_path(root, config) {
         Ok(path) => path,
@@ -342,18 +345,27 @@ pub(super) fn project_mcp(root: &Path, config: &crate::Config) -> (Value, String
     let observed = match crate::config_read_model::mcp::observation(&path, Some(&bytes)) {
         Ok(observed) if observed["ok"] == true => observed["result"].clone(),
         Ok(observed) => {
-            return broken(observed["error"]["message"].as_str().unwrap_or("The project MCP registry is invalid.").to_owned(), token)
+            return broken(
+                observed["error"]["message"]
+                    .as_str()
+                    .unwrap_or("The project MCP registry is invalid.")
+                    .to_owned(),
+                token,
+            )
         }
         Err(e) => return broken(e.code().to_owned(), token),
     };
-    let overrides: std::collections::BTreeMap<String, bool> = serde_json::from_slice::<Value>(&bytes)
-        .ok()
-        .and_then(|v| {
-            v["overrides"].as_object().map(|o| {
-                o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_bool()?))).collect()
+    let overrides: std::collections::BTreeMap<String, bool> =
+        serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|v| {
+                v["overrides"].as_object().map(|o| {
+                    o.iter()
+                        .filter_map(|(k, v)| Some((k.clone(), v.as_bool()?)))
+                        .collect()
+                })
             })
-        })
-        .unwrap_or_default();
+            .unwrap_or_default();
     (
         json!({"servers":crate::config_read_model::mcp::editor_rows(&observed),"overrides":overrides}),
         token,
@@ -410,16 +422,20 @@ fn read_with(root: &Path, config: &crate::Config, wait: bool) -> Result<Value> {
             "The project store refused the request.",
         ));
     }
-    let store = if wait { context::open(root, OpenMode::LiveReadOnly)? } else { context::open_now(root, OpenMode::LiveReadOnly)? }
-        .ok_or_else(|| {
-            refuse(
-                "project_store_missing",
-                format!(
-                    "{} has no Cortex project store yet; open a task there first.",
-                    root.display()
-                ),
-            )
-        })?;
+    let store = if wait {
+        context::open(root, OpenMode::LiveReadOnly)?
+    } else {
+        context::open_now(root, OpenMode::LiveReadOnly)?
+    }
+    .ok_or_else(|| {
+        refuse(
+            "project_store_missing",
+            format!(
+                "{} has no Cortex project store yet; open a task there first.",
+                root.display()
+            ),
+        )
+    })?;
     let row=store.read(|db|{
         let row=db.query_row("SELECT
             CASE WHEN length(CAST(defaults AS BLOB))+length(CAST(ceiling AS BLOB))+length(CAST(updated_at AS BLOB)) <= ?2

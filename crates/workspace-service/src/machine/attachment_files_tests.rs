@@ -119,12 +119,10 @@ fn a_crash_after_the_bodies_before_the_file_is_finished_on_the_next_load() {
     assert!(!saved_text(&state).contains("\"data\""));
     // No temporary file is left behind in either directory.
     for dir in [directory(&state), state.join("product")] {
-        assert!(
-            fs::read_dir(dir)
-                .unwrap()
-                .flatten()
-                .all(|e| !e.file_name().to_string_lossy().starts_with(".tmp-"))
-        );
+        assert!(fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".tmp-")));
     }
 }
 

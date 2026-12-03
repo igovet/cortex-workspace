@@ -104,12 +104,23 @@ impl Sandbox {
         root: &Path,
         environment: BTreeMap<OsString, OsString>,
     ) -> io::Result<Self> {
-        if policy::env_path(&environment, "HOME").and_then(|p| p.canonicalize().ok()).as_deref() != Some(root) {
+        if policy::env_path(&environment, "HOME")
+            .and_then(|p| p.canonicalize().ok())
+            .as_deref()
+            != Some(root)
+        {
             return Err(unavailable("invalid_system_verifier_root"));
         }
         Self::with_environment_timed(
-            root, Profile::ReadOnly, &[], &[], false, environment,
-            Some(&[]), &mut || Ok(()), &mut BTreeMap::new(),
+            root,
+            Profile::ReadOnly,
+            &[],
+            &[],
+            false,
+            environment,
+            Some(&[]),
+            &mut || Ok(()),
+            &mut BTreeMap::new(),
         )
     }
 
@@ -156,11 +167,17 @@ impl Sandbox {
         // Owner decision: every command shares the host network.
         let _ = network;
         let started = Instant::now();
-        let result =
-            Self::build(
-                root, profile, writes, protected, environment, secrets, before_write, timings,
-                SHARED_TEMP_DIRS.iter().map(Path::new),
-            );
+        let result = Self::build(
+            root,
+            profile,
+            writes,
+            protected,
+            environment,
+            secrets,
+            before_write,
+            timings,
+            SHARED_TEMP_DIRS.iter().map(Path::new),
+        );
         timings.insert("preparation_ms", started.elapsed().as_millis() as u64);
         result
     }
@@ -227,7 +244,10 @@ impl Sandbox {
             // The store directories are writable; their live files stay hidden.
             let dirs: Vec<PathBuf> = hidden
                 .iter()
-                .filter(|p| p.file_name().is_some_and(|n| n == ".cortex" || n == ".cortex-dev"))
+                .filter(|p| {
+                    p.file_name()
+                        .is_some_and(|n| n == ".cortex" || n == ".cortex-dev")
+                })
                 .cloned()
                 .collect();
             hidden.retain(|p| !dirs.contains(p));
@@ -274,8 +294,16 @@ impl Sandbox {
         let rules = native_sandbox::Sandbox::host(&HostPolicy {
             // Auto (a profile only where a command still takes one) keeps its live
             // store files hidden even inside the checkout.
-            writes: if profile == Profile::Auto { [grants, project.clone()].concat() } else { grants },
-            open_writes: if profile == Profile::Auto { Vec::new() } else { project },
+            writes: if profile == Profile::Auto {
+                [grants, project.clone()].concat()
+            } else {
+                grants
+            },
+            open_writes: if profile == Profile::Auto {
+                Vec::new()
+            } else {
+                project
+            },
             read_only,
             hidden,
             strict_hidden,
@@ -309,13 +337,18 @@ impl Sandbox {
             }
             None => {
                 environment.insert("HOME".into(), scratch.clone().into_os_string());
-                environment.insert("XDG_CACHE_HOME".into(), scratch.join(".cache").into_os_string());
+                environment.insert(
+                    "XDG_CACHE_HOME".into(),
+                    scratch.join(".cache").into_os_string(),
+                );
             }
         }
         for variable in ["TMPDIR", "TMP", "TEMP"] {
             environment.insert(variable.into(), scratch.clone().into_os_string());
         }
-        environment.entry("LANG".into()).or_insert_with(|| "C.UTF-8".into());
+        environment
+            .entry("LANG".into())
+            .or_insert_with(|| "C.UTF-8".into());
         if let Some(path) = command_path(&root, &environment) {
             environment.insert("PATH".into(), path);
         }
@@ -378,7 +411,9 @@ impl Sandbox {
         if let Some(cwd) = cwd {
             if self.confined_cwd
                 && (!cwd.starts_with(&self.root)
-                    || cwd.components().any(|c| matches!(c, std::path::Component::ParentDir)))
+                    || cwd
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir)))
             {
                 return Err(unavailable("outside_cwd"));
             }
@@ -428,13 +463,13 @@ impl Sandbox {
             let ssh_agent = upper == "SSH_AUTH_SOCK"
                 && Path::new(value).is_absolute()
                 && !value.as_encoded_bytes().contains(&b'\n')
-                && fs::metadata(PathBuf::from(value))
-                    .is_ok_and(|m| m.file_type().is_socket() && m.uid() == unsafe { libc::getuid() });
+                && fs::metadata(PathBuf::from(value)).is_ok_and(|m| {
+                    m.file_type().is_socket() && m.uid() == unsafe { libc::getuid() }
+                });
             // Display, audio, GPU and session-bus variables name sockets and drivers,
             // not credentials, so the credential name filter does not apply to them.
-            let hardware = crate::native_command_sandbox::devices::hardware_variable(
-                &key.to_string_lossy(),
-            );
+            let hardware =
+                crate::native_command_sandbox::devices::hardware_variable(&key.to_string_lossy());
             let prepared = ["HOME", "TMPDIR", "TMP", "TEMP", "PATH", "LANG"]
                 .iter()
                 .any(|k| key == std::ffi::OsStr::new(k));
@@ -676,7 +711,9 @@ pub(crate) mod tests {
         let f = Fixture::new();
         let home = f.0.join("home");
         fs::write(home.join("ordinary-0600.txt"), "owner-readable").unwrap();
-        let mut mode = fs::metadata(home.join("ordinary-0600.txt")).unwrap().permissions();
+        let mut mode = fs::metadata(home.join("ordinary-0600.txt"))
+            .unwrap()
+            .permissions();
         mode.set_mode(0o600);
         fs::set_permissions(home.join("ordinary-0600.txt"), mode).unwrap();
         let env = BTreeMap::from([("HOME".into(), home.clone().into_os_string())]);
@@ -715,7 +752,10 @@ pub(crate) mod tests {
         let f = Fixture::new();
         let root = f.root();
         let Ok(s) = f.prepare(Profile::Guarded, &[root.join("src")], &[]) else {
-            assert!(!capability(), "Guarded must prepare when Landlock is available");
+            assert!(
+                !capability(),
+                "Guarded must prepare when Landlock is available"
+            );
             eprintln!("Landlock unavailable: Guarded rule check not run");
             return;
         };
@@ -734,7 +774,10 @@ test "$HOME" = "$3"
 command -v git >/dev/null; ls /usr/bin >/dev/null"#,
             &[&root, &f.0.join("outside"), &f.0.join("home")],
         );
-        assert_eq!(fs::read_to_string(root.join("source")).unwrap(), "unchanged");
+        assert_eq!(
+            fs::read_to_string(root.join("source")).unwrap(),
+            "unchanged"
+        );
     }
 
     /// Preparation never walks the project: a read-only command hides the secret
@@ -873,13 +916,22 @@ done"#,
         let database = store.key().database();
         drop(store);
         let original = fs::read(&database).unwrap();
-        for profile in [Profile::Development, Profile::Guarded, Profile::ReadOnly, Profile::Auto] {
+        for profile in [
+            Profile::Development,
+            Profile::Guarded,
+            Profile::ReadOnly,
+            Profile::Auto,
+        ] {
             let Ok(s) = f.prepare(profile, &[], &[]) else {
                 assert!(!capability());
                 eprintln!("Landlock unavailable: Dev home-store rule check not run");
                 return;
             };
-            run(&s, "deny cat \"$1\"; deny put \"$1\"; deny rm \"$1\"", &[&database]);
+            run(
+                &s,
+                "deny cat \"$1\"; deny put \"$1\"; deny rm \"$1\"",
+                &[&database],
+            );
             assert_eq!(fs::read(&database).unwrap(), original);
         }
     }
@@ -904,7 +956,10 @@ done"#,
                 &[&original, &root],
             );
             assert_eq!(fs::read_to_string(&original).unwrap(), "retained");
-            assert_eq!(fs::read_to_string(root.join("src/ordinary")).unwrap(), "x\n");
+            assert_eq!(
+                fs::read_to_string(root.join("src/ordinary")).unwrap(),
+                "x\n"
+            );
         }
     }
 
@@ -930,7 +985,10 @@ deny cat "$1/.cortex/cortex.sqlite3"
 deny put "$1/.cortex/cortex.sqlite3""#,
             &[&root],
         );
-        assert_eq!(fs::read_to_string(store.join("cortex.sqlite3")).unwrap(), "db");
+        assert_eq!(
+            fs::read_to_string(store.join("cortex.sqlite3")).unwrap(),
+            "db"
+        );
     }
 
     #[test]
@@ -959,7 +1017,11 @@ deny put "$1/.cortex/cortex.sqlite3""#,
         std::os::unix::fs::symlink("../lib/tool.js", bin.join("cortex-fixture-node")).unwrap();
         let root = s.dir("project");
         let planted = s.dir("project/tools");
-        fs::write(planted.join("cortex-project-tool"), "#!/bin/sh\necho planted\n").unwrap();
+        fs::write(
+            planted.join("cortex-project-tool"),
+            "#!/bin/sh\necho planted\n",
+        )
+        .unwrap();
         fs::set_permissions(
             planted.join("cortex-project-tool"),
             fs::Permissions::from_mode(0o755),
@@ -970,8 +1032,13 @@ deny put "$1/.cortex/cortex.sqlite3""#,
         environment.insert("HOME".into(), home.into_os_string());
         environment.insert(
             "PATH".into(),
-            std::env::join_paths([planted.clone(), bin.clone(), PathBuf::from("/usr/bin"), PathBuf::from("/bin")])
-                .unwrap(),
+            std::env::join_paths([
+                planted.clone(),
+                bin.clone(),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ])
+            .unwrap(),
         );
         let path = command_path(&root, &environment).unwrap();
         assert!(!std::env::split_paths(&path).any(|p| p == planted));
@@ -980,7 +1047,11 @@ deny put "$1/.cortex/cortex.sqlite3""#,
             return;
         }
         for profile in [Profile::Guarded, Profile::Development, Profile::ReadOnly] {
-            let writes = if profile == Profile::ReadOnly { vec![] } else { vec![root.clone()] };
+            let writes = if profile == Profile::ReadOnly {
+                vec![]
+            } else {
+                vec![root.clone()]
+            };
             let sandbox =
                 Sandbox::with_environment(&root, profile, &writes, &[], false, environment.clone())
                     .unwrap();

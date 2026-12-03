@@ -44,7 +44,14 @@ pub(super) const MAX_PUSH_SUMMARY: usize = 8000;
 pub(super) fn handles(p: &Value) -> bool {
     matches!(
         p["action"].as_str(),
-        Some("generate_title" | "generate_sprint_title" | "draft_integration_text" | "draft_checkout_commit" | "draft_push_summary" | "short_text_poll")
+        Some(
+            "generate_title"
+                | "generate_sprint_title"
+                | "draft_integration_text"
+                | "draft_checkout_commit"
+                | "draft_push_summary"
+                | "short_text_poll"
+        )
     )
 }
 
@@ -184,15 +191,26 @@ pub(super) struct Chosen {
 /// The route for one short text on this machine and its hardened ACP launch
 /// ([`crate::native_routes::SelectedRoute::session_launch`]), run through
 /// [`crate::short_text_engine::complete`], or why there is none.
-fn choose(config: &crate::Config, root: &Path, purpose: &str) -> std::result::Result<Chosen, &'static str> {
+fn choose(
+    config: &crate::Config,
+    root: &Path,
+    purpose: &str,
+) -> std::result::Result<Chosen, &'static str> {
     let environment = super::config_read::environment(config).map_err(|_| "no_settings")?;
     let directory = context::directory(root).map_err(|_| "no_project_store")?;
     let resolver = crate::native_routes::RouteResolver::load(root, &directory, environment)
         .map_err(|_| "no_routing")?;
-    let choices = resolver.auxiliary_overrides().map_err(|_| "invalid_auxiliary_models")?;
+    let choices = resolver
+        .auxiliary_overrides()
+        .map_err(|_| "invalid_auxiliary_models")?;
     let choice = &choices[purpose];
-    let (route, selected) = resolver.short_text_route(choice)
-        .ok_or(if choice.is_null() { "no_route" } else { "configured_route_unavailable" })?;
+    let (route, selected) = resolver
+        .short_text_route(choice)
+        .ok_or(if choice.is_null() {
+            "no_route"
+        } else {
+            "configured_route_unavailable"
+        })?;
     let launch = selected
         .session_launch(root)
         .map_err(|_| "engine_unavailable")?;
@@ -519,7 +537,6 @@ pub(super) fn title_job(
         "reason":reason,"saved":saved,"route":route})
 }
 
-
 // ---------------------------------------------------------------- sprint titles
 
 fn sprint_title_prompt(description: &str) -> String {
@@ -560,7 +577,10 @@ pub(super) fn save_sprint_title(
         .find(|s| s["id"] == sprint)
         .ok_or_else(|| refuse("unknown_sprint", "Unknown sprint."))?;
     // Only a sprint the owner has not named, and no model has, is named.
-    if !record["title"].is_null() || record["titleState"] == "user" || !record["archivedAt"].is_null() {
+    if !record["title"].is_null()
+        || record["titleState"] == "user"
+        || !record["archivedAt"].is_null()
+    {
         return Ok(false);
     }
     record["title"] = json!(title);
@@ -580,13 +600,20 @@ pub(super) fn sprint_title_job(
     chosen: std::result::Result<Chosen, &'static str>,
     budget: Duration,
 ) -> Value {
-    let (answer, route) = generate(state, "sprint_title", &sprint_title_prompt(description), chosen, budget);
+    let (answer, route) = generate(
+        state,
+        "sprint_title",
+        &sprint_title_prompt(description),
+        chosen,
+        budget,
+    );
     let (title, reason) = match answer.map(|a| title_of(&a).ok_or("unusable_answer")) {
         Ok(Ok(title)) => (Some(title), None),
         Ok(Err(reason)) | Err(reason) => (None, Some(reason)),
     };
-    let saved = title
-        .is_some_and(|t| save_sprint_title(state, project, sprint, &t, SAVE_BUDGET).unwrap_or(false));
+    let saved = title.is_some_and(|t| {
+        save_sprint_title(state, project, sprint, &t, SAVE_BUDGET).unwrap_or(false)
+    });
     json!({"state":"done","source":if reason.is_none(){"model"}else{"fallback"},
         "label":if reason.is_some(){json!(fallback_title(description))}else{Value::Null},
         "reason":reason,"saved":saved,"route":route})
@@ -618,7 +645,11 @@ pub(super) fn start_sprint_title(
     let (id, fresh) = begin(project, sprint, "sprint_title");
     if fresh {
         let (root, project, state, config, sprint) = (
-            root.to_owned(), project.to_owned(), state.to_owned(), config.clone(), sprint.to_owned(),
+            root.to_owned(),
+            project.to_owned(),
+            state.to_owned(),
+            config.clone(),
+            sprint.to_owned(),
         );
         spawn(id.clone(), move || {
             let chosen = choose(&config, &root, "sprint_title");
@@ -710,8 +741,16 @@ pub(super) async fn changes(
 ) -> Result<Changes> {
     let checkout = method == "checkout_commit";
     let commit = checkout || method == "commit";
-    let staged = checkout && !git.out(path, &["diff", "--cached", "--name-only", "-z", "--"]).await?.is_empty();
-    let unborn = checkout && !staged && !git.success(path, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).await?;
+    let staged = checkout
+        && !git
+            .out(path, &["diff", "--cached", "--name-only", "-z", "--"])
+            .await?
+            .is_empty();
+    let unborn = checkout
+        && !staged
+        && !git
+            .success(path, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+            .await?;
     let base = if commit {
         "HEAD".to_owned()
     } else {
@@ -774,13 +813,28 @@ pub(super) async fn changes(
                 break;
             }
             let spec = format!(":(literal){path_name}");
-            match git.draft_output(path, &[
-                "diff", "--no-color", "--no-renames", "--ignore-submodules=all",
-                "--unified=1", "--abbrev=12", against, "--", &spec,
-            ]).await? {
+            match git
+                .draft_output(
+                    path,
+                    &[
+                        "diff",
+                        "--no-color",
+                        "--no-renames",
+                        "--ignore-submodules=all",
+                        "--unified=1",
+                        "--abbrev=12",
+                        against,
+                        "--",
+                        &spec,
+                    ],
+                )
+                .await?
+            {
                 Some(diff) => {
                     let diff = prompt_data(&diff);
-                    changes.excerpt.push_str(&limited(&diff, room.min(MAX_FILE_PATCH)));
+                    changes
+                        .excerpt
+                        .push_str(&limited(&diff, room.min(MAX_FILE_PATCH)));
                 }
                 None => changes.excerpt.push_str(TRUNCATED),
             }
@@ -798,7 +852,12 @@ pub(super) fn file_lines(changes: &Changes, max: usize) -> Vec<String> {
             (Some(a), Some(d)) => format!("- `{}` (+{a} -{d})", git_path_text(p)),
             _ => format!("- `{}` (binary)", git_path_text(p)),
         })
-        .chain(changes.untracked.iter().map(|p| format!("- `{}` (new)", git_path_text(p))))
+        .chain(
+            changes
+                .untracked
+                .iter()
+                .map(|p| format!("- `{}` (new)", git_path_text(p))),
+        )
         .take(max)
         .collect();
     if total > max {
@@ -886,18 +945,31 @@ pub(super) fn prompt_data(text: &str) -> String {
 fn model_path(path: &str) -> bool {
     valid_path(path)
         && !private_name(path)
-        && !path.split('/').any(|p| {
-            matches!(p, ".git" | ".cortex" | ".cortex-dev") || private_name(p)
-        })
+        && !path
+            .split('/')
+            .any(|p| matches!(p, ".git" | ".cortex" | ".cortex-dev") || private_name(p))
 }
 
 fn commit_prompt(changes: &Changes) -> String {
     let files = Changes {
-        files: changes.files.iter().filter(|(p, _, _)| model_path(p)).cloned().collect(),
-        untracked: changes.untracked.iter().filter(|p| model_path(p)).cloned().collect(),
+        files: changes
+            .files
+            .iter()
+            .filter(|(p, _, _)| model_path(p))
+            .cloned()
+            .collect(),
+        untracked: changes
+            .untracked
+            .iter()
+            .filter(|p| model_path(p))
+            .cloned()
+            .collect(),
         excerpt: String::new(),
     };
-    let files = limited(&prompt_data(&file_lines(&files, 30).join("\n")), MAX_FILE_LIST);
+    let files = limited(
+        &prompt_data(&file_lines(&files, 30).join("\n")),
+        MAX_FILE_LIST,
+    );
     format!(
         "Draft a Git commit message in English. Return only a subject line (at most 72 characters), \
          a blank line, and a detailed body describing what changed and why where the evidence supports it. \
@@ -931,7 +1003,11 @@ fn model_reply(
         Ok(answer) => match parse(&answer) {
             Some(text) => (text, None),
             None => {
-                log(state, "short_text_fallback", json!({"purpose":purpose,"outcome":"unusable_answer"}));
+                log(
+                    state,
+                    "short_text_fallback",
+                    json!({"purpose":purpose,"outcome":"unusable_answer"}),
+                );
                 (fallback, Some("unusable_answer"))
             }
         },
@@ -962,7 +1038,11 @@ pub(super) fn confirmed_push_body(text: &str) -> Result<String> {
 }
 
 fn commit_purpose(method: &str) -> &'static str {
-    if method == "squash" { "squash" } else { "commit" }
+    if method == "squash" {
+        "squash"
+    } else {
+        "commit"
+    }
 }
 
 fn integration_job(
@@ -975,7 +1055,11 @@ fn integration_job(
         Ok(changes) if method == "pr" => json!({"state":"done","source":"template","reason":null,
             "text":integration_text(method, &changes),"route":null}),
         Ok(changes) if changes.files.is_empty() && changes.untracked.is_empty() => {
-            log(state, "short_text_fallback", json!({"purpose":commit_purpose(method),"outcome":"no_changes"}));
+            log(
+                state,
+                "short_text_fallback",
+                json!({"purpose":commit_purpose(method),"outcome":"no_changes"}),
+            );
             json!({"state":"done","source":"fallback","reason":"no_changes","text":{},"route":null})
         }
         Ok(changes) => model_reply(
@@ -987,9 +1071,16 @@ fn integration_job(
             integration_text(method, &changes),
         ),
         Err(error) => {
-            let purpose = if method == "pr" { "pull_request" } else { commit_purpose(method) };
-            log(state, "short_text_fallback",
-                json!({"purpose":purpose,"outcome":"changes_unreadable","code":error.code}));
+            let purpose = if method == "pr" {
+                "pull_request"
+            } else {
+                commit_purpose(method)
+            };
+            log(
+                state,
+                "short_text_fallback",
+                json!({"purpose":purpose,"outcome":"changes_unreadable","code":error.code}),
+            );
             json!({"state":"done","source":"fallback","reason":"changes_unreadable",
                 "text":{},"route":null})
         }
@@ -1008,37 +1099,99 @@ fn saved_pr(changes: Option<&Changes>, body: String) -> Value {
 /// without any local baseline, do not present the entire repository as outgoing.
 async fn outgoing(git: &mut Git, path: &Path, remote: &str, branch: &str) -> Result<String> {
     let remote = git.configured_remote(path, remote).await?;
-    let head = git.out(path, &["rev-parse", "--verify", &format!("refs/heads/{branch}^{{commit}}")]).await?;
+    let head = git
+        .out(
+            path,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{branch}^{{commit}}"),
+            ],
+        )
+        .await?;
     let head = head.trim();
     let tracking = format!("refs/remotes/{remote}/{branch}");
     let namespace = format!("refs/remotes/{remote}/");
     let remote_exclusion = format!("--remotes={remote}");
     let mut range = vec![head, "--not"];
-    if git.success(path, &["rev-parse", "--verify", "--quiet", &format!("{tracking}^{{commit}}")]).await? {
+    if git
+        .success(
+            path,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{tracking}^{{commit}}"),
+            ],
+        )
+        .await?
+    {
         range.push(tracking.as_str());
-    } else if git.out(path, &["for-each-ref", "--count=1", "--format=%(objectname)", &namespace]).await?.trim().is_empty() {
-        return Err(refuse("push_baseline_unavailable", "Fetch the selected remote to establish which commits are outgoing."));
+    } else if git
+        .out(
+            path,
+            &[
+                "for-each-ref",
+                "--count=1",
+                "--format=%(objectname)",
+                &namespace,
+            ],
+        )
+        .await?
+        .trim()
+        .is_empty()
+    {
+        return Err(refuse(
+            "push_baseline_unavailable",
+            "Fetch the selected remote to establish which commits are outgoing.",
+        ));
     } else {
         range.push(remote_exclusion.as_str());
     }
     let mut count_args = vec!["rev-list", "--count"];
     count_args.extend(range.iter().copied());
     count_args.push("--");
-    let count: usize = git.out(path, &count_args).await?.trim().parse()
-        .map_err(|_| refuse("commits_unreadable", "Git did not return an outgoing commit count."))?;
+    let count: usize = git
+        .out(path, &count_args)
+        .await?
+        .trim()
+        .parse()
+        .map_err(|_| {
+            refuse(
+                "commits_unreadable",
+                "Git did not return an outgoing commit count.",
+            )
+        })?;
     if count == 0 {
-        return Err(refuse("no_outgoing_commits", "There are no outgoing commits in the local tracking information."));
+        return Err(refuse(
+            "no_outgoing_commits",
+            "There are no outgoing commits in the local tracking information.",
+        ));
     }
     let limit = format!("--max-count={MAX_OUTGOING}");
     let mut args = vec![
-        "log", &limit, "--format=Subject: %s%n%b", "--shortstat", "--no-color",
-        "--no-renames", "--no-notes", "--no-decorate", "--no-show-signature",
+        "log",
+        &limit,
+        "--format=Subject: %s%n%b",
+        "--shortstat",
+        "--no-color",
+        "--no-renames",
+        "--no-notes",
+        "--no-decorate",
+        "--no-show-signature",
     ];
     args.extend(range);
     args.push("--");
-    let log = git.draft_output(path, &args).await?
+    let log = git
+        .draft_output(path, &args)
+        .await?
         .filter(|text| !text.trim().is_empty())
-        .ok_or_else(|| refuse("commits_unreadable", "The outgoing commit details could not be read within limits."))?;
+        .ok_or_else(|| {
+            refuse(
+                "commits_unreadable",
+                "The outgoing commit details could not be read within limits.",
+            )
+        })?;
     let log = prompt_data(&log);
     let context = if count > MAX_OUTGOING {
         marked_prefix(&log, MAX_PUSH_CONTEXT)
@@ -1077,7 +1230,11 @@ fn push_job(
                 "push_baseline_unavailable" => "push_baseline_unavailable",
                 _ => "commits_unreadable",
             };
-            log(state, "short_text_fallback", json!({"purpose":"push","outcome":reason}));
+            log(
+                state,
+                "short_text_fallback",
+                json!({"purpose":"push","outcome":reason}),
+            );
             json!({"state":"done","source":"fallback","reason":reason,"text":{},"route":null})
         }
     }
@@ -1089,7 +1246,11 @@ async fn git_inputs<T>(read: impl std::future::Future<Output = Result<T>>) -> Re
         .map_err(|_| refuse("git_timeout", "Git did not answer in time."))?
 }
 
-fn choose_git(config: &crate::Config, root: &Path, purpose: &str) -> std::result::Result<Chosen, &'static str> {
+fn choose_git(
+    config: &crate::Config,
+    root: &Path,
+    purpose: &str,
+) -> std::result::Result<Chosen, &'static str> {
     #[cfg(test)]
     {
         let _ = (config, purpose);
@@ -1110,8 +1271,7 @@ pub(super) fn integration_key(
     pending: &[String],
     remote: &str,
 ) -> String {
-    let inputs =
-        serde_json::to_vec(&json!({"paths":pending,"remote":remote})).unwrap_or_default();
+    let inputs = serde_json::to_vec(&json!({"paths":pending,"remote":remote})).unwrap_or_default();
     format!(
         "integration:{method}:{}:{}",
         super::files::revision(target.as_bytes()),
@@ -1133,7 +1293,12 @@ pub(super) fn task_id(p: &Value) -> Result<&str> {
 fn sprint_id(p: &Value) -> Result<&str> {
     p["sprintId"]
         .as_str()
-        .filter(|s| s.starts_with("sp_") && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:.-".contains(&b)))
+        .filter(|s| {
+            s.starts_with("sp_")
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_:.-".contains(&b))
+        })
         .ok_or_else(|| refuse("unknown_sprint", "Unknown sprint."))
 }
 
@@ -1152,8 +1317,13 @@ pub(super) async fn run(
         let checkout = string(p, "checkoutId")?;
         let remote = p["remote"].as_str().unwrap_or("");
         let branch = p["branch"].as_str().unwrap_or("");
-        if action == "draft_push_summary" && (!super::git::valid_branch(branch) || remote.is_empty() || remote.len() > 4096) {
-            return Err(refuse("invalid_request", "Choose the remote and branch to summarize."));
+        if action == "draft_push_summary"
+            && (!super::git::valid_branch(branch) || remote.is_empty() || remote.len() > 4096)
+        {
+            return Err(refuse(
+                "invalid_request",
+                "Choose the remote and branch to summarize.",
+            ));
         }
         let mut git = Git::for_service(config).local_draft();
         let path = git.resolve(root, project, checkout).await?;
@@ -1161,15 +1331,30 @@ pub(super) async fn run(
         let (id, fresh) = begin(project, "", &key);
         if fresh {
             let (root, state, config, action, remote, branch) = (
-                root.to_owned(), state.to_owned(), config.clone(), action.to_owned(), remote.to_owned(), branch.to_owned(),
+                root.to_owned(),
+                state.to_owned(),
+                config.clone(),
+                action.to_owned(),
+                remote.to_owned(),
+                branch.to_owned(),
             );
             spawn(id.clone(), move || {
-                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
                 if action == "draft_checkout_commit" {
                     let read = runtime.map_err(Refused::from).and_then(|rt| {
-                        rt.block_on(git_inputs(changes(&path, "checkout_commit", "", &[], &mut git)))
+                        rt.block_on(git_inputs(changes(
+                            &path,
+                            "checkout_commit",
+                            "",
+                            &[],
+                            &mut git,
+                        )))
                     });
-                    integration_job(&state, "commit", read, || choose_git(&config, &root, "commit"))
+                    integration_job(&state, "commit", read, || {
+                        choose_git(&config, &root, "commit")
+                    })
                 } else {
                     let read = runtime.map_err(Refused::from).and_then(|rt| {
                         rt.block_on(git_inputs(outgoing(&mut git, &path, &remote, &branch)))
@@ -1225,7 +1410,8 @@ pub(super) async fn run(
                 );
                 spawn(id.clone(), move || {
                     #[cfg(test)]
-                    let chosen = tests::held_route(&root).unwrap_or_else(|| choose(&config, &root, "title"));
+                    let chosen =
+                        tests::held_route(&root).unwrap_or_else(|| choose(&config, &root, "title"));
                     #[cfg(not(test))]
                     let chosen = choose(&config, &root, "title");
                     let owner = || {
@@ -1267,7 +1453,11 @@ pub(super) async fn run(
                     .ok_or_else(|| refuse("invalid_request", "Invalid file list."))?,
                 _ => return Err(refuse("invalid_request", "Invalid file list.")),
             };
-            let (id, fresh) = begin(project, &task, &integration_key(&method, &target, &pending, ""));
+            let (id, fresh) = begin(
+                project,
+                &task,
+                &integration_key(&method, &target, &pending, ""),
+            );
             if fresh {
                 let (root, project, state, config) = (
                     root.to_owned(),
@@ -1293,16 +1483,26 @@ pub(super) async fn run(
                                 .map(PathBuf::from)
                                 .unwrap_or_else(|| root.clone());
                             if method == "pr" {
-                                saved_body = git.saved_push_summary(&path, &state, &project).await.ok().flatten();
+                                saved_body = git
+                                    .saved_push_summary(&path, &state, &project)
+                                    .await
+                                    .ok()
+                                    .flatten();
                             }
                             changes(&path, &method, &target, &pending, &mut git).await
                         }))
                     })();
                     if let Some(body) = saved_body {
-                        log(&state, "short_text_saved_push", json!({"purpose":"pull_request"}));
+                        log(
+                            &state,
+                            "short_text_saved_push",
+                            json!({"purpose":"pull_request"}),
+                        );
                         return saved_pr(read.as_ref().ok(), body);
                     }
-                    integration_job(&state, &method, read, || choose_git(&config, &root, commit_purpose(&method)))
+                    integration_job(&state, &method, read, || {
+                        choose_git(&config, &root, commit_purpose(&method))
+                    })
                 })?;
             }
             Ok(json!({"jobId":id}))

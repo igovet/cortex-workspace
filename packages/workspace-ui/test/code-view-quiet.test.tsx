@@ -49,6 +49,32 @@ afterEach(() => { vi.useRealTimers(); dispose?.(); dispose = undefined; document
 const settled = async () => { for (let i = 0; i < 14; i++) await flush(); };
 
 describe("Code on a checkout a running task holds", () => {
+  it("reads each selected file once when the checkout offers only a source viewer", async () => {
+    const d = heldCheckout();
+    const read = d.answers["machine.call"]!;
+    const reads: string[] = [];
+    d.answers["machine.call"] = message => {
+      const { op, params } = message as { op: string; params: { file: string } };
+      if (op !== "repo.file") return read(message);
+      reads.push(params.file);
+      // Bound the loop if the same selection ever starts reading its own reply again.
+      if (reads.filter(file => file === params.file).length > 1) return { ok: false, code: "unexpected_duplicate_read" };
+      return { ok: true, result: { file: params.file, text: `Contents of ${params.file}`, revision: "r1" } };
+    };
+    history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/p/p/code?file=a.txt`);
+    const root = document.createElement("div");
+    document.body.append(root);
+    dispose = render(() => <Workspace port={createRealPort({ transport: d.transport, actorId: "owner", registry: true, localCode: false })} />, root);
+    await settled();
+    expect(root.querySelector(".ebody")?.textContent).toContain("Contents of a.txt");
+    const next = [...root.querySelectorAll<HTMLButtonElement>("button.tn")].find(row => row.textContent?.trim() === "b.txt")!;
+    next.click();
+    await settled();
+    expect(root.querySelector(".etab[aria-selected=true]")?.getAttribute("aria-label")).toBe("b.txt");
+    expect(root.querySelector(".ebody")?.textContent).toContain("Contents of b.txt");
+    expect(reads).toEqual(["a.txt", "b.txt"]);
+  });
+
   it("an update that changes nothing here rebuilds neither the file tree nor the open tab", async () => {
     const d = heldCheckout();
     history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/p/p/code?file=a.txt`);

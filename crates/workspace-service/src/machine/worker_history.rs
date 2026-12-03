@@ -516,10 +516,16 @@ pub(super) fn detail(v: &Value) -> CoreResult<(Value, String)> {
         v["commandOutputRef"]["attemptId"].as_str(),
         v["commandOutputRef"]["toolCallRef"].as_str(),
     ) {
-        if matches!(v["title"].as_str(), Some("mcp__cortex__command_run" | "mcp__cortex__outside_command"))
-            && v["toolCallId"] == format!("cortex-broker:{attempt}:{reference}")
+        if matches!(
+            v["title"].as_str(),
+            Some("mcp__cortex__command_run" | "mcp__cortex__outside_command")
+        ) && v["toolCallId"] == format!("cortex-broker:{attempt}:{reference}")
         {
-            put(&mut pairs, "commandOutputRef", json!({"attemptId":attempt,"toolCallRef":reference}));
+            put(
+                &mut pairs,
+                "commandOutputRef",
+                json!({"attemptId":attempt,"toolCallRef":reference}),
+            );
         }
     }
     let kind = v
@@ -574,7 +580,11 @@ pub(super) fn detail(v: &Value) -> CoreResult<(Value, String)> {
     if op == "read_batch" {
         for (key, max) in [("batchNotice", 300), ("failure", 1000)] {
             if let Some(s) = v[key].as_str().filter(|s| !s.trim().is_empty()) {
-                put(&mut pairs, key, json!(s.chars().take(max).collect::<String>()));
+                put(
+                    &mut pairs,
+                    key,
+                    json!(s.chars().take(max).collect::<String>()),
+                );
             }
         }
     }

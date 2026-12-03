@@ -31,8 +31,8 @@ const WRITERS: &[(&str, &str, &str)] = &[
     ("capacity_reservations", "runtime", "task_id"),
     ("acp_host_sessions", "session", "session_id"),
     ("acp_session_access_defaults", "session", "session_id"),
-    ("host_transcript", "session", "session_id"),
-    ("host_updates", "session", "session_id"),
+    ("host_transcript", "history", "session_id"),
+    ("host_updates", "history", "session_id"),
 ];
 pub fn install(db: &mut Connection) -> CoreResult<()> {
     let tables = super::schema::tables(db)?;
@@ -62,9 +62,12 @@ pub fn install(db: &mut Connection) -> CoreResult<()> {
         on_rollback.fetch_add(1, Ordering::AcqRel);
     }))?;
     let current = epoch.clone();
-    db.create_scalar_function("cortex_workspace_epoch", 0, FunctionFlags::SQLITE_UTF8, move |_| {
-        Ok(current.load(Ordering::Acquire) as i64)
-    })?;
+    db.create_scalar_function(
+        "cortex_workspace_epoch",
+        0,
+        FunctionFlags::SQLITE_UTF8,
+        move |_| Ok(current.load(Ordering::Acquire) as i64),
+    )?;
     db.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS workspace_outbox_seen(scope TEXT NOT NULL, identity TEXT NOT NULL,
          epoch INTEGER NOT NULL, PRIMARY KEY(scope,identity)) WITHOUT ROWID;",
@@ -82,14 +85,18 @@ pub fn install(db: &mut Connection) -> CoreResult<()> {
             let identity = ctx.get::<String>(1)?;
             // SAFETY: invoked synchronously by this exact live SQLite connection.
             unsafe {
-                invalidate(handle as *mut ffi::sqlite3, &scope, &identity, stamp.load(Ordering::Acquire))
-            }.map_err(
-                |_| {
-                    rusqlite::Error::UserFunctionError(Box::new(std::io::Error::other(
-                        "outbox_append_failed",
-                    )))
-                },
-            )?;
+                invalidate(
+                    handle as *mut ffi::sqlite3,
+                    &scope,
+                    &identity,
+                    stamp.load(Ordering::Acquire),
+                )
+            }
+            .map_err(|_| {
+                rusqlite::Error::UserFunctionError(Box::new(std::io::Error::other(
+                    "outbox_append_failed",
+                )))
+            })?;
             Ok(0)
         },
     )?;
@@ -110,15 +117,24 @@ pub fn install(db: &mut Connection) -> CoreResult<()> {
                 continue;
             }
             let row = if action == "DELETE" { "OLD" } else { "NEW" };
+            let scope = match (*table, action) {
+                // The first visible answer to a steering message records this
+                // exact row identity alongside the native transcript insert.
+                ("runtime_events", "INSERT") => "CASE WHEN NEW.type='NATIVE_STEERING_REPLY_CHUNK' THEN 'runtime_history' ELSE 'runtime' END",
+                ("host_transcript" | "host_updates", "UPDATE" | "DELETE") => "'history_reset'",
+                _ if *scope == "history" => "'history'",
+                _ if *scope == "session" => "'session'",
+                _ => "'runtime'",
+            };
             let old = if action == "UPDATE" {
-                format!("SELECT cortex_workspace_invalidate('{scope}',OLD.{column}) WHERE NOT EXISTS (SELECT 1 FROM temp.workspace_outbox_seen WHERE scope='{scope}' AND identity=OLD.{column} AND epoch=cortex_workspace_epoch()) AND OLD.{column} IS NOT NEW.{column}
+                format!("SELECT cortex_workspace_invalidate({scope},OLD.{column}) WHERE NOT EXISTS (SELECT 1 FROM temp.workspace_outbox_seen WHERE scope=({scope}) AND identity=OLD.{column} AND epoch=cortex_workspace_epoch()) AND OLD.{column} IS NOT NEW.{column}
                     AND EXISTS (SELECT 1 FROM workspace_executions WHERE {binding}=OLD.{column});")
             } else {
                 String::new()
             };
             db.execute_batch(&format!(
                 "CREATE TEMP TRIGGER IF NOT EXISTS {name} AFTER {action} ON main.{table} BEGIN
-                SELECT cortex_workspace_invalidate('{scope}',{row}.{column}) WHERE NOT EXISTS (SELECT 1 FROM temp.workspace_outbox_seen WHERE scope='{scope}' AND identity={row}.{column} AND epoch=cortex_workspace_epoch()) AND EXISTS
+                SELECT cortex_workspace_invalidate({scope},{row}.{column}) WHERE NOT EXISTS (SELECT 1 FROM temp.workspace_outbox_seen WHERE scope=({scope}) AND identity={row}.{column} AND epoch=cortex_workspace_epoch()) AND EXISTS
                 (SELECT 1 FROM workspace_executions WHERE {binding}={row}.{column}); {old} END;"
             ))?;
         }
@@ -129,7 +145,11 @@ pub fn install(db: &mut Connection) -> CoreResult<()> {
 /// Marks `identity` as already invalidated for the current transaction, so maintenance that removes
 /// rows nobody can observe (closed-task activity compaction) publishes nothing. A connection without
 /// the Workspace hooks has no mark table and nothing to suppress.
-pub(crate) fn suppress_for_transaction(db: &Connection, scope: &str, identity: &str) -> CoreResult<()> {
+pub(crate) fn suppress_for_transaction(
+    db: &Connection,
+    scope: &str,
+    identity: &str,
+) -> CoreResult<()> {
     let installed: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='workspace_outbox_seen')",
         [],
@@ -209,8 +229,8 @@ unsafe fn invalidate(
     epoch: u64,
 ) -> Result<(), ()> {
     let binding = match scope {
-        "runtime" => "runtime_task_id",
-        "session" => "acp_session_id",
+        "runtime" | "runtime_history" => "runtime_task_id",
+        "session" | "history" | "history_reset" => "acp_session_id",
         _ => return Err(()),
     };
     let mut rows = Vec::new();
@@ -256,7 +276,12 @@ unsafe fn invalidate(
             &[&project],
         )?;
         append(db, &project, &task, "task", tv)?;
-        append(db, &project, &execution, "execution", ev)?;
+        let kind = match scope {
+            "history" | "runtime_history" => "execution_history",
+            "history_reset" => "execution_history_reset",
+            _ => "execution",
+        };
+        append(db, &project, &execution, kind, ev)?;
     }
     exec(
         db,

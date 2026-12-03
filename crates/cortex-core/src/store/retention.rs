@@ -280,9 +280,13 @@ pub fn expired_closed_archive(record: &Value, now_ms: u64, retention_days: u64) 
         && record["purged"] != true
         && record["status"] == "done"
         && record["archive"]["previousStatus"] == "done"
-        && (matches!(record["closedAs"].as_str(), Some("as_is" | "cancel" | "external"))
-            || record["closedAs"].is_null() && record["work"] == "merged")
-        && record["doneAt"].as_u64().zip(record["archive"]["at"].as_u64())
+        && (matches!(
+            record["closedAs"].as_str(),
+            Some("as_is" | "cancel" | "external")
+        ) || record["closedAs"].is_null() && record["work"] == "merged")
+        && record["doneAt"]
+            .as_u64()
+            .zip(record["archive"]["at"].as_u64())
             .is_some_and(|(done, archived)| {
                 if done > archived {
                     return false;
@@ -311,7 +315,10 @@ fn scheduled_binding(
     let Some(execution) = projected.execution_id.as_deref() else {
         return refuse("active_execution");
     };
-    if projected.warnings.iter().any(|w| w == crate::projections::CONTRADICTORY_EVIDENCE)
+    if projected
+        .warnings
+        .iter()
+        .any(|w| w == crate::projections::CONTRADICTORY_EVIDENCE)
         || matches!(projected.phase.as_str(), "unknown" | "paused")
     {
         return refuse("active_execution");
@@ -375,7 +382,12 @@ impl Store {
         now_ms: u64,
         retention_days: u64,
     ) -> CoreResult<Value> {
-        self.purge_workspace_task_inner(project, task, false, Some((locked_record, now_ms, retention_days)))
+        self.purge_workspace_task_inner(
+            project,
+            task,
+            false,
+            Some((locked_record, now_ms, retention_days)),
+        )
     }
 
     fn purge_workspace_task_inner(
@@ -455,15 +467,29 @@ impl Store {
             if !expired_closed_archive(record, now_ms, retention_days) {
                 return refuse("archive_not_expired");
             }
-            let runtime = runtime.as_deref().ok_or(CoreError::Refused("active_execution"))?;
+            let runtime = runtime
+                .as_deref()
+                .ok_or(CoreError::Refused("active_execution"))?;
             // Native Workspace task directories use the t_<simple UUID>
             // namespace. An arbitrary ID must never name a private store area.
             if !runtime.strip_prefix("t_").is_some_and(|id| {
-                id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                id.len() == 32
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             }) {
                 return refuse("unsafe_storage");
             }
-            scheduled_binding(&tx, self.key.root().to_str().ok_or(CoreError::Refused("invalid_project"))?, project, task, runtime)?;
+            scheduled_binding(
+                &tx,
+                self.key
+                    .root()
+                    .to_str()
+                    .ok_or(CoreError::Refused("invalid_project"))?,
+                project,
+                task,
+                runtime,
+            )?;
         }
         if let Some(runtime) = &runtime {
             safe_id(runtime)?;
@@ -494,7 +520,9 @@ impl Store {
         // Intent is durable before the first file removal. The exclusive access fence stays
         // held over both transactions; other cooperative stores cannot resume this task.
         let sources = db
-            .prepare("SELECT path,device,inode,published_digest,id,kind FROM drafts WHERE task_id=?")?
+            .prepare(
+                "SELECT path,device,inode,published_digest,id,kind FROM drafts WHERE task_id=?",
+            )?
             .query_map([&runtime], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -509,7 +537,11 @@ impl Store {
         if scheduled.is_some() {
             for (path, _, _, _, id, kind) in &sources {
                 safe_id(id)?;
-                let leaf = if kind == "pipeline" { "pipeline-drafts" } else { "draft-reports" };
+                let leaf = if kind == "pipeline" {
+                    "pipeline-drafts"
+                } else {
+                    "draft-reports"
+                };
                 if Path::new(path) != self.key.directory().join(leaf).join(format!("{id}.md")) {
                     return refuse("unsafe_storage");
                 }

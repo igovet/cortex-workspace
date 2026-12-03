@@ -20,6 +20,8 @@ use tokio::{
     process::Command,
     sync::watch,
 };
+#[path = "native_legacy_command_boot.rs"]
+mod legacy_command_boot;
 
 async fn recv<T>(r: tokio::sync::oneshot::Receiver<CoreResult<T>>) -> CoreResult<T> {
     r.await
@@ -54,7 +56,10 @@ fn directory(store: &Store, task: &str) -> PathBuf {
 /// Whether a lease-backed command keeps its authority after one check: a definite
 /// refusal revokes it; an unanswered check (busy store) holds for a bounded grace.
 #[cfg(test)]
-fn lease_valid(outcome: &Result<CoreResult<()>, tokio::time::error::Elapsed>, since_confirmed: Duration) -> bool {
+fn lease_valid(
+    outcome: &Result<CoreResult<()>, tokio::time::error::Elapsed>,
+    since_confirmed: Duration,
+) -> bool {
     match outcome {
         Ok(result) => result.is_ok(),
         Err(_) => since_confirmed < LEASE_GRACE,
@@ -172,8 +177,7 @@ pub(super) fn cortex_store_hint(mode: &str, argv: &Value, output: &[&[u8]]) -> O
     let read_only = output
         .iter()
         .any(|c| has(c, b"Read-only file system") || has(c, b"Permission denied"));
-    let named = argv.to_string().contains(".cortex")
-        || output.iter().any(|c| has(c, b".cortex"));
+    let named = argv.to_string().contains(".cortex") || output.iter().any(|c| has(c, b".cortex"));
     (read_only && named).then(|| json!({
         "code": "cortex_store_read_only_for_commands",
         "explanation": "In this access mode .cortex and .cortex-dev are read-only inside shell commands; the live store files are read-only in every mode.",
@@ -242,7 +246,11 @@ fn leaf<'a>(h: &'a Value, field: &str) -> CoreResult<&'a str> {
     }
     Ok(name)
 }
-fn observe(dir: &std::path::Path, h: &Value) -> CoreResult<Value> {
+pub(super) fn observe(dir: &std::path::Path, h: &Value) -> CoreResult<Value> {
+    observe_process(dir, h, supervisor::identity)
+}
+
+fn bound_status(dir: &std::path::Path, h: &Value) -> CoreResult<Value> {
     let status = supervisor::status(&dir.join(leaf(h, "status")?))?;
     if status["ref"] != h["reference"]
         || status["supervisor"] != h["identity"]
@@ -250,13 +258,56 @@ fn observe(dir: &std::path::Path, h: &Value) -> CoreResult<Value> {
     {
         return Err(CoreError::Refused("command_handle_identity_mismatch"));
     }
+    if status["state"] == "finished" && !terminal_status_complete(&status, h) {
+        return Err(CoreError::Refused("command_status_incomplete"));
+    }
+    Ok(status)
+}
+
+fn terminal_status_complete(status: &Value, h: &Value) -> bool {
+    if h["profile"] == "outside_confirmed" {
+        if status["launched"] == false {
+            return status["exit_code"].is_null()
+                && status["signal"].is_null()
+                && status["failure"].is_string()
+                && status["output_complete"] == false;
+        }
+        if status["launched"] != true
+            || !status["output_complete"].is_boolean()
+            || (status["output_complete"] == false && status["failure"].is_null())
+        {
+            return false;
+        }
+    }
+    status
+        .get("exit_code")
+        .is_some_and(|v| v.is_null() || v.is_i64())
+        && status
+            .get("signal")
+            .is_some_and(|v| v.is_null() || v.is_i64())
+        && status
+            .get("failure")
+            .is_some_and(|v| v.is_null() || v.is_string())
+}
+
+fn observe_process(
+    dir: &std::path::Path,
+    h: &Value,
+    identity: impl FnOnce(u32) -> Option<Value>,
+) -> CoreResult<Value> {
+    let mut status = bound_status(dir, h)?;
     if status["state"] != "finished" {
         let pid = h["identity"]["pid"]
             .as_u64()
             .and_then(|p| u32::try_from(p).ok())
             .ok_or(CoreError::Refused("invalid_command_handle"))?;
-        if supervisor::identity(pid).as_ref() != Some(&h["identity"]) {
-            return Err(CoreError::Refused("command_outcome_unknown"));
+        if identity(pid).as_ref() != Some(&h["identity"]) {
+            // The supervisor may have published its terminal status and exited
+            // between the first status read and the process identity check.
+            status = bound_status(dir, h)?;
+            if status["state"] != "finished" {
+                return Err(CoreError::Refused("command_outcome_unknown"));
+            }
         }
     }
     if !matches!(status["state"].as_str(), Some("ready" | "finished")) {
@@ -311,7 +362,7 @@ impl Drop for Unreleased {
         }
     }
 }
-fn stop(dir: &std::path::Path, h: &Value) -> CoreResult<()> {
+pub(super) fn stop(dir: &std::path::Path, h: &Value) -> CoreResult<()> {
     // No PID signalling from a recovered observer. Only this random private
     // launch's supervisor interprets the stop marker.
     let path = dir.join(leaf(h, "stop")?);
@@ -351,7 +402,8 @@ impl ScopedAuthority {
         released: Option<&str>,
     ) -> CoreResult<()> {
         if current != &self.identity
-            || native_commands::scoped_command_authority(db, current, &self.root, released)? != self.scopes
+            || native_commands::scoped_command_authority(db, current, &self.root, released)?
+                != self.scopes
         {
             return Err(CoreError::Refused("channel_or_access_changed"));
         }
@@ -383,7 +435,8 @@ async fn authorize(
         // channel authentication above and a scoped authority do.
         let unrelated = readonly && !preparation;
         if !unrelated
-            && (access::current(db, &i.task)? != mode || native_commands::denials(db, &i.task)? != denied)
+            && (access::current(db, &i.task)? != mode
+                || native_commands::denials(db, &i.task)? != denied)
         {
             return Err(CoreError::Refused("access_changed"));
         }
@@ -405,7 +458,7 @@ async fn authorize(
     })?)
     .await
 }
-fn settle(
+pub(super) fn settle(
     store: &Store,
     task: &str,
     actor: &str,
@@ -419,8 +472,12 @@ fn settle(
     let dir = directory(store, task);
     let filename = leaf(h, "output")?;
     let mut file = cortex_core::store::locks::open_private(&dir.join(filename), false, false)?;
-    let (hash, size) = native_commands::fingerprint(&mut file)?;
-    if status["hash"] != hash || status["byte_count"] != size || status["state"] != "finished" {
+    let fingerprints = crate::native_output_index::fingerprint(&mut file)?;
+    let size = fingerprints.size;
+    if status["hash"] != fingerprints.sha256
+        || status["byte_count"] != size
+        || status["state"] != "finished"
+    {
         return Err(CoreError::Refused("output_integrity_mismatch"));
     }
     use std::io::{Seek, SeekFrom};
@@ -440,13 +497,49 @@ fn settle(
         None => true,
     };
     let revision = revision.filter(|_| current);
-    let failure = if current { status["failure"].as_str().map(str::to_owned) }
-        else { Some("worktree_binding_invalid".to_owned()) };
+    let failure = if current {
+        status["failure"].as_str().map(str::to_owned)
+    } else {
+        Some("worktree_binding_invalid".to_owned())
+    };
     let mut value = json!({"tool_call_ref":h["reference"],"argv":h["argv"],"cwd":h["cwd"],
         "profile":h["profile"],"access_mode":h["mode"],"revision_digest":revision,
         "exit_code":code,"signal":signal,"failure":failure,"settled":true,
         "complete":failure.is_none()&&code.is_some(),"output":String::from_utf8_lossy(&prefix),
         "output_truncated":size>65536,"byte_count":size,"large_output_id":h["id"]});
+    let outside = h["profile"] == "outside_confirmed";
+    let late = if outside {
+        value["wait_supported"] = h["wait_supported"].clone();
+        value["launched"] = status["launched"].clone();
+        value["output_complete"] = status["output_complete"].clone();
+        if h["rerouted"].is_object() {
+            value["rerouted"] = h["rerouted"].clone();
+        }
+        for field in ["cause", "sudo_prompts"] {
+            if !status[field].is_null() {
+                value[field] = status[field].clone();
+            }
+        }
+        if status["launched"] == false {
+            value["outcome"] = json!("not_started");
+        }
+        if status["late"].is_object() {
+            let filename = leaf(h, "late")?;
+            let id = leaf(h, "late_id")?;
+            let mut file =
+                cortex_core::store::locks::open_private(&dir.join(filename), false, false)?;
+            let late = crate::native_output_index::fingerprint(&mut file)?;
+            if status["late"]["hash"] != late.sha256 || status["late"]["byte_count"] != late.size {
+                return Err(CoreError::Refused("output_integrity_mismatch"));
+            }
+            value["late_output_id"] = json!(id);
+            Some((filename, id, late))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if let Some(checkout) = h.get("checkout") {
         value["checkout"] = checkout.clone();
     }
@@ -460,19 +553,42 @@ fn settle(
     if let Some(hint) = missing_program_hint(code, &[&prefix, &tail]) {
         value["missing_program"] = hint;
     }
-    if let Some(hint) = cortex_store_hint(h["mode"].as_str().unwrap_or(""), &h["argv"], &[&prefix, &tail]) {
+    if let Some(hint) = cortex_store_hint(
+        h["mode"].as_str().unwrap_or(""),
+        &h["argv"],
+        &[&prefix, &tail],
+    ) {
         value["cortex_store"] = hint;
     }
-    store.write(|db|{
+    let result = store.write(|db|{
         let raw:String=db.query_row("SELECT result_json FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?",
             (task,actor,key),|r|r.get(0))?;
         let prior:Value=serde_json::from_str(&raw)?;
         if prior["settled"]==true {return Ok(prior);}
         if prior["handle"]!=*h {return Err(CoreError::Refused("command_handle_identity_mismatch"));}
         db.execute("INSERT INTO large_outputs VALUES (?,?,?,'terminal',?,?,?,?,?,?,?,?)",
-            rusqlite::params![h["id"].as_str(),task,actor,hash,filename,size as i64,0,code,signal.map(|s|s.to_string()),failure,cortex_core::now()])?;
+            rusqlite::params![h["id"].as_str(),task,actor,fingerprints.sha256,filename,size as i64,0,code,signal.map(|s|s.to_string()),failure,cortex_core::now()])?;
+        fingerprints.persist(db, h["id"].as_str().ok_or(CoreError::Refused("invalid_output"))?)?;
+        if let Some((filename, id, late)) = &late {
+            let truncated = status["late"]["truncated"] == true;
+            let failure = if status["late"]["complete"] != true { Some("late_output_incomplete") }
+                else if truncated { Some("late_output_truncated") } else { None };
+            db.execute("INSERT INTO large_outputs VALUES (?,?,?,'terminal',?,?,?,?,NULL,NULL,?,?)",
+                rusqlite::params![id,task,actor,late.sha256,filename,late.size as i64,truncated,failure,cortex_core::now()])?;
+            late.persist(db, id)?;
+        }
+        let mut receipt = value.clone();
+        if outside {
+            for field in ["origin_attempt", "reply_deferred"] {
+                if let Some(value) = prior.get(field) {
+                    receipt[field] = value.clone();
+                }
+            }
+            receipt.as_object_mut().unwrap().remove("output");
+            receipt["reply"] = crate::native_sources::reply(value.clone());
+        }
         db.execute("UPDATE runtime_requests SET result_json=? WHERE task_id=? AND actor=? AND request_key=?",
-            (value.to_string(),task,actor,key))?;
+            (receipt.to_string(),task,actor,key))?;
         let mut observation=value.clone();observation.as_object_mut().unwrap().remove("output");
         // Diagnosis only (kept out of the reply): how long the payload ran, in ms.
         if let Some(ms)=status["process_ms"].as_u64() {observation["timings"]=json!({"process_ms":ms});}
@@ -484,6 +600,11 @@ fn settle(
         crate::native_change_set::add(&mut observation,&changes);
         lifecycle::event_tx(db,task,"NATIVE_COMMAND_FINISHED",json!({"receipt":{
             "tool_call_ref":h["reference"],"argv":h["argv"],"observation":observation}}))?;
+        if outside {
+            lifecycle::event_tx(db,task,"NATIVE_OUTSIDE_SETTLED",json!({"channel_id":actor,
+                "operation":"outside_command","request_key":key,"mode":h["mode"],
+                "allowed":true,"rule":h["rule"],"decider":h["decider"]}))?;
+        }
         if current && value["complete"] == true {
             if let Some((assignment, paths, start, end)) = work_set {
                 lifecycle::worker_checks::record_work_set_tx(
@@ -496,7 +617,11 @@ fn settle(
                 if value["complete"] == true && code == Some(0) {"completed"} else {"failed"})?;
         }
         Ok(value)
-    })
+    })?;
+    if outside && late.is_none() {
+        let _ = std::fs::remove_file(dir.join(leaf(h, "late")?));
+    }
+    Ok(result)
 }
 fn unknown(store: &Store, task: &str, h: &Value) -> CoreResult<()> {
     store.write(|db| {
@@ -557,7 +682,9 @@ pub(super) async fn execute(
         let (r, w) = (root.clone(), writes.clone());
         tokio::task::spawn_blocking(move || {
             let r = r.canonicalize().ok()?;
-            if w.iter().any(|w| w.canonicalize().is_ok_and(|w| r.starts_with(w))) {
+            if w.iter()
+                .any(|w| w.canonicalize().is_ok_and(|w| r.starts_with(w)))
+            {
                 return None;
             }
             crate::native_sandbox::indexed_project_secrets(&r).ok()
@@ -583,6 +710,7 @@ pub(super) async fn execute(
         stop: dir.join(&stopping),
         reference: reference.clone(),
         timeout: args["timeout_seconds"].as_u64().unwrap_or(1800),
+        outside: None,
     };
     // Until the final `go` reaches the supervisor the payload cannot start. A call
     // that fails (or is dropped) before then settles its receipt as not started.
@@ -599,6 +727,20 @@ pub(super) async fn execute(
     let mut cause: Option<String> = None;
     let mut timings = serde_json::Map::new();
     let millis = |since: std::time::Instant| json!(since.elapsed().as_millis() as u64);
+    // A plain ripgrep search is diagnostic rather than verification. Bind a
+    // failed search by the independent reviewer so a retry can distinguish it
+    // from a failure on different bytes. Other trivial commands stay unbound.
+    let bind_review_search = operation == "command_run"
+        && profile == "read_only"
+        && i.stage.as_deref() == Some("review")
+        && i.profile.as_deref() == Some("worker-code-reviewer")
+        && argv.first().is_some_and(|program| {
+            std::path::Path::new(program)
+                .file_name()
+                .and_then(|name| name.to_str())
+                == Some("rg")
+        })
+        && !cortex_core::lifecycle::completion::observes_check_revision(&argv);
     // The "before" digest and the dirty-path listing for the change record run beside
     // the preparation and the payload, never ahead of its release (see
     // `native_change_set::Before`); a read-only command cannot change deliverable
@@ -609,7 +751,15 @@ pub(super) async fn execute(
             launch.clone(),
             root.clone(),
             async move {
-                if unscoped { native_commands::check_digest(digest_root, &digest_argv).await } else { None }
+                if bind_review_search {
+                    crate::native_effects::observe_digest(digest_root)
+                        .await
+                        .ok()
+                } else if unscoped {
+                    native_commands::check_digest(digest_root, &digest_argv).await
+                } else {
+                    None
+                }
             },
             !(readonly || scoped.is_some() || checkout.is_some()),
         )
@@ -919,7 +1069,17 @@ pub(super) async fn execute(
             let observed = before.finish().await;
             let (after, mut changes) = tokio::join!(
                 async {
-                    if scoped.is_some() {
+                    if bind_review_search {
+                        if status["failure"].is_null()
+                            && status["exit_code"].as_i64().is_some_and(|code| code != 0)
+                        {
+                            crate::native_effects::observe_digest(root.clone())
+                                .await
+                                .ok()
+                        } else {
+                            None
+                        }
+                    } else if scoped.is_some() {
                         None
                     } else {
                         native_commands::check_digest(root.clone(), &argv).await
@@ -937,7 +1097,11 @@ pub(super) async fn execute(
                 }
             );
             crate::native_change_set::add(&mut changes, &observed.meta);
-            let revision = if observed.digest == after { after } else { None };
+            let revision = if observed.digest == after {
+                after
+            } else {
+                None
+            };
             let work_set = if let Some((assignment, paths, start)) = work_set {
                 crate::native_work_set::observe(root.clone(), paths.clone())
                     .await
@@ -950,8 +1114,19 @@ pub(super) async fn execute(
             let key = args["request_key"].as_str().unwrap().to_owned();
             let h = h.clone();
             recv(ex.publication(move |s| {
-                settle(s, &task, &actor, &key, &h, &status, revision, Some(changes),
-                    work_set.as_ref().map(|(a, p, s, e)| (a.as_str(), p.as_slice(), s.as_str(), e.as_str())))
+                settle(
+                    s,
+                    &task,
+                    &actor,
+                    &key,
+                    &h,
+                    &status,
+                    revision,
+                    Some(changes),
+                    work_set
+                        .as_ref()
+                        .map(|(a, p, s, e)| (a.as_str(), p.as_slice(), s.as_str(), e.as_str())),
+                )
             })?)
             .await
         }
@@ -1057,8 +1232,10 @@ pub(super) fn status(
         if receipt["settled"] != true {
             // The host monitor owns the process; a PID or an absent in-memory entry
             // is never proof of a successful command. Recovery settles the same row.
-            return Ok(crate::native_sources::reply(json!({"state":"running","tool_call_ref":reference,
-                "complete":false,"settled":false,"wait_supported":true})));
+            return Ok(crate::native_sources::reply(
+                json!({"state":"running","tool_call_ref":reference,
+                "complete":false,"settled":false,"wait_supported":true}),
+            ));
         }
         if receipt["reply"].is_object() {
             return Ok(receipt["reply"].clone());
@@ -1072,7 +1249,7 @@ pub(super) async fn recover(runtime: &crate::native_runtime::Runtime) -> CoreRes
     let running = runtime.host.commands.clone();
     let rows=recv(ex.publication(|s|s.read(|db|Ok(db.prepare(
         "SELECT task_id,actor,request_key,result_json FROM runtime_requests
-         WHERE (operation='command_run' OR (operation='project_git' AND json_type(result_json,'$.checkout')='object'))
+         WHERE (operation IN ('command_run','outside_command') OR (operation='project_git' AND json_type(result_json,'$.checkout')='object'))
          AND json_extract(result_json,'$.settled') IS NOT 1 AND json_type(result_json,'$.handle')='object'")?
         .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?
         .collect::<Result<Vec<_>,_>>()?)))?).await?;
@@ -1193,6 +1370,51 @@ fn channel_may_act(db: &rusqlite::Connection, channel: &str) -> CoreResult<bool>
     )?)
 }
 
+/// An unsettled command remains the runtime's responsibility unless recovery
+/// identifies the exact legacy outside command and there is no producer or
+/// process record that could still supply its outcome.
+pub(crate) fn unsettled_commands(
+    db: &rusqlite::Connection,
+    task: &str,
+) -> CoreResult<(bool, bool)> {
+    let mut statement = db.prepare(
+        "SELECT r.actor, json_extract(r.result_json,'$.tool_call_ref'),
+          r.operation='outside_command' AND json_type(r.result_json,'$.handle') IS NOT 'object'
+          AND EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=r.task_id
+            AND e.type='NATIVE_COMMAND_RECOVERED'
+            AND json_extract(e.payload_json,'$.request_key')=r.request_key
+            AND json_extract(e.payload_json,'$.channel_id')=r.actor
+            AND json_extract(e.payload_json,'$.ref')=json_extract(r.result_json,'$.tool_call_ref')
+            AND json_extract(e.payload_json,'$.handle_state')='unknown'
+            AND json_extract(e.payload_json,'$.leader_observation')='identity_unavailable'
+            AND json_type(e.payload_json,'$.process_identity')='null')
+          AND NOT EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=r.task_id
+            AND ((e.type='NATIVE_COMMAND_PROCESS'
+                  AND json_extract(e.payload_json,'$.ref')=json_extract(r.result_json,'$.tool_call_ref'))
+              OR (e.type='NATIVE_COMMAND_FINISHED'
+                  AND json_extract(e.payload_json,'$.receipt.tool_call_ref')=json_extract(r.result_json,'$.tool_call_ref'))))
+         FROM runtime_requests r WHERE r.task_id=? AND r.operation IN ('outside_command','command_run')
+         AND json_extract(r.result_json,'$.complete') IS NOT 1
+         AND json_extract(r.result_json,'$.status') IS NOT 'complete'
+         AND json_extract(r.result_json,'$.settled') IS NOT 1",
+    )?;
+    let mut rows = statement.query([task])?;
+    let mut unobservable = false;
+    while let Some(row) = rows.next()? {
+        let actor: String = row.get(0)?;
+        let reference: Option<String> = row.get(1)?;
+        let recovered: bool = row.get(2)?;
+        if !recovered
+            || reference.as_deref().is_none_or(native_commands::in_flight)
+            || channel_may_act(db, &actor)?
+        {
+            return Ok((true, unobservable));
+        }
+        unobservable = true;
+    }
+    Ok((false, unobservable))
+}
+
 /// The recorded process identity (`NATIVE_COMMAND_PROCESS`) of an unsupervised
 /// launch: the direct child, which leads its own process group.
 fn process_record(
@@ -1249,6 +1471,24 @@ pub(super) fn resettle_row(
     key: &str,
     startup: bool,
 ) -> CoreResult<Resettled> {
+    resettle_row_with_boot(
+        store,
+        task,
+        actor,
+        key,
+        startup,
+        legacy_command_boot::known_local_boot,
+    )
+}
+
+pub(super) fn resettle_row_with_boot(
+    store: &Store,
+    task: &str,
+    actor: &str,
+    key: &str,
+    startup: bool,
+    known_local_boot: impl Fn(&str) -> bool,
+) -> CoreResult<Resettled> {
     use rusqlite::OptionalExtension;
     let row: Option<(String, String)> = store.read(|db| Ok(db.query_row("SELECT operation,result_json FROM runtime_requests
         WHERE task_id=? AND actor=? AND request_key=? AND (operation IN ('command_run','outside_command') OR (operation='project_git' AND json_type(result_json,'$.checkout')='object'))",
@@ -1262,6 +1502,7 @@ pub(super) fn resettle_row(
     }
     let reference = v["tool_call_ref"].as_str().map(str::to_owned);
     let boot = boot_id();
+    let mut legacy_boot = None;
     let recorded_exit = |reference: &str| -> CoreResult<Option<Option<i64>>> {
         let raw: Option<String> = store.read(|db| Ok(db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=? AND type='NATIVE_COMMAND_FINISHED'
             AND json_extract(payload_json,'$.receipt.tool_call_ref')=? ORDER BY id DESC LIMIT 1", (task, reference), |r| r.get(0)).optional()?))?;
@@ -1271,85 +1512,157 @@ pub(super) fn resettle_row(
                 .and_then(|p| p["receipt"]["observation"]["exit_code"].as_i64())
         }))
     };
-    let decision: Option<(&str, Option<i64>, &str)> = if matches!(operation.as_str(), "command_run" | "project_git") {
-        let h = &v["handle"];
-        if h.is_object() {
-            if h["reference"].as_str() != reference.as_deref() {
-                return Ok(Resettled::Left);
-            }
-            let status = leaf(h, "status")
-                .ok()
-                .and_then(|f| supervisor::status(&directory(store, task).join(f)).ok())
-                .filter(|s| s["ref"] == h["reference"] && s["supervisor"] == h["identity"]);
-            if let Some(status) = status.as_ref().filter(|s| s["state"] == "finished") {
-                if settle(store, task, actor, key, h, status, None, None, None).is_ok() {
-                    return Ok(Resettled::Settled);
+    let decision: Option<(&str, Option<i64>, &str)> =
+        if matches!(operation.as_str(), "command_run" | "project_git")
+            || operation == "outside_command" && v["handle"].is_object()
+        {
+            let h = &v["handle"];
+            if h.is_object() {
+                if h["reference"].as_str() != reference.as_deref() {
+                    return Ok(Resettled::Left);
                 }
-                Some((
-                    "outcome_not_recorded",
-                    status["exit_code"].as_i64(),
-                    "supervisor_finished",
-                ))
-            } else {
-                let identity = &h["identity"];
-                let pid = identity["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
-                if boot.is_some()
-                    && identity["boot_id"]
-                        .as_str()
-                        .is_some_and(|b| Some(b) != boot.as_deref())
-                {
-                    Some(("outcome_not_recorded", None, "previous_boot"))
-                } else if pid.is_none()
-                    || supervisor::identity(pid.unwrap()).as_ref() == Some(identity)
-                {
-                    None
-                } else if let Some(group) = status.as_ref().and_then(|s| s["group"].as_i64()) {
-                    (!crate::native_recovery::recorded_process_alive(group, group, "")).then_some((
+                let status = bound_status(&directory(store, task), h).ok();
+                if let Some(status) = status.as_ref().filter(|s| s["state"] == "finished") {
+                    if settle(store, task, actor, key, h, status, None, None, None).is_ok() {
+                        return Ok(Resettled::Settled);
+                    }
+                    Some((
                         "outcome_not_recorded",
-                        None,
-                        "supervisor_and_process_group_gone",
+                        status["exit_code"].as_i64(),
+                        "supervisor_finished",
                     ))
                 } else {
-                    None
+                    let identity = &h["identity"];
+                    let pid = identity["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+                    if boot.is_some()
+                        && identity["boot_id"]
+                            .as_str()
+                            .is_some_and(|b| Some(b) != boot.as_deref())
+                    {
+                        Some(("outcome_not_recorded", None, "previous_boot"))
+                    } else if pid.is_none()
+                        || supervisor::identity(pid.unwrap()).as_ref() == Some(identity)
+                    {
+                        None
+                    } else if let Some(group) = status.as_ref().and_then(|s| s["group"].as_i64()) {
+                        let start = status
+                            .as_ref()
+                            .and_then(|s| s["payload"]["start_ticks"].as_u64())
+                            .map(|start| start.to_string())
+                            .unwrap_or_default();
+                        (!crate::native_recovery::recorded_process_alive(group, group, &start))
+                            .then_some((
+                                "outcome_not_recorded",
+                                None,
+                                "supervisor_and_process_group_gone",
+                            ))
+                    } else if operation == "outside_command"
+                        && v["launch_protocol"] == native_commands::OUTSIDE_LAUNCH_PROTOCOL
+                        && status
+                            .as_ref()
+                            .is_some_and(|s| s["state"] == "ready" && s["group"].is_null())
+                        && pid.is_some_and(|pid| {
+                            identity["start_ticks"].as_u64().is_some_and(|start| {
+                                !crate::native_recovery::recorded_process_alive(
+                                    pid.into(),
+                                    pid.into(),
+                                    &start.to_string(),
+                                )
+                            })
+                        })
+                    {
+                        // This protocol never authorizes exec until READY names
+                        // the payload group. The lost supervisor never reached it.
+                        Some(("command_not_started", None, "payload_never_released"))
+                    } else {
+                        None
+                    }
                 }
-            }
-        } else if let Some(reference) = reference.as_deref() {
-            match store.read(|db| process_record(db, task, reference))? {
-                Some(identity) => match inline_gone(&identity, boot.as_deref()) {
-                    Some(e) => Some((
-                        "outcome_not_recorded",
-                        recorded_exit(reference)?.flatten(),
-                        e,
-                    )),
-                    None => None,
-                },
-                None => Some(("command_not_started", None, "no_supervisor_bound")),
+            } else if let Some(reference) = reference.as_deref() {
+                match store.read(|db| process_record(db, task, reference))? {
+                    Some(identity) => match inline_gone(&identity, boot.as_deref()) {
+                        Some(e) => Some((
+                            "outcome_not_recorded",
+                            recorded_exit(reference)?.flatten(),
+                            e,
+                        )),
+                        None => None,
+                    },
+                    None => Some(("command_not_started", None, "no_supervisor_bound")),
+                }
+            } else {
+                None
             }
         } else {
-            None
-        }
-    } else {
-        match reference.as_deref() {
-            None => Some(("command_not_started", None, "not_launched")),
-            Some(reference) => match recorded_exit(reference)? {
-                Some(code) => Some(("outcome_not_recorded", code, "finished_receipt")),
-                None => match store.read(|db| process_record(db, task, reference))? {
-                    Some(identity) => inline_gone(&identity, boot.as_deref())
-                        .map(|e| ("outcome_not_recorded", None, e)),
-                    None => None,
+            match reference.as_deref() {
+                None => Some(("command_not_started", None, "not_launched")),
+                Some(_)
+                    if v["launch_protocol"] == native_commands::OUTSIDE_LAUNCH_PROTOCOL
+                        && v["launch_phase"] == "preparing" =>
+                {
+                    Some(("command_not_started", None, "payload_never_released"))
+                }
+                Some(reference) => match recorded_exit(reference)? {
+                    Some(code) => Some(("outcome_not_recorded", code, "finished_receipt")),
+                    None => match store.read(|db| process_record(db, task, reference))? {
+                        Some(identity) => inline_gone(&identity, boot.as_deref())
+                            .map(|e| ("outcome_not_recorded", None, e)),
+                        None if v["handle"].is_null()
+                            && v["wait_supported"] == false
+                            && !native_commands::in_flight(reference) =>
+                        {
+                            if let Some(current) = boot.as_deref() {
+                                legacy_boot = store
+                                    .read(|db| {
+                                        legacy_command_boot::previous_bridge_boot(
+                                            db, task, actor, key, reference, current,
+                                        )
+                                    })?
+                                    .filter(|candidate| known_local_boot(candidate));
+                            }
+                            legacy_boot.as_ref().map(|_| {
+                                ("outcome_not_recorded", None, "previous_boot_same_bridge")
+                            })
+                        }
+                        None => None,
+                    },
                 },
-            },
-        }
-    };
+            }
+        };
     let Some((failure, code, evidence)) = decision else {
         return Ok(Resettled::Left);
     };
     let outside = operation == "outside_command";
     let changed = store.write(|db| {
-        if outside && !startup && channel_may_act(db, actor)? {
+        if let Some(previous) = &legacy_boot {
+            let (Some(reference), Some(current)) = (reference.as_deref(), boot.as_deref()) else {
+                return Ok(false);
+            };
+            if native_commands::in_flight(reference)
+                || process_record(db, task, reference)?.is_some()
+                || legacy_command_boot::previous_bridge_boot(db, task, actor, key, reference, current)?.as_ref() != Some(previous)
+                || !db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=?
+                    AND actor=? AND request_key=? AND operation='outside_command' AND result_json=?)",
+                    (task, actor, key, &raw), |row| row.get::<_, bool>(0))?
+            {
+                return Ok(false);
+            }
+        }
+        let never_released = outside && v["launch_protocol"] == native_commands::OUTSIDE_LAUNCH_PROTOCOL
+            && v["launch_phase"] == "preparing" && v["handle"].is_null()
+            && reference.as_deref().is_none_or(|reference| !native_commands::in_flight(reference));
+        if outside && v["launch_protocol"] == native_commands::OUTSIDE_LAUNCH_PROTOCOL
+            && v["launch_phase"] == "preparing"
+            && (!never_released || !db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_requests
+                WHERE task_id=? AND actor=? AND request_key=? AND result_json=?)",
+                (task, actor, key, &raw), |row| row.get::<_, bool>(0))?)
+        {
             return Ok(false);
         }
-        native_commands::settle_unrecorded_tx(
+        if outside && !startup && !never_released && channel_may_act(db, actor)? {
+            return Ok(false);
+        }
+        let changed = native_commands::settle_unrecorded_tx(
             db,
             task,
             actor,
@@ -1360,13 +1673,73 @@ pub(super) fn resettle_row(
             evidence,
             None,
             &Value::Null,
-        )
+        )?;
+        if changed {
+            if let Some(previous) = &legacy_boot {
+                lifecycle::event_tx(db, task, "NATIVE_COMMAND_PREVIOUS_BOOT_CONFIRMED",
+                    json!({"channel_id":actor,"request_key":key,"ref":reference,
+                        "previous_boot":previous,"current_boot":boot,"outcome":"unknown","replayed":false}))?;
+            }
+        }
+        Ok(changed)
     })?;
     Ok(if changed {
         Resettled::Settled
     } else {
         Resettled::Left
     })
+}
+
+/// Preserve the live observer's opportunity to bind checkout evidence.
+pub(super) fn import_unobserved(
+    store: &Store,
+    task: &str,
+    actor: &str,
+    reference: &str,
+    monitor_active: bool,
+) -> CoreResult<()> {
+    if monitor_active || native_commands::in_flight(reference) {
+        return Ok(());
+    }
+    import_finished(store, task, actor, reference)
+}
+
+/// Recover a finished supervisor's receipt before a wait resumes without its monitor.
+/// The channel and reference come from the retained wait, and an ambiguous row
+/// cannot supply evidence for that wait.
+pub(super) fn import_finished(
+    store: &Store,
+    task: &str,
+    actor: &str,
+    reference: &str,
+) -> CoreResult<()> {
+    use rusqlite::OptionalExtension;
+    let row: Option<(String, String)> = store.read(|db| {
+        Ok(db
+            .query_row(
+                "SELECT min(request_key),result_json FROM runtime_requests
+             WHERE task_id=?1 AND actor=?2 AND operation IN ('command_run','outside_command')
+                AND json_extract(result_json,'$.tool_call_ref')=?3
+             HAVING count(*)=1",
+                (task, actor, reference),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    })?;
+    let Some((key, raw)) = row else {
+        return Ok(());
+    };
+    let receipt: Value = serde_json::from_str(&raw)?;
+    let handle = &receipt["handle"];
+    if receipt["settled"] == true || handle["reference"] != reference {
+        return Ok(());
+    }
+    if let Ok(status) = bound_status(&directory(store, task), handle) {
+        if status["state"] == "finished" {
+            settle(store, task, actor, &key, handle, &status, None, None, None)?;
+        }
+    }
+    Ok(())
 }
 
 /// Unsettled, incomplete command receipts: (task, actor, request key, command reference).
@@ -1402,13 +1775,17 @@ fn hung_after_finish(store: &Store, task: &str, actor: &str, key: &str) -> bool 
     }) else {
         return false;
     };
-    let Ok(v) = serde_json::from_str::<Value>(&raw) else { return false };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
     if v["settled"] == true || !v["handle"].is_object() {
         return false;
     }
-    let Ok(file) = leaf(&v["handle"], "status") else { return false };
+    let Ok(file) = leaf(&v["handle"], "status") else {
+        return false;
+    };
     let path = directory(store, task).join(file);
-    supervisor::status(&path).is_ok_and(|s| s["state"] == "finished")
+    bound_status(&directory(store, task), &v["handle"]).is_ok_and(|s| s["state"] == "finished")
         && std::fs::metadata(&path)
             .and_then(|m| m.modified())
             .ok()
@@ -1419,6 +1796,18 @@ fn hung_after_finish(store: &Store, task: &str, actor: &str, key: &str) -> bool 
 /// Checks every orphaned receipt with [`resettle_row`], skipping commands this
 /// process still runs or observes (`busy` and in-flight calls). Each receipt is
 /// decided alone. Returns how many were settled and the rows left open.
+pub(super) fn eligible_for_resettle(
+    store: &Store,
+    busy: &std::collections::BTreeSet<String>,
+    task: &str,
+    actor: &str,
+    key: &str,
+    reference: Option<&str>,
+) -> bool {
+    !reference.is_some_and(|r| busy.contains(r) || native_commands::in_flight(r))
+        || hung_after_finish(store, task, actor, key)
+}
+
 pub(super) fn resettle(
     store: &Store,
     busy: &std::collections::BTreeSet<String>,
@@ -1427,11 +1816,7 @@ pub(super) fn resettle(
     let mut settled = 0;
     let mut left = Vec::new();
     for (task, actor, key, reference) in store.read(orphans)? {
-        if reference
-            .as_deref()
-            .is_some_and(|r| busy.contains(r) || native_commands::in_flight(r))
-            && !hung_after_finish(store, &task, &actor, &key)
-        {
+        if !eligible_for_resettle(store, busy, &task, &actor, &key, reference.as_deref()) {
             continue;
         }
         match resettle_row(store, &task, &actor, &key, startup) {
@@ -1446,11 +1831,236 @@ pub(super) fn resettle(
 mod resettle_tests {
     use super::*;
     use cortex_core::{lifecycle::TaskMachine, OpenMode, ProjectKey, StoreChannel};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    #[tokio::test]
+    async fn a_lost_outside_supervisor_distinguishes_unreleased_from_unknown_exit() {
+        let root = std::env::temp_dir().join(format!(
+            "command-resettle-host-{}",
+            crate::native_effects::identity().unwrap()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let store = Store::open(
+            ProjectKey::new(&root, StoreChannel::Dev).unwrap(),
+            OpenMode::Initialize,
+        )
+        .unwrap();
+        TaskMachine::new(&store)
+            .create("t", "recover outside supervisor", "owner")
+            .unwrap();
+        let dir = directory(&store, "t");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        let mut observer = Command::new("/bin/sleep")
+            .arg("120")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut payload = Command::new("/bin/sleep")
+            .arg("120")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let observer_identity = supervisor::identity(observer.id().unwrap()).unwrap();
+        let payload_identity = supervisor::identity(payload.id().unwrap()).unwrap();
+        for (id, released) in [("before", false), ("after", true)] {
+            let filename = format!("{id}.status");
+            let handle = json!({"reference":id,"identity":observer_identity,"status":filename});
+            let mut observed = json!({"ref":id,"supervisor":observer_identity,"state":"ready"});
+            if released {
+                observed["group"] = payload_identity["pid"].clone();
+                observed["payload"] = payload_identity.clone();
+            }
+            supervisor::publish(&dir.join(&filename), &observed).unwrap();
+            store.write(|db| {
+                db.execute("INSERT INTO runtime_requests VALUES ('t',?,'actor','outside_command','fixture',?)",
+                    (id, json!({"tool_call_ref":id,"complete":false,"launch_phase":"registered",
+                        "launch_protocol":native_commands::OUTSIDE_LAUNCH_PROTOCOL,"handle":handle}).to_string()))?;
+                Ok(())
+            }).unwrap();
+        }
+        assert!(matches!(
+            resettle_row(&store, "t", "actor", "before", true).unwrap(),
+            Resettled::Left
+        ));
+        observer.kill().await.unwrap();
+        assert!(matches!(
+            resettle_row(&store, "t", "actor", "before", true).unwrap(),
+            Resettled::Settled
+        ));
+        assert!(matches!(
+            resettle_row(&store, "t", "actor", "after", true).unwrap(),
+            Resettled::Left
+        ));
+        payload.kill().await.unwrap();
+        assert!(matches!(
+            resettle_row(&store, "t", "actor", "after", true).unwrap(),
+            Resettled::Settled
+        ));
+        store
+            .read(|db| {
+                for (id, failure, outcome) in [
+                    ("before", "command_not_started", "not_started"),
+                    ("after", "outcome_not_recorded", "unknown"),
+                ] {
+                    let raw: String = db.query_row(
+                        "SELECT result_json FROM runtime_requests WHERE request_key=?",
+                        [id],
+                        |r| r.get(0),
+                    )?;
+                    let receipt: Value = serde_json::from_str(&raw)?;
+                    assert_eq!(receipt["failure"], failure);
+                    assert_eq!(receipt["outcome"], outcome);
+                    assert_eq!(receipt["complete"], false);
+                    assert_eq!(receipt["settled"], true);
+                    assert!(receipt["exit_code"].is_null());
+                }
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn legacy_outside_settles_only_with_exact_retired_bridge_and_local_previous_boot() {
+        let root = std::env::temp_dir().join(format!(
+            "command-resettle-legacy-{}",
+            crate::native_effects::identity().unwrap()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let store = Store::open(
+            ProjectKey::new(&root, StoreChannel::Dev).unwrap(),
+            OpenMode::Initialize,
+        )
+        .unwrap();
+        let owner = TaskMachine::new(&store)
+            .create("t", "recover historical command", "owner")
+            .unwrap();
+        let previous = "639fa5c3fa0e4f36b552dcc17e727ab7";
+        let other = "807c167ab81346ffbb9389dc8326dd6c";
+        let current = boot_id().unwrap();
+        let observe = |db: &rusqlite::Connection, actor: &str, reference: &str, boot: &str| {
+            lifecycle::event_tx(
+                db,
+                "t",
+                "NATIVE_COMMAND_STARTED",
+                json!({"channel_id":actor,"ref":reference}),
+            )?;
+            lifecycle::event_tx(
+                db,
+                "t",
+                "NATIVE_COMMAND_PROCESS",
+                json!({"ref":reference,"process_identity":{"boot_id":boot}}),
+            )
+        };
+        let credential = store.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='PLANNING',revision=11 WHERE task_id='t'", [])?;
+            let credential = channels::issue_tx(db, "t", &owner, channels::Principal::Coordinator)?;
+            let actor = &credential.channel_id;
+            observe(db, actor, "native-command:sibling", previous)?;
+            db.execute("INSERT INTO runtime_requests VALUES ('t','raster',?,'outside_command','digest',?)",
+                (actor, json!({"complete":false,"tool_call_ref":"native-command:lost","wait_supported":false,"argv":["node"]}).to_string()))?;
+            lifecycle::event_tx(db, "t", "NATIVE_COMMAND_STARTED",
+                json!({"channel_id":actor,"ref":"native-command:lost","argv":["node"]}))?;
+            lifecycle::event_tx(db, "t", "NATIVE_COMMAND_RECOVERED", json!({"channel_id":actor,
+                "request_key":"raster","ref":"native-command:lost","handle_state":"unknown",
+                "outcome":"unknown","replayed":false,
+                "leader_observation":"identity_unavailable","process_identity":null}))?;
+            Ok(credential)
+        }).unwrap();
+        let actor = &credential.channel_id;
+        let settle = |known: fn(&str) -> bool| {
+            resettle_row_with_boot(&store, "t", actor, "raster", false, known).unwrap()
+        };
+        assert_eq!(settle(|_| true), Resettled::Left, "live bridge");
+        store
+            .write(|db| {
+                channels::revoke_tx(db, actor)?;
+                db.execute(
+                    "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+                    [actor],
+                )?;
+                observe(db, "another-channel", "native-command:other", other)?;
+                Ok(())
+            })
+            .unwrap();
+        let witness = |actor, key, current| {
+            store
+                .read(|db| {
+                    legacy_command_boot::previous_bridge_boot(
+                        db,
+                        "t",
+                        actor,
+                        key,
+                        "native-command:lost",
+                        current,
+                    )
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            witness(actor, "raster", &current).as_deref(),
+            Some(previous)
+        );
+        assert_eq!(witness(actor, "raster", previous), None, "same boot");
+        assert_eq!(witness(actor, "foreign-request", &current), None);
+        assert_eq!(witness("another-channel", "raster", &current), None);
+        assert_eq!(settle(|_| false), Resettled::Left, "no local boot witness");
+        let ambiguous = store
+            .write(|db| observe(db, actor, "native-command:contradiction", other))
+            .unwrap();
+        assert_eq!(
+            settle(|_| true),
+            Resettled::Left,
+            "contradictory bridge boot"
+        );
+        store.write(|db| {
+            db.execute("DELETE FROM runtime_events WHERE id=?", [ambiguous])?;
+            let old: String = db.query_row("SELECT attempt_id FROM delegation_provisioning WHERE channel_id=?", [actor], |r| r.get(0))?;
+            db.execute("UPDATE delegation_provisioning SET attempt_id='wrong-attempt' WHERE channel_id=?", [actor])?;
+            assert!(legacy_command_boot::previous_bridge_boot(db, "t", actor, "raster", "native-command:lost", &current)?.is_none());
+            db.execute("UPDATE delegation_provisioning SET attempt_id=? WHERE channel_id=?", (&old, actor))?;
+            assert_eq!(lifecycle::automatic::require_settled_execution(db, "t").unwrap_err().code(), "native_outside_outcome_unknown");
+            Ok(())
+        }).unwrap();
+        assert_eq!(
+            settle(|boot| boot == "639fa5c3fa0e4f36b552dcc17e727ab7"),
+            Resettled::Settled
+        );
+        let receipt = receipt(&store, "raster");
+        assert_eq!(receipt["settled"], true);
+        assert_eq!(receipt["complete"], false);
+        assert_eq!(receipt["outcome"], "unknown");
+        assert!(receipt["exit_code"].is_null());
+        assert!(!cortex_core::scheduler::retry::action_outcome_known(
+            &receipt
+        ));
+        store
+            .read(|db| lifecycle::automatic::require_settled_execution(db, "t"))
+            .unwrap();
+        assert_eq!(settle(|_| true), Resettled::Left, "idempotent");
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn busy_authority_check_does_not_revoke_a_read_only_lease() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
         let timed_out = rt.block_on(async {
             tokio::time::timeout(
                 Duration::from_millis(1),
@@ -1462,7 +2072,10 @@ mod resettle_tests {
         assert!(lease_valid(&timed_out, Duration::from_secs(3)));
         assert!(!lease_valid(&timed_out, LEASE_GRACE));
         assert!(lease_valid(&Ok(Ok(())), LEASE_GRACE * 2));
-        assert!(!lease_valid(&Ok(Err(CoreError::Refused("access_changed"))), Duration::ZERO));
+        assert!(!lease_valid(
+            &Ok(Err(CoreError::Refused("access_changed"))),
+            Duration::ZERO
+        ));
     }
 
     fn row(db: &rusqlite::Connection, op: &str, key: &str, value: Value) -> CoreResult<()> {
@@ -1732,7 +2345,10 @@ mod resettle_tests {
             "process_group_gone"
         );
         let lost = super::status(&store, "t", "gone-channel", "native-command:outside").unwrap();
-        assert_eq!(lost["structuredContent"]["tool_call_ref"], "native-command:outside");
+        assert_eq!(
+            lost["structuredContent"]["tool_call_ref"],
+            "native-command:outside"
+        );
         assert_eq!(lost["structuredContent"]["outcome"], "unknown");
         assert_eq!(lost["structuredContent"]["complete"], false);
         assert!(lost["structuredContent"]["exit_code"].is_null());
@@ -1758,6 +2374,179 @@ mod resettle_tests {
         }).unwrap();
         // A second pass records nothing again.
         assert_eq!(resettle(&store, &busy, true).unwrap(), (0, Vec::new()));
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn finished_status_after_process_exit_is_imported_once() {
+        let root = std::env::temp_dir().join(format!(
+            "command-live-import-{}",
+            crate::native_effects::identity().unwrap()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let key = ProjectKey::new(&root, StoreChannel::Dev).unwrap();
+        let store = Store::open(key.clone(), OpenMode::Initialize).unwrap();
+        TaskMachine::new(&store)
+            .create("t", "Fixture", "owner")
+            .unwrap();
+        let dir = directory(&store, "t");
+        cortex_core::store::locks::private_directory(&store.key().directory().join("t"), true)
+            .unwrap();
+        cortex_core::store::locks::private_directory(&dir, true).unwrap();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let identity = supervisor::identity(child.id()).unwrap();
+        let actor = "gone-channel";
+        let reference = "native-command:finished";
+        let status_path = dir.join("f.status");
+        let handle = json!({"reference":reference,"identity":identity,"status":"f.status",
+            "stop":"f.stop","output":"f.bin","id":"lo_f","argv":["/bin/true"],"cwd":"/",
+            "profile":"outside_confirmed","mode":"auto","wait_supported":true,
+            "late":"f-late.bin","late_id":"lo_f-late"});
+        supervisor::publish(
+            &status_path,
+            &json!({
+                "ref":reference, "supervisor":identity, "state":"ready",
+            }),
+        )
+        .unwrap();
+        let mut status = json!({"ref":reference,"supervisor":identity,"state":"finished",
+            "launched":true,"output_complete":true,"exit_code":0,"signal":null,"failure":null,
+            "hash":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","byte_count":0});
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join("f.bin"))
+            .unwrap();
+        let observed = observe_process(&dir, &handle, |pid| {
+            assert_eq!(supervisor::identity(pid), Some(identity.clone()));
+            supervisor::publish(&status_path, &status).unwrap();
+            child.kill().unwrap();
+            child.wait().unwrap();
+            supervisor::identity(pid)
+        })
+        .unwrap();
+        assert_eq!(observed, status);
+        store
+            .write(|db| {
+                lifecycle::event_tx(
+                    db,
+                    "t",
+                    "NATIVE_COMMAND_STARTED",
+                    json!({"ref":reference,"channel_id":actor}),
+                )?;
+                row(
+                    db,
+                    "outside_command",
+                    "finished",
+                    json!({"complete":false,"tool_call_ref":reference,"handle":handle,"wait_supported":true}),
+                )
+            })
+            .unwrap();
+
+        status["ref"] = json!("native-command:other");
+        supervisor::publish(&status_path, &status).unwrap();
+        import_finished(&store, "t", actor, reference).unwrap();
+        assert_ne!(receipt(&store, "finished")["settled"], true);
+        status["ref"] = json!(reference);
+        status["supervisor"]["start_ticks"] = json!(0);
+        supervisor::publish(&status_path, &status).unwrap();
+        import_finished(&store, "t", actor, reference).unwrap();
+        assert_ne!(receipt(&store, "finished")["settled"], true);
+        status["supervisor"] = identity;
+        status.as_object_mut().unwrap().remove("failure");
+        supervisor::publish(&status_path, &status).unwrap();
+        import_finished(&store, "t", actor, reference).unwrap();
+        assert!(receipt(&store, "finished")["exit_code"].is_null());
+        status["failure"] = Value::Null;
+        supervisor::publish(&status_path, &status).unwrap();
+        std::fs::write(dir.join("f.bin"), "changed").unwrap();
+        assert!(matches!(
+            import_finished(&store, "t", actor, reference),
+            Err(CoreError::Refused("output_integrity_mismatch"))
+        ));
+        assert_ne!(receipt(&store, "finished")["settled"], true);
+        std::fs::write(dir.join("f.bin"), "").unwrap();
+        import_unobserved(&store, "t", "another-channel", reference, false).unwrap();
+        import_unobserved(&store, "t", actor, reference, true).unwrap();
+        let flight = native_commands::Flight::new(reference);
+        import_unobserved(&store, "t", actor, reference, false).unwrap();
+        assert_eq!(
+            super::status(&store, "t", actor, reference).unwrap()["structuredContent"]["settled"],
+            false
+        );
+        drop(flight);
+        import_unobserved(&store, "t", actor, reference, false).unwrap();
+        store.write(|db| {
+            db.execute_batch("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t';
+                INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-backend-dev','Work','[]','[]','execution','running','a',NULL);
+                INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,engine_session_ref,owner_epoch,created_at,updated_at)
+                  VALUES ('a','t','attempt','worker-backend-dev','ready','ready','gone-channel','session',1,'now','now');
+                INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,attempt_id,owner_epoch,issued_at)
+                  VALUES ('gone-channel','fixture','t','thread','worker','attempt',1,'now');")?;
+            let worker = channels::Identity {
+                task: "t".into(),
+                attempt: "attempt".into(),
+                principal: "thread".into(),
+                epoch: 1,
+                role: "worker".into(),
+                profile: Some("worker-backend-dev".into()),
+                stage: Some("execution".into()),
+                read_only: false,
+                assignment: Some("a".into()),
+                session: Some("session".into()),
+            };
+            let result = lifecycle::waits::request_command_tx(
+                db, &worker, actor, "session", reference, "explicit-wait",
+            )?;
+            assert_eq!(result["state"], "exited");
+            assert_eq!(result["exit_code"], 0);
+            assert!(lifecycle::waits::current_tx(db, "t", "a")?.is_none());
+            assert_eq!(db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE type='NATIVE_COMMAND_STARTED'", [],
+                |r| r.get::<_, i64>(0),
+            )?, 1);
+            Ok(())
+        }).unwrap();
+        assert_eq!(
+            super::status(&store, "t", actor, reference).unwrap()["structuredContent"]["exit_code"],
+            0
+        );
+        import_unobserved(&store, "t", actor, reference, false).unwrap();
+        drop(store);
+
+        let store = Store::open(key, OpenMode::Initialize).unwrap();
+        assert_eq!(
+            resettle(&store, &Default::default(), true).unwrap(),
+            (0, Vec::new())
+        );
+        let finished = receipt(&store, "finished");
+        assert_eq!(finished["settled"], true);
+        assert_eq!(finished["complete"], true);
+        assert_eq!(finished["exit_code"], 0);
+        store
+            .read(|db| {
+                assert_eq!(
+                    db.query_row("SELECT count(*) FROM runtime_open_commands", [], |r| r
+                        .get::<_, i64>(0))?,
+                    0
+                );
+                assert_eq!(
+                    db.query_row(
+                        "SELECT count(*) FROM runtime_events WHERE type='NATIVE_COMMAND_FINISHED'",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )?,
+                    1
+                );
+                Ok(())
+            })
+            .unwrap();
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1823,9 +2612,12 @@ mod resettle_tests {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let key = ProjectKey::new(&root, StoreChannel::Dev).unwrap();
         let store = Store::open(key, OpenMode::Initialize).unwrap();
-        TaskMachine::new(&store).create("t", "resettle", "owner").unwrap();
+        TaskMachine::new(&store)
+            .create("t", "resettle", "owner")
+            .unwrap();
         let dir = directory(&store, "t");
-        cortex_core::store::locks::private_directory(&store.key().directory().join("t"), true).unwrap();
+        cortex_core::store::locks::private_directory(&store.key().directory().join("t"), true)
+            .unwrap();
         cortex_core::store::locks::private_directory(&dir, true).unwrap();
         let identity = json!({"pid":1,"boot_id":boot_id().unwrap(),"start_ticks":0});
         let handle = json!({"reference":"native-command:hung","identity":identity,"status":"h.status",
@@ -1834,7 +2626,12 @@ mod resettle_tests {
         let status = json!({"ref":"native-command:hung","supervisor":identity,"state":"finished",
             "exit_code":3,"signal":null,"failure":null,"hash":"0","byte_count":0});
         for (name, body) in [("h.status", status.to_string()), ("h.bin", String::new())] {
-            let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.join(name)).unwrap();
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.join(name))
+                .unwrap();
             std::io::Write::write_all(&mut file, body.as_bytes()).unwrap();
         }
         store.write(|db| {
@@ -1842,11 +2639,32 @@ mod resettle_tests {
             Ok(())
         }).unwrap();
         let busy = std::collections::BTreeSet::from(["native-command:hung".to_owned()]);
+        assert!(!eligible_for_resettle(
+            &store,
+            &busy,
+            "t",
+            "gone-channel",
+            "hung",
+            Some("native-command:hung"),
+        ));
         // The observer may still be about to settle it: left alone.
         assert_eq!(resettle(&store, &busy, false).unwrap().0, 0);
         assert_ne!(receipt(&store, "hung")["settled"], true);
         let old = std::time::SystemTime::now() - Duration::from_secs(600);
-        OpenOptions::new().write(true).open(dir.join("h.status")).unwrap().set_modified(old).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(dir.join("h.status"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(eligible_for_resettle(
+            &store,
+            &busy,
+            "t",
+            "gone-channel",
+            "hung",
+            Some("native-command:hung"),
+        ));
         assert_eq!(resettle(&store, &busy, false).unwrap().0, 1);
         let hung = receipt(&store, "hung");
         assert_eq!(hung["settled"], true);
@@ -1863,7 +2681,9 @@ mod resettle_tests {
         assert!(hint["next"].as_str().unwrap().contains("project_write"));
         assert!(cortex_store_hint("development", &argv, out).is_some());
         assert!(cortex_store_hint("auto", &argv, out).is_none());
-        assert!(cortex_store_hint("guarded", &json!(["ls"]), &[b"Read-only file system"]).is_none());
+        assert!(
+            cortex_store_hint("guarded", &json!(["ls"]), &[b"Read-only file system"]).is_none()
+        );
     }
     #[test]
     fn nested_sandbox_hint_names_the_route_the_profile_actually_has() {
@@ -1986,9 +2806,10 @@ mod resettle_tests {
         )
         .unwrap();
         assert_eq!(value["exit_code"], 1);
-        let binding = store.read(|db| {
-            lifecycle::worker_checks::work_set_record(db, "t", "native-command:nested")
-        }).unwrap().unwrap();
+        let binding = store
+            .read(|db| lifecycle::worker_checks::work_set_record(db, "t", "native-command:nested"))
+            .unwrap()
+            .unwrap();
         assert_eq!(binding["assignment_ref"], "fixture-assignment");
         assert_eq!(binding["work_set"], json!(scope));
         assert_eq!(value["complete"], true);

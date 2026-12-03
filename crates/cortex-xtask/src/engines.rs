@@ -69,7 +69,10 @@ pub fn validate_lock(root: &Path) -> Res<Value> {
             .req("bundled_dependency_version")?
             .clone(),
     );
-    expected.set("@playwright/mcp", mcp::pins(root)?.req("playwright_mcp")?.clone());
+    expected.set(
+        "@playwright/mcp",
+        mcp::pins(root)?.req("playwright_mcp")?.clone(),
+    );
     let root_package = lock.req("packages")?.req("")?;
     if !dependencies_equal(package.get("dependencies"), &expected)
         || !dependencies_equal(root_package.get("dependencies"), &expected)
@@ -293,8 +296,14 @@ pub fn build_engines(root: &Path, output: &Path) -> Res<()> {
     installed.extend(language_packages);
     required.extend(mcp::stage(root, output, arch)?);
     let mut manifest = Value::obj();
-    manifest.set("mcp_pins_sha256", Value::str(file_digest(&root.join(mcp::PINS))?));
-    manifest.set("lsp_pins_sha256", Value::str(file_digest(&root.join(language::PINS))?));
+    manifest.set(
+        "mcp_pins_sha256",
+        Value::str(file_digest(&root.join(mcp::PINS))?),
+    );
+    manifest.set(
+        "lsp_pins_sha256",
+        Value::str(file_digest(&root.join(language::PINS))?),
+    );
     manifest.set("node_version", Value::str(version));
     manifest.set("architecture", Value::str(arch));
     manifest.set(

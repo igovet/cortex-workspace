@@ -595,3 +595,19 @@ describe("sidebar unseen changes", () => {
     expect(ids()).not.toContain("t:x0");
   });
 });
+
+describe("phone sidebar footer", () => {
+  it("offers project, settings and help actions in the drawer", async () => {
+    const openSettings = vi.fn();
+    await mount(world([]), HOME, { ...phone, openSettings });
+    document.querySelector<HTMLButtonElement>('[aria-label="Menu"]')!.click();
+    await settle();
+    const foot = document.querySelector<HTMLElement>('.ws-drawer .sb-foot')!;
+    expect(foot.textContent).toContain('Add project');
+    foot.querySelector<HTMLButtonElement>('[aria-label="Settings"]')!.click();
+    expect(openSettings).toHaveBeenCalledOnce();
+    foot.querySelector<HTMLButtonElement>('[aria-label="Help"]')!.click();
+    await settle();
+    expect([...document.querySelectorAll('dialog[open] h2')].some(h => h.textContent === 'Help')).toBe(true);
+  });
+});

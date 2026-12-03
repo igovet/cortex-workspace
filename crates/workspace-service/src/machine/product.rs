@@ -152,7 +152,10 @@ mod tests {
     fn sprint_close_refuses_an_in_flight_owner_git_effect() {
         use std::os::unix::fs::DirBuilderExt;
         let state = std::env::temp_dir().join(format!("cw-sprint-close-{}", settings::unique()));
-        std::fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state)
+            .unwrap();
         let path = product_path(&state, "p").unwrap();
         let product = json!({"tasks":{"task":{"status":"draft","title":"Merging member"}},
             "sprints":[{"id":"s","taskIds":["task"]}]});
@@ -164,11 +167,16 @@ mod tests {
         let request = json!({"action":"close","sprintId":"s","confirmed":true});
         let refused = sprint(&state, "p", &request, None).unwrap_err();
         assert_eq!(refused.code, "sprint_close_blocked");
-        assert!(refused.message.contains("Merging member (task): A merge is still running."));
+        assert!(refused
+            .message
+            .contains("Merging member (task): A merge is still running."));
         assert_eq!(settings::read_json(&path, Value::Null).unwrap(), product);
         drop(claim);
         let refused = sprint(&state, "p", &request, None).unwrap_err();
-        assert!(refused.message.contains("task details could not be read"), "{refused:?}");
+        assert!(
+            refused.message.contains("task details could not be read"),
+            "{refused:?}"
+        );
         assert_eq!(settings::read_json(&path, Value::Null).unwrap(), product);
         std::fs::remove_dir_all(state).unwrap();
     }
@@ -298,17 +306,42 @@ mod tests {
     fn sprint_inputs_are_never_shortened_on_save() {
         use std::os::unix::fs::DirBuilderExt;
         let state = std::env::temp_dir().join(format!("cw-sprint-input-{}", settings::unique()));
-        std::fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state)
+            .unwrap();
         let at_limit = "ж".repeat(workspace_protocol::TEXT_CHARACTERS);
         let too_long = format!("{at_limit}!");
-        assert_eq!(sprint(&state, "p", &json!({"action":"create","description":too_long}), None)
-            .unwrap_err().code, "invalid_sprint");
-        let created = sprint(&state, "p", &json!({"action":"create","description":at_limit}), None).unwrap();
+        assert_eq!(
+            sprint(
+                &state,
+                "p",
+                &json!({"action":"create","description":too_long}),
+                None
+            )
+            .unwrap_err()
+            .code,
+            "invalid_sprint"
+        );
+        let created = sprint(
+            &state,
+            "p",
+            &json!({"action":"create","description":at_limit}),
+            None,
+        )
+        .unwrap();
         let before = product(&state, "p").unwrap();
         assert_eq!(before["sprints"][0]["description"], at_limit);
         assert_eq!(
-            sprint(&state, "p", &json!({"action":"note","sprintId":created["sprintId"],
-                "kind":"answer","text":too_long}), None).unwrap_err().code,
+            sprint(
+                &state,
+                "p",
+                &json!({"action":"note","sprintId":created["sprintId"],
+                "kind":"answer","text":too_long}),
+                None
+            )
+            .unwrap_err()
+            .code,
             "invalid_sprint"
         );
         assert_eq!(product(&state, "p").unwrap(), before);
@@ -319,10 +352,26 @@ mod tests {
     fn owner_edits_use_the_same_plan_bounds_and_preserve_history() {
         use std::os::unix::fs::DirBuilderExt;
         let state = std::env::temp_dir().join(format!("cw-sprint-edit-{}", settings::unique()));
-        std::fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
-        let created = sprint(&state, "p", &json!({"action":"create","description":"Draft a plan"}), None).unwrap();
-        let edit = |plan: &Value| sprint(&state, "p", &json!({"action":"patch","sprintId":created["sprintId"],
-            "patch":{"plan":plan,"history":[plan],"planning":"ready"}}), None);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state)
+            .unwrap();
+        let created = sprint(
+            &state,
+            "p",
+            &json!({"action":"create","description":"Draft a plan"}),
+            None,
+        )
+        .unwrap();
+        let edit = |plan: &Value| {
+            sprint(
+                &state,
+                "p",
+                &json!({"action":"patch","sprintId":created["sprintId"],
+            "patch":{"plan":plan,"history":[plan],"planning":"ready"}}),
+                None,
+            )
+        };
         let task = json!({"key":"one","description":"Goal and acceptance","dependsOn":[]});
         let oversized = json!({"version":1,"items":[{"key":"one","description":"x".repeat(workspace_protocol::TEXT_CHARACTERS + 1)}]});
         assert_eq!(edit(&oversized).unwrap_err().code, "invalid_task");
@@ -340,9 +389,18 @@ mod tests {
     fn worktree_sprints_default_to_one_shared_worktree_and_per_task_ones_run_manual_only() {
         use std::os::unix::fs::DirBuilderExt;
         let state = std::env::temp_dir().join(format!("cw-sprint-wt-{}", settings::unique()));
-        std::fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state)
+            .unwrap();
         let make = |checkout: Value, mode: &str| {
-            sprint(&state, "p", &json!({"action":"create","description":"S","runMode":mode,"checkout":checkout}), None).unwrap();
+            sprint(
+                &state,
+                "p",
+                &json!({"action":"create","description":"S","runMode":mode,"checkout":checkout}),
+                None,
+            )
+            .unwrap();
             let saved = product(&state, "p").unwrap();
             saved["sprints"].as_array().unwrap().last().unwrap().clone()
         };
@@ -352,20 +410,50 @@ mod tests {
         assert_eq!(shared["runMode"], "hybrid");
         // Separate worktrees are normalized to Manual.
         let separate = make(json!({"kind":"worktree","shared":false}), "hybrid");
-        assert_eq!(separate["checkout"], json!({"kind":"worktree","shared":false}));
+        assert_eq!(
+            separate["checkout"],
+            json!({"kind":"worktree","shared":false})
+        );
         assert_eq!(separate["runMode"], "manual");
-        assert_eq!(make(json!({"kind":"main"}), "automatic")["runMode"], "automatic");
+        assert_eq!(
+            make(json!({"kind":"main"}), "automatic")["runMode"],
+            "automatic"
+        );
         // Patching a separate sprint into another mode is refused; switching to separate selects Manual.
         let id = separate["id"].clone();
-        let refused = sprint(&state, "p", &json!({"action":"patch","sprintId":id,"patch":{"runMode":"hybrid"}}), None);
+        let refused = sprint(
+            &state,
+            "p",
+            &json!({"action":"patch","sprintId":id,"patch":{"runMode":"hybrid"}}),
+            None,
+        );
         assert_eq!(refused.unwrap_err().code, "invalid_sprint");
         let id = shared["id"].clone();
         sprint(&state, "p", &json!({"action":"patch","sprintId":id,"patch":{"checkout":{"kind":"worktree","shared":false}}}), None).unwrap();
         let after = product(&state, "p").unwrap();
-        let saved = after["sprints"].as_array().unwrap().iter().find(|s| s["id"] == id).unwrap();
-        assert_eq!((saved["runMode"].as_str(), saved["checkout"]["shared"].as_bool()), (Some("manual"), Some(false)));
-        for bad in [json!({"kind":"worktree","shared":"yes"}), json!({"kind":"worktree","path":"/x"})] {
-            let result = sprint(&state, "p", &json!({"action":"create","description":"S","checkout":bad}), None);
+        let saved = after["sprints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == id)
+            .unwrap();
+        assert_eq!(
+            (
+                saved["runMode"].as_str(),
+                saved["checkout"]["shared"].as_bool()
+            ),
+            (Some("manual"), Some(false))
+        );
+        for bad in [
+            json!({"kind":"worktree","shared":"yes"}),
+            json!({"kind":"worktree","path":"/x"}),
+        ] {
+            let result = sprint(
+                &state,
+                "p",
+                &json!({"action":"create","description":"S","checkout":bad}),
+                None,
+            );
             assert_eq!(result.unwrap_err().code, "invalid_checkout");
         }
         std::fs::remove_dir_all(state).unwrap();
@@ -504,7 +592,10 @@ pub fn conversation(state: &Path, project: &str, p: &Value, comments: bool) -> R
         {
             return Err(refuse(
                 "invalid_message",
-                format!("Write a message first, up to {} characters.", workspace_protocol::TEXT_CHARACTERS),
+                format!(
+                    "Write a message first, up to {} characters.",
+                    workspace_protocol::TEXT_CHARACTERS
+                ),
             ));
         }
         files::checked_references(state, item.get("attachments").unwrap_or(&json!([])))?;
@@ -575,7 +666,10 @@ pub fn conversation(state: &Path, project: &str, p: &Value, comments: bool) -> R
             "edit" => {
                 let text = p["text"]
                     .as_str()
-                    .filter(|s| !s.trim().is_empty() && s.chars().count() <= workspace_protocol::TEXT_CHARACTERS)
+                    .filter(|s| {
+                        !s.trim().is_empty()
+                            && s.chars().count() <= workspace_protocol::TEXT_CHARACTERS
+                    })
                     .ok_or_else(|| refuse("unsupported_action", "This action is not available."))?;
                 if let Some(items) = p.get("attachments") {
                     files::checked_references(state, items)?;
@@ -742,7 +836,12 @@ pub(super) fn with_hold_id(prior: &Value, mut pause: Value) -> Value {
 
 /// Compare the scheduler's observed sprint against the saved one so a
 /// background pause/resume cannot overwrite a concurrent owner action.
-pub(super) fn automatic_queue(state: &Path, project: &str, p: &Value, root: Option<&Path>) -> Result<Value> {
+pub(super) fn automatic_queue(
+    state: &Path,
+    project: &str,
+    p: &Value,
+    root: Option<&Path>,
+) -> Result<Value> {
     let _lock = Lock::new(state, "machine.lock")?;
     let mut product = product(state, project)?;
     let expected = &p["expected"];
@@ -753,8 +852,10 @@ pub(super) fn automatic_queue(state: &Path, project: &str, p: &Value, root: Opti
         return Ok(json!({"changed":false}));
     };
     let saved = &product["sprints"][index];
-    let pause_manual = p["pauseManual"] == true && !queue_driven_mode(saved)
-        && saved["queueState"] == "running" && saved["archivedAt"].is_null()
+    let pause_manual = p["pauseManual"] == true
+        && !queue_driven_mode(saved)
+        && saved["queueState"] == "running"
+        && saved["archivedAt"].is_null()
         && (saved["deleting"].is_null() || saved["deleting"] == false);
     if saved != expected || !(queue_sprint(saved) || pause_manual) {
         return Ok(json!({"changed":false}));
@@ -876,7 +977,12 @@ impl crate::Service {
                 let plan = json!({"version":version,"items":items});
                 sprint["history"]
                     .as_array_mut()
-                    .ok_or_else(|| refuse("state_unreadable", "Saved sprint plan history is unreadable."))?
+                    .ok_or_else(|| {
+                        refuse(
+                            "state_unreadable",
+                            "Saved sprint plan history is unreadable.",
+                        )
+                    })?
                     .push(plan.clone());
                 sprint["plan"] = plan;
             }
@@ -1061,7 +1167,9 @@ fn append_planning_event(sprint: &mut Value, text: &str, at: u64) -> Result<()> 
 fn planning_recovery_text<'a>(p: &'a Value, key: &str) -> Result<&'a str> {
     p[key]
         .as_str()
-        .filter(|text| !text.trim().is_empty() && text.chars().count() <= workspace_protocol::TEXT_CHARACTERS)
+        .filter(|text| {
+            !text.trim().is_empty() && text.chars().count() <= workspace_protocol::TEXT_CHARACTERS
+        })
         .ok_or_else(|| {
             refuse(
                 "invalid_sprint",
@@ -1116,12 +1224,14 @@ fn completed_sprint_member(
 ) -> cortex_core::CoreResult<Option<SprintCompletion>> {
     let (planned, synthesis): (bool, Option<String>) = db.query_row(
         "SELECT plan_json IS NOT NULL,synthesis FROM runtime_tasks WHERE task_id=?",
-        [runtime], |r| Ok((r.get(0)?, r.get(1)?)),
+        [runtime],
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let boundary: i64 = db.query_row(
         "SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=?
          AND type IN ('TASK_REOPENED','PLAN_ACCEPTED','REVIEW_STARTED')",
-        [runtime], |r| r.get(0),
+        [runtime],
+        |r| r.get(0),
     )?;
     let Some(synthesis) = synthesis.filter(|text| !text.trim().is_empty()) else {
         return Ok(None);
@@ -1131,16 +1241,20 @@ fn completed_sprint_member(
     {
         return Ok(None);
     }
-    let result: Option<(String, String, String)> = db.query_row(
-        "SELECT type,actor,payload_json FROM runtime_events WHERE task_id=? AND id>?
+    let result: Option<(String, String, String)> = db
+        .query_row(
+            "SELECT type,actor,payload_json FROM runtime_events WHERE task_id=? AND id>?
          AND type IN ('ANSWER_SUBMITTED','SYNTHESIS_SUBMITTED','SYNTHESIS_RUNTIME_COMPOSED')
          ORDER BY id DESC LIMIT 1",
-        (runtime, boundary), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    ).optional()?;
+            (runtime, boundary),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
     let mut direct_answer = false;
     if let Some((kind, actor, raw)) = result {
         let result: Value = serde_json::from_str(&raw)?;
-        if actor != "runtime" || result["text"] != synthesis
+        if actor != "runtime"
+            || result["text"] != synthesis
             || !cortex_core::lifecycle::reconciliation::goal_met(db, runtime, &result)?
         {
             return Ok(None);
@@ -1152,21 +1266,29 @@ fn completed_sprint_member(
     if !planned {
         return Ok(direct_answer.then_some(SprintCompletion::Confirmed));
     }
-    let latest: Option<(i64, String, String, String)> = db.query_row(
-        "SELECT id,type,actor,payload_json FROM runtime_events WHERE task_id=? AND id>?
+    let latest: Option<(i64, String, String, String)> = db
+        .query_row(
+            "SELECT id,type,actor,payload_json FROM runtime_events WHERE task_id=? AND id>?
          AND type IN ('VERIFICATION_PASSED','VERIFICATION_FAILED','VERIFICATION_REVISED')
          ORDER BY id DESC LIMIT 1",
-        (runtime, boundary), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    ).optional()?;
-    let Some((event, kind, actor, raw)) = latest else { return Ok(None) };
+            (runtime, boundary),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((event, kind, actor, raw)) = latest else {
+        return Ok(None);
+    };
     if actor != "runtime" {
         return Ok(None);
     }
     let payload: Value = serde_json::from_str(&raw)?;
     if kind == "VERIFICATION_PASSED" {
-        return Ok(cortex_core::lifecycle::completion::retained_verification_pass(
-            db, runtime, event, &payload,
-        )?.then_some(SprintCompletion::Confirmed));
+        return Ok(
+            cortex_core::lifecycle::completion::retained_verification_pass(
+                db, runtime, event, &payload,
+            )?
+            .then_some(SprintCompletion::Confirmed),
+        );
     }
     if kind == "VERIFICATION_REVISED" {
         let explicit = cortex_core::lifecycle::completion::retained_verification_waiver(
@@ -1189,7 +1311,10 @@ fn close_sprint(
 ) -> Result<Value> {
     let index = super::sprint_live::sprint_index(product, project, string(p, "sprintId")?)?;
     if p["confirmed"] != true {
-        return Err(refuse("confirmation_required", "Confirm before closing the sprint."));
+        return Err(refuse(
+            "confirmation_required",
+            "Confirm before closing the sprint.",
+        ));
     }
     let sprint = &product["sprints"][index];
     if !sprint["archivedAt"].is_null() {
@@ -1197,15 +1322,23 @@ fn close_sprint(
     }
     let id = string(sprint, "id")?;
     let mut members = std::collections::BTreeSet::new();
-    for member in sprint["taskIds"].as_array().ok_or_else(invalid_sprint_members)? {
-        let member = member.as_str().filter(|id| super::sprint_live::identity(id))
+    for member in sprint["taskIds"]
+        .as_array()
+        .ok_or_else(invalid_sprint_members)?
+    {
+        let member = member
+            .as_str()
+            .filter(|id| super::sprint_live::identity(id))
             .ok_or_else(invalid_sprint_members)?;
         if !members.insert(member) {
             return Err(invalid_sprint_members());
         }
     }
     let mut reverse_only = Vec::new();
-    for (task, record) in product["tasks"].as_object().ok_or_else(invalid_sprint_members)? {
+    for (task, record) in product["tasks"]
+        .as_object()
+        .ok_or_else(invalid_sprint_members)?
+    {
         if record["sprintId"] == id && record["purged"] != true && members.insert(task) {
             if !super::sprint_live::identity(task) {
                 return Err(invalid_sprint_members());
@@ -1213,9 +1346,19 @@ fn close_sprint(
             reverse_only.push(json!(task));
         }
     }
-    if product["sprints"].as_array().into_iter().flatten().filter(|s| s["id"] != id)
-        .any(|s| s["taskIds"].as_array().into_iter().flatten()
-            .filter_map(Value::as_str).any(|member| members.contains(member)))
+    if product["sprints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["id"] != id)
+        .any(|s| {
+            s["taskIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|member| members.contains(member))
+        })
     {
         return Err(invalid_sprint_members());
     }
@@ -1230,45 +1373,64 @@ fn close_sprint(
             super::task_rework::project(&store, project, &mut current, false)?;
             context::owner_closed(&store, project, &mut current)?;
             let root = store.key().checkout_root().to_string_lossy();
-            store.read(|db| {
-                let registered: Option<String> = db.query_row(
-                    "SELECT project_root FROM workspace_projects WHERE project_id=?",
-                    [project], |r| r.get(0),
-                ).optional()?;
-                if registered.as_deref().is_some_and(|path| path != root.as_ref()) {
-                    return Err(cortex_core::CoreError::Refused("project_context_conflict"));
-                }
-                for &task in &members {
-                    if let Some(mut fact) = cortex_core::projections::task_records(db, project, &root, task)? {
-                        let start_mismatch: bool = db.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM workspace_starts WHERE task_id=?1
+            store
+                .read(|db| {
+                    let registered: Option<String> = db
+                        .query_row(
+                            "SELECT project_root FROM workspace_projects WHERE project_id=?",
+                            [project],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if registered
+                        .as_deref()
+                        .is_some_and(|path| path != root.as_ref())
+                    {
+                        return Err(cortex_core::CoreError::Refused("project_context_conflict"));
+                    }
+                    for &task in &members {
+                        if let Some(mut fact) =
+                            cortex_core::projections::task_records(db, project, &root, task)?
+                        {
+                            let start_mismatch: bool = db.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM workspace_starts WHERE task_id=?1
                              AND (project_id!=?2 OR execution_id IS NOT ?3
                                   OR state NOT IN ('claimed','dispatched')))",
-                            (task, project, fact.execution_id.as_deref()), |r| r.get(0),
-                        )?;
-                        if start_mismatch {
-                            fact.warnings.push("contradictory_evidence".into());
-                        }
-                        let mut settled = true;
-                        let mut completion = None;
-                        if let Some(binding) = &fact.draft_binding {
-                            let runtime = &binding.runtime_task_id;
-                            settled = match super::task_lifecycle::settled(db, store.key().checkout_root(), project, task)
-                                .and_then(|()| cortex_core::lifecycle::automatic::require_settled_execution(db, runtime))
-                            {
-                                Ok(()) => true,
-                                Err(cortex_core::CoreError::Refused(_)) => false,
-                                Err(error) => return Err(error),
-                            };
-                            if settled && fact.runtime_state.as_deref() == Some("COMPLETED") {
-                                completion = completed_sprint_member(db, runtime)?;
+                                (task, project, fact.execution_id.as_deref()),
+                                |r| r.get(0),
+                            )?;
+                            if start_mismatch {
+                                fact.warnings.push("contradictory_evidence".into());
                             }
+                            let mut settled = true;
+                            let mut completion = None;
+                            if let Some(binding) = &fact.draft_binding {
+                                let runtime = &binding.runtime_task_id;
+                                settled = match super::task_lifecycle::settled(
+                                    db,
+                                    store.key().checkout_root(),
+                                    project,
+                                    task,
+                                )
+                                .and_then(|()| {
+                                    cortex_core::lifecycle::automatic::require_settled_execution(
+                                        db, runtime,
+                                    )
+                                }) {
+                                    Ok(()) => true,
+                                    Err(cortex_core::CoreError::Refused(_)) => false,
+                                    Err(error) => return Err(error),
+                                };
+                                if settled && fact.runtime_state.as_deref() == Some("COMPLETED") {
+                                    completion = completed_sprint_member(db, runtime)?;
+                                }
+                            }
+                            facts.insert(task, (fact, settled, completion));
                         }
-                        facts.insert(task, (fact, settled, completion));
                     }
-                }
-                Ok(())
-            }).map_err(context::core)?;
+                    Ok(())
+                })
+                .map_err(context::core)?;
         }
     }
 
@@ -1284,7 +1446,8 @@ fn close_sprint(
         }
         let busy = settings::idle(state, project, task, lock).err();
         let unresolved_git = !record["merge"].is_null() && record["merge"] != false
-            || !record["conflict"].is_null() && record["conflict"] != false
+            || !record["conflict"].is_null()
+                && record["conflict"] != false
                 && !matches!(record["conflict"].as_str(), Some("" | "none"))
             || !record["prAttempt"].is_null()
                 && (record["prAttempt"]["state"] != "confirmed"
@@ -1293,14 +1456,21 @@ fn close_sprint(
                     || record["prAttempt"]["url"] != record["integration"]["url"]);
         let rework = super::task_rework::open_rework(record);
         rework_pending |= rework;
-        let disagrees = record["purged"] == true || record["closedAs"] == "unconfirmed"
-            || fact.is_some_and(|fact| fact.warnings.iter().any(|warning| {
-                matches!(warning.as_str(), "contradictory_evidence" | "owner_closed_unconfirmed")
-            }));
+        let disagrees = record["purged"] == true
+            || record["closedAs"] == "unconfirmed"
+            || fact.is_some_and(|fact| {
+                fact.warnings.iter().any(|warning| {
+                    matches!(
+                        warning.as_str(),
+                        "contradictory_evidence" | "owner_closed_unconfirmed"
+                    )
+                })
+            });
         let draft = (record["status"].is_null() || record["status"] == "draft")
             && fact.is_some_and(|fact| fact.execution_id.is_none() && fact.phase == "not_started");
         let done = record["status"] == "done";
-        let owner_closed = done && record["doneAt"].as_u64().is_some()
+        let owner_closed = done
+            && record["doneAt"].as_u64().is_some()
             && (record["closedAs"] == "cancel"
                 || matches!(record["closedAs"].as_str(), Some("as_is" | "external"))
                     && record["notVerifiedByCortex"] == true);
@@ -1316,15 +1486,23 @@ fn close_sprint(
         } else if disagrees {
             Some("task records disagree")
         } else if fact.is_none() {
-            Some(if done { "task completion could not be confirmed" } else { "task details could not be read" })
+            Some(if done {
+                "task completion could not be confirmed"
+            } else {
+                "task details could not be read"
+            })
         } else if !done && !draft {
             Some("started but not done")
         } else if evidence.is_some_and(|(_, settled, _)| !settled)
-            || done && fact.is_some_and(|fact| {
-                fact.execution_id.is_some()
-                    && (fact.draft_binding.is_none()
-                        || !matches!(fact.runtime_state.as_deref(), Some("COMPLETED" | "CANCELLED" | "FAILED" | "PAUSED")))
-            })
+            || done
+                && fact.is_some_and(|fact| {
+                    fact.execution_id.is_some()
+                        && (fact.draft_binding.is_none()
+                            || !matches!(
+                                fact.runtime_state.as_deref(),
+                                Some("COMPLETED" | "CANCELLED" | "FAILED" | "PAUSED")
+                            ))
+                })
         {
             Some("execution or its effects have not settled")
         } else if done && !owner_closed && completion.is_none() {
@@ -1340,20 +1518,29 @@ fn close_sprint(
             None
         };
         if let Some(reason) = reason {
-            let title = record["title"].as_str()
+            let title = record["title"]
+                .as_str()
                 .or_else(|| fact.and_then(|fact| fact.title.as_deref()));
             let label = title.map_or_else(|| task.to_owned(), |title| format!("{title} ({task})"));
             blocked.push(format!("{label}: {}", reason.trim_end_matches('.')));
         }
     }
     if !blocked.is_empty() {
-        let code = if rework_pending { "rework_pending" } else { "sprint_close_blocked" };
-        return Err(refuse(code, format!("Close sprint is blocked by: {}.", blocked.join("; "))));
+        let code = if rework_pending {
+            "rework_pending"
+        } else {
+            "sprint_close_blocked"
+        };
+        return Err(refuse(
+            code,
+            format!("Close sprint is blocked by: {}.", blocked.join("; ")),
+        ));
     }
 
     let before = files::held(product);
     let at = now_ms();
-    let archive_days = settings::machine(state)?["autoArchiveDays"].as_u64()
+    let archive_days = settings::machine(state)?["autoArchiveDays"]
+        .as_u64()
         .filter(|days| (1..=3650).contains(days));
     for (task, draft, unverified) in eligible {
         let record = &mut product["tasks"][&task];
@@ -1373,13 +1560,18 @@ fn close_sprint(
         if !draft {
             // Count from completion without bypassing the ordinary auto-archive
             // delay. An unknown completion clock never authorizes an age purge.
-            let retention_at = record["doneAt"].as_u64().zip(archive_days)
+            let retention_at = record["doneAt"]
+                .as_u64()
+                .zip(archive_days)
                 .map(|(done, days)| done.saturating_add(days * 86_400_000));
             record["archive"]["retentionAt"] = json!(retention_at);
         }
     }
     let sprint = &mut product["sprints"][index];
-    sprint["taskIds"].as_array_mut().unwrap().extend(reverse_only);
+    sprint["taskIds"]
+        .as_array_mut()
+        .unwrap()
+        .extend(reverse_only);
     sprint["archivedAt"] = json!(at);
     sprint["queueState"] = json!("paused");
     sprint["pauseReason"] = json!("Sprint closed by you");
@@ -1408,7 +1600,10 @@ fn retire_planner(product: &mut Value, task: &str) -> Result<()> {
         .ok_or_else(|| refuse("state_unreadable", "Saved task state is unreadable."))?;
     let record = tasks.entry(task).or_insert_with(|| json!({}));
     if !record.is_object() {
-        return Err(refuse("state_unreadable", "Saved task state is unreadable."));
+        return Err(refuse(
+            "state_unreadable",
+            "Saved task state is unreadable.",
+        ));
     }
     if record["purged"] != true {
         if record["status"] != "done" {
@@ -1438,7 +1633,13 @@ pub fn sprint(state: &Path, project: &str, p: &Value, root: Option<&Path>) -> Re
             return Err(refuse("invalid_sprint", "Describe the sprint first."));
         }
         if description.chars().count() > workspace_protocol::TEXT_CHARACTERS {
-            return Err(refuse("invalid_sprint", format!("Describe the sprint in at most {} characters, or attach a file.", workspace_protocol::TEXT_CHARACTERS)));
+            return Err(refuse(
+                "invalid_sprint",
+                format!(
+                    "Describe the sprint in at most {} characters, or attach a file.",
+                    workspace_protocol::TEXT_CHARACTERS
+                ),
+            ));
         }
         let id = format!("sp_{}", settings::unique());
         let mut sprint = json!({"id":id,"projectId":project,"description":description,"title":null,"runMode":mode,
@@ -1544,35 +1745,63 @@ pub fn sprint(state: &Path, project: &str, p: &Value, root: Option<&Path>) -> Re
             ));
         }
         if !sprint["materializedVersion"].is_null()
-            && ["planning", "plan", "history", "materializedVersion", "taskIds", "planningTaskId", "planningRun"]
-                .iter()
-                .any(|key| patch.get(*key).is_some_and(|value| value != &sprint[*key]))
+            && [
+                "planning",
+                "plan",
+                "history",
+                "materializedVersion",
+                "taskIds",
+                "planningTaskId",
+                "planningRun",
+            ]
+            .iter()
+            .any(|key| patch.get(*key).is_some_and(|value| value != &sprint[*key]))
         {
-            return Err(refuse("sprint_started", "The materialized plan is read-only."));
+            return Err(refuse(
+                "sprint_started",
+                "The materialized plan is read-only.",
+            ));
         }
         if (sprint["plan"].is_object() || patch.contains_key("plan"))
-            && (patch.contains_key("materializedVersion") || patch.contains_key("taskIds")
+            && (patch.contains_key("materializedVersion")
+                || patch.contains_key("taskIds")
                 || patch.get("planning") == Some(&json!("created")))
         {
-            return Err(refuse("invalid_sprint", "Create the plan's tasks with the materialize action."));
+            return Err(refuse(
+                "invalid_sprint",
+                "Create the plan's tasks with the materialize action.",
+            ));
         }
         if let Some(plan) = patch.get("plan") {
-            let next = sprint["plan"]["version"].as_u64().unwrap_or(0).checked_add(1);
+            let next = sprint["plan"]["version"]
+                .as_u64()
+                .unwrap_or(0)
+                .checked_add(1);
             let mut history = sprint["history"].as_array().cloned().unwrap_or_default();
             history.push(plan.clone());
-            if next.is_none() || plan["version"].as_u64() != next || patch.get("history") != Some(&json!(history)) {
-                return Err(refuse("stale_plan", "The sprint plan changed. Refresh before editing it."));
+            if next.is_none()
+                || plan["version"].as_u64() != next
+                || patch.get("history") != Some(&json!(history))
+            {
+                return Err(refuse(
+                    "stale_plan",
+                    "The sprint plan changed. Refresh before editing it.",
+                ));
             }
             crate::native_driver::sprints::check_tasks(&plan["items"], true)
                 .map_err(|error| refuse(error.code, error.detail))?;
             super::sprint_materialize::validate_items(&plan["items"])?;
             for item in plan["items"].as_array().into_iter().flatten() {
-                if let Some(checkout) = item.get("checkout").filter(|checkout| !checkout.is_null()) {
+                if let Some(checkout) = item.get("checkout").filter(|checkout| !checkout.is_null())
+                {
                     sprint_checkout(checkout)?;
                 }
             }
         } else if patch.contains_key("history") {
-            return Err(refuse("invalid_sprint", "Plan history changes require a new plan version."));
+            return Err(refuse(
+                "invalid_sprint",
+                "Plan history changes require a new plan version.",
+            ));
         }
         if let Some(checkout) = patch.get("checkout") {
             let next = sprint_checkout(checkout)?;
@@ -1686,7 +1915,10 @@ pub fn sprint(state: &Path, project: &str, p: &Value, root: Option<&Path>) -> Re
                 .ok_or_else(|| {
                     refuse(
                         "invalid_sprint",
-                        format!("Send a message of at most {} characters or attach a file.", workspace_protocol::TEXT_CHARACTERS),
+                        format!(
+                            "Send a message of at most {} characters or attach a file.",
+                            workspace_protocol::TEXT_CHARACTERS
+                        ),
                     )
                 })?;
             sprint["conversation"]
@@ -1696,7 +1928,12 @@ pub fn sprint(state: &Path, project: &str, p: &Value, root: Option<&Path>) -> Re
         }
         // The request/note, retirement and restart intent commit together.
         retired = sprint["planningTaskId"].as_str().map(str::to_owned);
-        for key in ["planningAttempt", "planningFailure", "planningRetry", "planningLimitRetry"] {
+        for key in [
+            "planningAttempt",
+            "planningFailure",
+            "planningRetry",
+            "planningLimitRetry",
+        ] {
             sprint.as_object_mut().unwrap().remove(key);
         }
         sprint["planningTaskId"] = Value::Null;
@@ -1707,7 +1944,13 @@ pub fn sprint(state: &Path, project: &str, p: &Value, root: Option<&Path>) -> Re
         files::checked_references(state, &items)?;
         let text = p["text"].as_str().unwrap_or("");
         if text.chars().count() > workspace_protocol::TEXT_CHARACTERS {
-            return Err(refuse("invalid_sprint", format!("Send a planning note of at most {} characters.", workspace_protocol::TEXT_CHARACTERS)));
+            return Err(refuse(
+                "invalid_sprint",
+                format!(
+                    "Send a planning note of at most {} characters.",
+                    workspace_protocol::TEXT_CHARACTERS
+                ),
+            ));
         }
         let mut note = json!({
             "kind":p.get("kind").cloned().unwrap_or_else(||json!("note")),"text":text,

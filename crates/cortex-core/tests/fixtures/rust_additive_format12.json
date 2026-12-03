@@ -150,6 +150,12 @@
     "sql": "CREATE INDEX runtime_events_by_tool_call_ref ON runtime_events(task_id, json_extract(payload_json,'$.tool_call_ref'), type, id)"
   },
   {
+    "name": "runtime_question_descriptions",
+    "type": "index",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE INDEX runtime_question_descriptions ON runtime_events(\n task_id, json_extract(payload_json,'$.question_id'), id)\n WHERE json_type(payload_json,'$.description')='text'\n AND (type='OWNER_QUESTION_SCOPE_RECORDED' OR\n      (type='USER_QUESTION_REQUESTED' AND (json_extract(payload_json,'$.node_question')=1\n       OR json_extract(payload_json,'$.skill_proposal') IS NOT NULL)))"
+  },
+  {
     "name": "runtime_events_completed_timing",
     "type": "index",
     "tbl_name": "runtime_events",
@@ -190,5 +196,65 @@
     "type": "index",
     "tbl_name": "runtime_events",
     "sql": "CREATE INDEX runtime_events_access_granted_assignment ON runtime_events(task_id, json_extract(payload_json,'$.assignment_ref')) WHERE type='ACCESS_GRANTED'"
+  },
+  {
+    "name": "large_output_blocks",
+    "type": "table",
+    "tbl_name": "large_output_blocks",
+    "sql": "CREATE TABLE large_output_blocks (\n output_id TEXT NOT NULL REFERENCES large_outputs(id) ON DELETE CASCADE,\n block_index INTEGER NOT NULL CHECK(block_index >= -1),\n digest BLOB NOT NULL CHECK(length(digest) = CASE WHEN block_index = -1 THEN 64 ELSE 32 END),\n PRIMARY KEY(output_id, block_index)\n) WITHOUT ROWID"
+  },
+  {
+    "name": "peer_messages",
+    "type": "table",
+    "tbl_name": "peer_messages",
+    "sql": "CREATE TABLE peer_messages (\n id INTEGER PRIMARY KEY AUTOINCREMENT,\n message_id TEXT NOT NULL UNIQUE,\n request_key TEXT NOT NULL,\n source_task_id TEXT NOT NULL REFERENCES runtime_tasks(task_id) ON DELETE CASCADE,\n source_assignment_ref TEXT,\n source_attempt_id TEXT NOT NULL,\n source_channel_id TEXT NOT NULL,\n source_owner_epoch INTEGER NOT NULL,\n target_task_id TEXT NOT NULL REFERENCES runtime_tasks(task_id) ON DELETE CASCADE,\n target_assignment_ref TEXT,\n target_attempt_id TEXT,\n in_reply_to TEXT REFERENCES peer_messages(message_id),\n kind TEXT NOT NULL CHECK(kind IN ('inform','ask','reply','yield_offer','yield_update')),\n body TEXT NOT NULL,\n state TEXT NOT NULL CHECK(state IN ('pending','read','replied','expired','refused')),\n created_at TEXT NOT NULL,\n read_at TEXT,\n replied_at TEXT,\n UNIQUE(source_task_id,source_attempt_id,request_key)\n)"
+  },
+  {
+    "name": "peer_messages_inbox",
+    "type": "index",
+    "tbl_name": "peer_messages",
+    "sql": "CREATE INDEX peer_messages_inbox ON peer_messages(target_task_id,id)"
+  },
+  {
+    "name": "peer_messages_target",
+    "type": "index",
+    "tbl_name": "peer_messages",
+    "sql": "CREATE INDEX peer_messages_target ON peer_messages(target_task_id,state,id)"
+  },
+  {
+    "name": "peer_messages_thread",
+    "type": "index",
+    "tbl_name": "peer_messages",
+    "sql": "CREATE INDEX peer_messages_thread ON peer_messages(in_reply_to,id)"
+  },
+  {
+    "name": "peer_yields",
+    "type": "table",
+    "tbl_name": "peer_yields",
+    "sql": "CREATE TABLE peer_yields (\n offer_id INTEGER PRIMARY KEY,\n holder_task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,\n waiter_task TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,\n status TEXT NOT NULL CHECK(status IN ('offered','accepted','ready','running')),\n payload_json TEXT NOT NULL\n)"
+  },
+  {
+    "name": "peer_yields_active_holder",
+    "type": "index",
+    "tbl_name": "peer_yields",
+    "sql": "CREATE UNIQUE INDEX peer_yields_active_holder ON peer_yields(holder_task) WHERE status!='offered'"
+  },
+  {
+    "name": "peer_yields_holder",
+    "type": "index",
+    "tbl_name": "peer_yields",
+    "sql": "CREATE INDEX peer_yields_holder ON peer_yields(holder_task,offer_id)"
+  },
+  {
+    "name": "peer_task_waits",
+    "type": "table",
+    "tbl_name": "peer_task_waits",
+    "sql": "CREATE TABLE peer_task_waits (\n waiter_task TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,\n target_task TEXT NOT NULL,\n wait_id INTEGER NOT NULL UNIQUE,\n until_state TEXT NOT NULL CHECK(until_state IN ('completed','terminal'))\n)"
+  },
+  {
+    "name": "peer_task_waits_target",
+    "type": "index",
+    "tbl_name": "peer_task_waits",
+    "sql": "CREATE INDEX peer_task_waits_target ON peer_task_waits(target_task)"
   }
 ]

@@ -28,6 +28,16 @@ refuses() {
 archive=(--archive "$fixture/no-archive.deb")
 refuses 'Drive requires private authenticated Xvfb; --real-display is not allowed.' \
     drive --real-display "${archive[@]}" -- "$driver"
+refuses 'Expected --restart-service-once once in drive mode.' \
+    smoke --restart-service-once "${archive[@]}"
+refuses 'Expected --restart-service-once once in drive mode.' \
+    drive --restart-service-once --restart-service-once "${archive[@]}" -- "$driver"
+refuses 'Expected --verify-service-restart once in smoke mode.' \
+    drive --verify-service-restart "${archive[@]}" -- "$driver"
+refuses 'Expected --verify-service-restart once in smoke mode.' \
+    smoke --verify-service-restart --verify-service-restart "${archive[@]}"
+refuses 'Missing required private display tool: xauth.' \
+    drive --restart-service-once "${archive[@]}" -- "$driver"
 refuses 'Missing required private display tool: xauth.' \
     drive "${archive[@]}" -- "$driver"
 refuses 'Missing required private display tool: xauth.' \
@@ -35,4 +45,4 @@ refuses 'Missing required private display tool: xauth.' \
 rm -- "$fixture/bin/Xvfb"
 refuses 'Missing required private display tool: Xvfb.' \
     drive "${archive[@]}" -- "$driver"
-printf 'Private display refusal checks passed (4 scenarios).\n'
+printf 'Private display and restart option refusal checks passed (9 scenarios).\n'

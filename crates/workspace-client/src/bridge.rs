@@ -227,8 +227,10 @@ impl Bridge {
         let reply = read_frame(stream)
             .await
             .map_err(|_| "service_disconnected")?;
-        if method == "service.subscribe.code" && reply["jsonrpc"] == "2.0"
-            && reply["id"] == id && reply["error"]["message"] == "unsupported_method"
+        if method == "service.subscribe.code"
+            && reply["jsonrpc"] == "2.0"
+            && reply["id"] == id
+            && reply["error"]["message"] == "unsupported_method"
         {
             return Err("unsupported_method".into());
         }
@@ -288,7 +290,12 @@ impl Bridge {
                 && error["data"]["kind"] == "worktree_start"
                 && matches!(
                     error["data"]["reason"].as_str(),
-                    Some("worktree_git_required" | "worktree_head_unborn" | "worktree_git_unavailable")
+                    Some(
+                        "project_branch_changed"
+                            | "worktree_git_required"
+                            | "worktree_head_unborn"
+                            | "worktree_git_unavailable"
+                    )
                 )
             {
                 if let Some(message) = error["message"].as_str().filter(|message| {
@@ -336,7 +343,10 @@ impl Bridge {
         {
             let _permit = if ordinary {
                 Some(self.ordinary.acquire().await.map_err(|_| {
-                    format!("{REFUSED}{}", refusal("service_stopping").unwrap_or_default())
+                    format!(
+                        "{REFUSED}{}",
+                        refusal("service_stopping").unwrap_or_default()
+                    )
                 })?)
             } else {
                 None
@@ -380,9 +390,27 @@ impl Bridge {
         match call.operation.as_str() {
             "sidebar.read" | "sidebar.markSeen" => {
                 let value = self.rpc(&call.operation, call.message).await?;
-                let snapshot: workspace_protocol::sidebar::Snapshot = serde_json::from_value(value.clone())
-                    .map_err(|_| "service_invalid_response")?;
-                if !snapshot.valid() { return Err("service_invalid_response".into()); }
+                let snapshot: workspace_protocol::sidebar::Snapshot =
+                    serde_json::from_value(value.clone())
+                        .map_err(|_| "service_invalid_response")?;
+                if !snapshot.valid() {
+                    return Err("service_invalid_response".into());
+                }
+                Ok(value)
+            }
+            "native.board.snapshot" => {
+                let project = call.message["projectId"]
+                    .as_str()
+                    .ok_or("service_invalid_request")?
+                    .to_owned();
+                let value = self.rpc(&call.operation, call.message).await?;
+                let reply: workspace_protocol::read::BoardSnapshotReply =
+                    serde_json::from_value(value.clone())
+                        .map_err(|_| "service_invalid_response")?;
+                reply.validate().map_err(|_| "service_invalid_response")?;
+                if reply.projection.project_id != project {
+                    return Err("service_invalid_response".into());
+                }
                 Ok(value)
             }
             "native.query" | "native.board" => {
@@ -408,7 +436,11 @@ impl Bridge {
             | "projects.status"
             | "projects.activate"
             | "releaseQualification.log"
-            | "projectRelease.propose" | "projectRelease.show" | "projectRelease.approve" | "projectRelease.run" | "projectRelease.status"
+            | "projectRelease.propose"
+            | "projectRelease.show"
+            | "projectRelease.approve"
+            | "projectRelease.run"
+            | "projectRelease.status"
             | "executions.cancel"
             | "executions.control"
             | "executions.prompt"
@@ -532,13 +564,18 @@ impl Bridge {
         let mut stream = self.connection().await?;
         let ack = timeout(Duration::from_secs(5), async {
             if !self.phone {
-                match self.send(&mut stream, "service.subscribe.code", json!({})).await {
+                match self
+                    .send(&mut stream, "service.subscribe.code", json!({}))
+                    .await
+                {
                     Err(error) if error == "unsupported_method" => {}
                     result => return result,
                 }
             }
             self.send(&mut stream, "service.subscribe", json!({})).await
-        }).await.map_err(|_| "service_timeout")??;
+        })
+        .await
+        .map_err(|_| "service_timeout")??;
         if ack["subscribed"] != true {
             return Err("service_invalid_response".into());
         }
@@ -553,7 +590,11 @@ impl Bridge {
             match incoming(&message) {
                 // Notification clicks belong to the desktop that raised them, never a phone.
                 Ok(Incoming::Forward(event))
-                    if self.phone && matches!(event["type"].as_str(), Some("notification_open" | "code_lsp" | "code_lsp_resync")) => {}
+                    if self.phone
+                        && matches!(
+                            event["type"].as_str(),
+                            Some("notification_open" | "code_lsp" | "code_lsp_resync")
+                        ) => {}
                 Ok(Incoming::Forward(event)) => notify(event),
                 Ok(Incoming::Resync) => self.resync(notify).await?,
                 // One delta this window cannot apply says nothing about the connection. The
@@ -742,10 +783,14 @@ pub fn incoming(message: &Value) -> Result<Incoming, Refused> {
                 .map_err(|_| refused("invalid_code_event"))?;
             Ok(Incoming::Forward(event.clone()))
         }
-        Some("code_lsp_resync") if *event == json!({"type":"code_lsp_resync"}) => Ok(Incoming::Forward(event.clone())),
+        Some("code_lsp_resync") if *event == json!({"type":"code_lsp_resync"}) => {
+            Ok(Incoming::Forward(event.clone()))
+        }
         Some("sidebar_seen") => {
             let project = project_named(event).ok_or(refused("invalid_project"))?;
-            Ok(Incoming::Forward(json!({"type":"sidebar_seen","projectId":project})))
+            Ok(Incoming::Forward(
+                json!({"type":"sidebar_seen","projectId":project}),
+            ))
         }
         Some("resync_required") => Ok(Incoming::Resync),
         // A click on one of the service's desktop notifications: a bounded nonce and the
@@ -975,28 +1020,50 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_slow_read_waits_for_its_answer_and_only_a_disconnect_fails_it() {
         use serde_json::json;
-        let slow = Bridge::new(std::sync::Arc::new(Slow(Some(std::time::Duration::from_secs(600)))));
+        let slow = Bridge::new(std::sync::Arc::new(Slow(Some(
+            std::time::Duration::from_secs(600),
+        ))));
         let read = slow
-            .rpc("machine.call", json!({"op":"product.facts","projectId":"p","params":{}}))
+            .rpc(
+                "machine.call",
+                json!({"op":"product.facts","projectId":"p","params":{}}),
+            )
             .await;
         assert_eq!(read.unwrap()["ok"], true);
-        let history = slow.rpc("workspace", json!({"operation":"history.page","projectId":"p"})).await;
+        let history = slow
+            .rpc(
+                "workspace",
+                json!({"operation":"history.page","projectId":"p"}),
+            )
+            .await;
         assert!(history.is_ok(), "{history:?}");
         let action = slow
-            .rpc("machine.call", json!({"op":"product.task","projectId":"p","params":{"action":"close"}}))
+            .rpc(
+                "machine.call",
+                json!({"op":"product.task","projectId":"p","params":{"action":"close"}}),
+            )
             .await;
         assert_eq!(action.unwrap_err(), "service_timeout");
         let accept = slow
-            .rpc("machine.call", json!({"op":"product.task","projectId":"p","params":{"action":"accept"}}))
+            .rpc(
+                "machine.call",
+                json!({"op":"product.task","projectId":"p","params":{"action":"accept"}}),
+            )
             .await;
         assert_eq!(accept.unwrap()["ok"], true);
         let lost = Bridge::new(std::sync::Arc::new(Slow(None)));
         let read = lost
-            .rpc("machine.call", json!({"op":"product.facts","projectId":"p","params":{}}))
+            .rpc(
+                "machine.call",
+                json!({"op":"product.facts","projectId":"p","params":{}}),
+            )
             .await;
         assert_eq!(read.unwrap_err(), "service_disconnected");
         let accept = lost
-            .rpc("machine.call", json!({"op":"product.task","projectId":"p","params":{"action":"accept"}}))
+            .rpc(
+                "machine.call",
+                json!({"op":"product.task","projectId":"p","params":{"action":"accept"}}),
+            )
             .await;
         assert_eq!(accept.unwrap_err(), "service_disconnected");
     }
@@ -1009,9 +1076,12 @@ mod tests {
         let probe = || json!({"op":workspace_protocol::mcp_marketplace::PROBE,"params":{}});
         assert_eq!(slow.rpc("machine.call", probe()).await.unwrap()["ok"], true);
         assert_eq!(
-            slow.rpc("machine.call", json!({"op":"config.mcp.discover","params":{}}))
-                .await
-                .unwrap_err(),
+            slow.rpc(
+                "machine.call",
+                json!({"op":"config.mcp.discover","params":{}})
+            )
+            .await
+            .unwrap_err(),
             "service_timeout"
         );
         let too_slow = Bridge::new(Arc::new(Slow(Some(Duration::from_secs(130)))));
@@ -1554,7 +1624,8 @@ mod tests {
             serde_json::json!({"type":"project_state","projectId":"p"})
         );
         for active in [true, false] {
-            let update = serde_json::json!({"type":"project_state","projectId":"p","movingHistory":active});
+            let update =
+                serde_json::json!({"type":"project_state","projectId":"p","movingHistory":active});
             assert_eq!(forwarded(update.clone()), update);
         }
         // One it cannot name still rereads the window, and keeps the subscription.

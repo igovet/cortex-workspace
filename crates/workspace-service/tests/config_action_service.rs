@@ -379,9 +379,11 @@ async fn apply_action_oracles(f: &Fixture) {
             && case["initial"].get("defaults.json").is_none();
         let creates_defaults = case["initial"].get("defaults.json").is_none();
         let creates_profile = case["initial"].get("routing-profiles.json").is_none();
-        let custom_defaults = creates_profile && case["initial"]["defaults.json"].as_str()
-            .and_then(|text| serde_json::from_str::<Value>(text).ok())
-            .is_some_and(|defaults| defaults["defaults"]["language"] == "ru")
+        let custom_defaults = creates_profile
+            && case["initial"]["defaults.json"]
+                .as_str()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .is_some_and(|defaults| defaults["defaults"]["language"] == "ru")
             && files.get("routing-profiles.json").is_some();
         if creates_defaults {
             current_created_preset(&mut files);
@@ -420,7 +422,10 @@ async fn apply_action_oracles(f: &Fixture) {
             ) {
                 let mut expected_json = expected_json;
                 if creates_defaults && creates_profile {
-                    if let Some(defaults) = expected_json.pointer_mut("/profiles/default/settings/user_defaults/defaults").and_then(Value::as_object_mut) {
+                    if let Some(defaults) = expected_json
+                        .pointer_mut("/profiles/default/settings/user_defaults/defaults")
+                        .and_then(Value::as_object_mut)
+                    {
                         defaults.remove("language");
                     }
                 }

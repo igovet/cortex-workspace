@@ -2,7 +2,7 @@ import { render } from "solid-js/web";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { capabilityOf, emptyWorkspace, MACHINE_COMMANDS, mapProjectSlice, type PortCapabilities, type QueryResults, type WorkspaceState } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
-import { buildIndex } from "../src/selectors";
+import { buildIndex, ownerHold } from "../src/selectors";
 import { closeBlocked, sessionModel, unconfirmedState } from "../src/session-model";
 import { flush, projection, scriptedPort, wireTask, withTask } from "./support";
 
@@ -35,6 +35,19 @@ function world(shape: Shape, runMode?: "automatic"): WorkspaceState {
   return out;
 }
 const model = (s: WorkspaceState) => sessionModel(buildIndex(s, 0), "t")!;
+it("keeps a paused queue decision visible for a completed task", () => {
+  const state = world("waiting", "automatic");
+  state.tasks[0].status = "done";
+  state.sprints[0].automaticQueue = { kind: "settlement_blocked", taskId: "t", code: "automatic_acceptance_blocked", reason: "A check needs a decision", needsOwner: true, nextActor: "owner", asks: ["Review the check"], ownerActions: ["allow_finish"] };
+  expect(ownerHold(model(state).view)?.asks).toEqual(["Review the check"]);
+  expect(ownerHold(model(state).view)?.actions).toEqual(["allow_finish"]);
+  state.sprints[0].automaticQueue = undefined;
+  expect(ownerHold(model(state).view)).toBeNull();
+  state.sprints[0].automaticQueue = { kind: "settlement_blocked", taskId: "t", code: "automatic_acceptance_blocked", reason: "A check needs a decision", needsOwner: true, nextActor: "owner", asks: ["Review the check"], ownerActions: ["allow_finish"] };
+  expect(ownerHold(model(state).view)?.actions).toEqual(["allow_finish"]);
+  state.sprints[0].queueState = "complete";
+  expect(ownerHold(model(state).view)).toBeNull();
+});
 async function mount(state: WorkspaceState, capabilities: PortCapabilities = { everything: true, operations: [] }, path = "/m/local/t/t") {
   const p = scriptedPort({ capabilities });
   p.port.query = async operation => {
@@ -152,9 +165,11 @@ it("a freshly loaded owner close shows the retained warning, not an open decisio
   expect(state.tasks[0]).toMatchObject({ process: "unknown", notVerifiedByCortex: true });
   await mount(state);
   expect(card()).toBeNull();
-  expect(document.body.textContent).toContain("Closed by you · Not verified");
   expect(document.body.textContent).toContain("Its records still disagree");
   expect(button(document, "Open Diagnostics")).toBeTruthy();
+  document.querySelector<HTMLButtonElement>('.titlebar [aria-label="Work panel"]')!.click();
+  await settle();
+  expect(document.querySelector(".work-dock-overview")?.textContent).toContain("Closed by you · Not verified");
 });
 
 it("a needs-you task with no open question offers Continue and Close as is, and Continue sends retry", async () => {

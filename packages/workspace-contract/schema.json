@@ -1,10 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://cortex.local/workspace/wire-1.19.schema.json",
+  "$id": "https://cortex.local/workspace/wire-1.25.schema.json",
   "title": "Cortex Workspace wire subset",
   "x-wire-version": {
     "major": 1,
-    "minor": 19
+    "minor": 25
   },
   "x-mapping-version": "1",
   "x-limits": {
@@ -1241,6 +1241,11 @@
                 "main",
                 "worktree"
               ]
+            },
+            "existingBranch": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
             }
           },
           "required": [
@@ -1854,6 +1859,12 @@
             },
             "releaseTarget": {
               "$ref": "#/$defs/Text"
+            },
+            "paths": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Text"
+              }
             }
           },
           "required": [
@@ -2269,6 +2280,60 @@
         },
         "activity": {
           "$ref": "#/$defs/Activity"
+        },
+        "replyTurn": {
+          "$ref": "#/$defs/Identity",
+          "x-description": "Workspace coordinator prompt identity for an assistant fragment or its closed system boundary. Older rows omit it."
+        },
+        "questionContextSequence": {
+          "$ref": "#/$defs/Decimal",
+          "x-description": "Exact opening position of the question whose coordinator turn contains this message, when established by recorded evidence."
+        },
+        "replyClosed": {
+          "type": "boolean",
+          "x-description": "The matching turn boundary was already retained when this assistant fragment was read."
+        },
+        "workerDispatch": {
+          "type": "object",
+          "properties": {
+            "workerId": {
+              "$ref": "#/$defs/Identity"
+            },
+            "attemptId": {
+              "$ref": "#/$defs/Identity"
+            },
+            "route": {
+              "type": "object",
+              "properties": {
+                "engine": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": "string"
+                },
+                "effort": {
+                  "type": "string"
+                },
+                "modelLabel": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "engine",
+                "model",
+                "effort"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "workerId",
+            "attemptId"
+          ],
+          "additionalProperties": false
+        },
+        "verificationStart": {
+          "$ref": "#/$defs/Identity"
         },
         "historyId": {
           "$ref": "#/$defs/Identity"

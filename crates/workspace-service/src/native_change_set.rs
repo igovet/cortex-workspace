@@ -161,7 +161,7 @@ fn fingerprints(root: &Path, listing: Listing) -> Snapshot {
 }
 
 /// A path's metadata identity, `absent`, or `unobservable`.
-fn metadata(root: &Path, path: &str) -> String {
+pub(super) fn metadata(root: &Path, path: &str) -> String {
     match root.join(path).symlink_metadata() {
         Ok(m) => format!(
             "meta:{:o}:{}:{}.{}:{}.{}:{}:{}",
@@ -208,7 +208,9 @@ impl Touched {
     fn covers(&self, path: &str) -> bool {
         self.git
             || self.files.contains(path)
-            || self.dirs.contains(path.rsplit_once('/').map_or("", |(dir, _)| dir))
+            || self
+                .dirs
+                .contains(path.rsplit_once('/').map_or("", |(dir, _)| dir))
     }
 }
 
@@ -221,7 +223,10 @@ const CLOCK_MARGIN: std::time::Duration = std::time::Duration::from_millis(50);
 /// Every deliverable path, every directory outside wholly ignored trees and Git's
 /// index, HEAD and current ref, checked for a ctime at or after `since`.
 pub(crate) async fn touched_since(root: PathBuf, since: std::time::SystemTime) -> Touched {
-    let unprovable = |reason| Touched { structure: Some(reason), ..Default::default() };
+    let unprovable = |reason| Touched {
+        structure: Some(reason),
+        ..Default::default()
+    };
     let since = since.checked_sub(CLOCK_MARGIN).unwrap_or(since);
     let Ok(since) = since.duration_since(std::time::UNIX_EPOCH) else {
         return unprovable("clock_unavailable");
@@ -246,9 +251,21 @@ pub(crate) async fn touched_since(root: PathBuf, since: std::time::SystemTime) -
     let (paths, pruned, controls) = if crate::native_effects::no_repository(&root).await {
         (None, BTreeSet::new(), Vec::new())
     } else {
-        let listed = git(&["ls-files", "--cached", "--others", "--exclude-standard", "-z"]).await;
+        let listed = git(&[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
+        .await;
         let ignored = git(&[
-            "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z",
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
         ])
         .await;
         let (Ok(listed), Ok(ignored)) = (listed, ignored) else {
@@ -260,14 +277,24 @@ pub(crate) async fn touched_since(root: PathBuf, since: std::time::SystemTime) -
             .filter(|p| !p.is_empty())
             .map(<[u8]>::to_vec)
             .collect();
-        let mut wanted = vec!["rev-parse", "--git-path", "index", "--git-path", "HEAD",
-            "--git-path", "packed-refs", "--git-path", "info/exclude"];
-        let reference = crate::native_effects::git_with_limit(&root, &["symbolic-ref", "-q", "HEAD"], 1 << 16)
-            .await
-            .ok()
-            .and_then(|r| String::from_utf8(r).ok())
-            .map(|r| r.trim_end_matches('\n').to_owned())
-            .filter(|r| r.starts_with("refs/") && !r.contains(".."));
+        let mut wanted = vec![
+            "rev-parse",
+            "--git-path",
+            "index",
+            "--git-path",
+            "HEAD",
+            "--git-path",
+            "packed-refs",
+            "--git-path",
+            "info/exclude",
+        ];
+        let reference =
+            crate::native_effects::git_with_limit(&root, &["symbolic-ref", "-q", "HEAD"], 1 << 16)
+                .await
+                .ok()
+                .and_then(|r| String::from_utf8(r).ok())
+                .map(|r| r.trim_end_matches('\n').to_owned())
+                .filter(|r| r.starts_with("refs/") && !r.contains(".."));
         if let Some(r) = &reference {
             wanted.extend(["--git-path", r]);
         }
@@ -279,7 +306,11 @@ pub(crate) async fn touched_since(root: PathBuf, since: std::time::SystemTime) -
             .map(|l| root.join(l))
             .collect();
         if reference.is_some() {
-            if let Some(parent) = controls.last().and_then(|p| p.parent()).map(Path::to_path_buf) {
+            if let Some(parent) = controls
+                .last()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf)
+            {
                 controls.push(parent);
             }
         }
@@ -335,7 +366,9 @@ fn sweep(
     while let Some((dir, rel)) = pending.pop() {
         match dir.symlink_metadata() {
             Ok(m) if newer(&m) => {
-                touched.dirs.insert(String::from_utf8_lossy(&rel).into_owned());
+                touched
+                    .dirs
+                    .insert(String::from_utf8_lossy(&rel).into_owned());
             }
             Ok(_) => {}
             // Removed since it was listed: its parent's ctime moved too.
@@ -388,7 +421,9 @@ fn sweep(
                 // A plain folder: every file is deliverable.
                 match entry.metadata() {
                     Ok(m) if newer(&m) => {
-                        touched.files.insert(String::from_utf8_lossy(&path).into_owned());
+                        touched
+                            .files
+                            .insert(String::from_utf8_lossy(&path).into_owned());
                     }
                     Ok(_) => {}
                     Err(_) => touched.structure = Some("sweep_failed"),
@@ -457,7 +492,12 @@ impl Before {
             let swept = std::time::Instant::now();
             // Nothing observed (a scoped or trivial read-only command): nothing to vouch for.
             if digest.is_none() && listing.is_none() {
-                return Observed { digest, listing, touched: None, meta: json!({"before_observation":"none"}) };
+                return Observed {
+                    digest,
+                    listing,
+                    touched: None,
+                    meta: json!({"before_observation":"none"}),
+                };
             }
             let Some(touched) = launch.touched(root).await else {
                 return Observed {
@@ -468,7 +508,11 @@ impl Before {
                 };
             };
             let sweep_ms = swept.elapsed().as_millis() as u64;
-            let state = if touched.quiet() { "overlapped" } else { "overlapped_changed" };
+            let state = if touched.quiet() {
+                "overlapped"
+            } else {
+                "overlapped_changed"
+            };
             let mut meta = json!({"before_observation":state,"before_observation_ms":observe_ms,
                 "before_sweep_ms":sweep_ms});
             if let Some(reason) = touched.structure {
@@ -560,6 +604,47 @@ pub(crate) fn identify(root: &Path, paths: BTreeSet<String>) -> BTreeMap<String,
         })
         .collect()
 }
+fn comparison_witness(root: &Path, relative: &str) -> Option<String> {
+    let path = root.join(relative);
+    if path.canonicalize().ok()? != path {
+        return None;
+    }
+    let mut identities = Vec::new();
+    for (index, ancestor) in path.ancestors().enumerate() {
+        let metadata = ancestor.symlink_metadata().ok()?;
+        if (index == 0 && !metadata.is_file()) || (index != 0 && !metadata.is_dir()) {
+            return None;
+        }
+        identities.push((
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ));
+        if ancestor == root {
+            return Some(format!("{identities:?}"));
+        }
+    }
+    None
+}
+
+fn identify_task_inputs(
+    root: &Path,
+    reviewed: BTreeSet<String>,
+    comparison: BTreeSet<String>,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    // Ancestor change times catch a path replaced and restored during the check.
+    let mut witnesses: BTreeMap<_, _> = comparison
+        .into_iter()
+        .filter_map(|path| comparison_witness(root, &path).map(|witness| (path, witness)))
+        .collect();
+    let mut paths = reviewed;
+    paths.extend(witnesses.keys().cloned());
+    let states = identify(root, paths);
+    witnesses.retain(|path, witness| comparison_witness(root, path).as_ref() == Some(witness));
+    (states, witnesses)
+}
+
 /// Identify, in `snapshot`, the files the task's review binds
 /// (`completion::bound_files_tx`), from inside a store transaction.
 pub(crate) fn bind_task_files_tx(
@@ -569,7 +654,10 @@ pub(crate) fn bind_task_files_tx(
     snapshot: &mut EvidenceSnapshot,
 ) -> CoreResult<()> {
     let paths = completion::bound_files_tx(db, task)?;
-    snapshot.task_files.extend(identify(root, paths));
+    let scoped = completion::verification_input_paths(db, task)?;
+    let (states, witnesses) = identify_task_inputs(root, paths, scoped);
+    snapshot.task_files.extend(states);
+    snapshot.verification_files = witnesses;
     Ok(())
 }
 /// `bind_task_files_tx` outside a transaction.
@@ -580,18 +668,25 @@ pub(crate) async fn bind_task_files(
     snapshot: &mut EvidenceSnapshot,
 ) -> CoreResult<()> {
     let t = task.to_owned();
-    let paths = executor
-        .read(move |db| completion::bound_files_tx(db, &t))?
+    let (paths, scoped) = executor
+        .read(move |db| {
+            Ok((
+                completion::bound_files_tx(db, &t)?,
+                completion::verification_input_paths(db, &t)?,
+            ))
+        })?
         .await
         .map_err(|_| CoreError::Refused("native_host_closed"))??;
-    if paths.is_empty() {
+    if paths.is_empty() && scoped.is_empty() {
         return Ok(());
     }
     let root = root.to_owned();
-    let states = tokio::task::spawn_blocking(move || identify(&root, paths))
-        .await
-        .map_err(|_| CoreError::Refused("native_effect_unavailable"))?;
+    let (states, witnesses) =
+        tokio::task::spawn_blocking(move || identify_task_inputs(&root, paths, scoped))
+            .await
+            .map_err(|_| CoreError::Refused("native_effect_unavailable"))?;
     snapshot.task_files.extend(states);
+    snapshot.verification_files = witnesses;
     Ok(())
 }
 
@@ -656,7 +751,10 @@ mod tests {
         assert_eq!(created.structure, None);
         std::fs::remove_file(root.join("README.md")).unwrap();
         let removed = touched_since(root.clone(), released).await;
-        assert_eq!(removed.dirs, BTreeSet::from(["".to_owned(), "src".to_owned()]));
+        assert_eq!(
+            removed.dirs,
+            BTreeSet::from(["".to_owned(), "src".to_owned()])
+        );
         let staged = repository("staged");
         let released = std::time::SystemTime::now();
         std::fs::write(staged.join("README.md"), "staged").unwrap();
@@ -694,7 +792,11 @@ mod tests {
         assert_eq!(observed.digest.as_deref(), Some(pristine.as_str()));
         assert_eq!(observed.meta["before_observation"], "before_release");
         let after = snapshot(root.clone()).await;
-        let r = record_with(observed.listing.as_ref().unwrap(), &after, observed.touched.as_ref());
+        let r = record_with(
+            observed.listing.as_ref().unwrap(),
+            &after,
+            observed.touched.as_ref(),
+        );
         assert_eq!(paths(&r), ["src/lib.rs"]);
         git(&root, &["checkout", "-q", "--", "src/lib.rs"]);
         std::thread::sleep(std::time::Duration::from_millis(120));
@@ -713,7 +815,11 @@ mod tests {
             BTreeSet::from(["README.md".to_owned()])
         );
         let after = snapshot(root.clone()).await;
-        let r = record_with(observed.listing.as_ref().unwrap(), &after, observed.touched.as_ref());
+        let r = record_with(
+            observed.listing.as_ref().unwrap(),
+            &after,
+            observed.touched.as_ref(),
+        );
         assert_eq!(r["changed_paths_complete"], true, "{r}");
         assert_eq!(paths(&r), ["README.md"]);
         // Released before the observation, nothing touched: the overlapped digest holds.
@@ -737,7 +843,11 @@ mod tests {
         let observed = before.finish().await;
         assert_eq!(observed.digest, None);
         let after = snapshot(root.clone()).await;
-        let r = record_with(observed.listing.as_ref().unwrap(), &after, observed.touched.as_ref());
+        let r = record_with(
+            observed.listing.as_ref().unwrap(),
+            &after,
+            observed.touched.as_ref(),
+        );
         assert_eq!(r["changed_paths_complete"], true, "{r}");
         assert_eq!(paths(&r), ["README.md", "created.txt", "src/lib.rs"]);
         // Git's own state moving during the overlap attributes every listed path.
@@ -749,7 +859,11 @@ mod tests {
         let observed = before.finish().await;
         assert!(observed.touched.as_ref().unwrap().git);
         let after = snapshot(root.clone()).await;
-        let r = record_with(observed.listing.as_ref().unwrap(), &after, observed.touched.as_ref());
+        let r = record_with(
+            observed.listing.as_ref().unwrap(),
+            &after,
+            observed.touched.as_ref(),
+        );
         assert_eq!(paths(&r), ["README.md", "created.txt", "src/lib.rs"]);
         std::fs::remove_dir_all(&root).unwrap();
     }

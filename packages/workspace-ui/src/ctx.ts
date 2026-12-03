@@ -83,6 +83,7 @@ export type Ws = {
   openResultTarget?: (target: import("./result-links").ResultTarget) => Promise<void>;
   /** The shell around the interface. A phone has no tab strip, terminal, editor or shortcut hints. */
   shell: Shell;
+  compactControls?: Accessor<boolean>;
   /** A keyboard hint, or nothing where there is no keyboard to speak of. */
   keys: (hint: string) => string | undefined;
   notify?: import("./notification-target").Notify;

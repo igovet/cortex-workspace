@@ -77,38 +77,63 @@ fn linked_worktree_task_roots_remain_bound_without_admitting_an_unrelated_path()
     git(&p.0, &["worktree", "add", "-q", linked.to_str().unwrap()]);
     let main = ProjectKey::new(&p.0, StoreChannel::Dev).unwrap();
     let store = Store::open(main.clone(), OpenMode::Initialize).unwrap();
-    store.write(|db| {
-        db.execute("INSERT INTO tasks VALUES ('old',?,'now')", [main.root().to_str()])?;
-        Ok(())
-    }).unwrap();
+    store
+        .write(|db| {
+            db.execute(
+                "INSERT INTO tasks VALUES ('old',?,'now')",
+                [main.root().to_str()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     drop(store);
 
     let key = ProjectKey::new(&linked, StoreChannel::Dev).unwrap();
     let store = Store::open(key, OpenMode::Initialize).unwrap();
-    store.write(|db| {
-        store.bind_task_checkout(db)?;
-        db.execute("INSERT INTO tasks VALUES ('linked',?,'now')", [linked.to_str()])?;
-        Ok(())
-    }).unwrap();
+    store
+        .write(|db| {
+            store.bind_task_checkout(db)?;
+            db.execute(
+                "INSERT INTO tasks VALUES ('linked',?,'now')",
+                [linked.to_str()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     drop(store);
     // The retained linked task does not require its checkout to be available
     // just to open the main checkout's store.
     fs::rename(&linked, p.0.join("offline")).unwrap();
     let store = Store::open(main.clone(), OpenMode::RuntimeValidate).unwrap();
-    store.read(|db| {
-        for (task, path) in [("old", main.root()), ("linked", linked.as_path())] {
-            let root: String = db.query_row("SELECT project_root FROM tasks WHERE id=?", [task], |r| r.get(0))?;
-            assert_eq!(Path::new(&root), path);
-        }
-        Ok(())
-    }).unwrap();
-    store.write(|db| {
-        db.execute("INSERT INTO tasks VALUES ('foreign','/unrelated','now')", [])?;
-        Ok(())
-    }).unwrap();
+    store
+        .read(|db| {
+            for (task, path) in [("old", main.root()), ("linked", linked.as_path())] {
+                let root: String =
+                    db.query_row("SELECT project_root FROM tasks WHERE id=?", [task], |r| {
+                        r.get(0)
+                    })?;
+                assert_eq!(Path::new(&root), path);
+            }
+            Ok(())
+        })
+        .unwrap();
+    store
+        .write(|db| {
+            db.execute(
+                "INSERT INTO tasks VALUES ('foreign','/unrelated','now')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     drop(store);
-    assert_eq!(Store::open(main, OpenMode::LiveReadOnly).err().unwrap().code(),
-        "project_storage_mismatch");
+    assert_eq!(
+        Store::open(main, OpenMode::LiveReadOnly)
+            .err()
+            .unwrap()
+            .code(),
+        "project_storage_mismatch"
+    );
 }
 
 #[test]
@@ -184,13 +209,11 @@ fn the_dev_store_never_reads_imports_or_migrates_release_or_legacy_storage() {
     assert_eq!(fs::read_dir(&legacy).unwrap().count(), 1);
     assert!(p.0.join(".cortex-dev/cortex.sqlite3").is_file());
     // The release channel refuses the canary rather than reading or replacing it.
-    assert!(
-        Store::open(
-            ProjectKey::new(&p.0, StoreChannel::Release).unwrap(),
-            OpenMode::LiveReadOnly
-        )
-        .is_err()
-    );
+    assert!(Store::open(
+        ProjectKey::new(&p.0, StoreChannel::Release).unwrap(),
+        OpenMode::LiveReadOnly
+    )
+    .is_err());
     assert_eq!(
         fs::read(release.join("cortex.sqlite3")).unwrap(),
         b"canary: must not be opened"
@@ -254,7 +277,7 @@ fn each_channel_store_stays_out_of_git_status_without_touching_project_ignore_fi
 
 #[test]
 fn injected_channel_roots_keep_home_databases_and_project_anchors_separate() {
-    use cortex_core::store::{StoreRoot, locks, schema};
+    use cortex_core::store::{locks, schema, StoreRoot};
     use std::os::unix::fs::PermissionsExt;
 
     let p = Project::new();
@@ -317,8 +340,55 @@ fn injected_channel_roots_keep_home_databases_and_project_anchors_separate() {
 }
 
 #[test]
+fn relocated_store_survives_removing_git_from_the_same_project() {
+    use cortex_core::store::StoreRoot;
+
+    let project = Project::new();
+    let state = Project::new();
+    git(&project.0, &["init", "-q", "-b", "main"]);
+    git(&project.0, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    fs::write(project.0.join("release.txt"), b"owner file\n").unwrap();
+
+    let root = StoreRoot::new(&state.0, StoreChannel::Release).unwrap();
+    let key = root.project_key(&project.0).unwrap();
+    let store = Store::open(key.clone(), OpenMode::Initialize).unwrap();
+    store
+        .write(|db| {
+            db.execute(
+                "INSERT INTO tasks VALUES ('started',?,'now')",
+                [project.0.to_str()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    assert!(key.anchor_directory().join("cortex.sqlite3").is_file());
+
+    // Keep the project directory and its Cortex store, but remove Git after
+    // the task started.  The saved Git identity must not make the store look
+    // like a database copied from another project.
+    fs::remove_dir_all(project.0.join(".git")).unwrap();
+    let reopened = Store::open(key, OpenMode::RuntimeValidate).unwrap();
+    reopened
+        .read(|db| {
+            let path: String = db.query_row(
+                "SELECT project_root FROM tasks WHERE id='started'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(Path::new(&path), project.0.as_path());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        fs::read(project.0.join("release.txt")).unwrap(),
+        b"owner file\n"
+    );
+}
+
+#[test]
 fn creating_a_home_store_preserves_pre_database_channel_routing() {
-    use cortex_core::store::{StoreRoot, locks};
+    use cortex_core::store::{locks, StoreRoot};
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
 
     let project = Project::new();
@@ -367,9 +437,11 @@ fn reports_progress_only_for_an_actual_fenced_relocation() {
     let observations = Arc::new(Mutex::new(Vec::new()));
     let watch = |project: &Path| {
         let observations = observations.clone();
-        root.project_key(project).unwrap().observe_relocation(move |active| {
-            observations.lock().unwrap().push(active);
-        })
+        root.project_key(project)
+            .unwrap()
+            .observe_relocation(move |active| {
+                observations.lock().unwrap().push(active);
+            })
     };
     drop(Store::open(watch(&fresh.0), OpenMode::Initialize).unwrap());
     let checkout = ProjectKey::new(&project.0, StoreChannel::Dev).unwrap();
@@ -476,17 +548,15 @@ fn relocated_store_with_pending_wal_is_inspected_without_mutation() {
     let home = relocated.key().directory();
     assert_ne!(home, local.directory());
     drop(relocated);
-    assert!(
-        Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "leave_pending_wal_child"])
-            .env(
-                "CORTEX_TEST_PENDING_WAL_DATABASE",
-                home.join("cortex.sqlite3")
-            )
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "leave_pending_wal_child"])
+        .env(
+            "CORTEX_TEST_PENDING_WAL_DATABASE",
+            home.join("cortex.sqlite3")
+        )
+        .status()
+        .unwrap()
+        .success());
     assert!(home.join("cortex.sqlite3-wal").metadata().unwrap().len() > 0);
 
     let snapshot = |directory: &Path| {

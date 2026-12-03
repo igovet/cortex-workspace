@@ -18,8 +18,11 @@ pub(crate) const DEPS: &str = "ca-certificates, fonts-liberation, libasound2t64 
 pub(super) fn pins(root: &Path) -> Res<Value> {
     let data = parse(&read_text(&root.join(PINS))?)?;
     let version = |value: &Value, components| {
-        value.as_str().is_some_and(|v| v.split('.').count() == components
-            && v.split('.').all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())))
+        value.as_str().is_some_and(|v| {
+            v.split('.').count() == components
+                && v.split('.')
+                    .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+        })
     };
     if !version(data.req("playwright_mcp")?, 3) {
         return Err("invalid Playwright MCP version pin".into());
@@ -40,8 +43,21 @@ pub(super) fn pins(root: &Path) -> Res<Value> {
 }
 
 fn download(path: &Path, url: &str, expected: &Value) -> Res<()> {
-    run(Command::new("curl").args(["-fsSL", "--proto", "=https", "--tlsv1.2", "--retry", "2", "-o"])
-        .arg(path).arg(url), Duration::from_secs(600))?;
+    run(
+        Command::new("curl")
+            .args([
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--tlsv1.2",
+                "--retry",
+                "2",
+                "-o",
+            ])
+            .arg(path)
+            .arg(url),
+        Duration::from_secs(600),
+    )?;
     if Some(file_digest(path)?.as_str()) != expected.as_str() {
         return Err(format!("MCP asset checksum mismatch: {url}"));
     }
@@ -62,13 +78,25 @@ pub(super) fn stage(root: &Path, output: &Path, arch: &str) -> Res<Vec<String>> 
     download(&tar, &format!("https://github.com/DeusData/codebase-memory-mcp/releases/download/v{version}/codebase-memory-mcp-linux-{cbm_arch}-portable.tar.gz"), cbm.req("sha256")?.req(arch)?)?;
     let mcp = output.join("mcp");
     fs::create_dir(&mcp).map_err(|e| e.to_string())?;
-    run(Command::new("tar").arg("-xzf").arg(&tar).arg("-C").arg(&mcp)
-        .args(["codebase-memory-mcp", "LICENSE", "THIRD_PARTY_NOTICES.md"]), Duration::from_secs(120))?;
+    run(
+        Command::new("tar")
+            .arg("-xzf")
+            .arg(&tar)
+            .arg("-C")
+            .arg(&mcp)
+            .args(["codebase-memory-mcp", "LICENSE", "THIRD_PARTY_NOTICES.md"]),
+        Duration::from_secs(120),
+    )?;
 
     let chrome = data.req("chromium")?;
     let version = chrome.req("version")?.as_str().unwrap();
-    let browsers = parse(&read_text(&output.join("node_modules/playwright-core/browsers.json"))?)?;
-    let shipped = browsers.req("browsers")?.as_arr().ok_or("invalid Playwright browser metadata")?;
+    let browsers = parse(&read_text(
+        &output.join("node_modules/playwright-core/browsers.json"),
+    )?)?;
+    let shipped = browsers
+        .req("browsers")?
+        .as_arr()
+        .ok_or("invalid Playwright browser metadata")?;
     if !shipped.iter().any(|entry| {
         entry.get("name").and_then(Value::as_str) == Some("chromium-headless-shell")
             && entry.get("browserVersion").and_then(Value::as_str) == Some(version)
@@ -77,10 +105,19 @@ pub(super) fn stage(root: &Path, output: &Path, arch: &str) -> Res<Vec<String>> 
     }
     let name = format!("chrome-headless-shell-{chrome_arch}");
     let zip = scratch.0.join("chromium.zip");
-    download(&zip, &format!("https://cdn.playwright.dev/builds/cft/{version}/{chrome_arch}/{name}.zip"),
-        chrome.req("sha256")?.req(arch)?)?;
-    run(Command::new("unzip").arg("-q").arg(&zip).arg("-d").arg(&scratch.0),
-        Duration::from_secs(120))?;
+    download(
+        &zip,
+        &format!("https://cdn.playwright.dev/builds/cft/{version}/{chrome_arch}/{name}.zip"),
+        chrome.req("sha256")?.req(arch)?,
+    )?;
+    run(
+        Command::new("unzip")
+            .arg("-q")
+            .arg(&zip)
+            .arg("-d")
+            .arg(&scratch.0),
+        Duration::from_secs(120),
+    )?;
     // The output and temp directory may be on different filesystems.
     crate::proc::copy_tree(&scratch.0.join(name), &mcp.join("chromium"), false)?;
     Ok(FILES.iter().map(|s| s.to_string()).collect())

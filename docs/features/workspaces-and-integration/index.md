@@ -46,9 +46,13 @@ ready nodes remain pending until a worker slot is free. A connection's
 `max_concurrent_sessions` limit (default 4, configurable from 1 through 64) can
 further lower the session's worker capacity on that connection; coordinators
 are never limited and never take a worker slot. Overlapping write scopes are
-serialized. When execution finishes with recorded changes or incomplete change
-evidence, new writers in the same checkout queue while active writers drain for
-code review. The reservation lasts through verification and final reconciliation.
+serialized. When a project-change review has a complete authoritative path
+binding, its lease covers those literal checkout-relative paths from review
+admission through verdict; disjoint writers may proceed, while overlapping
+workers and owner Code edits wait. Incomplete attribution, unsafe or excessive
+path sets, observed unresolved effects and legacy review bindings keep the
+checkout-root lease. Runtime verification and reconciliation retain full-checkout
+holds, since host commands can read the whole project.
 Verification that runs host commands needs a stable checkout even without
 recorded changes. Sprint plan reviews, sprint revision reviews and reviews with
 no project changes to certify do not wait for writers or take a new reservation.
@@ -81,6 +85,38 @@ without requiring manual stop. Partial-launch writer locks remain held through
 shutdown and stay quarantined when exit cannot be confirmed; a leader exit alone
 does not release a group with active children. See
 [cleanup boundaries](../failures-and-cancellation/index.md#terminal-resource-cleanup).
+
+
+### Waiting for another task
+
+A coordinator can register its own wait for an exact task in the same project
+when a handed owner instruction requests it. It selects the completed state
+or any terminal state. Verification and acceptance keep their own evidence. The runtime keeps the target identity and observes a
+qualifying result after restart, even if the target has since reopened. New
+work waits while existing workers may finish. An owner instruction can cancel
+the exact wait, and an independent manual pause stays in effect.
+
+Peer context shows this task wait separately from ongoing external operations.
+An unavailable target does not count as complete. Reciprocal or transitive
+waits are refused before changing the queue.
+
+### Cooperative checkout yield
+
+A coordinator can offer a checkout yield to the coordinator whose running
+writer blocks a dependency-ready writer in the same project and checkout.
+The offer binds the current plans, overlapping scope and exact holder
+assignment. The holder can accept the earliest valid offer, or decline it.
+The requester can withdraw before transfer. Cortex sends each decision as
+a distinct coordination message.
+
+Accepting queues a checkpoint. The current writer keeps its reservation
+until its result is recorded, the host confirms process exit and commands
+are settled. Then only the selected pending writer can take the contested
+reservation, through normal policy. Cortex resumes the yielded execution
+after that writer releases its reservation. An owner action supersedes
+the cooperative pause, and ordinary checkout protections still apply.
+Pending offers expire without stopping a worker. Active review and
+verification cannot be yielded.
 
 All project operations by Cortex MCP tools use the authenticated runtime gateway.
 For a project-relative `project_read`, the caller supplies the direct path from
@@ -147,6 +183,6 @@ Workspace owner actions operate on the registered checkout or the verified task 
 
 The Workspace service can provision a linked checkout for a writing assignment that would otherwise wait behind another task's active review of the canonical checkout. The scopes must be disjoint. Selection uses retained worker and reviewer durations and a conservative cost from matching checkout preparation and verification measurements. The project must have a clean committed checkout, and the selected scope must consist of bounded literal tracked files. Missing timing or unsupported host or engine evidence leaves the ordinary shared-checkout wait in force.
 
-The service records the intent before Git runs and binds the observed checkout to the exact assignment, plan revision and owner epoch. The worker uses that checkout for scoped effects. After a completed assignment, the runtime validates and transfers its bounded patch under the repository and destination write fences. It checks scope, base and destination evidence before applying. Dependent work remains blocked until integration settles. Conflicts or uncertain effects retain the checkout and custody record, prevent automatic replay, and block completion. Task-level worktree controls remain separate. See [Core selection and integration](../../../crates/cortex-core/src/workspace_worktrees/assignments.rs) and the [service launch and settlement](../../../crates/workspace-service/src/machine.rs).
+The service records the intent before Git runs and binds the observed checkout to the exact assignment, plan revision and owner epoch. The worker uses that checkout for scoped effects. After a completed assignment, the runtime validates and transfers its bounded patch under the repository and destination write fences. It checks scope, base and destination evidence before applying. Both the initial execution pass and the live refill pass settle eligible worktrees and use the same assignment selection policy. Once a patch lands, its dependents can start in a free slot while independent workers continue. Conflicts or uncertain effects retain the checkout and custody record, prevent automatic replay, and block completion. Task-level worktree controls remain separate. See [Core selection and integration](../../../crates/cortex-core/src/workspace_worktrees/assignments.rs) and the [service launch and settlement](../../../crates/workspace-service/src/machine.rs).
 
 When planning independent package qualification, give the build step the paths it actually modifies. Separate archive-only checks from source changes so they can run without claiming write access to the checkout.

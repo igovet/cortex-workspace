@@ -126,6 +126,63 @@ pub(crate) fn anchor_conversation_decision_tx(
     Ok(())
 }
 
+/// Put one worker dispatch on the native Workspace history cursor. Incoming
+/// ACP sessions replay host updates directly, so their sessions keep no marker.
+pub(crate) fn record_worker_conversation_dispatch_tx(
+    db: &rusqlite::Connection,
+    task: &str,
+    assignment: &str,
+    attempt: &str,
+    at: &str,
+) -> CoreResult<()> {
+    let update = json!({"sessionUpdate":"workspace_worker_dispatch","workerId":assignment,"attemptId":attempt});
+    record_conversation_update_tx(db, task, &update, at)
+}
+
+pub(crate) fn record_verification_conversation_start_tx(
+    db: &rusqlite::Connection,
+    task: &str,
+    run: &str,
+    event: i64,
+    at: &str,
+) -> CoreResult<()> {
+    let first: bool = db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1
+         AND type='NATIVE_COMMAND_STARTED' AND json_extract(payload_json,'$.verificationRun')=?2
+         AND json_extract(payload_json,'$.channel_id') IS NULL AND id<?3)",
+        (task, run, event),
+        |r| r.get(0),
+    )?;
+    if first {
+        record_conversation_update_tx(
+            db,
+            task,
+            &json!({"sessionUpdate":"workspace_verification_start","runId":run}),
+            at,
+        )?;
+    }
+    Ok(())
+}
+
+fn record_conversation_update_tx(
+    db: &rusqlite::Connection,
+    task: &str,
+    update: &Value,
+    at: &str,
+) -> CoreResult<()> {
+    db.execute(
+        "INSERT INTO host_updates(session_id,seq,update_json,created_at)
+         SELECT e.acp_session_id,1+max(
+            coalesce((SELECT max(seq) FROM host_transcript WHERE session_id=e.acp_session_id),-1),
+            coalesce((SELECT max(seq) FROM host_updates WHERE session_id=e.acp_session_id),-1)),?2,?3
+         FROM workspace_executions e JOIN workspace_tasks t USING(task_id)
+         JOIN acp_host_sessions h ON h.session_id=e.acp_session_id
+         WHERE e.runtime_task_id=?1 AND t.execution_id=e.execution_id AND h.client_info=?4",
+        (task, update.to_string(), at, r#"{"name":"cortex-native"}"#),
+    )?;
+    Ok(())
+}
+
 /// Reconcile a previously committed Start even if route qualification/capacity changed.
 pub fn replay_native_start(
     store: &Store,
@@ -220,7 +277,10 @@ fn sprint_member_defaults(options: &Value) -> CoreResult<Option<&Value>> {
         return Ok(None);
     };
     if !settings.as_object().is_some_and(|fields| fields.len() == 2)
-        || !matches!(settings["mode"].as_str(), Some("development" | "guarded" | "auto"))
+        || !matches!(
+            settings["mode"].as_str(),
+            Some("development" | "guarded" | "auto")
+        )
         || !matches!(settings["language"].as_str(), Some("auto" | "en" | "ru"))
     {
         return refuse("native_task_settings_invalid");
@@ -261,14 +321,25 @@ pub fn draft_settings(
 
 /// A registered desktop host reads the saved kind; a request never supplies
 /// checkout authority or selects a filesystem path.
-pub fn draft_worktree_selected(store: &Store, project: &str, actor: &str, task: &str) -> CoreResult<bool> {
-    store.read(|db| Ok(db.query_row(
-        "SELECT json_extract(o.options_json,'$.checkout.kind') IS 'worktree'
+pub fn draft_worktree_selected(
+    store: &Store,
+    project: &str,
+    actor: &str,
+    task: &str,
+) -> CoreResult<bool> {
+    store.read(|db| {
+        Ok(db
+            .query_row(
+                "SELECT json_extract(o.options_json,'$.checkout.kind') IS 'worktree'
          FROM workspace_task_options o JOIN workspace_tasks t USING(task_id)
          JOIN workspace_projects p USING(project_id)
          WHERE t.task_id=? AND p.project_id=? AND p.project_root=? AND p.activated_by=?",
-        (task,project,store.key().checkout_root().to_str(),actor), |r| r.get(0),
-    ).optional()?.unwrap_or(false)))
+                (task, project, store.key().checkout_root().to_str(), actor),
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    })
 }
 
 /// Trusted host option; deliberately not deserializable from commands, plans or tools.
@@ -346,7 +417,9 @@ pub fn start_native_input_with_policy(
     capture: Option<&crate::input::Capture>,
     policy: Option<NativeExecutionPolicy>,
 ) -> CoreResult<Value> {
-    admit_native_start(store, project, actor, command, client, capture, policy, None, None)
+    admit_native_start(
+        store, project, actor, command, client, capture, policy, None, None,
+    )
 }
 
 /// The first execution of a never-started Workspace task closed from the board.
@@ -363,7 +436,10 @@ fn start_rework_digest(request: &Value) -> CoreResult<String> {
 }
 
 pub fn initial_rework_replay(
-    store: &Store, project: &str, actor: &str, request: &Value,
+    store: &Store,
+    project: &str,
+    actor: &str,
+    request: &Value,
 ) -> CoreResult<Option<Value>> {
     let root = store.key().checkout_root().to_string_lossy();
     store.read(|db| {
@@ -393,8 +469,10 @@ pub fn start_native_rework(
     machine_root: Option<&std::path::Path>,
 ) -> CoreResult<Value> {
     let capture = capture.filter(|c| !c.blocks.is_empty());
-    if request["action"] != "rework" || request["projectId"] != project
-        || !request["executionId"].is_null() || !request["ownerEpoch"].is_null()
+    if request["action"] != "rework"
+        || request["projectId"] != project
+        || !request["executionId"].is_null()
+        || !request["ownerEpoch"].is_null()
     {
         return refuse("invalid_request");
     }
@@ -406,11 +484,17 @@ pub fn start_native_rework(
         "projectId":project,"actorId":actor,"target":request["taskId"],
         "requestId":request["requestId"],"expectedVersion":request["expectedVersion"],
         "ownerEpoch":null,"payload":{}});
-    let rework = Some(StartRework { request, capture, history });
+    let rework = Some(StartRework {
+        request,
+        capture,
+        history,
+    });
     if let Some(machine_root) = machine_root {
         return start_worktree(store, project, actor, &command, machine_root, rework);
     }
-    admit_native_start(store, project, actor, &command, None, None, None, None, rework)
+    admit_native_start(
+        store, project, actor, &command, None, None, None, None, rework,
+    )
 }
 
 /// Provision a saved worktree draft before admitting it. Only a checkout-aware
@@ -438,7 +522,16 @@ pub fn start_native_worktree_with_policy(
     policy: Option<NativeExecutionPolicy>,
     isolated_sprint: bool,
 ) -> CoreResult<Value> {
-    start_worktree_with(store, project, actor, command, machine_root, None, policy, isolated_sprint)
+    start_worktree_with(
+        store,
+        project,
+        actor,
+        command,
+        machine_root,
+        None,
+        policy,
+        isolated_sprint,
+    )
 }
 
 fn start_worktree(
@@ -449,7 +542,16 @@ fn start_worktree(
     machine_root: &std::path::Path,
     rework: Option<StartRework<'_>>,
 ) -> CoreResult<Value> {
-    start_worktree_with(store, project, actor, command, machine_root, rework, None, false)
+    start_worktree_with(
+        store,
+        project,
+        actor,
+        command,
+        machine_root,
+        rework,
+        None,
+        false,
+    )
 }
 
 fn start_worktree_with(
@@ -464,13 +566,19 @@ fn start_worktree_with(
 ) -> CoreResult<Value> {
     workspace_protocol::validate("Command", command)
         .map_err(|_| CoreError::Refused("invalid_workspace_request"))?;
-    if command["operation"] != "tasks.start" || command["projectId"] != project
-        || command["actorId"] != actor || command["protocol"]["major"] != 1
+    if command["operation"] != "tasks.start"
+        || command["projectId"] != project
+        || command["actorId"] != actor
+        || command["protocol"]["major"] != 1
     {
         return refuse("unauthorized");
     }
-    let request = command["requestId"].as_str().ok_or(CoreError::Refused("invalid_request"))?;
-    let draft = command["target"].as_str().ok_or(CoreError::Refused("invalid_target"))?;
+    let request = command["requestId"]
+        .as_str()
+        .ok_or(CoreError::Refused("invalid_request"))?;
+    let draft = command["target"]
+        .as_str()
+        .ok_or(CoreError::Refused("invalid_target"))?;
     let digest = match &rework {
         Some(r) => start_rework_digest(r.request)?,
         None => start_digest(command, None, None, policy)?,
@@ -508,36 +616,103 @@ fn start_worktree_with(
         Replay(receipt) => return Ok(json!({"receipt":receipt,"fresh":false})),
         Refused(error) => return refuse(error),
         Observed(plan, witness) => {
-            if plan.verify_initial(store.key().checkout_root(), &witness).is_err() {
-                worktrees::mark(store, project, actor, request, "uncertain", "worktree_uncertain")?;
+            if plan
+                .verify_initial(store.key().checkout_root(), &witness)
+                .is_err()
+            {
+                worktrees::mark(
+                    store,
+                    project,
+                    actor,
+                    request,
+                    "uncertain",
+                    "worktree_uncertain",
+                )?;
                 return refuse("worktree_uncertain");
             }
             (plan, witness, None)
         }
-        New(title) => {
+        New {
+            title,
+            existing_branch,
+        } => {
             // Members of a sprint that shares one worktree reuse the first member's
             // checkout; the first member provisions it, named after the sprint.
             let shared = worktrees::shared_marker(store, project, draft)?;
-            if policy == Some(NativeExecutionPolicy::AutomaticContinuation) && shared.is_none() && !isolated_sprint {
-                worktrees::mark(store, project, actor, request, "failed-known", "worktree_git_failed")?;
+            if existing_branch.is_some()
+                && (shared.is_some() || isolated_sprint || policy.is_some())
+            {
+                worktrees::mark(
+                    store,
+                    project,
+                    actor,
+                    request,
+                    "failed-known",
+                    "worktree_branch_sprint_conflict",
+                )?;
+                return refuse("worktree_branch_sprint_conflict");
+            }
+            if policy == Some(NativeExecutionPolicy::AutomaticContinuation)
+                && shared.is_none()
+                && !isolated_sprint
+            {
+                worktrees::mark(
+                    store,
+                    project,
+                    actor,
+                    request,
+                    "failed-known",
+                    "worktree_git_failed",
+                )?;
                 return refuse("native_worktree_unavailable");
             }
             if let Some((sprint, _)) = &shared {
-                if let Some((plan, witness)) = worktrees::shared_binding(store, project, sprint, draft)? {
+                if let Some((plan, witness)) =
+                    worktrees::shared_binding(store, project, sprint, draft)?
+                {
                     if plan.verify(store.key().checkout_root(), &witness).is_err() {
-                        worktrees::mark(store, project, actor, request, "failed-known", "worktree_unavailable")?;
+                        worktrees::mark(
+                            store,
+                            project,
+                            actor,
+                            request,
+                            "failed-known",
+                            "worktree_unavailable",
+                        )?;
                         return refuse("worktree_unavailable");
                     }
                     worktrees::save_plan(store, project, actor, request, &plan)?;
                     worktrees::save_witness(store, project, actor, request, &witness)?;
-                    return admit_native_start(store, project, actor, command, None, None, policy, Some((&plan, &witness, None)), rework);
+                    return admit_native_start(
+                        store,
+                        project,
+                        actor,
+                        command,
+                        None,
+                        None,
+                        policy,
+                        Some((&plan, &witness, None)),
+                        rework,
+                    );
                 }
             }
             let (plan_key, plan_title) = match &shared {
                 Some((sprint, title)) => (sprint.as_str(), title.as_str()),
                 None => (draft, title.as_str()),
             };
-            let plan = match worktrees::plan(store.key().checkout_root(), machine_root, project, plan_key, plan_title) {
+            let root = store.key().checkout_root();
+            let planned = match existing_branch {
+                Some(branch) => worktrees::plan_existing(
+                    root,
+                    machine_root,
+                    project,
+                    plan_key,
+                    plan_title,
+                    &branch,
+                ),
+                None => worktrees::plan(root, machine_root, project, plan_key, plan_title),
+            };
+            let plan = match planned {
                 Ok(plan) => plan,
                 Err(error) => {
                     worktrees::mark(store, project, actor, request, "failed-known", error.code())?;
@@ -548,17 +723,45 @@ fn start_worktree_with(
             let started = std::time::Instant::now();
             let witness = match plan.provision(store.key().checkout_root()) {
                 Ok(witness) => witness,
+                Err(err)
+                    if matches!(
+                        err.code(),
+                        "worktree_branch_occupied" | "worktree_branch_unavailable"
+                    ) =>
+                {
+                    worktrees::mark(store, project, actor, request, "failed-known", err.code())?;
+                    return Err(err);
+                }
                 Err(_) => {
-                    worktrees::mark(store, project, actor, request, "uncertain", "worktree_uncertain")?;
+                    worktrees::mark(
+                        store,
+                        project,
+                        actor,
+                        request,
+                        "uncertain",
+                        "worktree_uncertain",
+                    )?;
                     return refuse("worktree_uncertain");
                 }
             };
-            let provision_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX).max(1);
+            let provision_ms = u64::try_from(started.elapsed().as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1);
             worktrees::save_witness(store, project, actor, request, &witness)?;
             (plan, witness, Some(provision_ms))
         }
     };
-    admit_native_start(store, project, actor, command, None, None, policy, Some((&plan, &witness, provision_ms)), rework)
+    admit_native_start(
+        store,
+        project,
+        actor,
+        command,
+        None,
+        None,
+        policy,
+        Some((&plan, &witness, provision_ms)),
+        rework,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -648,6 +851,11 @@ fn admit_native_start(
         // the retained bodies are exactly the draft version being started.
         let draft_capture = if has_files { Some(crate::input::capture_from_wire(&options["attachments"])?) } else { None };
         let saved = if client.is_none() { saved_settings(&options)? } else { None };
+        if options["checkout"]["kind"] == "main" {
+            if let Some(branch) = options["checkout"]["existingBranch"].as_str() {
+                worktrees::check_project_branch(store.key().checkout_root(), branch)?;
+            }
+        }
         let task = format!("t_{}",uuid::Uuid::new_v4().simple());
         // Start does not hold the whole checkout: structured writers are
         // admitted by their effective write scope and fenced at the effect.
@@ -808,6 +1016,14 @@ fn create_draft_with_planner(
     {
         return refuse("unauthorized");
     }
+    if command["payload"]["checkout"]
+        .get("existingBranch")
+        .is_some()
+        && (command["protocol"]["minor"].as_u64().unwrap_or_default() < 21
+            || planning_sprint.is_some())
+    {
+        return refuse("invalid_workspace_request");
+    }
     // Draft files are retained with the draft and checked against the wire limits
     // now, so a Start can never meet a body it would have to refuse.
     if let Some(files) = command["payload"].get("attachments") {
@@ -936,7 +1152,10 @@ pub fn create_drafts_tx(
         // Host-side options do not form part of the wire payload.
         if let Some(fields) = payload.as_object_mut() {
             if let Some(title) = fields.remove("draftTitle") {
-                if !title.as_str().is_some_and(|t| !t.trim().is_empty() && t.chars().count() <= 200) {
+                if !title
+                    .as_str()
+                    .is_some_and(|t| !t.trim().is_empty() && t.chars().count() <= 200)
+                {
                     return refuse("invalid_workspace_request");
                 }
             }
@@ -974,13 +1193,19 @@ pub fn create_drafts_tx(
         )?;
         db.execute(
             "INSERT INTO workspace_task_options VALUES (?,?)",
-            (draft.task_id, serde_json::to_string(&{
-                let mut stored = draft.options.clone();
-                if let Some(files) = draft.attachments.filter(|f| f.as_array().is_some_and(|a| !a.is_empty())) {
-                    stored["attachments"] = files.clone();
-                }
-                stored
-            })?),
+            (
+                draft.task_id,
+                serde_json::to_string(&{
+                    let mut stored = draft.options.clone();
+                    if let Some(files) = draft
+                        .attachments
+                        .filter(|f| f.as_array().is_some_and(|a| !a.is_empty()))
+                    {
+                        stored["attachments"] = files.clone();
+                    }
+                    stored
+                })?,
+            ),
         )?;
         append_public_tx(db, project, draft.task_id, "task", 1)?;
         created += 1;

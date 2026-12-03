@@ -135,7 +135,11 @@ impl Deferred {
             Some(ticket) => state.pending.partition_point(|(t, _, _)| *t < ticket),
             None => state.pending.len(),
         };
-        state.pending.drain(..split).map(|(_, _, body)| body).collect()
+        state
+            .pending
+            .drain(..split)
+            .map(|(_, _, body)| body)
+            .collect()
     }
     /// Time until the oldest pending write is due, when there is one.
     fn due_in(&self) -> Option<Duration> {
@@ -171,7 +175,10 @@ mod deferred_tests {
         let before = deferred.lock().push(second, Box::new(|_| Ok(())));
         deferred.lock().push(third, Box::new(|_| Ok(())));
         assert_eq!(deferred.take(Some(before)).len(), 0);
-        assert_eq!(deferred.due_in_at(second + DEFER_WINDOW), Some(Duration::ZERO));
+        assert_eq!(
+            deferred.due_in_at(second + DEFER_WINDOW),
+            Some(Duration::ZERO)
+        );
         assert_eq!(deferred.take(None).len(), 2);
 
         deferred.lock().push(idle, Box::new(|_| Ok(())));
@@ -179,7 +186,10 @@ mod deferred_tests {
         let fourth = idle + Duration::from_millis(1);
         let remaining = deferred.lock().push(fourth, Box::new(|_| Ok(())));
         assert_eq!(deferred.take(Some(remaining)).len(), 1);
-        assert_eq!(deferred.due_in_at(fourth + DEFER_WINDOW), Some(Duration::ZERO));
+        assert_eq!(
+            deferred.due_in_at(fourth + DEFER_WINDOW),
+            Some(Duration::ZERO)
+        );
     }
 }
 /// Close the savepoint around one body: keep its changes, or roll back only them. An
@@ -466,10 +476,15 @@ impl Lane {
         }
     }
     fn submit(&self, job: Work, owner: bool) -> CoreResult<()> {
-        let space = if owner { &self.owner_space } else { &self.space };
-        let slot = space.clone().try_acquire_owned().map_err(|_| {
-            CoreError::Refused(if owner { "owner_queue_busy" } else { "busy" })
-        })?;
+        let space = if owner {
+            &self.owner_space
+        } else {
+            &self.space
+        };
+        let slot = space
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| CoreError::Refused(if owner { "owner_queue_busy" } else { "busy" }))?;
         self.enqueue(job, slot)
     }
 
@@ -482,10 +497,14 @@ impl Lane {
         // Ticketing and enqueue stay under the same lock as deferred writes.
         let mut state = self.deferred.as_ref().map(|d| d.lock());
         let ticket = state.as_ref().map_or(0, |s| s.ticket + 1);
-        sender.try_send(Item::Job(ticket, job, slot)).map_err(|e| match e {
-            std::sync::mpsc::TrySendError::Full(_) => CoreError::Refused("busy"),
-            std::sync::mpsc::TrySendError::Disconnected(_) => CoreError::Refused("storage_executor_closed"),
-        })?;
+        sender
+            .try_send(Item::Job(ticket, job, slot))
+            .map_err(|e| match e {
+                std::sync::mpsc::TrySendError::Full(_) => CoreError::Refused("busy"),
+                std::sync::mpsc::TrySendError::Disconnected(_) => {
+                    CoreError::Refused("storage_executor_closed")
+                }
+            })?;
         if let Some(state) = state.as_mut() {
             state.ticket = ticket;
         }
@@ -588,9 +607,12 @@ impl StoreExecutor {
         body: impl FnOnce(&Store) -> CoreResult<T> + Send + 'static,
     ) -> CoreResult<tokio::sync::oneshot::Receiver<CoreResult<T>>> {
         let (send, recv) = tokio::sync::oneshot::channel();
-        self.writer.submit(Work::Store(Box::new(move |store| {
-            let _ = send.send(store.and_then(body));
-        })), false)?;
+        self.writer.submit(
+            Work::Store(Box::new(move |store| {
+                let _ = send.send(store.and_then(body));
+            })),
+            false,
+        )?;
         Ok(recv)
     }
 
@@ -602,9 +624,12 @@ impl StoreExecutor {
         body: impl FnOnce(&Store) -> CoreResult<T> + Send + 'static,
     ) -> CoreResult<T> {
         let (send, recv) = tokio::sync::oneshot::channel();
-        self.writer.submit(Work::Store(Box::new(move |store| {
-            let _ = send.send(store.and_then(body));
-        })), true)?;
+        self.writer.submit(
+            Work::Store(Box::new(move |store| {
+                let _ = send.send(store.and_then(body));
+            })),
+            true,
+        )?;
         recv.await
             .map_err(|_| CoreError::Refused("storage_executor_closed"))?
     }
@@ -637,16 +662,25 @@ impl StoreExecutor {
         let (send, recv) = tokio::sync::oneshot::channel();
         // Grouped with the write bodies queued beside it (see [`group`]); the reply
         // waits for the shared COMMIT.
-        self.writer.submit(Work::Tx(Box::new(move |tx| -> (bool, Reply) {
-            match tx.and_then(body) {
-                Ok(value) => (true, Box::new(move |committed: CoreResult<()>| {
-                    let _ = send.send(committed.map(|()| value));
-                })),
-                Err(error) => (false, Box::new(move |_| {
-                    let _ = send.send(Err(error));
-                })),
-            }
-        })), false)?;
+        self.writer.submit(
+            Work::Tx(Box::new(move |tx| -> (bool, Reply) {
+                match tx.and_then(body) {
+                    Ok(value) => (
+                        true,
+                        Box::new(move |committed: CoreResult<()>| {
+                            let _ = send.send(committed.map(|()| value));
+                        }),
+                    ),
+                    Err(error) => (
+                        false,
+                        Box::new(move |_| {
+                            let _ = send.send(Err(error));
+                        }),
+                    ),
+                }
+            })),
+            false,
+        )?;
         Ok(recv)
     }
     /// Queue a display-only write on the writer lane without waiting for it. Writes
@@ -679,9 +713,12 @@ impl StoreExecutor {
     ) -> CoreResult<tokio::sync::oneshot::Receiver<CoreResult<T>>> {
         let (send, recv) = tokio::sync::oneshot::channel();
         let index = self.next.fetch_add(1, Ordering::Relaxed) % self.readers.len();
-        self.readers[index].submit(Work::Store(Box::new(move |store| {
-            let _ = send.send(store.and_then(|store| store.read(body)));
-        })), false)?;
+        self.readers[index].submit(
+            Work::Store(Box::new(move |store| {
+                let _ = send.send(store.and_then(|store| store.read(body)));
+            })),
+            false,
+        )?;
         Ok(recv)
     }
     /// Run a read-only domain operation on the reader pool: a WAL snapshot on a reader
@@ -694,9 +731,12 @@ impl StoreExecutor {
     ) -> CoreResult<tokio::sync::oneshot::Receiver<CoreResult<T>>> {
         let (send, recv) = tokio::sync::oneshot::channel();
         let index = self.next.fetch_add(1, Ordering::Relaxed) % self.readers.len();
-        self.readers[index].submit(Work::Store(Box::new(move |store| {
-            let _ = send.send(store.and_then(body));
-        })), false)?;
+        self.readers[index].submit(
+            Work::Store(Box::new(move |store| {
+                let _ = send.send(store.and_then(body));
+            })),
+            false,
+        )?;
         Ok(recv)
     }
 }

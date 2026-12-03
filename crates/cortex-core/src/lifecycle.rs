@@ -10,16 +10,17 @@ use serde_json::{json, Value};
 
 pub mod automatic;
 pub mod completion;
-pub mod release_qualification;
-pub mod project_release;
 pub mod domain;
 pub mod loop_guard;
 pub mod obstacles;
+mod peer_verification;
 pub mod pinned_checks;
 pub mod plan;
 mod probe_correction;
 pub mod progress;
+pub mod project_release;
 pub mod reconciliation;
+pub mod release_qualification;
 pub mod repair_checks;
 pub mod review;
 pub mod runtime;
@@ -90,9 +91,18 @@ pub fn event_tx(db: &Connection, task: &str, kind: &str, mut payload: Value) -> 
     {
         crate::workspace::anchor_conversation_decision_tx(db, task, &mut payload)?;
     }
+    let at = crate::now();
     db.execute("INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at) VALUES (?,?,'runtime',?,?)",
-        (task,kind,serde_json::to_string(&payload)?,crate::now()))?;
+        (task,kind,serde_json::to_string(&payload)?,&at))?;
     let id = db.last_insert_rowid();
+    if kind == "NATIVE_COMMAND_STARTED" && payload["channel_id"].is_null() {
+        if let Some(run) = payload["verificationRun"]
+            .as_str()
+            .filter(|run| !run.is_empty())
+        {
+            crate::workspace::record_verification_conversation_start_tx(db, task, run, id, &at)?;
+        }
+    }
     // Real progress is also marked as `TASK_PROGRESS`, the task's compact progress
     // signal (see `obstacles::progress_for`). The caller still gets its own event id.
     for marker in obstacles::progress_for(db, kind, &payload)? {

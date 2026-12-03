@@ -199,11 +199,17 @@ fn effective_kind<'a>(rules: &Value, role: &str, node: &'a Value) -> &'a str {
             let listed = rules["models"].as_object().is_some_and(|engines| {
                 engines.values().any(|engine| {
                     engine["policy"].as_object().is_some_and(|models| {
-                        models.values().any(|p| kind_in(&p["preferred_for"], "consultation"))
+                        models
+                            .values()
+                            .any(|p| kind_in(&p["preferred_for"], "consultation"))
                     })
                 })
             });
-            if listed { "consultation" } else { "design" }
+            if listed {
+                "consultation"
+            } else {
+                "design"
+            }
         }
         _ => node["work_kind"].as_str().unwrap_or(role_kind(role)),
     }
@@ -724,7 +730,10 @@ impl RouteResolver {
     }
     fn cached_windows(&self, c: &Candidate) -> CoreResult<Value> {
         let cache = read(
-            &self.environment.state.join("cortex/quota")
+            &self
+                .environment
+                .state
+                .join("cortex/quota")
                 .join(format!("{}.json", c.connection_id())),
             true,
         )?
@@ -808,7 +817,9 @@ impl RouteResolver {
             if v["reason"] == "engine_authentication_required" {
                 let checked = c.connection["auth_observed_at_ms"].as_i64();
                 let observed = v["observed_at_ms"].as_i64();
-                return checked.zip(observed).is_none_or(|(checked, observed)| checked <= observed);
+                return checked
+                    .zip(observed)
+                    .is_none_or(|(checked, observed)| checked <= observed);
             }
             true
         })
@@ -864,7 +875,12 @@ impl RouteResolver {
                 return refuse("unknown_model_hint");
             }
             let (grant, changed, _) = self.consent(&role, kind, hint, evidence);
-            let tier = TIERS[node_tier(n, &role, n["complexity"].as_str().unwrap_or("normal"), false)];
+            let tier = TIERS[node_tier(
+                n,
+                &role,
+                n["complexity"].as_str().unwrap_or("normal"),
+                false,
+            )];
             let mut item = json!({"node":n["id"],"model":hint,"tier_now":tier,"work_kind":kind,
                 "preview_status":if hint=="auto"{"auto"}else{"pending_dispatch"}});
             if let Some(change) = changed {
@@ -1430,8 +1446,13 @@ impl RouteResolver {
             // The remaining order is the existing target-then-adjacent tier order.
             if mandatory_review {
                 let authors = node["avoid_routes"].as_array();
-                let authored = |c: &Candidate| authors.is_some_and(|routes|
-                    routes.iter().any(|r| r["model"].as_str() == Some(c.model())));
+                let authored = |c: &Candidate| {
+                    authors.is_some_and(|routes| {
+                        routes
+                            .iter()
+                            .any(|r| r["model"].as_str() == Some(c.model()))
+                    })
+                };
                 if alternatives.iter().any(|(_, c, _)| !authored(c)) {
                     alternatives.retain(|(_, c, _)| !authored(c));
                 }
@@ -1439,8 +1460,12 @@ impl RouteResolver {
             if let Some(&(tier, _, _)) = alternatives.first() {
                 let index = TIERS.iter().position(|t| *t == tier).unwrap();
                 order = &TIERS[index..=index];
-                usable.extend(alternatives.into_iter()
-                    .filter(|(t, _, _)| *t == tier).map(|(_, c, usage)| (c, usage)));
+                usable.extend(
+                    alternatives
+                        .into_iter()
+                        .filter(|(t, _, _)| *t == tier)
+                        .map(|(_, c, usage)| (c, usage)),
+                );
                 failover = true;
                 decision["work_kind_policy"]["mode"] = json!("availability_failover");
                 decision["availability_failover"] = json!({

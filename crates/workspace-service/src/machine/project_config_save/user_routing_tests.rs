@@ -260,7 +260,10 @@ fn the_coordinator_list_is_written_in_order_kept_when_omitted_and_refused_when_m
     // A form that does not name the list keeps the file's.
     save(json!({"version":2,"deny":["opencode/*"]})).unwrap();
     assert_eq!(saved()["deny"], json!(["opencode/*"]));
-    assert_eq!(saved()["coordinator_models"][0]["tiers"]["light"]["min"], "medium");
+    assert_eq!(
+        saved()["coordinator_models"][0]["tiers"]["light"]["min"],
+        "medium"
+    );
     // Malformed lists are refused and change nothing.
     let before = fs::read(f.path()).unwrap();
     for bad in [
@@ -270,7 +273,11 @@ fn the_coordinator_list_is_written_in_order_kept_when_omitted_and_refused_when_m
         json!([{"engine":"codex-acp","model":"gpt-6.2-sol","tiers":{"frontier":{"min":"low","max":"high"}}}]),
     ] {
         let e = save(json!({"version":2,"coordinatorModels":bad})).unwrap_err();
-        assert!(e.message.contains("rules.coordinator_models"), "{}", e.message);
+        assert!(
+            e.message.contains("rules.coordinator_models"),
+            "{}",
+            e.message
+        );
         assert_eq!(fs::read(f.path()).unwrap(), before);
     }
     // An explicit null removes the list (the coordinator follows the worker tiers again).

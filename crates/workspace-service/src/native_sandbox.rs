@@ -160,7 +160,8 @@ impl Sandbox {
         let in_store = |p: &PathBuf| {
             open.iter().any(|w| {
                 p.strip_prefix(w).is_ok_and(|r| {
-                    r.components().any(|c| c.as_os_str() == ".cortex" || c.as_os_str() == ".cortex-dev")
+                    r.components()
+                        .any(|c| c.as_os_str() == ".cortex" || c.as_os_str() == ".cortex-dev")
                 })
             })
         };
@@ -242,9 +243,7 @@ impl Sandbox {
         for entry in entries {
             let entry = match entry {
                 Ok(e) => e,
-                Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::ENOENT)) => {
-                    continue
-                }
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::ENOENT)) => continue,
                 Err(e) => return Err(e),
             };
             // A symlink is resolved through its target's own rules.
@@ -320,8 +319,10 @@ impl Sandbox {
         WALKS.with(|w| w.set(w.get() + 1));
         let environment = std::env::vars_os().collect();
         let mut hidden = secrets(Some(home), &environment);
-        hidden.extend(crate::native_store_policy::roots(&environment)
-            .map_err(|_| unavailable("invalid_control_path"))?);
+        hidden.extend(
+            crate::native_store_policy::roots(&environment)
+                .map_err(|_| unavailable("invalid_control_path"))?,
+        );
         let store_paths = live_stores(root);
         hidden.extend(store_backups(&store_paths));
         hidden.extend(store_paths);
@@ -681,7 +682,11 @@ pub(crate) mod tests {
         assert!(!hidden.contains(&home.join(".ssh/known_hosts")));
         let mut writes = vec![project.join("src")];
         writes.extend(devices());
-        let policy = HostPolicy { writes, hidden, ..Default::default() };
+        let policy = HostPolicy {
+            writes,
+            hidden,
+            ..Default::default()
+        };
         let result = run(
             &policy,
             r#"set -e
@@ -725,10 +730,16 @@ cat "$2/.ssh/id_ed25519.pub" "$2/.ssh/known_hosts" /etc/hosts >/dev/null
         assert!(second.contains(&project.join("svc/.env")));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            if indexed_project_secrets(&project).unwrap().contains(&project.join("api/.netrc")) {
+            if indexed_project_secrets(&project)
+                .unwrap()
+                .contains(&project.join("api/.netrc"))
+            {
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "the background refresh never landed");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the background refresh never landed"
+            );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(top_secrets(&project).len(), 2);

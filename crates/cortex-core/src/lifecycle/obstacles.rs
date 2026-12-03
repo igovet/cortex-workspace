@@ -989,16 +989,32 @@ fn latest_environment(db: &Connection, task: &str) -> CoreResult<Option<(i64, Va
 
 fn access_detail(service: &str, ru: bool) -> String {
     match (service, ru) {
-        ("github", false) => "GitHub access is missing (GitHub CLI not logged in or the token lacks permission)".to_owned(),
-        ("github", true) => "Нет доступа к GitHub: не выполнен вход через GitHub CLI или у токена недостаточно прав".to_owned(),
-        ("codex", false) => "Codex/OpenAI access is missing (not logged in or no API key)".to_owned(),
-        ("codex", true) => "Нет доступа к Codex/OpenAI: не выполнен вход или отсутствует ключ API".to_owned(),
-        ("claude", false) => "Claude/Anthropic access is missing (not logged in or no API key)".to_owned(),
-        ("claude", true) => "Нет доступа к Claude/Anthropic: не выполнен вход или отсутствует ключ API".to_owned(),
+        ("github", false) => {
+            "GitHub access is missing (GitHub CLI not logged in or the token lacks permission)"
+                .to_owned()
+        }
+        ("github", true) => {
+            "Нет доступа к GitHub: не выполнен вход через GitHub CLI или у токена недостаточно прав"
+                .to_owned()
+        }
+        ("codex", false) => {
+            "Codex/OpenAI access is missing (not logged in or no API key)".to_owned()
+        }
+        ("codex", true) => {
+            "Нет доступа к Codex/OpenAI: не выполнен вход или отсутствует ключ API".to_owned()
+        }
+        ("claude", false) => {
+            "Claude/Anthropic access is missing (not logged in or no API key)".to_owned()
+        }
+        ("claude", true) => {
+            "Нет доступа к Claude/Anthropic: не выполнен вход или отсутствует ключ API".to_owned()
+        }
         ("sudo", false) => "Administrator (sudo) access was not granted".to_owned(),
         ("sudo", true) => "Не предоставлены права администратора (sudo)".to_owned(),
         (other, false) => format!("Access to {other} is missing (login, credential or permission)"),
-        (other, true) => format!("Нет доступа к {other}: проверьте вход, учётные данные или разрешения"),
+        (other, true) => {
+            format!("Нет доступа к {other}: проверьте вход, учётные данные или разрешения")
+        }
     }
 }
 
@@ -1196,14 +1212,24 @@ pub fn answered_decision_tx(
              AND (q.id IS NOT NULL OR json_extract(e.payload_json,'$.assignment_ref') IS NULL)
              ORDER BY e.id DESC LIMIT 64",
         )?
-        .query_map((task, since), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?,
-            r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?)))?
+        .query_map((task, since), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     for (id, earlier, question, answer) in rows {
         if !same_decision(detail, earlier.as_deref().unwrap_or("")) {
             continue;
         }
-        let answer = if question.is_some() { answer } else { super::review::answer_after_tx(db, task, id)? };
+        let answer = if question.is_some() {
+            answer
+        } else {
+            super::review::answer_after_tx(db, task, id)?
+        };
         if answer.is_some() {
             return Ok(answer);
         }
@@ -1408,9 +1434,13 @@ pub fn classify_failed_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         }
         let obstacle = if found.class == OWNER_DECISION {
             let id = new_id("od");
-            event_tx(db, task, "OWNER_DECISION_REQUIRED",
+            event_tx(
+                db,
+                task,
+                "OWNER_DECISION_REQUIRED",
                 json!({"id":id,"kind":OWNER_DECISION,"detail":found.detail,"full_detail":full_detail,
-                    "subject_sha256":subject,"node":node,"revision":revision,"assignment_ref":assignment}))?;
+                    "subject_sha256":subject,"node":node,"revision":revision,"assignment_ref":assignment}),
+            )?;
             Some(id)
         } else {
             open_obstacle_tx(db, task, &found, Some(&node), revision)?
@@ -1422,8 +1452,12 @@ pub fn classify_failed_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         payload["obstacle"] = json!(obstacle);
         event_tx(db, task, "FAILURE_CLASSIFIED", payload)?;
         if found.class == OWNER_DECISION {
-            event_tx(db, task, "OWNER_DECISION_COORDINATOR_REQUIRED",
-                json!({"obstacle":obstacle,"assignment_ref":assignment,"node":node,"revision":revision}))?;
+            event_tx(
+                db,
+                task,
+                "OWNER_DECISION_COORDINATOR_REQUIRED",
+                json!({"obstacle":obstacle,"assignment_ref":assignment,"node":node,"revision":revision}),
+            )?;
         }
     }
     Ok(())
@@ -1489,7 +1523,12 @@ fn decision_subject_digest(detail: &str) -> String {
 /// retried, by the owner's answer or by the coordinator. Compares whole-text digests;
 /// a decision recorded before digests existed falls back to its display summary.
 fn decision_already_retried(
-    db: &Connection, task: &str, node: &str, revision: i64, subject: &str, summary: &str,
+    db: &Connection,
+    task: &str,
+    node: &str,
+    revision: i64,
+    subject: &str,
+    summary: &str,
 ) -> CoreResult<bool> {
     let mut stmt = db.prepare(
         "SELECT json_extract(s.payload_json,'$.subject_sha256'),coalesce(json_extract(s.payload_json,'$.detail'),'')
@@ -1515,9 +1554,7 @@ fn decision_already_retried(
     Ok(false)
 }
 
-fn decision_for_channel(
-    db: &Connection, task: &str, channel: &str,
-) -> CoreResult<DecisionTrigger> {
+fn decision_for_channel(db: &Connection, task: &str, channel: &str) -> CoreResult<DecisionTrigger> {
     let obstacle: Option<String> = db.query_row(
         "SELECT json_extract(payload_json,'$.obstacle') FROM runtime_events WHERE task_id=?
          AND type='OWNER_DECISION_COORDINATOR_STARTED' AND json_extract(payload_json,'$.channel_id')=?",
@@ -1529,8 +1566,12 @@ fn decision_for_channel(
 }
 
 fn publish_decision_question_tx(
-    db: &Transaction<'_>, task: &str, trigger: &DecisionTrigger,
-    form: super::waits::QuestionForm, asked_by: &str, fallback_reason: Option<&str>,
+    db: &Transaction<'_>,
+    task: &str,
+    trigger: &DecisionTrigger,
+    form: super::waits::QuestionForm,
+    asked_by: &str,
+    fallback_reason: Option<&str>,
 ) -> CoreResult<Value> {
     let id = new_id("q");
     let dedup = format!("obstacle:{}", trigger.obstacle);
@@ -1542,58 +1583,121 @@ fn publish_decision_question_tx(
         return refuse("owner_decision_not_current");
     }
     let language = domain::task_language_tx(db, task)?;
-    let result = json!({"question_id":id,"obstacle":trigger.obstacle,"assignment_ref":trigger.assignment,
+    let mut result = json!({"question_id":id,"obstacle":trigger.obstacle,"assignment_ref":trigger.assignment,
         "question":form.question,"options":form.options,"language":language,"asked_by":asked_by,
         "node_question":true,"fallback_reason":fallback_reason});
+    if let Some(description) = form.description {
+        result["description"] = json!(description);
+    }
     event_tx(db, task, "USER_QUESTION_REQUESTED", result.clone())?;
     Ok(result)
 }
 
 pub fn ask_decision_tx(
-    db: &Transaction<'_>, task: &str, channel: &str, key: &str, arguments: &Value,
+    db: &Transaction<'_>,
+    task: &str,
+    channel: &str,
+    key: &str,
+    arguments: &Value,
 ) -> CoreResult<Value> {
-    super::request_tx(db, task, channel, key, "user_question_request", arguments, || {
-        let trigger = decision_for_channel(db, task, channel)?;
-        let question = arguments["question"].as_str().unwrap_or_default().trim();
-        let options = arguments["options"].as_array()
-            .filter(|options| (2..=8).contains(&options.len()))
-            .ok_or(crate::CoreError::Refused("invalid_question_form"))?;
-        if question.is_empty() || arguments.get("questions").is_some()
-            || arguments.get("skill_proposal").is_some()
-            || options.iter().any(|o| super::waits::option_label(o).is_none_or(|s| s.trim().is_empty()))
-        {
-            return refuse("invalid_question_form");
-        }
-        let options = super::waits::recommended_options(options.clone(), &arguments["recommended"], false)?;
-        publish_decision_question_tx(db, task, &trigger,
-            super::waits::QuestionForm { question: question.to_owned(), options }, "coordinator", None)
-    })
+    super::request_tx(
+        db,
+        task,
+        channel,
+        key,
+        "user_question_request",
+        arguments,
+        || {
+            let trigger = decision_for_channel(db, task, channel)?;
+            let question = arguments["question"].as_str().unwrap_or_default().trim();
+            let options = arguments["options"]
+                .as_array()
+                .filter(|options| (2..=8).contains(&options.len()))
+                .ok_or(crate::CoreError::Refused("invalid_question_form"))?;
+            if question.is_empty()
+                || arguments.get("questions").is_some()
+                || arguments.get("skill_proposal").is_some()
+                || options
+                    .iter()
+                    .any(|o| super::waits::option_label(o).is_none_or(|s| s.trim().is_empty()))
+            {
+                return refuse("invalid_question_form");
+            }
+            let options = super::waits::recommended_options(
+                options.clone(),
+                &arguments["recommended"],
+                false,
+            )?;
+            publish_decision_question_tx(
+                db,
+                task,
+                &trigger,
+                super::waits::QuestionForm {
+                    question: question.to_owned(),
+                    description: super::waits::question_description(arguments, question)?,
+                    options,
+                },
+                "coordinator",
+                None,
+            )
+        },
+    )
 }
 
 pub fn fallback_decision_tx(
-    db: &Transaction<'_>, task: &str, obstacle: &str, reason: &str,
+    db: &Transaction<'_>,
+    task: &str,
+    obstacle: &str,
+    reason: &str,
 ) -> CoreResult<bool> {
     let Some(trigger) = decision_trigger(db, task, Some(obstacle))? else {
         return Ok(false);
     };
     let (question, options) = if domain::task_language_tx(db, task)? == "ru" {
-        (format!("Как продолжить эту работу? Причина остановки (по словам исполнителя): «{}».",
-            trigger.detail),
-         json!(["Продолжить только уже разрешённую работу", "Не выполнять заблокированное действие и сообщить, что осталось"]))
+        (
+            format!(
+                "Как продолжить эту работу? Причина остановки (по словам исполнителя): «{}».",
+                trigger.detail
+            ),
+            json!([
+                "Продолжить только уже разрешённую работу",
+                "Не выполнять заблокированное действие и сообщить, что осталось"
+            ]),
+        )
     } else {
-        (format!("How should this work continue? The worker reported this blocker: “{}”.",
-            trigger.detail),
-         json!(["Continue only with work already authorized", "Skip the blocked action and report what remains"]))
+        (
+            format!(
+                "How should this work continue? The worker reported this blocker: “{}”.",
+                trigger.detail
+            ),
+            json!([
+                "Continue only with work already authorized",
+                "Skip the blocked action and report what remains"
+            ]),
+        )
     };
-    let options = super::waits::recommended_options(options.as_array().unwrap().clone(), &json!(2), false)?;
-    publish_decision_question_tx(db, task, &trigger,
-        super::waits::QuestionForm { question, options }, "runtime", Some(reason))?;
+    let options =
+        super::waits::recommended_options(options.as_array().unwrap().clone(), &json!(2), false)?;
+    publish_decision_question_tx(
+        db,
+        task,
+        &trigger,
+        super::waits::QuestionForm {
+            question,
+            description: None,
+            options,
+        },
+        "runtime",
+        Some(reason),
+    )?;
     Ok(true)
 }
 
 /// Whether a node-local question still binds to its exact current failed assignment.
 pub(crate) fn node_question_is_current(
-    db: &Connection, task: &str, question: &str,
+    db: &Connection,
+    task: &str,
+    question: &str,
 ) -> CoreResult<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM pending_questions q
         JOIN runtime_nodes n ON n.task_id=q.task_id AND n.assignment_ref=q.assignment_ref
@@ -1605,7 +1709,10 @@ pub(crate) fn node_question_is_current(
 
 /// Owner answer attached to one exact retried assignment, not any later task message.
 pub fn retry_decision_answer(
-    db: &Connection, task: &str, node: &str, revision: i64,
+    db: &Connection,
+    task: &str,
+    node: &str,
+    revision: i64,
 ) -> CoreResult<Option<String>> {
     Ok(db.query_row("SELECT q.answer_text FROM runtime_events e JOIN pending_questions q
         ON q.task_id=e.task_id AND q.dedup_key='obstacle:'||json_extract(e.payload_json,'$.obstacle')
@@ -1617,8 +1724,12 @@ pub fn retry_decision_answer(
 /// Park a review that cannot proceed solely because of access. Its result and
 /// binding remain attributable to the old assignment; a retry gets a fresh packet.
 pub(super) fn park_review_access_tx(
-    db: &Transaction<'_>, task: &str, node: &str, assignment: &str,
-    revision: i64, found: Classification,
+    db: &Transaction<'_>,
+    task: &str,
+    node: &str,
+    assignment: &str,
+    revision: i64,
+    found: Classification,
 ) -> CoreResult<bool> {
     if classified(db, task, assignment)?.is_some_and(|c| c["class"] == ACCESS) {
         return Ok(true);
@@ -1630,9 +1741,11 @@ pub(super) fn park_review_access_tx(
     let Some(id) = open_obstacle_tx(db, task, &found, Some(node), revision)? else {
         return Ok(false);
     };
-    db.execute("UPDATE runtime_nodes SET status='failed'
+    db.execute(
+        "UPDATE runtime_nodes SET status='failed'
         WHERE task_id=? AND revision=? AND node_id=? AND assignment_ref=? AND stage='review'",
-        (task, revision, node, assignment))?;
+        (task, revision, node, assignment),
+    )?;
     let mut payload = found.to_json();
     payload["node"] = json!(node);
     payload["revision"] = json!(revision);
@@ -1642,20 +1755,174 @@ pub(super) fn park_review_access_tx(
     Ok(true)
 }
 
-/// A failed reviewer without a submitted review may also be blocked by access.
+/// A failed reviewer without a completed review may also be blocked by access.
 pub fn park_failed_review_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
-    let (_, revision) = domain::task_tx(db, task)?;
-    let row: Option<(String, String)> = db.query_row(
-        "SELECT node_id,assignment_ref FROM runtime_nodes WHERE task_id=? AND revision=?
-         AND stage='review' AND status='failed' AND assignment_ref IS NOT NULL ORDER BY rowid DESC LIMIT 1",
-        (task, revision), |r| Ok((r.get(0)?, r.get(1)?)),
-    ).optional()?;
-    let Some((node, assignment)) = row else { return Ok(false) };
+    let Some((revision, node, assignment)) = latest_failed_review(db, task)? else {
+        return Ok(false);
+    };
     if super::review::checkout_drift_tx(db, task, &assignment)?.is_some() {
         return Ok(false);
     }
     let found = classify(&node_signals(db, task, &assignment)?);
     park_review_access_tx(db, task, &node, &assignment, revision, found)
+}
+
+fn latest_failed_review(db: &Connection, task: &str) -> CoreResult<Option<(i64, String, String)>> {
+    let (state, revision) = domain::task_tx(db, task)?;
+    if state != TaskState::Reviewing {
+        return Ok(None);
+    }
+    let row: Option<(String, String)> = db.query_row(
+        "SELECT node_id,assignment_ref FROM runtime_nodes
+         WHERE rowid=(SELECT max(rowid) FROM runtime_nodes WHERE task_id=? AND revision=? AND stage='review')
+         AND status='failed' AND assignment_ref IS NOT NULL",
+        (task, revision), |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    Ok(row.map(|(node, assignment)| (revision, node, assignment)))
+}
+
+/// Retry an ordinary review when its own observation failed on the reviewed
+/// checkout and no implementation finding or outside prerequisite is outstanding.
+/// The failed observation stays in history. A fresh assignment must review the
+/// current packet before any verdict can bind.
+pub fn retry_review_diagnostic_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
+    let Some((revision, node, assignment)) = latest_failed_review(db, task)? else {
+        return Ok(false);
+    };
+    let (node, assignment) = (node.as_str(), assignment.as_str());
+    if super::sprint_planning::is_plan_review(node)
+        || super::sprint_impact::is_revision_review(node)
+    {
+        return Ok(false);
+    }
+    let found = classify(&node_signals(db, task, assignment)?);
+    if super::review::checkout_drift_tx(db, task, assignment)?.is_some() || found.class != TECHNICAL
+    {
+        return Ok(false);
+    }
+    let previous: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='ASSIGNMENT_RETRIED'
+          AND json_extract(payload_json,'$.revision')=?
+          AND json_extract(payload_json,'$.reason')='review_diagnostic_failed')",
+        (task, revision),
+        |r| r.get(0),
+    )?;
+    if previous {
+        return Ok(false);
+    }
+    let raw: Option<String> = db.query_row(
+        "SELECT result_json FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?
+         AND assignment_ref=? AND stage='review' AND status='failed'",
+        (task, revision, node, assignment),
+        |r| r.get(0),
+    )?;
+    let Some(raw) = raw else { return Ok(false) };
+    let result: Value = serde_json::from_str(&raw)?;
+    if result["verdict"] != "INCOMPLETE"
+        || result["findings"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+        || !result["not_covered"].as_array().is_some_and(|items| {
+            !items.is_empty()
+                && items.iter().all(|item| {
+                    matches!(
+                        item["blocker"].as_str(),
+                        Some("missing_access" | "tool_unavailable")
+                    )
+                })
+        })
+    {
+        return Ok(false);
+    }
+    let failures: Vec<_> = result["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|check| check["outcome"] == "failed" && !super::worker_checks::resolved(check))
+        .collect();
+    let [check] = failures.as_slice() else {
+        return Ok(false);
+    };
+    let Some(reference) = check["tool_call_ref"].as_str().filter(|id| !id.is_empty()) else {
+        return Ok(false);
+    };
+    let Some(digest) = result["project_digest"].as_str().filter(|d| d.len() == 64) else {
+        return Ok(false);
+    };
+    let Some(review_digest) = result["review_digest"].as_str().filter(|d| d.len() == 64) else {
+        return Ok(false);
+    };
+    // The failed result was submitted against its original input binding. If it
+    // reported a blocked required file, changing a diagnostic will not substitute
+    // for that file's coverage.
+    let unchanged: bool = db.query_row(
+        "SELECT coalesce(count(*)>0 AND min(json_extract(payload_json,'$.revision_digest'))=?3
+          AND max(json_extract(payload_json,'$.revision_digest'))=?3,0)
+         FROM runtime_events WHERE task_id=?1 AND type='REVIEW_STARTED'
+          AND json_extract(payload_json,'$.assignment_ref')=?2",
+        (task, assignment, review_digest),
+        |r| r.get(0),
+    )?;
+    let packet_repairable: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events e
+         WHERE e.id=(SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='REVIEW_PACKET'
+          AND json_extract(payload_json,'$.assignment_ref')=?2)
+         AND NOT EXISTS(SELECT 1 FROM json_each(e.payload_json,'$.packet.changed_files.files') f,
+            json_each(?3,'$.not_covered') g WHERE json_extract(f.value,'$.required')=1
+            AND json_extract(f.value,'$.path')=json_extract(g.value,'$.item')))",
+        (task, assignment, &raw),
+        |r| r.get(0),
+    )?;
+    if !unchanged || !packet_repairable || check["evidence_strength"] != "verified" {
+        return Ok(false);
+    }
+    let receipts = db
+        .prepare(
+            "SELECT r.result_json FROM runtime_requests r JOIN trusted_channels c
+           ON c.channel_id=r.actor AND c.task_id=r.task_id
+         JOIN delegation_provisioning p ON p.task_id=c.task_id AND p.attempt_id=c.attempt_id
+         WHERE r.task_id=? AND p.idempotency_key=? AND r.operation='command_run'
+           AND json_extract(r.result_json,'$.tool_call_ref')=? LIMIT 2",
+        )?
+        .query_map((task, assignment, reference), |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let [receipt] = receipts.as_slice() else {
+        return Ok(false);
+    };
+    let receipt: Value = serde_json::from_str(receipt)?;
+    let argv: Vec<String> = serde_json::from_value(receipt["argv"].clone()).unwrap_or_default();
+    if receipt["revision_digest"] != digest
+        || receipt["profile"] != "read_only"
+        || !receipt["exit_code"].as_i64().is_some_and(|code| code != 0)
+        || receipt["complete"] != true
+        || !super::completion::diagnostic_command(&argv)
+        || receipt["output_truncated"] != false
+        || !receipt["failure"].is_null()
+    {
+        return Ok(false);
+    }
+    let failed = Failed {
+        node: node.into(),
+        assignment: assignment.into(),
+        class: TECHNICAL.into(),
+        obstacle: None,
+    };
+    if !retry_failed_tx(
+        db,
+        task,
+        &failed,
+        None,
+        json!({
+            "reason":"review_diagnostic_failed","previous_check":reference
+        }),
+    )? {
+        return Ok(false);
+    }
+    db.execute(
+        "UPDATE runtime_nodes SET objective=objective||? WHERE task_id=? AND revision=? AND node_id=?",
+        ("\nThe previous review ended after a diagnostic command failed. Start with the current review packet and obtain the missing evidence with a different approach, such as direct project reads or narrow read-only searches over relevant project paths. Keep private runtime paths out of searches. Complete independent review against the accepted goal and report remaining evidence gaps.", task, revision, node),
+    )?;
+    Ok(true)
 }
 
 /// A failed node of the current revision with its classification.
@@ -1719,7 +1986,10 @@ pub fn unparked_failure(db: &Connection, task: &str) -> CoreResult<bool> {
 }
 
 mod handoff;
-pub use handoff::{coordinator_handoff_retry_tx, handoff_trigger, has_local_handoff_failure, return_handoff_to_coordinator_tx, HandoffTrigger};
+pub use handoff::{
+    coordinator_handoff_retry_tx, handoff_trigger, has_local_handoff_failure,
+    return_handoff_to_coordinator_tx, HandoffTrigger,
+};
 
 /// Retry, at once, each parked node whose access action was resolved or whose
 /// external wait ended. Returns the retried nodes.
@@ -1728,10 +1998,15 @@ pub fn retry_unblocked_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Vec<St
 }
 
 pub(super) fn retry_unblocked_assignment_tx(
-    db: &Transaction<'_>, task: &str, assignment: Option<&str>,
+    db: &Transaction<'_>,
+    task: &str,
+    assignment: Option<&str>,
 ) -> CoreResult<Vec<String>> {
     let (state, _) = domain::task_tx(db, task)?;
-    if !matches!(state, TaskState::Executing | TaskState::Recovering | TaskState::Reviewing) {
+    if !matches!(
+        state,
+        TaskState::Executing | TaskState::Recovering | TaskState::Reviewing
+    ) {
         return Ok(Vec::new());
     }
     let mut retried = Vec::new();
@@ -1748,15 +2023,22 @@ pub(super) fn retry_unblocked_assignment_tx(
         if is_open(db, task, &f.class, id)? {
             continue;
         }
-        if f.class == OWNER_DECISION && !db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pending_questions WHERE task_id=? AND dedup_key=?
+        if f.class == OWNER_DECISION
+            && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pending_questions WHERE task_id=? AND dedup_key=?
              AND assignment_ref=? AND status='answered')",
-            (task, format!("obstacle:{id}"), &f.assignment), |r| r.get::<_, bool>(0),
-        )? {
+                (task, format!("obstacle:{id}"), &f.assignment),
+                |r| r.get::<_, bool>(0),
+            )?
+        {
             continue;
         }
-        let provenance = if f.class == OWNER_DECISION { json!({"decided_by":"owner"}) } else { json!({}) };
-        if retry_failed_tx(db, task, &f, id, provenance)? {
+        let provenance = if f.class == OWNER_DECISION {
+            json!({"decided_by":"owner"})
+        } else {
+            json!({})
+        };
+        if retry_failed_tx(db, task, &f, Some(id), provenance)? {
             retried.push(f.node);
         }
     }
@@ -1764,7 +2046,11 @@ pub(super) fn retry_unblocked_assignment_tx(
 }
 
 fn retry_failed_tx(
-    db: &Transaction<'_>, task: &str, f: &Failed, id: &str, mut evidence: Value,
+    db: &Transaction<'_>,
+    task: &str,
+    f: &Failed,
+    obstacle: Option<&str>,
+    mut evidence: Value,
 ) -> CoreResult<bool> {
     let (state, revision) = domain::task_tx(db, task)?;
     let previous: Option<String> = db
@@ -1788,11 +2074,12 @@ fn retry_failed_tx(
     let count: i64 = db.query_row(
         "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='ASSIGNMENT_RETRIED'
          AND json_extract(payload_json,'$.node')=? AND json_extract(payload_json,'$.revision')=?",
-        (task, &f.node, revision), |r| r.get(0),
+        (task, &f.node, revision),
+        |r| r.get(0),
     )?;
     evidence.as_object_mut().unwrap().extend(
         json!({"node":f.node,"revision":revision,"retry":count+1,"previous_assignment":f.assignment,
-            "previous_report":previous,"failure_class":f.class,"obstacle":id,"obstacle_retry":true})
+            "previous_report":previous,"failure_class":f.class,"obstacle":obstacle,"obstacle_retry":obstacle.is_some()})
             .as_object().unwrap().clone(),
     );
     event_tx(db, task, "ASSIGNMENT_RETRIED", evidence)?;
@@ -1800,56 +2087,91 @@ fn retry_failed_tx(
 }
 
 pub fn coordinator_retry_decision_tx(
-    db: &Transaction<'_>, task: &str, channel: &str, key: &str, arguments: &Value,
+    db: &Transaction<'_>,
+    task: &str,
+    channel: &str,
+    key: &str,
+    arguments: &Value,
 ) -> CoreResult<Value> {
-    super::request_tx(db, task, channel, key, "owner_decision_retry", arguments, || {
-        let trigger = decision_for_channel(db, task, channel)?;
-        if arguments["obstacle"] != trigger.obstacle.as_str() {
-            return refuse("owner_decision_not_current");
-        }
-        let brief = arguments["refined_brief"].as_str().unwrap_or_default().trim();
-        let answer = arguments["owner_question_id"].as_str().unwrap_or_default();
-        if brief.is_empty() {
-            return refuse("owner_decision_brief_required");
-        }
-        // This proves the cited owner answer exists, not that the model's
-        // interpretation is correct. Neither the receipt nor the brief grants
-        // permission, changes scope or overrides any existing consent gate.
-        let answered: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pending_questions WHERE task_id=? AND id=?
+    super::request_tx(
+        db,
+        task,
+        channel,
+        key,
+        "owner_decision_retry",
+        arguments,
+        || {
+            let trigger = decision_for_channel(db, task, channel)?;
+            if arguments["obstacle"] != trigger.obstacle.as_str() {
+                return refuse("owner_decision_not_current");
+            }
+            let brief = arguments["refined_brief"]
+                .as_str()
+                .unwrap_or_default()
+                .trim();
+            let answer = arguments["owner_question_id"].as_str().unwrap_or_default();
+            if brief.is_empty() {
+                return refuse("owner_decision_brief_required");
+            }
+            // This proves the cited owner answer exists, not that the model's
+            // interpretation is correct. Neither the receipt nor the brief grants
+            // permission, changes scope or overrides any existing consent gate.
+            let answered: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pending_questions WHERE task_id=? AND id=?
              AND status='answered' AND answer_source IN ('text','elicitation')
              AND length(trim(answer_text))>0 AND dedup_key NOT LIKE 'native_permission:%')",
-            (task, answer), |r| r.get(0),
-        )?;
-        if !answered {
-            return refuse("owner_decision_prior_answer_required");
-        }
-        // Only an answer whose whole question and answer this turn received can
-        // settle the decision: a clipped preview may omit a decisive condition.
-        if !crate::recovery_context::owner_answer_delivered_completely(db, task, channel, answer)? {
-            return refuse("owner_decision_prior_answer_incomplete");
-        }
-        let failed = Failed { node: trigger.node, assignment: trigger.assignment,
-            class: OWNER_DECISION.to_owned(), obstacle: Some(trigger.obstacle.clone()) };
-        if !retry_failed_tx(db, task, &failed, &trigger.obstacle,
-            json!({"decided_by":"coordinator","channel_id":channel,"owner_question_id":answer,"refined_brief":brief}))?
-        {
-            return refuse("owner_decision_not_current");
-        }
-        Ok(json!({"node":failed.node,"obstacle":trigger.obstacle,"decided_by":"coordinator","status":"pending"}))
-    })
+                (task, answer),
+                |r| r.get(0),
+            )?;
+            if !answered {
+                return refuse("owner_decision_prior_answer_required");
+            }
+            // Only an answer whose whole question and answer this turn received can
+            // settle the decision: a clipped preview may omit a decisive condition.
+            if !crate::recovery_context::owner_answer_delivered_completely(
+                db, task, channel, answer,
+            )? {
+                return refuse("owner_decision_prior_answer_incomplete");
+            }
+            let failed = Failed {
+                node: trigger.node,
+                assignment: trigger.assignment,
+                class: OWNER_DECISION.to_owned(),
+                obstacle: Some(trigger.obstacle.clone()),
+            };
+            if !retry_failed_tx(
+                db,
+                task,
+                &failed,
+                Some(&trigger.obstacle),
+                json!({"decided_by":"coordinator","channel_id":channel,"owner_question_id":answer,"refined_brief":brief}),
+            )? {
+                return refuse("owner_decision_not_current");
+            }
+            Ok(
+                json!({"node":failed.node,"obstacle":trigger.obstacle,"decided_by":"coordinator","status":"pending"}),
+            )
+        },
+    )
 }
 
 /// Return the clarification attached to the most recent retry of this node.
 pub fn retry_decision_brief(
-    db: &Connection, task: &str, node: &str, revision: i64,
+    db: &Connection,
+    task: &str,
+    node: &str,
+    revision: i64,
 ) -> CoreResult<Option<String>> {
-    Ok(db.query_row(
-        "SELECT json_extract(payload_json,'$.refined_brief') FROM runtime_events
+    Ok(db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.refined_brief') FROM runtime_events
          WHERE task_id=? AND type='ASSIGNMENT_RETRIED' AND json_extract(payload_json,'$.node')=?
          AND json_extract(payload_json,'$.revision')=? ORDER BY id DESC LIMIT 1",
-        (task, node, revision), |r| r.get(0),
-    ).optional()?.flatten())
+            (task, node, revision),
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
 }
 
 /// Legacy obstacle continuation for an idle plan. A node-local owner question
@@ -2104,14 +2426,26 @@ pub fn due_waits(db: &Connection, task: &str, now: i64) -> CoreResult<Vec<Value>
 
 /// Close outstanding obstacles in the terminal transition, without granting access
 /// or treating the terminal disposition as a successful probe.
-pub(super) fn close_terminal_tx(db: &Transaction<'_>, task: &str, state: TaskState) -> CoreResult<()> {
+pub(super) fn close_terminal_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    state: TaskState,
+) -> CoreResult<()> {
     for action in open_actions(db, task)? {
-        event_tx(db, task, "OWNER_ACTION_RESOLVED",
-            json!({"id":action["id"],"by":"task_terminal","state":state}))?;
+        event_tx(
+            db,
+            task,
+            "OWNER_ACTION_RESOLVED",
+            json!({"id":action["id"],"by":"task_terminal","state":state}),
+        )?;
     }
     for wait in open_waits(db, task)? {
-        event_tx(db, task, "EXTERNAL_WAIT_ENDED",
-            json!({"id":wait["id"],"reason":"task_terminal","state":state}))?;
+        event_tx(
+            db,
+            task,
+            "EXTERNAL_WAIT_ENDED",
+            json!({"id":wait["id"],"reason":"task_terminal","state":state}),
+        )?;
     }
     db.execute("UPDATE pending_questions SET status='cancelled',answered_at=? WHERE task_id=? AND status='open'",
         (crate::now(), task))?;
@@ -2136,7 +2470,9 @@ pub fn claim_environment_rechecks_tx(
         if action["environment_status"] == present {
             continue;
         }
-        let Some(id) = action["id"].as_str() else { continue };
+        let Some(id) = action["id"].as_str() else {
+            continue;
+        };
         let previous: Option<(i64, i64)> = db.query_row(
             "SELECT json_extract(payload_json,'$.attempt'),json_extract(payload_json,'$.next_check_at')
              FROM runtime_events WHERE task_id=? AND type='OWNER_ACTION_RECHECK_SCHEDULED'
@@ -2146,9 +2482,15 @@ pub fn claim_environment_rechecks_tx(
         if previous.is_some_and(|(_, due)| due > now) {
             continue;
         }
-        let attempt = previous.map_or(0, |(n, _)| n).clamp(0, BACKOFF.len() as i64) as usize;
-        event_tx(db, task, "OWNER_ACTION_RECHECK_SCHEDULED",
-            json!({"id":id,"attempt":attempt+1,"next_check_at":now.saturating_add(backoff(attempt))}))?;
+        let attempt = previous
+            .map_or(0, |(n, _)| n)
+            .clamp(0, BACKOFF.len() as i64) as usize;
+        event_tx(
+            db,
+            task,
+            "OWNER_ACTION_RECHECK_SCHEDULED",
+            json!({"id":id,"attempt":attempt+1,"next_check_at":now.saturating_add(backoff(attempt))}),
+        )?;
         claimed.push(id.to_owned());
     }
     Ok(claimed)

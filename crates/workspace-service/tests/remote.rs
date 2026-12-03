@@ -299,8 +299,16 @@ async fn scenario() {
             json!({"surface":"config.mcp.marketplace.install","draft":{}}),
         ),
     ] {
-        let reply = call(&mut stream, "machine.call", json!({"op":op,"params":params})).await;
-        assert_eq!(reply["result"]["code"], "unsupported_action", "{op}: {reply}");
+        let reply = call(
+            &mut stream,
+            "machine.call",
+            json!({"op":op,"params":params}),
+        )
+        .await;
+        assert_eq!(
+            reply["result"]["code"], "unsupported_action",
+            "{op}: {reply}"
+        );
     }
     // Owner-only and machine-bound methods are answered by the tunnel, not forwarded.
     for (method, params) in [
@@ -318,20 +326,59 @@ async fn scenario() {
             "machine.call",
             json!({"op":"repo.file.save","projectId":"p","params":{}}),
         ),
-        ("machine.call", json!({"op":"repo.file.lease.acquire","projectId":"p","params":{"file":"a.txt"}})),
-        ("machine.call", json!({"op":"project.paste_file","projectId":"p","params":{"action":"stage"}})),
-        ("machine.call", json!({"op":"project.paste_file","projectId":"p","params":{"action":"save","confirmed":true}})),
-        ("machine.call", json!({"op":"repo.file.lease.renew","projectId":"p","params":{"file":"a.txt"}})),
-        ("machine.call", json!({"op":"repo.file.lease.release","projectId":"p","params":{"file":"a.txt"}})),
-        ("machine.call", json!({"op":"repo.file.lease.status","projectId":"p","params":{"file":"a.txt"}})),
+        (
+            "machine.call",
+            json!({"op":"repo.file.lease.acquire","projectId":"p","params":{"file":"a.txt"}}),
+        ),
+        (
+            "machine.call",
+            json!({"op":"project.paste_file","projectId":"p","params":{"action":"stage"}}),
+        ),
+        (
+            "machine.call",
+            json!({"op":"project.paste_file","projectId":"p","params":{"action":"save","confirmed":true}}),
+        ),
+        (
+            "machine.call",
+            json!({"op":"repo.file.lease.renew","projectId":"p","params":{"file":"a.txt"}}),
+        ),
+        (
+            "machine.call",
+            json!({"op":"repo.file.lease.release","projectId":"p","params":{"file":"a.txt"}}),
+        ),
+        (
+            "machine.call",
+            json!({"op":"repo.file.lease.status","projectId":"p","params":{"file":"a.txt"}}),
+        ),
         ("service.subscribe.code", json!({})),
-        ("machine.call", json!({"op":"repo.lsp.open","projectId":"p","params":{"file":"a.rs","text":"fn main() {}","version":1}})),
-        ("machine.call", json!({"op":"repo.lsp.change","projectId":"p","params":{}})),
-        ("machine.call", json!({"op":"repo.lsp.definition","projectId":"p","params":{}})),
-        ("machine.call", json!({"op":"repo.lsp.close","projectId":"p","params":{}})),
-        ("machine.call", json!({"op":"repo.lsp.status","projectId":"p","params":{}})),
-        ("machine.call", json!({"op":"repo.lsp.settings","params":{}})),
-        ("machine.call", json!({"op":"machine.update","params":{"patch":{"rustAnalyzerPath":"/does-not-exist"}}})),
+        (
+            "machine.call",
+            json!({"op":"repo.lsp.open","projectId":"p","params":{"file":"a.rs","text":"fn main() {}","version":1}}),
+        ),
+        (
+            "machine.call",
+            json!({"op":"repo.lsp.change","projectId":"p","params":{}}),
+        ),
+        (
+            "machine.call",
+            json!({"op":"repo.lsp.definition","projectId":"p","params":{}}),
+        ),
+        (
+            "machine.call",
+            json!({"op":"repo.lsp.close","projectId":"p","params":{}}),
+        ),
+        (
+            "machine.call",
+            json!({"op":"repo.lsp.status","projectId":"p","params":{}}),
+        ),
+        (
+            "machine.call",
+            json!({"op":"repo.lsp.settings","params":{}}),
+        ),
+        (
+            "machine.call",
+            json!({"op":"machine.update","params":{"patch":{"rustAnalyzerPath":"/does-not-exist"}}}),
+        ),
         ("brand.new", json!({})),
     ] {
         let reply = call(&mut stream, method, params).await;

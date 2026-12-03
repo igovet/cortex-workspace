@@ -3,6 +3,7 @@ import { Dynamic } from "solid-js/web";
 import { WsContext } from "./ctx";
 import { bareFileReference, fileReference, ResultLink, ResultScope } from "./result-links";
 import { parse, tokenize, type Block, type Token } from "./markdown";
+import { exactReportId, maskReportIds, ReportLink, reportParts } from "./report-links";
 import { CopyCode } from "./message-copy";
 
 export type { Block } from "./markdown";
@@ -10,7 +11,7 @@ export type { Block } from "./markdown";
 /** Render supplied Markdown as text nodes and known elements, never executable HTML. */
 const unescape = (text: string) => text.replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\]\\^_`{|}~])/g, "$1");
 /** Plain snippets share prose unescaping without changing literal code. */
-export const resultPreview = (text: string) => text.split(/(```[\s\S]*?```|`[^`]+`)/g).map(part => part.startsWith("`") ? part : decodeEntities(unescape(part))).join("");
+export const resultPreview = (text: string) => maskReportIds(text.split(/(```[\s\S]*?```|`[^`]+`)/g).map(part => part.startsWith("`") ? part : decodeEntities(unescape(part))).join(""));
 
 /** Named character references a model writes in Markdown; any other name stays as written, as CommonMark leaves unknown ones. */
 const NAMED: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: "\u00a0", ensp: "\u2002", emsp: "\u2003", thinsp: "\u2009",
@@ -47,7 +48,7 @@ function imageRef(alt: string, raw: string, links: Links): JSX.Element {
 }
 /** `bare`: a single file name in prose (`README.md`) is a tentative link too, as it is in a code span: an owner's own text
  *  (a task description) names files without backticks. It becomes a link only when the checkout lists that file. */
-type Links = { paths: boolean; inert?: boolean; label?: boolean; bare?: boolean; markLink?: () => void };
+type Links = { paths: boolean; inert?: boolean; baseFile?: string; explicitPaths?: boolean; label?: boolean; bare?: boolean; markLink?: () => void };
 function renderLink(links: Links, props: Parameters<typeof ResultLink>[0]) {
   links.markLink?.();
   return <ResultLink {...props} />;
@@ -73,8 +74,13 @@ function trimUrl(token: string): string {
   }
   return token.slice(0, end);
 }
+function renderReport(links: Links, id: string, label?: JSX.Element) {
+  links.markLink?.();
+  return <ReportLink id={id}>{label}</ReportLink>;
+}
 function prose(text: string, links: Links): JSX.Element {
-  if (!links.paths) return text;
+  const plain = (value: string) => links.inert ? value : links.label ? maskReportIds(value) : reportParts(value, id => renderReport(links, id));
+  if (!links.paths) return plain(text);
   // A whole http(s) URL is one token (handed to the safe opener). Don't pick a suffix out of another URI or path; keep a `~/` prefix.
   const candidates = /https?:\/\/[^\s<>"'`]+|(?<![\p{L}\d_./:@%\\~-])(?:~\/|\/|(?:\.\.?\/)+)?[\p{L}\d_./-]+(?::\d+(?::\d+)?|#L\d+)?/gu;
   const out: JSX.Element[] = [];
@@ -84,19 +90,21 @@ function prose(text: string, links: Links): JSX.Element {
     if (/^https?:\/\//i.test(match[0])) {
       const url = trimUrl(match[0]);
       if (!/^https?:\/\/[^/\s]+/i.test(url)) continue;
-      out.push(text.slice(at, start), renderLink(links, { href: url, children: url }));
+      out.push(plain(text.slice(at, start)), renderLink(links, { href: url, children: url }));
       at = start + url.length;
       continue;
     }
     const token = match[0].replace(/\.+$/, "");
     const ref = fileReference(token) ?? (links.bare ? bareFileReference(token) : undefined);
     if (!ref) continue;
-    out.push(text.slice(at, start), renderLink(links, { href: "#", reference: ref, children: token }));
+    out.push(plain(text.slice(at, start)), renderLink(links, { href: "#", reference: ref, children: token }));
     at = start + token.length;
   }
-  out.push(text.slice(at));
+  out.push(plain(text.slice(at)));
   return out;
 }
+const plainCode = (span: string, links: Links) =>
+  links.inert ? span : links.label ? maskReportIds(span) : reportParts(span, id => renderReport(links, id));
 /** Inline Markdown from the shared tokens (`markdown.ts`), the same ones the writing area paints under the owner's text. */
 function render(text: string, tokens: Token[], links: Links): JSX.Element[] {
   return tokens.map((k): JSX.Element => {
@@ -106,8 +114,10 @@ function render(text: string, tokens: Token[], links: Links): JSX.Element[] {
       case "br": return <br />;
       case "esc": return part(k.s + 1, k.e);
       case "code": {
-        const span = part(k.a, k.b), ref = links.paths ? fileReference(span.trim()) ?? bareFileReference(span.trim()) : undefined;
-        return <code>{ref ? renderLink(links, { href: "#", reference: ref, children: span }) : span}</code>;
+        const span = part(k.a, k.b);
+        if (!links.inert && !links.label && exactReportId.test(span.trim())) return renderReport(links, span.trim());
+        const ref = links.paths ? fileReference(span.trim()) ?? bareFileReference(span.trim()) : undefined;
+        return <code>{ref ? renderLink(links, { href: "#", reference: ref, children: span }) : plainCode(span, links)}</code>;
       }
       case "strong": return <strong>{render(text, k.kids, links)}</strong>;
       case "em": return <em>{render(text, k.kids, links)}</em>;
@@ -115,15 +125,23 @@ function render(text: string, tokens: Token[], links: Links): JSX.Element[] {
       case "image": return imageRef(part(k.a, k.b), part(k.u, k.v), links);
       case "link": {
         const href = safeHref(part(k.u, k.v));
+        const reportDestination = href?.replace(/^#/, "");
+        if (!links.inert && !links.label && reportDestination && exactReportId.test(reportDestination)) return renderReport(links, reportDestination);
         const label = render(text, k.kids, { ...links, paths: false, label: true });
-        return href && !links.label ? renderLink(links, { href: /^\w[\w.-]*:\d/.test(href) ? "#" : href, reference: links.paths ? markdownFile(href) : undefined, inert: links.inert, children: label }) : label;
+        const file = href && (links.paths || links.explicitPaths) ? markdownFile(href) : undefined;
+        if (file && links.baseFile && !/^(?:\/|~\/)/.test(file.path)) {
+          const directory = links.baseFile.slice(0, links.baseFile.lastIndexOf("/") + 1);
+          file.path = directory + file.path;
+        }
+        return href && !links.label ? renderLink(links, { href: /^\w[\w.-]*:\d/.test(href) ? "#" : href, reference: file, inert: links.inert, children: label }) : label;
       }
     }
   });
 }
 const inline = (text: string, links: Links): JSX.Element => render(text, tokenize(text), links);
 function useLinks(inert?: boolean): Links {
-  return { paths: !!useContext(WsContext) && !!useContext(ResultScope) && !inert, inert };
+  const scoped = !!useContext(WsContext) && !!useContext(ResultScope);
+  return { paths: scoped && !inert, explicitPaths: scoped, inert };
 }
 /** Question controls use only phrasing markup and the same link handling as the timeline. */
 export function createInlineResultText(text: () => string) {
@@ -164,8 +182,8 @@ export function reuseBlocks(next: Block[], previous: Block[]): Block[] {
   for (const b of previous) { const key = JSON.stringify(b), list = pool.get(key); if (list) list.push(b); else pool.set(key, [b]); }
   return next.map(b => pool.get(JSON.stringify(b))?.shift() ?? b);
 }
-export function ResultText(props: { text?: string; breaks?: boolean; inertLinks?: boolean; bareNames?: boolean }) {
-  const links = { ...useLinks(props.inertLinks), bare: props.bareNames };
+export function ResultText(props: { text?: string; breaks?: boolean; inertLinks?: boolean; baseFile?: string; bareNames?: boolean }) {
+  const links = { ...useLinks(props.inertLinks), baseFile: props.baseFile, bare: props.bareNames };
   const text = createMemo(() => props.text ?? "");
   const blocks = createMemo<Block[]>(previous => reuseBlocks(parse(text(), props.breaks), previous), []);
   return <div class="ws-result-copy"><Blocks links={links} blocks={blocks()} /></div>;

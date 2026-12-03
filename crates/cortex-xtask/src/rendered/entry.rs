@@ -15,8 +15,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub(super) const PROJECTS: [&str; 5] = ["journey", "second", "terminal", "voice", "attachments"];
-const STAGES: [&str; 9] = [
+const STAGES: [&str; 11] = [
     "common",
+    "typography",
+    "conversation-workers",
     "lifecycle",
     "baseline",
     "controls",
@@ -173,7 +175,13 @@ pub fn inside(cli: &Cli) -> Res<i32> {
         .arg(&tmp.0)
         .stderr(Stdio::null())
         .process_group(0);
-    for name in ["only", "journey-wayland", "baseline", "peer-timing", "history-delivery"] {
+    for name in [
+        "only",
+        "journey-wayland",
+        "baseline",
+        "peer-timing",
+        "history-delivery",
+    ] {
         if let Some(value) = cli.flag(name) {
             command.args([format!("--{name}"), value.to_string()]);
         }
@@ -293,7 +301,11 @@ pub(super) fn session(cli: &Cli) -> Res<i32> {
     for name in PROJECTS {
         // The coordinator question scenario belongs to the journey project; the others take the engine's plain path.
         let scenario = if name == "journey" {
-            "reconcile-question"
+            if cli.flag("only") == Some("conversation-workers") {
+                "reconcile-question-edited"
+            } else {
+                "reconcile-question"
+            }
         } else {
             ""
         };

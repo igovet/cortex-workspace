@@ -199,6 +199,9 @@ pub(crate) enum ResultTarget {
     Url {
         url: String,
     },
+    Reveal {
+        path: String,
+    },
     File {
         path: String,
         line: Option<u64>,
@@ -240,9 +243,8 @@ fn result_file(path: &str) -> Result<(PathBuf, std::fs::Metadata), String> {
     if !requested.is_absolute() || path.len() > 4096 || path.chars().any(char::is_control) {
         return Err("Only an absolute local file path can be opened.".into());
     }
-    let artifact = result_artifact(requested);
     let private = "Files in private Cortex or Git directories cannot be opened from a result.";
-    if artifact && private_artifact_path(requested) {
+    if private_artifact_path(requested) {
         return Err(private.into());
     }
     let path = std::fs::canonicalize(requested)
@@ -253,7 +255,7 @@ fn result_file(path: &str) -> Result<(PathBuf, std::fs::Metadata), String> {
     if !metadata.is_file() {
         return Err("Only an existing regular file can be opened.".into());
     }
-    if artifact && private_artifact_path(&path) {
+    if private_artifact_path(&path) {
         return Err(private.into());
     }
     Ok((path, metadata))
@@ -317,6 +319,10 @@ async fn open_result_target_with(
             args.push(url.into());
             launch(&program, &args, "The system could not open this link.").await
         }
+        ResultTarget::Reveal { path } => {
+            let (path, _) = result_file(&path)?;
+            reveal_file(path.to_str().ok_or("This file could not be found.")?).await
+        }
         ResultTarget::File { path, line, column } => {
             let artifact = result_artifact(Path::new(&path));
             let (file, meta) = result_file(&path)?;
@@ -336,16 +342,7 @@ async fn open_result_target_with(
                 };
                 return launch(&editor, &args, "VS Code could not open this file.").await;
             }
-            // A system file handler must not be used to hand off a launcher or an executable.
-            if meta.permissions().mode() & 0o111 != 0
-                || file
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("desktop"))
-            {
-                return Err(
-                    "This file needs an editor; it was not sent to the default app.".into(),
-                );
-            }
+            check_default_type(&file, &meta)?;
             let (program, prefix) = system().ok_or(if artifact {
                 "No system file opener is installed."
             } else {
@@ -356,6 +353,26 @@ async fn open_result_target_with(
             launch(&program, &args, "The default app could not open this file.").await
         }
     }
+}
+
+/// A system file handler must never interpret a launcher or executable as a file to run.
+pub(crate) fn check_default_file(file: &Path) -> Result<(), String> {
+    let meta = file
+        .metadata()
+        .map_err(|_| "This file could not be opened.")?;
+    check_default_type(file, &meta)
+}
+
+fn check_default_type(file: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
+    if !meta.is_file()
+        || meta.permissions().mode() & 0o111 != 0
+        || file
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("desktop"))
+    {
+        return Err("This file needs an editor; it was not sent to the default app.".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -522,6 +539,28 @@ mod result_target_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[tokio::test]
+    async fn refuses_revealing_an_alias_into_a_private_directory() {
+        let root = super::tests::folder("result-reveal");
+        let git = root.join(".git");
+        std::fs::create_dir(&git).unwrap();
+        let private = git.join("private.txt");
+        std::fs::write(&private, "fixture").unwrap();
+        let alias = root.join("alias.txt");
+        std::os::unix::fs::symlink(&private, &alias).unwrap();
+
+        let error = open_result_target(ResultTarget::Reveal {
+            path: alias.to_str().unwrap().into(),
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "Files in private Cortex or Git directories cannot be opened from a result."
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn validates_result_urls_and_files_without_launching() {
         for url in [
@@ -555,14 +594,22 @@ mod result_target_tests {
 }
 
 /// VS Code's arguments for a folder, or for a file at a line inside that folder.
-pub fn vs_code_args(root: &str, file: Option<&str>, line: u64) -> Vec<OsString> {
+pub fn vs_code_args(
+    root: &str,
+    file: Option<&str>,
+    line: u64,
+    column: Option<u64>,
+) -> Vec<OsString> {
     match file {
         None => ["--reuse-window", "--", root].map(OsString::from).to_vec(),
         Some(file) => vec![
             "--reuse-window".into(),
             root.into(),
             "--goto".into(),
-            format!("{file}:{line}").into(),
+            match column.filter(|column| *column > 0) {
+                Some(column) => format!("{file}:{line}:{column}").into(),
+                None => format!("{file}:{line}").into(),
+            },
         ],
     }
 }
@@ -733,11 +780,11 @@ mod tests {
     #[test]
     fn a_folder_ends_the_options_and_a_file_opens_at_its_line() {
         assert_eq!(
-            vs_code_args("/p", None, 1),
+            vs_code_args("/p", None, 1, None),
             ["--reuse-window", "--", "/p"].map(OsString::from)
         );
         assert_eq!(
-            vs_code_args("/p", Some("/p/a b.txt"), 12),
+            vs_code_args("/p", Some("/p/a b.txt"), 12, None),
             ["--reuse-window", "/p", "--goto", "/p/a b.txt:12"].map(OsString::from)
         );
     }

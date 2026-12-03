@@ -1,5 +1,6 @@
+import { isOpen } from "./invariants";
 import type { McpServer, ConnectResult } from "./index";
-import type { Acceptance, Activity, CommandOutput, CommandOutputRead, Decision, EngineWeeklyUsage, LiveSprintGraph, Machine, Message, Project, ProjectRepo, SessionOptions, Sprint, Task, TaskChanges, TaskSession, TimelineEntry, Worker, WorkspaceCommand, WorkspaceState } from "./types";
+import type { Acceptance, Activity, EditDiffRef, EditDiffPage, CommandOutput, CommandOutputRead, Decision, EngineWeeklyUsage, LiveSprintGraph, Machine, Message, Project, ProjectRepo, SessionOptions, Sprint, Task, TaskChanges, TaskSession, TimelineEntry, Worker, WorkspaceCommand, WorkspaceState } from "./types";
 
 /** A label only. An opaque saved result version must not be printed as an ordinal. */
 export const acceptedVersionSuffix = (acceptance?: Acceptance | null): string => {
@@ -21,9 +22,9 @@ export type ProjectSlice = { project: Project; tasks: Task[]; sessions: TaskSess
 /** A confirmed snapshot. `version` is a decimal string, and a store installs only a newer one.
  * `standIn`: a project's empty placeholder (not activated, or its Cortex away), not a read of what it holds. A real read of a project with
  * no task yet is at version "0" too, so the version alone never tells the two apart. */
-export type ProjectionUpdate = { kind: "projection"; version: string; standIn?: true } & ({ scope: "workspace"; state: WorkspaceState } | { scope: "project"; slice: ProjectSlice });
+export type ProjectionUpdate = { kind: "projection"; version: string; standIn?: true } & ({ scope: "workspace"; state: WorkspaceState } | { scope: "project"; slice: ProjectSlice; generation?: string; patchedTaskIds?: readonly string[] });
 /** What the owner decided about a task. The runtime knows nothing of these, so they come from the machine and sit over its facts. */
-export type TaskOverlay = Partial<Pick<Task, "title" | "titleState" | "projectReleaseQualification" | "releaseQualification" | "acceptance" | "reviewActions" | "integrationFacts" | "closedAs" | "doneAt" | "archive" | "archiveHold" | "targetBranch" | "sprintId" | "dependencies" | "integration" | "notVerifiedByCortex" | "purgeBlocker" | "work" | "checkout" | "settings" | "result" | "conflict" | "merge" | "resolvedBy" | "writeDenials" | "spend" | "reworkAvailable" | "resultReworkAvailable" | "reworkUnavailableReason" | "reworkWarnings" | "reworkVersion" | "reworkOwnerEpoch" | "reworkExecutionId" | "sprintRoute" | "workerPlan">> & {
+export type TaskOverlay = Partial<Pick<Task, "title" | "titleState" | "projectReleaseQualification" | "releaseQualification" | "acceptance" | "reviewActions" | "integrationFacts" | "closedAs" | "doneAt" | "archive" | "archiveHold" | "targetBranch" | "sprintId" | "dependencies" | "integration" | "notVerifiedByCortex" | "purgeBlocker" | "work" | "checkout" | "checkoutBranch" | "checkoutBranchSelection" | "settings" | "result" | "conflict" | "merge" | "resolvedBy" | "writeDenials" | "spend" | "reworkAvailable" | "resultReworkAvailable" | "reworkUnavailableReason" | "reworkWarnings" | "reworkVersion" | "reworkOwnerEpoch" | "reworkExecutionId" | "sprintRoute" | "workerPlan">> & {
   status?: "ready_to_merge" | "done"; automaticReady?: boolean; planning?: boolean; purged?: boolean; retiredPlanner?: boolean;
   /** Latest coordinator attempt clock and reported usage, read with task facts. */
   coordinatorMetrics?: Pick<TaskSession["coordinator"], "elapsedMs" | "runningSince" | "usage">;
@@ -56,7 +57,7 @@ export type CatalogueState = { running: boolean; failed: { connectionId: string;
 export type MachineFacts = { machineId: string; patch: Partial<Machine>; engineUsage?: EngineWeeklyUsage[]; options?: SessionOptions; catalogue?: CatalogueState };
 /** One verified conversation for an already installed project version and execution. */
 export type ConversationUpdate = { kind: "conversation"; projectId: string; executionId: string; version: string; confirmedAt?: number;
-  conversation: Pick<TaskSession, "taskId" | "timeline" | "decisions" | "historyRead" | "historyEarlier"> & {
+  conversation: Pick<TaskSession, "taskId" | "timeline" | "decisions" | "historyRead" | "historyEarlier" | "historyLater"> & {
     conversationRead?: {state:"ready"} | TaskSession["historyRead"]; orderedConversation?: boolean;
   };
 };
@@ -66,7 +67,7 @@ export type RepositoryUpdate = { kind: "repository"; projectId: string; read: Re
 export type PortUpdate = RepositoryUpdate | { kind: "preview"; slice: ProjectSlice; facts: ProjectFacts } | { kind: "enrichment"; update: ProjectionUpdate } | { kind: "project_state"; project: Project; issue: string | null; cause?: string | null } | { kind: "project_migration"; projectId: string; active: boolean } | { kind: "delta"; update: ProjectionUpdate } | { kind: "registry"; projectIds: string[] } | ProjectionUpdate | { kind: "connection"; connection: PortConnection } | { kind: "facts"; facts: ProjectFacts } | { kind: "machine"; facts: MachineFacts }
   /** With `projectId`: that project's events arrived, so its tasks and facts are read again. Without: what the machine can
    *  do changed (a resubscribe, a registry change), so everything is read again. */
-  | { kind: "refresh"; projectId?: string } | ConversationUpdate;
+  | { kind: "refresh"; projectId?: string; full?: true } | ConversationUpdate | { kind: "conversation_evicted"; projectId: string; taskId: string; executionId: string };
 
 export type CommandEnvelope = {
   requestId: string; operation: WorkspaceCommand["type"];
@@ -92,11 +93,15 @@ export type DirectorySearch = { query: string; home: string; entries: DirectoryE
  * `fresh` bypasses repository cache age; `full` rereads all projects even after event invalidations were consumed.
  * `machine.overview` is read on demand, when a screen that shows its fields opens; startup never asks for it.
  */
-export type QueryParameters = { "capabilities.get": Record<string, never>; "project.snapshot": { projectId?: string; full?: boolean }; "project.facts": { projectId?: string; fresh?: boolean; git?: boolean }; "machine.facts": Record<string, never>; "machine.overview": Record<string, never> };
+export type QueryParameters = { "capabilities.get": Record<string, never>; "project.snapshot": { projectId?: string; full?: boolean }; "project.facts": { projectId?: string; taskId?: string; fresh?: boolean; git?: boolean; onOpen?: boolean }; "machine.facts": Record<string, never>; "machine.overview": Record<string, never> };
 export type QueryResults = { "capabilities.get": PortCapabilities; "project.snapshot": ProjectionUpdate[]; "project.facts": ProjectFacts[]; "machine.facts": MachineFacts[]; "machine.overview": MachineFacts[] };
 export type QueryOperation = keyof QueryResults;
 
+export type BranchRead = { branch: string; headSha: string; commits?: import("./types").Commit[]; directory?: string; entries?: Array<{ name: string; path: string; kind: "file" | "directory" | "symlink" | "submodule" }>; path?: string; text?: string | null };
+
 export interface WorkspacePort {
+  /** Read an exact local branch without changing any checkout. */
+  readBranch?(projectId: string, branch: string, location: { directory?: string; file?: string; headSha?: string }): Promise<BranchRead>;
   readonly mode: PortMode;
   /** True while the port reads each project's facts apart from its board and may deliver either late, project by project (a list built from one before the other would reshuffle). */
   readonly readsFacts?: boolean;
@@ -106,6 +111,8 @@ export interface WorkspacePort {
   command(envelope: CommandEnvelope): Promise<CommandReceipt>;
   subscribe(listener: (update: PortUpdate) => void): () => void;
   /** Desktop owner only. Omit offset for a preview, otherwise read retained bytes from that offset. */
+  readCheckoutFileDiff?(projectId: string, checkoutId: string, path: string): Promise<import("./types").GitFile[]>;
+  readEditDiff?(request: EditDiffRef & { projectId: string; taskId: string; path: string; offset?: number }): Promise<EditDiffPage>;
   readCommandOutput?(request: CommandOutputRead): Promise<CommandOutput>;
   /** One file of a checkout, read when it is opened. A port with no files has none. */
   /** With a project, a stored environment value is kept from that project's registry instead of the machine's. */
@@ -130,15 +137,18 @@ export interface WorkspacePort {
   searchDirectories?(request: { machineId: string; session: string; query: string; limit?: number }): Promise<DirectorySearch>;
   cancelDirectorySearch?(machineId: string, session: string): Promise<void>;
   readWorkerActivity?(taskId: string, workerId: string, cursor?: string): Promise<Pick<Worker, "activity" | "activityCursor" | "messages">>;
-  readReport?(taskId: string, reportId: string, cursor?: string): Promise<import("@cortex/workspace-contract").ReportPage>;
+  readReport?(taskId: string, reportId: string, cursor?: string, limit?: number): Promise<import("@cortex/workspace-contract").ReportPage>;
   /** Retry a Git snapshot without rereading the board. The answer arrives as a project-scoped update. */
   retryRepository?(projectId: string): void;
   /** Reads one task's retained conversation again now, after a read that did not complete. The result arrives as an update. */
   retryHistory?(taskId: string): void;
+  /** A closed conversation should reopen at this retained row, or at its end when omitted. */
+  rememberConversation?(projectId: string, taskId: string, executionId: string, rowId?: string): void;
   /** Reads the next older part of a task's conversation, when only its latest part is held (`historyEarlier`). The rows
    *  arrive as an update and are put before the ones held; a failed read says so on `historyEarlier`. The optional
    *  tool view tells the reader whether a fold of only runtime steps will be shown. */
   loadEarlierHistory?(taskId: string, showAllTools?: () => boolean): void;
+  loadLaterHistory?(taskId: string, latest?: boolean): void;
   /**
    * A screen on view shows one project's facts (`facts`: workers, reviews, queued messages) or its Git data (`git`: the
    * repository snapshot, task diffs, branches). The port reads only what some screen holds interest in; the returned
@@ -278,27 +288,70 @@ export type FileSaveResult = { outcome: "saved"; revision: string; size: number 
 /** Native read snapshots and patches use a separate generation/sequence domain from mutation receipts. */
 export type NativeTaskSnapshot = { projectId: string; generation: string; highWatermark: string; version: string; items: import("@cortex/workspace-contract").Task[] };
 export type NativeHistoryHead = { taskId: string; executionId: string; position: string; questionsEmpty: boolean };
-export type NativeTaskDelta = { projectId: string; historyHeads?: NativeHistoryHead[]; batch: { generation: string; streamKey: { scope: "project"; project_id: string }; fromSequence: string; throughSequence: string; changes: NativeTaskChange[] } };
+export type NativeTaskDeltaScope = { taskId: string; history: boolean; historyReset?: boolean; card: boolean; decisions: boolean; result: boolean };
+export type NativeTaskDelta = { projectId: string; historyHeads?: NativeHistoryHead[]; taskChanges?: NativeTaskDeltaScope[]; batch: { generation: string; streamKey: { scope: "project"; project_id: string }; fromSequence: string; throughSequence: string; changes: NativeTaskChange[] } };
 export type NativeTaskChange = { kind: "task" | "project"; id: string; baseVersion: string; newVersion: string; operation: { type: "remove" | "invalidate" } | { type: "upsert"; data: { kind: "task_projection"; data: import("@cortex/workspace-contract").Task } } };
+type NativeTaskRow = NativeTaskSnapshot["items"][number];
+type NativeTaskOverlay = { prior: NativeTaskSnapshot; changes: ReadonlyMap<string, NativeTaskRow | null>; depth: number };
+const nativeTaskRows = new WeakMap<NativeTaskSnapshot, Map<string, NativeTaskRow>>();
+const nativeTaskOverlays = new WeakMap<NativeTaskSnapshot, NativeTaskOverlay>();
+
+function nativeRows(snapshot: NativeTaskSnapshot): Map<string, NativeTaskRow> {
+  const cached = nativeTaskRows.get(snapshot);
+  if (cached) return cached;
+  let base = snapshot;
+  const patches: NativeTaskOverlay["changes"][] = [];
+  for (let overlay = nativeTaskOverlays.get(base); overlay; overlay = nativeTaskOverlays.get(base)) {
+    patches.push(overlay.changes);
+    base = overlay.prior;
+  }
+  const baseRows = nativeTaskRows.get(base) ?? new Map(base.items.map(task => [task.taskId, task]));
+  const items = patches.length ? new Map(baseRows) : baseRows;
+  for (let i = patches.length - 1; i >= 0; i--) {
+    for (const [id, task] of patches[i]) {
+      if (task) items.set(id, task); else items.delete(id);
+    }
+  }
+  nativeTaskRows.set(snapshot, items);
+  nativeTaskOverlays.delete(snapshot);
+  return items;
+}
+
+export function nativeTaskAt(snapshot: NativeTaskSnapshot, id: string): NativeTaskRow | undefined {
+  const overlay = nativeTaskOverlays.get(snapshot);
+  if (!overlay) return nativeRows(snapshot).get(id);
+  return overlay.changes.has(id) ? overlay.changes.get(id) ?? undefined : nativeTaskAt(overlay.prior, id);
+}
+
 /** Throw on a gap or a conflicting base; callers keep confirmed state and resnapshot, never guess. */
 export function applyNativeTaskDelta(snapshot: NativeTaskSnapshot, delta: NativeTaskDelta): NativeTaskSnapshot {
   const { batch } = delta;
   if (delta.projectId !== snapshot.projectId || batch.streamKey.project_id !== snapshot.projectId || batch.generation !== snapshot.generation) throw new Error("Native stream changed");
   if (compareVersions(batch.throughSequence, snapshot.highWatermark) <= 0) return snapshot;
   if (BigInt(batch.fromSequence) !== BigInt(snapshot.highWatermark) + 1n || compareVersions(batch.throughSequence, batch.fromSequence) < 0) throw new Error("Native stream gap");
-  const items = new Map(snapshot.items.map(t => [t.taskId, t]));
+  const changes = new Map<string, NativeTaskRow | null>();
   for (const change of batch.changes) {
     if (change.kind === "project") throw new Error("Native project requires resnapshot");
-    const prior = items.get(change.id);
+    const prior = changes.has(change.id) ? changes.get(change.id) : nativeTaskAt(snapshot, change.id);
     if ((prior?.version ?? "0") !== change.baseVersion || compareVersions(change.newVersion, change.baseVersion) <= 0) throw new Error("Native entity base changed");
-    if (change.operation.type === "remove") items.delete(change.id);
+    if (change.operation.type === "remove") changes.set(change.id, null);
     else if (change.operation.type === "upsert") {
       const task = change.operation.data.data;
       if (task.taskId !== change.id || task.version !== change.newVersion) throw new Error("Native entity identity mismatch");
-      items.set(change.id, task);
+      changes.set(change.id, task);
     } else throw new Error("Native entity requires resnapshot");
   }
-  return { ...snapshot, highWatermark: batch.throughSequence, items: [...items.values()] };
+  const depth = nativeTaskOverlays.get(snapshot)?.depth ?? 0;
+  // Limit lookup depth and retention of historical immutable snapshots. Pure
+  // watermark progress otherwise updates only the changed task records.
+  if (depth >= 32) nativeRows(snapshot);
+  let rows: NativeTaskRow[] | undefined;
+  const next: NativeTaskSnapshot = {
+    projectId:snapshot.projectId, generation:snapshot.generation, version:snapshot.version, highWatermark:batch.throughSequence,
+    get items() { return rows ??= [...nativeRows(next).values()]; },
+  };
+  nativeTaskOverlays.set(next, {prior:snapshot,changes,depth:depth >= 32 ? 1 : depth+1});
+  return next;
 }
 
 const DECIMAL = /^(0|[1-9][0-9]*)$/;
@@ -328,7 +381,9 @@ export function overlayTask(task: Task, overlay: TaskOverlay | undefined, branch
   }
   // A fallback read can derive the display ordinal only from the same result.
   if (next.acceptance && next.acceptance.displayVersion === undefined && next.result?.sourceVersion &&
-      next.acceptance.version === next.result.sourceVersion && next.acceptance.digest === next.result.digest) {
+      (typeof next.acceptance.version === "string" ? next.acceptance.version === next.result.sourceVersion
+        : Number.isSafeInteger(next.acceptance.version) && String(next.acceptance.version) === next.result.sourceVersion) &&
+      next.acceptance.digest === next.result.digest) {
     next.acceptance = { ...next.acceptance, displayVersion: next.result.version };
   }
   if (status && !reopened) next.observedPhase = undefined;
@@ -360,15 +415,32 @@ export function overlayTask(task: Task, overlay: TaskOverlay | undefined, branch
 
 const FACT_ENTRY = "facts:";
 /** The timeline holds the runtime's record, then what only the machine knows: the workers, and what the owner said here. Each read replaces these. */
-function withFactEntries(session: TaskSession, facts: ProjectFacts): TaskSession {
-  const workers = facts.workers.filter(w => w.taskId === session.taskId).map(w => w.id);
+const factByTask = new WeakMap<ProjectFacts, {workers: Map<string, string[]>; messages: Map<string, Message[]>}>();
+function withFactEntries(session: TaskSession, facts: ProjectFacts, wireTimeline = false): TaskSession {
+  let index = factByTask.get(facts);
+  if (!index) {
+    index = {workers:new Map(),messages:new Map()};
+    for (const w of facts.workers) {
+      const ids = index.workers.get(w.taskId);
+      if (ids) ids.push(w.id); else index.workers.set(w.taskId, [w.id]);
+    }
+    for (const m of facts.messages ?? []) {
+      if (m.workerId !== null || m.delivery === "queued") continue;
+      const own = index.messages.get(m.taskId);
+      if (own) own.push(m); else index.messages.set(m.taskId, [m]);
+    }
+    factByTask.set(facts, index);
+  }
+  const workers = index.workers.get(session.taskId) ?? [];
+  const ownMessages = index.messages.get(session.taskId) ?? [];
   // A message the runtime already recorded is that record, so it reads once, in its place.
-  const recorded = new Set(session.timeline.flatMap(e => e.kind === "said" ? [e.text.trim()] : []));
+  const recorded = ownMessages.length ? new Set(session.timeline.flatMap(e => e.kind === "said" ? [e.text.trim()] : [])) : undefined;
   // With only the latest part of the conversation read, a message sent before that part has its record among the rows not
   // read yet: it is not added at the end as if it had just been said.
-  const since = session.historyEarlier?.since ?? null;
-  const said = (facts.messages ?? []).filter(m => m.taskId === session.taskId && m.workerId === null && m.delivery !== "queued" && !recorded.has(m.text.trim())
-    && !(session.historyEarlier && since !== null && m.at !== null && m.at < since));
+  const since = session.historyEarlier?.since ?? null, until = session.historyLater?.until ?? null;
+  const said = ownMessages.filter(m => !recorded?.has(m.text.trim())
+    && !(since !== null && m.at !== null && m.at < since)
+    && !(session.historyLater && (until === null || m.at === null || m.at > until)));
   const entries: TimelineEntry[] = [
     ...(workers.length ? [{ id: `${FACT_ENTRY}workers`, kind: "workers" as const, title: "Workers", workerIds: workers }] : []),
     ...(facts.overlays[session.taskId]?.acceptance?.automatic ? [{
@@ -379,7 +451,7 @@ function withFactEntries(session: TaskSession, facts: ProjectFacts): TaskSession
     }] : []),
     ...said.map(m => ({ id: `${FACT_ENTRY}message:${m.id}`, kind: "message" as const, messageId: m.id })),
   ];
-  const kept = session.timeline.filter(e => !e.id.startsWith(FACT_ENTRY)), held = facts.heldAnswers ?? {};
+  const kept = wireTimeline ? session.timeline : session.timeline.filter(e => !e.id.startsWith(FACT_ENTRY)), held = facts.heldAnswers ?? {};
   const decisions = session.decisions.map((d): Decision => {
     if (held[d.id] !== undefined) return d.answer && !d.held ? d : { ...d, answer: { text: held[d.id], at: null }, held: true };
     if (!d.held) return d;
@@ -389,20 +461,45 @@ function withFactEntries(session: TaskSession, facts: ProjectFacts): TaskSession
   const metrics = facts.overlays[session.taskId]?.coordinatorMetrics;
   const coordinator = metrics ? { ...session.coordinator, ...metrics } : session.coordinator;
   const commands = facts.overlays[session.taskId]?.verificationCommands;
-  return { ...session, coordinator, ...(commands ? { verificationCommands: commands } : {}), decisions, timeline: [...kept, ...entries] };
+  return { ...session, coordinator, ...(commands ? { verificationCommands: commands } : {}), decisions, timeline: entries.length ? [...kept, ...entries] : kept };
+}
+
+const taskOffsets = new WeakMap<WorkspaceState["tasks"], Map<string, number>>();
+const sessionOffsets = new WeakMap<WorkspaceState["sessions"], Map<string, number>>();
+function offset<Row>(rows: Row[], cache: WeakMap<Row[], Map<string, number>>, idOf: (row: Row) => string) {
+  let index = cache.get(rows);
+  if (!index) { index = new Map(rows.map((row, i) => [idOf(row), i])); cache.set(rows, index); }
+  return index;
+}
+export function taskInState(state: WorkspaceState, id: string) {
+  const i = offset(state.tasks, taskOffsets, task => task.id).get(id);
+  return i === undefined ? undefined : state.tasks[i];
+}
+export function sessionInState(state: WorkspaceState, id: string) {
+  const i = offset(state.sessions, sessionOffsets, session => session.taskId).get(id);
+  return i === undefined ? undefined : state.sessions[i];
 }
 
 export function applyConversation(state: WorkspaceState, update: ConversationUpdate, facts?: ProjectFacts): WorkspaceState {
   const { conversation, projectId, executionId, confirmedAt } = update;
-  if (!state.tasks.some(t => t.id === conversation.taskId && t.projectId === projectId && t.executionId === executionId)) return state;
-  const sessions = state.sessions.map(session => {
-    if (session.taskId !== conversation.taskId) return session;
-    const next = { ...session, ...conversation };
-    return facts ? withFactEntries(next, facts) : next;
-  });
+  const task = taskInState(state, conversation.taskId);
+  if (task?.projectId !== projectId || task.executionId !== executionId) return state;
+  const indices = offset(state.sessions, sessionOffsets, session => session.taskId);
+  const i = indices.get(conversation.taskId);
+  if (i === undefined) return state;
+  const sessions = state.sessions.slice();
+  const next = { ...sessions[i], ...conversation };
+  sessions[i] = facts ? withFactEntries(next, facts, true) : next;
+  sessionOffsets.set(sessions, indices);
   const projects = confirmedAt === undefined ? state.projects : state.projects.map(project =>
     project.id === projectId && (project.confirmedAt ?? -Infinity) < confirmedAt ? { ...project, confirmedAt } : project);
   return { ...state, projects, sessions };
+}
+
+/** Drop the retained conversation body while leaving the independently actionable decisions available. */
+export function withoutConversation(session: TaskSession): TaskSession & Pick<ConversationUpdate["conversation"], "conversationRead"> {
+  return { ...session, timeline: [], decisions: session.decisions.filter(d => isOpen(d) || d.held),
+    historyEarlier: undefined, historyLater: undefined, historyRead: {state:"loading"}, conversationRead: {state:"loading"} };
 }
 
 /** One project's records replaced by what its facts say now. When they are the same records in the same order, each stays
@@ -412,6 +509,28 @@ function reinstall<T>(list: T[], owned: (item: T) => boolean, next: T[], keyOf: 
   const old = list.filter(owned);
   if (old.length === next.length && old.every((item, i) => keyOf(item) === keyOf(next[i]))) { let i = 0; return list.map(item => owned(item) ? next[i++] : item); }
   return [...list.filter(item => !owned(item)), ...next];
+}
+
+export function applyTaskFacts(state: WorkspaceState, facts: ProjectFacts, ids: ReadonlySet<string>): WorkspaceState {
+  const taskIndex = offset(state.tasks, taskOffsets, task => task.id);
+  const sessionIndex = offset(state.sessions, sessionOffsets, session => session.taskId);
+  let tasks = state.tasks.slice(), sessions = state.sessions.slice();
+  const removed = new Set<string>();
+  for (const id of ids) {
+    const task = taskIndex.get(id), session = sessionIndex.get(id), overlay = facts.overlays[id];
+    if (task !== undefined && tasks[task].projectId === facts.projectId) {
+      if (overlay?.purged || overlay?.planning) removed.add(id);
+      else tasks[task] = overlayTask(tasks[task], overlay, facts.openBranch);
+    }
+    if (session !== undefined) sessions[session] = withFactEntries(sessions[session], facts);
+  }
+  if (removed.size) tasks = tasks.filter(task => !removed.has(task.id));
+  else taskOffsets.set(tasks, taskIndex);
+  sessionOffsets.set(sessions, sessionIndex);
+  return {...state,tasks,sessions,
+    workers:reinstall(state.workers, w => ids.has(w.taskId), facts.workers.filter(w => ids.has(w.taskId)), w => w.id),
+    reviews:reinstall(state.reviews, r => ids.has(r.taskId), facts.reviews.filter(r => ids.has(r.taskId)), r => r.taskId),
+    messages:reinstall(state.messages, m => ids.has(m.taskId), (facts.messages ?? []).filter(m => ids.has(m.taskId)), m => m.id)};
 }
 
 export function applyFacts(state: WorkspaceState, facts: ProjectFacts): WorkspaceState {
@@ -437,9 +556,49 @@ export function applyMachineFacts(state: WorkspaceState, facts: MachineFacts): W
   return { ...state, machines: state.machines.map(m => m.id === facts.machineId ? { ...m, ...facts.patch } : m), engineUsage: facts.engineUsage ?? state.engineUsage, options: facts.options ?? state.options };
 }
 
-export function applyProjection(state: WorkspaceState, update: ProjectionUpdate): WorkspaceState {
+export function applyProjection(state: WorkspaceState, update: ProjectionUpdate, facts?: ProjectFacts): WorkspaceState {
   if (update.scope === "workspace") return update.state;
   const { project, tasks, sessions } = update.slice;
+  if (update.patchedTaskIds) {
+    if (!update.patchedTaskIds.length) return state;
+    const ids = new Set(update.patchedTaskIds);
+    const cards = new Map(tasks.flatMap(t => {
+      const overlay = facts?.overlays[t.id];
+      return overlay?.purged || overlay?.planning ? [] : [[t.id, facts ? overlayTask(t, overlay, facts.openBranch) : t] as const];
+    }));
+    const conversations = new Map(sessions.map(session => [session.taskId, facts ? withFactEntries(session, facts) : session]));
+    const taskIndex = offset(state.tasks, taskOffsets, task => task.id);
+    const sessionIndex = offset(state.sessions, sessionOffsets, session => session.taskId);
+    // Existing rows retain their slot. Insertion and removal use the normal
+    // array replacement to retain board order and planning-session membership.
+    if (cards.size === ids.size && [...ids].every(id => taskIndex.has(id))
+      && [...conversations.keys()].every(id => sessionIndex.has(id))) {
+      const nextTasks = state.tasks.slice(), nextSessions = conversations.size ? state.sessions.slice() : state.sessions;
+      for (const [id, card] of cards) nextTasks[taskIndex.get(id)!] = card;
+      for (const [id, session] of conversations) nextSessions[sessionIndex.get(id)!] = session;
+      taskOffsets.set(nextTasks, taskIndex);
+      sessionOffsets.set(nextSessions, sessionIndex);
+      return { ...state, tasks: nextTasks, sessions: nextSessions,
+        projects: state.projects.map(p => p.id === project.id && (p.confirmedAt ?? -Infinity) < (project.confirmedAt ?? -Infinity)
+          ? { ...p, confirmedAt: project.confirmedAt } : p) };
+    }
+    const nextTasks = state.tasks.flatMap(task => {
+      if (task.projectId !== project.id || !ids.has(task.id)) return [task];
+      const next = cards.get(task.id);
+      cards.delete(task.id);
+      return next ? [next] : [];
+    });
+    const removed = new Set(update.patchedTaskIds.filter(id => !tasks.some(task => task.id === id)));
+    const nextSessions = state.sessions.flatMap(session => {
+      if (removed.has(session.taskId)) return [];
+      const next = conversations.get(session.taskId);
+      conversations.delete(session.taskId);
+      return [next ?? session];
+    });
+    return { ...state, projects: state.projects.map(p => p.id === project.id && (p.confirmedAt ?? -Infinity) < (project.confirmedAt ?? -Infinity)
+      ? { ...p, confirmedAt: project.confirmedAt } : p),
+      tasks: [...nextTasks, ...cards.values()], sessions: [...nextSessions, ...conversations.values()] };
+  }
   // A planning run's session outlives its hidden task, so what arrives replaces it too.
   const owned = new Set([...state.tasks.filter(t => t.projectId === project.id).map(t => t.id), ...sessions.map(s => s.taskId)]);
   const known = state.projects.some(p => p.id === project.id);

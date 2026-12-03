@@ -1,6 +1,6 @@
 //! Private, bounded, structured release diagnostics. Raw child output stays out.
 use cortex_core::lifecycle::release_qualification::{
-    FailureLogRef, GateDiagnostic, MAX_FAILURE_LOG_BYTES, RustFailureKind,
+    FailureLogRef, GateDiagnostic, RustFailureKind, MAX_FAILURE_LOG_BYTES,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -231,7 +231,7 @@ mod tests {
     use cortex_core::lifecycle::release_qualification::RustFailure;
     use std::{
         fs,
-        os::unix::fs::{PermissionsExt, symlink},
+        os::unix::fs::{symlink, PermissionsExt},
     };
 
     struct Fixture(std::path::PathBuf);
@@ -280,11 +280,8 @@ mod tests {
         let dir = fixture.0.join(DIRECTORY).join(&reference.id);
         let file = dir.join(FILE);
         let content = read(&fixture.0, reference).unwrap();
-        assert!(
-            content.contains(
-                "Rust test: verification::two_clients (harness workspace_service-f014a2)"
-            )
-        );
+        assert!(content
+            .contains("Rust test: verification::two_clients (harness workspace_service-f014a2)"));
         assert_eq!(content.len(), reference.size_bytes);
 
         let outside = fixture.0.join("outside");

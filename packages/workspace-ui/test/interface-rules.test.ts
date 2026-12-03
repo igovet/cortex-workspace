@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { HELP } from "../src/orch-help";
-import { workspaceCopy } from "../src/copy";
+import { workingBranchCopy, workspaceCopy } from "../src/copy";
 
 /** The rules a source file can answer on its own. What needs layout is in sweep.measure.mjs. */
 const files = (dir: string): string[] => readdirSync(dir).flatMap(name => { const path = join(dir, name); return statSync(path).isDirectory() ? files(path) : /\.tsx?$/.test(name) ? [path] : []; });
@@ -34,17 +34,22 @@ describe("interface rules", () => {
     expect(css).toMatch(/prefers-reduced-motion: reduce\)\s*\{\s*\.spin[^{]*\{[^}]*animation: ws-pulse/);
   });
 
-  it("keeps every product string in English; only content-recognising heuristics may hold Cyrillic", () => {
-    // Workspace chrome never follows the coordinator's reply language or the browser locale.
+  it("keeps Workspace chrome in English except for controls that follow the device locale", () => {
+    // The branch selector follows device locale. All other chrome is independent of task language.
+    const copyPath = join(SRC, "copy.ts");
+    const localizedControls = source.find(file => file.path === copyPath)?.text.match(/^export function (?:workingBranchCopy|answerInputCopy)\([^\n]+\n[\s\S]*?^\}/gm) ?? [];
     const allowed = new Set([
+      ...localizedControls.join("\n").split("\n").map(line => `${copyPath}: ${line.trim().slice(0, 120)}`),
       `${join(SRC, "result-questions.tsx")}: const verb = ["please", "пожалуйста"].includes(words[0]) ? words[1] : words[0];`,
       `${join(SRC, "result-questions.tsx")}: "исправь", "исправьте", "измени", "измените", "добавь", "добавьте",`,
       `${join(SRC, "result-questions.tsx")}: "удали", "удалите", "переименуй", "переименуйте", "замени", "замените"].includes(verb);`,
     ]);
     expect(hits(/[Ѐ-ӿ]/).filter(line => !allowed.has(line))).toEqual([]);
     expect(JSON.stringify(HELP)).not.toMatch(/[Ѐ-ӿ]/);
+    expect(workingBranchCopy("en-US").label).toBe("Working branch");
+    expect(workingBranchCopy("ru-RU").label).toBe("Рабочая ветка");
     for (const locale of ["en-US", "ru-RU", "ru"]) {
-      expect(workspaceCopy("questionRecommended", locale)).toBe("Recommended");
+      expect(workspaceCopy("questionRecommended", locale)).toBe("suggested");
       expect(workspaceCopy("reviewGoalNotMet", locale)).toBe("Stage approved, goal not met");
       expect(workspaceCopy("coordinatorModels", locale)).toBe("Coordinator models");
     }

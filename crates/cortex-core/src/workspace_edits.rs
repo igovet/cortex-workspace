@@ -6,7 +6,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub fn started_rename_version(execution: &str, owner_epoch: i64, marker: i64) -> String {
-    format!("rename_{:x}", Sha256::digest(format!("{execution}\0{owner_epoch}\0{marker}").as_bytes()))
+    format!(
+        "rename_{:x}",
+        Sha256::digest(format!("{execution}\0{owner_epoch}\0{marker}").as_bytes())
+    )
 }
 
 pub enum Change<'a> {
@@ -38,11 +41,15 @@ pub fn change_tx(
     task: &str,
     change: Change<'_>,
 ) -> CoreResult<Option<String>> {
-    let row: Option<(Option<String>, i64, Option<i64>)> = db.query_row(
-        "SELECT w.execution_id,w.version,e.owner_epoch FROM workspace_tasks w
+    let row: Option<(Option<String>, i64, Option<i64>)> = db
+        .query_row(
+            "SELECT w.execution_id,w.version,e.owner_epoch FROM workspace_tasks w
          LEFT JOIN workspace_executions e ON e.execution_id=w.execution_id AND e.task_id=w.task_id
          WHERE w.task_id=? AND w.project_id=?",
-        (task, project), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            (task, project),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
     let Some((execution, version, owner_epoch)) = row else {
         return match change {
             Change::Rename(_) => Ok(None),
@@ -53,44 +60,96 @@ pub fn change_tx(
     // The title is presentation only: a started task keeps its owner-visible name
     // editable, while its saved request and settings stay fenced by Start.
     if execution.is_some() && !matches!(change, Change::Rename(_)) {
-        return refuse(if matches!(change, Change::Settings(_)) {"busy"} else {"task_started"});
+        return refuse(if matches!(change, Change::Settings(_)) {
+            "busy"
+        } else {
+            "task_started"
+        });
     }
-    let raw: Option<String> = db.query_row(
-        "SELECT options_json FROM workspace_task_options WHERE task_id=?", [task], |r| r.get(0)).optional()?;
-    let mut options: Value = match raw { Some(raw) => serde_json::from_str(&raw)?, None => json!({}) };
-    let map = options.as_object_mut().ok_or(CoreError::Refused("state_unreadable"))?;
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT options_json FROM workspace_task_options WHERE task_id=?",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut options: Value = match raw {
+        Some(raw) => serde_json::from_str(&raw)?,
+        None => json!({}),
+    };
+    let map = options
+        .as_object_mut()
+        .ok_or(CoreError::Refused("state_unreadable"))?;
     match change {
         Change::Edit { expected, payload } => {
-            let root: String = db.query_row("SELECT project_root FROM workspace_projects WHERE project_id=?",
-                [project], |r| r.get(0))?;
-            if root != checkout_root { return refuse("unauthorized"); }
-            if version.to_string() != expected { return refuse("stale_version"); }
-            let payload = payload.as_object().ok_or(CoreError::Refused("invalid_workspace_request"))?;
+            let root: String = db.query_row(
+                "SELECT project_root FROM workspace_projects WHERE project_id=?",
+                [project],
+                |r| r.get(0),
+            )?;
+            if root != checkout_root {
+                return refuse("unauthorized");
+            }
+            if version.to_string() != expected {
+                return refuse("stale_version");
+            }
+            let payload = payload
+                .as_object()
+                .ok_or(CoreError::Refused("invalid_workspace_request"))?;
             for (key, value) in payload {
-                if key != "description" && key != "title" { map.insert(key.clone(), value.clone()); }
+                if key == "checkout"
+                    && value["kind"] == "worktree"
+                    && value.get("existingBranch").is_none()
+                    && map
+                        .get(key)
+                        .is_some_and(|checkout| checkout.get("existingBranch").is_some())
+                {
+                    continue;
+                }
+                if key != "description" && key != "title" {
+                    map.insert(key.clone(), value.clone());
+                }
             }
             if let Some(title) = payload.get("title") {
                 let title = title.as_str().ok_or(CoreError::Refused("title_required"))?;
                 map.insert("draftTitle".into(), json!(title.trim()));
             }
             if let Some(description) = payload.get("description") {
-                let description = description.as_str().ok_or(CoreError::Refused("description_required"))?;
-                db.execute("UPDATE workspace_tasks SET description=? WHERE task_id=?", (description, task))?;
+                let description = description
+                    .as_str()
+                    .ok_or(CoreError::Refused("description_required"))?;
+                db.execute(
+                    "UPDATE workspace_tasks SET description=? WHERE task_id=?",
+                    (description, task),
+                )?;
             }
         }
-        Change::Settings(settings) => { map.insert("settings".into(), settings.clone()); }
+        Change::Settings(settings) => {
+            map.insert("settings".into(), settings.clone());
+        }
         Change::Rename(title) => {
             map.insert("draftTitle".into(), json!(title));
             if execution.is_some() && owner_epoch.is_some() {
-                let marker = map.get("startedRenameMarker").and_then(Value::as_i64).unwrap_or(0).checked_add(1).ok_or(CoreError::Refused("invalid_version"))?;
+                let marker = map
+                    .get("startedRenameMarker")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or(CoreError::Refused("invalid_version"))?;
                 map.insert("startedRenameMarker".into(), json!(marker));
             }
         }
     }
     db.execute("INSERT INTO workspace_task_options VALUES (?,?) ON CONFLICT(task_id) DO UPDATE SET options_json=excluded.options_json",
         (task, options.to_string()))?;
-    db.execute("UPDATE workspace_tasks SET version=version+1 WHERE task_id=?", [task])?;
-    db.execute("UPDATE workspace_projects SET version=version+1 WHERE project_id=?", [project])?;
+    db.execute(
+        "UPDATE workspace_tasks SET version=version+1 WHERE task_id=?",
+        [task],
+    )?;
+    db.execute(
+        "UPDATE workspace_projects SET version=version+1 WHERE project_id=?",
+        [project],
+    )?;
     append_public_tx(db, project, task, "task", version + 1)?;
     Ok(Some((version + 1).to_string()))
 }
@@ -153,8 +212,14 @@ pub fn revise_draft_tx(
         db.execute("INSERT INTO workspace_task_options VALUES (?,?) ON CONFLICT(task_id) DO UPDATE SET options_json=excluded.options_json",
             (task, options.to_string()))?;
     }
-    db.execute("UPDATE workspace_tasks SET version=version+1 WHERE task_id=?", [task])?;
-    db.execute("UPDATE workspace_projects SET version=version+1 WHERE project_id=?", [project])?;
+    db.execute(
+        "UPDATE workspace_tasks SET version=version+1 WHERE task_id=?",
+        [task],
+    )?;
+    db.execute(
+        "UPDATE workspace_projects SET version=version+1 WHERE project_id=?",
+        [project],
+    )?;
     append_public_tx(db, project, task, "task", version + 1)?;
     Ok(version + 1)
 }

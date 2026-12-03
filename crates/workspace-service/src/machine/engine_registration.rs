@@ -49,7 +49,10 @@ pub(super) fn register(folder: &Path, home: &Path, engine: &str, adapter: &Value
         engine,
         adapter,
         &cortex_core::now(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| unchecked())?.as_millis() as i64,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| unchecked())?
+            .as_millis() as i64,
         candidate,
         write::replace,
     )

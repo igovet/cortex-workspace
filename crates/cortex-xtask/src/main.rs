@@ -74,7 +74,7 @@ build helpers:
   installed-gate        --archive A (--prior-archive P | --upgrade skip) --evidence D [--channel dev|release] [--native-engine F]
                         [--display both|x11|wayland] [--close-cycles N]   installed real-input acceptance (Docker)
   rendered-image        [--tag T]   the Python-free rendered-check image (WebKitGTK, Xvfb, Openbox, xdotool, session bus)
-  check-rendered        --artifacts D [--display x11|wayland] [--only common|lifecycle|controls|wayland|terminal|voice|attachments] [--root DIR] [--image T] [--build-image no]
+  check-rendered        --artifacts D [--display x11|wayland] [--only common|typography|conversation-workers|lifecycle|controls|wayland|terminal|voice|attachments] [--root DIR] [--image T] [--build-image no]
                         rendered owner journey and visual audit of the built desktop binary (Docker)
   journey-series        --artifacts D --logs D [--runs N] [--display x11|wayland] [--expect-sha256 H]
   rendered-scrollbar    <label> --artifacts D --checkout D --evidence D   scrollbar grab and window-edge input check (run inside the rendered image)
@@ -172,14 +172,10 @@ fn run(raw: &[String]) -> Res<i32> {
         // Boolean `--dry-run` makes the generic `--name value` parser unsuitable here.
         let root = package::absolute_root(&args_root_for_build(raw)?)?;
         let o = builds::Options::parse(&strip_root(&raw[1..]))?;
-        let output_root = o.output_root.unwrap_or_else(|| root.join(".workspace-build"));
-        builds::clean(
-            &output_root,
-            o.keep,
-            None,
-            o.dry_run,
-            builds::to_stdout,
-        )?;
+        let output_root = o
+            .output_root
+            .unwrap_or_else(|| root.join(".workspace-build"));
+        builds::clean(&output_root, o.keep, None, o.dry_run, builds::to_stdout)?;
         return Ok(0);
     }
     if raw.first().map(String::as_str) == Some("test-fast") {

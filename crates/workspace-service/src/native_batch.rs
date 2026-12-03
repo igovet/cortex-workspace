@@ -25,6 +25,7 @@ pub(crate) const READS: [&str; 14] = [
 ];
 pub(crate) const REQUEST_BYTES: usize = 32768;
 pub(crate) const ITEM_BYTES: usize = 6144;
+pub(crate) const RETAINED_ITEM_BYTES: usize = 1024 * 1024;
 pub(crate) const RESULT_BYTES: usize = 65536;
 pub(crate) const ADMISSION: Duration = Duration::from_secs(5);
 const DEPTH: usize = 16;
@@ -70,12 +71,18 @@ pub(crate) fn preflight<'a>(
         else {
             return Err(("tool_not_available", format!("calls[{index}].tool"), None));
         };
-        if let Err(error) = cortex_engine::schema::validate(&tool["inputSchema"], &call["arguments"]) {
+        if let Err(error) =
+            cortex_engine::schema::validate(&tool["inputSchema"], &call["arguments"])
+        {
             let (field, reason) = match error {
                 cortex_engine::Error::InvalidField { field, reason } => (field, reason),
                 _ => ("arguments".into(), "invalid_arguments"),
             };
-            return Err(("invalid_arguments", format!("calls[{index}].{field}"), Some((name, reason))));
+            return Err((
+                "invalid_arguments",
+                format!("calls[{index}].{field}"),
+                Some((name, reason)),
+            ));
         }
     }
     Ok(())
@@ -120,7 +127,11 @@ mod tests {
                 &offered,
                 &json!({"calls":[{"id":"g","tool":"project_git","arguments":{"kind":"push","request_key":"k"}}]})
             ),
-            Err(("invalid_arguments", "calls[0].arguments.kind".to_owned(), Some(("project_git", "invalid_enum"))))
+            Err((
+                "invalid_arguments",
+                "calls[0].arguments.kind".to_owned(),
+                Some(("project_git", "invalid_enum"))
+            ))
         );
         // Every advertised member schema is exactly its direct contract, even
         // for narrowed stages. Test the same schema that tools/list exposes.
@@ -146,7 +157,10 @@ mod tests {
                 assert!(READS.contains(&name.as_str().unwrap()), "{name}");
                 let direct = tools.iter().find(|t| t["name"] == *name).unwrap();
                 assert_eq!(branch["if"]["properties"]["tool"]["enum"], json!([name]));
-                assert_eq!(branch["then"]["properties"]["arguments"], direct["inputSchema"]);
+                assert_eq!(
+                    branch["then"]["properties"]["arguments"],
+                    direct["inputSchema"]
+                );
             }
             let example = &batch["inputSchema"]["examples"][0];
             cortex_engine::schema::validate(&batch["inputSchema"], example).unwrap();

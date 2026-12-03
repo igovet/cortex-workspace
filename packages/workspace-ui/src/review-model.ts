@@ -15,7 +15,7 @@ export function checksLine(checks: Check[], options?: { includeManualSkips: bool
   const parts = [c.passed ? `${c.passed} passed` : "", c.failed ? `${c.failed} failed` : "", notRun ? `${notRun} not run` : "", c.unverified ? `${c.unverified} unverified` : ""].filter(Boolean);
   return parts.length ? parts.join(", ") : checks.some(c => c.kind === "manual") ? "Check manually" : "No checks reported";
 }
-export const openChecks = (checks: Check[]) => checks.filter(c => c.kind !== "manual" && c.outcome !== "passed");
+export const openChecks = (checks: Check[]) => checks.filter(c => c.blocking !== false && c.kind !== "manual" && c.outcome !== "passed");
 export const needsOverride = (checks: Check[]) => checks.length === 0 || openChecks(checks).length > 0;
 /** Prefer the machine's acknowledgement decision: some listed skips are informational only. */
 export const acceptNeedsTick = (task: Task) => task.reviewActions?.acknowledgeOpenChecks

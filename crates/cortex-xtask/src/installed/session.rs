@@ -257,6 +257,9 @@ pub fn run(channel: &Channel, backend: &str, phase: &str, close_cycles: u32) -> 
         }
         let _ = slot.set(Input::new(backend)?);
         let input = slot.get().ok_or("input unavailable")?;
+        if phase == "journey" {
+            super::file_menu::install_editor_fixture(Path::new("/home/acceptance"))?;
+        }
         // gio launch reads the installed desktop entry and its real Exec command.
         run_inherit(&["gio", "launch", &desktop_entry], Duration::from_secs(120))?;
         if phase == "delayed-start" || phase == "cached-board" {
@@ -285,7 +288,9 @@ pub fn run(channel: &Channel, backend: &str, phase: &str, close_cycles: u32) -> 
                 if window_only {
                     n.name == "Sidebar"
                 } else {
-                    n.name == machine_label
+                    n.name
+                        .split_whitespace()
+                        .eq(machine_label.split_whitespace())
                 }
             }))
         };
@@ -343,17 +348,17 @@ pub fn run(channel: &Channel, backend: &str, phase: &str, close_cycles: u32) -> 
         if phase == "cold-start" || phase == "incident" {
             click("Settings", "Back to workspace", &["link"], false)?;
             click("Orchestration", "Coordinator", &["link"], false)?;
-            click("Profiles", "Saved", &["link"], false)?;
+            click("Profiles", "SAVED PROFILES", &["link"], false)?;
             wait("six profiles with default active in Settings", || {
                 Ok(profiles_visible(&input.nodes()?))
             })?;
             // Coordinator is a group inside Defaults, not a navigation tab. Returning through
             // the Defaults link keeps the check on the owner-visible settings route.
-            click("Defaults", "Exact default route", &["link"], false)?;
+            click("Defaults", "Defaults", &["link"], false)?;
             // The exact route's value can sit below the viewport when the preset
             // section grows. Tab from the focused Defaults heading so WebKit
             // scrolls the actual controls into view without changing any setting.
-            for _ in 0..32 {
+            for _ in 0..64 {
                 if coordinator_visible(&input.nodes()?) {
                     break;
                 }
@@ -607,7 +612,10 @@ fn journey_phase(
     })?;
     // The drag target exists only when the host offers attachments. When it reports them unavailable
     // the file drop cannot be exercised: that is recorded as not_applicable, never as a pass.
-    if input.seen("Attachments are not available on this machine")? {
+    let attachments_available = !input.seen("Attachments are not available on this machine")?;
+    let preview_file = "attachment-preview.html";
+    let preview_heading = "Native HTML preview fixture";
+    if !attachments_available {
         emit(
             "os_transfer",
             vec![
@@ -631,8 +639,11 @@ fn journey_phase(
             + target.w as f64 / 2.0
             + if backend == "wayland" { 960.0 } else { 0.0 };
         let ty = target.y as f64 + target.h as f64 / 2.0;
-        let (fixture, ready) = (logs.join("drop.txt"), logs.join("drag-ready"));
-        write(&fixture, "Installed attachment fixture")?;
+        let (fixture, ready) = (logs.join(preview_file), logs.join("drag-ready"));
+        write(
+            &fixture,
+            &format!("<style>h1{{color:#17634a}}</style><main><h1>{preview_heading}</h1></main>"),
+        )?;
         let me = std::env::current_exe().map_err(|e| e.to_string())?;
         let log = std::fs::File::create(logs.join("drag.log")).map_err(|e| e.to_string())?;
         let log2 = log.try_clone().map_err(|e| e.to_string())?;
@@ -688,7 +699,7 @@ fn journey_phase(
         }
         sleep_ms(500);
         input.button(false)?;
-        wait("real OS file drop", || input.seen("drop.txt"))?;
+        wait("real OS file drop", || input.seen(preview_file))?;
         unsafe { libc::kill(drag.id() as i32, libc::SIGTERM) };
         let _ = drag.wait();
         if backend == "wayland" {
@@ -746,12 +757,54 @@ fn journey_phase(
     input.stable(&card.name)?;
     click(
         "Installed input journey",
-        "Task progress and details",
+        super::input::TASK_COMPOSER,
         &["link"],
         true,
     )?;
     wait("task conversation opened", || {
-        input.has("Task progress and details", &["panel"])
+        Ok(input
+            .find_in(super::input::TASK_COMPOSER, "Start")?
+            .is_some())
+    })?;
+    if attachments_available {
+        input.click(&format!("Open {preview_file}"), &[], false)?;
+        let dialog = format!("Attachment: {preview_file}");
+        wait(
+            "saved attachment rendered in the native HTML viewer",
+            || {
+                Ok(input.has(&dialog, &["dialog"])?
+                    && input.has(preview_file, &["heading"])?
+                    && input.has(preview_heading, &["heading"])?)
+            },
+        )?;
+        input.click("Close attachment", &[], false)?;
+        wait("attachment closed and task still ready to start", || {
+            Ok(!input.has(&dialog, &["dialog"])?
+                && input
+                    .find_in(super::input::TASK_COMPOSER, "Start")?
+                    .is_some())
+        })?;
+        emit(
+            "installed_attachment_preview",
+            vec![
+                ("backend", s(backend)),
+                ("file", s(preview_file)),
+                ("rendered_heading", s(preview_heading)),
+            ],
+        );
+    }
+    let panel_toggle = &["toggle button", "push button", "button"];
+    let work_panel = || -> Res<bool> {
+        Ok(input.has("Work panel", &["landmark"])? && input.has("Conversation", &["landmark"])?)
+    };
+    click("Work panel", "Work details", panel_toggle, false)?;
+    wait("draft work panel visible beside conversation", work_panel)?;
+    input.click("Work panel", panel_toggle, false)?;
+    wait("work panel closed beside the task composer", || {
+        Ok(!work_panel()?
+            && input
+                .find_in(super::input::TASK_COMPOSER, "Start")?
+                .is_some())
     })?;
     // The no-paid peer's `reconcile-question` scenario plans a general worker without
     // competencies, then asks how to finish after verification. Choosing an option only selects it.
@@ -759,7 +812,70 @@ fn journey_phase(
     let home = Path::new("/home/acceptance");
     // Start is the task composer's action button; the title band has no Start.
     input.click_in(super::input::TASK_COMPOSER, "Start")?;
-    wait("response to Start", || input.seen("How should we finish?"))?;
+    wait(
+        "rendered question from the recorded coordinator after Start",
+        || {
+            if !input.nodes()?.iter().any(|node| {
+                node.role == "heading" && node.name.starts_with("How should we finish?")
+            }) {
+                return Ok(false);
+            }
+            let db = channel.store_db(home, root)?;
+            // WebKit exposes the card heading but may flatten its author label. Bind the
+            // visible heading to the one open, attributed native question in this task.
+            Ok(native::count(
+                &db,
+                "SELECT count(*) FROM pending_questions p
+            JOIN runtime_events e ON e.task_id=p.task_id
+              AND e.type='USER_QUESTION_REQUESTED'
+              AND json_extract(e.payload_json,'$.question_id')=p.id
+            WHERE p.status='open' AND p.text LIKE 'How should we finish?%'
+              AND json_extract(e.payload_json,'$.asked_by')='coordinator'
+              AND p.task_id=(SELECT e.runtime_task_id FROM workspace_tasks t
+                JOIN workspace_executions e ON e.execution_id=t.execution_id
+                ORDER BY t.rowid DESC LIMIT 1)",
+            )? == 1)
+        },
+    )?;
+    let (attachment, microphone) = wait_with(
+        "question attachment and voice controls share the answer row",
+        20,
+        || {
+            let nodes = input.nodes()?;
+            let buttons = ["button", "push button", "toggle button"];
+            let named = |name: &'static str| {
+                nodes.iter().filter(move |node| {
+                    node.name == name
+                        && buttons.contains(&node.role.as_str())
+                        && node.w > 0
+                        && node.h > 0
+                })
+            };
+            let [send] = &named("Send answer").collect::<Vec<_>>()[..] else {
+                return Ok(None);
+            };
+            let on_row = |node: &&Node| {
+                let center = node.y * 2 + node.h;
+                center >= send.y * 2 && center < (send.y + send.h) * 2 && node.x >= send.x + send.w
+            };
+            let attachments = named("Attach files").filter(on_row).collect::<Vec<_>>();
+            let microphones = named("Voice input").filter(on_row).collect::<Vec<_>>();
+            match (&attachments[..], &microphones[..]) {
+                ([attachment], [microphone]) if microphone.x >= attachment.x + attachment.w => {
+                    Ok(Some((Node::clone(attachment), Node::clone(microphone))))
+                }
+                _ => Ok(None),
+            }
+        },
+    )?;
+    emit(
+        "installed_question_input_controls",
+        vec![
+            ("backend", s(backend)),
+            ("attachment", attachment.json()),
+            ("voice", microphone.json()),
+        ],
+    );
     emit(
         "real_input",
         vec![
@@ -779,73 +895,155 @@ fn journey_phase(
         answers(root)? == 0,
         "an answer was delivered before the owner chose",
     )?;
-    // The delegated workers finished before the question; their link must stay exactly where it is
-    // while the answer is submitted and the board reconciles. The task bar's bare "Work details"
-    // link is there before any worker is, so a worker reaches the window only when that link
-    // counts every worker the store records. The native owner read lists one worker per
-    // runtime node with a delegation provisioning record of the task's current execution
-    // (`owner_read` in crates/workspace-service/src/native_owner_controls.rs).
+    // This execution has one delegated developer and one independent reviewer.
     let recorded = native::count(
         &channel.store_db(home, root)?,
         "SELECT count(*) FROM runtime_nodes n JOIN delegation_provisioning p ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref \
          WHERE n.task_id=(SELECT e.runtime_task_id FROM workspace_tasks t JOIN workspace_executions e ON e.execution_id=t.execution_id ORDER BY t.rowid DESC LIMIT 1)",
     )?;
-    let settled = format!("Work details {recorded} finished");
+    let developer = crate::fixture_worker_label();
+    let workers = [developer.as_ref(), "Code reviewer"];
+    let roster = "Open worker directory";
     emit(
         "fixture_workers_recorded",
         vec![
             ("backend", s(backend)),
             ("recorded", n(recorded)),
-            ("expected_link", s(&settled)),
+            ("expected_roster", s(roster)),
         ],
     );
-    require(recorded >= 1, "no worker recorded before the question")?;
-    wait_secs("worker reached the window", 60, || {
-        Ok(input.find(&settled, &["link"], false)?.is_some())
-    })
-    .map_err(|e| {
-        let shown = input
-            .find("Work details", &["link"], true)
-            .ok()
-            .flatten()
-            .map(|n| n.name)
-            .unwrap_or_default();
-        format!("{e}; expected link {settled:?}, task bar shows {shown:?}")
+    require(recorded == 2, "expected two workers before the question")?;
+    let worker_directory = || -> Res<Option<Vec<Node>>> {
+        let nodes = input.nodes()?;
+        let Some(area) = nodes.iter().find(|node| {
+            node.name == "Worker directory" && node.role == "landmark" && node.w > 0 && node.h > 0
+        }) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            nodes
+                .iter()
+                .filter(|node| {
+                    node.w > 0
+                        && node.h > 0
+                        && node.x >= area.x
+                        && node.y >= area.y
+                        && node.x + node.w <= area.x + area.w
+                        && node.y + node.h <= area.y + area.h
+                })
+                .cloned()
+                .collect(),
+        ))
+    };
+    let worker_tab = |node: &Node| matches!(node.role.as_str(), "page tab" | "tab");
+    let worker_row = |node: &Node, label: &str| {
+        worker_tab(node) && node.name.starts_with(&format!("{label} Finished"))
+    };
+    let finished_workers = || -> Res<bool> {
+        let Some(directory) = worker_directory()? else {
+            return Ok(false);
+        };
+        Ok(work_panel()?
+            && directory.iter().filter(|n| worker_tab(n)).count() == workers.len()
+            && workers
+                .iter()
+                .all(|label| directory.iter().any(|n| worker_row(n, label))))
+    };
+    click("Work panel", "Work details", panel_toggle, false)?;
+    input.click_in("Work details", roster)?;
+    wait_secs(
+        "both finished workers reached the work panel",
+        60,
+        finished_workers,
+    )?;
+    input.click("Work panel", panel_toggle, false)?;
+    wait("question still visible after closing work panel", || {
+        Ok(!work_panel()? && input.has("Send answer", &[])?)
     })?;
-    let worker = wait_with("worker link", 30, || input.find(&settled, &["link"], false))?;
-    input.stable(&worker.name)?;
-    input.click("Explain and finish Recommended", &["radio button"], false)?;
+    super::file_menu::check(input, logs, root, &channel.store_db(home, root)?)?;
+    input.stable("All workers")?;
+    // The question and result have different composer layouts. The title control keeps its
+    // position while the answer is delivered and the team row moves with the result.
+    input.stable("Work panel")?;
+    input.click("Explain and finishsuggested", &["radio button"], false)?;
     require(
         answers(root)? == 0,
         "choosing an option alone delivered an answer",
     )?;
     input.click("Send answer", &[], false)?;
-    input.stable(&worker.name)?;
+    input.stable("Work panel")?;
     // The question text also stays in the transcript; the answer plane is what must leave.
     wait("answered question left the screen", || {
         Ok(!input.has("Send answer", &[])?)
     })?;
-    wait_secs("answer delivered", 60, || Ok(answers(root)? >= 1))?;
-    emit("fixture_worker_ready", vec![("backend", s(backend))]);
-    let worker_label = crate::fixture_worker_label();
-    let worker_activity = format!("{worker_label} activity");
-    click("Work details", &worker_label, &["link"], true)?;
-    input.click("Coordinator", &["page tab"], true)?;
-    // The coordinator feed is selected first; the worker's full activity stream follows.
-    wait("coordinator feed selected", || {
-        input.has("Coordinator activity", &["landmark"])
+    wait_secs("one owner answer durably recorded", 60, || {
+        Ok(answers(root)? == 1)
     })?;
-    click(&worker_label, &worker_activity, &["page tab"], true)?;
-    require_full_worker(input, &worker_activity)?;
-    input.click("Conversation", &["link"], false)?;
-    // Stop/Resume exactness and runtime-certified completion are asserted by the native journey
-    // (second task); this task runs to its certified result.
+    // Wait for both the durable result and the conversation's corresponding render
+    // before sampling a control whose position depends on the composer layout.
     wait_secs("runtime result", 90, || {
         Ok(
             native::state(home, root, channel)?.as_deref() == Some("COMPLETED")
-                && input.seen("Owner decision explained.")?,
+                && input.seen("Owner decision explained.")?
+                && input.has("Review changes", &["link"])?,
         )
     })?;
+    input.stable("All workers")?;
+    emit("fixture_worker_ready", vec![("backend", s(backend))]);
+    click("All workers", "Work details", panel_toggle, false)?;
+    input.click_in("Work details", roster)?;
+    wait("finished worker count after answer", finished_workers)?;
+    for label in workers {
+        let worker = wait_with("enabled finished worker in the directory", 30, || {
+            let Some(directory) = worker_directory()? else {
+                return Ok(None);
+            };
+            Ok(directory
+                .into_iter()
+                .find(|n| n.enabled && worker_row(n, label)))
+        })?;
+        input.click_at(
+            worker.x as f64 + worker.w as f64 / 2.0,
+            worker.y as f64 + worker.h as f64 / 2.0,
+        )?;
+        let worker_activity = format!("{label} activity");
+        wait_secs("worker result and adjacent conversation", 45, || {
+            Ok(work_panel()?
+                && input.has(&worker_activity, &["landmark"])?
+                && worker_directory()?.is_none()
+                && input.seen("Fixture result.")?)
+        })?;
+        require_full_worker(input, &worker_activity)?;
+        require(
+            !input.nodes()?.iter().any(|n| {
+                n.w > 0
+                    && n.h > 0
+                    && (n.role == "combo box" && n.name.starts_with("Worker:")
+                        || n.name == format!("All {recorded} workers"))
+            }),
+            "retired worker picker or duplicate directory control returned",
+        )?;
+        emit(
+            "fixture_worker_activity_visible",
+            vec![("backend", s(backend)), ("worker", s(label))],
+        );
+        input.click_in(&worker_activity, "Back to all workers")?;
+        wait("return to the selected worker in the directory", || {
+            Ok(finished_workers()?
+                && worker_directory()?.is_some_and(|directory| {
+                    directory.iter().any(|n| n.selected && worker_row(n, label))
+                }))
+        })?;
+    }
+    input.click_in("Worker directory", "Back to Work details")?;
+    wait("directory returned to Work details", || {
+        Ok(worker_directory()?.is_none() && input.has_in("Work details", roster)?)
+    })?;
+    input.click("Work panel", panel_toggle, false)?;
+    wait(
+        "conversation remains open after inspecting both workers",
+        || Ok(!work_panel()? && input.has("Conversation", &["landmark"])?),
+    )?;
     let mut pairs = vec![("backend", s(backend))];
     pairs.extend(native::evidence(home, root, channel, false)?);
     emit("journey_native_task", pairs);
@@ -853,7 +1051,10 @@ fn journey_phase(
     wait("review content rendered", || {
         input.has("Changes", &["landmark"])
     })?;
-    input.key("Escape")?;
+    input.click("Work panel", panel_toggle, false)?;
+    wait("changes panel closed", || {
+        Ok(!work_panel()? && input.has("Conversation", &["landmark"])?)
+    })?;
     // Every reachable Settings navigation page is followed through a real link. SettingsNav
     // deliberately exposes page links (not ARIA tabs), including the orchestration children.
     click("Settings", "Back to workspace", &["link"], false)?;
@@ -863,7 +1064,7 @@ fn journey_phase(
         ("Voice input", "Voice input"),
         ("Shortcuts", "Shortcuts"),
         ("All machines", "Machines"),
-        ("Overview", "Open machine settings"),
+        ("Overview", "OPEN MACHINE SETTINGS"),
         // The bare Orchestration link intentionally opens the Defaults page.
         ("Orchestration", "Defaults"),
         ("Defaults", "Defaults"),
@@ -928,5 +1129,5 @@ fn journey_phase(
         ],
     );
     click("Back to workspace", "Inbox", &["link"], false)?;
-    Ok(())
+    super::git_branches::check(input, root, &channel.store_db(home, root)?)
 }

@@ -77,7 +77,19 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
     // A row marked `data-follow-skip` stays put while rows are put below it (the top of a conversation read in part, as
     // its earlier part arrives): the reading position holds on the first row after it instead.
     while (rows[lo]?.hasAttribute("data-follow-skip") && lo + 1 < rows.length) lo++;
-    const node = rows[lo];
+    let node = rows[lo];
+    if (node?.hasAttribute("data-follow-window")) {
+      const children = node.children;
+      let first = 0, end = children.length, candidate: { node: Element; bottom: number } | undefined;
+      // Newly mounted rows can overlap until they are measured. Use the last row that starts
+      // above the viewport so a taller prepended row cannot steal the current anchor.
+      while (first < end) {
+        const mid = (first + end) >>> 1, child = children[mid], rect = child.getBoundingClientRect();
+        if (rect.top <= y) { first = mid + 1; candidate = { node: child, bottom: rect.bottom }; }
+        else end = mid;
+      }
+      node = candidate && candidate.bottom > y ? candidate.node : children[first] ?? node;
+    }
     anchor = node ? { node, offset: offsetOf(box, node, y) } : undefined;
   };
   const reserveOf = () => { const r = edge?.reserve(); return r?.isConnected ? r : undefined; };
@@ -167,8 +179,17 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
     settle();
     afterSync?.();
   };
+  const restoreAt = (top: number) => {
+    const box = el();
+    if (!box) return;
+    pendingTop = undefined;
+    setFollowing(false);
+    box.scrollTop = top;
+    afterSync?.();
+    remember();
+  };
   const jump = () => { pendingTop = undefined; setFollowing(true); setMissed(0); sync(); };
-  const onScroll = () => {
+  const onScroll = (beforeRemember?: () => void) => {
     const box = el();
     if (!box) return;
     if (pendingTop !== undefined) {
@@ -180,9 +201,15 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
     // scrollbar drag is `dragging`; any other scroll away from the end is the engine's own: content or the dock's height that changed,
     // or WebKitGTK moving scrollTop by itself when rows near the end are replaced in place (it has no `overflow-anchor`).
     // Taken as the reader's, that stopped following at the end and showed Latest. The end is pinned again instead.
-    if (!end && following() && !dragging && performance.now() - intent > 1000) { box.scrollTop = bottom(box); remember(); return; }
+    if (!end && following() && !dragging && performance.now() - intent > 1000) {
+      box.scrollTop = bottom(box);
+      beforeRemember?.();
+      remember();
+      return;
+    }
     setFollowing(end);
     if (end) setMissed(0);
+    beforeRemember?.();
     remember();
     moving(); settle();
   };
@@ -250,17 +277,25 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
       }
       return true;
     };
-    const wheel = (e: WheelEvent) => { wheeled = performance.now(); if (e.deltaY < 0) { if (feedMoves(e.target)) pause(); } else if (pendingTop !== undefined) mark(); };
+    const pauseForMove = (target: EventTarget | null) => {
+      // Leaving the end needs an anchor before the browser moves. Once away, onScroll already owns the anchor.
+      if ((following() || pendingTop !== undefined) && feedMoves(target)) pause();
+    };
+    const wheel = (e: WheelEvent) => {
+      wheeled = performance.now();
+      if (e.deltaY < 0) pauseForMove(e.target);
+      else if (pendingTop !== undefined) mark();
+    };
     // Focus a pointer press gave is not a move by the keyboard.
     const focus = () => { if (!pressing) mark(); };
     const key = (e: KeyboardEvent) => {
       if ((e.target as Element)?.closest?.("input, textarea, select, [contenteditable=true]")) return;
       mark();
-      if ((["ArrowUp", "PageUp", "Home"].includes(e.key) || (e.key === " " && e.shiftKey)) && feedMoves(e.target)) pause();
+      if (["ArrowUp", "PageUp", "Home"].includes(e.key) || (e.key === " " && e.shiftKey)) pauseForMove(e.target);
     };
     let touchY = 0;
     const touchStart = (e: TouchEvent) => { touchY = e.touches[0]?.clientY ?? 0; };
-    const touchMove = (e: TouchEvent) => { wheeled = performance.now(); const y = e.touches[0]?.clientY ?? touchY; if (y > touchY && feedMoves(e.target)) pause(); touchY = y; };
+    const touchMove = (e: TouchEvent) => { wheeled = performance.now(); const y = e.touches[0]?.clientY ?? touchY; if (y > touchY) pauseForMove(e.target); touchY = y; };
     // The feed's own scrollbar lies past its content box on the right; a press on a row or in the text is not on it.
     const onScrollbar = (e: PointerEvent) => {
       if (e.target !== box) return false;
@@ -330,5 +365,7 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
   };
   /** Whether the reserve stands in the feed: while more may come, and after that until it has been taken away unseen. */
   const reserving = () => !!edge?.keep() || reserved() > 0;
-  return { following, missed, jump, onScroll, reveal, scrollTo, sync, reserving, room };
+  // A specific newly arrived row can be explicitly revealed without following the end.
+  const acknowledge = () => setMissed(0);
+  return { following, missed, jump, restoreAt, onScroll, reveal, scrollTo, sync, reserving, room, acknowledge };
 }

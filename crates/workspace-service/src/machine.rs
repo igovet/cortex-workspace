@@ -12,8 +12,8 @@ mod config_save;
 mod context;
 mod coordinator;
 pub(crate) use coordinator::coordinator_metrics;
-mod engine_connection;
 mod editor;
+mod engine_connection;
 pub(crate) use editor::Authority as EditorAuthority;
 pub(crate) mod files;
 mod git;
@@ -49,17 +49,17 @@ pub(crate) mod settings;
 pub mod settings_api;
 pub(crate) mod short_text;
 pub(crate) mod side_chat;
-pub(crate) mod sprint_graph;
 mod sprint_dag;
-pub(crate) mod sprint_live;
 pub(crate) mod sprint_deliverables;
 pub(crate) mod sprint_files;
-pub(crate) mod sprint_revision;
+pub(crate) mod sprint_graph;
+pub(crate) mod sprint_live;
 pub(crate) mod sprint_materialize;
 pub(crate) mod sprint_result;
+pub(crate) mod sprint_revision;
 mod task_actions;
-pub(crate) mod task_rework;
 pub(crate) mod task_auto_repair;
+pub(crate) mod task_branches;
 pub(crate) mod task_facts;
 mod task_facts_attempts;
 mod task_facts_git;
@@ -67,12 +67,13 @@ mod task_facts_presented;
 mod task_facts_rerun;
 mod task_facts_shadow;
 mod task_facts_work;
+pub(crate) mod task_rework;
 pub(crate) use task_facts_work::withdrawn as withdrawn_checks;
+pub(crate) mod merge_control;
+mod paste_file;
+pub(crate) mod pull_handoff;
 pub(crate) mod task_lifecycle;
 mod task_merge;
-pub(crate) mod merge_control;
-pub(crate) mod pull_handoff;
-mod paste_file;
 mod task_resolution;
 pub(crate) mod task_review;
 mod worker_history;
@@ -81,8 +82,14 @@ mod workflow;
 use crate::local::failure;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{io, time::Duration};
+use std::{io, path::Path, time::Duration};
 use tokio::sync::Semaphore;
+
+/// Read the repository fact once for a board snapshot. This is deliberately a
+/// project-level observation; task reads must not probe Git independently.
+pub(crate) async fn project_has_git(root: &Path) -> native::Result<bool> {
+    git::Git::new().is_repo(root).await
+}
 
 pub(crate) fn seed_default_profile(
     bytes: &[Option<Vec<u8>>; 4],
@@ -112,12 +119,23 @@ pub(crate) fn start_worktree(
     )
     .map_err(|e| CoreError::Refused(e.code))?;
     let directory = worktree_directory(state)?;
-    task_rework::with_plain_start_guard(state, project, request, queued.map(|expected| (store, expected)), || {
-        cortex_core::workspace::start_native_worktree_with_policy(
-            store, project, actor, request, &directory, policy,
-            queued.is_some_and(|expected| expected.isolated_worktrees),
-        )
-    })
+    task_rework::with_plain_start_guard(
+        state,
+        project,
+        request,
+        queued.map(|expected| (store, expected)),
+        || {
+            cortex_core::workspace::start_native_worktree_with_policy(
+                store,
+                project,
+                actor,
+                request,
+                &directory,
+                policy,
+                queued.is_some_and(|expected| expected.isolated_worktrees),
+            )
+        },
+    )
 }
 
 fn worktree_directory(state: &std::path::Path) -> cortex_core::CoreResult<std::path::PathBuf> {
@@ -165,14 +183,21 @@ pub(crate) fn prepare_assignment_checkout(
     if !engine_supported {
         return defer("worktree_engine_route_unavailable");
     }
-    let Some(state) = state else { return defer("worktree_host_unavailable"); };
-    if store.read(|db| assignments::resolve_on(store.key(), db, task, owner, assignment))?.is_some() {
+    let Some(state) = state else {
+        return defer("worktree_host_unavailable");
+    };
+    if store
+        .read(|db| assignments::resolve_on(store.key(), db, task, owner, assignment))?
+        .is_some()
+    {
         return Ok(true);
     }
     let root = store.key().root();
     let lock = settings::Lock::try_new(state, &git::repo_lock(root))
         .map_err(|e| CoreError::Refused(e.code))?;
-    let Some(_repo) = lock else { return defer("assignment_worktree_target_busy"); };
+    let Some(_repo) = lock else {
+        return defer("assignment_worktree_target_busy");
+    };
     if !assignments::eligible_target(store, task, owner, assignment)? {
         return defer("assignment_worktree_conflict");
     }
@@ -191,7 +216,7 @@ pub(crate) fn settle_assignment_checkouts(
     owner: &cortex_core::ownership::OwnerEpoch,
 ) -> cortex_core::CoreResult<()> {
     use cortex_core::{workspace::worktrees::assignments, CoreError};
-    if !store.read(|db| assignments::unsettled(db, task))? {
+    if !store.read(|db| assignments::has_integration_candidates(db, task))? {
         return Ok(());
     }
     let state = state.ok_or(CoreError::Refused("worktree_host_unavailable"))?;
@@ -220,6 +245,7 @@ const PROJECT_OPERATIONS: &[&str] = &[
     "git",
     "git_init",
     "command.output",
+    "edit.diff",
     "workers",
     "product.read",
     "product.board",
@@ -251,6 +277,15 @@ const PROJECT_READS: usize = 2;
 pub(crate) fn owner_read(op: &str, params: &Value) -> bool {
     workspace_protocol::read::owner_read_op(op, params)
 }
+/// The scoped branch constrains by task identity in SQL before projecting rows.
+/// A separate statement shape keeps the normal project query on its project index.
+pub(crate) fn task_scope_sql(scope: Option<&str>, parameter: usize) -> String {
+    if scope.is_some() {
+        format!("AND t.task_id IN (SELECT value FROM json_each(?{parameter}))")
+    } else {
+        format!("AND ?{parameter} IS NULL")
+    }
+}
 
 /// A test-only delay inside an owner read of `op`, standing in for a slow store or disk.
 #[cfg(test)]
@@ -265,8 +300,27 @@ fn slow_read(op: &str) {
 #[cfg(not(test))]
 fn slow_read(_: &str) {}
 
+pub(crate) fn disable_inactive_rework(product: &mut Value) {
+    if let Some(tasks) = product.get_mut("tasks").and_then(Value::as_object_mut) {
+        for task in tasks
+            .values_mut()
+            .filter(|task| task["reworkAvailable"] == true || task["resultReworkAvailable"] == true)
+        {
+            task["reworkAvailable"] = json!(false);
+            task.as_object_mut()
+                .unwrap()
+                .remove("resultReworkAvailable");
+            task["reworkUnavailableReason"] = json!("project_inactive");
+            task["reworkWarnings"] = json!([]);
+            for key in ["reworkVersion", "reworkOwnerEpoch", "reworkExecutionId"] {
+                task.as_object_mut().unwrap().remove(key);
+            }
+        }
+    }
+}
+
 /// The saved-facts read slots of `project` (see [`PROJECT_READS`]).
-fn project_read_slots(project: &str) -> std::sync::Arc<Semaphore> {
+pub(crate) fn project_read_slots(project: &str) -> std::sync::Arc<Semaphore> {
     static SLOTS: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Semaphore>>>,
     > = std::sync::LazyLock::new(Default::default);
@@ -330,7 +384,9 @@ impl Default for Helper {
 impl crate::Service {
     pub async fn machine(&self, mut call: MachineCall) -> io::Result<Value> {
         if call.op == "git" && call.params["action"] == "pull_resolve" {
-            return Ok(native::envelope(self.resolve_project_pull(&call, false).await));
+            return Ok(native::envelope(
+                self.resolve_project_pull(&call, false).await,
+            ));
         }
         if call.op == "product.task" && call.params["action"] == "rework" {
             return Ok(native::envelope(self.rework_task(call).await));
@@ -374,11 +430,16 @@ impl crate::Service {
         // Owner Git mutations share the execution control lane: a Resume or
         // Request changes cannot start a new writer between the quiet check and Git.
         let runtime = if (call.op == "project.paste_file" && call.params["action"] == "save")
-            || (call.op == "product.task" && matches!(
-            call.params["action"].as_str(), Some("finish_merge" | "abort_merge" | "resolve_block" | "restore")
-        )) {
+            || (call.op == "product.task"
+                && matches!(
+                    call.params["action"].as_str(),
+                    Some("finish_merge" | "abort_merge" | "resolve_block" | "restore")
+                )) {
             let state = self.state.lock().await;
-            call.project_id.as_ref().and_then(|project| state.native.get(project)).cloned()
+            call.project_id
+                .as_ref()
+                .and_then(|project| state.native.get(project))
+                .cloned()
         } else {
             None
         };
@@ -392,18 +453,33 @@ impl crate::Service {
         let graph_read = call.op == "product.sprint" && call.params["action"] == "live_graph";
         let releases_lease = call.op == "repo.file.lease.release";
         let fact_bundle = call.op == "product.facts";
-        let task_facts = fact_bundle || matches!(call.op.as_str(), "product.board" | "product.read");
-        let auto_pull = (call.op == "git" && call.params["action"] == "pull" && call.params["mode"] == "merge"
-            && call.params["resolveConflicts"] == true && call.params["confirmed"] == true
-            && call.params["requestId"].is_string()).then(|| MachineCall {
-                op: call.op.clone(), project_id: call.project_id.clone(), params: call.params.clone(),
-            });
+        let task_facts =
+            fact_bundle || matches!(call.op.as_str(), "product.board" | "product.read");
+        let auto_pull = (call.op == "git"
+            && call.params["action"] == "pull"
+            && call.params["mode"] == "merge"
+            && call.params["resolveConflicts"] == true
+            && call.params["confirmed"] == true
+            && call.params["requestId"].is_string())
+        .then(|| MachineCall {
+            op: call.op.clone(),
+            project_id: call.project_id.clone(),
+            params: call.params.clone(),
+        });
         let mut reply = self.machine_helper(call, false).await;
-        if let Some(call) = auto_pull.as_ref().filter(|_| reply.as_ref().is_ok_and(|r| r["code"] == "pull_conflict")) {
+        if let Some(call) = auto_pull
+            .as_ref()
+            .filter(|_| reply.as_ref().is_ok_and(|r| r["code"] == "pull_conflict"))
+        {
             reply = match self.resolve_project_pull(call, true).await {
                 Ok(result) => Ok(native::envelope(Ok(result))),
-                Err(e) => Ok(native::envelope(Err(native::refuse("pull_conflict",
-                    format!("Pull stopped at a merge conflict. {}", pull_handoff::failed(e.code)))))),
+                Err(e) => Ok(native::envelope(Err(native::refuse(
+                    "pull_conflict",
+                    format!(
+                        "Pull stopped at a merge conflict. {}",
+                        pull_handoff::failed(e.code)
+                    ),
+                )))),
             };
         }
         if let (true, Some(project), Ok(reply)) = (graph_read, project.as_deref(), &mut reply) {
@@ -418,18 +494,12 @@ impl crate::Service {
         }
         if let (true, Some(project), Ok(reply)) = (task_facts, project.as_deref(), &mut reply) {
             if reply["ok"] == true && !self.state.lock().await.native.contains_key(project) {
-                let product = if fact_bundle { &mut reply["result"]["product"] } else { &mut reply["result"] };
-                if let Some(tasks) = product.get_mut("tasks").and_then(Value::as_object_mut) {
-                    for task in tasks.values_mut().filter(|task| task["reworkAvailable"] == true || task["resultReworkAvailable"] == true) {
-                        task["reworkAvailable"] = json!(false);
-                        task.as_object_mut().unwrap().remove("resultReworkAvailable");
-                        task["reworkUnavailableReason"] = json!("project_inactive");
-                        task["reworkWarnings"] = json!([]);
-                        for key in ["reworkVersion", "reworkOwnerEpoch", "reworkExecutionId"] {
-                            task.as_object_mut().unwrap().remove(key);
-                        }
-                    }
-                }
+                let product = if fact_bundle {
+                    &mut reply["result"]["product"]
+                } else {
+                    &mut reply["result"]
+                };
+                disable_inactive_rework(product);
             }
         }
         if let (true, Some(project), Ok(reply)) = (releases_lease, project.as_deref(), &reply) {
@@ -444,11 +514,19 @@ impl crate::Service {
         if let (true, Some(project), Ok(reply)) = (wakes, project.as_deref(), reply.as_ref()) {
             let idle_settle =
                 call_action.as_deref() == Some("auto_ready") && reply["result"]["accepted"] != true;
-            let graph_write = matches!(call_action.as_deref(), Some("set_dependency" | "move_priority" | "apply_revision" | "reject_revision"));
-            if reply["ok"] == true && !idle_settle && (!graph_write || reply["result"]["changed"] == true) {
+            let graph_write = matches!(
+                call_action.as_deref(),
+                Some("set_dependency" | "move_priority" | "apply_revision" | "reject_revision")
+            );
+            if reply["ok"] == true
+                && !idle_settle
+                && (!graph_write || reply["result"]["changed"] == true)
+            {
                 self.sprint_wake.project(project);
                 if graph_write {
-                    let _ = self.events.send(json!({"projectId":project,"type":"invalidation"}));
+                    let _ = self
+                        .events
+                        .send(json!({"projectId":project,"type":"invalidation"}));
                 } else if matches!(call_action.as_deref(), Some("archive" | "restore")) {
                     self.project_changed(project);
                 }
@@ -458,35 +536,65 @@ impl crate::Service {
     }
 
     async fn resolve_project_pull(&self, call: &MachineCall, auto: bool) -> native::Result<Value> {
-        self.accepting().map_err(|_| native::refuse("service_stopping", "Workspace is stopping."))?;
+        self.accepting()
+            .map_err(|_| native::refuse("service_stopping", "Workspace is stopping."))?;
         let project = call.project_id.as_deref().ok_or_else(pull_handoff::stale)?;
         if call.params["confirmed"] != true
             || call.params["checkoutId"] != format!("{project}:main")
             || (!auto && !call.params["conflictId"].is_string())
         {
-            return Err(native::refuse("confirmation_required", "Confirm which project pull Cortex may resolve."));
+            return Err(native::refuse(
+                "confirmation_required",
+                "Confirm which project pull Cortex may resolve.",
+            ));
         }
         let (root, runtime) = {
             let state = self.state.lock().await;
-            let root = state.projects.iter().find(|p| p.project_id == project)
-                .ok_or_else(pull_handoff::stale)?.canonical_root.clone();
+            let root = state
+                .projects
+                .iter()
+                .find(|p| p.project_id == project)
+                .ok_or_else(pull_handoff::stale)?
+                .canonical_root
+                .clone();
             (root, state.native.get(project).cloned())
         };
         crate::project_guard::check(&root)?;
-        let runtime = runtime.ok_or_else(|| native::refuse("project_inactive", pull_handoff::failed("project_inactive")))?;
-        let reply = runtime.resolve_pull(project.to_owned(), root, call.params.clone(), auto).await;
+        let runtime = runtime.ok_or_else(|| {
+            native::refuse("project_inactive", pull_handoff::failed("project_inactive"))
+        })?;
+        let reply = runtime
+            .resolve_pull(project.to_owned(), root, call.params.clone(), auto)
+            .await;
         self.notifier.touch(project);
         self.project_changed(project);
         reply
     }
 
     async fn rework_task(&self, call: MachineCall) -> native::Result<Value> {
-        self.accepting().map_err(|_| task_rework::error("service_stopping"))?;
-        let project = call.project_id.ok_or_else(|| task_rework::error("invalid_project"))?;
+        self.accepting()
+            .map_err(|_| task_rework::error("service_stopping"))?;
+        let project = call
+            .project_id
+            .ok_or_else(|| task_rework::error("invalid_project"))?;
         let mut request = call.params;
-        if request.as_object().is_none_or(|p| p.keys().any(|k| !matches!(k.as_str(),
-            "action" | "taskId" | "executionId" | "requestId" | "expectedVersion" | "ownerEpoch" | "text" | "attachments" | "resultVersion" | "resultDigest"
-        ))) {
+        if request.as_object().is_none_or(|p| {
+            p.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "action"
+                        | "taskId"
+                        | "executionId"
+                        | "requestId"
+                        | "expectedVersion"
+                        | "ownerEpoch"
+                        | "text"
+                        | "attachments"
+                        | "resultVersion"
+                        | "resultDigest"
+                )
+            })
+        }) {
             return Err(task_rework::error("invalid_request"));
         }
         for field in ["taskId", "requestId"] {
@@ -509,24 +617,37 @@ impl crate::Service {
         }
         if request.get("resultVersion").is_some() || request.get("resultDigest").is_some() {
             if request["executionId"].is_null()
-                || !request["resultVersion"].as_str().is_some_and(|s| s.parse::<i64>().is_ok())
-                || !request["resultDigest"].as_str().is_some_and(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
+                || !request["resultVersion"]
+                    .as_str()
+                    .is_some_and(|s| s.parse::<i64>().is_ok())
+                || !request["resultDigest"].as_str().is_some_and(|s| {
+                    !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
+                })
             {
                 return Err(task_rework::error("invalid_request"));
             }
         }
-        if !request["text"].as_str().is_some_and(|text| !text.trim().is_empty() && text.chars().count() <= workspace_protocol::TEXT_CHARACTERS) {
+        if !request["text"].as_str().is_some_and(|text| {
+            !text.trim().is_empty() && text.chars().count() <= workspace_protocol::TEXT_CHARACTERS
+        }) {
             return Err(task_rework::error("invalid_message"));
         }
         let runtime = {
             let state = self.state.lock().await;
-            let root = &state.projects.iter().find(|p| p.project_id == project)
-                .ok_or_else(|| task_rework::error("invalid_project"))?.canonical_root;
+            let root = &state
+                .projects
+                .iter()
+                .find(|p| p.project_id == project)
+                .ok_or_else(|| task_rework::error("invalid_project"))?
+                .canonical_root;
             crate::project_guard::check(root)?;
             state.native.get(&project).cloned()
         };
         let Some(runtime) = runtime else {
-            if native::product(&self.config.state_dir, &project)?["tasks"][request["taskId"].as_str().unwrap()]["archive"].is_object() {
+            if native::product(&self.config.state_dir, &project)?["tasks"]
+                [request["taskId"].as_str().unwrap()]["archive"]
+                .is_object()
+            {
                 return Err(task_rework::error("task_archived"));
             }
             return Err(task_rework::error("project_inactive"));
@@ -535,10 +656,15 @@ impl crate::Service {
         let capture = match files {
             None => None,
             Some(Value::Array(items)) if items.is_empty() => None,
-            Some(items) => Some(cortex_core::input::capture_from_wire(
-                &self.resolved_attachments(json!({"attachments":items}))
-                    .await.map_err(|_| task_rework::error("invalid_attachments"))?["attachments"],
-            ).map_err(|e| task_rework::error(e.code()))?),
+            Some(items) => Some(
+                cortex_core::input::capture_from_wire(
+                    &self
+                        .resolved_attachments(json!({"attachments":items}))
+                        .await
+                        .map_err(|_| task_rework::error("invalid_attachments"))?["attachments"],
+                )
+                .map_err(|e| task_rework::error(e.code()))?,
+            ),
         };
         request["projectId"] = json!(project);
         let result = runtime.rework(project.clone(), request, capture).await;
@@ -636,9 +762,11 @@ impl crate::Service {
         }
         let mut unconfirmed = 0usize;
         if let Some(executions) = prepared["result"]["executionIds"].as_array() {
-            *reached.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({"ok":true,"result":{"done":false,
+            *reached.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+                json!({"ok":true,"result":{"done":false,
                 "reason":format!("Cortex is still stopping {} run{} of this sprint. The queue stays stopped, and this screen updates when the deletion pass ends. Retry Delete sprint if it still shows as deleting.",
-                    executions.len(), if executions.len() == 1 { "" } else { "s" })}}));
+                    executions.len(), if executions.len() == 1 { "" } else { "s" })}}),
+            );
             for execution in executions {
                 let id = execution
                     .as_str()
@@ -798,12 +926,31 @@ impl crate::Service {
                     .acquire_owned()
                     .await
                     .map_err(|_| failure("service_stopping"))?;
-                let observing = tokio::spawn(task_facts::recent_observation(root.clone()));
-                let config = self.config.clone();
                 // A deferring read (the screen's first read of what it shows) never waits
                 // for the Ready-to-merge inspection or a slow folder observation: those parts
                 // say they are pending, and the screen's next read settles them.
                 let defer = call.params["defer"] == true;
+                let selected = if call.op == "product.facts" && call.params["scoped"] == true {
+                    let ids = call.params["taskIds"]
+                        .as_array()
+                        .filter(|ids| {
+                            (1..=64).contains(&ids.len())
+                                && ids.iter().all(|id| {
+                                    id.as_str().is_some_and(|id| {
+                                        workspace_protocol::core::identity(id).is_ok()
+                                    })
+                                })
+                        })
+                        .ok_or_else(|| failure("invalid_task_scope"))?;
+                    Some(serde_json::to_string(ids).map_err(|_| failure("invalid_task_scope"))?)
+                } else {
+                    None
+                };
+                let observing = selected
+                    .is_none()
+                    .then(|| tokio::spawn(task_facts::recent_observation(root.clone())));
+                let config = self.config.clone();
+                let scope = selected.clone();
                 let read = tokio::task::spawn_blocking(move || -> io::Result<Value> {
                     let _slot = slot;
                     // The owner's read runs at the session's disk priority, not the
@@ -820,6 +967,7 @@ impl crate::Service {
                             &project,
                             &mut git::Git::for_service(&config).owner_read(),
                             defer,
+                            scope.as_deref(),
                         ))
                         .map_err(|e| failure(e.code))
                 });
@@ -830,24 +978,34 @@ impl crate::Service {
                 let saved = match saved {
                     Ok(saved) => saved,
                     Err(e) => {
-                        observing.abort();
+                        if let Some(observing) = observing {
+                            observing.abort();
+                        }
                         return Err(e);
                     }
                 };
-                let facts = runtime
-                    .owner_facts_observed(
-                        call.project_id.as_deref().unwrap(),
-                        saved,
-                        call.params,
-                        observing,
-                    )
-                    .await
-                    .map_err(|e| failure(e.code()))?;
+                let project = call.project_id.as_deref().unwrap();
+                let facts = match observing {
+                    Some(observing) => {
+                        runtime
+                            .owner_facts_observed(project, saved, call.params, observing)
+                            .await
+                    }
+                    None => {
+                        runtime
+                            .owner_facts_scoped(project, saved, call.params)
+                            .await
+                    }
+                }
+                .map_err(|e| failure(e.code()))?;
                 return Ok(json!({"ok":true,"result":match call.op.as_str() {
                     "product.read" => facts["product"].clone(),
                     "workers" => facts["workers"].clone(),
                     _ => facts,
                 }}));
+            }
+            if call.op == "product.facts" && call.params["scoped"] == true {
+                return Err(failure("project_inactive"));
             }
         }
         let native_supported = (scheduler
@@ -888,8 +1046,12 @@ impl crate::Service {
                 .iter()
                 .map(|p| json!({"id":p.project_id,"root":p.canonical_root,"name":p.display_name}))
                 .collect::<Vec<_>>());
-            let archive_runtime = if call.op == "product.task" && call.params["action"] == "archive" {
-                call.project_id.as_ref().and_then(|id| state.native.get(id)).cloned()
+            let archive_runtime = if call.op == "product.task" && call.params["action"] == "archive"
+            {
+                call.project_id
+                    .as_ref()
+                    .and_then(|id| state.native.get(id))
+                    .cloned()
             } else {
                 None
             };
@@ -921,8 +1083,18 @@ impl crate::Service {
             "engine.connection" if call.params["action"] == "login_command" => {
                 self.helper.inspections.clone()
             }
-            "repo.file" | "repo.file.lease.status" | "repo.locate" | "repo.list" | "repo.skills" | "repo.context"
-            | "product.read" | "product.facts" | "product.board" | "workers" | "command.output" => self.helper.reads.clone(),
+            "repo.file"
+            | "repo.file.lease.status"
+            | "repo.locate"
+            | "repo.list"
+            | "repo.skills"
+            | "repo.context"
+            | "product.read"
+            | "product.facts"
+            | "product.board"
+            | "workers"
+            | "command.output"
+            | "edit.diff" => self.helper.reads.clone(),
             _ => self.helper.actions.clone(),
         };
         let background_fetch = call.op == "git" && call.params["action"] == "fetch_background";
@@ -935,11 +1107,17 @@ impl crate::Service {
         } else if sprint_link {
             // Membership updates need neither a generic Git slot nor an
             // unbounded queue of threads blocked on the machine-state lock.
-            self.helper.sprint_links.clone().try_acquire_owned()
+            self.helper
+                .sprint_links
+                .clone()
+                .try_acquire_owned()
                 .map_err(|_| failure("machine_busy"))?
         } else if wait_for_reply {
             // Owner reads and manual Accept wait for their own lane.
-            slots.acquire_owned().await.map_err(|_| failure("service_stopping"))?
+            slots
+                .acquire_owned()
+                .await
+                .map_err(|_| failure("service_stopping"))?
         } else {
             tokio::time::timeout_at(deadline, slots.acquire_owned())
                 .await
@@ -955,8 +1133,13 @@ impl crate::Service {
         // A sprint deletion pass can outlive the caller that asked for it (its bounded owner
         // action may answer first, and a purge in progress is never cut short). Whatever it
         // changed is announced when it ends, so no screen keeps a read from part-way through.
-        let deletion_pass = (call.op == "product.sprint" && call.params["action"] == "delete_finish")
-            .then(|| (self.events.clone(), call.project_id.clone().unwrap_or_default()));
+        let deletion_pass =
+            (call.op == "product.sprint" && call.params["action"] == "delete_finish").then(|| {
+                (
+                    self.events.clone(),
+                    call.project_id.clone().unwrap_or_default(),
+                )
+            });
         let (mut send, receive) = tokio::sync::oneshot::channel();
         // Bounded native lanes retain their permit even if a filesystem call is stuck.
         // A stuck mount cannot occupy the async reactor or delay runtime shutdown.
@@ -1036,7 +1219,9 @@ impl crate::Service {
         })?;
         // Manual Accept and owner reads wait for the helper's reply.
         let reply = if wait_for_reply {
-            receive.await.map_err(|_| failure("machine_tool_failed"))??
+            receive
+                .await
+                .map_err(|_| failure("machine_tool_failed"))??
         } else {
             tokio::time::timeout_at(deadline, receive)
                 .await
@@ -1122,7 +1307,13 @@ mod lane_tests {
             })
         };
         // Every settings slot is held for twice the deadline: the read queues, then runs.
-        let held = service.helper.settings.clone().acquire_many_owned(2).await.unwrap();
+        let held = service
+            .helper
+            .settings
+            .clone()
+            .acquire_many_owned(2)
+            .await
+            .unwrap();
         let began = tokio::time::Instant::now();
         let (reply, ()) = tokio::join!(read(), async {
             tokio::time::sleep(HELPER_DEADLINE * 2).await;
@@ -1142,9 +1333,11 @@ mod lane_tests {
 
     #[tokio::test(start_paused = true)]
     async fn owner_accept_waits_past_the_previous_queue_and_execution_deadline() {
-        let base = std::env::temp_dir().join(format!("cw-slow-accept-{}", crate::identity().unwrap()));
+        let base =
+            std::env::temp_dir().join(format!("cw-slow-accept-{}", crate::identity().unwrap()));
         std::fs::create_dir(&base).unwrap();
-        std::fs::set_permissions(&base, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&base, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
         let project = base.join("project");
         std::fs::create_dir(&project).unwrap();
         let service = Service::bind(Config {
@@ -1155,16 +1348,32 @@ mod lane_tests {
             request_timeout: Duration::from_secs(30),
             shutdown_timeout: Duration::from_millis(100),
             event_capacity: 16,
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let registered = service.register(&project, "Disposable").await.unwrap();
         let project_id = registered["projectId"].as_str().unwrap().to_owned();
-        let accept = || service.machine(MachineCall {
-            op: "product.task".into(),
-            project_id: Some(project_id.clone()),
-            params: json!({"action":"accept"}),
-        });
-        let held = service.helper.owner_accepts.clone().acquire_owned().await.unwrap();
-        let ordinary = service.helper.actions.clone().acquire_many_owned(4).await.unwrap();
+        let accept = || {
+            service.machine(MachineCall {
+                op: "product.task".into(),
+                project_id: Some(project_id.clone()),
+                params: json!({"action":"accept"}),
+            })
+        };
+        let held = service
+            .helper
+            .owner_accepts
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let ordinary = service
+            .helper
+            .actions
+            .clone()
+            .acquire_many_owned(4)
+            .await
+            .unwrap();
         let (reply, ()) = tokio::join!(accept(), async {
             tokio::time::sleep(HELPER_DEADLINE * 2).await;
             drop(held);
@@ -1175,23 +1384,35 @@ mod lane_tests {
         *READ_DELAY.lock().unwrap() = None;
         assert_eq!(result.unwrap()["code"], "invalid_task");
 
-        let held = service.helper.owner_accepts.clone().acquire_owned().await.unwrap();
+        let held = service
+            .helper
+            .owner_accepts
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
         // Virtual time is for the lane deadlines, not for scheduling socket I/O.
         // Wait for the request bytes to be readable before polling the client
         // into the held lane; do not guess readiness with a sleep.
         tokio::time::resume();
         let (mut peer, socket) = tokio::net::UnixStream::pair().unwrap();
-        crate::write_frame(&mut peer, &json!({
-            "jsonrpc":"2.0","id":1,"method":"machine.call",
-            "params":{"op":"product.task","projectId":project_id,"params":{"action":"accept"}}
-        })).await.unwrap();
+        crate::write_frame(
+            &mut peer,
+            &json!({
+                "jsonrpc":"2.0","id":1,"method":"machine.call",
+                "params":{"op":"product.task","projectId":project_id,"params":{"action":"accept"}}
+            }),
+        )
+        .await
+        .unwrap();
         socket.readable().await.unwrap();
         let client = service.clone().client(socket);
         tokio::pin!(client);
         std::future::poll_fn(|cx| {
             assert!(std::future::Future::poll(client.as_mut(), cx).is_pending());
             std::task::Poll::Ready(())
-        }).await;
+        })
+        .await;
         drop(peer);
         tokio::time::timeout(Duration::from_secs(1), client)
             .await
@@ -1205,11 +1426,27 @@ mod lane_tests {
 
     #[test]
     fn reads_have_no_deadline_and_actions_keep_theirs() {
-        for op in ["product.read", "product.facts", "product.board", "workers", "repo.snapshot", "repo.context", "config.read"] {
+        for op in [
+            "product.read",
+            "product.facts",
+            "product.board",
+            "workers",
+            "repo.snapshot",
+            "repo.context",
+            "config.read",
+        ] {
             assert!(owner_read(op, &json!({})), "{op}");
         }
-        assert!(owner_read("product.sprint", &json!({"action":"live_graph"})));
-        for (op, action) in [("product.sprint", "delete"), ("product.task", "close"), ("git", "push"), ("config.save", "")] {
+        assert!(owner_read(
+            "product.sprint",
+            &json!({"action":"live_graph"})
+        ));
+        for (op, action) in [
+            ("product.sprint", "delete"),
+            ("product.task", "close"),
+            ("git", "push"),
+            ("config.save", ""),
+        ] {
             assert!(!owner_read(op, &json!({"action":action})), "{op} {action}");
         }
     }

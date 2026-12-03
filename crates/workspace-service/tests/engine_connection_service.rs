@@ -320,38 +320,67 @@ async fn service_status_needs_the_same_engines_lock_to_report_live_setup() {
     }));
     let lock = |name: &str| {
         let file = fs::File::open(f.config().join("cortex").join(name)).unwrap();
-        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        assert_eq!(
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
         file
     };
     let writer = lock("automatic-setup.lock");
     let active = lock("automatic-setup-claude-agent-acp.lock");
     f.start().await;
     let status = f.wire("service.status", json!({})).await;
-    assert_eq!(status["result"]["engines"], json!({
-        "codex-acp":"interrupted", "claude-agent-acp":"refreshing_models"
-    }));
+    assert_eq!(
+        status["result"]["engines"],
+        json!({
+            "codex-acp":"interrupted", "claude-agent-acp":"refreshing_models"
+        })
+    );
     drop(active);
     drop(writer);
     let status = f.wire("service.status", json!({})).await;
-    assert_eq!(status["result"]["engines"], json!({
-        "codex-acp":"interrupted", "claude-agent-acp":"interrupted"
-    }));
+    assert_eq!(
+        status["result"]["engines"],
+        json!({
+            "codex-acp":"interrupted", "claude-agent-acp":"interrupted"
+        })
+    );
     let config = f.config().join("cortex");
-    assert_eq!(fs::read_to_string(config.join("first-run-codex-acp.json")).unwrap(), codex);
-    assert_eq!(fs::read_to_string(config.join("first-run-claude-agent-acp.json")).unwrap(), claude);
-    fs::write(config.join("first-run-codex-acp.json"), r#"{"phase":"download_failed"}"#).unwrap();
-    fs::write(config.join("first-run-claude-agent-acp.json"), r#"{"phase":"ready"}"#).unwrap();
+    assert_eq!(
+        fs::read_to_string(config.join("first-run-codex-acp.json")).unwrap(),
+        codex
+    );
+    assert_eq!(
+        fs::read_to_string(config.join("first-run-claude-agent-acp.json")).unwrap(),
+        claude
+    );
+    fs::write(
+        config.join("first-run-codex-acp.json"),
+        r#"{"phase":"download_failed"}"#,
+    )
+    .unwrap();
+    fs::write(
+        config.join("first-run-claude-agent-acp.json"),
+        r#"{"phase":"ready"}"#,
+    )
+    .unwrap();
     let status = f.wire("service.status", json!({})).await;
-    assert_eq!(status["result"]["engines"], json!({
-        "codex-acp":"download_failed", "claude-agent-acp":"ready"
-    }));
+    assert_eq!(
+        status["result"]["engines"],
+        json!({
+            "codex-acp":"download_failed", "claude-agent-acp":"ready"
+        })
+    );
     let relocated = f.root.join("relocated-config");
     fs::rename(f.config(), &relocated).unwrap();
     std::os::unix::fs::symlink(relocated, f.config()).unwrap();
     let status = f.wire("service.status", json!({})).await;
-    assert_eq!(status["result"]["engines"], json!({
-        "codex-acp":"not_started", "claude-agent-acp":"not_started"
-    }));
+    assert_eq!(
+        status["result"]["engines"],
+        json!({
+            "codex-acp":"not_started", "claude-agent-acp":"not_started"
+        })
+    );
     f.stop().await;
 }
 impl Drop for Fixture {
@@ -596,12 +625,20 @@ async fn engine_connection_preserves_complete_offline_replies_and_effects() {
             if params["action"] == "recheck" && reply["ok"] == true {
                 // The legacy capture predates the native connection health timestamp.
                 let path = "config/cortex/connections.json";
-                let observed: Value = serde_json::from_str(snapshot[path]["content"].as_str().unwrap()).unwrap();
-                let mut registry: Value = serde_json::from_str(expected_files[path]["content"].as_str().unwrap()).unwrap();
+                let observed: Value =
+                    serde_json::from_str(snapshot[path]["content"].as_str().unwrap()).unwrap();
+                let mut registry: Value =
+                    serde_json::from_str(expected_files[path]["content"].as_str().unwrap())
+                        .unwrap();
                 let id = reply["result"]["connectionId"].as_str().unwrap();
-                let stamp = observed["connections"][id]["auth_observed_at_ms"].as_u64().unwrap();
-                let millis = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
-                assert!((millis(started)..=millis(std::time::SystemTime::now())).contains(&u128::from(stamp)));
+                let stamp = observed["connections"][id]["auth_observed_at_ms"]
+                    .as_u64()
+                    .unwrap();
+                let millis = |t: std::time::SystemTime| {
+                    t.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+                };
+                assert!((millis(started)..=millis(std::time::SystemTime::now()))
+                    .contains(&u128::from(stamp)));
                 registry["connections"][id]["auth_observed_at_ms"] = json!(stamp);
                 expected_files[path]["content"] = json!(registry.to_string());
             }
@@ -639,10 +676,20 @@ async fn engine_connection_preserves_complete_offline_replies_and_effects() {
             .unwrap();
             assert_eq!(reply, case["observations"][0]["reply"]);
             let mut previous: Value = serde_json::from_slice(&bytes).unwrap();
-            let current: Value = serde_json::from_slice(&fs::read(f.config().join("cortex/connections.json")).unwrap()).unwrap();
+            let current: Value = serde_json::from_slice(
+                &fs::read(f.config().join("cortex/connections.json")).unwrap(),
+            )
+            .unwrap();
             let id = wire["result"]["result"]["connectionId"].as_str().unwrap();
-            let latest = current["connections"][id]["auth_observed_at_ms"].as_u64().unwrap();
-            assert!(latest >= previous["connections"][id]["auth_observed_at_ms"].as_u64().unwrap());
+            let latest = current["connections"][id]["auth_observed_at_ms"]
+                .as_u64()
+                .unwrap();
+            assert!(
+                latest
+                    >= previous["connections"][id]["auth_observed_at_ms"]
+                        .as_u64()
+                        .unwrap()
+            );
             previous["connections"][id]["auth_observed_at_ms"] = json!(latest);
             assert_eq!(current, previous);
             let expected_args = if case["requests"][0]["engine"] == "codex-acp" {

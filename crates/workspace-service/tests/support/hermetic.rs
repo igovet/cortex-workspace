@@ -14,8 +14,7 @@ extern "C" fn private_home() {
     // Only the cargo-run test process itself. A peer the test starts with a cleared
     // environment is not cargo-run; one that inherits keeps its parent's private home.
     if std::env::var_os("CARGO_MANIFEST_DIR").is_none()
-        || std::env::var_os("HOME")
-            .is_some_and(|h| is_private_home(std::path::Path::new(&h)))
+        || std::env::var_os("HOME").is_some_and(|h| is_private_home(std::path::Path::new(&h)))
     {
         return;
     }

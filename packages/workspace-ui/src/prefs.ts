@@ -2,7 +2,7 @@ import { createSignal, onCleanup, untrack } from "solid-js";
 import { persisted } from "./theme";
 import type { PlanView } from "./sprint-space";
 
-export const SIDEBAR_MIN = 220, SIDEBAR_MAX = 360, SIDEBAR_DEFAULT = 260;
+export const SIDEBAR_MIN = 220, SIDEBAR_MAX = 360, SIDEBAR_DEFAULT = 272;
 export type ProjectSort = "default" | "name" | "activity";
 /** Where speech is turned into text. The provider is still an open choice for this product, so none is the default. */
 export type VoicePrefs = { provider: string; language: string; microphone: string };
@@ -22,13 +22,19 @@ const mediaQuery = (px: number) => typeof window.matchMedia === "function" ? win
 
 /**
  * Panel layout and small UI facts. Every panel keeps one fixed toggle and its state survives a reload; Reset never touches these.
- * The inspector is docked on wide windows and an overlay on narrow ones, as in the mockups, so it has one state for each.
+ * The right panel shares the owner’s choice between the inspector and task work panel.
  */
-export function createPanels() {
+export function createStreamingTextPreference() {
+  const [showStreamingText, setShowStreamingText] = persisted<boolean>("cw.ws.streamingText", true, isBool);
+  return { showStreamingText, setShowStreamingText };
+}
+
+export function createPanels(phone = false, streaming = createStreamingTextPreference()) {
   const [sidebarHidden, setSidebarHidden] = persisted<boolean>("cw.ws.sidebarHidden", false, isBool);
   const [sidebarView, setSidebarView] = persisted<"projects" | "active">("cw.ws.sidebarView", "projects", v => v === "projects" || v === "active");
   const [sidebarWidth, storeWidth] = persisted<number>("cw.ws.sidebarWidth", SIDEBAR_DEFAULT, v => typeof v === "number" && v >= SIDEBAR_MIN && v <= SIDEBAR_MAX);
-  const [inspectorHidden, setInspectorHidden] = persisted<boolean>("cw.ws.inspectorHidden", false, isBool);
+  const [rightWidth, setRightWidth] = persisted<number>("cw.ws.rightWidth", 340, v => typeof v === "number" && v >= 260 && v <= 720);
+  const [inspectorHidden, setInspectorHidden] = persisted<boolean | null>("cw.ws.inspectorHidden", null, isBool);
   const [terminalOpen, setTerminalOpen] = persisted<boolean>("cw.ws.terminalOpen", false, isBool);
   const [expanded, setExpanded] = persisted<Record<string, boolean>>("cw.ws.expanded", {}, isRecord);
   const [pins, setPins] = persisted<string[]>("cw.ws.pins", [], isStrings);
@@ -53,15 +59,18 @@ export function createPanels() {
   const heldNow = (): SidebarYield => { let out: SidebarYield = null; for (const h of holds.values()) { if (h.why === "full") return "full"; out = h.why; } return out; };
   const graphs = new Map<object, GraphActions>();
   const [graph, setGraph] = createSignal<GraphActions | null>(null);
-  const [overlayOpen, setOverlayOpen] = createSignal(false);
   const query = mediaQuery(1440);
   const [wide, setWide] = createSignal(query?.matches ?? true);
   const onWidth = (e: MediaQueryListEvent) => setWide(e.matches);
   query?.addEventListener?.("change", onWidth);
   onCleanup(() => query?.removeEventListener?.("change", onWidth));
+  // Preserve the initial wide inspector layout until the owner sets the shared choice.
+  const rightPanelVisible = (fallback = false) => inspectorHidden() === null ? fallback : !inspectorHidden();
+  const inspectorVisible = () => rightPanelVisible(!phone && wide());
+  const setRightPanel = (open: boolean) => { if (untrack(inspectorHidden) !== !open) setInspectorHidden(!open); };
   return {
-    sidebarHidden, sidebarView, setSidebarView, sidebarWidth, inspectorHidden, overlayOpen, terminalOpen, expanded, pins, sort, setSort, lastMachine, setLastMachine, wide,
-    notifications, setNotifications, autosave, setAutosave, showAllTools, setShowAllTools, voice, setVoice, advanced,
+    sidebarHidden, sidebarView, setSidebarView, sidebarWidth, rightWidth, setRightWidth, terminalOpen, expanded, pins, sort, setSort, lastMachine, setLastMachine, wide,
+    notifications, setNotifications, autosave, setAutosave, showAllTools, setShowAllTools, ...streaming, voice, setVoice, advanced,
     planView, setPlanView, convHidden, setConvHidden, minimap, setMinimap, links, setLinks, graph,
     sideChat, setSideChat,
     setAdvanced(id: string, open: boolean) { setAdvanced({ ...untrack(advanced), [id]: open }); },
@@ -87,12 +96,8 @@ export function createPanels() {
       setSidebarHidden(!untrack(sidebarHidden));
     },
     setSidebarWidth: (px: number) => storeWidth(Math.round(Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, px)))),
-    inspectorVisible: () => wide() ? !inspectorHidden() : overlayOpen(),
-    toggleInspector() {
-      if (untrack(wide)) setInspectorHidden(!untrack(inspectorHidden));
-      else setOverlayOpen(!untrack(overlayOpen));
-    },
-    closeOverlay: () => setOverlayOpen(false),
+    rightPanelVisible, setRightPanel, inspectorVisible,
+    toggleInspector: () => setRightPanel(!untrack(inspectorVisible)),
     toggleTerminal: () => setTerminalOpen(!untrack(terminalOpen)),
     setExpanded(id: string, open: boolean) { setExpanded({ ...untrack(expanded), [id]: open }); },
     togglePin(id: string) { const cur = untrack(pins); setPins(cur.includes(id) ? cur.filter(x => x !== id) : [...cur, id]); },

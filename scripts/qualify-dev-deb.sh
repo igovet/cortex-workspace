@@ -21,8 +21,8 @@ usage() {
 Usage (real host, as the owner):
   bash scripts/qualify-dev-deb.sh probe
   bash scripts/qualify-dev-deb.sh package-engines --archive PATH|newest
-  bash scripts/qualify-dev-deb.sh smoke [--archive PATH|newest] [--xvfb|--real-display] [--mcp-marketplace --bundled-evidence DIR]
-  bash scripts/qualify-dev-deb.sh drive --archive PATH|newest --smoke-evidence DIR [--xvfb] [--capture-opener] [--mcp-marketplace --bundled-evidence DIR] -- DRIVER [ARG ...]
+  bash scripts/qualify-dev-deb.sh smoke [--archive PATH|newest] [--xvfb|--real-display] [--verify-service-restart] [--mcp-marketplace --bundled-evidence DIR]
+  bash scripts/qualify-dev-deb.sh drive --archive PATH|newest --smoke-evidence DIR [--xvfb] [--capture-opener] [--restart-service-once] [--mcp-marketplace --bundled-evidence DIR] -- DRIVER [ARG ...]
   bash scripts/qualify-dev-deb.sh install [--askpass] --archive PATH|newest
   bash scripts/qualify-dev-deb.sh cleanup build-XXXXXXXX [build-XXXXXXXX ...]
 probe prints broad host diagnostics (display, logins, sudo, Docker, free space, tools, local Dev archives); it never fails on a gap.
@@ -30,6 +30,8 @@ Smoke and drive do not run probe; their GitHub login fact is limited to the acti
 smoke extracts the exact Dev archive, starts its service and desktop with private Dev roots and the owner's real
   logins, and reads back settings and the observed light route. It sends no task and makes no paid call.
 drive does the same, then runs a trusted absolute foreground DRIVER (only for an owner-approved paid scenario).
+--restart-service-once requires one driver-requested restart of the private service during an active task.
+--verify-service-restart restarts the private service before smoke inputs, without creating a task.
 --archive newest reuses the newest local Dev archive. Only smoke can build without --archive.
 Smoke and drive require a trusted Dev build manifest; drive requires the evidence directory of a
 successful private Xvfb smoke for the exact same archive SHA-256.
@@ -395,7 +397,7 @@ case ${1:-} in
     *) usage >&2; exit 2 ;;
 esac
 
-archive= archive_spec= smoke_evidence= display_mode=auto marketplace=no bundled_evidence=
+archive= archive_spec= smoke_evidence= display_mode=auto marketplace=no bundled_evidence= restart_service=no verify_service_restart=no
 inherited_display=${DISPLAY:-}
 while (($#)); do
     case $1 in
@@ -415,6 +417,12 @@ while (($#)); do
             display_mode=real; shift ;;
         --keep-archive) shift ;; # Archives are always retained now; kept for older callers.
         --capture-opener) [[ $mode == drive ]] || die '--capture-opener is a drive option.'; shift ;;
+        --restart-service-once) [[ $mode == drive && $restart_service == no ]] ||
+            die 'Expected --restart-service-once once in drive mode.'
+            restart_service=yes; shift ;;
+        --verify-service-restart) [[ $mode == smoke && $verify_service_restart == no ]] ||
+            die 'Expected --verify-service-restart once in smoke mode.'
+            verify_service_restart=yes; shift ;;
         --) break ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -452,6 +460,10 @@ if [[ $mode == drive ]]; then
         owned_file "$smoke_evidence/smoke-passed.sha256" ||
         die 'Expected a trusted private Xvfb smoke pass receipt.'
 fi
+if [[ $restart_service == yes || $verify_service_restart == yes ]]; then
+    have perl && perl -MIO::Socket::UNIX -MSocket=SOL_SOCKET,SO_PEERCRED,SOCK_STREAM -e 'exit 0' ||
+        die 'Private service restart requires Perl Unix peer credential support.'
+fi
 [[ -z $archive_spec ]] || archive_arg "$archive_spec"
 for name in dpkg-deb jq sha256sum setsid; do have "$name" || die "Missing required host tool: $name."; done
 
@@ -477,7 +489,7 @@ teardown() {
             ledger "teardown: process group $pid needed SIGKILL"
         fi
     done
-    for f in service desktop xvfb driver; do
+    for f in service service-restart desktop xvfb driver; do
         [[ -f $scratch/$f.err ]] && ledger "$f stderr-sha256=$(sha256sum <"$scratch/$f.err" | cut -d' ' -f1)"
     done
     rm -rf --one-file-system -- "$scratch"
@@ -561,13 +573,23 @@ inside_project() {
     done
     return 1
 }
-if inside_project "$scratch"; then
+# The prefix also holds the private project store. Match Core's local
+# filesystem requirement before spending time extracting and starting it.
+store_filesystem() {
+    local magic
+    magic=$(stat -f -c %t -- "$1") || return 1
+    case ${magic,,} in
+        6969|ff534d42|fe534d42|517b|65735546|1021994|858458f6) return 1 ;;
+    esac
+}
+if inside_project "$scratch" || ! store_filesystem "$scratch"; then
     unpacked=$(dpkg-deb --fsys-tarfile "$candidate_deb" | wc -c) || die 'Could not size the archive.'
     # Allow room for settings, sockets and live scenario data.
     required=$((unpacked + 134217728))
-    for base in "${XDG_RUNTIME_DIR:-/run/user/$uid}" /tmp; do
+    for base in "${XDG_RUNTIME_DIR:-/run/user/$uid}" /tmp /var/tmp; do
         [[ -d $base && $(realpath -e -- "$base") == "$base" ]] || continue
         inside_project "$base" && continue
+        store_filesystem "$base" || continue
         mountopts=$(findmnt -rn -o OPTIONS -T "$base") || continue
         [[ ,$mountopts, != *,noexec,* ]] || continue
         available=$(df -B1 --output=avail -- "$base" | awk 'NR==2 {print $1}')
@@ -614,7 +636,7 @@ record verifier-fixture "$evidence/verifier-fixture.out" timeout --kill-after=2 
 printf %s confirmed >"$fixture/file"
 
 # Private Dev roots; real HOME, session bus (keyring) and native/gh logins.
-candidate=(-u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY -u CORTEX_ROUTING -u CORTEX_WORKSPACE_QUALIFICATION_VERIFIER -u CORTEX_WORKSPACE_QUALIFICATION_OPENER_DIR "CORTEX_WORKSPACE_DEV_EXTRACTED_PREFIX=$prefix" "XDG_CONFIG_HOME=$prefix/config"
+candidate=(-u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY -u CORTEX_ROUTING -u CORTEX_WORKSPACE_QUALIFICATION_VERIFIER -u CORTEX_WORKSPACE_QUALIFICATION_OPENER_DIR -u CWQ_RESTART_DIR "CORTEX_WORKSPACE_DEV_EXTRACTED_PREFIX=$prefix" "XDG_CONFIG_HOME=$prefix/config"
     "XDG_STATE_HOME=$prefix/state" "XDG_RUNTIME_DIR=$prefix/run" "XDG_CACHE_HOME=$prefix/cache"
     "XDG_DATA_HOME=$prefix/data" "HOME=$HOME"
     "GH_CONFIG_DIR=${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}"
@@ -627,23 +649,26 @@ start() {
     shift
     local -a qualification=()
     case $role in
-        service) qualification=(CORTEX_WORKSPACE_QUALIFICATION_VERIFIER=1) ;;
+        service|service-restart) qualification=(CORTEX_WORKSPACE_QUALIFICATION_VERIFIER=1) ;;
         desktop) qualification=("CORTEX_WORKSPACE_QUALIFICATION_OPENER_DIR=$evidence") ;;
     esac
     { printf '+ start=%q' "$role"; printf ' %q' "${qualification[@]}" "$@"; printf '\n'; } >>"$evidence/ledger"
     setsid env "${candidate[@]}" "${view[@]}" "${qualification[@]}" "$@" >"$scratch/$role.out" 2>"$scratch/$role.err" </dev/null &
-    groups+=("$!")
-    ledger "started role=$role pgid=$!"
+    started_pid=$!
+    groups+=("$started_pid")
+    ledger "started role=$role pgid=$started_pid"
 }
 view=()
 service_args=("$prefix/projects" "$runtime")
 # Use an extra argument, not an environment toggle an older candidate would
 # ignore: the older service rejects extra arguments before starting preflight.
 if [[ $marketplace == yes ]]; then service_args+=(--mcp-marketplace-qualification); fi
-start service "$prefix/usr/bin/cortex-workspace-service-dev" "${service_args[@]}"
+service_exe="$prefix/usr/bin/cortex-workspace-service-dev"
+start service "$service_exe" "${service_args[@]}"
+service_pid=$started_pid
 for ((i=0; i<450; i++)); do
     [[ -S $socket ]] && break
-    kill -0 "${groups[0]}" 2>/dev/null || break
+    kill -0 "$service_pid" 2>/dev/null || break
     sleep .1
 done
 verifier_receipt=$(candidate_verifier_receipt "$scratch/service.out") ||
@@ -661,6 +686,114 @@ if [[ $marketplace == yes ]]; then
     ledger "$marketplace_preflight (same service process, archive=$actual)"
 fi
 ledger "socket ready path=$socket"
+
+# The service binds through a directory descriptor, so /proc/net/unix
+# reports the descriptor alias. Connect to the canonical filesystem socket
+# and ask Linux for the actual listening peer rather than matching that alias.
+service_socket_owned() {
+    local pid=$1 peer
+    [[ $(readlink -e -- "/proc/$pid/exe") == "$service_exe" && -S $socket &&
+       $(stat -c '%u:%a' -- "$socket") == "$uid:600" ]] || return 1
+    peer=$(timeout --kill-after=1 2 perl -MIO::Socket::UNIX -MSocket=SOL_SOCKET,SO_PEERCRED,SOCK_STREAM -e '
+        my $stream = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $ARGV[0]) or exit 1;
+        my $credentials = getsockopt($stream, SOL_SOCKET, SO_PEERCRED);
+        defined($credentials) && length($credentials) == 12 or exit 1;
+        my ($pid, $uid) = unpack("iII", $credentials);
+        print "$pid:$uid\n";
+    ' "$socket") || return 1
+    [[ $peer == "$pid:$uid" ]]
+}
+
+if [[ $restart_service == yes || $verify_service_restart == yes ]]; then
+    service_socket_owned "$service_pid" || die 'Original service peer identity could not be established before driver dispatch.'
+    ledger "original service SO_PEERCRED verified pid=$service_pid uid=$uid socket=$socket archive=$actual"
+fi
+
+replace_candidate_service() {
+    local previous_pid=$1 i
+    service_socket_owned "$previous_pid" || die 'Original service socket ownership could not be established.'
+    # Socket binding precedes registration of Tokio's SIGTERM handler.  Wait
+    # for the actual process to install it before requesting graceful shutdown.
+    for ((i=0; i<300; i++)); do
+        kill -0 "$previous_pid" 2>/dev/null || die 'Original private service exited before SIGTERM readiness.'
+        if perl -ne '
+            $caught = hex($1) & 0x4000 if /^SigCgt:\s*([0-9a-f]+)\s*$/i;
+            END { exit($caught ? 0 : 1) }
+        ' "/proc/$previous_pid/status"; then break; fi
+        sleep .1
+    done
+    ((i < 300)) || die 'Original private service did not install its SIGTERM handler.'
+    service_socket_owned "$previous_pid" || die 'Service identity changed before graceful shutdown.'
+    ledger "original service SIGTERM handler observed pid=$previous_pid"
+    kill -TERM -- "$previous_pid" || die 'Could not stop the original private service.'
+    for ((i=0; i<300; i++)); do
+        kill -0 "$previous_pid" 2>/dev/null || break
+        sleep .1
+    done
+    if kill -0 "$previous_pid" 2>/dev/null; then die 'Original private service did not stop.'; fi
+    local stop_rc=0
+    wait "$previous_pid" || stop_rc=$?
+    ledger "original service graceful-stop pid=$previous_pid exit=$stop_rc"
+    ((stop_rc == 0)) || die "Original private service exited unsuccessfully (exit $stop_rc)."
+    if kill -0 -- "-$previous_pid" 2>/dev/null; then
+        die 'Original private service process group did not stop.'
+    fi
+    # Reuse the original private settings, project and state, plus the same
+    # display-free environment as the initial service.
+    local -a view=()
+    replacement_started=$(date +%s%3N)
+    start service-restart "$service_exe" "${service_args[@]}"
+    service_pid=$started_pid
+    [[ $service_pid != "$previous_pid" ]] || die 'Replacement private service reused the original PID.'
+    for ((i=0; i<450; i++)); do
+        service_socket_owned "$service_pid" && break
+        kill -0 "$service_pid" 2>/dev/null || break
+        sleep .1
+    done
+    ((i < 450)) && service_socket_owned "$service_pid" ||
+        die 'Replacement service did not own the private socket.'
+    replacement_verifier=$(candidate_verifier_receipt "$scratch/service-restart.out") ||
+        die 'No complete nested-verifier receipt from the replacement service.'
+    [[ $replacement_verifier != "$verifier_receipt" ]] || die 'Replacement service repeated the original verifier receipt.'
+    if [[ $marketplace == yes ]]; then
+        cmp -s <(grep '^qualification_docker_preflight=' "$scratch/service-restart.out") \
+            <(printf '%s\n' "$marketplace_preflight") || die 'Replacement service did not confirm Docker preflight omission.'
+    fi
+    ledger "replacement service SO_PEERCRED verified pid=$service_pid uid=$uid socket=$socket original-pid=$previous_pid archive=$actual"
+}
+
+write_restart_receipt() {
+    local previous_pid=$1 request=$2
+    jq -n --argjson request "$request" --arg archiveSha256 "$actual" \
+        --argjson originalPid "$previous_pid" --argjson replacementPid "$service_pid" \
+        --argjson replacementStartedMs "$replacement_started" \
+        --arg socket "$socket" --arg verifier "$replacement_verifier" \
+        '$request + {$archiveSha256,$originalPid,$replacementPid,$replacementStartedMs,$socket,$verifier}' >"$evidence/service-restart.json"
+}
+
+restart_candidate_service() {
+    local control=$1 previous_pid=$service_pid request
+    owned_file "$control/request.json" && [[ $(stat -c %s -- "$control/request.json") -le 4096 ]] ||
+        die 'Invalid private service restart request file.'
+    mv -T -- "$control/request.json" "$control/consumed.json"
+    request=$(jq -ces '
+        select(length == 1) | .[0] |
+        select(type == "object" and keys == ["executionId","steeringEventId","taskId"]) |
+        select((.taskId | test("^wt_[a-f0-9]{32}$")) and
+               (.executionId | test("^we_[a-f0-9]{32}$")) and
+               (.steeringEventId | type == "number" and . > 0 and . == floor))
+    ' "$control/consumed.json") || die 'Invalid task, execution or steering event identity in restart request.'
+    replace_candidate_service "$previous_pid"
+    write_restart_receipt "$previous_pid" "$request"
+    cp -- "$evidence/service-restart.json" "$control/restarted.tmp"
+    mv -T -- "$control/restarted.tmp" "$control/restarted.json"
+}
+
+if [[ $verify_service_restart == yes ]]; then
+    initial_service_pid=$service_pid
+    replace_candidate_service "$initial_service_pid"
+    write_restart_receipt "$initial_service_pid" '{"mode":"no-paid-smoke"}'
+fi
 
 # Use only the display allocated by the owned Xvfb. X11 display spellings can
 # differ (e.g. :0, :0.0 or unix:0); conservatively reject a matching number.
@@ -803,8 +936,37 @@ if [[ $mode == drive ]]; then
     [[ -n $window && ${#unobserved[@]} == 0 ]] || die 'Drive prerequisites were not all observed; driver was not started.'
     verify_desktop_window || die 'Display or desktop window identity lost before driver dispatch.'
     driver_env=("CWQ_PROJECTS=$prefix/projects" "CWQ_PREFIX=$prefix" "CWQ_CONFIG=$prefix/config" "CWQ_STATE=$prefix/state" "CWQ_SOCKET=$socket" "CWQ_WINDOW=$window" "CWQ_EVIDENCE=$evidence")
-    record driver "$evidence/driver.out" timeout --kill-after=10 2400 \
-        env "${candidate[@]}" "${view[@]}" "${driver_env[@]}" "$@" || die "Foreground driver failed (see $evidence/driver.out)."
+    if [[ $restart_service == yes ]]; then
+        restart_control="$scratch/restart"
+        mkdir -m 0700 -- "$restart_control"
+        driver_env+=("CWQ_RESTART_DIR=$restart_control")
+        # Supervise the bounded driver and both service generations from this
+        # process so teardown can stop every launched group on any exit.
+        setsid timeout --kill-after=10 2400 \
+            env "${candidate[@]}" "${view[@]}" "${driver_env[@]}" "$@" >"$evidence/driver.out" 2>&1 &
+        driver_pid=$!
+        groups+=("$driver_pid")
+        ledger "started role=driver pgid=$driver_pid"
+        restarted=no
+        while kill -0 "$driver_pid" 2>/dev/null; do
+            if [[ -e $restart_control/request.json || -L $restart_control/request.json ]]; then
+                [[ $restarted == no ]] || die 'Driver requested more than one private service restart.'
+                restart_candidate_service "$restart_control"
+                restarted=yes
+            fi
+            kill -0 "$service_pid" 2>/dev/null || die 'The private service exited without a restart request.'
+            sleep .1
+        done
+        driver_rc=0
+        wait "$driver_pid" || driver_rc=$?
+        ledger "exit=$driver_rc output-sha256=$(sha256sum <"$evidence/driver.out" | cut -d' ' -f1) label=driver"
+        ((driver_rc == 0)) || die "Foreground driver failed (see $evidence/driver.out)."
+        [[ $restarted == yes && ! -e $restart_control/request.json && ! -L $restart_control/request.json ]] &&
+            service_socket_owned "$service_pid" || die 'Driver did not observe exactly one private service restart.'
+    else
+        record driver "$evidence/driver.out" timeout --kill-after=10 2400 \
+            env "${candidate[@]}" "${view[@]}" "${driver_env[@]}" "$@" || die "Foreground driver failed (see $evidence/driver.out)."
+    fi
 fi
-kill -0 -- "-${groups[0]}" 2>/dev/null || die 'The service exited while in use.'
+kill -0 -- "-$service_pid" 2>/dev/null || die 'The service exited while in use.'
 printf 'Extracted Dev run complete (%s).\n' "$mode"

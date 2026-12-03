@@ -172,6 +172,7 @@ for (const remote of [false, true]) it(`content already in the branch offers con
   else expect(document.body.textContent).not.toMatch(/push|upstream/i);
   const labels = [...document.querySelectorAll("button")].map(b => b.textContent?.trim());
   expect(labels).not.toContain("Merge…"); expect(labels).not.toContain("Review and merge…"); expect(labels).not.toContain("Accept v1");
+  expect(labels.filter(label => label === "Close task…")).toHaveLength(1);
   const close = [...document.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === "Close task…")!;
   close.click(); await settle(); expect(p.commands).toHaveLength(0);
   [...document.querySelectorAll<HTMLButtonElement>("dialog button")].find(b => b.textContent === "Close task")!.click(); await settle();

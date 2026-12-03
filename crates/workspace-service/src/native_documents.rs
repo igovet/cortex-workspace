@@ -127,7 +127,9 @@ fn project_report_list(
         return Err(CoreError::Refused("number_out_of_bounds"));
     }
     let binding = digest(
-        serde_json::to_string(&(&i.task, &i.principal, &i.attempt, i.epoch)).unwrap().as_bytes(),
+        serde_json::to_string(&(&i.task, &i.principal, &i.attempt, i.epoch))
+            .unwrap()
+            .as_bytes(),
     )[..24]
         .to_owned();
     let (before, high) = if let Some(cursor) = cursor {
@@ -135,8 +137,12 @@ fn project_report_list(
         if parts.len() != 4 || parts[0] != "lp" || parts[1] != binding {
             return Err(CoreError::Refused("invalid_cursor"));
         }
-        let before = parts[2].parse::<i64>().map_err(|_| CoreError::Refused("invalid_cursor"))?;
-        let high = parts[3].parse::<i64>().map_err(|_| CoreError::Refused("invalid_cursor"))?;
+        let before = parts[2]
+            .parse::<i64>()
+            .map_err(|_| CoreError::Refused("invalid_cursor"))?;
+        let high = parts[3]
+            .parse::<i64>()
+            .map_err(|_| CoreError::Refused("invalid_cursor"))?;
         if before < 1 || high < 0 || before > high.saturating_add(1) {
             return Err(CoreError::Refused("invalid_cursor"));
         }
@@ -173,9 +179,14 @@ fn project_report_list(
     rows.truncate(count);
     let next_cursor = if more {
         Some(format!("lp.{binding}.{}.{}", rows.last().unwrap().3, high))
-    } else { None };
+    } else {
+        None
+    };
     let reports = rows.into_iter().map(|(_, _, report, _)| report).collect();
-    Ok(Catalogue { reports, next_cursor })
+    Ok(Catalogue {
+        reports,
+        next_cursor,
+    })
 }
 fn discover(i: &Identity, args: &Value) -> CoreResult<Value> {
     let tools = catalogue(i)?;
@@ -277,7 +288,8 @@ fn read_report(
     let (bound, published_task) = store.read(|db| {
         let local: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM reports WHERE task_id=? AND id=?)",
-            (&i.task, &id), |r| r.get(0),
+            (&i.task, &id),
+            |r| r.get(0),
         )?;
         if local {
             return Ok((None, None));
@@ -305,58 +317,58 @@ fn read_report(
         .map(|report| report.task_id.as_str())
         .or(published_task.as_deref())
         .unwrap_or(i.task.as_str());
-    let p = match start {
-        Some(start) => publisher.immutable_report_from(report_task, &id, start, count)?,
-        None if bound.is_some() => {
-            publisher.immutable_report_page(report_task, &id, cursor, count)?
-        }
-        None => publisher.read_report(report_task, &id, cursor, count)?,
+    let (page, sequence) = if start.is_some() || bound.is_some() || published_task.is_some() {
+        publisher.committed_report_page(report_task, &id, cursor, start, count)?
+    } else {
+        publisher.read_report_edition(report_task, &id, cursor, count)?
     };
-    if bound.as_ref().is_some_and(|b| p.sha256 != b.sha256) {
+    if bound.as_ref().is_some_and(|b| page.sha256 != b.sha256) {
         return Err(CoreError::Refused("deliverable_binding_changed"));
     }
-    let mut value = page("report_id", &id, p);
+    let mut value = published_report_value(store, report_task, &id, page, sequence)?;
+    value["source_attachments"] = source_attachments(store, report_task, &id)?;
+    if bound.is_none() && published_task.is_some() {
+        value["_external_report"] = json!(true);
+    }
+    Ok((value, bound))
+}
+
+pub(super) fn published_report_value(
+    store: &Store,
+    task: &str,
+    id: &str,
+    content: ContentPage,
+    sequence: i64,
+) -> CoreResult<Value> {
+    let mut value = page("report_id", id, content);
     let metadata = store.read(|db| {
         Ok(db.query_row(
             "SELECT e.title,e.summary,e.author,r.kind,e.size_bytes,
-            coalesce(p.source_revision,0),coalesce(p.artifacts,'[]')
+            coalesce(p.source_revision,0),coalesce(p.artifacts,'[]'),r.created_at,e.updated_at
             FROM reports r JOIN editions e ON e.report_id=r.id
             LEFT JOIN report_provenance p ON p.edition_sequence=e.sequence
-            WHERE r.id=? AND r.task_id=? ORDER BY e.sequence DESC LIMIT 1",
-            (&id, report_task),
+            WHERE r.id=? AND r.task_id=? AND e.sequence=?",
+            (id, task, sequence),
             |r| {
                 Ok(json!({"title":r.get::<_,String>(0)?,
                 "summary":r.get::<_,String>(1)?,"author":r.get::<_,String>(2)?,
                 "kind":r.get::<_,String>(3)?,"size_bytes":r.get::<_,i64>(4)?,
                 "source_revision":r.get::<_,i64>(5)?,
-                "artifacts":r.get::<_,String>(6)?}))
+                "artifacts":r.get::<_,String>(6)?,
+                "created_at":r.get::<_,String>(7)?,
+                "updated_at":r.get::<_,String>(8)?}))
             },
         )?)
     })?;
     if !matches!(metadata["kind"].as_str(), Some("report" | "pipeline")) {
         return Err(CoreError::Refused("use_read_source"));
     }
-    let (created, updated) = store.read(|db| {
-        Ok(db.query_row(
-        "SELECT r.created_at,e.updated_at FROM reports r JOIN editions e ON e.report_id=r.id
-         WHERE r.id=? AND r.task_id=? ORDER BY e.sequence DESC LIMIT 1",
-        (&id, report_task),|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?)
-    })?;
-    value["created_at"] = json!(created);
-    value["updated_at"] = json!(updated);
-    value["task_id"] = json!(report_task);
-    value["source_attachments"] = source_attachments(store, report_task, &id)?;
-    if bound.is_none() && published_task.is_some() {
-        // A published report from another task is a background read. It is
-        // immutable project context and must not satisfy or create a receipt
-        // in the caller's task.
-        value["_external_report"] = json!(true);
-    }
+    value["task_id"] = json!(task);
     for (k, v) in metadata.as_object().unwrap() {
         value[k] = v.clone();
     }
     value["artifacts"] = serde_json::from_str(text(&metadata, "artifacts")?)?;
-    Ok((value, bound))
+    Ok(value)
 }
 fn read(store: &Store, i: &Identity, name: &str, args: &Value) -> CoreResult<Value> {
     let publisher = Publisher::new(store);
@@ -394,10 +406,13 @@ fn read(store: &Store, i: &Identity, name: &str, args: &Value) -> CoreResult<Val
                      WHERE r.id=? ORDER BY e.sequence DESC LIMIT 1",
                     [text(report, "report_id")?], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?))?;
                 let report_task = report_task_owned.as_str();
-                if project_scope { report["task_id"] = json!(report_task); }
+                if project_scope {
+                    report["task_id"] = json!(report_task);
+                }
                 report["created_at"] = json!(created);
                 report["updated_at"] = json!(updated);
-                let attachments = source_attachments(store, report_task, text(report, "report_id")?)?;
+                let attachments =
+                    source_attachments(store, report_task, text(report, "report_id")?)?;
                 report["source_attachments"] = attachments;
             }
             let drafts = publisher.own_drafts(
@@ -447,7 +462,12 @@ fn read(store: &Store, i: &Identity, name: &str, args: &Value) -> CoreResult<Val
         _ => Err(CoreError::Refused("tool_refused")),
     }
 }
-pub(super) fn finish(store: &Store, i: &Identity, name: &str, mut value: Value) -> CoreResult<Value> {
+pub(super) fn finish(
+    store: &Store,
+    i: &Identity,
+    name: &str,
+    mut value: Value,
+) -> CoreResult<Value> {
     let tools = catalogue(i)?;
     let tool = tools
         .iter()
@@ -492,7 +512,8 @@ impl PageReceipt {
     }
     pub(super) fn record(&self, db: &rusqlite::Transaction<'_>) -> CoreResult<()> {
         if let Some((credential, identity)) = &self.required {
-            let current = channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
+            let current =
+                channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
             if current != *identity {
                 return Err(CoreError::Refused("channel_identity_changed"));
             }
@@ -512,8 +533,12 @@ impl PageReceipt {
 /// Resolve a published report in the Workspace without turning a background
 /// read into evidence for the caller's task. Both execution lanes call here.
 pub(super) fn workspace_read_tool(
-    store: &Store, state: Option<&std::path::Path>, c: &Credential, i: &Identity,
-    name: &str, args: &Value,
+    store: &Store,
+    state: Option<&std::path::Path>,
+    c: &Credential,
+    i: &Identity,
+    name: &str,
+    args: &Value,
 ) -> CoreResult<(Value, Option<PageReceipt>)> {
     if name != "read_report" {
         return read_tool(store, c, i, name, args);
@@ -529,7 +554,9 @@ pub(super) fn workspace_read_tool(
             "SELECT EXISTS(SELECT 1 FROM workspace_projects WHERE project_id=? AND project_root=? AND activated_by=?)",
             (project, store.key().checkout_root().to_str(), crate::actor()), |r| r.get::<_, bool>(0),
         )?))?
-    } else { false };
+    } else {
+        false
+    };
     if !explicit_foreign {
         match read_tool(store, c, i, name, args) {
             Err(e) if e.code() == "not_found" && state.is_some() && project.is_none() => {}
@@ -561,7 +588,10 @@ pub(super) fn read_tool(
     } else {
         (read(store, i, name, args)?, None)
     };
-    let external_report = value.as_object_mut().and_then(|v| v.remove("_external_report")).is_some();
+    let external_report = value
+        .as_object_mut()
+        .and_then(|v| v.remove("_external_report"))
+        .is_some();
     let value = finish(store, i, name, value)?;
     store.read(|db| {
         let current = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
@@ -577,17 +607,32 @@ pub(super) fn read_tool(
         Ok(())
     })?;
     let report_id = value["report_id"].as_str().unwrap_or_default();
-    let required = name == "read_report" && bound.is_none() && i.assignment.as_deref()
-        .map(|assignment| store.read(|db| cortex_core::required_reports::for_assignment(db, &i.task, assignment))
-            .map(|reports| reports.iter().any(|r| r["report_id"] == report_id)))
-        .transpose()?.unwrap_or(false);
+    let required = name == "read_report"
+        && bound.is_none()
+        && i.assignment
+            .as_deref()
+            .map(|assignment| {
+                store
+                    .read(|db| {
+                        cortex_core::required_reports::for_assignment(db, &i.task, assignment)
+                    })
+                    .map(|reports| reports.iter().any(|r| r["report_id"] == report_id))
+            })
+            .transpose()?
+            .unwrap_or(false);
     if required && serde_json::to_vec(&value)?.len() > 32768 {
         return Err(CoreError::Refused("required_report_page_too_large"));
     }
     let start = if name == "read_report" {
-        args["cursor"].as_str().map(cortex_core::store::documents::report_cursor_offset)
-            .transpose()?.or(args["start"].as_u64()).unwrap_or(0)
-    } else { 0 };
+        args["cursor"]
+            .as_str()
+            .map(cortex_core::store::documents::report_cursor_offset)
+            .transpose()?
+            .or(args["start"].as_u64())
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let receipt = (name == "read_report" && !report_id.is_empty() && !external_report).then(|| {
         let mut payload = json!({
             "channel_id": c.channel_id,
@@ -614,14 +659,18 @@ pub(super) fn read_tool(
     Ok((value, receipt))
 }
 /// Authenticated, schema-checked operation; no filesystem effect crosses a SQL transaction.
-pub(super) fn worker_outputs(db: &rusqlite::Connection, i: &Identity) -> CoreResult<Option<Vec<cortex_core::deliverables::Output>>> {
+pub(super) fn worker_outputs(
+    db: &rusqlite::Connection,
+    i: &Identity,
+) -> CoreResult<Option<Vec<cortex_core::deliverables::Output>>> {
     if i.stage.as_deref() != Some("execution") {
         return Ok(None);
     }
     let (revision, node): (i64, String) = db.query_row(
         "SELECT n.revision,n.node_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
          WHERE n.task_id=? AND n.assignment_ref=? AND n.revision=t.revision",
-        (&i.task, &i.assignment), |row| Ok((row.get(0)?, row.get(1)?)),
+        (&i.task, &i.assignment),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     cortex_core::deliverables::assigned_outputs(db, &i.task, revision, &node)
 }
@@ -656,12 +705,21 @@ pub(super) fn execute(
         }
         if name == "write_report" {
             if let Some(owned) = worker_outputs(db, i)? {
-                cortex_core::deliverables::check_output_set(&owned, args.get("artifacts").unwrap_or(&json!([])), true)?;
+                cortex_core::deliverables::check_output_set(
+                    &owned,
+                    args.get("artifacts").unwrap_or(&json!([])),
+                    true,
+                )?;
             }
-            let typed: Vec<_> = args["artifacts"].as_array().into_iter().flatten()
+            let typed: Vec<_> = args["artifacts"]
+                .as_array()
+                .into_iter()
+                .flatten()
                 .filter(|a| a.get("kind").is_some())
-                .map(|a| cortex_core::deliverables::artifact(a)
-                    .ok_or(CoreError::Refused("invalid_deliverable_artifact")))
+                .map(|a| {
+                    cortex_core::deliverables::artifact(a)
+                        .ok_or(CoreError::Refused("invalid_deliverable_artifact"))
+                })
                 .collect::<Result<_, _>>()?;
             if !typed.is_empty() {
                 if i.role != "worker" || i.stage.as_deref() != Some("execution") {
@@ -750,7 +808,7 @@ pub(super) fn execute(
                     artifacts: args.get("artifacts").cloned().unwrap_or(json!([])),
                 },
                 |markdown| {
-                    use crate::native_publication_language::{REPORT_LANGUAGE, obvious_mismatch};
+                    use crate::native_publication_language::{obvious_mismatch, REPORT_LANGUAGE};
                     if obvious_mismatch(REPORT_LANGUAGE, markdown) {
                         return Err(CoreError::Refused("publication_language_mismatch"));
                     }
@@ -779,14 +837,24 @@ pub(super) fn execute(
 }
 
 pub(super) fn execute_read(
-    store: &Store, c: &Credential, i: &Identity, name: &str, args: &Value, batched: bool,
+    store: &Store,
+    c: &Credential,
+    i: &Identity,
+    name: &str,
+    args: &Value,
+    batched: bool,
 ) -> CoreResult<Value> {
     execute_workspace_read(store, None, c, i, name, args, batched)
 }
 
 pub(super) fn execute_workspace_read(
-    store: &Store, state: Option<&std::path::Path>, c: &Credential,
-    i: &Identity, name: &str, args: &Value, batched: bool,
+    store: &Store,
+    state: Option<&std::path::Path>,
+    c: &Credential,
+    i: &Identity,
+    name: &str,
+    args: &Value,
+    batched: bool,
 ) -> CoreResult<Value> {
     let (value, receipt) = workspace_read_tool(store, state, c, i, name, args)?;
     if let Some(receipt) = receipt {
@@ -795,7 +863,11 @@ pub(super) fn execute_workspace_read(
         }
         store.write(|db| receipt.record(db))?;
     }
-    crate::native_commands::defer_json(store, i, value)
+    if batched {
+        Ok(value)
+    } else {
+        crate::native_commands::defer_json(store, i, value)
+    }
 }
 
 #[cfg(test)]
@@ -876,7 +948,8 @@ mod tests {
 
     #[test]
     fn published_report_from_another_task_is_readable_in_the_same_project_store() {
-        let tmp = std::env::temp_dir().join(format!("cross-task-report-{}", crate::identity().unwrap()));
+        let tmp =
+            std::env::temp_dir().join(format!("cross-task-report-{}", crate::identity().unwrap()));
         std::fs::create_dir(&tmp).unwrap();
         let key = cortex_core::ProjectKey::new(&tmp, cortex_core::StoreChannel::Dev).unwrap();
         let store = Store::open(key, cortex_core::OpenMode::Initialize).unwrap();
@@ -884,33 +957,96 @@ mod tests {
         machine.create("t", "reader", "owner").unwrap();
         machine.create("other", "producer", "owner").unwrap();
         let publisher = Publisher::new(&store);
-        let draft = publisher.create_draft("other", "producer", "general", "report").unwrap();
-        let body = format!("{}\n\nPublished evidence", draft.markdown.lines().next().unwrap());
-        publisher.write_draft("other", "producer", &draft.draft_id, &body).unwrap();
-        let published = publisher.publish(
-            "other", "producer", &draft.draft_id, "report",
-            Publication { title: "Report", summary: "Evidence", author: "producer", source_revision: 0, artifacts: json!([]) },
-        ).unwrap();
-        let value = read_report(&store, &identity(), &json!({"report_id":published.report_id})).unwrap().0;
+        let draft = publisher
+            .create_draft("other", "producer", "general", "report")
+            .unwrap();
+        let body = format!(
+            "{}\n\nPublished evidence",
+            draft.markdown.lines().next().unwrap()
+        );
+        publisher
+            .write_draft("other", "producer", &draft.draft_id, &body)
+            .unwrap();
+        let published = publisher
+            .publish(
+                "other",
+                "producer",
+                &draft.draft_id,
+                "report",
+                Publication {
+                    title: "Report",
+                    summary: "Evidence",
+                    author: "producer",
+                    source_revision: 0,
+                    artifacts: json!([]),
+                },
+            )
+            .unwrap();
+        let value = read_report(
+            &store,
+            &identity(),
+            &json!({"report_id":published.report_id}),
+        )
+        .unwrap()
+        .0;
         assert_eq!(value["markdown"].as_str().unwrap(), body);
         assert_eq!(value["task_id"], "other");
 
-        let draft2 = publisher.create_draft("t", "p", "general", "report").unwrap();
-        let body2 = format!("{}\n\nCurrent evidence", draft2.markdown.lines().next().unwrap());
-        publisher.write_draft("t", "p", &draft2.draft_id, &body2).unwrap();
-        let published2 = publisher.publish(
-            "t", "p", &draft2.draft_id, "report",
-            Publication { title: "Current", summary: "Current evidence", author: "reader", source_revision: 0, artifacts: json!([]) },
-        ).unwrap();
-        let first = read(&store, &identity(), "list_reports", &json!({"scope":"project","limit":1})).unwrap();
+        let draft2 = publisher
+            .create_draft("t", "p", "general", "report")
+            .unwrap();
+        let body2 = format!(
+            "{}\n\nCurrent evidence",
+            draft2.markdown.lines().next().unwrap()
+        );
+        publisher
+            .write_draft("t", "p", &draft2.draft_id, &body2)
+            .unwrap();
+        let published2 = publisher
+            .publish(
+                "t",
+                "p",
+                &draft2.draft_id,
+                "report",
+                Publication {
+                    title: "Current",
+                    summary: "Current evidence",
+                    author: "reader",
+                    source_revision: 0,
+                    artifacts: json!([]),
+                },
+            )
+            .unwrap();
+        let first = read(
+            &store,
+            &identity(),
+            "list_reports",
+            &json!({"scope":"project","limit":1}),
+        )
+        .unwrap();
         let first_reports = first["reports"].as_array().unwrap();
         assert_eq!(first_reports.len(), 1);
         assert!(first_reports[0]["task_id"].is_string());
         let cursor = first["next_cursor"].as_str().expect("second report page");
-        let second = read(&store, &identity(), "list_reports", &json!({"scope":"project","limit":1,"cursor":cursor})).unwrap();
+        let second = read(
+            &store,
+            &identity(),
+            "list_reports",
+            &json!({"scope":"project","limit":1,"cursor":cursor}),
+        )
+        .unwrap();
         assert_eq!(second["reports"].as_array().unwrap().len(), 1);
-        assert_ne!(first_reports[0]["report_id"], second["reports"][0]["report_id"]);
-        assert!(read(&store, &identity(), "list_reports", &json!({"scope":"project","limit":1,"cursor":"lp.invalid"})).is_err());
+        assert_ne!(
+            first_reports[0]["report_id"],
+            second["reports"][0]["report_id"]
+        );
+        assert!(read(
+            &store,
+            &identity(),
+            "list_reports",
+            &json!({"scope":"project","limit":1,"cursor":"lp.invalid"})
+        )
+        .is_err());
         assert!(published2.report_id != published.report_id);
     }
 }
@@ -925,22 +1061,47 @@ mod required_read_tests {
 
     #[test]
     fn exact_required_read_survives_reopen_but_not_a_replacement_attempt() {
-        let tmp = std::env::temp_dir().join(format!("required-reading-{}", crate::identity().unwrap()));
+        let tmp =
+            std::env::temp_dir().join(format!("required-reading-{}", crate::identity().unwrap()));
         std::fs::create_dir(&tmp).unwrap();
         let key = ProjectKey::new(&tmp, StoreChannel::Dev).unwrap();
         let store = Store::open(key.clone(), OpenMode::Initialize).unwrap();
         let machine = TaskMachine::new(&store);
         let owner = machine.create("t", "Use the input", "owner").unwrap();
-        machine.transition("t", &owner, "planning", TaskState::Planning, None, &FoundationGuards).unwrap();
+        machine
+            .transition(
+                "t",
+                &owner,
+                "planning",
+                TaskState::Planning,
+                None,
+                &FoundationGuards,
+            )
+            .unwrap();
         let publish = |store: &Store, author: &str, text: &str| {
             let publisher = Publisher::new(store);
-            let draft = publisher.create_draft("t", author, "general", author).unwrap();
+            let draft = publisher
+                .create_draft("t", author, "general", author)
+                .unwrap();
             let body = format!("{}\n\n{text}", draft.markdown.lines().next().unwrap());
-            publisher.write_draft("t", author, &draft.draft_id, &body).unwrap();
-            publisher.publish("t", author, &draft.draft_id, author, Publication {
-                title: "Required input", summary: "Observed result", author,
-                source_revision: 0, artifacts: json!([]),
-            }).unwrap()
+            publisher
+                .write_draft("t", author, &draft.draft_id, &body)
+                .unwrap();
+            publisher
+                .publish(
+                    "t",
+                    author,
+                    &draft.draft_id,
+                    author,
+                    Publication {
+                        title: "Required input",
+                        summary: "Observed result",
+                        author,
+                        source_revision: 0,
+                        artifacts: json!([]),
+                    },
+                )
+                .unwrap()
         };
         let seed = publish(&store, "seed", "Established owner input");
         let report = publish(&store, "producer", &"éЖ".repeat(2500));
@@ -957,24 +1118,45 @@ mod required_read_tests {
         });
         let mut wrong_dependency = plan.clone();
         wrong_dependency["tasks"][1]["dependencies"] = json!([]);
-        assert_eq!(plan::validate(&wrong_dependency).unwrap_err().code(), "invalid_required_reports");
+        assert_eq!(
+            plan::validate(&wrong_dependency).unwrap_err().code(),
+            "invalid_required_reports"
+        );
         let mut wrong_digest = plan.clone();
         wrong_digest["tasks"][1]["required_reports"][1]["sha256"] = json!("0".repeat(64));
-        assert_eq!(store.write(|db|plan::accept_tx(db, "t","coord","wrong", &wrong_digest)).unwrap_err().code(), "required_report_unavailable");
+        assert_eq!(
+            store
+                .write(|db| plan::accept_tx(db, "t", "coord", "wrong", &wrong_digest))
+                .unwrap_err()
+                .code(),
+            "required_report_unavailable"
+        );
         store.write(|db| {
             plan::accept_tx(db, "t", "coord", "plan", &plan)?;
             db.execute("UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'", [])?;
             db.execute("UPDATE runtime_nodes SET status='running',assignment_ref=node_id WHERE task_id='t'", [])?;
             Ok(())
         }).unwrap();
-        let issue = |store: &Store, assignment: &str| store.write(|db| {
-            let c = channels::issue_tx(db, "t", &owner, channels::Principal::Worker{assignment})?;
-            channels::bind_session_tx(db, &c, assignment)?;
-            let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
-            Ok((c, i))
-        }).unwrap();
+        let issue = |store: &Store, assignment: &str| {
+            store
+                .write(|db| {
+                    let c = channels::issue_tx(
+                        db,
+                        "t",
+                        &owner,
+                        channels::Principal::Worker { assignment },
+                    )?;
+                    channels::bind_session_tx(db, &c, assignment)?;
+                    let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+                    Ok((c, i))
+                })
+                .unwrap()
+        };
         let (producer, _) = issue(&store, "producer");
-        let record = |store: &Store, assignment: &str, published: &cortex_core::store::documents::Published| store.write(|db| {
+        let record = |store: &Store,
+                      assignment: &str,
+                      published: &cortex_core::store::documents::Published| {
+            store.write(|db| {
             db.execute("INSERT INTO task_events(task_id,event_type,assignment_ref,dedup_key,payload_json,origin,created_at)
                 VALUES ('t','worker_result',?,?,?,'native-runtime','now')",
                 (assignment,format!("record:{assignment}"),json!({"report_ref":published.report_id}).to_string()))?;
@@ -982,46 +1164,112 @@ mod required_read_tests {
             snapshot.artifacts.insert(published.report_id.clone(), published.sha256.clone());
             completion::record_result_tx(db, "t", assignment,
                 &json!({"report_ref":published.report_id,"summary":"Completed","checks":[]}), &snapshot)
-        });
+        })
+        };
         record(&store, "producer", &report).unwrap();
         drop(producer);
         let (section, section_identity) = issue(&store, "section");
         let (whole, whole_identity) = issue(&store, "whole");
-        let selected = store.read(|db| cortex_core::assignment_brief::extras(db,"t","section","worker-explorer","execution")).unwrap();
-        assert_eq!(selected["required_reports"][0]["report_id"], report.report_id);
+        let selected = store
+            .read(|db| {
+                cortex_core::assignment_brief::extras(
+                    db,
+                    "t",
+                    "section",
+                    "worker-explorer",
+                    "execution",
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            selected["required_reports"][0]["report_id"],
+            report.report_id
+        );
         assert_eq!(selected["required_reports"][0]["sha256"], report.sha256);
         let unread = |store: &Store, channel: &Credential, i: &Identity| {
             crate::native_results::outstanding(store, channel, i, &json!({"checks":[]})).unwrap()
         };
         let read = |store: &Store, channel: &Credential, i: &Identity, args: Value| {
-            execute(store,channel,i,"read_report",&args).unwrap()
+            execute(store, channel, i, "read_report", &args).unwrap()
         };
-        assert_eq!(unread(&store,&section,&section_identity).unwrap().0, "required_reports_unread");
+        assert_eq!(
+            unread(&store, &section, &section_identity).unwrap().0,
+            "required_reports_unread"
+        );
         // Reading only the end using a real positioned read is not a whole-report chain.
-        assert!(read(&store,&whole,&whole_identity,json!({"report_id":report.report_id,"start":4000}))["next_cursor"].is_null());
-        assert!(unread(&store,&whole,&whole_identity).is_some());
-        let first = read(&store,&whole,&whole_identity,json!({"report_id":report.report_id}));
+        assert!(read(
+            &store,
+            &whole,
+            &whole_identity,
+            json!({"report_id":report.report_id,"start":4000})
+        )["next_cursor"]
+            .is_null());
+        assert!(unread(&store, &whole, &whole_identity).is_some());
+        let first = read(
+            &store,
+            &whole,
+            &whole_identity,
+            json!({"report_id":report.report_id}),
+        );
         assert!(first["next_cursor"].is_string());
-        read(&store,&whole,&whole_identity,json!({"cursor":first["next_cursor"]}));
-        assert!(unread(&store,&whole,&whole_identity).is_none());
-        assert!(unread(&store,&section,&section_identity).is_some());
+        read(
+            &store,
+            &whole,
+            &whole_identity,
+            json!({"cursor":first["next_cursor"]}),
+        );
+        assert!(unread(&store, &whole, &whole_identity).is_none());
+        assert!(unread(&store, &section, &section_identity).is_some());
 
-        read(&store,&section,&section_identity,json!({"report_id":seed.report_id}));
-        read(&store,&section,&section_identity,json!({"report_id":report.report_id,"start":60,"limit":5}));
-        read(&store,&section,&section_identity,json!({"report_id":report.report_id,"start":60,"limit":5}));
-        assert!(unread(&store,&section,&section_identity).is_some());
-        let first = read(&store,&section,&section_identity,json!({"report_id":report.report_id,"start":45,"limit":10}));
+        read(
+            &store,
+            &section,
+            &section_identity,
+            json!({"report_id":seed.report_id}),
+        );
+        read(
+            &store,
+            &section,
+            &section_identity,
+            json!({"report_id":report.report_id,"start":60,"limit":5}),
+        );
+        read(
+            &store,
+            &section,
+            &section_identity,
+            json!({"report_id":report.report_id,"start":60,"limit":5}),
+        );
+        assert!(unread(&store, &section, &section_identity).is_some());
+        let first = read(
+            &store,
+            &section,
+            &section_identity,
+            json!({"report_id":report.report_id,"start":45,"limit":10}),
+        );
         assert_eq!(first["markdown"].as_str().unwrap().chars().count(), 10);
-        read(&store,&section,&section_identity,json!({"cursor":first["next_cursor"],"limit":10}));
-        assert!(unread(&store,&section,&section_identity).is_none());
+        read(
+            &store,
+            &section,
+            &section_identity,
+            json!({"cursor":first["next_cursor"],"limit":10}),
+        );
+        assert!(unread(&store, &section, &section_identity).is_none());
         drop(store);
         let store = Store::open(key, OpenMode::Initialize).unwrap();
-        assert!(unread(&store,&section,&section_identity).is_none());
-        let filename = store.read(|db| Ok(db.query_row("SELECT filename FROM reports WHERE id=?", [&seed.report_id], |r| r.get::<_,String>(0))?)).unwrap();
+        assert!(unread(&store, &section, &section_identity).is_none());
+        let filename = store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT filename FROM reports WHERE id=?",
+                    [&seed.report_id],
+                    |r| r.get::<_, String>(0),
+                )?)
+            })
+            .unwrap();
         let path = store.key().directory().join("t").join(filename);
         let original = std::fs::read(&path).unwrap();
         std::fs::write(&path, b"changed").unwrap();
-        assert!(unread(&store,&section,&section_identity).is_some());
+        assert!(unread(&store, &section, &section_identity).is_some());
         std::fs::write(&path, original).unwrap();
         store.write(|db| {
             channels::revoke_tx(db, &section.channel_id)?;
@@ -1029,24 +1277,51 @@ mod required_read_tests {
             Ok(())
         }).unwrap();
         let (replacement, replacement_identity) = issue(&store, "replacement");
-        assert!(unread(&store,&replacement,&replacement_identity).is_some());
+        assert!(unread(&store, &replacement, &replacement_identity).is_some());
         let submission = json!({
             "request_key":"selected-material","summary":"Used the exact selected source","checks":[],
             "objective_status":"complete",
             "report":"## Evidence examined\n\nRead the selected source.\n\n## Findings\n\nUsed the evidence.\n\n## Gaps and next steps\n\nNone."
         });
         validate(&replacement_identity, "result_submit", &submission).unwrap();
-        let submit = || crate::native_results::submit(
-            &store, &replacement, &replacement_identity, &submission, completion::EvidenceSnapshot::default(),
-        );
+        let submit = || {
+            crate::native_results::submit(
+                &store,
+                &replacement,
+                &replacement_identity,
+                &submission,
+                completion::EvidenceSnapshot::default(),
+                &[],
+            )
+        };
         assert_eq!(submit().unwrap_err().code(), "required_reports_unread");
-        let published_count = || store.read(|db| Ok(db.query_row("SELECT count(*) FROM reports WHERE task_id='t'", [], |r| r.get::<_,i64>(0))?)).unwrap();
-        assert_eq!(published_count(),2);
-        read(&store,&replacement,&replacement_identity,json!({"report_id":seed.report_id}));
-        read(&store,&replacement,&replacement_identity,json!({"report_id":report.report_id,"start":45,"limit":20}));
-        assert!(unread(&store,&replacement,&replacement_identity).is_none());
+        let published_count = || {
+            store
+                .read(|db| {
+                    Ok(
+                        db.query_row("SELECT count(*) FROM reports WHERE task_id='t'", [], |r| {
+                            r.get::<_, i64>(0)
+                        })?,
+                    )
+                })
+                .unwrap()
+        };
+        assert_eq!(published_count(), 2);
+        read(
+            &store,
+            &replacement,
+            &replacement_identity,
+            json!({"report_id":seed.report_id}),
+        );
+        read(
+            &store,
+            &replacement,
+            &replacement_identity,
+            json!({"report_id":report.report_id,"start":45,"limit":20}),
+        );
+        assert!(unread(&store, &replacement, &replacement_identity).is_none());
         assert_eq!(submit().unwrap()["outcome"], "recorded");
-        assert_eq!(published_count(),3);
+        assert_eq!(published_count(), 3);
         drop(store);
         std::fs::remove_dir_all(tmp).unwrap();
     }

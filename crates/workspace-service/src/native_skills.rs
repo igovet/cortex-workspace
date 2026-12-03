@@ -243,13 +243,18 @@ fn refusal(code: &str, skill: &str, profile: &str, project_files: bool) -> Value
         accepted[0]
     );
     if project_files {
-        let forms = "a project skill by the name or path published in this session's startup catalogue".to_owned();
+        let forms =
+            "a project skill by the name or path published in this session's startup catalogue"
+                .to_owned();
         message.push_str(&format!("; or {forms}."));
         accepted.push(forms);
     } else {
         message.push('.');
     }
-    if matches!(code, "invalid_arguments" | "skill_unknown" | "project_skill_unlisted") {
+    if matches!(
+        code,
+        "invalid_arguments" | "skill_unknown" | "project_skill_unlisted"
+    ) {
         message.push_str(" Select from the session's published entries.");
     }
     let value = json!({"code":code,"skill":skill,"message":message,"accepted":accepted});
@@ -326,7 +331,10 @@ impl StartupCatalogue {
             channel: channel.to_owned(),
             prompt: String::new(),
         };
-        catalogue.prompt = section(&catalogue.skills[..published], catalogue.next_cursor(published));
+        catalogue.prompt = section(
+            &catalogue.skills[..published],
+            catalogue.next_cursor(published),
+        );
         catalogue
     }
 
@@ -358,22 +366,36 @@ impl StartupCatalogue {
             (0, None) => 0,
             (1, Some(cursor)) => {
                 let cursor = cursor.as_str().ok_or("invalid_arguments")?;
-                let offset = cursor.split_once(':').and_then(|(n, _)| n.parse::<usize>().ok())
-                    .filter(|&n| n > 0 && n % MAX_LISTED == 0
-                        && n <= self.published().len() && n < self.skills.len())
+                let offset = cursor
+                    .split_once(':')
+                    .and_then(|(n, _)| n.parse::<usize>().ok())
+                    .filter(|&n| {
+                        n > 0
+                            && n % MAX_LISTED == 0
+                            && n <= self.published().len()
+                            && n < self.skills.len()
+                    })
                     .ok_or("invalid_skill_cursor")?;
-                if cursor != self.cursor(offset) { return Err("invalid_skill_cursor"); }
+                if cursor != self.cursor(offset) {
+                    return Err("invalid_skill_cursor");
+                }
                 offset
             }
             _ => return Err("invalid_arguments"),
         };
         let end = offset.saturating_add(MAX_LISTED).min(self.skills.len());
-        let entries = self.skills[offset..end].iter().map(|skill| json!({
-            "name":skill.name, "path":skill.path, "description":skill.description,
-            "selector":if skill.path_only() { &skill.path } else { &skill.name },
-        })).collect::<Vec<_>>();
+        let entries = self.skills[offset..end]
+            .iter()
+            .map(|skill| {
+                json!({
+                    "name":skill.name, "path":skill.path, "description":skill.description,
+                    "selector":if skill.path_only() { &skill.path } else { &skill.name },
+                })
+            })
+            .collect::<Vec<_>>();
         let page = json!({"entries": entries, "total": self.skills.len(), "next_cursor":self.next_cursor(end)});
-        self.published.fetch_max(end, std::sync::atomic::Ordering::AcqRel);
+        self.published
+            .fetch_max(end, std::sync::atomic::Ordering::AcqRel);
         Ok(page)
     }
 }
@@ -393,10 +415,16 @@ pub(crate) fn read_published(
         Err(code) => return refusal(code, skill, profile, true),
     };
     let selected = match request {
-        Request::Name(name) => catalogue.published().iter().find(|entry| entry.name == name && !entry.path_only()),
+        Request::Name(name) => catalogue
+            .published()
+            .iter()
+            .find(|entry| entry.name == name && !entry.path_only()),
         Request::Path { directory, name } => {
             let path = format!("{directory}/{name}/SKILL.md");
-            catalogue.published().iter().find(|entry| entry.path == path)
+            catalogue
+                .published()
+                .iter()
+                .find(|entry| entry.path == path)
         }
     };
     let Some(entry) = selected else {
@@ -526,7 +554,10 @@ fn section(skills: &[ProjectSkill], next: Option<String>) -> String {
                 s.path
             )
         } else if s.duplicate {
-            format!("`{}` (path only; the name selects the earlier project entry)", s.path)
+            format!(
+                "`{}` (path only; the name selects the earlier project entry)",
+                s.path
+            )
         } else {
             format!("`{}` (`{}`)", s.name, s.path)
         };
@@ -683,7 +714,10 @@ mod tests {
             assert_eq!(code(&v), expected, "{form}: {v}");
             let message = v["structuredContent"]["message"].as_str().unwrap();
             assert!(message.contains("Accepted `skill` values"), "{message}");
-            assert!(message.contains("published in this session's startup catalogue"), "{message}");
+            assert!(
+                message.contains("published in this session's startup catalogue"),
+                "{message}"
+            );
             assert_eq!(v["structuredContent"]["skill"], form);
         }
         // The symlinked Claude copy never hides the real directory found by name.
@@ -823,13 +857,31 @@ mod tests {
         let empty = project();
         std::fs::remove_dir_all(empty.0.join(".agents")).unwrap();
         let startup = StartupCatalogue::capture(&empty.0, "empty");
-        assert!(startup.prompt.contains("No project skills are available in this session."));
+        assert!(startup
+            .prompt
+            .contains("No project skills are available in this session."));
         assert!(!startup.prompt.contains("topic-research"));
         std::fs::create_dir_all(empty.0.join(".agents/skills/new-skill")).unwrap();
-        std::fs::write(empty.0.join(".agents/skills/new-skill/SKILL.md"), "# New skill\n").unwrap();
-        assert_eq!(code(&read_published(&empty.0, "orchestrator", "new-skill", Some(&startup))), "project_skill_unlisted");
-        assert!(StartupCatalogue::capture(&empty.0, "restart").prompt.contains("`new-skill`"));
-        assert!(!StartupCatalogue::capture(&p.0, "project").prompt.contains("`new-skill`"));
+        std::fs::write(
+            empty.0.join(".agents/skills/new-skill/SKILL.md"),
+            "# New skill\n",
+        )
+        .unwrap();
+        assert_eq!(
+            code(&read_published(
+                &empty.0,
+                "orchestrator",
+                "new-skill",
+                Some(&startup)
+            )),
+            "project_skill_unlisted"
+        );
+        assert!(StartupCatalogue::capture(&empty.0, "restart")
+            .prompt
+            .contains("`new-skill`"));
+        assert!(!StartupCatalogue::capture(&p.0, "project")
+            .prompt
+            .contains("`new-skill`"));
     }
 
     #[test]
@@ -842,27 +894,86 @@ mod tests {
         }
         let duplicate = ".claude/skills/topic-research";
         std::fs::create_dir_all(p.0.join(duplicate)).unwrap();
-        std::fs::write(p.0.join(duplicate).join("SKILL.md"), "# Second topic skill\n").unwrap();
+        std::fs::write(
+            p.0.join(duplicate).join("SKILL.md"),
+            "# Second topic skill\n",
+        )
+        .unwrap();
         let startup = StartupCatalogue::capture(&p.0, "first");
         assert_eq!(startup.skills.len(), MAX_LISTED + 2);
         assert_eq!(startup.published().len(), MAX_LISTED);
         let first = startup.page(&json!({})).unwrap();
         let cursor = first["next_cursor"].as_str().unwrap();
         assert!(startup.prompt.contains(cursor));
-        assert_eq!(StartupCatalogue::capture(&p.0, "other")
-            .page(&json!({"cursor":cursor})).unwrap_err(), "invalid_skill_cursor");
+        assert_eq!(
+            StartupCatalogue::capture(&p.0, "other")
+                .page(&json!({"cursor":cursor}))
+                .unwrap_err(),
+            "invalid_skill_cursor"
+        );
         let later = format!("z-{:03}", MAX_LISTED - 1);
-        assert_eq!(code(&read_published(&p.0, "orchestrator", &later, Some(&startup))), "project_skill_unlisted");
+        assert_eq!(
+            code(&read_published(
+                &p.0,
+                "orchestrator",
+                &later,
+                Some(&startup)
+            )),
+            "project_skill_unlisted"
+        );
         let remaining = startup.page(&json!({"cursor":cursor})).unwrap();
         assert_eq!(remaining["entries"][0]["selector"], later);
-        assert_eq!(remaining["entries"][1]["selector"], format!("{duplicate}/SKILL.md"));
+        assert_eq!(
+            remaining["entries"][1]["selector"],
+            format!("{duplicate}/SKILL.md")
+        );
         assert!(remaining["next_cursor"].is_null());
-        assert_eq!(ok(&read_published(&p.0, "orchestrator", &later, Some(&startup)))["body"], "# Fixture\n");
+        assert_eq!(
+            ok(&read_published(
+                &p.0,
+                "orchestrator",
+                &later,
+                Some(&startup)
+            ))["body"],
+            "# Fixture\n"
+        );
         let fixture = ".agents/skills/topic-research/SKILL.md";
-        assert_eq!(ok(&read_published(&p.0, "orchestrator", fixture, Some(&startup)))["path"], fixture);
-        assert_eq!(ok(&read_published(&p.0, "orchestrator", "topic-research", Some(&startup)))["path"], fixture);
-        assert_eq!(ok(&read_published(&p.0, "orchestrator", duplicate, Some(&startup)))["body"], "# Second topic skill\n");
+        assert_eq!(
+            ok(&read_published(
+                &p.0,
+                "orchestrator",
+                fixture,
+                Some(&startup)
+            ))["path"],
+            fixture
+        );
+        assert_eq!(
+            ok(&read_published(
+                &p.0,
+                "orchestrator",
+                "topic-research",
+                Some(&startup)
+            ))["path"],
+            fixture
+        );
+        assert_eq!(
+            ok(&read_published(
+                &p.0,
+                "orchestrator",
+                duplicate,
+                Some(&startup)
+            ))["body"],
+            "# Second topic skill\n"
+        );
         std::fs::write(p.0.join(fixture), "# Changed after startup\n").unwrap();
-        assert_eq!(code(&read_published(&p.0, "orchestrator", "topic-research", Some(&startup))), "project_skill_changed");
+        assert_eq!(
+            code(&read_published(
+                &p.0,
+                "orchestrator",
+                "topic-research",
+                Some(&startup)
+            )),
+            "project_skill_changed"
+        );
     }
 }

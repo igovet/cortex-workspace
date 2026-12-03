@@ -1,3 +1,4 @@
+import { TaskBranch } from "./task-branch";
 import { createMemo, Show } from "solid-js";
 import { useWs } from "./ctx";
 import { taskContextMenu, TaskMenuButton } from "./task-menu-trigger";
@@ -16,7 +17,7 @@ export function NeedRow(props: { view?: TaskView; decision: Decision; waiting: s
     onKeyDown={e => { if (e.key === " " && props.onPreview) { e.preventDefault(); props.onPreview(); } }}>
     <span class={`kind ${props.decision.tone}`}><I n={props.decision.icon} s={14} />{props.decision.kind}</span>
     <span class="ask trunc">{props.decision.ask}</span>
-    <span class="where trunc">{props.decision.where}</span><span class="age">{props.waiting}</span>
+    <span class="where trunc"><span class="trunc">{props.decision.where}</span><TaskBranch view={props.view} /></span><span class="age">{props.waiting}</span>
   </A><Show when={props.view}>{v => <TaskMenuButton view={v()} />}</Show></div>;
 }
 
@@ -29,7 +30,7 @@ function ProjectLine(props: { summary: ProjectSummary; n: number }) {
     <span class="row"><Tile name={props.summary.project.name} n={props.n} /><A class="w500 trunc" to={route()}>{props.summary.project.name}</A></span>
     {count(props.summary.counts.work)}{count(props.summary.counts.needs, "st-warn")}{count(props.summary.counts.review)}
     <Show when={sprints().length} fallback={<span class="none"></span>}><span class="trunc">{sprints()[0]}{sprints().length > 1 ? ` +${sprints().length - 1}` : ""}</span></Show>
-    <Show when={props.summary.conflicts} fallback={<Show when={props.summary.worktrees} fallback={<span class="none"></span>}><span>{props.summary.worktrees} active</span></Show>}>
+    <Show when={props.summary.project.hasGit !== false && props.summary.conflicts} fallback={<Show when={props.summary.project.hasGit !== false && props.summary.worktrees} fallback={<span class="none"></span>}><span>{props.summary.worktrees} active</span></Show>}>
       <span class="st st-bad"><I n="alert" s={12} />{props.summary.conflicts} conflict{props.summary.conflicts === 1 ? "" : "s"}</span>
     </Show>
     <Show when={ws.store.mode === "real" && props.summary.offline} fallback={<span class="muted">{props.summary.at === null ? "" : `${age(props.summary.at, ws.store.clock())} ago`.replace("now ago", "Just now")}</span>}><Confirmed at={props.summary.project.confirmedAt} /></Show>
@@ -50,7 +51,7 @@ export function Home() {
     <button class="btn btn-primary ws-mt8" {...ws.needs("add_project")} onClick={() => { if (!ws.gate("add_project")) ws.open({ kind: "add-project" }); }}><I n="folder-plus" s={14} />Add project</button></div>}>
     <div class="home"><div class="home-in">
       <section class="full" aria-labelledby="h-need">
-        <SectionHead id="h-need" title="Needs you" count={view().attention.length}><A class="more" to={inbox()}>Inbox</A></SectionHead>
+        <SectionHead level={2} id="h-need" title="Needs you" count={view().attention.length}><A class="more" to={inbox()}>Inbox</A></SectionHead>
         <Show when={view().attention.length > 0} fallback={<EmptyUntilRead name={`home|${ws.machine().id}`} pending={() => projectsPending(ws, p => p.machineId === ws.machine().id)} label="Loading what waits on you…"><div class="surface ws-empty">Nothing needs you on this machine.</div></EmptyUntilRead>}>
           <div class="surface"><Keyed each={view().attention.slice(0, NEEDS_LIMIT)} by={v => v.id}>{v =>
             <NeedRow view={v()} decision={attentionOf(v())} waiting={v().at === null ? "" : v().column === "needs" ? `waiting ${age(v().at, ws.store.clock())}` : `${age(v().at, ws.store.clock())} ago`.replace("now ago", "just now")} to={taskRoute(v())} selected={ws.selected() === v().id} onPreview={() => ws.select(v().id)} />
@@ -59,9 +60,9 @@ export function Home() {
       </section>
 
       <section class="full" aria-labelledby="h-proj">
-        <SectionHead id="h-proj" title="Projects" count={view().projects.length} />
+        <SectionHead level={2} id="h-proj" title="Projects" count={view().projects.length} />
         <div class="surface table">
-          <div class="tr th"><span>Project</span><span>Working</span><span>Needs you</span><span>Review</span><span>Sprints</span><span>Worktrees</span><span>Last activity</span><span></span></div>
+          <div class="tr th"><span>Project</span><span>Working</span><span>Needs you</span><span>Review</span><span>Sprints</span><span>{view().projects.some(s => s.project.hasGit !== false) && "Worktrees"}</span><span>Last activity</span><span></span></div>
           <Keyed each={view().projects} by={s => s.project.id}>{(s, i) => <ProjectLine summary={s()} n={i()} />}</Keyed>
         </div>
       </section>

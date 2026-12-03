@@ -7,14 +7,14 @@ pub mod documents;
 pub mod executor;
 mod location;
 pub use location::StoreRoot;
-pub mod fact_memory;
 pub mod administration;
+mod compaction;
+pub mod fact_memory;
 pub mod locks;
 pub mod migration;
-mod compaction;
+pub(crate) mod open_commands;
 mod outbox;
 pub mod owner_file_leases;
-pub(crate) mod open_commands;
 pub mod publication;
 mod retention;
 pub use compaction::{CompactionBudget, CompactionReport};
@@ -342,8 +342,14 @@ impl Store {
         if key.checkout_root() == key.root() {
             return Ok(());
         }
-        let checkout = key.checkout_root().to_str().ok_or(CoreError::Refused("invalid_project"))?;
-        let logical = key.root().to_str().ok_or(CoreError::Refused("invalid_project"))?;
+        let checkout = key
+            .checkout_root()
+            .to_str()
+            .ok_or(CoreError::Refused("invalid_project"))?;
+        let logical = key
+            .root()
+            .to_str()
+            .ok_or(CoreError::Refused("invalid_project"))?;
         let observed = ProjectKey::new(checkout, key.channel())?;
         if observed.root() != key.root() {
             return refuse("project_storage_mismatch");
@@ -388,7 +394,7 @@ impl Store {
         self.read_transaction(|tx| body(tx))
     }
 
-    pub(crate) fn read_transaction<T>(
+    pub fn read_transaction<T>(
         &self,
         body: impl FnOnce(&Transaction<'_>) -> CoreResult<T>,
     ) -> CoreResult<T> {

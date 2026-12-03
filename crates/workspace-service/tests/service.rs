@@ -56,9 +56,16 @@ impl Drop for Fixture {
 async fn sidebar_seen_survives_restart_and_notifies_another_connection() {
     use tokio::{net::UnixStream, time::timeout};
     async fn ask(client: &mut UnixStream, method: &str, params: Value) -> Value {
-        write_frame(client, &json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
-            .await.unwrap();
-        let response = timeout(Duration::from_secs(2), read_frame(client)).await.unwrap().unwrap();
+        write_frame(
+            client,
+            &json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
+        )
+        .await
+        .unwrap();
+        let response = timeout(Duration::from_secs(2), read_frame(client))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(response["id"], 1);
         response
     }
@@ -70,28 +77,82 @@ async fn sidebar_seen_survives_restart_and_notifies_another_connection() {
     let runner = tokio::spawn(s.clone().serve());
     let mut desktop = connect(s.socket_path()).await.unwrap();
     let mut phone = connect(s.socket_path()).await.unwrap();
-    assert_eq!(ask(&mut phone, "service.subscribe", json!({})).await["result"], json!({"subscribed":true}));
-    assert_eq!(ask(&mut desktop, "sidebar.read", json!({"projectId":project})).await["result"],
-        json!({"initialized":false,"marks":[]}));
+    assert_eq!(
+        ask(&mut phone, "service.subscribe", json!({})).await["result"],
+        json!({"subscribed":true})
+    );
+    assert_eq!(
+        ask(&mut desktop, "sidebar.read", json!({"projectId":project})).await["result"],
+        json!({"initialized":false,"marks":[]})
+    );
     let a = json!({"row":"t:task","code":"aaaaaaaaaaaaaaaa"});
     let b = json!({"row":"t:task","code":"bbbbbbbbbbbbbbbb"});
     let mark = json!({"projectId":project,"marks":[a],"baseline":[]});
-    assert_eq!(ask(&mut desktop, "sidebar.markSeen", mark.clone()).await["result"],
-        json!({"initialized":true,"marks":[a]}));
-    let notice = timeout(Duration::from_secs(2), read_frame(&mut phone)).await.unwrap().unwrap();
+    assert_eq!(
+        ask(&mut desktop, "sidebar.markSeen", mark.clone()).await["result"],
+        json!({"initialized":true,"marks":[a]})
+    );
+    let notice = timeout(Duration::from_secs(2), read_frame(&mut phone))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(notice["method"], "service.event");
-    assert_eq!(notice["params"], json!({"type":"sidebar_seen","projectId":project}));
-    assert_eq!(ask(&mut phone, "sidebar.read", json!({"projectId":project})).await["result"]["marks"], json!([a]));
+    assert_eq!(
+        notice["params"],
+        json!({"type":"sidebar_seen","projectId":project})
+    );
+    assert_eq!(
+        ask(&mut phone, "sidebar.read", json!({"projectId":project})).await["result"]["marks"],
+        json!([a])
+    );
     let late_baseline = json!({"row":"t:new-unread","code":"3333333333333333"});
-    assert_eq!(ask(&mut phone, "sidebar.markSeen", json!({"projectId":project,"marks":[b],"baseline":[late_baseline]}))
-        .await["result"]["marks"], json!([a,b]));
-    assert_eq!(timeout(Duration::from_secs(2), read_frame(&mut phone)).await.unwrap().unwrap()["params"]["type"], "sidebar_seen");
-    assert_eq!(ask(&mut desktop, "sidebar.markSeen", mark).await["result"]["marks"], json!([a,b]));
-    assert!(timeout(Duration::from_millis(40), read_frame(&mut phone)).await.is_err(), "a replay must not broadcast");
-    assert!(ask(&mut desktop, "sidebar.markSeen", json!({"projectId":"unknown","marks":[a]})).await.get("error").is_some());
-    assert!(ask(&mut desktop, "sidebar.markSeen", json!({"projectId":project,"marks":[{"row":"t:task","code":"unsafe text"}]})).await.get("error").is_some());
+    assert_eq!(
+        ask(
+            &mut phone,
+            "sidebar.markSeen",
+            json!({"projectId":project,"marks":[b],"baseline":[late_baseline]})
+        )
+        .await["result"]["marks"],
+        json!([a, b])
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), read_frame(&mut phone))
+            .await
+            .unwrap()
+            .unwrap()["params"]["type"],
+        "sidebar_seen"
+    );
+    assert_eq!(
+        ask(&mut desktop, "sidebar.markSeen", mark).await["result"]["marks"],
+        json!([a, b])
+    );
+    assert!(
+        timeout(Duration::from_millis(40), read_frame(&mut phone))
+            .await
+            .is_err(),
+        "a replay must not broadcast"
+    );
+    assert!(ask(
+        &mut desktop,
+        "sidebar.markSeen",
+        json!({"projectId":"unknown","marks":[a]})
+    )
+    .await
+    .get("error")
+    .is_some());
+    assert!(ask(
+        &mut desktop,
+        "sidebar.markSeen",
+        json!({"projectId":project,"marks":[{"row":"t:task","code":"unsafe text"}]})
+    )
+    .await
+    .get("error")
+    .is_some());
     let sqlite = f.config().state_dir.join("sidebar/seen.sqlite3");
-    assert_eq!(std::fs::metadata(sqlite).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::metadata(sqlite).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     drop((phone, desktop));
     s.stop().await.unwrap();
     runner.await.unwrap().unwrap();
@@ -100,8 +161,10 @@ async fn sidebar_seen_survives_restart_and_notifies_another_connection() {
     let s = Native::bind(f.config()).await.unwrap();
     let runner = tokio::spawn(s.clone().serve());
     let mut reader = connect(s.socket_path()).await.unwrap();
-    assert_eq!(ask(&mut reader, "sidebar.read", json!({"projectId":project})).await["result"],
-        json!({"initialized":true,"marks":[a,b]}));
+    assert_eq!(
+        ask(&mut reader, "sidebar.read", json!({"projectId":project})).await["result"],
+        json!({"initialized":true,"marks":[a,b]})
+    );
     drop(reader);
     s.stop().await.unwrap();
     runner.await.unwrap().unwrap();
@@ -367,7 +430,9 @@ async fn conversation_order_uses_opening_sequence_and_matches_decision_pages() {
         })
     };
     set_pointer(Some(&other_execution)).unwrap();
-    let cross_linked = history("history.earlier", Value::Null, 1).await.unwrap_err();
+    let cross_linked = history("history.earlier", Value::Null, 1)
+        .await
+        .unwrap_err();
     assert_eq!(cross_linked.to_string(), "not_found");
 
     // A legacy draft with no pointer can still display its own retained execution.
@@ -632,7 +697,11 @@ fn native_poller_store(root: &Path) -> cortex_core::Store {
     } else {
         StoreChannel::Release
     };
-    Store::open(ProjectKey::new(root, channel).unwrap(), OpenMode::RuntimeValidate).unwrap()
+    Store::open(
+        ProjectKey::new(root, channel).unwrap(),
+        OpenMode::RuntimeValidate,
+    )
+    .unwrap()
 }
 
 fn native_poller_commit(store: &cortex_core::Store, project: &str, version: i64) {
@@ -668,21 +737,51 @@ async fn native_delta_history_head_binds_the_committed_display_session_without_a
     seed_history_fixture(&store, &root, project);
 
     let mut events = service.subscribe();
-    let native = |operation, payload| json!({"protocol":{"major":2,"mapping":2},"requestId":"head-read","projectId":project,
-        "operation":operation,"payload":payload});
-    let board = service.native_query(native("tasks.board", json!({"id":project}))).await.unwrap();
+    let native = |operation, payload| {
+        json!({"protocol":{"major":2,"mapping":2},"requestId":"head-read","projectId":project,
+        "operation":operation,"payload":payload})
+    };
+    let board = service
+        .native_query(native("tasks.board", json!({"id":project})))
+        .await
+        .unwrap();
     append_history_fixture(&store, 0);
-    let event = tokio::time::timeout(Duration::from_secs(3), native_poller_event(&mut events)).await.unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(3), native_poller_event(&mut events))
+        .await
+        .unwrap();
     assert_eq!(event["type"], "native_delta");
     assert_eq!(event["projectId"], project);
     assert_eq!(event["batch"]["generation"], board["generation"]);
-    assert_eq!(event["historyHeads"], json!([{
-        "taskId":"head-draft","executionId":"head-execution","position":"1","questionsEmpty":true
-    }]));
-    assert!(!event.to_string().contains("private committed fixture fragment"));
-    let history = service.native_query(native("history.page", json!({"target":"head-draft","cursor":null,"limit":20}))).await.unwrap();
-    assert_eq!(history["data"]["value"]["highWatermark"], event["historyHeads"][0]["position"]);
-    assert_eq!(history["data"]["value"]["items"][0]["text"], "private committed fixture fragment");
+    assert_eq!(
+        event["historyHeads"],
+        json!([{
+            "taskId":"head-draft","executionId":"head-execution","position":"1","questionsEmpty":true
+        }])
+    );
+    assert_eq!(
+        event["taskChanges"],
+        json!([{
+            "taskId":"head-draft","history":true,"historyReset":false,"card":false,"decisions":false,"result":false
+        }])
+    );
+    assert!(!event
+        .to_string()
+        .contains("private committed fixture fragment"));
+    let history = service
+        .native_query(native(
+            "history.page",
+            json!({"target":"head-draft","cursor":null,"limit":20}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        history["data"]["value"]["highWatermark"],
+        event["historyHeads"][0]["position"]
+    );
+    assert_eq!(
+        history["data"]["value"]["items"][0]["text"],
+        "private committed fixture fragment"
+    );
     service.stop().await.unwrap();
 }
 
@@ -701,20 +800,33 @@ fn seed_history_fixture(store: &cortex_core::Store, root: &Path, project: &str) 
 }
 
 fn append_history_fixture(store: &cortex_core::Store, sequence: i64) {
-    store.write(|db| {
-        db.execute("INSERT INTO host_transcript(session_id,seq,kind,text,created_at)
-            VALUES ('head-session',?,'agent_message','private committed fixture fragment','now')", [sequence])?;
-        Ok(())
-    }).unwrap();
+    store
+        .write(|db| {
+            db.execute(
+                "INSERT INTO host_transcript(session_id,seq,kind,text,created_at)
+            VALUES ('head-session',?,'agent_message','private committed fixture fragment','now')",
+                [sequence],
+            )?;
+            Ok(())
+        })
+        .unwrap();
 }
 
 async fn socket_value(socket: &mut tokio::net::UnixStream) -> Value {
-    tokio::time::timeout(Duration::from_secs(3), read_frame(socket)).await.unwrap().unwrap()
+    tokio::time::timeout(Duration::from_secs(3), read_frame(socket))
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 async fn open_history_socket(service: &Service, params: Value) -> (tokio::net::UnixStream, Value) {
     let mut socket = connect(service.socket_path()).await.unwrap();
-    write_frame(&mut socket, &json!({"jsonrpc":"2.0","id":"follow","method":"native.history.follow","params":params})).await.unwrap();
+    write_frame(
+        &mut socket,
+        &json!({"jsonrpc":"2.0","id":"follow","method":"native.history.follow","params":params}),
+    )
+    .await
+    .unwrap();
     let ack = socket_value(&mut socket).await;
     (socket, ack)
 }
@@ -728,8 +840,14 @@ async fn native_history_follow_is_private_bounded_and_reopens_only_from_its_boun
     let root = fixture.0.join("projects/one");
     let other_root = fixture.0.join("projects/two");
     std::fs::create_dir(&other_root).unwrap();
-    let project = service.register(&root, "One").await.unwrap()["projectId"].as_str().unwrap().to_owned();
-    let other = service.register(&other_root, "Two").await.unwrap()["projectId"].as_str().unwrap().to_owned();
+    let project = service.register(&root, "One").await.unwrap()["projectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other = service.register(&other_root, "Two").await.unwrap()["projectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     service.activate(&project).await.unwrap();
     service.activate(&other).await.unwrap();
     let store = native_poller_store(&root);
@@ -737,8 +855,16 @@ async fn native_history_follow_is_private_bounded_and_reopens_only_from_its_boun
     let serving = tokio::spawn(service.clone().serve());
 
     let mut global = connect(service.socket_path()).await.unwrap();
-    write_frame(&mut global, &json!({"jsonrpc":"2.0","id":"global","method":"service.subscribe","params":{}})).await.unwrap();
-    assert_eq!(socket_value(&mut global).await["result"]["subscribed"], true);
+    write_frame(
+        &mut global,
+        &json!({"jsonrpc":"2.0","id":"global","method":"service.subscribe","params":{}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        socket_value(&mut global).await["result"]["subscribed"],
+        true
+    );
     let params = json!({"projectId":project,"taskId":"head-draft","executionId":"head-execution",
         "generation":null,"cursor":null,"limit":1});
     let (mut follow, ack) = open_history_socket(&service, params.clone()).await;
@@ -746,26 +872,41 @@ async fn native_history_follow_is_private_bounded_and_reopens_only_from_its_boun
     let initial = socket_value(&mut follow).await["params"].clone();
     assert_eq!(initial["type"], "native_history_page");
     assert_eq!(initial["page"]["items"], json!([]));
-    assert_eq!(initial["decisions"]["decisionRevision"], initial["page"]["decisionRevision"]);
+    assert_eq!(
+        initial["decisions"]["decisionRevision"],
+        initial["page"]["decisionRevision"]
+    );
     let initial_cursor = initial["page"]["tailCursor"].clone();
     assert!(initial_cursor.as_str().unwrap().starts_with("nt1."));
 
     let mut cross = params.clone();
     cross["projectId"] = json!(other);
     let (_, refused) = open_history_socket(&service, cross).await;
-    assert_eq!(refused["error"]["message"], "native_execution_binding_invalid");
+    assert_eq!(
+        refused["error"]["message"],
+        "native_execution_binding_invalid"
+    );
     let mut wrong_execution = params.clone();
     wrong_execution["executionId"] = json!("foreign-execution");
-    assert_eq!(open_history_socket(&service, wrong_execution).await.1["error"]["message"], "native_execution_binding_invalid");
+    assert_eq!(
+        open_history_socket(&service, wrong_execution).await.1["error"]["message"],
+        "native_execution_binding_invalid"
+    );
 
     let mut extra_views = Vec::new();
     for _ in 0..7 {
         let (mut view, ack) = open_history_socket(&service, params.clone()).await;
         assert_eq!(ack["result"]["subscribed"], true);
-        assert_eq!(socket_value(&mut view).await["params"]["type"], "native_history_page");
+        assert_eq!(
+            socket_value(&mut view).await["params"]["type"],
+            "native_history_page"
+        );
         extra_views.push(view);
     }
-    assert_eq!(open_history_socket(&service, params.clone()).await.1["error"]["message"], "history_follow_busy");
+    assert_eq!(
+        open_history_socket(&service, params.clone()).await.1["error"]["message"],
+        "history_follow_busy"
+    );
     // Closing a pane frees its slot even while its project stays registered.
     let removed_view = extra_views.pop().unwrap();
     drop(removed_view);
@@ -778,7 +919,9 @@ async fn native_history_follow_is_private_bounded_and_reopens_only_from_its_boun
             assert_eq!(receipt["error"]["message"], "history_follow_busy");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     drop(extra);
     drop(extra_views);
 
@@ -794,44 +937,79 @@ async fn native_history_follow_is_private_bounded_and_reopens_only_from_its_boun
             break;
         }
     }
-    assert!(tokio::time::timeout(Duration::from_millis(100), read_frame(&mut follow)).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), read_frame(&mut follow))
+            .await
+            .is_err()
+    );
 
     // The desktop takes its first window through the query route, then
     // starts following from that snapshot. Commit a reply in between.
-    let queried = service.native_query(json!({
-        "protocol": {"major": 2, "mapping": 2}, "projectId": project,
-        "requestId": "history-follow-bootstrap", "operation": "history.earlier",
-        "payload": {"target": "head-draft", "cursor": null, "limit": 1}
-    })).await.unwrap();
+    let queried = service
+        .native_query(json!({
+            "protocol": {"major": 2, "mapping": 2}, "projectId": project,
+            "requestId": "history-follow-bootstrap", "operation": "history.earlier",
+            "payload": {"target": "head-draft", "cursor": null, "limit": 1}
+        }))
+        .await
+        .unwrap();
     let queried_page = &queried["data"]["value"];
     assert_eq!(queried_page["items"], json!([]));
     assert_eq!(queried_page["tailCursor"], initial_cursor);
     assert_eq!(queried["generation"], initial["generation"]);
 
-    store.write(|db| {
-        db.execute("UPDATE runtime_tasks SET state='WAITING_USER' WHERE task_id='head-task'", [])?;
-        db.execute("INSERT INTO pending_questions(id,task_id,dedup_key,text,created_at)
-            VALUES ('head-question','head-task','fixture','private fixture question','now')", [])?;
-        db.execute("INSERT INTO host_transcript(session_id,seq,kind,text,created_at)
-            VALUES ('head-session',0,'agent_message','private committed fixture fragment','now')", [])?;
-        Ok(())
-    }).unwrap();
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='WAITING_USER' WHERE task_id='head-task'",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO pending_questions(id,task_id,dedup_key,text,created_at)
+            VALUES ('head-question','head-task','fixture','private fixture question','now')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO host_transcript(session_id,seq,kind,text,created_at)
+            VALUES ('head-session',0,'agent_message','private committed fixture fragment','now')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let committed = socket_value(&mut follow).await["params"].clone();
     assert_eq!(committed["fromCursor"], initial_cursor);
     assert_eq!(committed["generation"], initial["generation"]);
-    assert_eq!(committed["page"]["items"][0]["text"], "private committed fixture fragment");
-    assert_eq!(committed["decisions"]["items"][0]["prompt"], "private fixture question");
-    assert_eq!(committed["decisions"]["decisionRevision"], committed["page"]["decisionRevision"]);
-    assert_ne!(committed["page"]["decisionRevision"], initial["page"]["decisionRevision"]);
+    assert_eq!(
+        committed["page"]["items"][0]["text"],
+        "private committed fixture fragment"
+    );
+    assert_eq!(
+        committed["decisions"]["items"][0]["prompt"],
+        "private fixture question"
+    );
+    assert_eq!(
+        committed["decisions"]["decisionRevision"],
+        committed["page"]["decisionRevision"]
+    );
+    assert_ne!(
+        committed["page"]["decisionRevision"],
+        initial["page"]["decisionRevision"]
+    );
     #[cfg(feature = "test-observations")]
-    assert_eq!(committed["observation"], json!({"projectionReads":2,"decisionReads":2,"emptyReads":0}));
+    assert_eq!(
+        committed["observation"],
+        json!({"projectionReads":2,"decisionReads":2,"emptyReads":0})
+    );
     let delta = loop {
         let value = socket_value(&mut global).await;
         if value["params"]["type"] == "native_delta" {
             break value;
         }
     };
-    assert!(!delta.to_string().contains("private committed fixture fragment"));
+    assert!(!delta
+        .to_string()
+        .contains("private committed fixture fragment"));
     assert!(!delta.to_string().contains("private fixture question"));
 
     drop(follow);
@@ -846,12 +1024,21 @@ async fn native_history_follow_is_private_bounded_and_reopens_only_from_its_boun
 
     let mut invalid = resume.clone();
     invalid["cursor"] = json!("nt1.wrong.-1.0");
-    assert_eq!(open_history_socket(&service, invalid).await.1["error"]["message"], "invalid_cursor");
+    assert_eq!(
+        open_history_socket(&service, invalid).await.1["error"]["message"],
+        "invalid_cursor"
+    );
     let mut old = resume.clone();
     old["generation"] = json!("previous-generation");
-    assert_eq!(open_history_socket(&service, old).await.1["error"]["message"], "history_reset");
+    assert_eq!(
+        open_history_socket(&service, old).await.1["error"]["message"],
+        "history_reset"
+    );
     append_history_fixture(&store, 1);
-    assert_eq!(open_history_socket(&service, resume).await.1["error"]["message"], "history_follow_backlog");
+    assert_eq!(
+        open_history_socket(&service, resume).await.1["error"]["message"],
+        "history_follow_backlog"
+    );
 
     // An interested socket closes on unregister even without a new mutation.
     service.remove(&project).await.unwrap();
@@ -862,7 +1049,12 @@ async fn native_history_follow_is_private_bounded_and_reopens_only_from_its_boun
             break;
         }
     }
-    assert!(tokio::time::timeout(Duration::from_secs(3), read_frame(&mut replay)).await.unwrap().is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), read_frame(&mut replay))
+            .await
+            .unwrap()
+            .is_err()
+    );
     service.stop().await.unwrap();
     serving.await.unwrap().unwrap();
 }
@@ -900,7 +1092,10 @@ async fn native_poller_external_fallback_and_reactivation_keep_the_right_generat
         assert_eq!(event["batch"]["generation"], *generation);
         assert_eq!(watermark(&event["batch"]["fromSequence"]), after + 1);
         assert_eq!(watermark(&event["batch"]["throughSequence"]), after + 1);
-        assert_eq!(event["batch"]["changes"][0]["newVersion"], version.to_string());
+        assert_eq!(
+            event["batch"]["changes"][0]["newVersion"],
+            version.to_string()
+        );
         assert_eq!(
             event["batch"]["changes"][0]["operation"]["data"]["data"]["description"],
             format!("version-{version}")
@@ -920,7 +1115,11 @@ async fn native_poller_external_fallback_and_reactivation_keep_the_right_generat
     let child_root = root.clone();
     let child = tokio::task::spawn_blocking(move || {
         std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "native_poller_external_writer_child", "--ignored"])
+            .args([
+                "--exact",
+                "native_poller_external_writer_child",
+                "--ignored",
+            ])
             .env("CORTEX_TEST_POLLER_ROOT", child_root)
             .env("CORTEX_TEST_POLLER_PROJECT", project)
             .output()
@@ -928,7 +1127,11 @@ async fn native_poller_external_fallback_and_reactivation_keep_the_right_generat
     })
     .await
     .unwrap();
-    assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stdout)
+    );
     assert!(
         String::from_utf8_lossy(&child.stdout).contains("1 passed"),
         "exact external writer did not run"
@@ -944,9 +1147,11 @@ async fn native_poller_external_fallback_and_reactivation_keep_the_right_generat
         "project_not_found"
     );
     native_poller_commit(&store, id, 4);
-    assert!(tokio::time::timeout(Duration::from_millis(300), native_poller_event(&mut events))
-        .await
-        .is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), native_poller_event(&mut events))
+            .await
+            .is_err()
+    );
 
     let added_back = s.register(&root, "One again").await.unwrap();
     assert_eq!(added_back["projectId"], id);
@@ -967,7 +1172,10 @@ async fn native_poller_external_fallback_and_reactivation_keep_the_right_generat
     // A real cursor gap still emits a recovery frame and the next read starts afresh.
     store
         .write(|db| {
-            db.execute("UPDATE workspace_tasks SET version = 7 WHERE task_id = 'poll-task'", [])?;
+            db.execute(
+                "UPDATE workspace_tasks SET version = 7 WHERE task_id = 'poll-task'",
+                [],
+            )?;
             cortex_core::store::append_public_tx(db, id, "poll-task", "task", 6)?;
             cortex_core::store::append_public_tx(db, id, "poll-task", "task", 7)?;
             assert_eq!(

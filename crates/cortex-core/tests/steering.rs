@@ -111,7 +111,13 @@ fn active_plan_args(s: &Store) -> Value {
 
 fn begin_plan(s: &Store, task: &str, proposed: &Value) {
     s.write(|db| {
-        plan::accept_tx(db, task, "coordinator", "plan", &support::with_goal(proposed))?;
+        plan::accept_tx(
+            db,
+            task,
+            "coordinator",
+            "plan",
+            &support::with_goal(proposed),
+        )?;
         db.execute(
             "UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id=?",
             [task],
@@ -143,7 +149,11 @@ fn assert_amend_refused(s: &Store, task: &str, args: &Value, code: &str) {
             .code(),
         code
     );
-    assert_eq!(snapshot(), before, "refusal must leave no partial amendment");
+    assert_eq!(
+        snapshot(),
+        before,
+        "refusal must leave no partial amendment"
+    );
 }
 
 #[test]
@@ -193,16 +203,27 @@ fn active_plan_replaces_only_unclaimed_work_and_locks_verification_routing_and_s
     args["plan"]["tasks"][3]["scope"] = json!(["private/child"]);
     assert_amend_refused(&s, &task, &args, "write_denied");
 
-    let receipt = s.write(|db| plan::amend_active_tx(db, &task, &next)).unwrap();
+    let receipt = s
+        .write(|db| plan::amend_active_tx(db, &task, &next))
+        .unwrap();
     assert_eq!(receipt["revision"], 1);
     assert_eq!(receipt["changed"], true);
     assert_eq!(active_plan_args(&s)["plan"], next["plan"]);
-    assert_eq!(active_plan_args(&s)["expected_plan"], receipt["plan_digest"]);
+    assert_eq!(
+        active_plan_args(&s)["expected_plan"],
+        receipt["plan_digest"]
+    );
     assert_eq!(
         one(&s, "SELECT group_concat(node_id || ':' || status, ',') FROM (SELECT * FROM runtime_nodes ORDER BY node_id)"),
         "added:pending,claimed:running,pending:pending,previouslyClaimed:pending"
     );
-    assert_eq!(one(&s, "SELECT assignment_ref FROM runtime_nodes WHERE node_id='claimed'"), "a-claimed");
+    assert_eq!(
+        one(
+            &s,
+            "SELECT assignment_ref FROM runtime_nodes WHERE node_id='claimed'"
+        ),
+        "a-claimed"
+    );
     assert_eq!(count(&s, "PLAN_AMENDED"), 1);
     assert_amend_refused(&s, &task, &next, "active_plan_changed");
 }
@@ -223,7 +244,10 @@ fn active_amendment_updates_dependencies_with_live_and_completed_nodes_intact() 
         db.execute(
             "UPDATE runtime_nodes SET status='completed',assignment_ref='a-done',result_json=?
              WHERE task_id=? AND node_id='done'",
-            (r#"{"report_ref":"accepted-report","status":"passed"}"#, &task),
+            (
+                r#"{"report_ref":"accepted-report","status":"passed"}"#,
+                &task,
+            ),
         )?;
         db.execute(
             "UPDATE runtime_nodes SET status='running',assignment_ref='a-live'
@@ -231,7 +255,8 @@ fn active_amendment_updates_dependencies_with_live_and_completed_nodes_intact() 
             [&task],
         )?;
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let mut amendment = active_plan_args(&s);
     let tasks = amendment["plan"]["tasks"].as_array_mut().unwrap();
     tasks.remove(2);
@@ -247,16 +272,41 @@ fn active_amendment_updates_dependencies_with_live_and_completed_nodes_intact() 
     }
     assert_amend_refused(&s, &task, &too_large, "invalid_plan_size");
 
-    let receipt = s.write(|db| plan::amend_active_tx(db, &task, &amendment)).unwrap();
-    assert_eq!(receipt["nodes"], json!({"added":["added"],"changed":["finish"],"cancelled":["omit"]}));
+    let receipt = s
+        .write(|db| plan::amend_active_tx(db, &task, &amendment))
+        .unwrap();
+    assert_eq!(
+        receipt["nodes"],
+        json!({"added":["added"],"changed":["finish"],"cancelled":["omit"]})
+    );
     assert_eq!(receipt["revision"], 1);
     assert_eq!(count(&s, "PLAN_ACCEPTED"), 1);
     assert_eq!(count(&s, "PLAN_AMENDED"), 1);
-    assert_eq!(one(&s, "SELECT dependencies_json FROM runtime_nodes WHERE node_id='finish'"), r#"["added"]"#);
-    assert_eq!(one(&s, "SELECT assignment_ref FROM runtime_nodes WHERE node_id='live'"), "a-live");
-    assert_eq!(one(&s, "SELECT result_json FROM runtime_nodes WHERE node_id='done'"),
-        r#"{"report_ref":"accepted-report","status":"passed"}"#);
-    assert_eq!(active_plan_args(&s)["plan"]["outcomes"], amendment["plan"]["outcomes"]);
+    assert_eq!(
+        one(
+            &s,
+            "SELECT dependencies_json FROM runtime_nodes WHERE node_id='finish'"
+        ),
+        r#"["added"]"#
+    );
+    assert_eq!(
+        one(
+            &s,
+            "SELECT assignment_ref FROM runtime_nodes WHERE node_id='live'"
+        ),
+        "a-live"
+    );
+    assert_eq!(
+        one(
+            &s,
+            "SELECT result_json FROM runtime_nodes WHERE node_id='done'"
+        ),
+        r#"{"report_ref":"accepted-report","status":"passed"}"#
+    );
+    assert_eq!(
+        active_plan_args(&s)["plan"]["outcomes"],
+        amendment["plan"]["outcomes"]
+    );
 
     // The new node is dependency-ready but its write scope overlaps the live
     // assignment. Normal scheduler policy grants it only after settlement.
@@ -276,10 +326,16 @@ fn active_amendment_updates_dependencies_with_live_and_completed_nodes_intact() 
         completion::add_review_tx(db, &task, &snapshot)?;
         Ok(())
     }).unwrap();
-    let review_deps: Value = serde_json::from_str(&one(&s,
-        "SELECT dependencies_json FROM runtime_nodes WHERE stage='review'")).unwrap();
+    let review_deps: Value = serde_json::from_str(&one(
+        &s,
+        "SELECT dependencies_json FROM runtime_nodes WHERE stage='review'",
+    ))
+    .unwrap();
     assert!(review_deps.as_array().unwrap().contains(&json!("added")));
-    assert_eq!(active_plan_args(&s)["plan"]["verification"], proposed["verification"]);
+    assert_eq!(
+        active_plan_args(&s)["plan"]["verification"],
+        proposed["verification"]
+    );
 }
 
 #[test]
@@ -293,27 +349,46 @@ fn targeted_steering_keeps_completed_work_consent_and_pending_qualification() {
         n["delivers"] = json!([delivers]);
         n
     };
-    let qualification = Policy { profile: Profile::CortexDesktopDebV1, channel: Channel::Dev };
-    begin_plan(&s, &task, &json!({
-        "tasks":[checked("delivered", &[], "prior"), checked("qualify", &["delivered"], "dev")],
-        "verification":[["cargo","test"]],
-        "outcomes":[{"id":"prior","statement":"Keep the already delivered work."},
-                    {"id":"dev","statement":"Run the approved Dev qualification."},
-                    {"id":"deferred","statement":"Keep this additional requirement.","deferred":"Later work."}]
-    }));
+    let qualification = Policy {
+        profile: Profile::CortexDesktopDebV1,
+        channel: Channel::Dev,
+    };
+    begin_plan(
+        &s,
+        &task,
+        &json!({
+            "tasks":[checked("delivered", &[], "prior"), checked("qualify", &["delivered"], "dev")],
+            "verification":[["cargo","test"]],
+            "outcomes":[{"id":"prior","statement":"Keep the already delivered work."},
+                        {"id":"dev","statement":"Run the approved Dev qualification."},
+                        {"id":"deferred","statement":"Keep this additional requirement.","deferred":"Later work."}]
+        }),
+    );
     s.write(|db| {
         release_qualification::bind_tx(db, &task, qualification)?;
-        db.execute("INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,
+        db.execute(
+            "INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,
                     answer_text,answer_source,created_at,answered_at)
                     VALUES ('approval',?,'approval','Authorize one Dev check?','[\"Yes\",\"No\"]',
-                    'answered','Yes','text','then','then')", [&task])?;
-        db.execute("UPDATE runtime_nodes SET status='completed',assignment_ref='a-complete',result_json=?
-                    WHERE task_id=? AND node_id='delivered'", (r#"{"report_ref":"completed-fixture"}"#, &task))?;
+                    'answered','Yes','text','then','then')",
+            [&task],
+        )?;
+        db.execute(
+            "UPDATE runtime_nodes SET status='completed',assignment_ref='a-complete',result_json=?
+                    WHERE task_id=? AND node_id='delivered'",
+            (r#"{"report_ref":"completed-fixture"}"#, &task),
+        )?;
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     say(&s, &execution, "fence", "deny-write: owner-data").unwrap();
-    let approval = || one(&s, "SELECT json_array(id,status,answer_text,answer_source,answered_at)
-        FROM pending_questions WHERE id='approval'");
+    let approval = || {
+        one(
+            &s,
+            "SELECT json_array(id,status,answer_text,answer_source,answered_at)
+        FROM pending_questions WHERE id='approval'",
+        )
+    };
     let prior_approval = approval();
     let preserved = active_plan_args(&s);
     let mut proposal = json!({
@@ -345,53 +420,112 @@ fn targeted_steering_keeps_completed_work_consent_and_pending_qualification() {
     cancel["changes"]["upsert_tasks"][0]["delivers"] = json!(["addition", "prior"]);
     assert_amend_refused(&s, &task, &cancel, "active_plan_node_already_claimed");
 
-    let receipt = s.write(|db| plan::amend_active_tx(db, &task, &proposal)).unwrap();
-    assert_eq!(receipt["nodes"], json!({"added":["steering","follow_up"],"changed":["qualify"],"cancelled":[]}));
+    let receipt = s
+        .write(|db| plan::amend_active_tx(db, &task, &proposal))
+        .unwrap();
+    assert_eq!(
+        receipt["nodes"],
+        json!({"added":["steering","follow_up"],"changed":["qualify"],"cancelled":[]})
+    );
     let current = active_plan_args(&s);
-    assert_eq!(current["plan"]["verification"], preserved["plan"]["verification"]);
+    assert_eq!(
+        current["plan"]["verification"],
+        preserved["plan"]["verification"]
+    );
     assert_eq!(current["plan"]["tasks"][0], preserved["plan"]["tasks"][0]);
-    assert!(current["plan"]["tasks"].as_array().unwrap().iter().all(|n| n["model"] == "auto"));
-    assert_eq!(current["plan"]["outcomes"][0], preserved["plan"]["outcomes"][0]);
-    assert_eq!(current["plan"]["outcomes"][1], preserved["plan"]["outcomes"][1]);
-    assert_eq!(current["plan"]["outcomes"][2]["statement"], preserved["plan"]["outcomes"][2]["statement"]);
+    assert!(current["plan"]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|n| n["model"] == "auto"));
+    assert_eq!(
+        current["plan"]["outcomes"][0],
+        preserved["plan"]["outcomes"][0]
+    );
+    assert_eq!(
+        current["plan"]["outcomes"][1],
+        preserved["plan"]["outcomes"][1]
+    );
+    assert_eq!(
+        current["plan"]["outcomes"][2]["statement"],
+        preserved["plan"]["outcomes"][2]["statement"]
+    );
     assert!(current["plan"]["outcomes"][2].get("deferred").is_none());
-    assert_eq!(one(&s, "SELECT result_json FROM runtime_nodes WHERE node_id='delivered'"), r#"{"report_ref":"completed-fixture"}"#);
-    assert_eq!(one(&s, "SELECT status FROM runtime_nodes WHERE node_id='qualify'"), "pending");
+    assert_eq!(
+        one(
+            &s,
+            "SELECT result_json FROM runtime_nodes WHERE node_id='delivered'"
+        ),
+        r#"{"report_ref":"completed-fixture"}"#
+    );
+    assert_eq!(
+        one(
+            &s,
+            "SELECT status FROM runtime_nodes WHERE node_id='qualify'"
+        ),
+        "pending"
+    );
     assert_eq!(count(&s, "USER_STEERING"), 1);
     s.read(|db| {
-        assert_eq!(release_qualification::policy_for(db, &task)?, Some(qualification));
-        assert_eq!(release_qualification::status(db, &task, None)?.unwrap()["state"], "pending");
+        assert_eq!(
+            release_qualification::policy_for(db, &task)?,
+            Some(qualification)
+        );
+        assert_eq!(
+            release_qualification::status(db, &task, None)?.unwrap()["state"],
+            "pending"
+        );
         assert_eq!(steering::denials(db, &task)?, vec!["owner-data"]);
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert_amend_refused(&s, &task, &proposal, "active_plan_changed");
     assert_eq!(approval(), prior_approval);
     assert_eq!(count(&s, "PLAN_AMENDED"), 1);
-    assert_eq!(s.write(|db| completion::add_review_tx(db, &task, &completion::EvidenceSnapshot::default()))
-        .unwrap_err().code(), "execution_incomplete");
+    assert_eq!(
+        s.write(|db| completion::add_review_tx(
+            db,
+            &task,
+            &completion::EvidenceSnapshot::default()
+        ))
+        .unwrap_err()
+        .code(),
+        "execution_incomplete"
+    );
 }
 
 #[test]
 fn active_amendment_preserves_dependencies_of_runtime_owned_nodes() {
     let (_p, s) = setup();
     let (task, _) = started(&s, 1);
-    begin_plan(&s, &task, &json!({
-        "tasks":[node("required", "backend-dev", &[]), node("other", "backend-dev", &[])],
-        "verification":[["cargo","test"]],
-    }));
+    begin_plan(
+        &s,
+        &task,
+        &json!({
+            "tasks":[node("required", "backend-dev", &[]), node("other", "backend-dev", &[])],
+            "verification":[["cargo","test"]],
+        }),
+    );
     s.write(|db| {
         db.execute(
             r#"INSERT INTO runtime_nodes VALUES (?,1,'_review_1','worker-code-reviewer',
-             'Independent review','["required"]','["."]','review','pending',NULL,NULL)"#, [&task],
+             'Independent review','["required"]','["."]','review','pending',NULL,NULL)"#,
+            [&task],
         )?;
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
 
     let mut amendment = active_plan_args(&s);
     amendment["plan"]["tasks"].as_array_mut().unwrap().remove(0);
     assert_amend_refused(&s, &task, &amendment, "unknown_dependency");
-    assert_eq!(one(&s, "SELECT dependencies_json FROM runtime_nodes WHERE stage='review'"),
-        r#"["required"]"#);
+    assert_eq!(
+        one(
+            &s,
+            "SELECT dependencies_json FROM runtime_nodes WHERE stage='review'"
+        ),
+        r#"["required"]"#
+    );
 }
 
 #[test]
@@ -403,13 +537,19 @@ fn active_sprint_planning_amends_read_only_work_with_empty_verification() {
         "Plan the sprint",
         Some(NativeExecutionPolicy::SprintPlanning),
     );
-    begin_plan(&s, &task, &json!({"tasks":[node("study", "explorer", &[])],"verification":[]}));
+    begin_plan(
+        &s,
+        &task,
+        &json!({"tasks":[node("study", "explorer", &[])],"verification":[]}),
+    );
     let mut args = active_plan_args(&s);
     args["plan"]["tasks"][0]["objective"] = json!("Include the active sprint");
     let mut writer = args.clone();
     writer["plan"]["tasks"][0]["role"] = json!("backend-dev");
     assert_amend_refused(&s, &task, &writer, "read_only_task_writer_refused");
-    let receipt = s.write(|db| plan::amend_active_tx(db, &task, &args)).unwrap();
+    let receipt = s
+        .write(|db| plan::amend_active_tx(db, &task, &args))
+        .unwrap();
     assert_eq!(receipt["changed"], true);
     assert_eq!(active_plan_args(&s)["plan"], args["plan"]);
 }
@@ -431,11 +571,14 @@ fn active_consultation_plan_preserves_runtime_node_and_gates_new_work() {
         db.execute("UPDATE runtime_nodes SET status='running',assignment_ref='a-consult' WHERE task_id=? AND node_id='_consultation'", [&task])?;
         Ok(())
     }).unwrap();
-    let before: Value = serde_json::from_str(&one(&s, "SELECT plan_json FROM runtime_tasks")).unwrap();
+    let before: Value =
+        serde_json::from_str(&one(&s, "SELECT plan_json FROM runtime_tasks")).unwrap();
     assert_eq!(before["tasks"][0]["id"], "_consultation");
     let mut args = active_plan_args(&s);
     assert_eq!(args["plan"], support::with_goal(&proposed));
-    let unchanged = s.write(|db| plan::amend_active_tx(db, &task, &args)).unwrap();
+    let unchanged = s
+        .write(|db| plan::amend_active_tx(db, &task, &args))
+        .unwrap();
     assert_eq!(unchanged["changed"], false);
     assert_eq!(count(&s, "PLAN_AMENDED"), 0);
 
@@ -450,17 +593,29 @@ fn active_consultation_plan_preserves_runtime_node_and_gates_new_work() {
     assert_amend_refused(&s, &task, &forged, "unknown_dependency");
 
     args["plan"]["tasks"][0]["objective"] = json!("Study the guidance");
-    args["plan"]["tasks"].as_array_mut().unwrap().push(node("new", "explorer", &[]));
-    let receipt = s.write(|db| plan::amend_active_tx(db, &task, &args)).unwrap();
+    args["plan"]["tasks"]
+        .as_array_mut()
+        .unwrap()
+        .push(node("new", "explorer", &[]));
+    let receipt = s
+        .write(|db| plan::amend_active_tx(db, &task, &args))
+        .unwrap();
     assert_eq!(receipt["changed"], true);
     assert_eq!(active_plan_args(&s)["plan"], args["plan"]);
-    let after: Value = serde_json::from_str(&one(&s, "SELECT plan_json FROM runtime_tasks")).unwrap();
+    let after: Value =
+        serde_json::from_str(&one(&s, "SELECT plan_json FROM runtime_tasks")).unwrap();
     assert_eq!(after["tasks"][0], before["tasks"][0]);
     assert_eq!(after["tasks"][1]["dependencies"], json!(["_consultation"]));
     assert_eq!(after["tasks"][2], before["tasks"][2]);
     assert_eq!(after["tasks"][3]["dependencies"], json!(["_consultation"]));
     assert_eq!(one(&s, "SELECT status || ':' || assignment_ref FROM runtime_nodes WHERE node_id='_consultation'"), "running:a-consult");
-    assert_eq!(one(&s, "SELECT dependencies_json FROM runtime_nodes WHERE node_id='new'"), r#"["_consultation"]"#);
+    assert_eq!(
+        one(
+            &s,
+            "SELECT dependencies_json FROM runtime_nodes WHERE node_id='new'"
+        ),
+        r#"["_consultation"]"#
+    );
     assert_eq!(count(&s, "PLAN_AMENDED"), 1);
 }
 
@@ -472,15 +627,19 @@ fn an_unobserved_active_handoff_survives_and_only_its_own_committed_reply_can_co
     working(&s, &task, "EXECUTING", "execution");
     say(&s, &execution, "one", "First guidance").unwrap();
     say(&s, &execution, "two", "Second guidance").unwrap();
-    let abandoned = s.write(|db| {
-        let watermark = steering::active_watermark(db, &task, 0)?.unwrap();
-        let (handoff, handed) = steering::hand_active_tx(db, &task, "lost", 0, watermark)?;
-        assert_eq!(handed.iter().map(|m| &m["request"]).collect::<Vec<_>>(), vec![&json!("one"), &json!("two")]);
-        assert_eq!(steering::active_watermark(db, &task, 0)?, None);
-        assert_eq!(steering::confirm_tx(db, &task)?, 0);
-        assert_eq!(completion::pending_input_tx(db, &task)?.len(), 2);
-        Ok(handoff)
-    }).unwrap();
+    let abandoned = s
+        .write(|db| {
+            let watermark = steering::active_watermark(db, &task, 0)?.unwrap();
+            let (handoff, handed) = steering::hand_active_tx(db, &task, "lost", 0, watermark)?;
+            assert_eq!(
+                handed.iter().map(|m| &m["request"]).collect::<Vec<_>>(),
+                vec![&json!("one"), &json!("two")]
+            );
+            assert_eq!(steering::active_watermark(db, &task, 0)?, None);
+            assert_eq!(completion::pending_input_tx(db, &task)?.len(), 2);
+            Ok(handoff)
+        })
+        .unwrap();
     say(&s, &execution, "three", "Third guidance").unwrap();
     let (handoff, chunk) = s.write(|db| {
         let channel = "current";
@@ -533,17 +692,15 @@ fn an_unobserved_active_handoff_survives_and_only_its_own_committed_reply_can_co
     // worker action. It must reach the next ordinary coordinator boundary once.
     assert_eq!(count(&s, "STEERING_APPLIED"), 0);
     assert_eq!(count(&s, "STEERING_COORDINATION_REQUIRED"), 1);
-    let ordinary = s.write(|db| steering::deliver_tx(db, &task)).unwrap();
+    let ordinary = s.write(|db| hand_ordinary(db, &task)).unwrap();
     assert_eq!(ordinary.len(), 1);
     assert_eq!(ordinary[0]["request"], "three");
     assert_eq!(ordinary[0]["text"], "Third guidance");
     assert_eq!(ordinary[0]["coordination_required"], true);
     assert!(steering::guidance_prompt(&ordinary).contains("delivered history"));
-    confirmed_prompt(&s, &task);
-    assert_eq!(s.write(|db| steering::confirm_tx(db, &task)).unwrap(), 1);
-    assert_eq!(s.write(|db| steering::confirm_tx(db, &task)).unwrap(), 0);
+    assert_eq!(confirmed_prompt(&s, &task), 1);
     assert_eq!(count(&s, "STEERING_COORDINATION_DELIVERED"), 1);
-    assert!(s.write(|db| steering::deliver_tx(db, &task)).unwrap().is_empty());
+    assert!(s.write(|db| hand_ordinary(db, &task)).unwrap().is_empty());
     assert_eq!(one(&s, "SELECT state FROM runtime_tasks"), "EXECUTING");
     assert_eq!(one(&s, "SELECT status FROM runtime_nodes"), "running");
 }
@@ -624,7 +781,7 @@ fn pending_messages_apply_after_the_work_and_reach_the_coordinator_once_in_order
     // Service restart between record and delivery: the store alone carries them.
     drop(s);
     let s = p.open();
-    let delivered = s.write(|db| steering::deliver_tx(db, &task)).unwrap();
+    let delivered = s.write(|db| hand_ordinary(db, &task)).unwrap();
     let texts: Vec<_> = delivered
         .iter()
         .map(|m| m["text"].as_str().unwrap())
@@ -654,13 +811,12 @@ fn pending_messages_apply_after_the_work_and_reach_the_coordinator_once_in_order
     // coordinator turn is handed both again, marked repeated, and nothing is lost.
     drop(s);
     let s = p.open();
-    let again = s.write(|db| steering::deliver_tx(db, &task)).unwrap();
+    let again = s.write(|db| hand_ordinary(db, &task)).unwrap();
     assert_eq!(again.len(), 2);
     assert!(again.iter().all(|m| m["repeated"] == true));
     assert!(steering::guidance_prompt(&again).contains("1. (repeated) First guidance"));
     // That turn's prompt reply is observed: both are delivered, once each.
-    confirmed_prompt(&s, &task);
-    assert_eq!(s.write(|db| steering::confirm_tx(db, &task)).unwrap(), 2);
+    assert_eq!(confirmed_prompt(&s, &task), 2);
     assert_eq!(count(&s, "STEERING_DELIVERED"), 2);
     let states = s.read(|db| steering::message_states(db, &task)).unwrap();
     assert!(
@@ -672,22 +828,72 @@ fn pending_messages_apply_after_the_work_and_reach_the_coordinator_once_in_order
     // Another restart: a delivered message is never delivered again.
     drop(s);
     let s = p.open();
-    assert!(s
-        .write(|db| steering::deliver_tx(db, &task))
-        .unwrap()
-        .is_empty());
+    assert!(s.write(|db| hand_ordinary(db, &task)).unwrap().is_empty());
     assert_eq!(count(&s, "STEERING_DELIVERED"), 2);
 }
-/// A coordinator prompt of `task` whose engine reply was observed now.
-fn confirmed_prompt(s: &Store, task: &str) {
+fn hand_ordinary(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+) -> cortex_core::CoreResult<Vec<Value>> {
+    steering::apply_pending_tx(db, task)?;
+    db.execute("INSERT OR IGNORE INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,owner_epoch,issued_at)
+        VALUES ('ch_coordinator','x',?,'thread','coordinator',1,'now')", [task])?;
+    Ok(steering::hand_ordinary_tx(db, task, "ch_coordinator")?.1)
+}
+
+/// Reply to the most recent fixture handoff on its actual channel.
+fn confirmed_prompt(s: &Store, task: &str) -> usize {
     s.write(|db| {
-        let now = cortex_core::now();
-        db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,owner_epoch,issued_at)
-            VALUES ('ch_coordinator','x',?,'thread','coordinator',1,?)", (task, &now))?;
-        cortex_core::lifecycle::event_tx(db, task, "NATIVE_TURN_SETTLED", json!({"channel_id":"ch_coordinator","stop_reason":"end_turn"}))?;
-        Ok(())
+        let handoff: i64 = db.query_row(
+            "SELECT max(id) FROM runtime_events WHERE task_id=? AND type='NATIVE_ORDINARY_STEER_HANDOFF'",
+            [task], |row| row.get(0),
+        )?;
+        let reply = cortex_core::lifecycle::event_tx(db, task, "NATIVE_TURN_SETTLED",
+            json!({"channel_id":"ch_coordinator","stop_reason":"end_turn","ordinary_handoff":handoff}))?;
+        let confirmed = steering::confirm_ordinary_tx(db, task, reply)?;
+        assert_eq!(steering::confirm_ordinary_tx(db, task, reply)?, 0);
+        Ok(confirmed)
     })
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn ordinary_steering_survives_cancel_refusal_and_unrelated_settlements() {
+    use cortex_core::lifecycle::event_tx;
+    let (_p, s) = setup();
+    let (task, execution) = started(&s, 0);
+    say(&s, &execution, "owner-change", "Stop before publication").unwrap();
+    s.write(|db| {
+        steering::apply_pending_tx(db, &task)?;
+        // Historical attempts have only a request ID. They may prove a repeat,
+        // but afford no prompt identity for an acknowledgement.
+        event_tx(db, &task, "STEERING_HANDED", json!({"request":"owner-change"}))?;
+        for channel in ["ordinary", "other"] {
+            db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,owner_epoch,issued_at)
+                VALUES (?,'x',?,'thread','coordinator',1,'now')", (channel, &task))?;
+        }
+        let settle = |channel, handoff: Option<i64>, reason| {
+            let reply = event_tx(db, &task, "NATIVE_TURN_SETTLED", json!({
+                "channel_id":channel,"ordinary_handoff":handoff,"stop_reason":reason
+            }))?;
+            steering::confirm_ordinary_tx(db, &task, reply)
+        };
+        assert_eq!(settle("ordinary", None, "end_turn")?, 0);
+        for reason in ["cancelled", "refusal", "max_tokens"] {
+            let (handoff, handed) = steering::hand_ordinary_tx(db, &task, "ordinary")?;
+            assert_eq!(handed[0]["repeated"], true);
+            assert_eq!(settle("ordinary", handoff, reason)?, 0);
+            assert_eq!(settle("ordinary", None, "end_turn")?, 0);
+            assert_eq!(settle("ordinary", handoff, "end_turn")?, 0);
+            assert_eq!(steering::undelivered(db, &task)?.len(), 1);
+        }
+        let (handoff, _) = steering::hand_ordinary_tx(db, &task, "ordinary")?;
+        assert_eq!(settle("other", handoff, "end_turn")?, 0);
+        assert_eq!(settle("ordinary", handoff, "end_turn")?, 1);
+        assert!(steering::undelivered(db, &task)?.is_empty());
+        Ok(())
+    }).unwrap();
+    assert_eq!(count(&s, "STEERING_DELIVERED"), 1);
 }
 
 #[test]
@@ -784,8 +990,16 @@ fn allow_write_lifts_exactly_the_owners_own_denial() {
     // A later plan touching a lifted path is accepted again.
     let plan = json!({"tasks":[{"id":"n","role":"backend-dev","objective":"Work","dependencies":[],"scope":["secrets"],"model":"auto"}],
         "verification":[["cargo","test"]]});
-    s.write(|db| plan::accept_tx(db, &task, "coordinator", "after-lift", &support::with_goal(&plan)))
-        .unwrap();
+    s.write(|db| {
+        plan::accept_tx(
+            db,
+            &task,
+            "coordinator",
+            "after-lift",
+            &support::with_goal(&plan),
+        )
+    })
+    .unwrap();
     // The capsule shows the current (empty) set.
     let capsule = s
         .read(|db| cortex_core::recovery_context::snapshot(db, &task))
@@ -800,16 +1014,28 @@ fn allow_write_lifts_exactly_the_owners_own_denial() {
 fn rule_files_are_writable_unless_the_owner_denies_them() {
     let (_p, s) = setup();
     let (task, execution) = started(&s, 0);
-    assert!(s.read(|db| steering::rule_file_protections(db, &task)).unwrap().is_empty());
-    assert!(s.read(|db| steering::write_denials(db, &task)).unwrap().is_empty());
+    assert!(s
+        .read(|db| steering::rule_file_protections(db, &task))
+        .unwrap()
+        .is_empty());
+    assert!(s
+        .read(|db| steering::write_denials(db, &task))
+        .unwrap()
+        .is_empty());
     let capsule = s
         .read(|db| cortex_core::recovery_context::snapshot(db, &task))
         .unwrap();
     assert_eq!(capsule["rule_file_protection"]["paths"], json!([]));
     say(&s, &execution, "deny", "deny-write: AGENTS.md").unwrap();
-    assert_eq!(s.read(|db| steering::write_denials(db, &task)).unwrap(), ["AGENTS.md"]);
+    assert_eq!(
+        s.read(|db| steering::write_denials(db, &task)).unwrap(),
+        ["AGENTS.md"]
+    );
     say(&s, &execution, "lift", "allow-write: AGENTS.md").unwrap();
-    assert!(s.read(|db| steering::write_denials(db, &task)).unwrap().is_empty());
+    assert!(s
+        .read(|db| steering::write_denials(db, &task))
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -848,10 +1074,7 @@ fn a_queued_message_is_taken_only_at_a_boundary() {
     control::admit_input(&s, "p", "owner", &request, None).unwrap();
     control::finish(&s, "p", "owner", &request, false).unwrap();
     assert_eq!(one(&s, "SELECT json_extract(payload_json,'$.delivery') FROM runtime_events WHERE type='USER_STEERING'"), "boundary");
-    assert_eq!(
-        s.write(|db| steering::deliver_tx(db, &task)).unwrap().len(),
-        1
-    );
+    assert_eq!(s.write(|db| hand_ordinary(db, &task)).unwrap().len(), 1);
 }
 
 #[test]
@@ -871,10 +1094,7 @@ fn a_message_during_planning_returns_an_unstarted_plan_to_the_coordinator() {
     assert!(s.write(|db| steering::apply_pending_tx(db, &task)).unwrap());
     assert_eq!(one(&s, "SELECT state FROM runtime_tasks"), "PLANNING");
     assert_eq!(one(&s, "SELECT status FROM runtime_nodes"), "cancelled");
-    assert_eq!(
-        s.write(|db| steering::deliver_tx(db, &task)).unwrap().len(),
-        1
-    );
+    assert_eq!(s.write(|db| hand_ordinary(db, &task)).unwrap().len(), 1);
 }
 
 #[test]
@@ -901,7 +1121,7 @@ fn a_message_to_a_task_waiting_for_the_owner_keeps_its_restart_delivery() {
         .unwrap()
         .is_empty());
     // Applied at once, and handed to the relaunched coordinator like any message.
-    let handed = s.write(|db| steering::deliver_tx(db, &task)).unwrap();
+    let handed = s.write(|db| hand_ordinary(db, &task)).unwrap();
     assert_eq!(handed.len(), 1);
     assert!(steering::guidance_prompt(&handed).starts_with("Owner input"));
 }
@@ -970,8 +1190,16 @@ fn a_deny_write_rule_is_recorded_and_enforced() {
         .code(),
         "write_denied"
     );
-    s.write(|db| plan::accept_tx(db, &task, "coordinator", "allowed", &support::with_goal(&plan(json!(["src"])))))
-        .unwrap();
+    s.write(|db| {
+        plan::accept_tx(
+            db,
+            &task,
+            "coordinator",
+            "allowed",
+            &support::with_goal(&plan(json!(["src"]))),
+        )
+    })
+    .unwrap();
     // A worker's request for more scope on a denied path is refused too.
     s.write(|db| {
         db.execute(
@@ -1039,5 +1267,67 @@ fn a_denial_outside_the_project_refuses_the_whole_message() {
             "SELECT count(*) FROM runtime_requests WHERE request_key LIKE 'outside-%'"
         ),
         "0"
+    );
+}
+
+#[test]
+fn legacy_active_plan_accepts_only_unchanged_verification_contract_in_targeted_amendment() {
+    let (_p, s) = setup();
+    let (task, _) = started(&s, 1);
+    let mut work = node("prepare", "general", &[]);
+    work["delivers"] = json!(["prepare"]);
+    begin_plan(
+        &s,
+        &task,
+        &json!({
+            "tasks":[work], "verification":[["cargo","test"]],
+            "verification_requires_outcomes":["prepare"],
+            "outcomes":[{"id":"prepare","statement":"Prepare"},
+                {"id":"publish","statement":"Publish", "deferred":"After checks", "after_verification":true}]
+        }),
+    );
+    // Simulate an already accepted plan from before the declaration existed.
+    s.write(|db| {
+        db.execute("UPDATE runtime_tasks SET plan_json=json_remove(plan_json,'$.verification_requires_outcomes') WHERE task_id=?", [&task])?;
+        Ok(())
+    }).unwrap();
+    let original = active_plan_args(&s);
+    let mut full = original.clone();
+    full["plan"]["tasks"][0]["objective"] = json!("Refine preparation");
+    assert_amend_refused(&s, &task, &full, "verification_outcomes_required");
+    let mut changed_check = full.clone();
+    changed_check["plan"]["verification"] = json!([["cargo", "check"]]);
+    changed_check["plan"]["verification_requires_outcomes"] = json!([]);
+    assert_amend_refused(&s, &task, &changed_check, "active_plan_verification_locked");
+    full["plan"]["verification_requires_outcomes"] = json!(["prepare"]);
+    let receipt = s
+        .write(|db| plan::amend_active_tx(db, &task, &full))
+        .unwrap();
+    assert_eq!(receipt["changed"], true);
+    let stored = active_plan_args(&s);
+    assert_eq!(
+        stored["plan"]["verification_requires_outcomes"],
+        json!(["prepare"])
+    );
+    let mut erased = stored.clone();
+    erased["plan"]["verification_requires_outcomes"] = json!([]);
+    assert_amend_refused(
+        &s,
+        &task,
+        &erased,
+        "active_plan_verification_outcomes_locked",
+    );
+    let original = stored;
+    let mut updated_node = original["plan"]["tasks"][0].clone();
+    updated_node["objective"] = json!("Refine preparation again");
+    let amendment = json!({"expected_plan": original["expected_plan"], "source_request":"owner-steer",
+        "changes":{"upsert_tasks":[updated_node]}});
+    let receipt = s
+        .write(|db| plan::amend_active_tx(db, &task, &amendment))
+        .unwrap();
+    assert_eq!(receipt["changed"], true);
+    assert_eq!(
+        active_plan_args(&s)["plan"]["verification_requires_outcomes"],
+        json!(["prepare"])
     );
 }

@@ -74,7 +74,7 @@ type Failure = { message: string; retry?: () => void };
  * that always lists the same items in the same order. Every action is an existing service operation behind its own
  * confirmation; nothing here forces, resets or discards.
  */
-export function GitButton(props: Scope & { whyId?: string }) {
+export function GitButton(props: Scope & { whyId?: string; hasChangesCount?: boolean }) {
   const ws = useWs();
   const s = useScope(props);
   // A Git status line, not a Git screen: read as this opens, with the task's own events, on return to the window and after
@@ -161,13 +161,14 @@ export function GitButton(props: Scope & { whyId?: string }) {
     if (p.id && !p.why) return act(p.id);
     if (menu) { place(menu, e.currentTarget as HTMLElement, "right"); menu.showPopover?.(); }
   };
-  const sync = () => { const n = counts(); if (!n) return ""; return [n.ahead ? `${n.ahead} ahead` : "", n.behind ? `${n.behind} behind` : "", n.files ? `${n.files} uncommitted file${n.files === 1 ? "" : "s"}` : ""].filter(Boolean).join(", "); };
+  const dirty = () => { const files = counts()?.files; return files ? `${files} uncommitted file${files === 1 ? "" : "s"}` : ""; };
+  const sync = () => { const n = counts(); if (!n) return ""; return [n.ahead ? `${n.ahead} ahead` : "", n.behind ? `${n.behind} behind` : "", props.hasChangesCount ? "" : dirty()].filter(Boolean).join(", "); };
   const at = (id: GitItemId) => items().findIndex(i => i.id === id);
   const sep = (id: GitItemId) => { const i = at(id); return i > 0 && (id === "fetch" || id === "archive" || id === "resolve" || ((id === "update" || id === "merge" || id === "view_pr") && !["update", "merge", "pr"].includes(items()[i - 1].id))); };
   return <>
     <Show when={sync()}><span class="hg-sync tnum" role="note" aria-label={sync()}>
       <Show when={counts()?.ahead}><span>↑{counts()!.ahead}</span></Show><Show when={counts()?.behind}><span>↓{counts()!.behind}</span></Show>
-      <Show when={counts()?.files}><span class="hg-dirty"><i class="hg-dot" aria-hidden="true" />{counts()!.files}</span></Show>
+      <Show when={!props.hasChangesCount && counts()?.files}><span class="hg-dirty"><i class="hg-dot" aria-hidden="true" />{counts()!.files}</span></Show>
     </span></Show>
     <span class="split hs" role="group" aria-label="Git" ref={split}>
       <button class={`btn ${primary().strong ? "btn-primary" : "btn-line"} hs-a hg-a`} aria-label={primary().label} aria-busy={running() ? "true" : undefined}
@@ -177,6 +178,7 @@ export function GitButton(props: Scope & { whyId?: string }) {
       <button class={`btn ${primary().strong ? "btn-primary" : "btn-line"} hs-m`} popovertarget="m-git" aria-label="Git actions"><I n="branch" s={14} class="hs-n" /><I n="chevron-down" s={12} /></button>
     </span>
     <Pop id="m-git" class="pop-right" align="right" label="Git actions" style={{ "min-width": "260px" }} ref={el => { menu = el; el.addEventListener("toggle", reread); }}>
+      <Show when={props.hasChangesCount && dirty()}>{label => <div class="mi-h">{label()}</div>}</Show>
       {/* Kept by id: the list is rebuilt on every Git read, and its rows must not be redrawn under the pointer. */}
       <Keyed each={items()} by={i => i.id}>{i => <>
         <Show when={sep(i().id)}><div class="mi-sep"></div></Show>
@@ -192,11 +194,11 @@ export function GitButton(props: Scope & { whyId?: string }) {
 }
 
 /** The title band's two split buttons, desktop only: open the checkout somewhere, and its Git actions. A folder without Git has only the first. */
-export function BandActions(props: Scope & { whyId?: string }) {
+export function BandActions(props: Scope & { whyId?: string; hasChangesCount?: boolean }) {
   const ws = useWs();
   return <Show when={ws.shell.kind !== "phone"}>
-    <OpenInButton view={props.view} summary={props.summary} />
-    <Show when={(props.view?.project ?? props.summary.project).hasGit !== false}><GitButton view={props.view} summary={props.summary} whyId={props.whyId} /></Show>
+    <Show when={!props.view}><OpenInButton view={props.view} summary={props.summary} /></Show>
+    <Show when={(props.view?.project ?? props.summary.project).hasGit !== false}><GitButton view={props.view} summary={props.summary} whyId={props.whyId} hasChangesCount={props.hasChangesCount} /></Show>
   </Show>;
 }
 

@@ -72,7 +72,7 @@ it("keeps a worker's question visible and answerable in the Conversation, named 
   const p = await mount([{ ...worker("w", "devops-engineer"), status: "waiting_you" } as Worker], [asked], "needs_you");
   const timeline = document.querySelector(".task-panel .timeline")!;
   expect(timeline.textContent).toContain("Push to origin now?");
-  expect(timeline.querySelector(".ws-dc-from")?.textContent).toBe("Asked by Devops engineer");
+  expect(timeline.querySelector(".ws-dc-from")?.textContent).toBe("Question from Devops engineer");
   expect(timeline.textContent).not.toContain("All staged correctly");
   [...timeline.querySelectorAll<HTMLElement>(".dc-panel .opt")].find(o => o.textContent?.includes("Push"))!.click(); await settle();
   timeline.querySelector<HTMLElement>('.dc [aria-label="Send answer"]')!.click(); await settle();

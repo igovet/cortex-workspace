@@ -1,3 +1,4 @@
+import { BranchName, taskBranch } from "./task-branch";
 import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
 import { taskActionsFor, taskRoute } from "./task-actions-model";
 import { useWs } from "./ctx";
@@ -5,7 +6,7 @@ import { I, Keyed, Modal } from "./kit";
 import { rowIcon, sprintRoute, sprintTitle } from "./selectors";
 
 
-type Entry = { taskAction?: string; id: string; group: string; label: string; sub?: string; icon: string; keys?: string; disabled?: string; run: () => void };
+type Entry = { taskAction?: string; id: string; group: string; label: string; sub?: string; branch?: string; icon: string; keys?: string; disabled?: string; run: () => void };
 const RESULT_LIMIT = 8;
 
 /** One field for tasks, projects and sprints; ">" lists actions. It launches the same actions the buttons run, never a text command. */
@@ -38,6 +39,15 @@ export function Palette(props: { open: boolean; onClose: () => void }) {
       { id: "a:full", group: "Plan", label: g.fullOn ? "Exit full view" : "Full view", icon: "expand", keys: "E", disabled: g.full ? undefined : open, run: () => g.full?.() },
     ];
   };
+  const panelAction = (): Entry => {
+    if (ws.router.route().name === "task") {
+      const open = ws.panels.rightPanelVisible();
+      return { id: "a:work", group: "Actions", label: open ? "Hide work panel" : "Show work panel", icon: "panel-right", keys: "Ctrl+Alt+B",
+        run: () => ws.panels.setRightPanel(!open) };
+    }
+    return { id: "a:ins", group: "Actions", label: ws.panels.inspectorVisible() ? "Hide inspector" : "Show inspector", icon: "panel-right", keys: "Ctrl+Alt+B",
+      disabled: ws.inspectable() ? undefined : "This screen has no inspector", run: () => ws.panels.toggleInspector() };
+  };
   const actions = createMemo((): Entry[] => [
     ...taskActions(),
     ...graphActions(),
@@ -47,7 +57,7 @@ export function Palette(props: { open: boolean; onClose: () => void }) {
     { id: "a:inbox", group: "Actions", label: "Go to Inbox", icon: "inbox", keys: "Ctrl+I", run: () => ws.go({ name: "inbox", machine: m() }) },
     { id: "a:archive", group: "Actions", label: "Go to Archive", icon: "archive", run: () => ws.go({ name: "archive", machine: m() }) },
     { id: "a:side", group: "Actions", label: ws.panels.sidebarShown() ? "Hide sidebar" : "Show sidebar", icon: "panel-left", keys: "Ctrl+B", run: () => ws.panels.toggleSidebar() },
-    { id: "a:ins", group: "Actions", label: ws.panels.inspectorVisible() ? "Hide inspector" : "Show inspector", icon: "panel-right", keys: "Ctrl+Alt+B", disabled: ws.inspectable() ? undefined : "This screen has no inspector", run: () => ws.panels.toggleInspector() },
+    panelAction(),
     { id: "a:term", group: "Actions", label: ws.panels.terminalOpen() ? "Hide terminal" : "Show terminal", icon: "panel-bottom", keys: "Ctrl+J", disabled: ws.terminalAvailable() ? undefined : "Open a project or task to use a terminal", run: () => ws.toggleTerminal() },
     { id: "a:settings", group: "Actions", label: "Open settings", icon: "settings", keys: "Ctrl+,", run: () => ws.shell.kind === "phone" ? ws.shell.openSettings() : ws.go({ name: "settings", section: "appearance", machine: null }) },
     { id: "a:orch", group: "Actions", label: "Orchestration settings", icon: "sliders", run: () => ws.go({ name: "settings", section: "orchestration", machine: m() }) },
@@ -64,7 +74,7 @@ export function Palette(props: { open: boolean; onClose: () => void }) {
     }
     if (!raw) return { entries: actions(), hidden: 0 };
     const q = raw.toLowerCase();
-    const tasks = index.views.filter(v => v.task.title.toLowerCase().includes(q));
+    const tasks = index.views.filter(v => v.task.title.toLowerCase().includes(q) || taskBranch(v)?.toLowerCase().includes(q));
     const projects = [...index.summaries.values()].filter(s => s.project.name.toLowerCase().includes(q));
     const sprints = index.state.sprints.filter(s => !s.archivedAt && sprintTitle(s).toLowerCase().includes(q));
     return {
@@ -75,7 +85,7 @@ export function Palette(props: { open: boolean; onClose: () => void }) {
           const owner = index.summaries.get(s.projectId)!;
           return { id: `s:${s.id}`, group: "Sprints", label: sprintTitle(s), sub: owner.project.name, icon: "layers", run: () => ws.go(sprintRoute(owner.machine.id, s)) };
         }),
-        ...tasks.slice(0, RESULT_LIMIT).map((v): Entry => ({ id: `t:${v.id}`, group: "Tasks", label: v.task.title, sub: `${v.project.name}, ${v.fact.text}`, icon: rowIcon(v), run: () => ws.go(taskRoute(v)) })),
+        ...tasks.slice(0, RESULT_LIMIT).map((v): Entry => ({ id: `t:${v.id}`, group: "Tasks", label: v.task.title, sub: `${v.project.name}, ${v.fact.text}`, branch: taskBranch(v), icon: rowIcon(v), run: () => ws.go(taskRoute(v)) })),
       ],
     };
   });
@@ -109,7 +119,7 @@ export function Palette(props: { open: boolean; onClose: () => void }) {
           <Show when={i() === 0 || found().entries[i() - 1]?.group !== entry().group}><div class="mi-h" role="presentation">{entry().group}</div></Show>
           <div id={optionId(i())} class="mi ws-pal-o" role="option" data-task-action={entry().taskAction} aria-selected={active() === i()} aria-disabled={entry().disabled ? "true" : undefined} data-why={entry().disabled}
             onMouseMove={() => setActive(i())} onClick={() => pick(entry())}>
-            <I n={entry().icon} /><span class="grow trunc">{entry().label}<Show when={entry().sub}><span class="sub trunc">{entry().sub}</span></Show><Show when={entry().disabled}>{why => <span class="sub ws-pal-why">{why()}</span>}</Show></span>
+            <I n={entry().icon} /><span class="grow trunc">{entry().label}<Show when={entry().sub}><span class="sub trunc">{entry().sub}</span></Show><BranchName name={entry().branch} /><Show when={entry().disabled}>{why => <span class="sub ws-pal-why">{why()}</span>}</Show></span>
             <Show when={entry().keys && ws.keys(entry().keys!)}>{k => <span class="kbd">{k()}</span>}</Show>
           </div>
         </>}</Keyed>
@@ -134,8 +144,16 @@ const KEYS: [string, string][] = [
   ["M", "Minimap"], ["T", "Direct links or the whole chain"], ["E", "Full view"], ["Esc, in the graph", "One step back: search, Details, selection, Full view"],
 ];
 export function Help(props: { open: boolean; onClose: () => void }) {
-  return <Modal open={props.open} onClose={props.onClose} label="Help and shortcuts">
-    <div class="dlg-h"><h2>Help and shortcuts</h2><button data-tooltip="Close · Esc" class="ib" data-autofocus aria-label="Close" onClick={() => props.onClose()}><I n="x" /></button></div>
-    <div class="dlg-b"><dl class="kv ws-keys"><For each={KEYS}>{([keys, what]) => <><dt>{keys}</dt><dd>{what}</dd></>}</For></dl></div>
+  const phone = useWs().shell.kind === "phone";
+  const title = phone ? "Help" : "Help and shortcuts";
+  return <Modal open={props.open} onClose={props.onClose} label={title}>
+    <div class="dlg-h"><h2>{title}</h2><button data-tooltip={phone ? undefined : "Close · Esc"} class="ib" data-autofocus aria-label="Close" onClick={() => props.onClose()}><I n="x" /></button></div>
+    <div class="dlg-b"><Show when={phone} fallback={<dl class="kv ws-keys"><For each={KEYS}>{([keys, what]) => <><dt>{keys}</dt><dd>{what}</dd></>}</For></dl>}>
+      <dl class="kv ws-keys">
+        <dt>Find a task</dt><dd>Open Menu and choose a project, or use Search.</dd>
+        <dt>Answer a question</dt><dd>Choose an option or write an answer in the question, then tap Send answer.</dd>
+        <dt>Inspect work</dt><dd>Open the work panel from the task header to see workers, changes and code.</dd>
+      </dl>
+    </Show></div>
   </Modal>;
 }

@@ -1,8 +1,8 @@
 //! No-paid install/upgrade/remove qualification; only disposable Docker state is changed.
 //! `check-install` runs on the host; its container and user-session halves are the same binary.
 
-use super::seed_large::rpc;
 use super::channel::Channel;
+use super::seed_large::rpc;
 use super::util::*;
 use super::Cli;
 use crate::json::{Res, Value};

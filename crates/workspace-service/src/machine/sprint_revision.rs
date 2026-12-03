@@ -55,7 +55,9 @@ pub(crate) fn sprint_revisions(db: &Connection, sprint: &str) -> CoreResult<Vec<
             "SELECT DISTINCT task_id FROM runtime_events WHERE type=?
              AND json_extract(payload_json,'$.sprint_id')=?",
         )?
-        .query_map((sprint_impact::SUBMITTED, sprint), |r| r.get::<_, String>(0))?
+        .query_map((sprint_impact::SUBMITTED, sprint), |r| {
+            r.get::<_, String>(0)
+        })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut out = Vec::new();
     for task in tasks {
@@ -123,7 +125,10 @@ fn membership(store: &Store, state: &Path, runtime: &str) -> CoreResult<Option<M
         return Ok(None);
     };
     let product = product(state, &project).map_err(core)?;
-    let Some(sprint) = product["tasks"][&draft]["sprintId"].as_str().map(str::to_owned) else {
+    let Some(sprint) = product["tasks"][&draft]["sprintId"]
+        .as_str()
+        .map(str::to_owned)
+    else {
         return Ok(None);
     };
     let index = sprint_live::sprint_index(&product, &project, &sprint).map_err(core)?;
@@ -131,13 +136,24 @@ fn membership(store: &Store, state: &Path, runtime: &str) -> CoreResult<Option<M
     if !roster.is_some_and(|r| r.iter().any(|id| id == draft.as_str())) {
         return Ok(None);
     }
-    Ok(Some(Membership { draft, project, product, index, sprint }))
+    Ok(Some(Membership {
+        draft,
+        project,
+        product,
+        index,
+        sprint,
+    }))
 }
 
 /// At each coordinator turn of a sprint member: record the sprint's unstarted
 /// drafts for the impact trigger, settle approved revisions, and return the turn's
 /// pointer to an open impact check (empty when none).
-pub(crate) fn coordinator_turn(store: &Store, state: &Path, runtime: &str, routes: Routes<'_>) -> CoreResult<String> {
+pub(crate) fn coordinator_turn(
+    store: &Store,
+    state: &Path,
+    runtime: &str,
+    routes: Routes<'_>,
+) -> CoreResult<String> {
     let mut note = settle(store, state, runtime, routes)?;
     if let Some(m) = membership(store, state, runtime)? {
         let roster: Vec<String> = m.product["sprints"][m.index]["taskIds"]
@@ -175,7 +191,12 @@ pub(crate) fn coordinator_turn(store: &Store, state: &Path, runtime: &str, route
 /// Apply this task's approved revisions (Automatic) or hand them to the owner
 /// (Hybrid, Manual). A refused apply is recorded and leaves the check open. Returns
 /// a note for the coordinator's next turn.
-pub(crate) fn settle(store: &Store, state: &Path, runtime: &str, routes: Routes<'_>) -> CoreResult<String> {
+pub(crate) fn settle(
+    store: &Store,
+    state: &Path,
+    runtime: &str,
+    routes: Routes<'_>,
+) -> CoreResult<String> {
     let approved = store.read(|db| sprint_impact::approved(db, runtime))?;
     if approved.is_empty() {
         return Ok(String::new());
@@ -186,25 +207,51 @@ pub(crate) fn settle(store: &Store, state: &Path, runtime: &str, routes: Routes<
         let id = r["revisionId"].as_str().unwrap_or_default().to_owned();
         let newer = store.read(|db| sprint_impact::pending(db, runtime))? != r["trigger"].as_i64();
         if newer {
-            store.write(|db| sprint_impact::settle_tx(db, runtime, &id,
-                Settlement::Refused { code: "sprint_impact_trigger_stale" }))?;
+            store.write(|db| {
+                sprint_impact::settle_tx(
+                    db,
+                    runtime,
+                    &id,
+                    Settlement::Refused {
+                        code: "sprint_impact_trigger_stale",
+                    },
+                )
+            })?;
             continue;
         }
         let outcome = (|| -> Result<Option<Value>> {
             let (_, project) = store
                 .read(|db| binding(db, runtime))
                 .map_err(context::core)?
-                .ok_or_else(|| refuse("sprint_membership_required", "The task is not in a sprint."))?;
+                .ok_or_else(|| {
+                    refuse("sprint_membership_required", "The task is not in a sprint.")
+                })?;
             let path = product_path(state, &project)?;
             let mut product = settings::read_json(&path, json!({"tasks":{}, "sprints":[]}))?;
             super::sprint_materialize::resolve_publication(&project, &mut product)?;
             let sprint = r["sprintId"].as_str().unwrap_or_default();
             let index = sprint_live::sprint_index(&product, &project, sprint)?;
             let snapshot = sprint_live::load(store, &product, &project, index, true)?;
-            if snapshot.sprint["runMode"] != "automatic" || r["startedAffected"].as_array().is_some_and(|a| !a.is_empty()) {
+            if snapshot.sprint["runMode"] != "automatic"
+                || r["startedAffected"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+            {
                 return Ok(None);
             }
-            apply(store, state, &project, &mut product, index, &snapshot, runtime, &r, "runtime", routes).map(Some)
+            apply(
+                store,
+                state,
+                &project,
+                &mut product,
+                index,
+                &snapshot,
+                runtime,
+                &r,
+                "runtime",
+                routes,
+            )
+            .map(Some)
         })();
         match outcome {
             Ok(Some(applied)) => notes.push(format!(
@@ -214,7 +261,10 @@ pub(crate) fn settle(store: &Store, state: &Path, runtime: &str, routes: Routes<
             )),
             Ok(None) => {
                 store.write(|db| {
-                    let reason = if r["startedAffected"].as_array().is_some_and(|a| !a.is_empty()) {
+                    let reason = if r["startedAffected"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty())
+                    {
                         "started_downstream"
                     } else {
                         "owner_decision"
@@ -227,7 +277,12 @@ pub(crate) fn settle(store: &Store, state: &Path, runtime: &str, routes: Routes<
             }
             Err(error) => {
                 store.write(|db| {
-                    sprint_impact::settle_tx(db, runtime, &id, Settlement::Refused { code: error.code })
+                    sprint_impact::settle_tx(
+                        db,
+                        runtime,
+                        &id,
+                        Settlement::Refused { code: error.code },
+                    )
                 })?;
             }
         }
@@ -241,17 +296,36 @@ pub(crate) type Routes<'a> = &'a dyn Fn(&str) -> Option<Value>;
 
 /// One change of a revision, resolved against the live graph.
 enum Change<'a> {
-    Update { member: &'a str, version: &'a str, title: Option<&'a str>, description: Option<&'a str>, depends: Option<Vec<&'a str>> },
-    Add { id: String, key: &'a str, title: &'a str, description: &'a str, complexity: &'a str, corrects: Option<&'a str> },
-    Cancel { member: &'a str },
+    Update {
+        member: &'a str,
+        version: &'a str,
+        title: Option<&'a str>,
+        description: Option<&'a str>,
+        depends: Option<Vec<&'a str>>,
+    },
+    Add {
+        id: String,
+        key: &'a str,
+        title: &'a str,
+        description: &'a str,
+        complexity: &'a str,
+        corrects: Option<&'a str>,
+    },
+    Cancel {
+        member: &'a str,
+    },
 }
 
 pub(super) fn version_text(v: &Value) -> Option<String> {
-    v.as_str().map(str::to_owned).or_else(|| v.as_i64().map(|n| n.to_string()))
+    v.as_str()
+        .map(str::to_owned)
+        .or_else(|| v.as_i64().map(|n| n.to_string()))
 }
 
 fn new_task_id(project: &str, sprint: &str, revision: &str, key: &str) -> String {
-    let hex = sha(format!("cortex-sprint-revision-task\0{project}\0{sprint}\0{revision}\0{key}"));
+    let hex = sha(format!(
+        "cortex-sprint-revision-task\0{project}\0{sprint}\0{revision}\0{key}"
+    ));
     format!("wt_{}", &hex[..32])
 }
 
@@ -279,14 +353,20 @@ fn check<'a>(
     revision: &str,
     changes: &'a [Value],
 ) -> Result<Candidate<'a>> {
-    let members: HashMap<&str, &sprint_live::Member> =
-        snapshot.members.iter().map(|m| (m.id.as_str(), m)).collect();
+    let members: HashMap<&str, &sprint_live::Member> = snapshot
+        .members
+        .iter()
+        .map(|m| (m.id.as_str(), m))
+        .collect();
     let mut keys: HashMap<&str, String> = HashMap::new();
     for c in changes {
         if c["op"] == "add" {
             let key = c["key"].as_str().unwrap_or_default();
             if key.is_empty() || members.contains_key(key) || keys.contains_key(key) {
-                return Err(invalid("duplicate_change", format!("the new task key {key} is repeated or names an existing task")));
+                return Err(invalid(
+                    "duplicate_change",
+                    format!("the new task key {key} is repeated or names an existing task"),
+                ));
             }
             keys.insert(key, new_task_id(project, sprint, revision, key));
         }
@@ -298,7 +378,10 @@ fn check<'a>(
         if let Some(id) = keys.get(r) {
             return Ok(id.clone());
         }
-        Err(sprint_live::dag_error(sprint_dag::Error::Missing(dependent, r), all))
+        Err(sprint_live::dag_error(
+            sprint_dag::Error::Missing(dependent, r),
+            all,
+        ))
     };
     for c in changes {
         let need: &[&str] = match c["op"].as_str() {
@@ -308,7 +391,10 @@ fn check<'a>(
             _ => &[],
         };
         if let Some(field) = need.iter().find(|f| c[**f].is_null()) {
-            return Err(invalid("invalid_change", format!("op {} needs {field}", c["op"].as_str().unwrap_or("?"))));
+            return Err(invalid(
+                "invalid_change",
+                format!("op {} needs {field}", c["op"].as_str().unwrap_or("?")),
+            ));
         }
     }
     let mut corrections = HashMap::new();
@@ -316,7 +402,10 @@ fn check<'a>(
         if let Some(original) = c["corrects"].as_str() {
             let key = c["key"].as_str().unwrap_or_default();
             if corrections.insert(original, &keys[key]).is_some() {
-                return Err(invalid("duplicate_change", format!("{original} has more than one correction")));
+                return Err(invalid(
+                    "duplicate_change",
+                    format!("{original} has more than one correction"),
+                ));
             }
         }
     }
@@ -326,27 +415,38 @@ fn check<'a>(
     let mut links: HashMap<String, Vec<String>> = HashMap::new();
     for c in changes {
         let deps = |c: &'a Value| -> Option<Vec<&'a str>> {
-            c["dependsOn"].as_array().map(|d| d.iter().filter_map(Value::as_str).collect())
+            c["dependsOn"]
+                .as_array()
+                .map(|d| d.iter().filter_map(Value::as_str).collect())
         };
         match c["op"].as_str() {
             Some("update") | Some("propose_cancel") => {
                 let id = c["member_id"].as_str().unwrap_or_default();
-                let member = members
-                    .get(id)
-                    .ok_or_else(|| invalid("task_outside_sprint", format!("{id} is not a task of this sprint")))?;
+                let member = members.get(id).ok_or_else(|| {
+                    invalid(
+                        "task_outside_sprint",
+                        format!("{id} is not a task of this sprint"),
+                    )
+                })?;
                 if !member.draft {
                     return Err(invalid("sprint_member_read_only", format!(
                         "{id} has started, finished or is archived; only drafts that have not started can change")));
                 }
                 if !touched.insert(id) {
-                    return Err(invalid("duplicate_change", format!("{id} is changed more than once")));
+                    return Err(invalid(
+                        "duplicate_change",
+                        format!("{id} is changed more than once"),
+                    ));
                 }
                 if c["op"] == "propose_cancel" {
                     out.push(Change::Cancel { member: id });
                     continue;
                 }
                 let version = c["expected_version"].as_str().unwrap_or_default();
-                let current = snapshot.tasks.get(id).and_then(|t| version_text(&t["version"]));
+                let current = snapshot
+                    .tasks
+                    .get(id)
+                    .and_then(|t| version_text(&t["version"]));
                 if current.as_deref() != Some(version) {
                     return Err(invalid("stale_version", format!(
                         "{id} is at version {} now; read it again with sprint_graph include \"pending_descriptions\"",
@@ -355,24 +455,37 @@ fn check<'a>(
                 let (title, description, depends) =
                     (c["title"].as_str(), c["description"].as_str(), deps(c));
                 if title.is_none() && description.is_none() && depends.is_none() {
-                    return Err(invalid("invalid_change", format!("the update of {id} changes nothing")));
+                    return Err(invalid(
+                        "invalid_change",
+                        format!("the update of {id} changes nothing"),
+                    ));
                 }
                 if let Some(depends) = &depends {
                     let mut replacement = Vec::new();
                     for d in depends {
                         if *d == id {
-                            return Err(sprint_live::dag_error(sprint_dag::Error::SelfEdge(id), all));
+                            return Err(sprint_live::dag_error(
+                                sprint_dag::Error::SelfEdge(id),
+                                all,
+                            ));
                         }
                         replacement.push(resolve(id, d)?);
                     }
-                    if all[id]["corrects"].as_str().is_some_and(|original| !replacement.iter().any(|id| id == original)) {
-                        return Err(invalid("correction_dependency_required", format!(
-                            "{id} must retain the prerequisite it corrects")));
+                    if all[id]["corrects"]
+                        .as_str()
+                        .is_some_and(|original| !replacement.iter().any(|id| id == original))
+                    {
+                        return Err(invalid(
+                            "correction_dependency_required",
+                            format!("{id} must retain the prerequisite it corrects"),
+                        ));
                     }
                     if let Some(inputs) = all[id]["consumes"].as_array() {
                         let mut inputs = inputs.clone();
                         for input in &mut inputs {
-                            let from = input["from"].as_str().ok_or_else(sprint_live::invalid_members)?;
+                            let from = input["from"]
+                                .as_str()
+                                .ok_or_else(sprint_live::invalid_members)?;
                             let from = corrections.get(from).map_or(from, |id| id.as_str());
                             if !replacement.iter().any(|id| id == from) {
                                 return Err(invalid("artifact_dependency_required", format!(
@@ -386,7 +499,13 @@ fn check<'a>(
                     }
                     links.insert(id.to_owned(), replacement);
                 }
-                out.push(Change::Update { member: id, version, title, description, depends });
+                out.push(Change::Update {
+                    member: id,
+                    version,
+                    title,
+                    description,
+                    depends,
+                });
             }
             Some("add") => {
                 let key = c["key"].as_str().unwrap_or_default();
@@ -394,34 +513,52 @@ fn check<'a>(
                 let mut replacement = Vec::new();
                 for d in &depends {
                     if *d == key {
-                        return Err(sprint_live::dag_error(sprint_dag::Error::SelfEdge(key), all));
+                        return Err(sprint_live::dag_error(
+                            sprint_dag::Error::SelfEdge(key),
+                            all,
+                        ));
                     }
                     replacement.push(resolve(key, d)?);
                 }
                 links.insert(keys[key].clone(), replacement);
                 let complexity = match &c["complexity"] {
                     Value::Null => "normal",
-                    Value::String(x) if ["low", "normal", "high"].contains(&x.as_str()) => x.as_str(),
-                    _ => return Err(invalid("invalid_change", format!("the new task {key} has an unknown complexity"))),
+                    Value::String(x) if ["low", "normal", "high"].contains(&x.as_str()) => {
+                        x.as_str()
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "invalid_change",
+                            format!("the new task {key} has an unknown complexity"),
+                        ))
+                    }
                 };
                 let corrects = c["corrects"].as_str();
                 if let Some(original) = corrects {
-                    let source = members.get(original)
-                        .ok_or_else(|| invalid("task_outside_sprint", format!("{original} is not in this sprint")))?;
+                    let source = members.get(original).ok_or_else(|| {
+                        invalid(
+                            "task_outside_sprint",
+                            format!("{original} is not in this sprint"),
+                        )
+                    })?;
                     if source.draft || !sprint_live::predecessor_allowed(snapshot, source) {
                         return Err(invalid("correction_source_unavailable", format!(
                             "{original} must be a started or completed prerequisite with a confirmed execution")));
                     }
                     if !links[&keys[key]].iter().any(|id| id == original) {
-                        return Err(invalid("correction_dependency_required", format!(
-                            "Correction {key} must depend on {original}")));
+                        return Err(invalid(
+                            "correction_dependency_required",
+                            format!("Correction {key} must depend on {original}"),
+                        ));
                     }
                 }
                 if let Some(original) = corrects {
                     if let Some(inputs) = all[original]["consumes"].as_array() {
                         let mut inputs = inputs.clone();
                         for input in &mut inputs {
-                            let from = input["from"].as_str().ok_or_else(sprint_live::invalid_members)?;
+                            let from = input["from"]
+                                .as_str()
+                                .ok_or_else(sprint_live::invalid_members)?;
                             let from = corrections.get(from).map_or(from, |id| id.as_str());
                             if !links[&keys[key]].iter().any(|id| id == from) {
                                 return Err(invalid("artifact_dependency_required", format!(
@@ -457,8 +594,12 @@ fn check<'a>(
         for d in replacement {
             if let Some(m) = members.get(d.as_str()) {
                 if !before.contains(d.as_str()) && !sprint_live::predecessor_allowed(snapshot, m) {
-                    return Err(invalid("predecessor_unavailable", format!(
-                        "{d} is cancelled, unconfirmed or otherwise cannot be a prerequisite")));
+                    return Err(invalid(
+                        "predecessor_unavailable",
+                        format!(
+                            "{d} is cancelled, unconfirmed or otherwise cannot be a prerequisite"
+                        ),
+                    ));
                 }
             }
         }
@@ -484,12 +625,23 @@ fn check<'a>(
     sprint_dag::ordered(&nodes).map_err(|e| sprint_live::dag_error(e, all))?;
     let mut started_affected = HashSet::new();
     for change in &out {
-        let Change::Add { id, corrects: Some(original), .. } = change else { continue };
+        let Change::Add {
+            id,
+            corrects: Some(original),
+            ..
+        } = change
+        else {
+            continue;
+        };
         let mut frontier = vec![*original];
         let mut seen = HashSet::from([*original]);
         while let Some(predecessor) = frontier.pop() {
             for dependent in &snapshot.members {
-                if !dependent.dependencies.as_ref().is_some_and(|deps| deps.iter().any(|d| d == predecessor)) {
+                if !dependent
+                    .dependencies
+                    .as_ref()
+                    .is_some_and(|deps| deps.iter().any(|d| d == predecessor))
+                {
                     continue;
                 }
                 if seen.insert(dependent.id.as_str()) {
@@ -497,37 +649,66 @@ fn check<'a>(
                 }
                 if !dependent.draft {
                     started_affected.insert(dependent.id.clone());
-                    if predecessor == *original && sprint_live::predecessor_allowed(snapshot, dependent)
-                        && !corrections.get(dependent.id.as_str()).is_some_and(|correction| links[*correction].contains(id))
+                    if predecessor == *original
+                        && sprint_live::predecessor_allowed(snapshot, dependent)
+                        && !corrections
+                            .get(dependent.id.as_str())
+                            .is_some_and(|correction| links[*correction].contains(id))
                     {
                         return Err(invalid("correction_consumer_required", format!(
                             "Add a follow-up for already-started {} and make it depend on this correction", dependent.id)));
                     }
                 } else if predecessor == *original
-                    && !links.get(&dependent.id).is_some_and(|deps| deps.contains(id)) {
-                    return Err(invalid("correction_consumer_required", format!(
-                        "Add the correction as a prerequisite of downstream draft {}", dependent.id)));
+                    && !links
+                        .get(&dependent.id)
+                        .is_some_and(|deps| deps.contains(id))
+                {
+                    return Err(invalid(
+                        "correction_consumer_required",
+                        format!(
+                            "Add the correction as a prerequisite of downstream draft {}",
+                            dependent.id
+                        ),
+                    ));
                 }
             }
         }
     }
     let mut started_affected: Vec<_> = started_affected.into_iter().collect();
     started_affected.sort();
-    Ok(Candidate { changes: out, links, started_affected, rebound_inputs })
+    Ok(Candidate {
+        changes: out,
+        links,
+        started_affected,
+        rebound_inputs,
+    })
 }
 
 /// The runtime-derived typed effects the reviewer must see before approval.
 fn review_projection(candidate: &Candidate<'_>, records: &Value) -> Result<Value> {
-    let contracts = |record: &Value, field: &str| record[field].as_array().cloned().unwrap_or_default();
+    let contracts =
+        |record: &Value, field: &str| record[field].as_array().cloned().unwrap_or_default();
     let mut rows = Vec::new();
     for change in &candidate.changes {
         match change {
-            Change::Add { id, key, corrects: Some(original), .. } => {
+            Change::Add {
+                id,
+                key,
+                corrects: Some(original),
+                ..
+            } => {
                 let produces = contracts(&records[*original], "produces");
-                let consumes = candidate.rebound_inputs.get(id).and_then(Value::as_array).cloned().unwrap_or_default();
+                let consumes = candidate
+                    .rebound_inputs
+                    .get(id)
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
                 if !produces.is_empty() || !consumes.is_empty() {
-                    rows.push(json!({"op":"add","key":key,"member_id":id,"corrects":original,
-                        "dependsOn":candidate.links[id],"produces":produces,"consumes":consumes}));
+                    rows.push(
+                        json!({"op":"add","key":key,"member_id":id,"corrects":original,
+                        "dependsOn":candidate.links[id],"produces":produces,"consumes":consumes}),
+                    );
                 }
             }
             Change::Update { member, .. } => {
@@ -594,20 +775,30 @@ pub(crate) fn submit(
             if i.task != runtime || i.role != "coordinator" || i.stage.is_some() {
                 return Err(CoreError::Refused("tool_refused"));
             }
-            let current_epoch: i64 = db.query_row(
-                "SELECT e.owner_epoch FROM workspace_tasks w JOIN workspace_executions e
+            let current_epoch: i64 = db
+                .query_row(
+                    "SELECT e.owner_epoch FROM workspace_tasks w JOIN workspace_executions e
                  ON e.execution_id=w.execution_id AND w.task_id=e.task_id
                  JOIN workspace_projects p USING(project_id)
                  WHERE e.runtime_task_id=? AND p.project_root=? AND p.activated_by=?",
-                (runtime, store.key().checkout_root().to_str(), crate::actor()), |r| r.get(0),
-            ).optional()?.ok_or(CoreError::Refused("sprint_membership_required"))?;
+                    (
+                        runtime,
+                        store.key().checkout_root().to_str(),
+                        crate::actor(),
+                    ),
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or(CoreError::Refused("sprint_membership_required"))?;
             if current_epoch != i.epoch {
                 return Err(CoreError::Refused("stale_execution"));
             }
         }
         Ok(())
     };
-    let key = args["request_key"].as_str().ok_or(CoreError::Refused("invalid_request_key"))?;
+    let key = args["request_key"]
+        .as_str()
+        .ok_or(CoreError::Refused("invalid_request_key"))?;
     let replay: bool = store.read(|db| {
         Ok(db
             .query_row(
@@ -626,9 +817,12 @@ pub(crate) fn submit(
         return Ok(reply(value, false));
     }
     let _lock = Lock::new(state, "machine.lock").map_err(core)?;
-    let m = membership(store, state, runtime)?.ok_or(CoreError::Refused("sprint_membership_required"))?;
+    let m = membership(store, state, runtime)?
+        .ok_or(CoreError::Refused("sprint_membership_required"))?;
     let trigger = args["trigger"].as_i64();
-    if let Err(CoreError::Refused(code)) = store.write(|db| sprint_impact::check_submission(db, runtime, trigger)) {
+    if let Err(CoreError::Refused(code)) =
+        store.write(|db| sprint_impact::check_submission(db, runtime, trigger))
+    {
         return Ok(refused(refuse(code, match code {
             "sprint_impact_not_expected" => "No sprint impact check is open for this task.".to_owned(),
             "sprint_impact_trigger_stale" => "A newer owner change requires the check; use the trigger named in the newest prompt.".to_owned(),
@@ -638,10 +832,16 @@ pub(crate) fn submit(
     let changes = args["changes"].as_array().cloned().unwrap_or_default();
     if args["verdict"] == "unchanged" {
         if trigger.is_none() {
-            return Ok(refused(refuse("sprint_impact_not_expected", "Verdict unchanged requires an open sprint impact check.")));
+            return Ok(refused(refuse(
+                "sprint_impact_not_expected",
+                "Verdict unchanged requires an open sprint impact check.",
+            )));
         }
         if !changes.is_empty() {
-            return Ok(refused(refuse("sprint_revision_changes_unexpected", "Verdict unchanged takes no changes.")));
+            return Ok(refused(refuse(
+                "sprint_revision_changes_unexpected",
+                "Verdict unchanged takes no changes.",
+            )));
         }
         let value = store.write(|db| {
             authorize(db)?;
@@ -650,19 +850,32 @@ pub(crate) fn submit(
         return Ok(reply(value, false));
     }
     if changes.is_empty() {
-        return Ok(refused(refuse("sprint_revision_changes_required", "Verdict revise needs at least one change.")));
+        return Ok(refused(refuse(
+            "sprint_revision_changes_required",
+            "Verdict revise needs at least one change.",
+        )));
     }
     let outcome = (|| -> Result<Checked> {
         let snapshot = sprint_live::load(store, &m.product, &m.project, m.index, true)?;
         if !sprint_live::editable_sprint(&snapshot.sprint) {
-            return Err(refuse("sprint_read_only", "Only an open, created sprint can be revised."));
+            return Err(refuse(
+                "sprint_read_only",
+                "Only an open, created sprint can be revised.",
+            ));
         }
         if args["base_graph_revision"].as_str() != Some(snapshot.graph_revision.as_str()) {
             return Err(refuse("stale_graph_revision",
                 "The sprint changed; read it again with sprint_graph include \"pending_descriptions\"."));
         }
         let revision_id = format!("sr_{}", &sha(format!("{runtime}\0{actor}\0{key}"))[..16]);
-        let candidate = check(&snapshot, &m.product["tasks"], &m.project, &m.sprint, &revision_id, &changes)?;
+        let candidate = check(
+            &snapshot,
+            &m.product["tasks"],
+            &m.project,
+            &m.sprint,
+            &revision_id,
+            &changes,
+        )?;
         let mut affected = Vec::new();
         let mut cancel = Vec::new();
         for c in &candidate.changes {
@@ -672,7 +885,11 @@ pub(crate) fn submit(
                 Change::Add { .. } => {}
             }
         }
-        let current = descriptions(store, &m.project, &affected.iter().map(String::as_str).collect::<Vec<_>>())?;
+        let current = descriptions(
+            store,
+            &m.project,
+            &affected.iter().map(String::as_str).collect::<Vec<_>>(),
+        )?;
         let context: Vec<Value> = affected
             .iter()
             .map(|id| json!({"member_id":id,"title":m.product["tasks"][id]["title"],
@@ -725,13 +942,34 @@ fn apply(
     let sprint = product["sprints"][index].clone();
     let sprint_id = sprint["id"].as_str().unwrap_or_default().to_owned();
     if !sprint_live::editable_sprint(&snapshot.sprint) {
-        return Err(refuse("sprint_read_only", "Only an open, created sprint can be revised."));
+        return Err(refuse(
+            "sprint_read_only",
+            "Only an open, created sprint can be revised.",
+        ));
     }
-    let id = revision["revisionId"].as_str().unwrap_or_default().to_owned();
+    let id = revision["revisionId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
     let changes = revision["changes"].as_array().cloned().unwrap_or_default();
-    let candidate = check(snapshot, &product["tasks"], project, &sprint_id, &id, &changes)?;
-    if json!(candidate.started_affected) != json!(revision["startedAffected"].as_array().cloned().unwrap_or_default()) {
-        return Err(refuse("stale_graph_revision", "The downstream executions changed. Submit a new revision."));
+    let candidate = check(
+        snapshot,
+        &product["tasks"],
+        project,
+        &sprint_id,
+        &id,
+        &changes,
+    )?;
+    if json!(candidate.started_affected)
+        != json!(revision["startedAffected"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
+    {
+        return Err(refuse(
+            "stale_graph_revision",
+            "The downstream executions changed. Submit a new revision.",
+        ));
     }
     let projection = review_projection(&candidate, &product["tasks"])?;
     if revision["reviewProjection"].is_null() {
@@ -746,7 +984,10 @@ fn apply(
     let updated: Vec<&str> = candidate
         .changes
         .iter()
-        .filter_map(|c| match c { Change::Update { member, .. } => Some(*member), _ => None })
+        .filter_map(|c| match c {
+            Change::Update { member, .. } => Some(*member),
+            _ => None,
+        })
         .collect();
     let before_text = descriptions(store, project, &updated)?;
     let graph = |product: &Value, texts: &HashMap<String, String>| {
@@ -756,8 +997,17 @@ fn apply(
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .map(|t| json!([t, product["tasks"][t]["dependencies"], product["tasks"][t]["title"],
-                product["tasks"][t]["consumes"], product["tasks"][t]["produces"], product["tasks"][t]["corrects"], texts.get(t)]))
+            .map(|t| {
+                json!([
+                    t,
+                    product["tasks"][t]["dependencies"],
+                    product["tasks"][t]["title"],
+                    product["tasks"][t]["consumes"],
+                    product["tasks"][t]["produces"],
+                    product["tasks"][t]["corrects"],
+                    texts.get(t)
+                ])
+            })
             .collect();
         sha(json!([roster, links]).to_string())
     };
@@ -776,7 +1026,15 @@ fn apply(
     let mut options: HashMap<String, Value> = HashMap::new();
     let mut assigned: HashMap<String, (Value, &str)> = HashMap::new();
     for c in &candidate.changes {
-        let Change::Add { id, complexity, corrects, .. } = c else { continue };
+        let Change::Add {
+            id,
+            complexity,
+            corrects,
+            ..
+        } = c
+        else {
+            continue;
+        };
         let mut o = json!({"sprintChatLanguage":chat_language,"checkout":{"kind":sprint.get("checkout").filter(|c| !c.is_null()).map(|c| c["kind"].clone()).unwrap_or_else(|| json!("main"))}});
         if sprint["checkout"]["kind"] == "worktree" && sprint["checkout"]["shared"] == true {
             o["sprintWorktree"] = json!({"sprintId":sprint["id"],
@@ -786,7 +1044,8 @@ fn apply(
             o["settings"] = route.clone();
         } else {
             let selected = routes(complexity).filter(|r| {
-                r["routeId"].as_str().is_some_and(|m| !m.is_empty()) && r["effort"].as_str().is_some_and(|e| !e.is_empty())
+                r["routeId"].as_str().is_some_and(|m| !m.is_empty())
+                    && r["effort"].as_str().is_some_and(|e| !e.is_empty())
             });
             sprint_materialize::apply_automatic_member_settings(&mut o, &sprint, selected.as_ref());
             if let Some(selected) = selected {
@@ -794,10 +1053,19 @@ fn apply(
             }
         }
         if let Some(original) = corrects {
-            let outputs = product["tasks"][*original]["produces"].as_array().cloned().unwrap_or_default();
-            let inputs = candidate.rebound_inputs.get(id).and_then(Value::as_array).cloned().unwrap_or_default();
+            let outputs = product["tasks"][*original]["produces"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let inputs = candidate
+                .rebound_inputs
+                .get(id)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
             if !outputs.is_empty() || !inputs.is_empty() {
-                o["sprintDeliverables"] = json!({"sprintId":sprint_id,"produces":outputs,"consumes":inputs});
+                o["sprintDeliverables"] =
+                    json!({"sprintId":sprint_id,"produces":outputs,"consumes":inputs});
             }
         }
         options.insert(id.clone(), o);
@@ -805,7 +1073,13 @@ fn apply(
     let mut added = Vec::new();
     for c in &candidate.changes {
         match c {
-            Change::Update { member, title, description, depends, .. } => {
+            Change::Update {
+                member,
+                title,
+                description,
+                depends,
+                ..
+            } => {
                 let record = &mut product["tasks"][*member];
                 if let Some(title) = title.filter(|_| record["titleState"] != "user") {
                     record["title"] = json!(title.trim());
@@ -821,7 +1095,13 @@ fn apply(
                     after_text.insert((*member).to_owned(), (*d).to_owned());
                 }
             }
-            Change::Add { id, title, description, corrects, .. } => {
+            Change::Add {
+                id,
+                title,
+                description,
+                corrects,
+                ..
+            } => {
                 product["tasks"][id.as_str()] = json!({"sprintId":sprint_id,"dependencies":candidate.links[id],
                     "planning":false,"title":title.trim(),"titleState":"generated",
                     "targetBranch":sprint["targetBranch"],"targetInherited":true,
@@ -855,7 +1135,14 @@ fn apply(
         .changes
         .iter()
         .filter_map(|c| match c {
-            Change::Add { id, description, .. } => Some(core_workspace::BatchDraft { task_id: id, description, options: &options[id], attachments: None }),
+            Change::Add {
+                id, description, ..
+            } => Some(core_workspace::BatchDraft {
+                task_id: id,
+                description,
+                options: &options[id],
+                attachments: None,
+            }),
             _ => None,
         })
         .collect();
@@ -864,17 +1151,33 @@ fn apply(
     let wrote = std::cell::Cell::new(false);
     let payload = json!({"before_digest":before_digest,"after_digest":after_digest,"updated":updated,
         "added":added,"previous":previous});
-    let previous_tasks = Value::Object(updated.iter()
-        .map(|member| ((*member).to_owned(), prior["tasks"][*member].clone())).collect());
-    let draft_versions = Value::Object(updated.iter()
-        .map(|member| {
-            let version = version_text(&snapshot.tasks[*member]["version"])
-                .and_then(|version| version.parse::<i64>().ok());
-            ((*member).to_owned(), json!(version))
-        }).collect());
+    let previous_tasks = Value::Object(
+        updated
+            .iter()
+            .map(|member| ((*member).to_owned(), prior["tasks"][*member].clone()))
+            .collect(),
+    );
+    let draft_versions = Value::Object(
+        updated
+            .iter()
+            .map(|member| {
+                let version = version_text(&snapshot.tasks[*member]["version"])
+                    .and_then(|version| version.parse::<i64>().ok());
+                ((*member).to_owned(), json!(version))
+            })
+            .collect(),
+    );
     let token = format!("sprint-revision-{id}");
-    let fingerprint = sprint_materialize::stage_revision(product, &store_root, &sprint_id, &token,
-        &prior["sprints"][index]["taskIds"], &added, previous_tasks, draft_versions);
+    let fingerprint = sprint_materialize::stage_revision(
+        product,
+        &store_root,
+        &sprint_id,
+        &token,
+        &prior["sprints"][index]["taskIds"],
+        &added,
+        previous_tasks,
+        draft_versions,
+    );
     let result = store.write(|db| {
         for c in &candidate.changes {
             if let Change::Update { member, version, title, description, .. } = c {
@@ -944,14 +1247,23 @@ pub(super) fn owner_decision(
         .find(|r| r["revisionId"] == id)
         .ok_or_else(|| refuse("unknown_revision", "Unknown sprint revision."))?;
     if revision["status"] != "awaiting_owner" {
-        return Err(refuse("revision_not_pending", "This revision is not waiting for your decision."));
+        return Err(refuse(
+            "revision_not_pending",
+            "This revision is not waiting for your decision.",
+        ));
     }
     let runtime = revision["taskId"].as_str().unwrap_or_default().to_owned();
-    let store = context::open(root, OpenMode::RuntimeValidate)?
-        .ok_or_else(|| refuse("project_store_unavailable", "The bound project store is unavailable."))?;
+    let store = context::open(root, OpenMode::RuntimeValidate)?.ok_or_else(|| {
+        refuse(
+            "project_store_unavailable",
+            "The bound project store is unavailable.",
+        )
+    })?;
     if p["action"] == "reject_revision" {
         store
-            .write(|db| sprint_impact::settle_tx(db, &runtime, id, Settlement::Rejected { actor: "owner" }))
+            .write(|db| {
+                sprint_impact::settle_tx(db, &runtime, id, Settlement::Rejected { actor: "owner" })
+            })
             .map_err(context::core)?;
         return Ok(json!({"changed":true}));
     }
@@ -960,9 +1272,14 @@ pub(super) fn owner_decision(
             "Its changes are applied; only the proposed cancellations remain. Cancel those tasks yourself or dismiss the proposal."));
     }
     if string(p, "expectedGraphRevision")? != snapshot.graph_revision {
-        return Err(refuse("stale_graph_revision", "The sprint changed. Refresh its graph before trying again."));
+        return Err(refuse(
+            "stale_graph_revision",
+            "The sprint changed. Refresh its graph before trying again.",
+        ));
     }
-    let applied = apply(&store, state, project, product, index, snapshot, &runtime, revision, "owner", routes)?;
+    let applied = apply(
+        &store, state, project, product, index, snapshot, &runtime, revision, "owner", routes,
+    )?;
     Ok(json!({"changed":true,"updated":applied["updated"],"added":applied["added"]}))
 }
 
@@ -971,18 +1288,28 @@ const PAGE_BYTES: usize = 48_000;
 /// `sprint_graph` with `include: "pending_descriptions"`: the full saved
 /// descriptions and versions of the sprint's unstarted drafts, with the live
 /// `graphRevision` a revision is based on, in byte-bounded pages.
-pub(crate) fn pending_descriptions(store: &Store, state: &Path, runtime: &str, args: &Value) -> CoreResult<Value> {
+pub(crate) fn pending_descriptions(
+    store: &Store,
+    state: &Path,
+    runtime: &str,
+    args: &Value,
+) -> CoreResult<Value> {
     let limit = args["limit"].as_u64().unwrap_or(10);
     if !(1..=50).contains(&limit) {
         return Err(CoreError::Refused("invalid_limit"));
     }
     let m = {
         let _lock = Lock::new(state, "machine.lock").map_err(core)?;
-        membership(store, state, runtime)?.ok_or(CoreError::Refused("sprint_membership_required"))?
+        membership(store, state, runtime)?
+            .ok_or(CoreError::Refused("sprint_membership_required"))?
     };
-    let snapshot = sprint_live::load(store, &m.product, &m.project, m.index, false).map_err(core)?;
-    let drafts: Vec<&sprint_live::Member> =
-        snapshot.members.iter().filter(|x| x.draft && x.id != m.draft).collect();
+    let snapshot =
+        sprint_live::load(store, &m.product, &m.project, m.index, false).map_err(core)?;
+    let drafts: Vec<&sprint_live::Member> = snapshot
+        .members
+        .iter()
+        .filter(|x| x.draft && x.id != m.draft)
+        .collect();
     let binding = sha(format!("{}\0{}", snapshot.graph_revision, m.draft));
     let binding = &binding[..32];
     let offset = match args["cursor"].as_str() {
@@ -994,7 +1321,12 @@ pub(crate) fn pending_descriptions(store: &Store, state: &Path, runtime: &str, a
             .ok_or(CoreError::Refused("invalid_cursor"))?,
         None => 0,
     };
-    let ids: Vec<&str> = drafts.iter().skip(offset).take(limit as usize).map(|x| x.id.as_str()).collect();
+    let ids: Vec<&str> = drafts
+        .iter()
+        .skip(offset)
+        .take(limit as usize)
+        .map(|x| x.id.as_str())
+        .collect();
     let texts = descriptions(store, &m.project, &ids).map_err(core)?;
     let mut rows = Vec::new();
     let mut bytes = 0;
@@ -1011,9 +1343,11 @@ pub(crate) fn pending_descriptions(store: &Store, state: &Path, runtime: &str, a
         rows.push(row);
     }
     let end = offset + rows.len();
-    Ok(json!({"sprintId":m.sprint,"taskId":m.draft,"graphRevision":snapshot.graph_revision,
+    Ok(
+        json!({"sprintId":m.sprint,"taskId":m.draft,"graphRevision":snapshot.graph_revision,
         "tasks":rows,"total":drafts.len(),
-        "next_cursor":(end < drafts.len()).then(|| format!("{binding}.{end}"))}))
+        "next_cursor":(end < drafts.len()).then(|| format!("{binding}.{end}"))}),
+    )
 }
 
 #[cfg(test)]

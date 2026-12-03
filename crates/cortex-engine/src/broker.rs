@@ -23,6 +23,10 @@ use tokio::{
 
 pub trait Handler: Send + Sync + 'static {
     fn handle<'a>(&'a self, request: Value) -> FutureResult<'a, Option<Value>>;
+    /// Expected names for the currently authenticated channel; absence is not evidence.
+    fn expected_tools(&self) -> FutureResult<'_, Vec<String>> {
+        Box::pin(async { Err(Error::Forbidden) })
+    }
     /// Only an explicitly identified, independent read can share a lane.
     fn independent(&self, _request: &Value) -> bool {
         false
@@ -34,6 +38,9 @@ pub trait Handler: Send + Sync + 'static {
 impl Handler for crate::gateway::Gateway {
     fn handle<'a>(&'a self, request: Value) -> FutureResult<'a, Option<Value>> {
         Box::pin(async move { Ok(self.handle(request).await) })
+    }
+    fn expected_tools(&self) -> FutureResult<'_, Vec<String>> {
+        Box::pin(self.expected_tools())
     }
     fn independent(&self, request: &Value) -> bool {
         self.independent_read(request)
@@ -69,7 +76,7 @@ pub(crate) async fn serve_requests<R, W>(
     handler: Arc<dyn Handler>,
     lane: Arc<Semaphore>,
     check: impl Fn() -> Result<()>,
-    observe_list: impl Fn(&Value),
+    observe_list: impl Fn(&Value, Option<Vec<String>>),
 ) -> Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -82,7 +89,8 @@ where
         ids: &mut BTreeSet<String>,
         completed: Option<std::result::Result<ReadResult, tokio::task::JoinError>>,
     ) -> Result<()> {
-        let (key, request, result, _slot) = completed.ok_or(Error::Closed)?.map_err(|_| Error::Closed)?;
+        let (key, request, result, _slot) =
+            completed.ok_or(Error::Closed)?.map_err(|_| Error::Closed)?;
         if let Some(mut reply) = result? {
             if reply.get("id") != request.get("id") {
                 return Err(Error::Protocol);
@@ -106,7 +114,14 @@ where
     let mut ids = BTreeSet::new();
     let terminal = loop {
         if pending.len() == READ_SLOTS {
-            publish(&mut write, handler.as_ref(), &check, &mut ids, pending.join_next().await).await?;
+            publish(
+                &mut write,
+                handler.as_ref(),
+                &check,
+                &mut ids,
+                pending.join_next().await,
+            )
+            .await?;
         }
         // read_frame consumes partial input. Keep its future alive while
         // publishing a result, so a split NDJSON frame cannot lose bytes.
@@ -134,9 +149,13 @@ where
         let args = &request["params"];
         let independent = request["jsonrpc"] == "2.0"
             && request["method"] == "tools/call"
-            && request.get("id").is_some_and(|id| id.as_i64().is_some()
-                || id.as_str().is_some_and(|s| s.len() <= 256))
-            && args.as_object().is_some_and(|p| p.keys().all(|key| matches!(key.as_str(), "name" | "arguments" | "_meta")))
+            && request.get("id").is_some_and(|id| {
+                id.as_i64().is_some() || id.as_str().is_some_and(|s| s.len() <= 256)
+            })
+            && args.as_object().is_some_and(|p| {
+                p.keys()
+                    .all(|key| matches!(key.as_str(), "name" | "arguments" | "_meta"))
+            })
             && args["name"].is_string()
             && args.get("arguments").is_none_or(Value::is_object)
             && handler.independent(&request);
@@ -159,27 +178,48 @@ where
             // tool, never retains a duplicate copy of model arguments.
             let identity = json!({"jsonrpc":"2.0","id":request["id"],"method":"tools/call",
                 "params":{"name":args["name"]}});
-            pending.spawn(async move {
-                (key, identity, handler.handle(request).await, slot)
-            });
+            pending.spawn(async move { (key, identity, handler.handle(request).await, slot) });
         } else {
             while !pending.is_empty() {
-                publish(&mut write, handler.as_ref(), &check, &mut ids, pending.join_next().await).await?;
+                publish(
+                    &mut write,
+                    handler.as_ref(),
+                    &check,
+                    &mut ids,
+                    pending.join_next().await,
+                )
+                .await?;
             }
-            let _barrier = lane.clone().acquire_many_owned(READ_SLOTS as u32).await.map_err(|_| Error::Closed)?;
+            let _barrier = lane
+                .clone()
+                .acquire_many_owned(READ_SLOTS as u32)
+                .await
+                .map_err(|_| Error::Closed)?;
             check()?;
             let listing = request["method"] == "tools/list";
             if let Some(reply) = handler.handle(request).await? {
                 check()?;
+                let expected = if listing {
+                    handler.expected_tools().await.ok()
+                } else {
+                    None
+                };
                 send(&mut write, &reply).await?;
                 if listing {
-                    observe_list(&reply);
+                    observe_list(&reply, expected);
                 }
             }
         }
     };
     while !pending.is_empty() {
-        publish(&mut write, handler.as_ref(), &check, &mut ids, pending.join_next().await).await?;
+        publish(
+            &mut write,
+            handler.as_ref(),
+            &check,
+            &mut ids,
+            pending.join_next().await,
+        )
+        .await?;
     }
     terminal
 }
@@ -197,7 +237,9 @@ impl RelayEntry {
     /// plain arguments and no environment.
     pub fn stdio(name: &str, command: &Path, args: Vec<String>) -> Result<Self> {
         if name.is_empty()
-            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
             || matches!(name, "cortex" | "worker" | "coordinator")
             || !command.is_absolute()
             || !command.is_file()
@@ -205,7 +247,12 @@ impl RelayEntry {
         {
             return Err(Error::Invalid);
         }
-        Ok(Self { name: name.into(), command: command.into(), args, env: vec![] })
+        Ok(Self {
+            name: name.into(),
+            command: command.into(),
+            args,
+            env: vec![],
+        })
     }
 }
 
@@ -273,17 +320,22 @@ impl Default for ToolsReceipt {
             tool_count: None,
             tool_names: vec![],
             schema_digests: BTreeMap::new(),
-            missing_required_tools: vec!["create_draft".into(), "write_report".into()],
+            missing_required_tools: vec![],
             worker_result_submit_present: None,
         }
     }
 }
 impl ToolsReceipt {
-    fn observe(generation: u64, reply: &Value) -> Self {
+    fn observe(generation: u64, reply: &Value, expected: Option<Vec<String>>) -> Self {
         let mut r = Self {
             generation,
             ..Self::default()
         };
+        let Some(expected) = expected else {
+            r.state = "incomplete".into();
+            return r;
+        };
+        r.missing_required_tools = expected;
         let Some(tools) = reply["result"]["tools"].as_array() else {
             r.state = "incomplete".into();
             return r;
@@ -430,10 +482,10 @@ impl Broker {
                             let (r,w)=stream.into_split();
                             serve_requests(r,w,handler,lane,
                                 || if identity(root.0).is_ok_and(|(_,s)|s==root.1) {Ok(())} else {Err(Error::Forbidden)},
-                                |reply| {
+                                |reply, expected| {
                                     let mut receipt=observation.lock().unwrap();
                                     if receipt.generation==generation && (receipt.state=="not_observed" || reply.get("error").is_some()) {
-                                        *receipt=ToolsReceipt::observe(generation,reply);
+                                        *receipt=ToolsReceipt::observe(generation,reply,expected);
                                     }
                                 }
                             ).await
@@ -594,11 +646,16 @@ mod scheduler_tests {
                     Some("fast") => self.fast.notified().await,
                     _ => {}
                 }
-                Ok(Some(json!({"jsonrpc":"2.0","id":id,"result":{"identity":id}})))
+                Ok(Some(
+                    json!({"jsonrpc":"2.0","id":id,"result":{"identity":id}}),
+                ))
             })
         }
         fn independent(&self, request: &Value) -> bool {
-            matches!(request["params"]["name"].as_str(), Some("slow" | "fast" | "read"))
+            matches!(
+                request["params"]["name"].as_str(),
+                Some("slow" | "fast" | "read")
+            )
         }
         fn authorize_independent_reply<'a>(&'a self, _request: &'a Value) -> FutureResult<'a, ()> {
             Box::pin(async {
@@ -621,11 +678,21 @@ mod scheduler_tests {
     ) {
         let (started, events) = mpsc::unbounded_channel();
         let handler = Arc::new(Fixture {
-            started, slow: Notify::new(), fast: Notify::new(), revoked: AtomicBool::new(false),
+            started,
+            slow: Notify::new(),
+            fast: Notify::new(),
+            revoked: AtomicBool::new(false),
         });
         let (client, server) = tokio::io::duplex(4096);
         let (r, w) = tokio::io::split(server);
-        let serve = tokio::spawn(serve_requests(r, w, handler.clone(), request_lane(), || Ok(()), |_| {}));
+        let serve = tokio::spawn(serve_requests(
+            r,
+            w,
+            handler.clone(),
+            request_lane(),
+            || Ok(()),
+            |_, _| {},
+        ));
         (handler, events, client, serve)
     }
 
@@ -635,9 +702,13 @@ mod scheduler_tests {
             let (handler, mut events, client, serve) = connection();
             let (r, mut w) = tokio::io::split(client);
             let mut r = tokio::io::BufReader::new(r);
-            wire::write_frame(&mut w, &request(json!(1), "slow")).await.unwrap();
+            wire::write_frame(&mut w, &request(json!(1), "slow"))
+                .await
+                .unwrap();
             assert_eq!(events.recv().await.unwrap(), 1);
-            wire::write_frame(&mut w, &request(json!("1"), "fast")).await.unwrap();
+            wire::write_frame(&mut w, &request(json!("1"), "fast"))
+                .await
+                .unwrap();
             assert_eq!(events.recv().await.unwrap(), "1");
 
             let barrier = request(json!("barrier"), "mutation");
@@ -645,10 +716,15 @@ mod scheduler_tests {
             w.write_all(&encoded[..encoded.len() / 2]).await.unwrap();
             tokio::task::yield_now().await;
             handler.fast.notify_one();
-            assert_eq!(wire::read_frame(&mut r).await.unwrap().unwrap()["result"]["identity"], "1");
+            assert_eq!(
+                wire::read_frame(&mut r).await.unwrap().unwrap()["result"]["identity"],
+                "1"
+            );
             w.write_all(&encoded[encoded.len() / 2..]).await.unwrap();
             w.write_all(b"\n").await.unwrap();
-            wire::write_frame(&mut w, &request(json!("after"), "read")).await.unwrap();
+            wire::write_frame(&mut w, &request(json!("after"), "read"))
+                .await
+                .unwrap();
             w.shutdown().await.unwrap();
             assert!(events.try_recv().is_err());
 
@@ -662,7 +738,9 @@ mod scheduler_tests {
             assert_eq!(events.recv().await.unwrap(), "after");
             assert!(wire::read_frame(&mut r).await.unwrap().is_none());
             serve.await.unwrap().unwrap();
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -671,7 +749,9 @@ mod scheduler_tests {
             let (handler, mut events, client, serve) = connection();
             let (r, mut w) = tokio::io::split(client);
             let mut r = tokio::io::BufReader::new(r);
-            wire::write_frame(&mut w, &request(json!("owned"), "slow")).await.unwrap();
+            wire::write_frame(&mut w, &request(json!("owned"), "slow"))
+                .await
+                .unwrap();
             assert_eq!(events.recv().await.unwrap(), "owned");
             handler.revoked.store(true, Ordering::Release);
             handler.slow.notify_one();
@@ -681,7 +761,77 @@ mod scheduler_tests {
             assert!(reply.get("result").is_none());
             w.shutdown().await.unwrap();
             serve.await.unwrap().unwrap();
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn receipts_compare_each_scoped_catalogue_and_detect_missing_tools() {
+        let source: Value = serde_json::from_str(include_str!("../schema/tools.json")).unwrap();
+        for key in source["catalogues"].as_object().unwrap().keys() {
+            let parts: Vec<_> = key.split(':').collect();
+            // Catalogue keys use role|profile|stage.
+            let parts = if parts.len() == 3 {
+                parts
+            } else {
+                key.split('|').collect()
+            };
+            if parts.len() != 3 {
+                continue;
+            }
+            let tools = crate::schema::catalogue(
+                parts[0],
+                (!parts[1].is_empty()).then_some(parts[1]),
+                Some(parts[2]),
+            )
+            .unwrap();
+            let expected: Vec<String> = tools
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect();
+            let reply = json!({"result":{"tools":tools}});
+            assert_eq!(
+                ToolsReceipt::observe(1, &reply, Some(expected.clone())).state,
+                "complete",
+                "{key}"
+            );
+            if let Some(first) = expected.first() {
+                let mut missing = reply.clone();
+                missing["result"]["tools"].as_array_mut().unwrap().remove(0);
+                let receipt = ToolsReceipt::observe(1, &missing, Some(expected.clone()));
+                assert_eq!(receipt.state, "incomplete", "{key}");
+                assert_eq!(receipt.missing_required_tools, vec![first.clone()]);
+            }
+        }
+        for stage in ["handoff", "active_steering", "owner_decision"] {
+            let Ok(tools) = crate::schema::catalogue("coordinator", None, Some(stage)) else {
+                continue;
+            };
+            let expected: Vec<String> = tools
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect();
+            let reply = json!({"result":{"tools":tools}});
+            assert_eq!(
+                ToolsReceipt::observe(1, &reply, Some(expected.clone())).state,
+                "complete",
+                "{stage}"
+            );
+            if let Some(first) = expected.first() {
+                let mut missing = reply.clone();
+                missing["result"]["tools"].as_array_mut().unwrap().remove(0);
+                assert_eq!(
+                    ToolsReceipt::observe(1, &missing, Some(expected.clone()))
+                        .missing_required_tools,
+                    vec![first.clone()]
+                );
+            }
+        }
+        assert_eq!(
+            ToolsReceipt::observe(1, &json!({"result":{"tools":[]}}), None).state,
+            "incomplete"
+        );
     }
 
     #[tokio::test]
@@ -691,7 +841,9 @@ mod scheduler_tests {
             let (r, mut w) = tokio::io::split(client);
             let mut r = tokio::io::BufReader::new(r);
             for id in 0..=READ_SLOTS {
-                wire::write_frame(&mut w, &request(json!(id), "slow")).await.unwrap();
+                wire::write_frame(&mut w, &request(json!(id), "slow"))
+                    .await
+                    .unwrap();
             }
             let mut started = BTreeSet::new();
             for _ in 0..READ_SLOTS {
@@ -700,7 +852,9 @@ mod scheduler_tests {
             assert_eq!(started, (0..READ_SLOTS as u64).collect());
             assert!(events.try_recv().is_err());
             handler.slow.notify_one();
-            let finished = wire::read_frame(&mut r).await.unwrap().unwrap()["id"].as_u64().unwrap();
+            let finished = wire::read_frame(&mut r).await.unwrap().unwrap()["id"]
+                .as_u64()
+                .unwrap();
             assert!(started.contains(&finished));
             assert_eq!(events.recv().await.unwrap(), READ_SLOTS as u64);
             handler.slow.notify_waiters();
@@ -709,6 +863,8 @@ mod scheduler_tests {
             }
             w.shutdown().await.unwrap();
             serve.await.unwrap().unwrap();
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 }

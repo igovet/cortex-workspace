@@ -1,7 +1,7 @@
 //! One local microphone lease, independent of projects and model sessions.
 use crate::{local::failure, machine::settings};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
@@ -16,7 +16,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
-    sync::{Mutex, mpsc},
+    sync::{mpsc, Mutex},
     task::JoinHandle,
 };
 use workspace_protocol::voice::{Language, Request};
@@ -401,17 +401,15 @@ mod tests {
         assert!(!assets.join("crates").exists());
         let other = root.join("unselected-channel/runtime");
         fs::create_dir_all(&other).unwrap();
-        assert!(
-            crate::LaunchSpec::native(other)
-                .unwrap()
-                .bundled_engines()
-                .is_none()
-        );
+        assert!(crate::LaunchSpec::native(other)
+            .unwrap()
+            .bundled_engines()
+            .is_none());
     }
     #[tokio::test]
     async fn settings_select_separate_models_and_bind_the_active_worker() {
         use std::os::unix::fs::PermissionsExt;
-        use workspace_protocol::voice::{Language, parse};
+        use workspace_protocol::voice::{parse, Language};
 
         let root =
             std::env::temp_dir().join(format!("cw-test-voice-{}", crate::identity().unwrap()));

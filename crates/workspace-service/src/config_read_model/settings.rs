@@ -341,7 +341,10 @@ pub fn settings_view(o: &Value) -> ModelResult<Value> {
             .unwrap_or(&Value::Null);
         let mut model = json!({"id":route["model"],"routeId":route["route_id"],"label":or(&route["model_name"],route["model"].clone()),
             "efforts":entry.get("efforts").cloned().unwrap_or(json!([])),"observed":truth(&route["observed"])});
-        if route["previous_route_ids"].as_array().is_some_and(|a| !a.is_empty()) {
+        if route["previous_route_ids"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        {
             model["previousRouteIds"] = route["previous_route_ids"].clone();
         }
         if truth(&entry["context_window"]) {
@@ -491,7 +494,12 @@ fn plan_usage(records: &Value) -> (Value, Value) {
         if name == "claude" {
             claude_windows(&mut result[i], &r["windows"]);
         }
-        let multiple = records.iter().filter(|other| other["engine"] == e).take(2).count() > 1;
+        let multiple = records
+            .iter()
+            .filter(|other| other["engine"] == e)
+            .take(2)
+            .count()
+            > 1;
         for window in rows(&r["windows"]) {
             let mut reading = json!({"window":window["name"],"percent":window["usedPercent"]});
             if multiple {
@@ -500,10 +508,7 @@ fn plan_usage(records: &Value) -> (Value, Value) {
             if let Some(minutes) = window["windowMinutes"].as_u64().filter(|n| *n > 0) {
                 reading["windowMinutes"] = json!(minutes);
             }
-            seen[e]
-                .as_array_mut()
-                .unwrap()
-                .push(reading);
+            seen[e].as_array_mut().unwrap().push(reading);
             let label = window["name"]
                 .as_str()
                 .unwrap_or("")

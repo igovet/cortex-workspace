@@ -1,7 +1,8 @@
 //! Engine turn delivery, retry, and outcome evidence.
 use super::*;
-use crate::native_sessions::{LaunchInterrupts, SteeringPrompt};
+use crate::native_owner_controls::TurnInput;
 use crate::native_route_hold::{Attempt as RouteAttempt, RouteKey, LIMITED};
+use crate::native_sessions::{LaunchInterrupts, SteeringPrompt};
 
 struct TurnMarker {
     state_and_revision: (String, i64),
@@ -32,7 +33,11 @@ impl Runtime {
         const DEGENERATE: &str = "native_turn_degenerate";
         let assignment = match &role {
             SessionRole::Worker { assignment } => Some(assignment.clone()),
-            SessionRole::Coordinator | SessionRole::ActiveSteering | SessionRole::OwnerDecision { .. } | SessionRole::Handoff { .. } => None,
+            SessionRole::Coordinator
+            | SessionRole::ActiveSteering
+            | SessionRole::PeerCoordination { .. }
+            | SessionRole::OwnerDecision { .. }
+            | SessionRole::Handoff { .. } => None,
         };
         let retry = route.clone();
         let before = self.turn_marker(task).await?;
@@ -181,8 +186,11 @@ impl Runtime {
         cancelled: watch::Receiver<bool>,
         launch: Option<LaunchTicket>,
     ) -> CoreResult<()> {
-        self.turn_once_scoped(task, owner, role, route, prompt, cancelled, launch, None, None)
-            .await.map(|_| ())
+        self.turn_once_scoped(
+            task, owner, role, route, prompt, cancelled, launch, None, None,
+        )
+        .await
+        .map(|_| ())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -202,20 +210,29 @@ impl Runtime {
         // live, bound driver. A restart cannot replay this Git authorization.
         if self.host.workspace_state.is_some() && !self.pull_drivers.lock().await.contains(task) {
             let task = task.to_owned();
-            let resolver = self.host.executor.read(move |db| {
-                crate::native_controls::pull_resolver(db, &task)
-            })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
-            if resolver { return Err(CoreError::Refused("pull_resolution_not_active")); }
+            let resolver = self
+                .host
+                .executor
+                .read(move |db| crate::native_controls::pull_resolver(db, &task))?
+                .await
+                .map_err(|_| CoreError::Refused("native_host_closed"))??;
+            if resolver {
+                return Err(CoreError::Refused("pull_resolution_not_active"));
+            }
         }
         // The task's settings must still be readable before any turn starts.
         self.task_settings(task).await?;
         let active_steering = matches!(role, SessionRole::ActiveSteering);
         let owner_decision = matches!(role, SessionRole::OwnerDecision { .. });
-        let coordinator = active_steering || owner_decision || matches!(role, SessionRole::Coordinator);
+        let peer_coordination = matches!(role, SessionRole::PeerCoordination { .. });
+        let coordinator =
+            active_steering || owner_decision || matches!(role, SessionRole::Coordinator);
         if coordinator {
             route = self.coordinator_route(task, Some(route)).await?;
             if owner_decision {
-                route.deadline = route.deadline.min(self.routes.owner_decision_timeout(&self.host.root));
+                route.deadline = route
+                    .deadline
+                    .min(self.routes.owner_decision_timeout(&self.host.root));
             }
             let t = task.to_owned();
             if self
@@ -232,15 +249,22 @@ impl Runtime {
         let mut prompt = prompt.to_owned();
         if matches!(role, SessionRole::Coordinator) && self.host.workspace_state.is_some() {
             let t = task.to_owned();
-            let contract = self.host.executor.read(move |db| {
-                cortex_core::deliverables::runtime_contract(db, &t)
-            })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
+            let contract = self
+                .host
+                .executor
+                .read(move |db| cortex_core::deliverables::runtime_contract(db, &t))?
+                .await
+                .map_err(|_| CoreError::Refused("native_host_closed"))??;
             if let Some(contract) = contract {
-                if let Ok(mut brief) = serde_json::from_str::<serde_json::Map<String, Value>>(&prompt) {
+                if let Ok(mut brief) =
+                    serde_json::from_str::<serde_json::Map<String, Value>>(&prompt)
+                {
                     brief.insert("sprint_deliverables".into(), contract);
                     prompt = Value::Object(brief).to_string();
                 } else {
-                    prompt.push_str(&format!("\n\nMaterialized sprint input and output commitments.\n{contract}"));
+                    prompt.push_str(&format!(
+                        "\n\nMaterialized sprint input and output commitments.\n{contract}"
+                    ));
                 }
             }
         }
@@ -268,14 +292,26 @@ impl Runtime {
                 let (t, state) = (task.to_owned(), self.host.workspace_state.clone());
                 let routes = self.routes.clone();
                 if let Some(state) = state {
-                    match self.host.executor.publication_wait(move |store| {
-                        let root = store.key().checkout_root().to_owned();
-                        crate::machine::sprint_revision::coordinator_turn(store, &state, &t,
-                            &|c| routes.sprint_route(&root, c).ok().flatten())
-                    }).await {
+                    match self
+                        .host
+                        .executor
+                        .publication_wait(move |store| {
+                            let root = store.key().checkout_root().to_owned();
+                            crate::machine::sprint_revision::coordinator_turn(
+                                store,
+                                &state,
+                                &t,
+                                &|c| routes.sprint_route(&root, c).ok().flatten(),
+                            )
+                        })
+                        .await
+                    {
                         Ok(note) if !note.is_empty() => prompt.push_str(&format!("\n\n{note}")),
                         Ok(_) => {}
-                        Err(error) => prompt.push_str(&format!("\n\nSprint impact check unavailable ({}).", error.code())),
+                        Err(error) => prompt.push_str(&format!(
+                            "\n\nSprint impact check unavailable ({}).",
+                            error.code()
+                        )),
                     }
                 }
             }
@@ -297,25 +333,60 @@ impl Runtime {
         loop {
             let mut attempt = RouteAttempt::new(
                 self.host.route_holds.clone(),
-                RouteKey(route.launch.engine.name(), route.connection.clone(), route.model.clone()),
+                RouteKey(
+                    route.launch.engine.name(),
+                    route.connection.clone(),
+                    route.model.clone(),
+                ),
             );
-            let result = self.turn_once_attempt(
-                task, owner, role.clone(), route.clone(), &prompt, cancelled.clone(),
-                launch.take(), &mut attempt, merge_handoff, steering,
-            ).await;
-            if coordinator && matches!(&result, Err(e) if matches!(e.code(),
-                "engine_authentication_required" | "engine_authentication_required_before_work")) {
+            let result = self
+                .turn_once_attempt(
+                    task,
+                    owner,
+                    role.clone(),
+                    route.clone(),
+                    &prompt,
+                    cancelled.clone(),
+                    launch.take(),
+                    &mut attempt,
+                    merge_handoff,
+                    steering,
+                )
+                .await;
+            if peer_coordination {
+                return result;
+            }
+            if coordinator
+                && matches!(&result, Err(e) if matches!(e.code(),
+                "engine_authentication_required" | "engine_authentication_required_before_work"))
+            {
                 let t = task.to_owned();
-                let incident = json!({"connection":route.connection,"engine":route.launch.engine.name()});
-                self.host.executor.write(move |db| {
-                    cortex_core::lifecycle::event_tx(db, &t, "NATIVE_AUTOMATIC_AUTH_BLOCKED", incident)?;
-                    Ok(())
-                })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
-                if matches!(role, SessionRole::Coordinator) && merge_handoff.is_none()
-                    && !tried_alternate_account && !*self.stop.borrow() && !*cancelled.borrow()
+                let incident =
+                    json!({"connection":route.connection,"engine":route.launch.engine.name()});
+                self.host
+                    .executor
+                    .write(move |db| {
+                        cortex_core::lifecycle::event_tx(
+                            db,
+                            &t,
+                            "NATIVE_AUTOMATIC_AUTH_BLOCKED",
+                            incident,
+                        )?;
+                        Ok(())
+                    })?
+                    .await
+                    .map_err(|_| CoreError::Refused("native_host_closed"))??;
+                if matches!(role, SessionRole::Coordinator)
+                    && merge_handoff.is_none()
+                    && !tried_alternate_account
+                    && !*self.stop.borrow()
+                    && !*cancelled.borrow()
                     && matches!(&result, Err(e) if e.code() == "engine_authentication_required_before_work")
                 {
-                    if let Some(alternate) = self.escalate_coordinator(task, &route, "authentication").await? {
+                    if let Some(alternate) = self
+                        .escalate_coordinator(task, &route, "authentication")
+                        .await?
+                    {
                         route = alternate;
                         tried_alternate_account = true;
                         continue;
@@ -323,20 +394,34 @@ impl Runtime {
                 }
                 return Err(CoreError::Refused("engine_authentication_required"));
             }
-            if active_steering || owner_decision || merge_handoff.is_some() || !matches!(&result, Err(error) if error.code() == LIMITED) {
+            if active_steering
+                || owner_decision
+                || merge_handoff.is_some()
+                || !matches!(&result, Err(error) if error.code() == LIMITED)
+            {
                 return result;
             }
             if *self.stop.borrow() || *cancelled.borrow() {
                 return Ok(TurnOutcome::Ordinary);
             }
-            let channel = attempt.refused_channel.take().expect("confirmed provider refusal");
+            let channel = attempt
+                .refused_channel
+                .take()
+                .expect("confirmed provider refusal");
             if let SessionRole::Worker { assignment } = &mut role {
                 let t = task.to_owned();
                 let o = owner.clone();
                 let old = assignment.clone();
-                let result = self.host.executor.write(move |db| {
-                    cortex_core::scheduler::replace_provider_refused_claim_tx(db, &t, &o, &old, &channel)
-                })?.await.map_err(|_| CoreError::Refused("native_host_closed"))?;
+                let result = self
+                    .host
+                    .executor
+                    .write(move |db| {
+                        cortex_core::scheduler::replace_provider_refused_claim_tx(
+                            db, &t, &o, &old, &channel,
+                        )
+                    })?
+                    .await
+                    .map_err(|_| CoreError::Refused("native_host_closed"))?;
                 match result {
                     Ok(new) => {
                         if let Ok(mut brief) = serde_json::from_str::<Value>(&prompt) {
@@ -353,10 +438,14 @@ impl Runtime {
                         }
                         *assignment = new;
                         let order = order.clone().unwrap_or_default();
-                        launch = Some(order.push(assignment.clone(), self.host.capacity_changed.clone()));
+                        launch = Some(
+                            order.push(assignment.clone(), self.host.capacity_changed.clone()),
+                        );
                     }
                     // A durable pause, replan, or result wins over a retry.
-                    Err(error) if error.code() == "native_provider_retry_claim_changed" => return Ok(TurnOutcome::Ordinary),
+                    Err(error) if error.code() == "native_provider_retry_claim_changed" => {
+                        return Ok(TurnOutcome::Ordinary)
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -364,26 +453,42 @@ impl Runtime {
     }
 
     async fn worker_fact_memory(
-        &self, task: &str, assignment: &str, checkout: &std::path::Path,
+        &self,
+        task: &str,
+        assignment: &str,
+        checkout: &std::path::Path,
     ) -> Option<Value> {
         use cortex_core::strategy::memory;
         let (task, assignment, checkout) =
             (task.to_owned(), assignment.to_owned(), checkout.to_owned());
-        self.host.executor.read(move |db| {
-            let scope: String = db.query_row(
-                "SELECT scope_json FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
-                (&task, &assignment),
-                |r| r.get(0),
-            )?;
-            let scope = cortex_core::scheduler::policy::effective_scope_tx(
-                db, &task, Some(&assignment), &scope,
-            )?;
-            memory::select(
-                db, &task, &scope, crate::native_project::scope_covers,
-                |path| crate::native_project::memory_sha256(&checkout, path),
-                memory::BRIEF_BYTES,
-            )
-        }).ok()?.await.ok()?.ok().flatten()
+        self.host
+            .executor
+            .read(move |db| {
+                let scope: String = db.query_row(
+                    "SELECT scope_json FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
+                    (&task, &assignment),
+                    |r| r.get(0),
+                )?;
+                let scope = cortex_core::scheduler::policy::effective_scope_tx(
+                    db,
+                    &task,
+                    Some(&assignment),
+                    &scope,
+                )?;
+                memory::select(
+                    db,
+                    &task,
+                    &scope,
+                    crate::native_project::scope_covers,
+                    |path| crate::native_project::memory_sha256(&checkout, path),
+                    memory::BRIEF_BYTES,
+                )
+            })
+            .ok()?
+            .await
+            .ok()?
+            .ok()
+            .flatten()
     }
 
     async fn turn_once_attempt(
@@ -407,9 +512,13 @@ impl Runtime {
             _ => None,
         };
         let is_worker = assignment.is_some();
+        let peer_deadline = matches!(role, SessionRole::PeerCoordination { .. })
+            .then(|| tokio::time::Instant::now() + route.deadline);
         let decision = match &role {
-            SessionRole::OwnerDecision { obstacle } =>
-                Some((obstacle.clone(), tokio::time::Instant::now() + route.deadline)),
+            SessionRole::OwnerDecision { obstacle } => Some((
+                obstacle.clone(),
+                tokio::time::Instant::now() + route.deadline,
+            )),
             _ => None,
         };
         let active_steering = matches!(role, SessionRole::ActiveSteering);
@@ -420,22 +529,38 @@ impl Runtime {
         let (worker_done, worker_finished) = watch::channel(false);
         if let Some(a) = &assignment {
             self.guidance.lock().await.insert(a.clone(), sender);
-            self.host.worker_stops
+            self.host
+                .worker_stops
                 .lock()
                 .await
                 .insert(a.clone(), (worker_stop, worker_finished));
         }
         let mut stop = self.stop.subscribe();
         let launch = launch.map(|ticket| {
-            WorkerLaunch::new(ticket, stop.clone(), cancelled.clone(), worker_cancelled.clone())
+            WorkerLaunch::new(
+                ticket,
+                stop.clone(),
+                cancelled.clone(),
+                worker_cancelled.clone(),
+            )
         });
         let driver = match self
             .host
-            .dispatch_managed(task.into(), owner.clone(), role, route, launch, Some((attempt, LaunchInterrupts {
-                service: stop.clone(),
-                batch: cancelled.clone(),
-                worker: worker_cancelled.clone(),
-            })))
+            .dispatch_managed(
+                task.into(),
+                owner.clone(),
+                role,
+                route,
+                launch,
+                Some((
+                    attempt,
+                    LaunchInterrupts {
+                        service: stop.clone(),
+                        batch: cancelled.clone(),
+                        worker: worker_cancelled.clone(),
+                    },
+                )),
+            )
             .await
         {
             Ok(driver) => driver,
@@ -446,13 +571,18 @@ impl Runtime {
                 }
                 match error.code() {
                     // No launch to settle. The batch reconciles the current task state.
-                    "native_task_interrupted" => return Ok(if active_steering {
-                        TurnOutcome::SteeringUnconfirmed
-                    } else {
-                        TurnOutcome::Ordinary
-                    }),
-                    "engine_authentication_required_before_work" if !is_worker => return Err(error),
-                    "native_worker_stopped_before_launch" | "engine_authentication_required_before_work" => {
+                    "native_task_interrupted" => {
+                        return Ok(if active_steering {
+                            TurnOutcome::SteeringUnconfirmed
+                        } else {
+                            TurnOutcome::Ordinary
+                        })
+                    }
+                    "engine_authentication_required_before_work" if !is_worker => {
+                        return Err(error)
+                    }
+                    "native_worker_stopped_before_launch"
+                    | "engine_authentication_required_before_work" => {
                         worker_done.send_replace(true);
                         return Ok(TurnOutcome::Ordinary);
                     }
@@ -467,7 +597,8 @@ impl Runtime {
             let input = SteeringPrompt {
                 after: snapshot.after,
                 through: snapshot.through,
-                deadline: tokio::time::Instant::now() + self.routes.active_steering_timeout(&self.host.root),
+                deadline: tokio::time::Instant::now()
+                    + self.routes.active_steering_timeout(&self.host.root),
             };
             let confirmed = if *stop.borrow_and_update() || *cancelled.borrow() {
                 Ok(false)
@@ -487,10 +618,12 @@ impl Runtime {
                 attempt.succeeded();
             }
             settled?;
-            return confirmed.map(|confirmed| if confirmed {
-                TurnOutcome::SteeringConfirmed
-            } else {
-                TurnOutcome::SteeringUnconfirmed
+            return confirmed.map(|confirmed| {
+                if confirmed {
+                    TurnOutcome::SteeringConfirmed
+                } else {
+                    TurnOutcome::SteeringUnconfirmed
+                }
             });
         }
         if let Some((obstacle, deadline)) = decision {
@@ -513,7 +646,8 @@ impl Runtime {
                     Err(error) if error.code() == "owner_decision_turn_timeout" => "timeout",
                     Err(_) => "turn_failed",
                 };
-                self.fallback_owner_decision(task, owner, &obstacle, reason).await
+                self.fallback_owner_decision(task, owner, &obstacle, reason)
+                    .await
             } else {
                 Ok(false)
             };
@@ -523,6 +657,24 @@ impl Runtime {
             driver.shutdown_managed(None).await?;
             fallback?;
             return Ok(TurnOutcome::Ordinary);
+        }
+        if let Some(deadline) = peer_deadline {
+            let result = if *stop.borrow_and_update() || *cancelled.borrow() {
+                Err(CoreError::Refused("native_task_interrupted"))
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => Err(CoreError::Refused("native_service_stopped")),
+                    _ = cancelled.changed() => Err(CoreError::Refused("native_task_interrupted")),
+                    _ = tokio::time::sleep_until(deadline) => Err(CoreError::Refused("peer_coordination_turn_timeout")),
+                    result = driver.prompt(prompt) => result.map(|_| ()),
+                }
+            };
+            driver.shutdown_managed(None).await?;
+            if result.is_ok() {
+                attempt.succeeded();
+            }
+            return result.map(|_| TurnOutcome::Ordinary);
         }
         // How the turn ended, as the runtime observed it; recorded for a worker below.
         let turn: CoreResult<&'static str> = if *stop.borrow_and_update() || *cancelled.borrow() {
@@ -556,7 +708,10 @@ impl Runtime {
                             })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
                         }
                     }
-                    self.guided_prompt(&driver, worker_prompt.as_deref().unwrap_or(prompt), &mut guidance, is_worker).await?;
+                    self.guided_prompt(
+                        &driver, TurnInput::Prompt(worker_prompt.as_deref().unwrap_or(prompt).into()),
+                        &mut guidance, is_worker,
+                    ).await?;
                     if let Some(request) = merge_handoff {
                         let (t, request, channel) = (
                             task.to_owned(), request.to_owned(), driver.channel_id().to_owned(),
@@ -573,7 +728,11 @@ impl Runtime {
                         wake.as_mut().enable();
                         use crate::native_sessions::SessionWait;
                         match driver.wait_state().await? {
-                            SessionWait::Ready => { driver.continue_answer().await?; },
+                            SessionWait::Ready => {
+                                if let Some(turn) = driver.deliver_wait().await?.and_then(|delivery| delivery.turn) {
+                                    self.guided_prompt(&driver, TurnInput::Settled(turn), &mut guidance, is_worker).await?;
+                                }
+                            },
                             waiting @ (SessionWait::Open(_) | SessionWait::Command(_) | SessionWait::ExternalJob(_)) => {
                                 let (retry, monitor, external_job) = match waiting {
                                     SessionWait::Open(retry) => (retry, None, false),
@@ -609,15 +768,15 @@ impl Runtime {
                                     }
                                 }
                             },
-                            _ if is_worker && continuations < 2 => {
+                            _ if is_worker => {
                                 let next=tokio::select!{
-                                    result=driver.command_continuation(handled_refusal)=>result?,
+                                    result=driver.command_continuation(handled_refusal, continuations < 2)=>result?,
                                     _=driver.process_exited()=>return Ok("process_exited"),
                                 };
                                 let Some((id,message))=next else {break;};
                                 handled_refusal=id;
                                 continuations+=1;
-                                self.guided_prompt(&driver,&message,&mut guidance,true).await?;
+                                self.guided_prompt(&driver, TurnInput::Prompt(message.into()), &mut guidance, true).await?;
                             }
                             _ => break,
                         }
@@ -635,12 +794,18 @@ impl Runtime {
         }
         let diagnostics = driver.diagnostics();
         let channel = driver.channel_id().to_owned();
-        let retryable_prompt = matches!(&turn, Err(error) if error.code() == "native_turn_outcome_unknown");
-        let settled = driver.shutdown_managed(retryable_prompt.then_some(&mut *attempt)).await;
+        let retryable_prompt =
+            matches!(&turn, Err(error) if error.code() == "native_turn_outcome_unknown");
+        let settled = driver
+            .shutdown_managed(retryable_prompt.then_some(&mut *attempt))
+            .await;
         if settled.is_ok() {
             worker_done.send_replace(true);
         }
-        if let Some(a) = assignment.as_ref().filter(|_| attempt.refused_channel.is_none()) {
+        if let Some(a) = assignment
+            .as_ref()
+            .filter(|_| attempt.refused_channel.is_none())
+        {
             // Why this attempt ended, for the lost-worker path's classification.
             let cause = match &turn {
                 Ok(cause) => *cause,
@@ -667,7 +832,12 @@ impl Runtime {
         // interruption instead reaches the task driver, unless the turn committed
         // a checkpoint (checked by `keep_committed_turn`).
         if let Err(e) = turn {
-            if !is_worker || !matches!(e.code(), "native_turn_outcome_unknown" | "engine_authentication_required_before_work") {
+            if !is_worker
+                || !matches!(
+                    e.code(),
+                    "native_turn_outcome_unknown" | "engine_authentication_required_before_work"
+                )
+            {
                 return Err(e);
             }
         }
@@ -721,7 +891,8 @@ impl Runtime {
                     return Ok(());
                 }
                 let mut facts = worker_ending_facts(db, &t, &ch, &attempt)?;
-                facts["auth_replay_safe"] = json!(cause == "engine_authentication_required_before_work");
+                facts["auth_replay_safe"] =
+                    json!(cause == "engine_authentication_required_before_work");
                 let class = worker_ending_class(&cause, &facts);
                 let mut ending = facts;
                 ending["cause"] = json!(cause);

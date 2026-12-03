@@ -2,33 +2,45 @@ import "./fixture-storage";
 import { render } from "solid-js/web";
 import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, type Worker } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
+import type { PhoneFrame } from "../src/ctx";
 import "../src/mockup-styles.css";
 import "../src/workspace.css";
 import { projection, scriptedPort, withTask } from "./support";
 
-// Disposable fake data for capturing the responsive workers list. `?open` opens the sheet, `?expand` also opens the first
-// "Full brief". No service, engines or real stores; storage stays in memory.
 const q = new URLSearchParams(location.search);
-const BRIEF = (n: number) => `Owner request ${n}: the 'seen/read' status of tasks must be stored in the service database so the computer and the phone always show the same read status. Today it lives only in each client's localStorage (key \`cw.seen-sidebar-changes\`, packages/workspace-ui/src/unseen.ts).\n\nImplement server-side persistence: store per-task seen markers in the workspace service's database, expose read/mark-seen through the existing workspace protocol, push updates to all connected clients so marking seen on one device updates the other live, and switch the UI to it.\n\nKeep the storage format unchanged and add tests.`;
-const worker = (patch: Partial<Worker>): Worker => ({ id: "w", taskId: "t", executionId: "e", role: "general", roleLabel: "Backend developer", status: "working", lane: "execution", goal: BRIEF(1), now: "Editing crates/workspace-service/src/seen.rs", waitsFor: null, scope: [], route: { model: "opus-5.5", effort: "high" }, attempt: null, elapsedMs: 754000, runningSince: null, context: null, usage: null, result: null, activity: [], ...patch });
-const state = withTask(emptyWorkspace(), "Sync seen status");
+const phone: PhoneFrame = { kind: "phone", machine: () => ({ name: "Local", state: "connected", path: "direct", lastConnectedAt: null }),
+  openMachines() {}, openSettings() {}, retry() {}, attach() {} };
+const count = q.get("count") === "35" ? 35 : 36;
+const report = "r_123456789abc";
+const reportTitle = "Eligibility quiz implementation and verification";
+const state = withTask(emptyWorkspace(), "Update the eligibility quiz");
 state.machines[0].connection = "connected";
-state.tasks[0].status = "working"; state.tasks[0].process = "live";
-state.workers = [
-  worker({ id: "w" }),
-  worker({ id: "w2", roleLabel: "Mobile developer", goal: BRIEF(2), now: null, waitsFor: "Backend developer", status: "pending", route: { model: "gpt-6-luna", effort: "medium" } }),
-  worker({ id: "w3", roleLabel: "Frontend / UX developer", goal: BRIEF(3), status: "completed", now: null, result: { summary: "The workers list now opens as a sheet with one clipped line per worker; the full brief stays behind an explicit expand.", checks: [], reportId: "r_x", edits: [] } as Worker["result"], elapsedMs: 301000 }),
-  worker({ id: "w4", role: "explorer", roleLabel: "Security investigator", goal: "Audit the new read-state endpoint.", status: "working", now: "Reading protocol.rs", route: { model: "sonnet-5.5", effort: "low" }, elapsedMs: 42000 }),
-  worker({ id: "w5", role: "reviewer", roleLabel: "Reviewer", goal: BRIEF(5), status: "completed", now: null, result: { summary: "Approved with two small remarks.", checks: [], reportId: "r_y", edits: [] } as Worker["result"], elapsedMs: 120000 }),
-];
-state.sessions = [emptySession("t")];
+Object.assign(state.tasks[0], { status: "working", process: "live", executionId: "e", description: "Update the employee-size choices and check the new Other-country path." });
+const session = emptySession("t");
+session.timeline = [{ id: "request", kind: "cortex", text: "The employee-size options have been updated. I’m checking what remains in the quiz and whether the site test can run." }];
+state.sessions = [session];
+const base: Worker = { id: "", taskId: "t", executionId: "e", role: "implementer", roleLabel: "Backend + Frontend developer", status: "completed", lane: "execution",
+  goal: "Complete the eligibility questionnaire.", now: null, waitsFor: null, scope: [], route: { model: "gpt-6.1-terra", effort: "high" },
+  attempt: null, elapsedMs: 115000, runningSince: null, context: null, usage: null, result: null, activity: [] };
+const check = { name: "Site tests", outcome: "not_run" as const, source: "worker" as const, detail: "The npm process could not start." };
+const subjects = ["Employee-size choices", "Country selection", "Question four", "Legacy responses", "Form validation", "Client documentation"];
+const stages = ["Review", "Implement", "Test", "Document", "Check", "Verify"];
+state.workers = Array.from({ length: count }, (_, n): Worker => {
+  const subject = subjects[n % subjects.length], stage = stages[Math.floor(n / subjects.length)];
+  return { ...base, id: "w" + n, roleLabel: n % 3 === 0 ? "Code reviewer" : n % 3 === 1 ? "Frontend developer" : "Test engineer",
+    goal: stage + " " + subject.toLowerCase(), result: { summary: subject + " checked for " + stage.toLowerCase() + ".", checks: [] } };
+});
+state.workers.splice(0, 4,
+  { ...base, id: "w0", status: "failed", blockerKind: "tool_unavailable", result: { objectiveStatus: "partial", outcome: "failed", reportId: report,
+    summary: "Updated the employee-size choices. The remaining quiz changes could not be verified.", remaining: ["Complete the Other-country path and test question four."],
+    blockerDetail: "The site test could not start. npm returned a spawn error on both attempts.", checks: [check, { name: "Docker containers", outcome: "passed", source: "worker", detail: "No unexpected containers." }],
+    edits: [{ path: "site/src/lib/check-form.ts", add: 1, del: 1 }] } },
+  { ...base, id: "w1", status: "failed", blockerKind: "tool_unavailable", result: { outcome: "failed", summary: "Could not run the site checks.", blockerDetail: "The site test needs a browser executable.", checks: [check] } },
+  { ...base, id: "w2", status: "cancelled", endedReason: "stopped_by_coordinator", stopReason: "The revised plan moved the mobile checks to a separate assignment." },
+  { ...base, id: "w3", roleLabel: "Code reviewer", result: { summary: "Verified the employee-size labels, including the saved answers from earlier releases.", checks: [{ name: "Saved-answer compatibility", outcome: "passed", source: "worker", detail: "Existing answers matched all four stored values." }] } });
 const p = scriptedPort({ capabilities: { everything: true, operations: [] } });
-history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/t/workers/w`);
-render(() => <Workspace port={p.port} />, document.getElementById("root")!);
-setTimeout(() => p.emit(projection("1", state)), 50);
-setTimeout(() => {
-  const pop = document.querySelector<HTMLElement>(".ws-worker-pop");
-  if (q.has("open") && pop) pop.showPopover();
-  if (q.has("expand")) document.querySelector<HTMLDetailsElement>(".ws-worker-pop details.wp-brief")?.setAttribute("open", "");
-  document.documentElement.dataset.fixture = "ready";
-}, 600);
+p.port.readReport = async () => ({ reportId: report, title: reportTitle, markdown: "## Site test\nThe site test could not start.", sha256: "", totalCharacters: 42, nextCursor: null, partial: false });
+localStorage.setItem("cw.theme", q.get("theme") === "dark" ? "dark" : "light");
+history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/t/workers`);
+render(() => <Workspace port={p.port} shell={q.has("phone") ? phone : undefined} />, document.getElementById("root")!);
+p.emit(projection("1", state));

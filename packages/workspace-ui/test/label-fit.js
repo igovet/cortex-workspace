@@ -66,7 +66,7 @@
       if (Math.abs(off.ink) > 1) problems.push(`label off centre: ${name(el)} "${say(el)}" letters ${off.ink > 0 ? 'low' : 'high'} by ${Math.abs(off.ink)}px`);
       // The mono face is drawn lower on purpose so that its capitals are centred (mockup-styles.css), so only the interface
       // face is also held to a centred line box.
-      else if (Math.abs(off.line) > 1 && !/Cousine/.test(css(n.parentElement).fontFamily)) problems.push(`label off centre: ${name(el)} "${say(el)}" line box ${off.line > 0 ? 'low' : 'high'} by ${Math.abs(off.line)}px`);
+      else if (Math.abs(off.line) > 1 && !/JetBrains Mono/.test(css(n.parentElement).fontFamily)) problems.push(`label off centre: ${name(el)} "${say(el)}" line box ${off.line > 0 ? 'low' : 'high'} by ${Math.abs(off.line)}px`);
       break;
     }
   }

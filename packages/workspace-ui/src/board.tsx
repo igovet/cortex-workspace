@@ -1,3 +1,4 @@
+import { TaskBranch } from "./task-branch";
 import { capabilityOf, type Sprint, FEATURES, sprintRouteLabel } from "@cortex/workspace-domain";
 import { createEffect, createMemo, createSignal, createUniqueId, For, mapArray, on, onCleanup, Show } from "solid-js";
 import { CodeView } from "./code";
@@ -5,7 +6,7 @@ import { useWs } from "./ctx";
 import { REQUESTING, RequestStatus } from "./request-feedback";
 import { onScreen } from "./freshness";
 import { CheckoutButton, GitView } from "./git";
-import { A, Count, FactLine, I, Keyed, MenuItem, Pop, RowList } from "./kit";
+import { A, Count, FactLine, I, Keyed, MenuItem, navigateMenu, Pop, RowList } from "./kit";
 import { Page, StatusLane, Strip, Toolbar, type StripItem } from "./layout";
 import { defaultCheckout, repoOf, taskCheckout, unavailableCheckout } from "./review-model";
 import type { ProjectView, Route, Scope } from "./router";
@@ -18,6 +19,7 @@ import { createQueueStrip, QueueButton, QueueHelp, RunMode, SprintTarget, Sprint
 import { EmptyUntilRead, projectsPending } from "./skeleton";
 import { watchLiveGraphs } from "./live-graph";
 import { SprintBlockers } from "./sprint-blockers";
+import { CopyObjectId } from "./object-id";
 
 const CARD_GAP = 8;
 const SECONDARY: { id: ProjectView; label: string }[] = [
@@ -45,7 +47,7 @@ function primaryAction(v: TaskView, actions: TaskAction[]): { label: string; kin
     case "todo": return get("start");
     case "work": return run?.action === "continue_task" ? get("resume") : v.task.status === "working" ? { label: "Open", kind: "go", line: true } : null;
     case "review": return { label: "Review", kind: "go" };
-    case "merge": return { label: v.task.integrationFacts?.alreadyInTarget || nothingToCommit(v.task) ? "Close task…" : sameBranch(v.task, v.target) ? v.task.integrationFacts?.commitAvailable ? `Commit to ${v.target}…` : "Review task" : "Merge…", kind: "go" };
+    case "merge": return { label: v.project.hasGit === false || v.task.integrationFacts?.alreadyInTarget || nothingToCommit(v.task) ? "Close task…" : sameBranch(v.task, v.target) ? v.task.integrationFacts?.commitAvailable ? `Commit to ${v.target}…` : "Review task" : "Merge…", kind: "go" };
     default: return null;
   }
 }
@@ -79,7 +81,7 @@ function Card(props: { view: TaskView; named: boolean; showProject?: boolean }) 
       <div class="card-m">
         <div class="card-t"><span data-tooltip-cut="">{v().task.title}</span></div>
         <Show when={props.showProject}><div class="card-project">{v().project.name}</div></Show>
-        <Show when={v().task.checkout.branch}><div class="card-b"><I n={v().task.checkout.kind === "worktree" ? "branch" : "folder"} s={12} /><span data-tooltip-cut="" class="mono trunc">{v().task.checkout.branch}</span><span class="type">{v().task.checkout.kind === "worktree" ? "Worktree" : "Project folder"}</span></div></Show>
+        <TaskBranch view={v()} />
         <Show when={routeLine()}>{label => <div class="card-b"><I n="cpu" s={12} /><span data-tooltip-cut="" class="trunc">{label()}</span></div>}</Show>
         <div class="card-s"><FactLine fact={cardFact(v())} cutHint /></div>
       </div>
@@ -128,7 +130,7 @@ function Board(props: { positionKey: string; summary?: ProjectSummary; views: Ta
   const ws = useWs();
   // Each sprint's tasks in the service's execution order, in the places they hold in their column.
   const columns = createMemo(() => columnsOf(props.views, ws.store.index()));
-  const columnLabel = (id: ColumnId, label: string) => id === "merge" && columns().merge.some(v => sameBranch(v.task, v.target)) ? "Ready to finish" : label;
+  const columnLabel = (id: ColumnId, label: string) => id === "merge" && (props.summary?.project.hasGit === false || columns().merge.some(v => v.project.hasGit === false || sameBranch(v.task, v.target))) ? "Ready to finish" : label;
   const quick = () => props.summary && !props.summary.offline && props.onQuick;
   const rows = (id: ColumnId): GroupedRow[] => props.grouped ? bySprint(columns()[id]) : columns()[id].map(view => ({ kind: "task", view }));
   let board!: HTMLDivElement;
@@ -255,23 +257,25 @@ function List(props: { views: TaskView[]; grouped: boolean; machine: string; spr
   return <RowList class="main-body ws-list" label="Tasks" items={rows()} keyOf={r => r.kind === "head" ? `h:${r.id}` : r.kind === "sprint" ? `s:${r.column}:${r.sprint.id}` : r.view.id} onKeyDown={onKey}
     render={r => {
       const row = r();
-      if (row.kind === "head") { const col = COLUMNS.find(c => c.id === row.id)!; return <h2 class={`sec-h ws-list-h ${col.tone}`}><I n={col.icon} s={14} class={col.tone ? undefined : "faint"} />{col.id === "merge" && props.views.some(v => v.column === "merge" && sameBranch(v.task, v.target)) ? "Ready to finish" : col.label} <span class="n">{(r() as typeof row).count}</span></h2>; }
+      if (row.kind === "head") { const col = COLUMNS.find(c => c.id === row.id)!; return <h2 class={`sec-h ws-list-h ${col.tone}`}><I n={col.icon} s={14} class={col.tone ? undefined : "faint"} />{col.id === "merge" && props.views.some(v => v.column === "merge" && (v.project.hasGit === false || sameBranch(v.task, v.target))) ? "Ready to finish" : col.label} <span class="n">{(r() as typeof row).count}</span></h2>; }
       if (row.kind === "sprint") return <SprintHead row={r() as typeof row} machine={props.machine} />;
       const v = () => (r() as typeof row).view;
       return <div class="lrow-shell" {...taskContextMenu(() => v().id)}><A class={`lrow${awaitsOwner(v()) ? " need-you" : ""}`} to={taskRoute(v())} aria-current={ws.selected() === v().id ? "true" : undefined} onKeyDown={e => { if (e.key === " ") { e.preventDefault(); ws.select(v().id); } }}>
         <I n={rowIcon(v())} s={14} class={awaitsOwner(v()) ? "st-warn" : v().fact.tone || "faint"} />
-        <Show when={props.showProject} fallback={<span data-tooltip-cut="" class="trunc w500">{v().task.title}</span>}>
-          <span class="board-list-title"><span data-tooltip-cut="" class="trunc w500">{v().task.title}</span><span data-tooltip-cut="" class="cap faint trunc">{v().project.name}</span></span>
-        </Show>
+        <span class="board-list-title"><span data-tooltip-cut="" class="trunc w500">{v().task.title}</span>
+          <span class="board-list-meta">
+            <Show when={props.showProject}><span data-tooltip-cut="" class="cap faint trunc">{v().project.name}</span></Show>
+            <TaskBranch view={v()} />
+          </span>
+        </span>
         <span class="cap faint trunc">{v().sprint ? sprintTitle(v().sprint!) : "Standalone"}</span>
-        <span class="mono trunc faint">{!v().task.checkout.branch ? "" : v().task.checkout.kind === "worktree" ? v().task.checkout.branch : `${v().task.checkout.branch} (project folder)`}</span>
         <span class={`st trunc ${cardFact(v()).tone}`}><span class="trunc" data-tooltip-cut="">{cardFact(v()).text}</span></span><span class="cap faint">{age(v().at, ws.store.clock())}</span>
       </A><TaskMenuButton view={v()} /></div>;
     }} />;
 }
 
 /** A task the queue is on: its title shortens here, and the link leads to the whole of it. */
-const QueueFact = (props: { view: TaskView; label: string; class: string }) => <A class={`l-fact ${props.class}`} to={taskRoute(props.view)} aria-label={`${props.label}: ${props.view.task.title}`}><span class="lab">{props.label}</span><b>{props.view.task.title}</b></A>;
+const QueueFact = (props: { view: TaskView; label: string; class: string }) => <A class={`l-fact ${props.class}`} to={taskRoute(props.view)} aria-label={`${props.label}: ${props.view.task.title}`}><span class="lab">{props.label}</span><b>{props.view.task.title}</b><TaskBranch view={props.view} /></A>;
 
 /** The queue's toolbar. Its one disabled reason is said by the strip below it, named by `reason`, so nothing here can grow. */
 function SprintBar(props: { summary: ProjectSummary; sprintId: string; reason: string }) {
@@ -288,7 +292,7 @@ function SprintBar(props: { summary: ProjectSummary; sprintId: string; reason: s
       <Show when={view().blocked > 0}><span class="l-fact l-fact-n"><span class="lab">Blocked</span><b>{view().blocked}</b></span></Show>
     </>}
     end={<>
-      <SprintTarget sprint={sprint()} summary={props.summary} class="l-tight-hide" />
+      <Show when={props.summary.project.hasGit !== false}><SprintTarget sprint={sprint()} summary={props.summary} class="l-tight-hide" /></Show>
       <Show when={sprint().planning === "created" && !sprint().archivedAt && !sprint().deletion}><SprintBlockers sprint={sprint()} /></Show>
       <A data-tooltip="" class="ib l-tight-hide" to={tab("planning")} aria-label="Sprint planning"><I n="pencil" s={14} /></A>
       <A data-tooltip="" class="ib l-tight-hide" to={tab("summary")} aria-label="Sprint summary"><I n="list" s={14} /></A>
@@ -297,7 +301,7 @@ function SprintBar(props: { summary: ProjectSummary; sprintId: string; reason: s
         <MenuItem icon="pencil" label="Sprint planning" onSelect={() => ws.go(tab("planning"))} />
         <MenuItem icon="list" label="Sprint summary" onSelect={() => ws.go(tab("summary"))} />
         <div class="mi-sep"></div>
-        <TargetChoices sprint={sprint()} summary={props.summary} />
+        <Show when={props.summary.project.hasGit !== false}><TargetChoices sprint={sprint()} summary={props.summary} /></Show>
       </Pop>
       <QueueButton sprint={sprint()} line small steady describedBy={props.reason} />
     </>} />;
@@ -334,7 +338,8 @@ function ScopeMenu(props: { summary: ProjectSummary; route: Extract<Route, { nam
 export function ProjectPage(props: { summary: ProjectSummary; route: Extract<Route, { name: "project" }> }) {
   const ws = useWs();
   const [filter, setFilter] = createSignal("");
-  const view = () => props.route.view ?? "board";
+  const hasGit = () => props.summary.project.hasGit !== false;
+  const view = () => props.route.view === "worktrees" && !hasGit() ? "git" : props.route.view ?? "board";
   const sprintId = () => props.route.scope.kind === "sprint" ? props.route.scope.id : null;
   const knownSprint = () => { const id = sprintId(); return id === null || props.summary.sprints.some(s => s.id === id); };
   const missing = () => {
@@ -361,7 +366,7 @@ export function ProjectPage(props: { summary: ProjectSummary; route: Extract<Rou
     (view() === "code" || (!!repo() && repo()?.hasGit !== false && ws.store.repositoryRead(props.summary.project.id)?.status !== "error"));
   const pickCheckout = (id: string) => ws.go({ ...props.route, checkout: id, file: undefined, line: undefined });
   const codeAt = (file: string, line?: number): Route => ({ ...at("code"), checkout: checkout()?.id, file, line });
-  const areas = () => SECONDARY.filter(t => ws.store.mode === "demo" || ws.can(capabilityOf("git_fetch")) || (t.id === "code" ? ws.can(FEATURES.editFiles) : !["git", "worktrees"].includes(t.id)));
+  const areas = () => SECONDARY.filter(t => (t.id !== "worktrees" || hasGit()) && (t.id === "git" && ws.can(capabilityOf("git_init")) || ws.store.mode === "demo" || ws.can(capabilityOf("git_fetch")) || (t.id === "code" ? ws.can(FEATURES.editFiles) : !["git", "worktrees"].includes(t.id))));
   // A narrow pane keeps Code and Git and the area in view; the others fold into a menu. A phone-width pane folds Code and
   // Git too, and away from the board it folds Board and List, so the scope, the open area and the menu always fit.
   const folds = (id: ProjectView) => id !== "code" && id !== "git";
@@ -402,7 +407,7 @@ export function ProjectPage(props: { summary: ProjectSummary; route: Extract<Rou
     head={<>
       <Toolbar class="pstrip"
         mid={<>
-          <Show when={isRepo() && repo() && checkout()} fallback={<ScopeMenu summary={props.summary} route={props.route} />}><CheckoutButton repo={repo()!} checkout={checkout()!} onPick={pickCheckout} /></Show>
+          <Show when={hasGit() && isRepo() && repo() && checkout()} fallback={<ScopeMenu summary={props.summary} route={props.route} />}><CheckoutButton repo={repo()!} checkout={checkout()!} onPick={pickCheckout} /></Show>
           <WorkViewTabs view={view()} at={at} hidden={!isWork()} />
           <div class="ptabs" role="tablist" aria-label="Project areas">
             <For each={areas()}>{t => <A class="ptab" classList={{ "l-compact-hide": folds(t.id) && view() !== t.id, "l-tight-hide": !folds(t.id) && view() !== t.id }} role="tab" to={at(t.id)} aria-selected={view() === t.id ? "true" : "false"}>{t.label}</A>}</For>
@@ -452,20 +457,14 @@ export function TaskMenu(props: { taskId: string | null; sprint?: Sprint; focusT
     return view ? taskActionsFor(view, ws) : [];
   });
   return <Pop id="m-task" class="pop-right" role="menu" label={props.sprint ? "Sprint actions" : "Task actions"} ref={props.ref} onKeyDown={e => {
-    const items = [...e.currentTarget.querySelectorAll<HTMLElement>("[role=menuitem]")];
-    const index = items.indexOf(document.activeElement as HTMLElement);
-    const key = e.key;
-    if (key === "Escape") { e.preventDefault(); e.stopPropagation(); e.currentTarget.hidePopover?.(); props.focusTrigger?.(); return; }
-    if (!items.length || !["ArrowDown", "ArrowUp", "Home", "End"].includes(key)) return;
-    e.preventDefault();
-    const next = key === "Home" ? 0 : key === "End" ? items.length - 1
-      : key === "ArrowDown" ? (index + 1) % items.length : (index <= 0 ? items.length : index) - 1;
-    items[next]?.focus();
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); e.currentTarget.hidePopover?.(); props.focusTrigger?.(); return; }
+    navigateMenu(e);
   }}>
     <Show when={props.sprint}>{s => <SprintLifecycleItems sprint={s()} focusTrigger={props.focusTrigger} />}</Show>
     <Keyed each={actions()} by={a => a.id}>{a => <>
       <Show when={a().id === "open_editor"}><div class="mi-sep" /></Show>
       <MenuItem actionId={a().id} icon={a().icon} label={a().label} sub={a().sub} keys={a().keys} danger={a().danger} disabled={a().why} onSelect={() => void a().run()} />
     </>}</Keyed>
+    <Show when={!props.sprint && props.taskId || undefined}>{id => <><div class="mi-sep" /><CopyObjectId menu object={{ kind: "task", id: id() }} /><button class="mi" role="menuitem" popovertarget="m-machine"><I n="laptop" />Machine</button></>}</Show>
   </Pop>;
 }

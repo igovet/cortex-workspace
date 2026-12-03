@@ -7,7 +7,16 @@ const css = (el, pseudo) => getComputedStyle(el, pseudo);
 const SKIP = '.ws-live';
 // What a closed disclosure holds is not on screen, whatever rectangle the engine reports for it.
 const folded = el => { const d = el.parentElement && el.parentElement.closest('details:not([open])'); return !!d && !(el.closest('summary') && d.contains(el.closest('summary'))); };
-const seen = el => { if ((SKIP && el.closest(SKIP)) || folded(el)) return false; const s = css(el); if (s.display === 'none' || s.visibility === 'hidden' || +s.opacity === 0) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+const seen = el => {
+  if ((SKIP && el.closest(SKIP)) || folded(el)) return false;
+  const s = css(el);
+  if (s.display === 'none' || s.visibility === 'hidden' || +s.opacity === 0) return false;
+  const r = el.getBoundingClientRect();
+  // The AT label stays available, but its intentional 1px clip has no visible text to audit.
+  if (el.classList.contains('ws-sr') && s.position === 'absolute' && r.width === 1 && r.height === 1 &&
+      s.overflowX === 'hidden' && s.overflowY === 'hidden' && s.clipPath === 'inset(50%)') return false;
+  return r.width > 0 && r.height > 0;
+};
 const name = el => { const c = typeof el.className === 'string' ? el.className.trim().split(/\s+/).slice(0, 2).join('.') : ''; return el.tagName.toLowerCase() + (c ? '.' + c : ''); };
 const label = el => (el.getAttribute('aria-label') || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 40);
 const scrollsX = s => s.overflowX === 'auto' || s.overflowX === 'scroll';
@@ -84,7 +93,7 @@ for (const b of barEls) {
   const baselines = [], fonts = new Set();
   // A mono label is drawn lower so that its capitals are centred (mockup-styles.css); its baseline is not the interface face's,
   // so it is held to label-fit's centring rule below instead of the shared baseline.
-  for (const c of visible.filter(c => c.matches('.btn, .sel, .scope-btn, .ptab, .tab'))) { const n = firstText(c); if (!n) continue; const g = document.createRange(); g.selectNodeContents(n); const rects = [...g.getClientRects()].filter(x => x.width > 1); if (new Set(rects.map(x => Math.round(x.top))).size > 1) problems.push(`wrapped label: "${label(c)}"`); const s = css(n.parentElement); if (s.fontFamily.startsWith('"Cousine"') || s.fontFamily.startsWith('Cousine')) continue; ctx.font = `${s.fontWeight} ${s.fontSize} ${s.fontFamily}`; fonts.add(s.fontSize); baselines.push(rects[0].top + ctx.measureText('x').fontBoundingBoxAscent); }
+  for (const c of visible.filter(c => c.matches('.btn, .sel, .scope-btn, .ptab, .tab'))) { const n = firstText(c); if (!n) continue; const g = document.createRange(); g.selectNodeContents(n); const rects = [...g.getClientRects()].filter(x => x.width > 1); if (new Set(rects.map(x => Math.round(x.top))).size > 1) problems.push(`wrapped label: "${label(c)}"`); const s = css(n.parentElement); if (s.fontFamily.startsWith('"JetBrains Mono"') || s.fontFamily.startsWith('JetBrains Mono')) continue; ctx.font = `${s.fontWeight} ${s.fontSize} ${s.fontFamily}`; fonts.add(s.fontSize); baselines.push(rects[0].top + ctx.measureText('x').fontBoundingBoxAscent); }
   const baseSpread = spread(baselines), centerSpread = spread(centers), heightSpread = spread(heights);
   bars.push({bar: b.dataset.bar, h: R(r.height), want, controls: visible.length, heights: [...new Set(heights)], heightSpread, centerSpread, baselineSpread: baseSpread});
   if (Math.abs(r.height - want) > .5) problems.push(`bar height ${b.dataset.bar}: ${R(r.height)} != ${want}`);

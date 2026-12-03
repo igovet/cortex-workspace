@@ -267,7 +267,10 @@ fn verify_bundle(a: &Adapter, engine: &str, node: &Path, home: &Path) -> CoreRes
     }
     Ok(true)
 }
-pub(crate) fn automatic(config: &Path, engine: &str) -> CoreResult<(Value, Value, Option<&'static str>)> {
+pub(crate) fn automatic(
+    config: &Path,
+    engine: &str,
+) -> CoreResult<(Value, Value, Option<&'static str>)> {
     let Some(bytes) = read_bytes(&config.join(format!("first-run-{engine}.json")), true)? else {
         return Ok((Value::Null, Value::Null, None));
     };
@@ -326,8 +329,15 @@ pub(crate) fn automatic(config: &Path, engine: &str) -> CoreResult<(Value, Value
     }
     let failed = matches!(phase, "setup_failed" | "catalog_failed" | "download_failed");
     let stage = if failed {
-        ["installing_adapter", "reading_connections", "connecting", "checking_saved_catalog", "refreshing_models"]
-            .into_iter().find(|stage| body["stage"] == *stage)
+        [
+            "installing_adapter",
+            "reading_connections",
+            "connecting",
+            "checking_saved_catalog",
+            "refreshing_models",
+        ]
+        .into_iter()
+        .find(|stage| body["stage"] == *stage)
     } else {
         None
     };

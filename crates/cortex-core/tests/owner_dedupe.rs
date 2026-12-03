@@ -287,7 +287,10 @@ fn coordinator_can_apply_an_answer_from_an_earlier_revision_without_reasking() {
         assert_eq!(old, "failed");
         Ok(())
     }).unwrap();
-    assert_eq!(latest(&s, &task, "ASSIGNMENT_RETRIED")["decided_by"], "coordinator");
+    assert_eq!(
+        latest(&s, &task, "ASSIGNMENT_RETRIED")["decided_by"],
+        "coordinator"
+    );
     assert_eq!(count(&s, &task, "ASSIGNMENT_RETRIED"), 1);
     assert_eq!(count(&s, &task, "USER_QUESTION_REQUESTED"), 0);
     s.read(|db| {
@@ -305,14 +308,21 @@ fn coordinator_can_apply_an_answer_from_an_earlier_revision_without_reasking() {
 fn a_clipped_owner_answer_authorizes_a_retry_only_when_delivered_in_full() {
     use cortex_core::recovery_context;
     let (_p, s, task) = started();
-    let question = format!("{}Keep the deprecated /v1/export endpoint for existing clients?",
-        "The export clients migrate on their own schedule and some still call it. ".repeat(5));
+    let question = format!(
+        "{}Keep the deprecated /v1/export endpoint for existing clients?",
+        "The export clients migrate on their own schedule and some still call it. ".repeat(5)
+    );
     assert!(question.chars().count() > 300);
     let decisive = "but keep the old endpoint until the migration finishes";
-    let answer = format!("{}Remove it in this release, {decisive}.",
-        "The local change may remove the export handler and its tests. ".repeat(7));
+    let answer = format!(
+        "{}Remove it in this release, {decisive}.",
+        "The local change may remove the export handler and its tests. ".repeat(7)
+    );
     assert!(answer[..answer.find(decisive).unwrap()].chars().count() > 400);
-    let huge = format!("{}only after the owner signs off.", "Remove it. ".repeat(400));
+    let huge = format!(
+        "{}only after the owner signs off.",
+        "Remove it. ".repeat(400)
+    );
     assert!(huge.chars().count() > recovery_context::OWNER_ANSWER_EVIDENCE_CHARS);
     s.write(|db| {
         answered(db, &task, "pq_huge", "Remove /v1/export?", &huge);
@@ -375,7 +385,13 @@ fn a_clipped_owner_answer_authorizes_a_retry_only_when_delivered_in_full() {
     })
     .unwrap();
     let retried = latest(&s, &task, "ASSIGNMENT_RETRIED");
-    assert_eq!((retried["decided_by"].as_str(), retried["owner_question_id"].as_str()), (Some("coordinator"), Some("pq_long")));
+    assert_eq!(
+        (
+            retried["decided_by"].as_str(),
+            retried["owner_question_id"].as_str()
+        ),
+        (Some("coordinator"), Some("pq_long"))
+    );
     assert_eq!(count(&s, &task, "ASSIGNMENT_RETRIED"), 1);
 }
 
@@ -524,7 +540,7 @@ fn a_duplicate_question_returns_the_earlier_answer() {
         Ok(())
     })
     .unwrap();
-    // Asked again with other spacing, case and option order.
+    // The full proposition and the ordered options match exactly.
     let again = s
         .write(|db| {
             skill_proposals::request(
@@ -533,9 +549,7 @@ fn a_duplicate_question_returns_the_earlier_answer() {
                 "t",
                 "coord",
                 "q2",
-                &json!({
-                "question":"как поступить с  планом спринта первой серии «Life Is Broken»",
-                "recommended":2,"options":[options[1], options[0]]}),
+                &json!({"question":question,"recommended":1,"options":options}),
             )
         })
         .unwrap();
@@ -572,7 +586,7 @@ fn a_duplicate_question_returns_the_earlier_answer() {
             let c = cortex_core::channels::issue_tx(db, "t", &owner, cortex_core::channels::Principal::Worker { assignment: "assignment" })?;
             cortex_core::channels::bind_session_tx(db, &c, "engine")?;
             waits::request_tx_bound(db, "t", &c.channel_id, "wq", &[waits::QuestionForm {
-                question: question.into(),
+                question: question.into(), description: None,
                 options: options.as_array().unwrap().clone(),
             }])
         })
@@ -607,6 +621,78 @@ fn a_duplicate_question_returns_the_earlier_answer() {
     .unwrap();
 }
 
+#[test]
+fn mixed_question_batches_preserve_reused_answers_on_both_entry_points() {
+    let p = Project::new();
+    let s = p.open();
+    let owner = TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
+    s.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
+        let ask = |key, args: Value| skill_proposals::request(db, &p.0, "t", "coord", key, &args);
+        let color = json!({"question":"Which color?","options":["Red","Blue"],"topic":"Color","recommended":1});
+        let old = ask("old", color.clone())?;
+        let old_id = old["question_id"].as_str().unwrap();
+        assert!(waits::answer_tx(db, "t", old_id, "Blue", "text", None)?);
+        let batch = ask("batch", json!({"questions":[
+            {"question":"Which size?","options":["Small","Large"],"recommended":1},
+            color,
+            {"question":"Which finish?","options":["Gloss","Matte"],"recommended":1}
+        ]}))?;
+        assert_eq!(batch["state"], "WAITING_USER");
+        assert_eq!(batch["answers"][0]["question_id"], old_id);
+        assert_eq!(batch["answers"][0]["index"], 1);
+        assert_eq!(batch["answers"][0]["answer"], "Blue");
+        let new_ids = batch["question_ids"].as_array().unwrap();
+        assert_eq!(new_ids.len(), 2);
+        assert!(!new_ids.iter().any(|id| id == old_id));
+        assert!(waits::answer_tx(db, "t", new_ids[0].as_str().unwrap(), "Large", "text", None)?);
+        assert_eq!(skill_proposals::continuation(db, "t", "coord", false)?.as_deref(), Some("open"));
+        let pending = cortex_core::recovery_context::snapshot(db, "t")?;
+        assert!(pending["latest_mixed_question_batch"].is_null());
+        assert!(waits::answer_tx(db, "t", new_ids[1].as_str().unwrap(), "Matte", "text", None)?);
+        let completed = cortex_core::recovery_context::snapshot(db, "t")?;
+        let answers = completed["latest_mixed_question_batch"].as_array().unwrap();
+        assert_eq!(answers.iter().map(|a| a["answer"].as_str().unwrap()).collect::<Vec<_>>(), ["Large","Blue","Matte"]);
+        let continuation = skill_proposals::continuation(db, "t", "coord", true)?.unwrap();
+        assert!(continuation.contains("Blue") && continuation.contains("Large") && continuation.contains("Matte"));
+
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'work','worker-backend-dev','Work','[]','[\"src\"]','execution','running','assignment',NULL)", [])?;
+        let c = cortex_core::channels::issue_tx(db, "t", &owner, cortex_core::channels::Principal::Worker { assignment: "assignment" })?;
+        cortex_core::channels::bind_session_tx(db, &c, "engine")?;
+        let forms = [
+            waits::QuestionForm {question: "Which label?".into(), description: None, options: vec![json!("A"), json!("B")]},
+            waits::QuestionForm {question: "Which color?".into(), description: None, options: vec![json!("Red"), json!("Blue")]},
+        ];
+        let topics = [None, Some("Color".into())];
+        let reply = waits::request_tx_bound_topics(db, "t", &c.channel_id, "worker-batch", &forms, &topics)?;
+        assert_eq!(reply["status"], "waiting_for_answer");
+        assert_eq!(reply["complete"], false);
+        assert_eq!(reply["answers"][0]["answer"], "Blue");
+        assert_eq!(reply["questions"].as_array().unwrap().len(), 1);
+        assert_eq!(waits::question_replay_tx(db, "t", &c.channel_id, "worker-batch", &forms, &topics)?, Some(reply.clone()));
+        assert!(waits::claim_tx(db, "t", "assignment", "engine")?.is_none());
+        let fresh = reply["question_id"].as_str().unwrap();
+        assert_ne!(fresh, old_id);
+        let original_author: String = db.query_row(
+            "SELECT json_extract(payload_json,'$.asked_by') FROM runtime_events
+             WHERE task_id='t' AND type='USER_QUESTION_REQUESTED' AND json_extract(payload_json,'$.question_id')=?",
+            [old_id], |r|r.get(0))?;
+        assert_eq!(original_author, "coordinator");
+        let wait = waits::current_tx(db, "t", "assignment")?.unwrap();
+        assert_eq!(wait["asked_by"], "backend-dev");
+        assert_eq!(wait["question_id"], fresh);
+        assert!(waits::answer_tx(db, "t", fresh, "B", "text", None)?);
+        let claim = waits::claim_tx(db, "t", "assignment", "engine")?.unwrap();
+        assert_eq!(claim["answer"][0]["question_id"], fresh);
+        assert_eq!(claim["answer"][0]["answer"], "B");
+        assert_eq!(claim["answer"][1]["question_id"], old_id);
+        assert_eq!(claim["answer"][1]["answer"], "Blue");
+        assert!(waits::claim_tx(db, "t", "assignment", "engine")?.is_none());
+        Ok(())
+    }).unwrap();
+}
+
 fn findings(items: &[(&str, &str)]) -> Value {
     json!(items
         .iter()
@@ -627,6 +713,13 @@ fn review_round(s: &Store, task: &str, revision: i64, n: i64, digest: &str, foun
             "project_digest":digest.repeat(64),"findings":found});
         db.execute("INSERT INTO runtime_nodes VALUES (?,?,?,'worker-code-reviewer','Review','[]','[\"**\"]','review','completed',?,?)",
             (task, revision, format!("_review_{n}"), format!("rv{revision}{n}"), result.to_string()))?;
+        lifecycle::event_tx(db, task, "REVIEW_PACKET", json!({
+            "assignment_ref":format!("rv{revision}{n}"),"packet":{"changed_files":{"files":found.as_array().unwrap().iter()
+                .flat_map(|finding| finding["files"].as_array().unwrap())
+                .map(|path| json!({"path":path,"required":true})).collect::<Vec<_>>()}},
+        }))?;
+        lifecycle::event_tx(db, task, "REVIEW_STARTED",
+            json!({"assignment_ref":format!("rv{revision}{n}"),"revision_digest":digest.repeat(64)}))?;
         review::advance_tx(db, task)
     })
     .unwrap();
@@ -744,24 +837,248 @@ fn new_problems_still_allow_rounds_and_repeated_ones_stop() {
     );
 }
 
-/// Life Is Broken t_282c3a4e: the Kling credits question was asked five times in other
-/// words after the owner answered. A near-duplicate returns the earlier answer; a
-/// different question is allowed; the capsule carries the owner's answers.
 #[test]
-fn a_near_duplicate_of_an_answered_question_returns_the_answer() {
-    let (_p, s, task) = started();
+fn coordinator_batch_retains_decision_context_until_and_after_answers() {
+    let project = Project::new();
+    let store = project.open();
+    TaskMachine::new(&store)
+        .create("t", "goal", "owner")
+        .unwrap();
+    let question = "The staged release passed its local checks. Compare `./checks/stage.md`.\n\nDeploy to staging?";
+    let other = "Production still runs the current release.\n\nKeep it running?";
+    let args = json!({"questions":[
+        {"question":question,"options":[{"label":"Deploy","detail":"Replace the staging release"},"Wait"],"recommended":1},
+        {"question":other,"options":["Keep running","Stop"],"recommended":1}
+    ]});
+    let ids = store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
+                [],
+            )?;
+            let receipt = skill_proposals::request(db, &project.0, "t", "coord", "ask", &args)?;
+            assert_eq!(receipt["state"], "WAITING_USER");
+            Ok(serde_json::from_value::<Vec<String>>(
+                receipt["question_ids"].clone(),
+            )?)
+        })
+        .unwrap();
+    drop(store);
+
+    let store = project.open();
+    store
+        .write(|db| {
+            assert_eq!(domain::task_tx(db, "t")?.0, TaskState::WaitingUser);
+            for (id, expected) in ids.iter().zip([question, other]) {
+                let (text, status): (String, String) = db.query_row(
+                    "SELECT text,status FROM pending_questions WHERE id=?",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!(text, expected);
+                assert_eq!(status, "open");
+            }
+            let first = &ids[0];
+            assert!(waits::answer_tx(db, "t", first, "Deploy", "text", None)?);
+            assert_eq!(domain::task_tx(db, "t")?.0, TaskState::WaitingUser);
+            assert!(waits::answer_tx(
+                db,
+                "t",
+                &ids[1],
+                "Keep running",
+                "text",
+                None,
+            )?);
+            assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Planning);
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+
+    project
+        .open()
+        .read(|db| {
+            let answers = cortex_core::recovery_context::owner_answers(db, "t")?;
+            assert_eq!(answers.len(), 2);
+            assert_eq!(answers[0].id, ids[1]);
+            assert_eq!(answers[0].question, other);
+            assert_eq!(answers[0].answer, "Keep running");
+            assert_eq!(answers[1].id, ids[0]);
+            assert_eq!(answers[1].question, question);
+            assert_eq!(answers[1].answer, "Deploy");
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn question_reuse_requires_exact_text_options_and_topic() {
+    let p = Project::new();
+    let s = p.open();
+    TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
     s.write(|db| {
-        answered(db, &task, "pq_kling1", "Kling credits are low. What price limit may I spend on generation?", "Limit is 5 credits per clip");
-        let opts = ["Close as is".to_owned(), "Read every file".to_owned()];
-        let near = waits::answered_question_tx(db, &task,
-            "What price limit may I spend on Kling generation, the credits are low?", &opts)?;
-        assert_eq!(near.map(|n| n.1).as_deref(), Some("Limit is 5 credits per clip"));
-        let other = waits::answered_question_tx(db, &task,
-            "Which branch should the release be cut from?", &["main".to_owned(), "dev".to_owned()])?;
-        assert!(other.is_none());
-        let ctx = cortex_core::recovery_context::snapshot(db, &task)?;
-        assert_eq!(ctx["owner_decisions_so_far"]["answers"][0]["answer"], "Limit is 5 credits per clip");
+        db.execute(
+            "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
+            [],
+        )?;
+        let question = "Нужно включить публикацию в stage?";
+        let options = vec![
+            json!({"label":"Да","detail":"Для тестового окружения"}),
+            json!("Нет"),
+        ];
+        let q = skill_proposals::request(
+            db,
+            &p.0,
+            "t",
+            "coord",
+            "first",
+            &json!({"question":question,"options":options,"topic":"stage","recommended":1}),
+        )?;
+        let id = q["question_id"].as_str().unwrap();
+        assert!(waits::answer_tx(db, "t", id, "Да", "text", None)?);
+        let find = |q: &str, options: Vec<Value>, topic| {
+            waits::answered_question_tx(
+                db,
+                "t",
+                &waits::QuestionForm {
+                    question: q.into(),
+                    description: None,
+                    options,
+                },
+                topic,
+            )
+        };
+        assert_eq!(
+            find(question, options.clone(), Some("stage"))?,
+            Some((id.into(), "Да".into()))
+        );
+        assert!(find(
+            "Нужно не включить публикацию в stage?",
+            options.clone(),
+            Some("stage")
+        )?
+        .is_none());
+        assert!(find(
+            "Нужно включить публикацию в production?",
+            options.clone(),
+            Some("stage")
+        )?
+        .is_none());
+        assert!(find(question, options.clone(), Some("production"))?.is_none());
+        assert!(find(question, options.clone(), None)?.is_none());
+        assert!(find(question, vec![json!("Да"), json!("Нет")], Some("stage"))?.is_none());
+        assert!(find(
+            question,
+            vec![options[0].clone(), json!("Отложить")],
+            Some("stage")
+        )?
+        .is_none());
+        assert!(find(question, options.into_iter().rev().collect(), Some("stage"))?.is_none());
+        let ctx = cortex_core::recovery_context::snapshot(db, "t")?;
+        assert_eq!(ctx["owner_decisions_so_far"]["answers"][0]["answer"], "Да");
+        let changed = skill_proposals::request(
+            db,
+            &p.0,
+            "t",
+            "coord",
+            "negated",
+            &json!({
+                "question":"Нужно не включить публикацию в stage?",
+                "options":[{"label":"Да","detail":"Для тестового окружения"},"Нет"],
+                "topic":"stage","recommended":1,
+            }),
+        )?;
+        assert_eq!(changed["state"], "WAITING_USER");
+        assert_ne!(changed["question_id"], id);
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+fn verified_owner_stage_gives_only_new_reviewed_work_a_budget() {
+    for case in [
+        "new",
+        "repeat",
+        "no_owner_answer",
+        "source_drift",
+        "replan",
+        "same_scope",
+    ] {
+        let (_p, store, task) = started();
+        let old_fix = "Retain the original edit point";
+        let old_file = "docs/audio.md";
+        let exhausted = findings(&[(old_file, old_fix)]);
+        for revision in 1..=12 {
+            let findings = if revision == 1 {
+                exhausted.clone()
+            } else {
+                findings(&[(old_file, &format!("Correct audio check {revision}"))])
+            };
+            review_round(&store, &task, revision, 1, "a", &findings);
+        }
+        assert_eq!(
+            latest(&store, &task, "AUTOMATIC_CONTINUATION")["reason"],
+            "review_cycle_limit"
+        );
+        store.write(|db| {
+            let verified = "b".repeat(64);
+            lifecycle::event_tx(db, &task, "PLAN_ACCEPTED",
+                json!({"revision":12,"plan":{"tasks":[{"scope":["docs/audio.md"]}]}}))?;
+            let approved = lifecycle::event_tx(db, &task, "WORKER_COMPLETED",
+                json!({"result":{"verdict":"APPROVE"}}))?;
+            lifecycle::event_tx(db, &task, "VERIFICATION_PASSED", json!({
+                "revision":12,"review_event":approved,"revision_digest":verified,
+                "observed_checkout_digest":verified,"source_evidence":{"kind":"live_checkout"},
+            }))?;
+            db.execute("INSERT INTO pending_questions(id,task_id,dedup_key,text,status,answer_text,answer_source,created_at)
+                VALUES ('cover',?,'cover','Which result?','answered','Choose a different deliverable','text','now')", [&task])?;
+            lifecycle::event_tx(db, &task, "USER_QUESTION_REQUESTED", json!({
+                "question_id":"cover","revision":12,"after_verification":true,
+                "resume_state":"PLANNING","coordinator":true,
+            }))?;
+            if case != "no_owner_answer" {
+                lifecycle::event_tx(db, &task, "USER_ANSWER_RECEIVED",
+                    json!({"question_id":"cover","answer_source":"text"}))?;
+                lifecycle::event_tx(db, &task, "COORDINATOR_ANSWER_CLAIMED",
+                    json!({"question_id":"cover"}))?;
+            }
+            if case == "replan" {
+                lifecycle::event_tx(db, &task, "REPLAN_REQUEST_ACCEPTED", json!({}))?;
+            }
+            lifecycle::event_tx(db, &task, "PLAN_ACCEPTED", json!({"revision":13}))?;
+            lifecycle::event_tx(db, &task, "EXECUTION_BASELINE", json!({
+                "revision":13,"kind":"observed","revision_digest":if case=="source_drift" {"c".repeat(64)} else {verified},
+                "incomplete":false,"metadata_only":false,"cap_reached":false,
+            }))?;
+            Ok(())
+        }).unwrap();
+        let new = findings(&[(
+            if case == "same_scope" {
+                old_file
+            } else {
+                "cover/image.jpg"
+            },
+            "Fix a review finding in the current result",
+        )]);
+        review_round(
+            &store,
+            &task,
+            13,
+            1,
+            "c",
+            if case == "repeat" { &exhausted } else { &new },
+        );
+        assert_eq!(fixes(&store, &task, 13), i64::from(case == "new"), "{case}");
+        assert_eq!(
+            count(&store, &task, "REVIEW_BUDGET_STARTED"),
+            usize::from(case == "new") as i64,
+            "{case}"
+        );
+        if case == "new" {
+            review_round(&store, &task, 14, 1, "d", &exhausted);
+            assert_eq!(fixes(&store, &task, 14), 0);
+            assert_eq!(count(&store, &task, "REVIEW_BUDGET_STARTED"), 1);
+        }
+    }
 }

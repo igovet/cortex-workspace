@@ -4,7 +4,7 @@
 use super::journey::*;
 use super::session::*;
 use crate::installed::util::*;
-use crate::json::{Res, Value, parse};
+use crate::json::{parse, Res, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -357,7 +357,10 @@ impl J {
             let facts = self.q("const t=document.querySelector('.terminal'), row=document.querySelector('.xterm-rows'), viewport=document.querySelector('.xterm-scrollable-element'); return JSON.stringify({theme:document.documentElement.dataset.theme,font:getComputedStyle(row).fontFamily,bg:getComputedStyle(t).backgroundColor,renderer:getComputedStyle(viewport).backgroundColor,width:row.clientWidth,height:row.clientHeight});")?;
             self.note("terminal_theme_facts", outcome_pairs(&facts));
             let ok = text(&facts, "theme") == theme.to_lowercase()
-                && text(&facts, "font").contains("Cousine")
+                && text(&facts, "font")
+                    .split(',')
+                    .next()
+                    .is_some_and(|face| face.trim_matches('"') == "JetBrains Mono")
                 && num(&facts, "width") > 0.0
                 && num(&facts, "height") > 0.0
                 && text(&facts, "bg") == text(&facts, "renderer");

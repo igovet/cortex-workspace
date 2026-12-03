@@ -115,7 +115,12 @@ fn remove_tree(path: &Path) -> std::io::Result<()> {
 fn count_tasks(project: &Path, state_home: &Path, channel: &str) -> Result<i64, String> {
     use cortex_core::{store::StoreRoot, OpenMode, Store, StoreChannel};
     let (state, channel) = match channel {
-        "dev" => (workspace_protocol::channel::dev().state_dir(state_home).join("state"), StoreChannel::Dev),
+        "dev" => (
+            workspace_protocol::channel::dev()
+                .state_dir(state_home)
+                .join("state"),
+            StoreChannel::Dev,
+        ),
         "release" => (state_home.to_owned(), StoreChannel::Release),
         _ => return Err("agent did not report a recognized project store channel".into()),
     };
@@ -124,7 +129,8 @@ fn count_tasks(project: &Path, state_home: &Path, channel: &str) -> Result<i64, 
         .map_err(|e| format!("task store location unavailable: {}", e.code()))?;
     let store = Store::open(key, OpenMode::LiveReadOnly)
         .map_err(|e| format!("cannot open the task store read-only: {}", e.code()))?;
-    store.read(|db| Ok(db.query_row("SELECT count(*) FROM tasks", [], |row| row.get(0))?))
+    store
+        .read(|db| Ok(db.query_row("SELECT count(*) FROM tasks", [], |row| row.get(0))?))
         .map_err(|e| format!("task count unavailable: {}", e.code()))
 }
 

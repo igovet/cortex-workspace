@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { applyNativeTaskDelta, type NativeTaskDelta, type NativeTaskSnapshot } from "../src";
+import { applyNativeTaskDelta, nativeTaskAt, type NativeTaskDelta, type NativeTaskSnapshot } from "../src";
 import type { Task } from "@cortex/workspace-contract";
 const task = { taskId: "t", version: "1" } as Task;
 const snapshot: NativeTaskSnapshot = { projectId: "p", generation: "g", highWatermark: "9007199254740993", version: "1", items: [task] };
@@ -16,4 +16,20 @@ it("fails closed on invalidation, a missing interval, cross-project stream, gene
   expect(() => applyNativeTaskDelta(snapshot, { ...delta, batch: { ...delta.batch, generation: "other" } })).toThrow();
   expect(() => applyNativeTaskDelta(snapshot, { ...delta, batch: { ...delta.batch, fromSequence: "9007199254740995" } })).toThrow();
   expect(() => applyNativeTaskDelta(snapshot, { ...delta, batch: { ...delta.batch, changes: [{ ...delta.batch.changes[0], baseVersion: "0" }] } })).toThrow();
+});
+it("resolves sparse task entries across a long burst without changing previous snapshots", () => {
+  const unrelated = {...task, taskId:"neighbor"};
+  const first = {...snapshot, items:[task, unrelated]};
+  let current = first;
+  for (let version = 2; version <= 75; version++) {
+    const sequence = String(BigInt(current.highWatermark) + 1n);
+    const nextTask = {...task, version:String(version)};
+    current = applyNativeTaskDelta(current, {...delta,batch:{...delta.batch,fromSequence:sequence,throughSequence:sequence,changes:[
+      {kind:"task",id:"t",baseVersion:String(version-1),newVersion:String(version),
+        operation:{type:"upsert",data:{kind:"task_projection",data:nextTask}}},
+    ]}});
+  }
+  expect(nativeTaskAt(first, "t")).toBe(task);
+  expect(nativeTaskAt(current, "neighbor")).toBe(unrelated);
+  expect(current.items).toEqual([{...task,version:"75"},unrelated]);
 });

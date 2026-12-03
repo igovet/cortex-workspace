@@ -1,5 +1,5 @@
 use super::locks::regular;
-use crate::{CoreResult, error::refuse};
+use crate::{error::refuse, CoreResult};
 use std::{
     fs,
     io::ErrorKind,
@@ -181,7 +181,9 @@ impl ProjectKey {
     /// Observe actual, fenced history relocation on an initializing open.
     /// A successful or failed relocation clears its active status on exit.
     pub fn observe_relocation(mut self, observe: impl Fn(bool) + Send + Sync + 'static) -> Self {
-        self.relocation = Some(RelocationObserver { update: Arc::new(observe) });
+        self.relocation = Some(RelocationObserver {
+            update: Arc::new(observe),
+        });
         self
     }
     pub(super) fn relocation_started(&self) -> Option<MovingHistory<'_>> {

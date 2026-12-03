@@ -8,11 +8,6 @@ fn main() {
     // This binary writes the native Codex launcher naming itself (first run and
     // per-session catalogue refresh), so it must also be that interpreter.
     workspace_service::native_codex_runtime::dispatch();
-    acp_main();
-}
-
-#[tokio::main]
-async fn acp_main() {
     if std::env::args().nth(1).as_deref()
         == Some(workspace_service::native_command_supervisor::MODE)
     {
@@ -24,6 +19,11 @@ async fn acp_main() {
             },
         );
     }
+    acp_main();
+}
+
+#[tokio::main]
+async fn acp_main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "project-stores") {
         match project_stores::run(&args[1..]) {
@@ -66,8 +66,13 @@ async fn acp_main() {
                         }
                     }
                 }
-                if let Err(error) = workspace_service::store_locations::configure(&environment.state) {
-                    eprintln!("cortex_acp: project store root unavailable: {}", error.code());
+                if let Err(error) =
+                    workspace_service::store_locations::configure(&environment.state)
+                {
+                    eprintln!(
+                        "cortex_acp: project store root unavailable: {}",
+                        error.code()
+                    );
                     std::process::exit(1);
                 }
                 // Detached like Python's daemon thread; it ends with the process.

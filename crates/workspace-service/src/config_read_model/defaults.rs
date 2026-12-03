@@ -252,7 +252,12 @@ pub(super) fn latest_snapshot(
         }
         // An id derived over launch details is shown as the stable id.
         let mut doc = doc;
-        for (e, stable) in doc["entries"].as_array_mut().into_iter().flatten().zip(stable_ids) {
+        for (e, stable) in doc["entries"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .zip(stable_ids)
+        {
             e["route"]["id"] = json!(stable);
         }
         return Ok(Some(doc));
@@ -273,7 +278,10 @@ mod tests {
         for effort in ["default", "engine_default", ""] {
             let mut raw = json!({"coordinator": {"engine":"codex-acp", "model":"m",
                 "parameters":{"thought_level":effort,"mode":"agent"}}});
-            assert_eq!(portable(&raw).unwrap()["parameters"], json!({"mode":"agent"}));
+            assert_eq!(
+                portable(&raw).unwrap()["parameters"],
+                json!({"mode":"agent"})
+            );
             assert_eq!(raw["coordinator"]["parameters"]["thought_level"], effort);
             raw["coordinator"]["parameters"]["mode"] = json!("");
             assert!(portable(&raw).is_err());

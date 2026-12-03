@@ -71,8 +71,10 @@ fn owner(root: &Path) -> io::Result<Option<Owner>> {
 }
 
 fn relocated_store(key: cortex_core::ProjectKey) -> bool {
-    key.home_directory()
-        .is_some_and(|home| key.resolve_existing().is_ok_and(|key| key.directory() == home))
+    key.home_directory().is_some_and(|home| {
+        key.resolve_existing()
+            .is_ok_and(|key| key.directory() == home)
+    })
 }
 
 pub fn check(root: &Path) -> io::Result<()> {

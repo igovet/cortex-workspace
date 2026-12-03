@@ -394,13 +394,18 @@ pub(super) fn read_db(db: &Connection, project: &str, params: &Value) -> CoreRes
                     .get("summary")
                     .filter(|v| truthy(v))
                     .or_else(|| p.get("text").filter(|v| truthy(v)))
-                    .or_else(|| failure.as_ref().and_then(|recorded| recorded.get("summary")))
+                    .or_else(|| {
+                        failure
+                            .as_ref()
+                            .and_then(|recorded| recorded.get("summary"))
+                    })
                     .map(worker_history::py_str)
                     .unwrap_or_default()
                     .chars()
                     .take(8000)
                     .collect::<String>();
-                let mut result = json!({"summary":summary,"checks":checks,"reportId":p["report_ref"]});
+                let mut result =
+                    json!({"summary":summary,"checks":checks,"reportId":p["report_ref"]});
                 if let Some(recorded) = &failure {
                     crate::native_results::add_failed_result_fields(&mut result, recorded);
                 }
@@ -422,7 +427,9 @@ pub(super) fn read_db(db: &Connection, project: &str, params: &Value) -> CoreRes
                 "attempt":if attempt.is_null(){Value::Null}else{json!({"n":attempt["attempt_no"],"of":total})},
                 "elapsedMs":null,"runningSince":if status=="working"{worker_history::at(db,&assignment["created_at"])?}else{Value::Null},
                 "context":null,"usage":null,"result":result});
-            if let Some(kind) = failure.as_ref().and_then(|recorded| recorded["blocker"].get("kind"))
+            if let Some(kind) = failure
+                .as_ref()
+                .and_then(|recorded| recorded["blocker"].get("kind"))
                 .filter(|kind| cortex_core::lifecycle::review::valid_blocker(kind))
             {
                 item["blockerKind"] = kind.clone();

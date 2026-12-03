@@ -45,7 +45,8 @@ pub fn reserve_tx(
         });
     }
     let sha256 = |digest: &str| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
-    if !sha256(digest) || arguments_digest.is_some_and(|digest| !sha256(digest)) || tool.is_empty() {
+    if !sha256(digest) || arguments_digest.is_some_and(|digest| !sha256(digest)) || tool.is_empty()
+    {
         return Err(CoreError::Refused("external_mcp_identity_invalid"));
     }
     db.execute(
@@ -56,7 +57,8 @@ pub fn reserve_tx(
             &c.channel_id,
             "external_call",
             digest,
-            json!({"complete":false,"read_only":read_only,"arguments_digest_v1":arguments_digest}).to_string(),
+            json!({"complete":false,"read_only":read_only,"arguments_digest_v1":arguments_digest})
+                .to_string(),
         ),
     )?;
     event_tx(

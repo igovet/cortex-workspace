@@ -61,8 +61,13 @@ fn base_profile(role: &str, access: &str) -> Option<&'static str> {
 }
 
 pub fn competency_sources(root: &Path) -> Res<BTreeMap<String, String>> {
-    let schema = parse(&read_text(&root.join("crates/cortex-engine/schema/tools.json"))?)?;
-    let tools = schema.req("tools")?.as_obj().ok_or("invalid tools schema")?;
+    let schema = parse(&read_text(
+        &root.join("crates/cortex-engine/schema/tools.json"),
+    )?)?;
+    let tools = schema
+        .req("tools")?
+        .as_obj()
+        .ok_or("invalid tools schema")?;
     let plan = tools
         .iter()
         .map(|(_, tool)| tool)
@@ -87,7 +92,11 @@ pub fn competency_sources(root: &Path) -> Res<BTreeMap<String, String>> {
                 .as_str()
                 .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_lowercase()))
                 .ok_or("invalid competency id")?;
-            let text = read_text(&root.join("agent-sources/competencies").join(format!("{id}.md")))?;
+            let text = read_text(
+                &root
+                    .join("agent-sources/competencies")
+                    .join(format!("{id}.md")),
+            )?;
             if py_strip(&text).is_empty() {
                 return Err(format!("empty competency source for {id}"));
             }

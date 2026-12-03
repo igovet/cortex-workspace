@@ -77,7 +77,9 @@ fn reset_matches_the_recorded_oracle_replies_all_bytes_and_modes() {
         let mut initial = case["initial"].clone();
         let unchanged = case["name"] == "no-change-still-backs-up";
         if unchanged {
-            initial["defaults.json"] = json!(oracle_delta::automatic(initial["defaults.json"].as_str().unwrap()));
+            initial["defaults.json"] = json!(oracle_delta::automatic(
+                initial["defaults.json"].as_str().unwrap()
+            ));
         }
         f.install(&initial);
         let actual = super::super::super::native::envelope(reset_with(
@@ -97,7 +99,10 @@ fn reset_matches_the_recorded_oracle_replies_all_bytes_and_modes() {
             oracle_delta::defaults_changed(&mut expected, &mut files);
             oracle_delta::baseline(&mut files);
             if unchanged {
-                let backup = format!("defaults.json.cortex-backup-{}", c["stamp"].as_str().unwrap());
+                let backup = format!(
+                    "defaults.json.cortex-backup-{}",
+                    c["stamp"].as_str().unwrap()
+                );
                 files[backup]["content"] = initial["defaults.json"].clone();
             }
         }

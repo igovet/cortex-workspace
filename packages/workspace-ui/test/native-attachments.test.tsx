@@ -50,7 +50,7 @@ async function attachState(operations: string[], path: string) {
   const root = document.createElement("div"); document.body.append(root);
   dispose = render(() => <Workspace port={p.port} />, root);
   await settle(); p.emit(projection("1", state)); await settle();
-  return document.querySelector<HTMLButtonElement>('[aria-label="Attach files"]')!;
+  return document.querySelector<HTMLButtonElement>(path ? '.work-dock [aria-label="Attach files"]' : '.task-conversation-column [aria-label="Attach files"]')!;
 }
 describe("each composer says its own reason", () => {
   it("a message to one worker says files cannot go to a single worker, not that attachments are unavailable on this machine", async () => {

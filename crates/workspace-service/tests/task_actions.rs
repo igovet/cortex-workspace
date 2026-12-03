@@ -25,7 +25,9 @@ impl Fixture {
         Self::with_routes(None).await
     }
 
-    async fn with_routes(routes: Option<std::sync::Arc<dyn workspace_service::native_runtime::NativeRoutes>>) -> Self {
+    async fn with_routes(
+        routes: Option<std::sync::Arc<dyn workspace_service::native_runtime::NativeRoutes>>,
+    ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         // Unix socket limits must not depend on the caller's TMPDIR.
         let base = std::env::temp_dir().join(format!(
@@ -51,7 +53,8 @@ impl Fixture {
         let service = match routes {
             Some(routes) => Service::bind_native(config, routes).await,
             None => Service::bind(config).await,
-        }.unwrap();
+        }
+        .unwrap();
         let id = service.register(&root, "Actions").await.unwrap()["projectId"]
             .as_str()
             .unwrap()
@@ -125,10 +128,17 @@ async fn sprint_close_reads_core_start_and_disputed_completion_before_archiving(
     let f = Fixture::new().await;
     let store = f.store();
     seed(&f, &store);
-    let sprint = |params: Value| f.service.machine(serde_json::from_value(json!({
-        "op":"product.sprint","projectId":f.id,"params":params
-    })).unwrap());
-    let created = sprint(json!({"action":"create","description":"Sprint"})).await.unwrap();
+    let sprint = |params: Value| {
+        f.service.machine(
+            serde_json::from_value(json!({
+                "op":"product.sprint","projectId":f.id,"params":params
+            }))
+            .unwrap(),
+        )
+    };
+    let created = sprint(json!({"action":"create","description":"Sprint"}))
+        .await
+        .unwrap();
     let id = &created["result"]["sprintId"];
     let read = || serde_json::from_slice::<Value>(&fs::read(f.path()).unwrap()).unwrap();
     let mut product = read();
@@ -143,22 +153,51 @@ async fn sprint_close_reads_core_start_and_disputed_completion_before_archiving(
     }).unwrap();
     let reply = sprint(close.clone()).await.unwrap();
     assert_eq!(reply["code"], "sprint_close_blocked", "{reply}");
-    assert!(reply["message"].as_str().unwrap().contains("task records disagree"), "{reply}");
+    assert!(
+        reply["message"]
+            .as_str()
+            .unwrap()
+            .contains("task records disagree"),
+        "{reply}"
+    );
     assert_eq!(read(), product);
-    store.write(|db| {
-        db.execute("DELETE FROM workspace_starts WHERE execution_id='preparing'", [])?;
-        db.execute("INSERT INTO tasks VALUES ('r1',?,'now')", [f.root.to_str()])?;
-        db.execute("INSERT INTO runtime_tasks(task_id,state,goal,created_at,updated_at)
-            VALUES ('r1','EXECUTING','Fixture','now','now')", [])?;
-        db.execute("INSERT INTO task_owners VALUES ('r1','owner',1,'now')", [])?;
-        db.execute("INSERT INTO acp_host_sessions VALUES ('s1',?,'r1','{}','{}','[]','now',NULL)", [f.root.to_str()])?;
-        db.execute("INSERT INTO workspace_executions VALUES ('started','t1','r1','s1',1,1,'now')", [])?;
-        db.execute("UPDATE workspace_tasks SET execution_id='started' WHERE task_id='t1'", [])?;
-        Ok(())
-    }).unwrap();
+    store
+        .write(|db| {
+            db.execute(
+                "DELETE FROM workspace_starts WHERE execution_id='preparing'",
+                [],
+            )?;
+            db.execute("INSERT INTO tasks VALUES ('r1',?,'now')", [f.root.to_str()])?;
+            db.execute(
+                "INSERT INTO runtime_tasks(task_id,state,goal,created_at,updated_at)
+            VALUES ('r1','EXECUTING','Fixture','now','now')",
+                [],
+            )?;
+            db.execute("INSERT INTO task_owners VALUES ('r1','owner',1,'now')", [])?;
+            db.execute(
+                "INSERT INTO acp_host_sessions VALUES ('s1',?,'r1','{}','{}','[]','now',NULL)",
+                [f.root.to_str()],
+            )?;
+            db.execute(
+                "INSERT INTO workspace_executions VALUES ('started','t1','r1','s1',1,1,'now')",
+                [],
+            )?;
+            db.execute(
+                "UPDATE workspace_tasks SET execution_id='started' WHERE task_id='t1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let reply = sprint(close.clone()).await.unwrap();
     assert_eq!(reply["code"], "sprint_close_blocked", "{reply}");
-    assert!(reply["message"].as_str().unwrap().contains("Core member (t1): started but not done"), "{reply}");
+    assert!(
+        reply["message"]
+            .as_str()
+            .unwrap()
+            .contains("Core member (t1): started but not done"),
+        "{reply}"
+    );
     assert_eq!(read(), product);
 
     // A saved Done overlay cannot hide contradictory authoritative evidence.
@@ -166,15 +205,32 @@ async fn sprint_close_reads_core_start_and_disputed_completion_before_archiving(
     fs::write(f.path(), serde_json::to_vec(&product).unwrap()).unwrap();
     let reply = sprint(close.clone()).await.unwrap();
     assert_eq!(reply["code"], "sprint_close_blocked", "{reply}");
-    assert!(reply["message"].as_str().unwrap().contains("execution or its effects have not settled"), "{reply}");
+    assert!(
+        reply["message"]
+            .as_str()
+            .unwrap()
+            .contains("execution or its effects have not settled"),
+        "{reply}"
+    );
     assert_eq!(read(), product);
-    store.write(|db| {
-        db.execute("UPDATE workspace_tasks SET execution_id='unknown-start' WHERE task_id='t1'", [])?;
-        Ok(())
-    }).unwrap();
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE workspace_tasks SET execution_id='unknown-start' WHERE task_id='t1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let reply = sprint(close).await.unwrap();
     assert_eq!(reply["code"], "sprint_close_blocked", "{reply}");
-    assert!(reply["message"].as_str().unwrap().contains("Core member (t1): task records disagree"), "{reply}");
+    assert!(
+        reply["message"]
+            .as_str()
+            .unwrap()
+            .contains("Core member (t1): task records disagree"),
+        "{reply}"
+    );
     assert_eq!(read(), product);
     f.service.stop().await.unwrap();
 }
@@ -184,17 +240,28 @@ async fn sprint_close_refuses_unproven_checks_and_unknown_effects_before_owner_r
     let f = Fixture::new().await;
     let store = f.store();
     seed(&f, &store);
-    let sprint = |params: Value| f.service.machine(serde_json::from_value(json!({
-        "op":"product.sprint","projectId":f.id,"params":params
-    })).unwrap());
-    let created = sprint(json!({"action":"create","description":"Sprint"})).await.unwrap();
+    let sprint = |params: Value| {
+        f.service.machine(
+            serde_json::from_value(json!({
+                "op":"product.sprint","projectId":f.id,"params":params
+            }))
+            .unwrap(),
+        )
+    };
+    let created = sprint(json!({"action":"create","description":"Sprint"}))
+        .await
+        .unwrap();
     let id = &created["result"]["sprintId"];
     let mut product = serde_json::from_slice::<Value>(&fs::read(f.path()).unwrap()).unwrap();
     product["sprints"][0]["taskIds"] = json!(["t1"]);
-    product["tasks"]["t1"] = json!({"sprintId":id,"title":"Evidenced member","status":"done","doneAt":1});
+    product["tasks"]["t1"] =
+        json!({"sprintId":id,"title":"Evidenced member","status":"done","doneAt":1});
     let save = |product: &Value| fs::write(f.path(), serde_json::to_vec(product).unwrap()).unwrap();
     let assert_unchanged = |product: &Value| {
-        assert_eq!(serde_json::from_slice::<Value>(&fs::read(f.path()).unwrap()).unwrap(), *product);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(f.path()).unwrap()).unwrap(),
+            *product
+        );
     };
     save(&product);
     store.write(|db| {
@@ -209,7 +276,11 @@ async fn sprint_close_refuses_unproven_checks_and_unknown_effects_before_owner_r
         Ok(())
     }).unwrap();
     let close = json!({"action":"close","sprintId":id,"confirmed":true});
-    for kind in [None, Some("VERIFICATION_PASSED"), Some("VERIFICATION_FAILED")] {
+    for kind in [
+        None,
+        Some("VERIFICATION_PASSED"),
+        Some("VERIFICATION_FAILED"),
+    ] {
         if let Some(kind) = kind {
             store.write(|db| {
                 cortex_core::lifecycle::event_tx(db, "r1", kind, json!({
@@ -220,7 +291,13 @@ async fn sprint_close_refuses_unproven_checks_and_unknown_effects_before_owner_r
         }
         let reply = sprint(close.clone()).await.unwrap();
         assert_eq!(reply["code"], "sprint_close_blocked", "{reply}");
-        assert!(reply["message"].as_str().unwrap().contains("missing or unsuccessful checks"), "{reply}");
+        assert!(
+            reply["message"]
+                .as_str()
+                .unwrap()
+                .contains("missing or unsuccessful checks"),
+            "{reply}"
+        );
         assert_unchanged(&product);
     }
     store.write(|db| {
@@ -233,7 +310,13 @@ async fn sprint_close_refuses_unproven_checks_and_unknown_effects_before_owner_r
     save(&product);
     let reply = sprint(close.clone()).await.unwrap();
     assert_eq!(reply["code"], "sprint_close_blocked", "{reply}");
-    assert!(reply["message"].as_str().unwrap().contains("execution or its effects have not settled"), "{reply}");
+    assert!(
+        reply["message"]
+            .as_str()
+            .unwrap()
+            .contains("execution or its effects have not settled"),
+        "{reply}"
+    );
     assert_unchanged(&product);
     store.write(|db| {
         assert_eq!(db.execute(
@@ -558,11 +641,22 @@ async fn close_commit_and_task_draft_do_not_copy_french_task_prose() {
             .current_dir(&f.root)
             .env("HOME", &f.base)
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false"])
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
             .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8(out.stdout).unwrap()
     };
     git(&["init", "-q", "-b", "main"]);
@@ -588,24 +682,35 @@ async fn close_commit_and_task_draft_do_not_copy_french_task_prose() {
         "sprintRunModeVersion":1
     }).to_string()).unwrap();
 
-    let started = f.call(json!({"action":"draft_integration_text","taskId":"t1","method":"commit",
-        "targetBranch":"main","paths":["upload.txt"],"summary":"Le chargement est réparé."})).await;
+    let started = f
+        .call(
+            json!({"action":"draft_integration_text","taskId":"t1","method":"commit",
+        "targetBranch":"main","paths":["upload.txt"],"summary":"Le chargement est réparé."}),
+        )
+        .await;
     assert_eq!(started["ok"], true, "{started}");
     let draft = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
-            let reply = f.call(json!({"action":"short_text_poll","taskId":"t1",
-                "jobId":started["result"]["jobId"]})).await;
+            let reply = f
+                .call(json!({"action":"short_text_poll","taskId":"t1",
+                "jobId":started["result"]["jobId"]}))
+                .await;
             assert_eq!(reply["ok"], true, "{reply}");
             if reply["result"]["state"] == "done" {
                 break reply["result"].clone();
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(draft["source"], "fallback");
     assert!(draft["route"].is_null());
     assert_eq!(draft["reason"], "no_routing", "{draft}");
-    assert_eq!(draft["text"]["message"], "Update 1 file\n\nChanged files:\n- `upload.txt` (+1 -1)");
+    assert_eq!(
+        draft["text"]["message"],
+        "Update 1 file\n\nChanged files:\n- `upload.txt` (+1 -1)"
+    );
 
     store.write(|db| {
         db.execute("INSERT INTO tasks VALUES ('r1',?,'now')", [f.root.to_str()])?;
@@ -619,56 +724,106 @@ async fn close_commit_and_task_draft_do_not_copy_french_task_prose() {
         Ok(())
     }).unwrap();
 
-    let closed = f.call(json!({"action":"close","taskId":"t1","choice":"as_is","confirmed":true})).await;
-    assert_eq!(closed["result"]["asIsCommit"]["committed"], true, "{closed}");
-    assert_eq!(git(&["log", "-1", "--format=%s"]).trim(), "Close task as is (not verified)");
+    let closed = f
+        .call(json!({"action":"close","taskId":"t1","choice":"as_is","confirmed":true}))
+        .await;
+    assert_eq!(
+        closed["result"]["asIsCommit"]["committed"], true,
+        "{closed}"
+    );
+    assert_eq!(
+        git(&["log", "-1", "--format=%s"]).trim(),
+        "Close task as is (not verified)"
+    );
     assert_eq!(git(&["show", "HEAD:upload.txt"]), "after\n");
 
     // Same runtime, fresh target: the previous path is history, even if it is
     // dirty again when the owner closes the second result.
     fs::write(f.root.join("upload.txt"), "unrelated owner edit\n").unwrap();
     fs::write(f.root.join("new.txt"), "second cycle only\n").unwrap();
-    let reopen = store.write(|db| {
-        let event = cortex_core::lifecycle::event_tx(db, "r1", "TASK_REOPENED",
-            json!({"origin":"owner_rework","resetChangesBase":true}))?;
-        cortex_core::lifecycle::event_tx(db, "r1", "NATIVE_PROJECT_WRITTEN",
-            json!({"path":"new.txt"}))?;
-        Ok(event)
-    }).unwrap();
+    let reopen = store
+        .write(|db| {
+            let event = cortex_core::lifecycle::event_tx(
+                db,
+                "r1",
+                "TASK_REOPENED",
+                json!({"origin":"owner_rework","resetChangesBase":true}),
+            )?;
+            cortex_core::lifecycle::event_tx(
+                db,
+                "r1",
+                "NATIVE_PROJECT_WRITTEN",
+                json!({"path":"new.txt"}),
+            )?;
+            Ok(event)
+        })
+        .unwrap();
     let mut product: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     product["tasks"]["t1"] = json!({
         "reworkEvent":reopen.to_string(),"sprintId":"s1","checkout":{"kind":"main"}
     });
     fs::write(&path, product.to_string()).unwrap();
 
-    let second = f.call(json!({"action":"close","taskId":"t1","choice":"as_is","confirmed":true})).await;
-    assert_eq!(second["result"]["asIsCommit"]["committed"], true, "{second}");
-    assert_eq!(git(&["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]), "new.txt\n");
+    let second = f
+        .call(json!({"action":"close","taskId":"t1","choice":"as_is","confirmed":true}))
+        .await;
+    assert_eq!(
+        second["result"]["asIsCommit"]["committed"], true,
+        "{second}"
+    );
+    assert_eq!(
+        git(&["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]),
+        "new.txt\n"
+    );
     assert_eq!(git(&["show", "HEAD:upload.txt"]), "after\n");
-    assert_eq!(git(&["status", "--porcelain", "--", "upload.txt"]), " M upload.txt\n");
+    assert_eq!(
+        git(&["status", "--porcelain", "--", "upload.txt"]),
+        " M upload.txt\n"
+    );
 
     // An unmerged restart must retain a prior write only when the retained
     // bytes still match. Without a hash the old path contributes no authority.
     use sha2::{Digest, Sha256};
     fs::write(f.root.join("retained.txt"), "verified retained bytes\n").unwrap();
     fs::write(f.root.join("changed.txt"), "different author's bytes\n").unwrap();
-    let reopen = store.write(|db| {
-        for (path, recorded) in [
-            ("retained.txt", "verified retained bytes\n"),
-            ("changed.txt", "old task bytes\n"),
-        ] {
-            cortex_core::lifecycle::event_tx(db, "r1", "NATIVE_PROJECT_WRITTEN",
-                json!({"path":path,"sha256":format!("{:x}", Sha256::digest(recorded))}))?;
-        }
-        cortex_core::lifecycle::event_tx(db, "r1", "TASK_REOPENED",
-            json!({"origin":"owner_rework","resetChangesBase":false}))
-    }).unwrap();
+    let reopen = store
+        .write(|db| {
+            for (path, recorded) in [
+                ("retained.txt", "verified retained bytes\n"),
+                ("changed.txt", "old task bytes\n"),
+            ] {
+                cortex_core::lifecycle::event_tx(
+                    db,
+                    "r1",
+                    "NATIVE_PROJECT_WRITTEN",
+                    json!({"path":path,"sha256":format!("{:x}", Sha256::digest(recorded))}),
+                )?;
+            }
+            cortex_core::lifecycle::event_tx(
+                db,
+                "r1",
+                "TASK_REOPENED",
+                json!({"origin":"owner_rework","resetChangesBase":false}),
+            )
+        })
+        .unwrap();
     product["tasks"]["t1"]["reworkEvent"] = json!(reopen.to_string());
     fs::write(&path, product.to_string()).unwrap();
-    let retained = f.call(json!({"action":"close","taskId":"t1","choice":"as_is","confirmed":true})).await;
-    assert_eq!(retained["result"]["asIsCommit"]["committed"], true, "{retained}");
-    assert_eq!(git(&["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]), "retained.txt\n");
-    assert_eq!(git(&["status", "--porcelain", "--", "changed.txt"]), "?? changed.txt\n");
+    let retained = f
+        .call(json!({"action":"close","taskId":"t1","choice":"as_is","confirmed":true}))
+        .await;
+    assert_eq!(
+        retained["result"]["asIsCommit"]["committed"], true,
+        "{retained}"
+    );
+    assert_eq!(
+        git(&["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]),
+        "retained.txt\n"
+    );
+    assert_eq!(
+        git(&["status", "--porcelain", "--", "changed.txt"]),
+        "?? changed.txt\n"
+    );
 }
 
 #[tokio::test]
@@ -704,6 +859,44 @@ async fn as_is_close_reports_a_commit_outcome_only_for_eligible_automatic_tasks(
         assert!(!f.root.join(".git").exists());
     }
 }
+
+#[tokio::test]
+async fn close_as_is_still_works_when_git_is_removed_after_task_start() {
+    let f = Fixture::new().await;
+    let store = f.store();
+    seed(&f, &store);
+
+    // The task was created while the project was a Git checkout.  Removing Git
+    // later must only remove integration controls.  It must not turn the
+    // owner-owned close-as-is action into a Git operation or a refusal.
+    let init = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&f.root)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let path = f.path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        json!({
+            "tasks":{"t1":{"sprintId":"s1","checkout":{"kind":"main","branch":"main"},"status":"working"}},
+            "sprints":[{"id":"s1","runMode":"manual"}],
+            "sprintRunModeVersion":1
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::remove_dir_all(f.root.join(".git")).unwrap();
+
+    let reply = f
+        .call(json!({"action":"close","taskId":"t1","choice":"as_is","confirmed":true}))
+        .await;
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["done"], true, "{reply}");
+    assert!(!f.root.join(".git").exists());
+}
+
 #[tokio::test]
 async fn owner_deletion_matches_without_an_engine() {
     let fixture: Value =
@@ -791,12 +984,23 @@ fn worktree_git(root: &Path, argv: &[&str]) -> String {
     let done = std::process::Command::new("git")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args(["-c", "core.hooksPath=/dev/null", "-c", "user.name=Test",
-               "-c", "user.email=test@example.invalid"])
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
         .current_dir(root)
         .args(argv)
-        .output().unwrap();
-    assert!(done.status.success(), "{argv:?}: {}", String::from_utf8_lossy(&done.stderr));
+        .output()
+        .unwrap();
+    assert!(
+        done.status.success(),
+        "{argv:?}: {}",
+        String::from_utf8_lossy(&done.stderr)
+    );
     String::from_utf8(done.stdout).unwrap().trim().into()
 }
 
@@ -857,61 +1061,107 @@ async fn worktree_start_requires_git_without_blocking_project_folder_tasks() {
 
     let server = tokio::spawn(f.service.clone().serve());
     let mut client = connect(f.service.socket_path()).await.unwrap();
-    let call = |operation: &str, target: &str, id: &str, version: &str, payload: Value| json!({
-        "jsonrpc":"2.0","id":id,"method":"workspace","params":{
-            "protocol":{"major":1,"minor":8},"requestId":id,"projectId":f.id,
-            "actorId":"fixture","operation":operation,"target":target,
-            "ownerEpoch":null,"expectedVersion":version,"payload":payload,
-        }
-    });
-    write_frame(&mut client, &call("tasks.create", &f.id, "create-tree", "0",
-        json!({"description":"Dedicated checkout","checkout":{"kind":"worktree"}})))
-        .await.unwrap();
+    let call = |operation: &str, target: &str, id: &str, version: &str, payload: Value| {
+        json!({
+            "jsonrpc":"2.0","id":id,"method":"workspace","params":{
+                "protocol":{"major":1,"minor":8},"requestId":id,"projectId":f.id,
+                "actorId":"fixture","operation":operation,"target":target,
+                "ownerEpoch":null,"expectedVersion":version,"payload":payload,
+            }
+        })
+    };
+    write_frame(
+        &mut client,
+        &call(
+            "tasks.create",
+            &f.id,
+            "create-tree",
+            "0",
+            json!({"description":"Dedicated checkout","checkout":{"kind":"worktree"}}),
+        ),
+    )
+    .await
+    .unwrap();
     let created = read_frame(&mut client).await.unwrap();
-    let draft = created["result"]["target"].as_str().unwrap_or_else(|| panic!("{created}"));
+    let draft = created["result"]["target"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"));
     let worktree_draft = draft.to_owned();
     let start = call("tasks.start", &worktree_draft, "start-tree", "1", json!({}));
     for _ in 0..2 {
         write_frame(&mut client, &start).await.unwrap();
         let reply = read_frame(&mut client).await.unwrap();
-        assert_eq!(reply, json!({
-            "jsonrpc":"2.0","id":"start-tree","error":{
-                "code":-32000,
-                "message":"A separate worktree needs a Git repository. Initialize Git or choose Project folder.",
-                "data":{"kind":"worktree_start","reason":"worktree_git_required"},
-            }
-        }));
+        assert_eq!(
+            reply,
+            json!({
+                "jsonrpc":"2.0","id":"start-tree","error":{
+                    "code":-32000,
+                    "message":"A separate worktree needs a Git repository. Initialize Git or choose Project folder.",
+                    "data":{"kind":"worktree_start","reason":"worktree_git_required"},
+                }
+            })
+        );
     }
-    store.read(|db| {
-        for table in ["runtime_tasks", "workspace_executions", "task_workspaces"] {
-            let count: i64 = db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
-            assert_eq!(count, 0, "{table}");
-        }
-        Ok(())
-    }).unwrap();
+    store
+        .read(|db| {
+            for table in ["runtime_tasks", "workspace_executions", "task_workspaces"] {
+                let count: i64 =
+                    db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+                assert_eq!(count, 0, "{table}");
+            }
+            Ok(())
+        })
+        .unwrap();
     assert!(!f.root.join(".git").exists());
-    assert!(fs::read_dir(&directory).is_ok_and(|mut entries| entries.next().is_none())
-        || !directory.exists());
+    assert!(
+        fs::read_dir(&directory).is_ok_and(|mut entries| entries.next().is_none())
+            || !directory.exists()
+    );
 
-    write_frame(&mut client, &call("tasks.create", &f.id, "create-main", "0",
-        json!({"description":"Project folder checkout","checkout":{"kind":"main"}})))
-        .await.unwrap();
+    write_frame(
+        &mut client,
+        &call(
+            "tasks.create",
+            &f.id,
+            "create-main",
+            "0",
+            json!({"description":"Project folder checkout","checkout":{"kind":"main"}}),
+        ),
+    )
+    .await
+    .unwrap();
     let created = read_frame(&mut client).await.unwrap();
-    let draft = created["result"]["target"].as_str().unwrap_or_else(|| panic!("{created}"));
-    write_frame(&mut client, &call("tasks.start", draft, "start-main", "1", json!({})))
-        .await.unwrap();
+    let draft = created["result"]["target"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"));
+    write_frame(
+        &mut client,
+        &call("tasks.start", draft, "start-main", "1", json!({})),
+    )
+    .await
+    .unwrap();
     let started = read_frame(&mut client).await.unwrap();
     assert_eq!(started["result"]["outcome"], "recorded", "{started}");
 
     worktree_git(&f.root, &["init", "-b", "main"]);
-    let unborn = call("tasks.start", &worktree_draft, "start-unborn", "1", json!({}));
+    let unborn = call(
+        "tasks.start",
+        &worktree_draft,
+        "start-unborn",
+        "1",
+        json!({}),
+    );
     write_frame(&mut client, &unborn).await.unwrap();
     let reply = read_frame(&mut client).await.unwrap();
-    assert_eq!(reply["error"], json!({
-        "code":-32000,
-        "message":"A separate worktree needs a commit. Make the first commit or choose Project folder.",
-        "data":{"kind":"worktree_start","reason":"worktree_head_unborn"},
-    }), "{reply}");
+    assert_eq!(
+        reply["error"],
+        json!({
+            "code":-32000,
+            "message":"A separate worktree needs a commit. Make the first commit or choose Project folder.",
+            "data":{"kind":"worktree_start","reason":"worktree_head_unborn"},
+        }),
+        "{reply}"
+    );
 
     drop(client);
     f.service.stop().await.unwrap();
@@ -930,7 +1180,8 @@ async fn owner_rework_uses_the_current_target_and_reopens_sprint_membership() {
         let f = Fixture::with_routes(Some(std::sync::Arc::new(ReworkRoute))).await;
         let response = |op: &str, params: Value| {
             let service = f.service.clone();
-            let request = serde_json::from_value(json!({"op":op,"projectId":f.id,"params":params})).unwrap();
+            let request =
+                serde_json::from_value(json!({"op":op,"projectId":f.id,"params":params})).unwrap();
             async move { service.machine(request).await.unwrap() }
         };
         let store = f.store();
@@ -940,35 +1191,73 @@ async fn owner_rework_uses_the_current_target_and_reopens_sprint_membership() {
         worktree_git(&f.root, &["commit", "-m", "initial"]);
         let initial = worktree_git(&f.root, &["rev-parse", "HEAD"]);
         let directory = f.base.join("trees");
-        let settings = response("machine.update", json!({"patch":{"worktreeRoot":directory}})).await;
+        let settings = response(
+            "machine.update",
+            json!({"patch":{"worktreeRoot":directory}}),
+        )
+        .await;
         assert_eq!(settings["ok"], true, "{settings}");
         f.service.activate(&f.id).await.unwrap();
         let actor = format!("uid:{}", unsafe { libc::geteuid() });
-        let command = |operation: &str, target: &str, request: &str, expected: &str, payload: Value| json!({
-            "protocol":{"major":1,"minor":8},"requestId":request,"projectId":f.id,
-            "actorId":actor,"operation":operation,"target":target,
-            "ownerEpoch":null,"expectedVersion":expected,"payload":payload,
-        });
+        let command =
+            |operation: &str, target: &str, request: &str, expected: &str, payload: Value| {
+                json!({
+                    "protocol":{"major":1,"minor":8},"requestId":request,"projectId":f.id,
+                    "actorId":actor,"operation":operation,"target":target,
+                    "ownerEpoch":null,"expectedVersion":expected,"payload":payload,
+                })
+            };
         let task = |kind: &str, create_key: &str, start_key: &str| {
-            let t = workspace::create_draft(&store, &f.id, &actor, &command(
-                "tasks.create", &f.id, create_key, "0",
-                json!({"description":"Fixture","checkout":{"kind":kind}}),
-            )).unwrap().receipt["target"].as_str().unwrap().to_owned();
+            let t = workspace::create_draft(
+                &store,
+                &f.id,
+                &actor,
+                &command(
+                    "tasks.create",
+                    &f.id,
+                    create_key,
+                    "0",
+                    json!({"description":"Fixture","checkout":{"kind":kind}}),
+                ),
+            )
+            .unwrap()
+            .receipt["target"]
+                .as_str()
+                .unwrap()
+                .to_owned();
             let start = command("tasks.start", &t, start_key, "1", json!({}));
             let admitted = if kind == "main" {
                 workspace::start_native(&store, &f.id, &actor, &start)
             } else {
                 workspace::start_native_worktree(&store, &f.id, &actor, &start, &directory)
-            }.unwrap();
+            }
+            .unwrap();
             (t, admitted)
         };
         let (task, admission) = task(kind, "create-old", "start-old");
         let (dependent, downstream) = {
-            let draft = workspace::create_draft(&store, &f.id, &actor, &command(
-                "tasks.create", &f.id, "create-next", "0", json!({"description":"Depends on old result"}),
-            )).unwrap().receipt["target"].as_str().unwrap().to_owned();
+            let draft = workspace::create_draft(
+                &store,
+                &f.id,
+                &actor,
+                &command(
+                    "tasks.create",
+                    &f.id,
+                    "create-next",
+                    "0",
+                    json!({"description":"Depends on old result"}),
+                ),
+            )
+            .unwrap()
+            .receipt["target"]
+                .as_str()
+                .unwrap()
+                .to_owned();
             let start = command("tasks.start", &draft, "start-next", "1", json!({}));
-            (draft, workspace::start_native(&store, &f.id, &actor, &start).unwrap())
+            (
+                draft,
+                workspace::start_native(&store, &f.id, &actor, &start).unwrap(),
+            )
         };
         let execution = admission["receipt"]["target"].as_str().unwrap();
         let runtime = admission["task"].as_str().unwrap();
@@ -982,7 +1271,10 @@ async fn owner_rework_uses_the_current_target_and_reopens_sprint_membership() {
         let old_tree = worktrees::owned(&store, &f.id, &task).unwrap();
         if let Some(tree) = &old_tree {
             if close == "merged" {
-                worktree_git(&f.root, &["worktree", "remove", tree.path.to_str().unwrap()]);
+                worktree_git(
+                    &f.root,
+                    &["worktree", "remove", tree.path.to_str().unwrap()],
+                );
             } else {
                 fs::write(tree.path.join("landed"), "old task change").unwrap();
                 worktree_git(&tree.path, &["add", "landed"]);
@@ -1018,7 +1310,9 @@ async fn owner_rework_uses_the_current_target_and_reopens_sprint_membership() {
             }
             record["baseRevision"] = json!(initial);
             fs::write(f.path(), serde_json::to_vec(&closed).unwrap()).unwrap();
-            let result = f.call(json!({"action":"close","choice":close,"confirmed":true,"taskId":task})).await;
+            let result = f
+                .call(json!({"action":"close","choice":close,"confirmed":true,"taskId":task}))
+                .await;
             assert_eq!(result["ok"], true, "{result}");
             closed = serde_json::from_slice(&fs::read(f.path()).unwrap()).unwrap();
             let saved = &closed["tasks"][&task];
@@ -1026,7 +1320,11 @@ async fn owner_rework_uses_the_current_target_and_reopens_sprint_membership() {
             assert_eq!(saved["notVerifiedByCortex"], true);
             assert_eq!(
                 saved["alreadyInTargetBranch"],
-                if close == "already_in_target" { json!("main") } else { Value::Null },
+                if close == "already_in_target" {
+                    json!("main")
+                } else {
+                    Value::Null
+                },
             );
         } else if kind == "worktree" {
             closed["tasks"][&task]["conflict"] = json!("none");
@@ -1044,9 +1342,13 @@ async fn owner_rework_uses_the_current_target_and_reopens_sprint_membership() {
         let projected = &read["result"]["tasks"][&task];
         assert_eq!(projected["reworkAvailable"], true, "{read}");
         assert_eq!(projected["reworkWarnings"], json!(["dependents_started"]));
-        let upload = response("product.attachment", json!({"action":"upload","files":[
-            {"name":"notes.txt","mimeType":"text/plain","data":"bm90ZXM="},
-        ]})).await;
+        let upload = response(
+            "product.attachment",
+            json!({"action":"upload","files":[
+                {"name":"notes.txt","mimeType":"text/plain","data":"bm90ZXM="},
+            ]}),
+        )
+        .await;
         assert_eq!(upload["ok"], true, "{upload}");
         let request = json!({
             "action":"rework","taskId":task,"requestId":"explicit-rework","text":"Do it again.",
@@ -1055,17 +1357,29 @@ async fn owner_rework_uses_the_current_target_and_reopens_sprint_membership() {
             "ownerEpoch":projected["reworkOwnerEpoch"],
         });
         assert_eq!(
-            f.service.prompt_execution(&f.id, execution, "Late ordinary message", Some("late"), json!([]))
-                .await.unwrap_err().to_string(),
+            f.service
+                .prompt_execution(
+                    &f.id,
+                    execution,
+                    "Late ordinary message",
+                    Some("late"),
+                    json!([])
+                )
+                .await
+                .unwrap_err()
+                .to_string(),
             "task_not_resumable",
         );
-        assert_eq!(f.call(json!({"action":"reopen","taskId":task})).await["code"], "task_not_resumable");
+        assert_eq!(
+            f.call(json!({"action":"reopen","taskId":task})).await["code"],
+            "task_not_resumable"
+        );
         for (key, value, refusal) in [
-            ("text",json!(" \n "),"invalid_message"),
-            ("attachments",json!([{}]),"invalid_attachments"),
-            ("expectedVersion",json!("0"),"stale_version"),
-            ("ownerEpoch",json!("0"),"stale_epoch"),
-            ("somethingElse",json!(true),"invalid_request"),
+            ("text", json!(" \n "), "invalid_message"),
+            ("attachments", json!([{}]), "invalid_attachments"),
+            ("expectedVersion", json!("0"), "stale_version"),
+            ("ownerEpoch", json!("0"), "stale_epoch"),
+            ("somethingElse", json!(true), "invalid_request"),
         ] {
             let mut bad = request.clone();
             bad[key] = value;
@@ -1092,7 +1406,10 @@ async fn owner_rework_uses_the_current_target_and_reopens_sprint_membership() {
         assert_eq!(paused["code"], "task_archived", "{paused}");
         assert_eq!(paused["message"], "Restore the task first.", "{paused}");
         let archived_board = response("product.board", json!({})).await;
-        assert_eq!(archived_board["result"]["tasks"][&task]["reworkAvailable"], false);
+        assert_eq!(
+            archived_board["result"]["tasks"][&task]["reworkAvailable"],
+            false
+        );
         let restored = f.call(json!({"action":"restore","taskId":task})).await;
         assert_eq!(restored["ok"], true, "{restored}");
         let reply = f.call(request.clone()).await;
@@ -1109,7 +1426,11 @@ async fn owner_rework_uses_the_current_target_and_reopens_sprint_membership() {
         }
         assert_eq!(reply["result"]["baseRevision"], advanced);
         let changes = response("repo.snapshot", json!({})).await;
-        assert_eq!(changes["result"]["taskDiffs"][&task]["files"], json!([]), "{changes}");
+        assert_eq!(
+            changes["result"]["taskDiffs"][&task]["files"],
+            json!([]),
+            "{changes}"
+        );
         assert_eq!(f.call(request.clone()).await, reply);
         let board = response("product.board", json!({})).await;
         let working = &board["result"]["tasks"][&task];
@@ -1118,23 +1439,43 @@ async fn owner_rework_uses_the_current_target_and_reopens_sprint_membership() {
         }
         assert!(working["prAttempt"].is_null(), "{board}");
         assert_eq!(working["reworkAvailable"], false, "{board}");
-        assert_eq!(board["result"]["sprints"][0]["queueState"], "paused", "{board}");
+        assert_eq!(
+            board["result"]["sprints"][0]["queueState"], "paused",
+            "{board}"
+        );
         // The durable event also recovers a lost overlay replacement.
         fs::write(f.path(), serde_json::to_vec(&closed).unwrap()).unwrap();
         let recovered = response("product.board", json!({})).await;
-        assert_eq!(recovered["result"]["tasks"][&task]["baseRevision"], advanced);
+        assert_eq!(
+            recovered["result"]["tasks"][&task]["baseRevision"],
+            advanced
+        );
         assert!(recovered["result"]["tasks"][&task]["integration"].is_null());
         let changes = response("repo.snapshot", json!({})).await;
-        assert_eq!(changes["result"]["taskDiffs"][&task]["files"], json!([]), "{changes}");
-        let sprint_close = response("product.sprint", json!({"action":"close","sprintId":"sprint","confirmed":true})).await;
+        assert_eq!(
+            changes["result"]["taskDiffs"][&task]["files"],
+            json!([]),
+            "{changes}"
+        );
+        let sprint_close = response(
+            "product.sprint",
+            json!({"action":"close","sprintId":"sprint","confirmed":true}),
+        )
+        .await;
         assert_eq!(sprint_close["code"], "rework_pending", "{sprint_close}");
         let checkout = if let Some(old) = old_tree {
             let current = worktrees::owned(&store, &f.id, &task).unwrap().unwrap();
             assert_ne!(current.path, old.path);
             assert_eq!(old.path.exists(), close == "already_in_target");
             assert_eq!(current.base_sha, advanced);
-            assert_eq!(worktree_git(&current.path, &["rev-parse", "HEAD"]), advanced);
-            assert_eq!(fs::read_to_string(current.path.join("tracked")).unwrap(), "advanced target");
+            assert_eq!(
+                worktree_git(&current.path, &["rev-parse", "HEAD"]),
+                advanced
+            );
+            assert_eq!(
+                fs::read_to_string(current.path.join("tracked")).unwrap(),
+                "advanced target"
+            );
             current.path
         } else {
             assert_eq!(worktree_git(&f.root, &["rev-parse", "HEAD"]), advanced);
@@ -1142,41 +1483,52 @@ async fn owner_rework_uses_the_current_target_and_reopens_sprint_membership() {
         };
         fs::write(checkout.join("new-edit"), "second cycle only").unwrap();
         let changes = response("repo.snapshot", json!({})).await;
-        let files = changes["result"]["taskDiffs"][&task]["files"].as_array().unwrap();
+        let files = changes["result"]["taskDiffs"][&task]["files"]
+            .as_array()
+            .unwrap();
         assert_eq!(files.len(), 1, "{changes}");
         assert_eq!(files[0]["path"], "new-edit", "{changes}");
-        store.read(|db| {
-            let (origin, integration, base): (String,Option<String>,String) = db.query_row(
-                "SELECT json_extract(payload_json,'$.origin'),
+        store
+            .read(|db| {
+                let (origin, integration, base): (String, Option<String>, String) = db.query_row(
+                    "SELECT json_extract(payload_json,'$.origin'),
                     json_extract(payload_json,'$.closed.integration.commit'),
                     json_extract(payload_json,'$.baseRevision') FROM runtime_events
-                 WHERE type='TASK_REOPENED' AND task_id=?", [runtime],
-                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
-            )?;
-            assert_eq!(origin, "owner_rework");
-            assert_eq!(integration.as_deref(), (close == "merged").then_some(initial.as_str()));
-            assert_eq!(base, advanced);
-            if close == "already_in_target" {
-                let pr: String = db.query_row(
+                 WHERE type='TASK_REOPENED' AND task_id=?",
+                    [runtime],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                assert_eq!(origin, "owner_rework");
+                assert_eq!(
+                    integration.as_deref(),
+                    (close == "merged").then_some(initial.as_str())
+                );
+                assert_eq!(base, advanced);
+                if close == "already_in_target" {
+                    let pr: String = db.query_row(
                     "SELECT json_extract(payload_json,'$.closed.prAttempt.url') FROM runtime_events
                      WHERE type='TASK_REOPENED' AND task_id=?",
                     [runtime], |r| r.get(0),
                 )?;
-                assert_eq!(pr, "https://github.com/owner/repo/pull/7");
-                let saved: Value = serde_json::from_slice(&fs::read(f.path()).unwrap()).unwrap();
-                // The on-disk pre-reopen overlay was deliberately restored above;
-                // replay must still project the confirmed attempt as historical.
-                assert_eq!(saved["tasks"][&task]["prAttempt"]["url"], pr);
-                assert!(recovered["result"]["tasks"][&task]["prAttempt"].is_null());
-            }
-            let source: i64 = db.query_row(
-                "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='USER_STEERING'
+                    assert_eq!(pr, "https://github.com/owner/repo/pull/7");
+                    let saved: Value =
+                        serde_json::from_slice(&fs::read(f.path()).unwrap()).unwrap();
+                    // The on-disk pre-reopen overlay was deliberately restored above;
+                    // replay must still project the confirmed attempt as historical.
+                    assert_eq!(saved["tasks"][&task]["prAttempt"]["url"], pr);
+                    assert!(recovered["result"]["tasks"][&task]["prAttempt"].is_null());
+                }
+                let source: i64 = db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='USER_STEERING'
                   AND json_extract(payload_json,'$.text')='Do it again.'
-                  AND json_extract(payload_json,'$.attachments[0].name')='notes.txt'", [runtime], |r|r.get(0),
-            )?;
-            assert_eq!(source, 1);
-            Ok(())
-        }).unwrap();
+                  AND json_extract(payload_json,'$.attachments[0].name')='notes.txt'",
+                    [runtime],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(source, 1);
+                Ok(())
+            })
+            .unwrap();
         f.service.stop().await.unwrap();
     }
 }
@@ -1197,17 +1549,33 @@ async fn owner_rework_after_cleanup_restores_the_verified_unmerged_branch() {
     .unwrap();
     f.service.activate(&f.id).await.unwrap();
     let actor = format!("uid:{}", unsafe { libc::geteuid() });
-    let command = |operation: &str, target: &str, request: &str, expected: &str, payload: Value| json!({
-        "protocol":{"major":1,"minor":8},"requestId":request,"projectId":f.id,
-        "actorId":actor,"operation":operation,"target":target,
-        "ownerEpoch":null,"expectedVersion":expected,"payload":payload,
-    });
-    let draft = workspace::create_draft(&store, &f.id, &actor, &command(
-        "tasks.create", &f.id, "create", "0",
-        json!({"description":"Retain the unmerged commit","checkout":{"kind":"worktree"}}),
-    )).unwrap().receipt["target"].as_str().unwrap().to_owned();
+    let command = |operation: &str, target: &str, request: &str, expected: &str, payload: Value| {
+        json!({
+            "protocol":{"major":1,"minor":8},"requestId":request,"projectId":f.id,
+            "actorId":actor,"operation":operation,"target":target,
+            "ownerEpoch":null,"expectedVersion":expected,"payload":payload,
+        })
+    };
+    let draft = workspace::create_draft(
+        &store,
+        &f.id,
+        &actor,
+        &command(
+            "tasks.create",
+            &f.id,
+            "create",
+            "0",
+            json!({"description":"Retain the unmerged commit","checkout":{"kind":"worktree"}}),
+        ),
+    )
+    .unwrap()
+    .receipt["target"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let start = command("tasks.start", &draft, "start", "1", json!({}));
-    let admission = workspace::start_native_worktree(&store, &f.id, &actor, &start, &trees).unwrap();
+    let admission =
+        workspace::start_native_worktree(&store, &f.id, &actor, &start, &trees).unwrap();
     let task = admission["task"].as_str().unwrap();
     let execution = admission["receipt"]["target"].as_str().unwrap();
     let old = worktrees::owned(&store, &f.id, &draft).unwrap().unwrap();
@@ -1215,24 +1583,44 @@ async fn owner_rework_after_cleanup_restores_the_verified_unmerged_branch() {
     worktree_git(&old.path, &["add", "previous.txt"]);
     worktree_git(&old.path, &["commit", "-m", "keep this change"]);
     let retained = worktree_git(&old.path, &["rev-parse", "HEAD"]);
-    worktree_git(&f.root, &["commit", "--allow-empty", "-m", "advance target separately"]);
+    worktree_git(
+        &f.root,
+        &["commit", "--allow-empty", "-m", "advance target separately"],
+    );
     let target = worktree_git(&f.root, &["rev-parse", "HEAD"]);
     assert_ne!(retained, target);
-    store.write(|db| {
-        db.execute("UPDATE runtime_tasks SET state='CANCELLED' WHERE task_id=?", [task])?;
-        Ok(())
-    }).unwrap();
-    let closed = f.call(json!({
-        "action":"close_remove_worktree","taskId":draft,"confirmed":true,
-    })).await;
-    assert_eq!(closed["result"]["worktreeCleanup"]["status"], "removed", "{closed}");
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='CANCELLED' WHERE task_id=?",
+                [task],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let closed = f
+        .call(json!({
+            "action":"close_remove_worktree","taskId":draft,"confirmed":true,
+        }))
+        .await;
+    assert_eq!(
+        closed["result"]["worktreeCleanup"]["status"], "removed",
+        "{closed}"
+    );
     assert!(closed["result"]["worktreeCleanup"]["retainedHead"].is_null());
     assert!(!old.path.exists());
     let branch = format!("refs/heads/{}", old.branch);
     assert_eq!(worktree_git(&f.root, &["rev-parse", &branch]), retained);
-    let board = f.service.machine(serde_json::from_value(json!({
-        "op":"product.board","projectId":f.id,"params":{},
-    })).unwrap()).await.unwrap();
+    let board = f
+        .service
+        .machine(
+            serde_json::from_value(json!({
+                "op":"product.board","projectId":f.id,"params":{},
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
     let projected = &board["result"]["tasks"][&draft];
     assert_eq!(projected["reworkAvailable"], true, "{board}");
     let request = json!({
@@ -1245,17 +1633,31 @@ async fn owner_rework_after_cleanup_restores_the_verified_unmerged_branch() {
     worktree_git(&f.root, &["update-ref", &branch, &base, &retained]);
     let refused = f.call(request.clone()).await;
     assert_eq!(refused["code"], "worktree_unavailable", "{refused}");
-    assert_eq!(worktrees::owned(&store, &f.id, &draft).unwrap().unwrap().id, old.id);
-    store.read(|db| {
-        assert_eq!(db.query_row(
-            "SELECT state FROM runtime_tasks WHERE task_id=?", [task], |r| r.get::<_, String>(0),
-        )?, "CANCELLED");
-        assert_eq!(db.query_row(
-            "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='TASK_REOPENED'",
-            [task], |r| r.get::<_, i64>(0),
-        )?, 0);
-        Ok(())
-    }).unwrap();
+    assert_eq!(
+        worktrees::owned(&store, &f.id, &draft).unwrap().unwrap().id,
+        old.id
+    );
+    store
+        .read(|db| {
+            assert_eq!(
+                db.query_row(
+                    "SELECT state FROM runtime_tasks WHERE task_id=?",
+                    [task],
+                    |r| r.get::<_, String>(0),
+                )?,
+                "CANCELLED"
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='TASK_REOPENED'",
+                    [task],
+                    |r| r.get::<_, i64>(0),
+                )?,
+                0
+            );
+            Ok(())
+        })
+        .unwrap();
     worktree_git(&f.root, &["update-ref", &branch, &retained, &base]);
 
     // Git must not override another checkout of the retained branch.
@@ -1276,8 +1678,14 @@ async fn owner_rework_after_cleanup_restores_the_verified_unmerged_branch() {
     assert_ne!(current.path, old.path);
     assert_eq!(current.branch, old.branch);
     assert_eq!(current.base_sha, base);
-    assert_eq!(worktree_git(&current.path, &["rev-parse", "HEAD"]), retained);
-    assert_eq!(fs::read_to_string(current.path.join("previous.txt")).unwrap(), "unmerged work");
+    assert_eq!(
+        worktree_git(&current.path, &["rev-parse", "HEAD"]),
+        retained
+    );
+    assert_eq!(
+        fs::read_to_string(current.path.join("previous.txt")).unwrap(),
+        "unmerged work"
+    );
     assert_eq!(worktree_git(&f.root, &["rev-parse", "HEAD"]), target);
     assert!(!f.root.join("previous.txt").exists());
     f.service.stop().await.unwrap();
@@ -1293,18 +1701,35 @@ async fn owner_rework_can_start_a_task_that_was_closed_before_its_first_run() {
             worktree_git(&f.root, &["init", "-b", "main"]);
             worktree_git(&f.root, &["commit", "--allow-empty", "-m", "fixture"]);
         }
-        fs::write(f.state.join("machine.json"), json!({"worktreeRoot":f.base.join("trees")}).to_string()).unwrap();
+        fs::write(
+            f.state.join("machine.json"),
+            json!({"worktreeRoot":f.base.join("trees")}).to_string(),
+        )
+        .unwrap();
         f.service.activate(&f.id).await.unwrap();
-        let create = f.service.workspace(json!({"protocol":{"major":1,"minor":8},
-            "requestId":"draft","projectId":f.id,"operation":"tasks.create","target":f.id,
-            "expectedVersion":"0","ownerEpoch":null,
-            "payload":{"description":"Original task","checkout":{"kind":kind}},
-        })).await.unwrap();
+        let create = f
+            .service
+            .workspace(json!({"protocol":{"major":1,"minor":8},
+                "requestId":"draft","projectId":f.id,"operation":"tasks.create","target":f.id,
+                "expectedVersion":"0","ownerEpoch":null,
+                "payload":{"description":"Original task","checkout":{"kind":kind}},
+            }))
+            .await
+            .unwrap();
         let task = create["target"].as_str().unwrap();
-        let close = f.call(json!({"action":"close","taskId":task,"choice":"as_is","confirmed":true})).await;
+        let close = f
+            .call(json!({"action":"close","taskId":task,"choice":"as_is","confirmed":true}))
+            .await;
         assert_eq!(close["ok"], true, "{close}");
-        let board = f.service.machine(serde_json::from_value(json!({"op":"product.board",
-            "projectId":f.id,"params":{}})).unwrap()).await.unwrap();
+        let board = f
+            .service
+            .machine(
+                serde_json::from_value(json!({"op":"product.board",
+            "projectId":f.id,"params":{}}))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
         let projected = &board["result"]["tasks"][task];
         assert_eq!(projected["reworkAvailable"], true, "{board}");
         assert!(projected["reworkOwnerEpoch"].is_null());
@@ -1342,13 +1767,20 @@ async fn owner_rework_can_start_a_task_that_was_closed_before_its_first_run() {
 
 #[tokio::test]
 async fn worktree_cleanup_requires_a_settled_owned_tree_and_preserves_the_branch() {
-    use cortex_core::workspace::{self, worktrees::{self, Cleanup}};
+    use cortex_core::workspace::{
+        self,
+        worktrees::{self, Cleanup},
+    };
     for (kind, expected, reason) in [
         ("clean-close", "removed", Value::Null),
         ("dirty-close", "retained", json!("worktree_dirty")),
         ("locked-close", "retained", json!("worktree_occupied")),
         ("missing-close", "retained", json!("worktree_missing")),
-        ("uncertain-merge-cleanup", "retained", json!("worktree_cleanup_unconfirmed")),
+        (
+            "uncertain-merge-cleanup",
+            "retained",
+            json!("worktree_cleanup_unconfirmed"),
+        ),
         ("clean-purge", "removed", Value::Null),
         ("dirty-purge", "retained", json!("worktree_dirty")),
         ("main", "refused", Value::Null),
@@ -1361,22 +1793,44 @@ async fn worktree_cleanup_requires_a_settled_owned_tree_and_preserves_the_branch
         fs::write(f.root.join(".gitignore"), "local-ignore\n").unwrap();
         worktree_git(&f.root, &["add", "tracked", ".gitignore"]);
         worktree_git(&f.root, &["commit", "-m", "base"]);
-        let command = |operation, target, request, expected, payload| json!({
-            "protocol":{"major":1,"minor":8},"requestId":request,"projectId":f.id,
-            "actorId":"fixture","operation":operation,"target":target,
-            "ownerEpoch":null,"expectedVersion":expected,"payload":payload,
-        });
+        let command = |operation, target, request, expected, payload| {
+            json!({
+                "protocol":{"major":1,"minor":8},"requestId":request,"projectId":f.id,
+                "actorId":"fixture","operation":operation,"target":target,
+                "ownerEpoch":null,"expectedVersion":expected,"payload":payload,
+            })
+        };
         let checkout_kind = if kind == "main" { "main" } else { "worktree" };
-        let draft = workspace::create_draft(&store, &f.id, "fixture", &command(
-            "tasks.create", &f.id, "draft", "0",
-            json!({"description":"Task to keep or delete","checkout":{"kind":checkout_kind}}),
-        )).unwrap().receipt["target"].as_str().unwrap().to_owned();
+        let draft = workspace::create_draft(
+            &store,
+            &f.id,
+            "fixture",
+            &command(
+                "tasks.create",
+                &f.id,
+                "draft",
+                "0",
+                json!({"description":"Task to keep or delete","checkout":{"kind":checkout_kind}}),
+            ),
+        )
+        .unwrap()
+        .receipt["target"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let start = command("tasks.start", &draft, "start", "1", json!({}));
         let admitted = if kind == "main" {
             workspace::start_native(&store, &f.id, "fixture", &start)
         } else {
-            workspace::start_native_worktree(&store, &f.id, "fixture", &start, &f.base.join("trees"))
-        }.unwrap();
+            workspace::start_native_worktree(
+                &store,
+                &f.id,
+                "fixture",
+                &start,
+                &f.base.join("trees"),
+            )
+        }
+        .unwrap();
         let binding = worktrees::owned(&store, &f.id, &draft).unwrap();
         let task = admitted["task"].as_str().unwrap();
         let close = json!({"action":"close_remove_worktree","taskId":draft,"confirmed":true});
@@ -1384,43 +1838,62 @@ async fn worktree_cleanup_requires_a_settled_owned_tree_and_preserves_the_branch
             let active = f.call(close.clone()).await;
             assert_eq!(active["code"], "stop_required", "{kind}: {active}");
         }
-        store.write(|db| {
-            db.execute("UPDATE runtime_tasks SET state='CANCELLED' WHERE task_id=?", [task])?;
-            Ok(())
-        }).unwrap();
+        store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='CANCELLED' WHERE task_id=?",
+                    [task],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         if let Some(binding) = &binding {
-            let close_as_is = f.call(json!({"action":"close","choice":"as_is","taskId":draft,"confirmed":true})).await;
+            let close_as_is = f
+                .call(json!({"action":"close","choice":"as_is","taskId":draft,"confirmed":true}))
+                .await;
             assert_eq!(close_as_is["ok"], true, "{kind}: {close_as_is}");
             assert!(binding.path.is_dir(), "ordinary close keeps the folder");
             if kind == "dirty-close" {
                 // Even ignored artifacts are retained.
                 fs::write(binding.path.join("local-ignore"), "keep").unwrap();
             } else if kind == "locked-close" {
-                worktree_git(&f.root, &["worktree", "lock", binding.path.to_str().unwrap()]);
+                worktree_git(
+                    &f.root,
+                    &["worktree", "lock", binding.path.to_str().unwrap()],
+                );
             } else if kind == "missing-close" {
                 // An older pending intent is not evidence that Cortex removed the folder.
-                store.write(|db| worktrees::queue_close_tx(db, &f.id, &draft)).unwrap();
-                worktree_git(&f.root, &["worktree", "remove", binding.path.to_str().unwrap()]);
+                store
+                    .write(|db| worktrees::queue_close_tx(db, &f.id, &draft))
+                    .unwrap();
+                worktree_git(
+                    &f.root,
+                    &["worktree", "remove", binding.path.to_str().unwrap()],
+                );
             } else if kind == "uncertain-merge-cleanup" {
                 // Model an unconfirmed prior removal with the checkout still present.
                 let previous = json!({
                     "status":"retained","path":binding.path,
                     "reason":"worktree_cleanup_unconfirmed","afterMerge":true,
                 });
-                store.write(|db| {
-                    db.execute(
+                store
+                    .write(|db| {
+                        db.execute(
                         "UPDATE native_worktree_starts SET close_cleanup=? WHERE runtime_task_id=?",
                         (previous.to_string(), task),
                     )?;
-                    Ok(())
-                }).unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
             }
         }
         let purge = kind.ends_with("-purge");
         let reply = if purge {
             let path = &binding.as_ref().unwrap().path;
             if kind == "clean-purge" {
-                let merge = f.call(json!({"action":"merged","taskId":draft,"integration":null})).await;
+                let merge = f
+                    .call(json!({"action":"merged","taskId":draft,"integration":null}))
+                    .await;
                 assert_eq!(merge["ok"], true, "{merge}");
             } else {
                 fs::write(path.join("tracked"), "keep dirty work").unwrap();
@@ -1429,10 +1902,13 @@ async fn worktree_cleanup_requires_a_settled_owned_tree_and_preserves_the_branch
             assert_eq!(archived["ok"], true, "{archived}");
             assert!(path.is_dir(), "archive keeps the folder");
             if kind == "dirty-purge" {
-                let confirmed = f.call(json!({"action":"confirm_discard","taskId":draft})).await;
+                let confirmed = f
+                    .call(json!({"action":"confirm_discard","taskId":draft}))
+                    .await;
                 assert_eq!(confirmed["ok"], true, "{confirmed}");
             }
-            f.call(json!({"action":"purge","taskId":draft,"confirmed":true})).await
+            f.call(json!({"action":"purge","taskId":draft,"confirmed":true}))
+                .await
         } else {
             f.call(close.clone()).await
         };
@@ -1441,20 +1917,48 @@ async fn worktree_cleanup_requires_a_settled_owned_tree_and_preserves_the_branch
             let cleanup = &reply["result"]["worktreeCleanup"];
             assert_eq!(cleanup["status"], expected, "{kind}: {reply}");
             assert_eq!(cleanup["reason"], reason, "{kind}: {reply}");
-            let disposition = if purge { Cleanup::Purge } else { Cleanup::Close };
+            let disposition = if purge {
+                Cleanup::Purge
+            } else {
+                Cleanup::Close
+            };
             if kind == "dirty-purge" {
-                assert_eq!(fs::read_to_string(binding.path.join("tracked")).unwrap(), "keep dirty work");
-                let count: i64 = store.read(|db| Ok(db.query_row(
-                    "SELECT count(*) FROM workspace_tasks WHERE task_id=?", [&draft], |r| r.get(0),
-                )?)).unwrap();
+                assert_eq!(
+                    fs::read_to_string(binding.path.join("tracked")).unwrap(),
+                    "keep dirty work"
+                );
+                let count: i64 = store
+                    .read(|db| {
+                        Ok(db.query_row(
+                            "SELECT count(*) FROM workspace_tasks WHERE task_id=?",
+                            [&draft],
+                            |r| r.get(0),
+                        )?)
+                    })
+                    .unwrap();
                 assert_eq!(count, 0, "cleanup retention never undoes committed purge");
             }
-            assert_eq!(worktrees::cleanup_outcome(&store, &f.id, &draft, disposition).unwrap().as_ref(), Some(cleanup));
-            assert_eq!(binding.path.exists(), expected == "retained" && kind != "missing-close");
+            assert_eq!(
+                worktrees::cleanup_outcome(&store, &f.id, &draft, disposition)
+                    .unwrap()
+                    .as_ref(),
+                Some(cleanup)
+            );
+            assert_eq!(
+                binding.path.exists(),
+                expected == "retained" && kind != "missing-close"
+            );
             let read_checkout = || async {
-                let read = f.service.machine(
-                    serde_json::from_value(json!({"op":"product.read","projectId":f.id,"params":{}})).unwrap(),
-                ).await.unwrap();
+                let read = f
+                    .service
+                    .machine(
+                        serde_json::from_value(
+                            json!({"op":"product.read","projectId":f.id,"params":{}}),
+                        )
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
                 assert_eq!(read["ok"], true, "{read}");
                 read["result"]["tasks"][&draft]["checkout"].clone()
             };
@@ -1475,7 +1979,10 @@ async fn worktree_cleanup_requires_a_settled_owned_tree_and_preserves_the_branch
                     fs::remove_file(ignored).unwrap();
                 }
                 "locked-close" => {
-                    worktree_git(&f.root, &["worktree", "unlock", binding.path.to_str().unwrap()]);
+                    worktree_git(
+                        &f.root,
+                        &["worktree", "unlock", binding.path.to_str().unwrap()],
+                    );
                 }
                 _ => {}
             }
@@ -1483,13 +1990,20 @@ async fn worktree_cleanup_requires_a_settled_owned_tree_and_preserves_the_branch
                 let checkout = read_checkout().await;
                 assert_eq!(checkout["unavailable"], true, "{kind}: {checkout}");
                 assert_eq!(checkout["cleanupRetryReady"], true, "{kind}: {checkout}");
-                let unconfirmed = f.call(json!({
-                    "action":"close_remove_worktree","taskId":draft,"confirmed":false,
-                })).await;
-                assert_eq!(unconfirmed["code"], "confirmation_required", "{kind}: {unconfirmed}");
+                let unconfirmed = f
+                    .call(json!({
+                        "action":"close_remove_worktree","taskId":draft,"confirmed":false,
+                    }))
+                    .await;
+                assert_eq!(
+                    unconfirmed["code"], "confirmation_required",
+                    "{kind}: {unconfirmed}"
+                );
                 assert!(binding.path.is_dir());
                 assert_eq!(
-                    worktrees::cleanup_outcome(&store, &f.id, &draft, Cleanup::Close).unwrap().as_ref(),
+                    worktrees::cleanup_outcome(&store, &f.id, &draft, Cleanup::Close)
+                        .unwrap()
+                        .as_ref(),
                     Some(cleanup),
                 );
 
@@ -1498,21 +2012,36 @@ async fn worktree_cleanup_requires_a_settled_owned_tree_and_preserves_the_branch
                 assert_eq!(retried["ok"], true, "{kind}: {retried}");
                 assert_eq!(removed["status"], "removed", "{kind}: {retried}");
                 assert_eq!(
-                    worktrees::cleanup_outcome(&store, &f.id, &draft, Cleanup::Close).unwrap().as_ref(),
+                    worktrees::cleanup_outcome(&store, &f.id, &draft, Cleanup::Close)
+                        .unwrap()
+                        .as_ref(),
                     Some(removed),
                 );
                 assert!(!binding.path.exists());
                 let checkout = read_checkout().await;
                 assert_eq!(checkout["unavailable"], true, "{kind}: {checkout}");
                 assert_eq!(checkout["cleanupRetryReady"], false, "{kind}: {checkout}");
-                assert_eq!(f.call(close.clone()).await, retried, "{kind}: removal stays recorded");
+                assert_eq!(
+                    f.call(close.clone()).await,
+                    retried,
+                    "{kind}: removal stays recorded"
+                );
             }
-            assert_eq!(worktree_git(&f.root, &["rev-parse", "--verify", &branch]), branch_head);
+            assert_eq!(
+                worktree_git(&f.root, &["rev-parse", "--verify", &branch]),
+                branch_head
+            );
         } else {
             assert_eq!(reply["code"], "worktree_not_owned", "{reply}");
-            assert_eq!(worktrees::cleanup_outcome(&store, &f.id, &draft, Cleanup::Close).unwrap(), None);
+            assert_eq!(
+                worktrees::cleanup_outcome(&store, &f.id, &draft, Cleanup::Close).unwrap(),
+                None
+            );
         }
-        assert_eq!(fs::read_to_string(f.root.join("tracked")).unwrap(), "committed");
+        assert_eq!(
+            fs::read_to_string(f.root.join("tracked")).unwrap(),
+            "committed"
+        );
         f.service.stop().await.unwrap();
     }
 }
@@ -2029,10 +2558,15 @@ async fn check_actions(fixture: &Value) {
         // Keep every case's persisted-state and effect assertions below.
         // Historical fixtures called an overlay flag ownership; it cannot
         // authorize removal. Actual native provision is exercised separately.
-        let legacy_unowned = matches!(case["name"].as_str(),
-            Some("purge-owned-worktree" | "clear_old-owned-worktree"));
+        let legacy_unowned = matches!(
+            case["name"].as_str(),
+            Some("purge-owned-worktree" | "clear_old-owned-worktree")
+        );
         let retained_path = f.base.join("worktree");
-        let unbound_handoff = matches!(case["name"].as_str(), Some("resolution-plain" | "resolution-repeat"));
+        let unbound_handoff = matches!(
+            case["name"].as_str(),
+            Some("resolution-plain" | "resolution-repeat")
+        );
         let mut expected = match case["name"].as_str().unwrap() {
             // The retained oracle predates non-destructive archiving of unfinished work.
             "archive-not-done" => json!({"ok":true,"result":{"done":true,"reclamation":null}}),
@@ -2075,32 +2609,63 @@ async fn check_actions(fixture: &Value) {
         }
         assert_eq!(reply, expected, "{} reply", case["name"]);
         if let Some((head, previous_version)) = previous_notice {
-            let diagnostics: Vec<Value> = store.as_ref().unwrap().read(|db| {
-                let mut query = db.prepare(
-                    "SELECT payload_json FROM runtime_events
+            let diagnostics: Vec<Value> = store
+                .as_ref()
+                .unwrap()
+                .read(|db| {
+                    let mut query = db.prepare(
+                        "SELECT payload_json FROM runtime_events
                      WHERE type='WORKSPACE_ACCEPTANCE_OBSERVATION_UNAVAILABLE'",
-                )?;
-                let payloads = query.query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                payloads.iter().map(|payload| Ok(serde_json::from_str::<Value>(payload)?)).collect()
-            }).unwrap();
-            assert_eq!(diagnostics, vec![json!({"reason":"source_io_unavailable","diagnostic":null})]);
+                    )?;
+                    let payloads = query
+                        .query_map([], |row| row.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    payloads
+                        .iter()
+                        .map(|payload| Ok(serde_json::from_str::<Value>(payload)?))
+                        .collect()
+                })
+                .unwrap();
+            assert_eq!(
+                diagnostics,
+                vec![json!({"reason":"source_io_unavailable","diagnostic":null})]
+            );
             // One runtime observation notice publishes the task and execution.
-            let notices: Vec<(i64, String, String, i64)> = store.as_ref().unwrap().read(|db| {
-                let mut query = db.prepare("SELECT sequence,kind,entity_id,entity_version
-                    FROM workspace_outbox WHERE sequence>? ORDER BY sequence")?;
-                let rows = query.query_map([head], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows)
-            }).unwrap();
-            assert_eq!(notices, vec![
-                (head+1, "task".into(), "t1".into(), previous_version+1),
-                (head+2, "execution".into(), "e1".into(), previous_version+1),
-            ]);
+            let notices: Vec<(i64, String, String, i64)> = store
+                .as_ref()
+                .unwrap()
+                .read(|db| {
+                    let mut query = db.prepare(
+                        "SELECT sequence,kind,entity_id,entity_version
+                    FROM workspace_outbox WHERE sequence>? ORDER BY sequence",
+                    )?;
+                    let rows = query
+                        .query_map([head], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(rows)
+                })
+                .unwrap();
+            assert_eq!(
+                notices,
+                vec![
+                    (head + 1, "task".into(), "t1".into(), previous_version + 1),
+                    (
+                        head + 2,
+                        "execution".into(),
+                        "e1".into(),
+                        previous_version + 1
+                    ),
+                ]
+            );
         }
         if fixture["clock"].is_number() {
             assert_eq!(
-                store.as_ref().map(|store| authority_before_observation_notice(store, previous_notice.map(|(head, _)| head))),
+                store
+                    .as_ref()
+                    .map(|store| authority_before_observation_notice(
+                        store,
+                        previous_notice.map(|(head, _)| head)
+                    )),
                 authority_before,
                 "overlay changed authoritative runtime state"
             );
@@ -2121,7 +2686,10 @@ async fn check_actions(fixture: &Value) {
             );
         }
         let persisted = fs::read(f.path()).unwrap();
-        if matches!(case["name"].as_str(), Some("sprint-plain" | "sprint-repeat")) {
+        if matches!(
+            case["name"].as_str(),
+            Some("sprint-plain" | "sprint-repeat")
+        ) {
             // An unknown task is refused; an exact replay succeeds without a write.
             assert_eq!(
                 persisted,
@@ -2130,7 +2698,10 @@ async fn check_actions(fixture: &Value) {
                 case["name"]
             );
         }
-        let preserves_git = matches!(case["params"]["action"].as_str(), Some("archive" | "sprint"));
+        let preserves_git = matches!(
+            case["params"]["action"].as_str(),
+            Some("archive" | "sprint")
+        );
         let mut after: Value = serde_json::from_slice(&persisted).unwrap();
         for (key, default) in [
             ("tasks", json!({})),
@@ -2154,9 +2725,14 @@ async fn check_actions(fixture: &Value) {
                 after["tasks"]["t1"]["archiveAskAfter"] =
                     case["after"]["tasks"]["t1"]["archiveAskAfter"].clone();
             }
-            let mut expected = if unbound_handoff { case["saved"].clone() } else { case["after"].clone() };
+            let mut expected = if unbound_handoff {
+                case["saved"].clone()
+            } else {
+                case["after"].clone()
+            };
             if case["name"] == "archive-not-done" {
-                expected["tasks"]["t1"]["archive"] = json!({"at":clock,"previousStatus":"ready_to_merge","unfinished":true});
+                expected["tasks"]["t1"]["archive"] =
+                    json!({"at":clock,"previousStatus":"ready_to_merge","unfinished":true});
             }
             if case.get("delayMs").is_some() {
                 expected["tasks"]["t1"]["archiveAskAfter"] = Value::Null;
@@ -2184,18 +2760,27 @@ async fn check_actions(fixture: &Value) {
         }
         let mut expected_state = f.replace(&case["after"]);
         if unbound_handoff {
-            assert_eq!(fs::read(f.path()).unwrap(), f.replace(&case["saved"]).to_string().as_bytes());
+            assert_eq!(
+                fs::read(f.path()).unwrap(),
+                f.replace(&case["saved"]).to_string().as_bytes()
+            );
             expected_state = f.replace(&case["saved"]);
             for (key, default) in [
-                ("tasks", json!({})), ("sprints", json!([])), ("drafts", json!({})),
-                ("messages", json!([])), ("comments", json!({})),
+                ("tasks", json!({})),
+                ("sprints", json!([])),
+                ("drafts", json!({})),
+                ("messages", json!([])),
+                ("comments", json!({})),
             ] {
-                if expected_state.get(key).is_none() { expected_state[key] = default; }
+                if expected_state.get(key).is_none() {
+                    expected_state[key] = default;
+                }
             }
         }
         if legacy_unowned {
             expected_state["tasks"]["t1"]["retainedWorktree"] = json!(retained_path);
-            expected_state["tasks"]["t1"]["worktreeCleanup"] = expected["result"]["worktreeCleanup"].clone();
+            expected_state["tasks"]["t1"]["worktreeCleanup"] =
+                expected["result"]["worktreeCleanup"].clone();
             assert_eq!(fs::read(retained_path.join("a.txt")).ok(), worktree_before);
         }
         if preserves_git {
@@ -2280,12 +2865,13 @@ async fn check_actions(fixture: &Value) {
             }).unwrap();
             let mut expected_store = f.replace(&case["observed"]);
             if observation_refusal {
-                expected_store["tasks"][0][2] = json!(expected_store["tasks"][0][2].as_i64().unwrap() + 1);
-                expected_store["projects"][0][1] = json!(expected_store["projects"][0][1].as_i64().unwrap() + 1);
+                expected_store["tasks"][0][2] =
+                    json!(expected_store["tasks"][0][2].as_i64().unwrap() + 1);
+                expected_store["projects"][0][1] =
+                    json!(expected_store["projects"][0][1].as_i64().unwrap() + 1);
             }
             assert_eq!(
-                observed,
-                expected_store,
+                observed, expected_store,
                 "{} persisted SQLite",
                 case["name"]
             );
@@ -2425,9 +3011,15 @@ async fn a_task_the_owner_finished_through_the_runtime_reads_closed_and_archives
     let archived = f.call(json!({"action":"archive","taskId":"t1"})).await;
     assert_eq!(archived["ok"], true, "{archived}");
     let saved: Value = serde_json::from_slice(&fs::read(f.path()).unwrap()).unwrap();
-    assert_eq!(saved["tasks"]["t1"]["archive"]["previousStatus"], "cancelled");
+    assert_eq!(
+        saved["tasks"]["t1"]["archive"]["previousStatus"],
+        "cancelled"
+    );
     assert!(saved["tasks"]["t1"]["status"].is_null());
-    assert_eq!(f.call(json!({"action":"restore","taskId":"t1"})).await["ok"], true);
+    assert_eq!(
+        f.call(json!({"action":"restore","taskId":"t1"})).await["ok"],
+        true
+    );
     // Finish chosen on the runtime's stop question.
     store
         .write(|db| {
@@ -2458,14 +3050,20 @@ async fn a_task_the_owner_finished_through_the_runtime_reads_closed_and_archives
 
     // A consistent owner's closure is still Done with a reserved process.
     // Done keeps one-click Archive and the closure but cannot prove exit.
-    assert_eq!(f.call(json!({"action":"restore","taskId":"t1"})).await["ok"], true);
+    assert_eq!(
+        f.call(json!({"action":"restore","taskId":"t1"})).await["ok"],
+        true
+    );
     store.write(|db| {
         db.execute("INSERT INTO capacity_reservations VALUES
             ('owner-closed-process','fixture','r1',NULL,'owner-closed-process','worker','reserved','0','0',NULL)", [])?;
         Ok(())
     }).unwrap();
     assert_eq!(read(&f).await["result"]["tasks"]["t1"]["status"], "done");
-    assert_eq!(f.call(json!({"action":"archive","taskId":"t1"})).await["ok"], true);
+    assert_eq!(
+        f.call(json!({"action":"archive","taskId":"t1"})).await["ok"],
+        true
+    );
     let saved: Value = serde_json::from_slice(&fs::read(f.path()).unwrap()).unwrap();
     let t = &saved["tasks"]["t1"];
     assert_eq!(t["archive"]["previousStatus"], "done");
@@ -2489,17 +3087,43 @@ async fn a_task_the_owner_finished_through_the_runtime_reads_closed_and_archives
 fn start_archivable(f: &Fixture, store: &cortex_core::Store, key: &str) -> (String, Value) {
     use cortex_core::workspace;
     let actor = format!("uid:{}", unsafe { libc::geteuid() });
-    let command = |operation: &str, target: &str, key: &str, expected: &str, payload: Value| json!({
-        "protocol":{"major":1,"minor":8},"requestId":key,"projectId":f.id,
-        "actorId":actor,"operation":operation,"target":target,
-        "ownerEpoch":null,"expectedVersion":expected,"payload":payload,
-    });
-    let draft = workspace::create_draft(store, &f.id, &actor, &command(
-        "tasks.create", &f.id, &format!("create-{key}"), "0", json!({"description":"Archive fixture"}),
-    )).unwrap().receipt["target"].as_str().unwrap().to_owned();
-    let start = workspace::start_native(store, &f.id, &actor,
-        &command("tasks.start", &draft, &format!("start-{key}"), "1", json!({})),
-    ).unwrap();
+    let command = |operation: &str, target: &str, key: &str, expected: &str, payload: Value| {
+        json!({
+            "protocol":{"major":1,"minor":8},"requestId":key,"projectId":f.id,
+            "actorId":actor,"operation":operation,"target":target,
+            "ownerEpoch":null,"expectedVersion":expected,"payload":payload,
+        })
+    };
+    let draft = workspace::create_draft(
+        store,
+        &f.id,
+        &actor,
+        &command(
+            "tasks.create",
+            &f.id,
+            &format!("create-{key}"),
+            "0",
+            json!({"description":"Archive fixture"}),
+        ),
+    )
+    .unwrap()
+    .receipt["target"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let start = workspace::start_native(
+        store,
+        &f.id,
+        &actor,
+        &command(
+            "tasks.start",
+            &draft,
+            &format!("start-{key}"),
+            "1",
+            json!({}),
+        ),
+    )
+    .unwrap();
     (draft, start)
 }
 
@@ -2526,7 +3150,9 @@ async fn archive_stops_a_bound_run_and_keeps_a_conflict_without_certifying_it() 
         }).unwrap();
         let merge = json!({"conflictId":"merge-id","gitState":"retained","finished":false});
         fs::create_dir_all(f.path().parent().unwrap()).unwrap();
-        let mut saved: Value = fs::read(f.path()).ok().map(|bytes| serde_json::from_slice(&bytes).unwrap())
+        let mut saved: Value = fs::read(f.path())
+            .ok()
+            .map(|bytes| serde_json::from_slice(&bytes).unwrap())
             .unwrap_or_else(|| json!({"tasks":{}}));
         saved["tasks"][&draft] = json!({"conflict":"conflict","merge":merge});
         fs::write(f.path(), saved.to_string()).unwrap();
@@ -2540,28 +3166,64 @@ async fn archive_stops_a_bound_run_and_keeps_a_conflict_without_certifying_it() 
         assert_eq!(record["archive"]["previousStatus"], previous, "{record}");
         assert_eq!(record["archive"]["stopUnconfirmed"] == true, unconfirmed);
         assert_eq!(record["merge"], merge);
-        for field in ["doneAt", "closedAs", "acceptance", "discardDigest", "integration"] {
+        for field in [
+            "doneAt",
+            "closedAs",
+            "acceptance",
+            "discardDigest",
+            "integration",
+        ] {
             assert!(record[field].is_null(), "{field}: {record}");
         }
         assert_eq!(fs::read_to_string(&contents).unwrap(), key);
-        assert_eq!(f.call(json!({"action":"archive","taskId":draft})).await["code"], "already_archived");
-        assert_eq!(f.service.control_execution(json!({"projectId":f.id,"executionId":execution,
+        assert_eq!(
+            f.call(json!({"action":"archive","taskId":draft})).await["code"],
+            "already_archived"
+        );
+        assert_eq!(
+            f.service
+                .control_execution(json!({"projectId":f.id,"executionId":execution,
             "requestId":format!("resume-{key}"),"action":"resume","expectedVersion":"2"}))
-            .await.unwrap_err().to_string(), "task_archived");
+                .await
+                .unwrap_err()
+                .to_string(),
+            "task_archived"
+        );
         let before = authority(&store);
         let restored = f.call(json!({"action":"restore","taskId":draft})).await;
         assert_eq!(restored["ok"], true, "{restored}");
-        assert_eq!(authority(&store), before, "Restore may not change the runtime");
+        assert_eq!(
+            authority(&store),
+            before,
+            "Restore may not change the runtime"
+        );
         let actual = read_saved();
         assert!(actual["tasks"][&draft]["archive"].is_null());
-        assert_eq!(actual["tasks"][&draft]["archiveHold"], if unconfirmed { "unconfirmed" } else { "stopped" });
+        assert_eq!(
+            actual["tasks"][&draft]["archiveHold"],
+            if unconfirmed {
+                "unconfirmed"
+            } else {
+                "stopped"
+            }
+        );
         assert_eq!(actual["tasks"][&draft]["merge"], merge);
-        let runtime_state: String = store.read(|db| Ok(db.query_row(
-            "SELECT state FROM runtime_tasks WHERE task_id=?", [task], |row| row.get(0),
-        )?)).unwrap();
+        let runtime_state: String = store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT state FROM runtime_tasks WHERE task_id=?",
+                    [task],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
         assert_eq!(runtime_state, "PAUSED");
     }
-    assert_eq!(f.call(json!({"action":"archive","taskId":"unknown-task"})).await["code"], "invalid_task");
+    assert_eq!(
+        f.call(json!({"action":"archive","taskId":"unknown-task"}))
+            .await["code"],
+        "invalid_task"
+    );
     f.service.stop().await.unwrap();
 }
 
@@ -2574,25 +3236,44 @@ async fn restart_does_not_resume_an_unconfirmed_archive_or_its_restored_hold() {
     let (restored, b) = start_archivable(&f, &store, "restored");
     f.service.stop().await.unwrap();
     let runtime_ids = [a["task"].as_str().unwrap(), b["task"].as_str().unwrap()];
-    store.write(|db| {
-        for task in runtime_ids {
-            db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?", [task])?;
-        }
-        Ok(())
-    }).unwrap();
+    store
+        .write(|db| {
+            for task in runtime_ids {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?",
+                    [task],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
     // Crash boundary: each exact Pause admission is durable, but no finish exists.
     let actor = format!("uid:{}", unsafe { libc::geteuid() });
-    for (start, key) in [(&a, "archive-stop-before-crash"), (&b, "restore-stop-before-crash")] {
-        cortex_core::workspace::control::admit_input(&store, &f.id, &actor, &json!({
-            "projectId":f.id,"executionId":start["receipt"]["target"],
-            "requestId":key,"action":"pause"
-        }), None).unwrap();
-        store.write(|db| {
-            db.execute("INSERT INTO capacity_reservations VALUES
+    for (start, key) in [
+        (&a, "archive-stop-before-crash"),
+        (&b, "restore-stop-before-crash"),
+    ] {
+        cortex_core::workspace::control::admit_input(
+            &store,
+            &f.id,
+            &actor,
+            &json!({
+                "projectId":f.id,"executionId":start["receipt"]["target"],
+                "requestId":key,"action":"pause"
+            }),
+            None,
+        )
+        .unwrap();
+        store
+            .write(|db| {
+                db.execute(
+                    "INSERT INTO capacity_reservations VALUES
                 (?,'fixture',?,NULL,?,'worker','reserved','0','0',NULL)",
-                (key, start["task"].as_str().unwrap(), key))?;
-            Ok(())
-        }).unwrap();
+                    (key, start["task"].as_str().unwrap(), key),
+                )?;
+                Ok(())
+            })
+            .unwrap();
     }
     let restarted = Service::bind(Config {
         runtime_dir: f.base.join("archive-restart"),
@@ -2602,33 +3283,56 @@ async fn restart_does_not_resume_an_unconfirmed_archive_or_its_restored_hold() {
         request_timeout: Duration::from_secs(10),
         shutdown_timeout: Duration::from_millis(100),
         event_capacity: 16,
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     f.service = restarted;
     // The machine is reachable but the project runtime has not been opened yet.
     for task in [&archived, &restored] {
         let archive = f.call(json!({"action":"archive","taskId":task})).await;
         assert_eq!(archive["ok"], true, "{archive}");
     }
-    assert_eq!(f.call(json!({"action":"restore","taskId":restored})).await["ok"], true);
+    assert_eq!(
+        f.call(json!({"action":"restore","taskId":restored})).await["ok"],
+        true
+    );
     let saved: Value = serde_json::from_slice(&fs::read(f.path()).unwrap()).unwrap();
-    assert_eq!(saved["tasks"][&archived]["archive"]["stopUnconfirmed"], true);
+    assert_eq!(
+        saved["tasks"][&archived]["archive"]["stopUnconfirmed"],
+        true
+    );
     assert_eq!(saved["tasks"][&restored]["archiveHold"], "unconfirmed");
 
     f.service.activate(&f.id).await.unwrap();
-    store.read(|db| {
-        for (task, request) in runtime_ids.into_iter().zip(["archive-stop-before-crash", "restore-stop-before-crash"]) {
-            let resumed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events
-                WHERE task_id=? AND type='NATIVE_RECOVERY_RESUMED')", [task], |row| row.get(0))?;
-            assert!(!resumed, "startup must not resume an archived or restored-held task");
-            let receipt: String = db.query_row("SELECT result_json FROM runtime_requests
+    store
+        .read(|db| {
+            for (task, request) in runtime_ids
+                .into_iter()
+                .zip(["archive-stop-before-crash", "restore-stop-before-crash"])
+            {
+                let resumed: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runtime_events
+                WHERE task_id=? AND type='NATIVE_RECOVERY_RESUMED')",
+                    [task],
+                    |row| row.get(0),
+                )?;
+                assert!(
+                    !resumed,
+                    "startup must not resume an archived or restored-held task"
+                );
+                let receipt: String = db.query_row(
+                    "SELECT result_json FROM runtime_requests
                 WHERE task_id=? AND request_key=? AND actor='native-desktop-finish'",
-                (task, request), |row| row.get(0))?;
-            let receipt: Value = serde_json::from_str(&receipt).unwrap();
-            assert_eq!(receipt["outcome"], "unknown");
-            assert_eq!(receipt["reason"], "service_restarted");
-        }
-        Ok(())
-    }).unwrap();
+                    (task, request),
+                    |row| row.get(0),
+                )?;
+                let receipt: Value = serde_json::from_str(&receipt).unwrap();
+                assert_eq!(receipt["outcome"], "unknown");
+                assert_eq!(receipt["reason"], "service_restarted");
+            }
+            Ok(())
+        })
+        .unwrap();
     f.service.stop().await.unwrap();
 }
 
@@ -2639,24 +3343,45 @@ async fn archive_restore_allows_explicit_rework_of_a_failed_task() {
     f.service.activate(&f.id).await.unwrap();
     let (draft, start) = start_archivable(&f, &store, "rework");
     let task = start["task"].as_str().unwrap();
-    store.write(|db| {
-        db.execute("UPDATE runtime_tasks SET state='FAILED' WHERE task_id=?", [task])?;
-        Ok(())
-    }).unwrap();
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='FAILED' WHERE task_id=?",
+                [task],
+            )?;
+            Ok(())
+        })
+        .unwrap();
 
-    assert_eq!(f.call(json!({"action":"archive","taskId":draft})).await["ok"], true);
+    assert_eq!(
+        f.call(json!({"action":"archive","taskId":draft})).await["ok"],
+        true
+    );
     let read_saved = || serde_json::from_slice::<Value>(&fs::read(f.path()).unwrap()).unwrap();
-    assert_eq!(read_saved()["tasks"][&draft]["archive"]["previousStatus"], "failed");
+    assert_eq!(
+        read_saved()["tasks"][&draft]["archive"]["previousStatus"],
+        "failed"
+    );
     let mut request = json!({
         "action":"rework","taskId":draft,"requestId":"rework-restored","text":"Try again.",
         "executionId":start["receipt"]["target"],"expectedVersion":"0","ownerEpoch":"1",
     });
     assert_eq!(f.call(request.clone()).await["code"], "task_archived");
-    assert_eq!(f.call(json!({"action":"restore","taskId":draft})).await["ok"], true);
+    assert_eq!(
+        f.call(json!({"action":"restore","taskId":draft})).await["ok"],
+        true
+    );
     assert_eq!(read_saved()["tasks"][&draft]["archiveHold"], "stopped");
-    let board = f.service.machine(serde_json::from_value(json!({
-        "op":"product.board","projectId":f.id,"params":{},
-    })).unwrap()).await.unwrap();
+    let board = f
+        .service
+        .machine(
+            serde_json::from_value(json!({
+                "op":"product.board","projectId":f.id,"params":{},
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
     let projected = &board["result"]["tasks"][&draft];
     assert_eq!(projected["reworkAvailable"], true, "{projected}");
     request["expectedVersion"] = projected["reworkVersion"].clone();
@@ -2673,17 +3398,24 @@ async fn archive_restore_allows_explicit_rework_of_a_failed_task() {
     // passes the archive fence. Merely committing TASK_REOPENED is not enough.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let drove = store.read(|db| Ok(db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM runtime_events
+            let drove = store
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM runtime_events
                  WHERE task_id=? AND type='NATIVE_DRIVER_STOPPED')",
-                [task], |row| row.get::<_, bool>(0),
-            )?)).unwrap();
+                        [task],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+                })
+                .unwrap();
             if drove {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("the admitted rework did not run its driver");
+    })
+    .await
+    .expect("the admitted rework did not run its driver");
     f.service.stop().await.unwrap();
 }
 
@@ -2697,25 +3429,51 @@ async fn archive_restore_resume_waits_for_short_machine_contention_without_commi
     let (draft, start) = start_archivable(&f, &store, "resume");
     let task = start["task"].as_str().unwrap();
     let execution = &start["receipt"]["target"];
-    let pause = f.service.control_execution(json!({"projectId":f.id,"executionId":execution,
-        "requestId":"pause-before-archive","action":"pause"})).await.unwrap();
+    let pause = f
+        .service
+        .control_execution(json!({"projectId":f.id,"executionId":execution,
+        "requestId":"pause-before-archive","action":"pause"}))
+        .await
+        .unwrap();
     assert_eq!(pause["state"], "PAUSED", "{pause}");
-    assert_eq!(f.call(json!({"action":"archive","taskId":draft})).await["ok"], true);
-    assert_eq!(f.call(json!({"action":"restore","taskId":draft})).await["ok"], true);
+    assert_eq!(
+        f.call(json!({"action":"archive","taskId":draft})).await["ok"],
+        true
+    );
+    assert_eq!(
+        f.call(json!({"action":"restore","taskId":draft})).await["ok"],
+        true
+    );
 
     let read_saved = || serde_json::from_slice::<Value>(&fs::read(f.path()).unwrap()).unwrap();
     assert_eq!(read_saved()["tasks"][&draft]["archiveHold"], "stopped");
     let resume = json!({"projectId":f.id,"executionId":execution,
         "requestId":"resume-restored","action":"resume","expectedVersion":pause["entityVersion"]});
-    let lock = fs::OpenOptions::new().read(true).write(true)
-        .open(f.state.join("machine.lock")).unwrap();
-    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(f.state.join("machine.lock"))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
 
-    let error = f.service.control_execution(resume.clone()).await.unwrap_err();
+    let error = f
+        .service
+        .control_execution(resume.clone())
+        .await
+        .unwrap_err();
     assert_eq!(error.to_string(), "machine_busy");
-    let state: String = store.read(|db| Ok(db.query_row(
-        "SELECT state FROM runtime_tasks WHERE task_id=?", [task], |row| row.get(0),
-    )?)).unwrap();
+    let state: String = store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT state FROM runtime_tasks WHERE task_id=?",
+                [task],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
     assert_eq!(state, "PAUSED", "lock contention must not commit Resume");
     assert_eq!(read_saved()["tasks"][&draft]["archiveHold"], "stopped");
 
@@ -2731,10 +3489,14 @@ async fn archive_restore_resume_waits_for_short_machine_contention_without_commi
     let receipt = pending.await.unwrap();
     assert_eq!(receipt["outcome"], "recorded", "{receipt}");
     assert!(read_saved()["tasks"][&draft]["archiveHold"].is_null());
-    let continued = store.read(|db| Ok(db.query_row(
+    let continued = store
+        .read(|db| {
+            Ok(db.query_row(
         "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='NATIVE_TASK_CONTINUED'",
         [task], |row| row.get::<_, i64>(0),
-    )?)).unwrap();
+    )?)
+        })
+        .unwrap();
     assert_eq!(continued, 1, "Resume must install a continuation");
     assert_eq!(f.service.control_execution(resume).await.unwrap(), receipt);
     f.service.stop().await.unwrap();
@@ -2749,24 +3511,46 @@ async fn archive_restore_keeps_a_draft_held_until_fresh_start() {
     f.service.activate(&f.id).await.unwrap();
     let server = tokio::spawn(f.service.clone().serve());
     let mut client = connect(f.service.socket_path()).await.unwrap();
-    let command = |operation: &str, target: &str, version: &str, id: &str, payload: Value| json!({
-        "jsonrpc":"2.0","id":id,"method":"workspace","params":{
-            "protocol":{"major":1,"minor":8},"requestId":id,"projectId":f.id,
-            "actorId":"fixture","operation":operation,"target":target,
-            "ownerEpoch":null,"expectedVersion":version,"payload":payload,
-        }
-    });
-    write_frame(&mut client, &command("tasks.create", &f.id, "0", "create-restored",
-        json!({"description":"Restored draft","checkout":{"kind":"main"}}))).await.unwrap();
+    let command = |operation: &str, target: &str, version: &str, id: &str, payload: Value| {
+        json!({
+            "jsonrpc":"2.0","id":id,"method":"workspace","params":{
+                "protocol":{"major":1,"minor":8},"requestId":id,"projectId":f.id,
+                "actorId":"fixture","operation":operation,"target":target,
+                "ownerEpoch":null,"expectedVersion":version,"payload":payload,
+            }
+        })
+    };
+    write_frame(
+        &mut client,
+        &command(
+            "tasks.create",
+            &f.id,
+            "0",
+            "create-restored",
+            json!({"description":"Restored draft","checkout":{"kind":"main"}}),
+        ),
+    )
+    .await
+    .unwrap();
     let created = read_frame(&mut client).await.unwrap();
     let draft = created["result"]["target"].as_str().unwrap();
-    assert_eq!(f.call(json!({"action":"archive","taskId":draft})).await["ok"], true);
-    assert_eq!(f.call(json!({"action":"restore","taskId":draft})).await["ok"], true);
+    assert_eq!(
+        f.call(json!({"action":"archive","taskId":draft})).await["ok"],
+        true
+    );
+    assert_eq!(
+        f.call(json!({"action":"restore","taskId":draft})).await["ok"],
+        true
+    );
     let read_saved = || serde_json::from_slice::<Value>(&fs::read(f.path()).unwrap()).unwrap();
     assert_eq!(read_saved()["tasks"][draft]["archiveHold"], "draft");
 
-    write_frame(&mut client, &command("tasks.start", draft, "0", "stale-start", json!({})))
-        .await.unwrap();
+    write_frame(
+        &mut client,
+        &command("tasks.start", draft, "0", "stale-start", json!({})),
+    )
+    .await
+    .unwrap();
     let stale = read_frame(&mut client).await.unwrap();
     assert!(stale["error"].is_object(), "{stale}");
     assert_eq!(read_saved()["tasks"][draft]["archiveHold"], "draft");
@@ -2916,10 +3700,17 @@ async fn owner_close_with_conflicting_records_survives_service_restart_without_r
         .await
         .unwrap();
     assert_eq!(archive["ok"], true, "{archive}");
-    let saved = |f: &Fixture| serde_json::from_slice::<Value>(&fs::read(f.path()).unwrap()).unwrap();
-    assert_eq!(saved(&f)["tasks"]["t1"]["archive"]["previousStatus"], "closed_unverified");
+    let saved =
+        |f: &Fixture| serde_json::from_slice::<Value>(&fs::read(f.path()).unwrap()).unwrap();
+    assert_eq!(
+        saved(&f)["tasks"]["t1"]["archive"]["previousStatus"],
+        "closed_unverified"
+    );
     assert_eq!(saved(&f)["tasks"]["t1"]["archive"]["stopUnconfirmed"], true);
-    assert_eq!(f.call(json!({"action":"restore","taskId":"t1"})).await["ok"], true);
+    assert_eq!(
+        f.call(json!({"action":"restore","taskId":"t1"})).await["ok"],
+        true
+    );
     assert_eq!(saved(&f)["tasks"]["t1"]["archiveHold"], "unconfirmed");
     restarted.stop().await.unwrap();
 }
@@ -2934,31 +3725,51 @@ async fn paused_external_close_waits_for_exact_worker_and_keeps_git_and_queue_sa
             .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         out.stdout
     };
     run_git(&["init"]);
     fs::write(f.root.join("file"), "before\n").unwrap();
     run_git(&["add", "file"]);
-    run_git(&["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "baseline"]);
+    run_git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-m",
+        "baseline",
+    ]);
     fs::write(f.root.join("file"), "staged\n").unwrap();
     run_git(&["add", "file"]);
     fs::write(f.root.join("file"), "external result\n").unwrap();
     let head = run_git(&["rev-parse", "HEAD"]);
     let index = run_git(&["ls-files", "--stage"]);
 
-    let sprint = f.service.machine(serde_json::from_value(json!({
-        "op":"product.sprint","projectId":f.id,
-        "params":{"action":"create","description":"Fixture sprint","runMode":"automatic"}
-    })).unwrap()).await.unwrap();
+    let sprint = f
+        .service
+        .machine(
+            serde_json::from_value(json!({
+                "op":"product.sprint","projectId":f.id,
+                "params":{"action":"create","description":"Fixture sprint","runMode":"automatic"}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(sprint["ok"], true, "{sprint}");
     let sprint = &sprint["result"]["sprintId"];
     let read_saved = || serde_json::from_slice::<Value>(&fs::read(f.path()).unwrap()).unwrap();
     let mut product = read_saved();
-    product["sprints"][0]["taskIds"] = json!(["t1","t2"]);
+    product["sprints"][0]["taskIds"] = json!(["t1", "t2"]);
     product["sprints"][0]["queueState"] = json!("paused");
     product["sprints"][0]["pauseReason"] = json!("You paused this task.");
-    product["sprints"][0]["automaticQueue"] = json!({"kind":"settlement_blocked","taskId":"t1","code":"task_paused","needsOwner":true});
+    product["sprints"][0]["automaticQueue"] =
+        json!({"kind":"settlement_blocked","taskId":"t1","code":"task_paused","needsOwner":true});
     product["tasks"]["t1"] = json!({"sprintId":sprint,"title":"Preserved external work","status":"ready_to_merge",
         "acceptance":{"digest":"old"},"integration":{"method":"commit"}});
     product["tasks"]["t2"] = json!({"sprintId":sprint,"dependencies":["t1"]});
@@ -2982,21 +3793,40 @@ async fn paused_external_close_waits_for_exact_worker_and_keeps_git_and_queue_sa
             VALUES ('work-key','r1','worker-fixture','attempt-fixture','backend-dev','ready','active',1,'now','now')", [])?;
         Ok(())
     }).unwrap();
-    let board = || f.service.native_query(json!({"protocol":{"major":2,"mapping":2},"requestId":"board",
-        "projectId":f.id,"operation":"tasks.board","payload":{"id":f.id}}));
-    let task_wire = || async {
-        board().await.unwrap()["data"]["value"]["items"].as_array().unwrap()
-            .iter().find(|task| task["taskId"] == "t1").unwrap().clone()
+    let board = || {
+        f.service.native_query(
+            json!({"protocol":{"major":2,"mapping":2},"requestId":"board",
+        "projectId":f.id,"operation":"tasks.board","payload":{"id":f.id}}),
+        )
     };
-    let request = |version: Value| json!({"action":"close_paused_external","taskId":"t1","executionId":"e1",
-        "expectedVersion":version,"requestId":"external-1","confirmed":true});
+    let task_wire = || async {
+        board().await.unwrap()["data"]["value"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["taskId"] == "t1")
+            .unwrap()
+            .clone()
+    };
+    let request = |version: Value| {
+        json!({"action":"close_paused_external","taskId":"t1","executionId":"e1",
+        "expectedVersion":version,"requestId":"external-1","confirmed":true})
+    };
     let paused = task_wire().await;
     assert_eq!(paused["runtimeState"], "PAUSED", "{paused}");
-    assert_eq!(paused["waitReason"], "backend-dev (worker-fixture)", "{paused}");
+    assert_eq!(
+        paused["waitReason"], "backend-dev (worker-fixture)",
+        "{paused}"
+    );
     let blocked = f.call(request(paused["version"].clone())).await;
     assert_eq!(blocked["code"], "external_stop_pending", "{blocked}");
-    assert!(blocked["message"].as_str().unwrap().contains("worker-fixture"));
-    let legacy = f.call(json!({"action":"close","choice":"external","taskId":"t1","confirmed":true})).await;
+    assert!(blocked["message"]
+        .as_str()
+        .unwrap()
+        .contains("worker-fixture"));
+    let legacy = f
+        .call(json!({"action":"close","choice":"external","taskId":"t1","confirmed":true}))
+        .await;
     assert_eq!(legacy["code"], "bound_external_close_required", "{legacy}");
     store.write(|db| {
         db.execute("UPDATE delegation_provisioning SET status='ambiguous' WHERE idempotency_key='work-key'", [])?;
@@ -3014,7 +3844,10 @@ async fn paused_external_close_waits_for_exact_worker_and_keeps_git_and_queue_sa
     }).unwrap();
     let settled = task_wire().await;
     let declined = f.call(request(settled["version"].clone())).await;
-    assert_eq!(declined["code"], "native_outside_outcome_unknown", "{declined}");
+    assert_eq!(
+        declined["code"], "native_outside_outcome_unknown",
+        "{declined}"
+    );
     store.write(|db| {
         db.execute("UPDATE runtime_requests SET result_json='{\"complete\":true}' WHERE request_key='unknown'", [])?;
         Ok(())
@@ -3029,27 +3862,50 @@ async fn paused_external_close_waits_for_exact_worker_and_keeps_git_and_queue_sa
     let closed = f.call(exact.clone()).await;
     assert_eq!(closed["result"]["done"], true, "{closed}");
     assert_eq!(f.call(exact).await, closed);
-    let resolution = store.read(|db| {
-        Ok(db.query_row(
+    let resolution = store
+        .read(|db| {
+            Ok(db.query_row(
             "SELECT r.state,v.payload_json FROM runtime_tasks r JOIN runtime_events v USING(task_id)
              WHERE r.task_id='r1' AND v.type='OWNER_TASK_RESOLVED' ORDER BY v.id DESC LIMIT 1",
             [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )?)
-    }).unwrap();
+        })
+        .unwrap();
     assert_eq!(resolution.0, "CANCELLED");
-    assert_eq!(serde_json::from_str::<Value>(&resolution.1).unwrap(),
-        json!({"certified":false,"disposition":"external"}));
-    store.write(|db| {
-        cortex_core::lifecycle::event_tx(db, "r1", "OWNER_TASK_RESOLVED", json!({"certified":false}))?;
-        Ok(())
-    }).unwrap();
-    assert!(task_wire().await["warnings"].as_array().unwrap().iter()
+    assert_eq!(
+        serde_json::from_str::<Value>(&resolution.1).unwrap(),
+        json!({"certified":false,"disposition":"external"})
+    );
+    store
+        .write(|db| {
+            cortex_core::lifecycle::event_tx(
+                db,
+                "r1",
+                "OWNER_TASK_RESOLVED",
+                json!({"certified":false}),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(task_wire().await["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
         .any(|warning| warning == "owner_completed_externally"));
-    let refusal = f.call(json!({"action":"close","choice":"as_is","taskId":"t1","confirmed":true})).await;
+    let refusal = f
+        .call(json!({"action":"close","choice":"as_is","taskId":"t1","confirmed":true}))
+        .await;
     assert_eq!(refusal["code"], "already_closed", "{refusal}");
-    let record = f.service.machine(serde_json::from_value(json!({
-        "op":"product.facts","projectId":f.id,"params":{"taskIds":["t1"]}
-    })).unwrap()).await.unwrap();
+    let record = f
+        .service
+        .machine(
+            serde_json::from_value(json!({
+                "op":"product.facts","projectId":f.id,"params":{"taskIds":["t1"]}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
     let task = &record["result"]["product"]["tasks"]["t1"];
     assert_eq!(task["status"], "done", "{record}");
     assert_eq!(task["closedAs"], "external", "{task}");
@@ -3061,10 +3917,16 @@ async fn paused_external_close_waits_for_exact_worker_and_keeps_git_and_queue_sa
     assert_eq!(read_saved()["sprints"][0]["pauseReason"], "Paused by you");
     assert!(read_saved()["sprints"][0]["automaticQueue"].is_null());
     let board_after = board().await.unwrap();
-    assert!(board_after["data"]["value"]["items"].as_array().unwrap().iter()
+    assert!(board_after["data"]["value"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
         .any(|task| task["taskId"] == "t2" && task["executionState"] == "not_started"));
     assert_eq!(run_git(&["rev-parse", "HEAD"]), head);
     assert_eq!(run_git(&["ls-files", "--stage"]), index);
-    assert_eq!(fs::read_to_string(f.root.join("file")).unwrap(), "external result\n");
+    assert_eq!(
+        fs::read_to_string(f.root.join("file")).unwrap(),
+        "external result\n"
+    );
     f.service.stop().await.unwrap();
 }

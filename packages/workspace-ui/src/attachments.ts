@@ -20,11 +20,11 @@ export const attachmentBytes = (f: AttachmentInput) => typeof f === "string" ? 0
 export const attachmentFile = (f: AttachmentInput): Attachment | null => {
   if (typeof f === "string") return null;
   if ("sha256" in f) { const data = kept.get(f.sha256); return data === undefined ? null : { name: f.name, mimeType: f.mimeType, data }; }
-  return f.data ? f : null;
+  return f;
 };
 const RASTER = /^image\/(png|jpeg|gif|webp|bmp)$/;
 /** A `data:` address the desktop's content security policy allows for images. Never for SVG or anything that can run. */
-export const attachmentPreview = (f: AttachmentInput) => { const file = attachmentFile(f); return file && RASTER.test(file.mimeType) ? `data:${file.mimeType};base64,${file.data}` : null; };
+export const attachmentPreview = (f: AttachmentInput) => { const file = attachmentFile(f); return file?.data && RASTER.test(file.mimeType) ? `data:${file.mimeType};base64,${file.data}` : null; };
 
 export function wireAttachments(files: AttachmentInput[] = []): (Attachment | AttachmentRef)[] {
   if (files.length > MAX_ATTACHMENT_FILES) throw new Error("Attach at most 8 files.");
@@ -93,17 +93,33 @@ export function textAtSelection(field: HTMLTextAreaElement, pasted: string): str
   return field.value.slice(0, field.selectionStart) + pasted + field.value.slice(field.selectionEnd);
 }
 const TEXT_FILE = /^(text\/|application\/(json|xml|x-yaml|yaml|toml|javascript|typescript|sql|x-sh)$)/;
-/** The first `limit` characters of a text file this window holds, to preview it; null for any other kind of file. */
-export function attachmentText(f: AttachmentInput, limit = 20_000): { text: string; truncated: boolean } | null {
-  const file = attachmentFile(f);
-  if (!file || !TEXT_FILE.test(file.mimeType.toLowerCase())) return null;
-  // No character takes more than four bytes, so this prefix (a whole number of base64 groups) holds the first `limit` characters.
-  const prefix = file.data.slice(0, Math.ceil(limit * 4 / 3) * 4);
-  let raw: string;
-  try { raw = atob(prefix); } catch { return null; }
-  const chars = [...new TextDecoder("utf-8").decode(Uint8Array.from(raw, c => c.charCodeAt(0)))];
-  const truncated = prefix.length < file.data.length || chars.length > limit;
-  return { text: chars.slice(0, limit).join(""), truncated };
+const TEXT_EXT = /(?:\.(?:txt|text|log|csv|tsv|jsonc?|ya?ml|toml|ini|cfg|conf|xml|sql|sh|js|ts|css|rst|diff|patch|rtf)|^(?:readme|license|notice|changelog|makefile|dockerfile))$/i;
+const MARKDOWN_EXT = /\.(?:md|markdown|mdown|mkd|mkdn|mdx)$/i, HTML_EXT = /\.(?:html?|xhtml)$/i;
+export const ATTACHMENT_TEXT_LIMIT = 20_000;
+const HTML_BYTES = 256 * 1024;
+
+type TextPreview =
+  | { kind: "text" | "markdown" | "html"; text: string }
+  | { kind: "unsupported" | "unreadable" | "empty" | "largeHtml" };
+
+/** Classify known text MIME types and use the extension when an upload uses a generic type. */
+export function attachmentText(file: Attachment): TextPreview {
+  if (!file.data) return { kind: "empty" };
+  const mime = file.mimeType.toLowerCase();
+  const generic = mime === "application/octet-stream" || mime === "text/plain";
+  let kind: "html" | "markdown" | "text";
+  if (mime === "text/html" || mime === "application/xhtml+xml" || (generic && HTML_EXT.test(file.name))) kind = "html";
+  else if (mime === "text/markdown" || mime === "text/x-markdown" || (generic && MARKDOWN_EXT.test(file.name))) kind = "markdown";
+  else if (TEXT_FILE.test(mime) || (generic && TEXT_EXT.test(file.name))) kind = "text";
+  else return { kind: "unsupported" };
+
+  if (kind === "html" && attachmentBytes(file) > HTML_BYTES) return { kind: "largeHtml" };
+  try {
+    const raw = atob(file.data);
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(raw, c => c.charCodeAt(0)));
+    if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)) return { kind: "unreadable" };
+    return text.trim() ? { kind, text } : { kind: "empty" };
+  } catch { return { kind: "unreadable" }; }
 }
 /** `1.2 KB`, `340 KB`: a file's size for a chip. */
 export const sizeLabel = (bytes: number) => bytes < 1000 ? `${bytes} B` : bytes < 1e6 ? `${bytes < 1e4 ? (bytes / 1e3).toFixed(1) : Math.round(bytes / 1e3)} KB` : `${(bytes / 1e6).toFixed(1)} MB`;
@@ -128,7 +144,7 @@ export async function readAttachments(files: File[], existing: AttachmentInput[]
 /** Outside the desktop app there is no native save, so a page download stands in. */
 export function downloadAttachment(file: Attachment) {
   const link = document.createElement("a");
-  link.href = `data:${file.mimeType};base64,${file.data}`;
+  link.href = `data:application/octet-stream;base64,${file.data}`;
   link.download = file.name;
   link.click();
 }

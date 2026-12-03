@@ -217,16 +217,26 @@ impl ConfigurationReader {
         let bytes = read_bytes(&path, true)?;
         let mut view = observation(&path, bytes.as_deref())?;
         if let (Some(dir), Some(rows)) = (
-            std::env::current_exe().ok().and_then(|exe| crate::native_mcp::bundled_directory(&exe)),
-            view.get_mut("result").and_then(|result| result.get_mut("servers")).and_then(Value::as_array_mut),
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| crate::native_mcp::bundled_directory(&exe)),
+            view.get_mut("result")
+                .and_then(|result| result.get_mut("servers"))
+                .and_then(Value::as_array_mut),
         ) {
             let specs = crate::native_mcp::builtin_specs(&dir);
             let specs = specs.as_object().expect("built-in MCP specs");
-            rows.retain(|row| !row["name"].as_str().is_some_and(|name| specs.contains_key(name)));
-            rows.extend(specs.iter().map(|(name, spec)| json!({
-                "name":name, "enabled":true, "valid":true, "problem":null,
-                "config":spec, "unsupported_keys":["@workspace/built-in"]
-            })));
+            rows.retain(|row| {
+                !row["name"]
+                    .as_str()
+                    .is_some_and(|name| specs.contains_key(name))
+            });
+            rows.extend(specs.iter().map(|(name, spec)| {
+                json!({
+                    "name":name, "enabled":true, "valid":true, "problem":null,
+                    "config":spec, "unsupported_keys":["@workspace/built-in"]
+                })
+            }));
         }
         Ok(view)
     }

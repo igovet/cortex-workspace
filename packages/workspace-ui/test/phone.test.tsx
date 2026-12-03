@@ -419,7 +419,10 @@ describe("the phone shell of the shared interface", () => {
     expect(document.querySelector('[aria-label="Terminal"]')).toBeNull();
     button("Menu")!.click(); await settle();
     expect(all(".kbd").map(k => k.textContent)).toEqual([]);
-    expect(button("Help and shortcuts")).toBeUndefined();
+    button("Help")!.click(); await settle();
+    const help = document.querySelector('dialog[open][data-dialog="Help"]');
+    expect(help?.textContent).toContain("Answer a question");
+    expect(help?.textContent).not.toContain("Ctrl+");
     expect(document.querySelector(".ws-resize")).toBeNull();
   });
 
@@ -497,7 +500,7 @@ describe("the phone shell of the shared interface", () => {
   });
 });
 
-it("uses the narrow desktop control and backdrop without changing the saved wide sidebar preference", async () => {
+it("uses the compact Web title, tab controls and drawer without changing the saved wide sidebar preference", async () => {
   const narrower = Object.assign(new EventTarget(), { matches: true });
   vi.stubGlobal("matchMedia", (query: string) => query.includes("819.98") ? narrower : Object.assign(new EventTarget(), { matches: false }));
   try {
@@ -505,8 +508,20 @@ it("uses the narrow desktop control and backdrop without changing the saved wide
     const root = document.createElement("div"); document.body.append(root);
     disposers.push(render(() => <Workspace port={scriptedPort().port} />, root));
     await settle();
-    expect(button("Sidebar")?.getAttribute("aria-expanded")).toBe("false");
-    button("Sidebar")!.click();
+    expect(button("Menu")?.getAttribute("aria-expanded")).toBe("false");
+    expect(document.querySelector(".ws-phonebar")).toBeTruthy();
+    expect(document.querySelector(".ws-tabstrip")).toBeNull();
+    expect(document.documentElement.dataset.shell).toBeUndefined();
+    const tabs = () => all(".compact-tab-name");
+    const initial = tabs()[0].id;
+    button("New tab")!.click(); await settle();
+    expect(tabs()).toHaveLength(2);
+    expect(tabs()[1].getAttribute("aria-current")).toBe("page");
+    tabs().find(tab => tab.id === initial)!.click(); await settle();
+    expect(tabs()[0].getAttribute("aria-current")).toBe("page");
+    (all(".compact-tab-row")[1].querySelector(".ib") as HTMLButtonElement).click(); await settle();
+    expect(tabs()).toHaveLength(1);
+    button("Menu")!.click();
     expect(document.querySelector(".ws-drawer")).toBeTruthy();
     expect(applyBackdrop()).toBe(true);
     swipe(document.querySelector("main")!, 120, 230);
@@ -535,4 +550,25 @@ describe("the desktop shell is unchanged by default", () => {
     expect(document.querySelector(".ws-phonebar")).toBeNull();
     expect(all(".kbd").map(k => k.textContent)).toEqual(expect.arrayContaining(["Ctrl+N", "Ctrl+K"]));
   });
+});
+
+it("shows a verified task branch in the phone list and drawer", async () => {
+  const f = fakeShell({ active: "a", machines: [machine("a", "Workstation")] });
+  const s = service(["projects.list", "machine.call"]);
+  const branch = "feature/phone-task";
+  s.answers["service.capabilities"] = () => ({ methods: ["projects.list", "machine.call"], machine: true });
+  s.answers["projects.list"] = () => [{ projectId: "p", displayName: "Project", canonicalRoot: "/p", activation: {} }];
+  s.answers["project.snapshot"] = () => snapshot("1", [wireTask({ executionId: "e", phase: "execution", runtimeState: "EXECUTING", executionState: "running" })]);
+  s.answers["machine.call"] = raw => {
+    const { op } = raw as { op: string };
+    return { ok: true, result: op === "workers" ? [] : { tasks: { "task-1": { checkoutBranch: branch } }, sprints: [] } };
+  };
+  f.transports.set("a", s);
+  await mount(f.shell);
+  history.pushState(null, "", "/m/local/board?view=list");
+  window.dispatchEvent(new PopStateEvent("popstate"));
+  await settle();
+  expect(all(".lrow .task-branch").map(node => node.textContent)).toEqual([branch]);
+  button("Menu")!.click(); await settle();
+  expect(all(".ws-drawer .task-row .task-branch").map(node => node.textContent)).toContain(branch);
 });

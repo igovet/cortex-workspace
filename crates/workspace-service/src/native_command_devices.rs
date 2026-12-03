@@ -10,11 +10,26 @@
 pub(crate) fn hardware_variable(name: &str) -> bool {
     matches!(
         name,
-        "DISPLAY" | "WAYLAND_DISPLAY" | "XAUTHORITY" | "XDG_RUNTIME_DIR" | "DBUS_SESSION_BUS_ADDRESS"
-            | "PULSE_SERVER" | "PULSE_RUNTIME_PATH" | "PIPEWIRE_RUNTIME_DIR" | "PIPEWIRE_REMOTE"
-            | "XDG_SESSION_TYPE" | "VK_ICD_FILENAMES" | "VK_DRIVER_FILES" | "VK_LAYER_PATH"
-            | "OCL_ICD_VENDORS" | "LIBVA_DRIVER_NAME" | "LIBVA_DRIVERS_PATH" | "VDPAU_DRIVER"
-            | "__GLX_VENDOR_LIBRARY_NAME" | "__NV_PRIME_RENDER_OFFLOAD" | "__VK_LAYER_NV_optimus"
+        "DISPLAY"
+            | "WAYLAND_DISPLAY"
+            | "XAUTHORITY"
+            | "XDG_RUNTIME_DIR"
+            | "DBUS_SESSION_BUS_ADDRESS"
+            | "PULSE_SERVER"
+            | "PULSE_RUNTIME_PATH"
+            | "PIPEWIRE_RUNTIME_DIR"
+            | "PIPEWIRE_REMOTE"
+            | "XDG_SESSION_TYPE"
+            | "VK_ICD_FILENAMES"
+            | "VK_DRIVER_FILES"
+            | "VK_LAYER_PATH"
+            | "OCL_ICD_VENDORS"
+            | "LIBVA_DRIVER_NAME"
+            | "LIBVA_DRIVERS_PATH"
+            | "VDPAU_DRIVER"
+            | "__GLX_VENDOR_LIBRARY_NAME"
+            | "__NV_PRIME_RENDER_OFFLOAD"
+            | "__VK_LAYER_NV_optimus"
             | "LD_LIBRARY_PATH_NVIDIA"
     ) || name.starts_with("NVIDIA_")
         || name.starts_with("CUDA_")
@@ -26,7 +41,12 @@ pub(crate) fn hardware_variable(name: &str) -> bool {
 mod tests {
     #[test]
     fn display_and_session_variables_bypass_the_credential_filter() {
-        for name in ["DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "NVIDIA_VISIBLE_DEVICES"] {
+        for name in [
+            "DISPLAY",
+            "XAUTHORITY",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "NVIDIA_VISIBLE_DEVICES",
+        ] {
             assert!(super::hardware_variable(name), "{name}");
         }
         assert!(!super::hardware_variable("GITHUB_TOKEN"));

@@ -351,14 +351,26 @@ pub fn profiles_visible(nodes: &[Node]) -> bool {
 }
 
 pub fn coordinator_visible(nodes: &[Node]) -> bool {
-    let visible: Vec<&Node> = nodes.iter().filter(|n| n.w > 0 && n.h > 0).collect();
-    visible
+    let Some(route) = nodes.iter().find(|node| {
+        node.role == "landmark" && node.name == "Exact default route" && node.w > 0 && node.h > 0
+    }) else {
+        return false;
+    };
+    let within_route = |node: &&Node| {
+        node.w > 0
+            && node.h > 0
+            && node.x >= route.x
+            && node.y >= route.y
+            && node.x + node.w <= route.x + route.w
+            && node.y + node.h <= route.y + route.h
+    };
+    let model = format!("Route model: {MODEL}");
+    nodes
         .iter()
-        .any(|n| n.role == "heading" && n.name == "Coordinator")
-        && visible
+        .filter(within_route)
+        .any(|node| node.name == model)
+        && nodes
             .iter()
-            .any(|n| format!("{} {}", n.name, n.text).contains(MODEL))
-        && visible
-            .iter()
-            .any(|n| n.name == "Route parameter value: thought_level" && n.text == EFFORT)
+            .filter(within_route)
+            .any(|node| node.name == "Route parameter value: thought_level" && node.text == EFFORT)
 }

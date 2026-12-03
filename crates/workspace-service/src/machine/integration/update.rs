@@ -229,9 +229,21 @@ async fn merge(
     let stopped = if !merged {
         let (marker, other) = git.merge_marker(path).await?;
         !other && marker.try_exists()?
-    } else { false };
+    } else {
+        false
+    };
     if stopped {
-        let merge = conflicts::retain(path, source, target, &record, head.trim(), &target_revision, before, git).await?;
+        let merge = conflicts::retain(
+            path,
+            source,
+            target,
+            &record,
+            head.trim(),
+            &target_revision,
+            before,
+            git,
+        )
+        .await?;
         let n = merge["files"].as_array().map_or(0, Vec::len);
         record["requiresFreshResult"] = fresh;
         record["conflict"] = json!("conflict");

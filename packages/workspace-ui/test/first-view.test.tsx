@@ -8,6 +8,7 @@ import { createRealPort } from "../src/port/real";
 import { readBoards, writeBoards } from "../src/port/board-cache";
 import { createFirstView, firstWindowEntries, type FirstRead } from "../src/first-view";
 import { capabilitiesWire, flush, projection, scriptedPort, scriptedTransport, wireDecision, wireTask, withTask } from "./support";
+import { addPlanningSprint } from "./support";
 
 /** A read held until the test lets it go. */
 function hold() { let release!: () => void; const done = new Promise<void>(resolve => { release = resolve; }); return { done, release }; }
@@ -113,7 +114,7 @@ it("shows the saved machine name on the task screen before the board finishes an
   } finally { wait.release(); stop(); }
 });
 
-it.each(["history", "decisions", "facts"] as const)("shows the conversation skeleton until its %s read is in, then the whole conversation at once", async late => {
+it.each(["history", "decisions"] as const)("shows the conversation skeleton until its %s read is in, then the whole conversation at once", async late => {
   const svc = machine();
   const wait = hold();
   svc.holds[late] = wait.done;
@@ -148,6 +149,22 @@ it.each(["history", "decisions", "facts"] as const)("shows the conversation skel
   }
   expect(feed()!.hasAttribute("aria-busy")).toBe(false);
   expect(root.querySelector(".ws-first-notice")).toBeNull();
+});
+
+it("shows confirmed conversation and questions while worker and result facts are still loading", async () => {
+  const svc = machine(1, { open: true });
+  const wait = hold(); svc.holds.facts = wait.done;
+  const { root, stop } = open(svc);
+  try {
+    await waitForCoordinatorReply();
+    expect(feed()?.hasAttribute("aria-busy")).toBe(false);
+    expect(feed()?.textContent).toContain("Which branch for exec-1?");
+    expect(feed()?.textContent).toContain("Loading workers and results");
+    expect(root.querySelector(".dock .ws-team")).toBeNull();
+    expect(feed()?.querySelector(".rcard")).toBeNull();
+    wait.release();
+    await vi.waitFor(() => expect(feed()?.textContent).not.toContain("Loading workers and results"));
+  } finally { wait.release(); stop(); }
 });
 
 it("does not reveal a cached-board conversation or combine mismatched native revisions", async () => {
@@ -342,6 +359,7 @@ async function scripted(session: ReturnType<typeof emptySession>, workers: Worke
   state.machines[0].connection = "connected";
   Object.assign(state.tasks[0], { status: "working", process: "live", executionId: "e" });
   state.sessions = [session]; state.workers = workers;
+  if (path === coordinatorPath) addPlanningSprint(state);
   const p = scriptedPort({ capabilities: { everything: true, operations: [] } });
   extend?.(p.port);
   history.replaceState(null, "", path);
@@ -421,6 +439,27 @@ const workerOf = (id: string, taskId: string, executionId: string, role: string)
 const scopedFacts = (scope: Record<string, string>, workers: Worker[]) => ({ kind: "facts" as const, facts: { projectId: "p", openBranch: "main", defaultBranch: "main", repo: null, workers, reviews: [],
   overlays: {}, sprints: [], messages: [], workerScope: Object.keys(scope), workerExecutions: scope } as ProjectFacts });
 
+it("keeps a projected result and its acceptance control hidden until facts for this execution arrive", async () => {
+  const state = withTask(emptyWorkspace(), "Result task");
+  state.machines[0].connection = "connected";
+  Object.assign(state.tasks[0], { status: "review", process: "stopped", executionId: "e", workspaceDigest: "d",
+    result: { version: 1, sourceVersion: "1", digest: "d", summary: "Confirmed result", checks: [], acceptanceAvailable: true },
+    reviewActions: { accept: true, reason: null, unblockAction: null } });
+  state.sessions = [{ ...emptySession("t"), timeline: [{ id: "reply", kind: "cortex", text: "Confirmed conversation" }] }];
+  const p = scriptedPort({ capabilities: { everything: true, operations: [] } });
+  Object.assign(p.port, { scopesFacts: () => true });
+  history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/t`);
+  const root = document.createElement("div"); document.body.append(root);
+  dispose = render(() => <Workspace port={p.port} />, root);
+  await settle(); p.emit(projection("1", structuredClone(state))); await settle();
+  expect(feed()?.textContent).toContain("Confirmed conversation");
+  expect(feed()?.textContent).toContain("Loading workers and results");
+  expect(feed()?.querySelector(".rcard")).toBeNull();
+  expect([...root.querySelectorAll("button")].some(b => b.textContent?.includes("Accept v1"))).toBe(false);
+  p.emit(scopedFacts({ t: "e" }, [])); await settle();
+  expect(feed()?.querySelector(".rcard")?.textContent).toContain("Confirmed result");
+});
+
 it("keeps a task's confirmed workers when another task's facts arrive, and never carries them into a new execution", async () => {
   const state = withTask(emptyWorkspace(), "Task A");
   state.machines[0].connection = "connected";
@@ -462,7 +501,7 @@ function heldActivity() {
   const extend = (port: WorkspacePort) => Object.assign(port, { readWorkerActivity: () => new Promise((resolve, reject) => reads.push({ resolve, reject })) });
   return { reads, page, extend };
 }
-const coordinatorPath = `/m/${LOCAL_MACHINE_ID}/t/t/workers/cortex`;
+const coordinatorPath = `/m/${LOCAL_MACHINE_ID}/p/p/s/sp/workers/cortex`;
 
 it("gates the coordinator's own activity: the skeleton for as long as its read is slow, and a late reply only for its own execution", async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout"] });

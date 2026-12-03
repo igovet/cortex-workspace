@@ -576,9 +576,15 @@ async fn mixed_card_keeps_npm_and_uvx_plans_at_their_original_indexes() {
         let plan = &row["plan"];
         assert_eq!(plan["entry"]["command"], command);
         assert_eq!(*plan, plan::Plan::from_package(&package).unwrap().preview());
-        let selected = plan_with(&stub.program(), id.clone(), index, &plan["package"], deadline())
-            .await
-            .unwrap();
+        let selected = plan_with(
+            &stub.program(),
+            id.clone(),
+            index,
+            &plan["package"],
+            deadline(),
+        )
+        .await
+        .unwrap();
         assert_eq!(selected.preview(), *plan);
     }
 

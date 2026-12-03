@@ -22,8 +22,12 @@ const OPERATION: &str = "internal.sprint.materialize";
 const REVISION_OPERATION: &str = "internal.sprint.revision";
 const RENAME_OPERATION: &str = "internal.task.rename";
 const CHANGED_FIELDS: &[&str] = &[
-    "planning", "materializedVersion", "materializedTaskIds", "taskIds",
-    "planningAttempt", "planningFailure",
+    "planning",
+    "materializedVersion",
+    "materializedTaskIds",
+    "taskIds",
+    "planningAttempt",
+    "planningFailure",
 ];
 
 fn unconfirmed() -> Refused {
@@ -46,7 +50,8 @@ pub(crate) fn resolve_publication(project: &str, product: &mut Value) -> Result<
     resolve_publication_with(product, |marker| {
         let root = Path::new(marker["root"].as_str().ok_or_else(unconfirmed)?);
         let store = context::open_now(root, OpenMode::LiveReadOnly)?.ok_or_else(unconfirmed)?;
-        store.read(|db| publication_receipt(db, project, marker))
+        store
+            .read(|db| publication_receipt(db, project, marker))
             .map_err(|_| unconfirmed())
     })
 }
@@ -58,10 +63,15 @@ pub(crate) fn resolve_publication_on(
 ) -> CoreResult<()> {
     resolve_publication_with(product, |marker| {
         publication_receipt(db, project, marker).map_err(|_| unconfirmed())
-    }).map_err(|err| cortex_core::CoreError::Refused(err.code))
+    })
+    .map_err(|err| cortex_core::CoreError::Refused(err.code))
 }
 
-fn publication_receipt(db: &rusqlite::Connection, project: &str, marker: &Value) -> CoreResult<Option<String>> {
+fn publication_receipt(
+    db: &rusqlite::Connection,
+    project: &str,
+    marker: &Value,
+) -> CoreResult<Option<String>> {
     let unknown = || cortex_core::CoreError::Refused("machine_outcome_unknown");
     let token = marker["token"].as_str().ok_or_else(unknown)?;
     let root = marker["root"].as_str().ok_or_else(unknown)?;
@@ -90,13 +100,17 @@ fn publication_receipt(db: &rusqlite::Connection, project: &str, marker: &Value)
             let task = marker["taskId"].as_str().ok_or_else(unknown)?;
             let exists: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM workspace_tasks WHERE task_id=? AND project_id=?)",
-                (task, project), |row| row.get(0),
+                (task, project),
+                |row| row.get(0),
             )?;
-            if !exists { return Err(unknown()); }
+            if !exists {
+                return Err(unknown());
+            }
             return Ok(None);
         }
         let ids = marker["taskIds"].as_array().ok_or_else(unknown)?;
-        let mut exists = db.prepare("SELECT EXISTS(SELECT 1 FROM workspace_tasks WHERE task_id=?)")?;
+        let mut exists =
+            db.prepare("SELECT EXISTS(SELECT 1 FROM workspace_tasks WHERE task_id=?)")?;
         for id in ids {
             let id = id.as_str().ok_or_else(unknown)?;
             if exists.query_row([id], |row| row.get::<_, bool>(0))? {
@@ -105,9 +119,12 @@ fn publication_receipt(db: &rusqlite::Connection, project: &str, marker: &Value)
         }
         if operation == REVISION_OPERATION {
             let versions = marker["draftVersions"].as_object().ok_or_else(unknown)?;
-            let mut query = db.prepare("SELECT version FROM workspace_tasks WHERE task_id=? AND project_id=?")?;
+            let mut query =
+                db.prepare("SELECT version FROM workspace_tasks WHERE task_id=? AND project_id=?")?;
             for (id, version) in versions {
-                let actual: Option<i64> = query.query_row((id, project), |row| row.get(0)).optional()?;
+                let actual: Option<i64> = query
+                    .query_row((id, project), |row| row.get(0))
+                    .optional()?;
                 if actual.is_none() || actual != version.as_i64() {
                     return Err(unknown());
                 }
@@ -124,21 +141,30 @@ fn resolve_publication_with(
     let Some(mut marker) = product.as_object_mut().and_then(|p| p.remove(PUBLICATION)) else {
         return Ok(());
     };
-    let stored = marker.as_object_mut().and_then(|marker| marker.remove("fingerprint"));
+    let stored = marker
+        .as_object_mut()
+        .and_then(|marker| marker.remove("fingerprint"));
     let fingerprint = digest(&json!([product, marker]));
     if stored.as_ref().and_then(Value::as_str) != Some(fingerprint.as_str()) {
         return Err(unconfirmed());
     }
     if let Some(receipt) = receipt(&marker)? {
-        return if receipt == fingerprint { Ok(()) } else { Err(unconfirmed()) };
+        return if receipt == fingerprint {
+            Ok(())
+        } else {
+            Err(unconfirmed())
+        };
     }
     if marker["operation"] == RENAME_OPERATION {
         let task = marker["taskId"].as_str().ok_or_else(unconfirmed)?;
         let record = product["tasks"].get_mut(task).ok_or_else(unconfirmed)?;
         let previous = marker["previous"].as_object().ok_or_else(unconfirmed)?;
         for key in ["title", "titleState"] {
-            if let Some(value) = previous.get(key) { record[key] = value.clone(); }
-            else if let Some(object) = record.as_object_mut() { object.remove(key); }
+            if let Some(value) = previous.get(key) {
+                record[key] = value.clone();
+            } else if let Some(object) = record.as_object_mut() {
+                object.remove(key);
+            }
         }
         return Ok(());
     }
@@ -147,10 +173,18 @@ fn resolve_publication_with(
     }
     // SQLite exposed no commit for this exact publication, so reverse only the
     // changes that this writer made. The original plan and history never moved.
-    let sprint = product["sprints"].as_array_mut()
-        .and_then(|sprints| sprints.iter_mut().find(|sprint| sprint["id"] == marker["sprintId"]))
+    let sprint = product["sprints"]
+        .as_array_mut()
+        .and_then(|sprints| {
+            sprints
+                .iter_mut()
+                .find(|sprint| sprint["id"] == marker["sprintId"])
+        })
         .ok_or_else(unconfirmed)?;
-    let ids = sprint["taskIds"].as_array().ok_or_else(unconfirmed)?.clone();
+    let ids = sprint["taskIds"]
+        .as_array()
+        .ok_or_else(unconfirmed)?
+        .clone();
     if marker["taskIds"].as_array() != Some(&ids) {
         return Err(unconfirmed());
     }
@@ -166,7 +200,10 @@ fn resolve_publication_with(
     let tasks = product["tasks"].as_object_mut().ok_or_else(unconfirmed)?;
     for id in ids {
         let id = id.as_str().ok_or_else(unconfirmed)?;
-        if tasks.get(id).is_none_or(|record| record["sprintId"] != marker["sprintId"]) {
+        if tasks
+            .get(id)
+            .is_none_or(|record| record["sprintId"] != marker["sprintId"])
+        {
             return Err(unconfirmed());
         }
         tasks.remove(id);
@@ -200,7 +237,8 @@ pub(crate) fn stage_draft_addition(
     token: &str,
     draft: &str,
 ) -> String {
-    let queue = ["queueState", "pauseReason"].into_iter()
+    let queue = ["queueState", "pauseReason"]
+        .into_iter()
         .filter_map(|key| sprint.get(key).map(|value| (key, value)))
         .collect::<HashMap<_, _>>();
     let marker = json!({"operation":REVISION_OPERATION,"root":root,"token":token,"sprintId":sprint["id"],
@@ -216,8 +254,11 @@ pub(crate) fn stage_task_rename(
     token: &str,
     previous: Value,
 ) -> String {
-    stage(product, json!({"operation":RENAME_OPERATION,"root":root,"token":token,
-        "taskId":task,"previous":previous}))
+    stage(
+        product,
+        json!({"operation":RENAME_OPERATION,"root":root,"token":token,
+        "taskId":task,"previous":previous}),
+    )
 }
 
 pub(crate) fn record_task_rename_receipt(
@@ -243,10 +284,17 @@ pub(crate) fn finish_task_rename(
     committed: bool,
 ) -> Result<()> {
     if committed {
-        product.as_object_mut().ok_or_else(unconfirmed)?.remove(PUBLICATION);
+        product
+            .as_object_mut()
+            .ok_or_else(unconfirmed)?
+            .remove(PUBLICATION);
     } else {
         let marker = &product[PUBLICATION];
-        if store.read(|db| publication_receipt(db, project, marker)).map_err(|_| unconfirmed())?.is_some() {
+        if store
+            .read(|db| publication_receipt(db, project, marker))
+            .map_err(|_| unconfirmed())?
+            .is_some()
+        {
             return Err(unconfirmed());
         }
         resolve_publication_with(product, |_| Ok(None))?;
@@ -285,10 +333,17 @@ pub(crate) fn finish_revision(
     committed: bool,
 ) -> Result<()> {
     if committed {
-        product.as_object_mut().ok_or_else(unconfirmed)?.remove(PUBLICATION);
+        product
+            .as_object_mut()
+            .ok_or_else(unconfirmed)?
+            .remove(PUBLICATION);
     } else {
         let marker = &product[PUBLICATION];
-        if store.read(|db| publication_receipt(db, project, marker)).map_err(|_| unconfirmed())?.is_some() {
+        if store
+            .read(|db| publication_receipt(db, project, marker))
+            .map_err(|_| unconfirmed())?
+            .is_some()
+        {
             return Err(unconfirmed());
         }
         resolve_publication_with(product, |_| Ok(None))?;
@@ -300,13 +355,23 @@ pub(crate) fn finish_revision(
 }
 
 fn restore_revision(product: &mut Value, marker: &Value) -> Result<()> {
-    let sprint = product["sprints"].as_array_mut()
-        .and_then(|sprints| sprints.iter_mut().find(|sprint| sprint["id"] == marker["sprintId"]))
+    let sprint = product["sprints"]
+        .as_array_mut()
+        .and_then(|sprints| {
+            sprints
+                .iter_mut()
+                .find(|sprint| sprint["id"] == marker["sprintId"])
+        })
         .ok_or_else(unconfirmed)?;
     let added = marker["taskIds"].as_array().ok_or_else(unconfirmed)?;
-    let before = marker["previousRoster"].as_array().ok_or_else(unconfirmed)?;
+    let before = marker["previousRoster"]
+        .as_array()
+        .ok_or_else(unconfirmed)?;
     let roster = sprint["taskIds"].as_array().ok_or_else(unconfirmed)?;
-    if roster.len() != before.len() + added.len() || !roster.starts_with(before) || !roster.ends_with(added) {
+    if roster.len() != before.len() + added.len()
+        || !roster.starts_with(before)
+        || !roster.ends_with(added)
+    {
         return Err(unconfirmed());
     }
     sprint["taskIds"] = marker["previousRoster"].clone();
@@ -323,15 +388,22 @@ fn restore_revision(product: &mut Value, marker: &Value) -> Result<()> {
     let tasks = product["tasks"].as_object_mut().ok_or_else(unconfirmed)?;
     for id in added {
         let id = id.as_str().ok_or_else(unconfirmed)?;
-        if tasks.get(id).is_none_or(|record| record["sprintId"] != marker["sprintId"]) {
+        if tasks
+            .get(id)
+            .is_none_or(|record| record["sprintId"] != marker["sprintId"])
+        {
             return Err(unconfirmed());
         }
         tasks.remove(id);
     }
-    let previous = marker["previousTasks"].as_object().ok_or_else(unconfirmed)?;
+    let previous = marker["previousTasks"]
+        .as_object()
+        .ok_or_else(unconfirmed)?;
     for (id, record) in previous {
         if record["sprintId"] != marker["sprintId"]
-            || tasks.get(id).is_none_or(|current| current["sprintId"] != marker["sprintId"])
+            || tasks
+                .get(id)
+                .is_none_or(|current| current["sprintId"] != marker["sprintId"])
         {
             return Err(unconfirmed());
         }
@@ -356,7 +428,9 @@ pub(super) fn sprint_chat_language(sprint: &Value) -> &'static str {
     match sprint["settings"]["language"].as_str() {
         Some("en") => "en",
         Some("ru") => "ru",
-        _ => cortex_core::lifecycle::domain::infer_language(sprint["description"].as_str().unwrap_or_default()),
+        _ => cortex_core::lifecycle::domain::infer_language(
+            sprint["description"].as_str().unwrap_or_default(),
+        ),
     }
 }
 
@@ -386,7 +460,11 @@ pub(super) fn owner_sprint_route(sprint: &Value) -> Option<Value> {
         })
 }
 
-pub(super) fn apply_automatic_member_settings(options: &mut Value, sprint: &Value, route: Option<&Value>) {
+pub(super) fn apply_automatic_member_settings(
+    options: &mut Value,
+    sprint: &Value,
+    route: Option<&Value>,
+) {
     let mode = sprint["settings"]["mode"].as_str().unwrap_or("guarded");
     let language = sprint["settings"]["language"].as_str().unwrap_or("auto");
     if let Some(route) = route {
@@ -482,7 +560,10 @@ fn ordered(items: &[Value]) -> Result<Vec<Item<'_>>> {
             consumes: cortex_core::deliverables::inputs(item).expect("validated inputs"),
         });
     }
-    let graph: Vec<_> = parsed.iter().map(|item| (item.key, item.depends.clone())).collect();
+    let graph: Vec<_> = parsed
+        .iter()
+        .map(|item| (item.key, item.depends.clone()))
+        .collect();
     use super::sprint_dag::Error;
     let indices = super::sprint_dag::ordered(&graph).map_err(|error| match error {
         Error::DuplicateId(key) => invalid_plan(format!("two tasks share the key {key}")),
@@ -493,7 +574,10 @@ fn ordered(items: &[Value]) -> Result<Vec<Item<'_>>> {
         Error::Cycle => invalid_plan("its dependencies form a cycle"),
     })?;
     let mut left: Vec<_> = parsed.into_iter().map(Some).collect();
-    Ok(indices.into_iter().map(|i| left[i].take().unwrap()).collect())
+    Ok(indices
+        .into_iter()
+        .map(|i| left[i].take().unwrap())
+        .collect())
 }
 
 /// Earlier, partly finished Create tasks could leave tasks that name the sprint but
@@ -516,13 +600,21 @@ fn strays(product: &Value, sprint: &Value) -> Vec<Value> {
 }
 
 fn confirm_created(root: &Path, project: &str, product: &Value, sprint: &Value) -> Result<Value> {
-    let ids = sprint.get("materializedTaskIds").unwrap_or(&sprint["taskIds"]);
-    let entries = ids.as_array().filter(|ids| !ids.is_empty()).ok_or_else(unconfirmed)?;
+    let ids = sprint
+        .get("materializedTaskIds")
+        .unwrap_or(&sprint["taskIds"]);
+    let entries = ids
+        .as_array()
+        .filter(|ids| !ids.is_empty())
+        .ok_or_else(unconfirmed)?;
     if sprint.get("materializedTaskIds").is_some() {
         let sprint_id = sprint["id"].as_str().ok_or_else(unconfirmed)?;
-        let version = sprint["materializedVersion"].as_u64().ok_or_else(unconfirmed)?;
+        let version = sprint["materializedVersion"]
+            .as_u64()
+            .ok_or_else(unconfirmed)?;
         let items = sprint["plan"]["items"].as_array().ok_or_else(unconfirmed)?;
-        let expected = ordered(items)?.into_iter()
+        let expected = ordered(items)?
+            .into_iter()
             .map(|item| json!(task_id(project, sprint_id, version, item.key)))
             .collect::<Vec<_>>();
         if sprint["plan"]["version"] != version || *entries != expected {
@@ -530,26 +622,34 @@ fn confirm_created(root: &Path, project: &str, product: &Value, sprint: &Value) 
         }
     }
     let store = context::open(root, OpenMode::LiveReadOnly)?.ok_or_else(unconfirmed)?;
-    let confirmed = store.read(|db| {
-        let mut task = db.prepare("SELECT EXISTS(SELECT 1 FROM workspace_tasks WHERE task_id=? AND project_id=?)")?;
-        let mut seen = HashSet::new();
-        for id in entries {
-            let Some(id) = id.as_str() else { return Ok(false) };
-            if !seen.insert(id) {
-                return Ok(false);
+    let confirmed = store
+        .read(|db| {
+            let mut task = db.prepare(
+                "SELECT EXISTS(SELECT 1 FROM workspace_tasks WHERE task_id=? AND project_id=?)",
+            )?;
+            let mut seen = HashSet::new();
+            for id in entries {
+                let Some(id) = id.as_str() else {
+                    return Ok(false);
+                };
+                if !seen.insert(id) {
+                    return Ok(false);
+                }
+                if sprint.get("materializedTaskIds").is_some()
+                    && product["tasks"][id]["purged"] == true
+                {
+                    continue;
+                }
+                if product["tasks"][id]["sprintId"] != sprint["id"] {
+                    return Ok(false);
+                }
+                if !task.query_row((id, project), |row| row.get::<_, bool>(0))? {
+                    return Ok(false);
+                }
             }
-            if sprint.get("materializedTaskIds").is_some() && product["tasks"][id]["purged"] == true {
-                continue;
-            }
-            if product["tasks"][id]["sprintId"] != sprint["id"] {
-                return Ok(false);
-            }
-            if !task.query_row((id, project), |row| row.get::<_, bool>(0))? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }).map_err(|_| unconfirmed())?;
+            Ok(true)
+        })
+        .map_err(|_| unconfirmed())?;
     if !confirmed {
         return Err(unconfirmed());
     }
@@ -557,7 +657,12 @@ fn confirm_created(root: &Path, project: &str, product: &Value, sprint: &Value) 
 }
 
 pub(super) fn validate_items(items: &Value) -> Result<()> {
-    ordered(items.as_array().ok_or_else(|| invalid_plan("it has no tasks"))?).map(|_| ())
+    ordered(
+        items
+            .as_array()
+            .ok_or_else(|| invalid_plan("it has no tasks"))?,
+    )
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -702,7 +807,10 @@ pub fn materialize_routed(
             options
         })
         .collect();
-    let sprint_files = json!(super::sprint_files::wire(state, &super::sprint_files::references(&product, &sprint)));
+    let sprint_files = json!(super::sprint_files::wire(
+        state,
+        &super::sprint_files::references(&product, &sprint)
+    ));
     let drafts: Vec<core_workspace::BatchDraft> = order
         .iter()
         .zip(&options)
@@ -722,7 +830,10 @@ pub fn materialize_routed(
     for ((item, assigned), options) in order.iter().zip(&assigned).zip(&options) {
         let id = &ids[item.key];
         if product["tasks"].get(id).is_some() {
-            return Err(refuse("payload_conflict", "A planned task identity already exists."));
+            return Err(refuse(
+                "payload_conflict",
+                "A planned task identity already exists.",
+            ));
         }
         let mut record = json!({});
         record["sprintId"] = json!(sprint_id);
@@ -831,7 +942,8 @@ pub fn materialize_routed(
         Err(error) => {
             // The drafts rolled back; the saved sprint goes back to the plan it had.
             if wrote.get() {
-                let committed = store.read(|db| publication_receipt(db, project, &product[PUBLICATION]))
+                let committed = store
+                    .read(|db| publication_receipt(db, project, &product[PUBLICATION]))
                     .map_err(|_| unconfirmed())?;
                 if committed.is_some() || settings::write_json(&path, &prior).is_err() {
                     return Err(unconfirmed());
@@ -855,17 +967,23 @@ fn task_proposal_addition_recovers_the_exact_prior_roster_and_queue() {
     let previous = json!({"sprints":[{"id":"sp","taskIds":["other"],"queueState":"complete"}],
         "tasks":{"other":{"sprintId":"sp","dependencies":[]}}});
     let mut staged = previous.clone();
-    staged["sprints"][0]["taskIds"] = json!(["other","added"]);
+    staged["sprints"][0]["taskIds"] = json!(["other", "added"]);
     staged["sprints"][0]["queueState"] = json!("paused");
     staged["sprints"][0]["pauseReason"] = json!("New task added.");
     staged["tasks"]["added"] = json!({"sprintId":"sp","dependencies":[]});
-    let fingerprint = stage_draft_addition(&mut staged, "/fixture", &previous["sprints"][0], "fixture", "added");
+    let fingerprint = stage_draft_addition(
+        &mut staged,
+        "/fixture",
+        &previous["sprints"][0],
+        "fixture",
+        "added",
+    );
     let mut no_receipt = staged.clone();
     resolve_publication_with(&mut no_receipt, |_| Ok(None)).unwrap();
     assert_eq!(no_receipt, previous);
 
     resolve_publication_with(&mut staged, |_| Ok(Some(fingerprint))).unwrap();
-    assert_eq!(staged["sprints"][0]["taskIds"], json!(["other","added"]));
+    assert_eq!(staged["sprints"][0]["taskIds"], json!(["other", "added"]));
     assert_eq!(staged["sprints"][0]["queueState"], "paused");
     assert_eq!(staged["tasks"]["added"]["sprintId"], "sp");
 }

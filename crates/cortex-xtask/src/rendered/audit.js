@@ -1,3 +1,4 @@
+const typeMetrics = await measureWorkspaceType();
 const vw = innerWidth, vh = innerHeight, theme = document.documentElement.dataset.theme;
 const css = el => getComputedStyle(el);
 const box = el => { const r = el.getBoundingClientRect(); return { x: +r.x.toFixed(1), y: +r.y.toFixed(1), w: +r.width.toFixed(1), h: +r.height.toFixed(1) }; };
@@ -29,14 +30,16 @@ const chrome = {
   winGroups: win.length, winButtons: win.flatMap(w => [...w.querySelectorAll("button")]).length, winHidden: win.some(w => w.getAttribute("aria-hidden") === "true"),
   split: split ? { box: box(split), display: css(split).display, parts: [...split.children].filter(el => el.matches('button, a[href]')).map(box) } : null,
 };
-const texts = new Map(), faces = {};
+const faces = {}, proseFaces = {};
 const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
 const dashes = [];
 for (let n; (n = walker.nextNode());) {
   const t = n.textContent.trim(), p = n.parentElement;
   if (!t || !p || !seen(p) || ["SCRIPT", "STYLE"].includes(p.tagName)) continue;
   const first = css(p).fontFamily.split(",")[0].replace(/["']/g, "").trim();
-  faces[first] = (faces[first] ?? 0) + 1;
+  const prose = p.closest(".task-conversation :is(.ai, .rcard-b, .rcard-title, .dc-q)");
+  const group = prose && first !== "JetBrains Mono" ? proseFaces : faces;
+  group[first] = (group[first] ?? 0) + 1;
   if (/^[-‒–—―]{1,3}$/.test(t)) dashes.push(name(p));
 }
 const light = [], native = [], shadows = [], themed = [], clipped = [];
@@ -51,11 +54,9 @@ for (const el of document.querySelectorAll("body, body *")) {
   if (el.matches("a, button, [role=tab], [role=menuitem]") && /theme/i.test(`${el.title} ${el.getAttribute("aria-label") ?? ""} ${el.textContent}`)) themed.push(name(el));
   if (el.matches(".btn, .nav, .chip, .snav") && el.scrollWidth > el.clientWidth + 1 && !el.querySelector(".trunc") && !el.classList.contains("trunc")) clipped.push(name(el));
 }
-const loaded = [...document.fonts].filter(f => f.status === "loaded").map(f => `${f.family.replace(/["']/g, "")} ${f.weight}`);
-const ruler = (family, weight = 400) => { const s = document.createElement("span"); s.textContent = "Cortex Workspace Rg 0123456789"; s.style.cssText = `position:absolute;visibility:hidden;font:${weight} 14px ${family}`; document.body.append(s); const w = s.getBoundingClientRect().width; s.remove(); return +w.toFixed(2); };
 const fonts = {
-  stack: css(document.body).fontFamily.split(",")[0].replace(/["']/g, ""), faces, loaded: [...new Set(loaded)], check: document.fonts.check('14px "Noto Sans Variable"'),
-  widths: { design: ruler('"Noto Sans Variable"'), sans: ruler("sans-serif"), medium: ruler('"Noto Sans Variable"', 500) },
+  stack: css(document.body).fontFamily.split(",")[0].replace(/["']/g, "").trim(),
+  faces, proseFaces, metrics: typeMetrics,
 };
 const icons = [...document.querySelectorAll(".i")].filter(seen);
 const unmasked = icons.filter(el => { const s = css(el); return (s.maskImage ?? s.webkitMaskImage ?? "none") === "none" && (s.webkitMaskImage ?? "none") === "none"; });

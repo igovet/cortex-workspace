@@ -65,7 +65,10 @@ pub(in crate::machine) async fn manifest(
     let mut paths = Vec::new();
     let mut complete = true;
     let mut remaining = 12_000;
-    for name in names.split(|&byte| byte == 0).filter(|name| !name.is_empty()) {
+    for name in names
+        .split(|&byte| byte == 0)
+        .filter(|name| !name.is_empty())
+    {
         // A lossy filename is not a filename the coordinator should act on.
         let Ok(name) = std::str::from_utf8(name) else {
             complete = false;
@@ -133,9 +136,14 @@ async fn build(
         }
         Err(err) => return Err(err),
     };
-    for name in names.split(|&byte| byte == 0).filter(|name| !name.is_empty()) {
+    for name in names
+        .split(|&byte| byte == 0)
+        .filter(|name| !name.is_empty())
+    {
         let Ok(name) = std::str::from_utf8(name) else {
-            failure = json!("Some paths cannot be displayed. Resolve them with Git in the task checkout.");
+            failure = json!(
+                "Some paths cannot be displayed. Resolve them with Git in the task checkout."
+            );
             continue;
         };
         let literal = format!(":(literal){name}");

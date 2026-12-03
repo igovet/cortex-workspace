@@ -8,7 +8,14 @@ import { createComputed, createSignal, onCleanup, untrack, type Accessor, type S
  */
 export function createRowSlots<T>(entries: Accessor<ReadonlyMap<string, T>>) {
   const slots = new Map<string, { get: Accessor<T | undefined>; set: Setter<T | undefined> }>();
-  createComputed(() => { for (const [key, entry] of entries()) slots.get(key)?.set(() => entry); });
+  createComputed(() => {
+    const current = entries();
+    // Windowed feeds have far fewer mounted slots than projected entries.
+    for (const [key, slot] of slots) {
+      const entry = current.get(key);
+      if (entry !== undefined) slot.set(() => entry);
+    }
+  });
   return (key: string): Accessor<T | undefined> => {
     let held = slots.get(key);
     if (!held) {

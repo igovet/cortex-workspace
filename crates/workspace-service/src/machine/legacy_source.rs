@@ -345,7 +345,9 @@ fn fresh(root: &Path) -> Option<String> {
 }
 /// Acceptance always uses a fresh, complete witness. Retry only a detected race,
 /// keeping the same selection and digest rules for each observation.
-pub(super) fn capture_for_acceptance(root: &Path) -> Result<String, (&'static str, Option<&'static str>)> {
+pub(super) fn capture_for_acceptance(
+    root: &Path,
+) -> Result<String, (&'static str, Option<&'static str>)> {
     fresh_checked(root, &mut |_, _| {})
 }
 fn fresh_checked(
@@ -359,11 +361,20 @@ fn fresh_checked(
         let mut budget = Budget::default();
         match counted_scan(root, &mut budget, hook) {
             Ok((digest, _)) => return Ok(digest),
-            Err(ScanError::Changed) if attempts == 1 && started.elapsed() < Duration::from_secs(10) => continue,
-            Err(error) => return Err((match error {
-                ScanError::Changed => "source_changed_during_scan",
-                ScanError::Unavailable(code) => code,
-            }, budget.listing_fallback)),
+            Err(ScanError::Changed)
+                if attempts == 1 && started.elapsed() < Duration::from_secs(10) =>
+            {
+                continue
+            }
+            Err(error) => {
+                return Err((
+                    match error {
+                        ScanError::Changed => "source_changed_during_scan",
+                        ScanError::Unavailable(code) => code,
+                    },
+                    budget.listing_fallback,
+                ))
+            }
         }
     }
 }
@@ -623,7 +634,10 @@ mod tests {
             ],
         );
         let tree = base.0.join("tree");
-        git(&repo, &["worktree", "add", "-b", "task", tree.to_str().unwrap()]);
+        git(
+            &repo,
+            &["worktree", "add", "-b", "task", tree.to_str().unwrap()],
+        );
 
         for root in [&repo, &tree] {
             fs::create_dir(root.join("node_modules")).unwrap();
@@ -1010,7 +1024,10 @@ mod tests {
         });
         assert!(changed);
         assert_eq!(result.unwrap(), capture(&root.0).unwrap().unwrap());
-        assert_eq!(fs::read_to_string(root.0.join("reviewed")).unwrap(), "verified content");
+        assert_eq!(
+            fs::read_to_string(root.0.join("reviewed")).unwrap(),
+            "verified content"
+        );
 
         let failure = fresh_checked(&root.0, &mut |phase, path| {
             if phase == "scanned" && path == "other" {
@@ -1022,6 +1039,12 @@ mod tests {
                 }
             }
         });
-        assert_eq!(failure, Err(("source_changed_during_scan", Some("git_metadata_unavailable"))));
+        assert_eq!(
+            failure,
+            Err((
+                "source_changed_during_scan",
+                Some("git_metadata_unavailable")
+            ))
+        );
     }
 }

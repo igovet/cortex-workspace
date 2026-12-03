@@ -1,7 +1,7 @@
 //! Local owner administration. These operations have no ACP or MCP entry point.
 use cortex_core::{
+    store::{administration, migration, StoreRoot},
     CoreError, CoreResult, StoreChannel,
-    store::{StoreRoot, administration, migration},
 };
 use std::ffi::OsString;
 use workspace_service::native_routes::RouteEnvironment;

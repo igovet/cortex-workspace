@@ -9,8 +9,12 @@ use std::collections::BTreeMap;
 
 mod command;
 mod external_job;
-pub use external_job::{external_job_wait_history, observe_external_job_tx, request_external_job_tx};
-pub use command::{check_command_lease_tx, command_wait_history, refresh_command_tx, request_command_tx};
+pub use command::{
+    check_command_lease_tx, command_wait_history, refresh_command_tx, request_command_tx,
+};
+pub use external_job::{
+    external_job_wait_history, observe_external_job_tx, request_external_job_tx,
+};
 
 pub(crate) fn field<'a>(v: &'a Value, key: &str) -> CoreResult<&'a str> {
     v[key]
@@ -152,7 +156,150 @@ pub fn check_mutation_tx(db: &Transaction<'_>, task: &str, assignment: &str) -> 
 #[derive(Debug, Clone)]
 pub struct QuestionForm {
     pub question: String,
+    pub description: Option<String>,
     pub options: Vec<Value>,
+}
+
+/// Correlated against a pending_questions row. The same saved description feeds
+/// the owner card and the exact question evidence for later decisions.
+/// The single-value IN keeps the JSON equality probe sargable. Ordering by
+/// +id lets SQLite choose the selective lookup over the task-wide order index.
+pub const QUESTION_DESCRIPTION_SQL: &str = "(SELECT json_extract(e.payload_json,'$.description')
+    FROM runtime_events e WHERE e.task_id=pending_questions.task_id
+    AND json_extract(e.payload_json,'$.question_id') IN (pending_questions.id)
+    AND e.type IN ('OWNER_QUESTION_SCOPE_RECORDED','USER_QUESTION_REQUESTED')
+    AND json_type(e.payload_json,'$.description')='text'
+    AND (e.type='OWNER_QUESTION_SCOPE_RECORDED' OR
+         (e.type='USER_QUESTION_REQUESTED' AND (json_extract(e.payload_json,'$.node_question')=1
+           OR json_extract(e.payload_json,'$.skill_proposal') IS NOT NULL)))
+    ORDER BY +e.id DESC LIMIT 1)";
+
+pub fn question_text_sql() -> String {
+    format!("text||coalesce(char(10,10)||{QUESTION_DESCRIPTION_SQL},'')")
+}
+
+/// Description is optional so retained and older callers keep the original prompt format.
+pub fn question_description(form: &Value, headline: &str) -> CoreResult<Option<String>> {
+    let Some(value) = form.get("description") else {
+        return Ok(None);
+    };
+    let description = value
+        .as_str()
+        .filter(|text| !text.trim().is_empty() && text.chars().count() <= 4000)
+        .ok_or(CoreError::Refused("invalid_question_description"))?;
+    if headline.chars().count() > 240 || headline.contains(['\n', '\r']) {
+        return refuse("invalid_question_headline");
+    }
+    // Older ACP clients render the heading and description in one field.
+    if headline.encode_utf16().count() + 2 + description.encode_utf16().count() > 4000 {
+        return refuse("invalid_question_description");
+    }
+    Ok(Some(description.to_owned()))
+}
+
+/// A replacement session may collect an answer for this exact unfinished node.
+fn restart_question(w: &Value) -> bool {
+    (w["kind"].is_null() || w["kind"] == "question")
+        && w["question_id"].is_string()
+        && w["continuation_required"] == true
+        && w["reason"] == "native_session_lost"
+        && matches!(w["status"].as_str(), Some("open" | "orphaned" | "ready"))
+}
+
+pub fn restart_question_current(db: &Connection, w: &Value) -> CoreResult<bool> {
+    if !restart_question(w) {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_tasks t JOIN task_owners o ON o.task_id=t.task_id
+         JOIN runtime_nodes n ON n.task_id=t.task_id AND n.revision=t.revision
+         WHERE t.task_id=? AND t.revision=? AND o.epoch=? AND n.node_id=?
+         AND t.state IN ('EXECUTING','REVIEWING','RECOVERING','WAITING_USER')
+         AND n.status IN ('running','pending') AND n.result_json IS NULL
+         AND NOT EXISTS(SELECT 1 FROM task_stopped s WHERE s.task_id=t.task_id))",
+        rusqlite::params![
+            field(w, "task_id")?,
+            w["revision"].as_i64(),
+            w["owner_epoch"].as_i64(),
+            w["node_id"].as_str()
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+/// Compare the complete original request (including ordered forms, options,
+/// topics and descriptions). The replacement worker chooses its own request key.
+fn rebind_question_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    node: &str,
+    assignment: &str,
+    channel: &str,
+    attempt: &str,
+    session: &Option<String>,
+    payload: &Value,
+) -> CoreResult<Option<Value>> {
+    let digest = crate::digest(&serde_json::to_vec(
+        &json!({"operation":"ask_question","payload":payload}),
+    )?);
+    for mut wait in projection_tx(db, task)?.into_iter().rev() {
+        if wait["node_id"] != node || !restart_question_current(db, &wait)? {
+            continue;
+        }
+        let wait_id = field(&wait, "wait_id")?;
+        let previous: Option<String> = db.query_row(
+            "SELECT result_json FROM runtime_requests WHERE task_id=? AND operation='ask_question'
+             AND actor=? AND digest=? AND json_extract(result_json,'$.wait_id')=? LIMIT 1",
+            (task,field(&wait,"channel_id")?,&digest,wait_id),|row| row.get(0)
+        ).optional()?;
+        let ids = question_ids(&wait);
+        if !matches!(wait["status"].as_str(), Some("open" | "orphaned" | "ready")) {
+            continue;
+        }
+        let Some(previous) = previous else {
+            // The replacement asked a different decision for this node.
+            for id in ids {
+                db.execute("UPDATE pending_questions SET status='cancelled' WHERE task_id=? AND id=? AND status='open'",(task,id))?;
+            }
+            wait["status"] = json!("cancelled");
+            wait["reason"] = json!("question_changed");
+            change_tx(db, &mut wait)?;
+            continue;
+        };
+        // Read every member exactly once. A mixed group containing a cancelled
+        // or missing member is stale and must not be partially rebound; SQL
+        // errors are propagated rather than interpreted as unanswered.
+        let statuses = ids
+            .iter()
+            .map(|id| {
+                db.query_row(
+                    "SELECT status FROM pending_questions WHERE task_id=? AND id=?",
+                    (task, id),
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if statuses
+            .iter()
+            .any(|status| !matches!(status.as_str(), "open" | "answered"))
+        {
+            continue;
+        }
+        let all_answered = statuses.iter().all(|status| status == "answered");
+        for id in &ids {
+            db.execute("UPDATE pending_questions SET assignment_ref=? WHERE task_id=? AND id=? AND status='open'", (assignment, task, id))?;
+        }
+        wait["assignment_ref"] = json!(assignment);
+        wait["attempt_id"] = json!(attempt);
+        wait["channel_id"] = json!(channel);
+        wait["engine_session_ref"] = json!(session);
+        wait["status"] = json!(if all_answered { "ready" } else { "open" });
+        wait["continuation_required"] = json!(false);
+        wait.as_object_mut().unwrap().remove("reason");
+        change_tx(db, &mut wait)?;
+        return Ok(Some(serde_json::from_str(&previous)?));
+    }
+    Ok(None)
 }
 
 /// Annotate the stored option without changing its label or moving it.
@@ -161,13 +308,18 @@ pub fn recommended_options(
     recommended: &Value,
     default_to_first: bool,
 ) -> CoreResult<Vec<Value>> {
-    if options.iter().any(|option| option.get("recommended").is_some()) {
+    if options
+        .iter()
+        .any(|option| option.get("recommended").is_some())
+    {
         return refuse("question_recommendation_invalid");
     }
     let position = if recommended.is_null() && default_to_first {
         1
     } else {
-        recommended.as_u64().ok_or(CoreError::Refused("question_recommendation_invalid"))?
+        recommended
+            .as_u64()
+            .ok_or(CoreError::Refused("question_recommendation_invalid"))?
     };
     let option = usize::try_from(position)
         .ok()
@@ -185,7 +337,10 @@ pub fn recommended_options(
 }
 
 pub(super) fn recommended_position(options: &[Value]) -> Option<usize> {
-    options.iter().position(|o| o["recommended"] == true).map(|i| i + 1)
+    options
+        .iter()
+        .position(|o| o["recommended"] == true)
+        .map(|i| i + 1)
 }
 
 /// Options with metadata share the persisted JSON array with legacy string labels.
@@ -197,7 +352,8 @@ pub(super) fn valid_question_option(option: &Value, max_label: usize) -> bool {
     let bounded = |s: &str, max| !s.trim().is_empty() && s.chars().count() <= max;
     option_label(option).is_some_and(|s| bounded(s, max_label))
         && option.as_object().is_none_or(|o| {
-            o.keys().all(|k| matches!(k.as_str(), "label" | "detail" | "recommended"))
+            o.keys()
+                .all(|k| matches!(k.as_str(), "label" | "detail" | "recommended"))
                 && o.get("recommended").is_none_or(|value| value == true)
                 && o.get("detail")
                     .is_none_or(|d| d.as_str().is_some_and(|s| bounded(s, 1000)))
@@ -230,62 +386,114 @@ fn validate_forms(forms: &[QuestionForm]) -> CoreResult<()> {
     }
     Ok(())
 }
-/// A question's identity: its text and its set of options, lowercased with spacing
-/// collapsed and trailing punctuation dropped.
-fn question_identity(question: &str, options: &[String]) -> (String, Vec<String>) {
-    let norm = |s: &str| {
-        super::review::normalize_text(s)
-            .trim_end_matches(['?', '.', '!', ':', '…', ' '])
-            .to_owned()
-    };
-    let mut options: Vec<String> = options.iter().map(|o| norm(o)).collect();
-    options.sort();
-    (norm(question), options)
-}
-/// An earlier question of this task, asked by a coordinator or a worker, that the
-/// owner answered and that equals `question` with `options` ([`question_identity`]):
-/// its id and the owner's answer. Only answers since the newest reopen or owner
-/// message count; a question asked before them may be asked again.
+/// Match ordinary questions within the same task and owner-decision window.
+/// Question text, description, topic, and ordered option labels and details are exact. A
+/// recommendation is presentation metadata and does not change an option.
 pub fn answered_question_tx(
-    db: &rusqlite::Connection,
+    db: &Connection,
     task: &str,
-    question: &str,
-    options: &[String],
+    form: &QuestionForm,
+    topic: Option<&str>,
 ) -> CoreResult<Option<(String, String)>> {
     let since = super::review::repeat_window_tx(db, task)?;
-    let wanted = question_identity(question, options);
     let rows = db
         .prepare(
-            "SELECT q.id,q.text,q.options_json,coalesce(q.answer_text,'') FROM pending_questions q
-             WHERE q.task_id=?1 AND q.status='answered' AND (?2=0 OR EXISTS(SELECT 1 FROM runtime_events e
-                 WHERE e.task_id=?1 AND e.id>?2 AND e.type='NATIVE_QUESTION_ANSWERED'
-                 AND json_extract(e.payload_json,'$.question_id')=q.id))
-             ORDER BY q.rowid DESC LIMIT 256",
+            "SELECT q.id,q.text,q.options_json,q.answer_text,
+                (SELECT payload_json FROM runtime_events
+                 WHERE task_id=q.task_id AND type='OWNER_QUESTION_SCOPE_RECORDED'
+                 AND json_extract(payload_json,'$.question_id')=q.id ORDER BY id DESC LIMIT 1)
+             FROM runtime_events a JOIN pending_questions q
+               ON q.task_id=a.task_id AND q.id=json_extract(a.payload_json,'$.question_id')
+             WHERE a.task_id=?1 AND a.type='NATIVE_QUESTION_ANSWERED' AND a.id>?2
+             AND q.status='answered' AND q.answer_text IS NOT NULL
+             AND q.answer_source IN ('text','elicitation')
+             AND (q.text=?3 OR q.id IN (SELECT json_extract(s.payload_json,'$.question_id')
+                 FROM runtime_events s WHERE s.task_id=?1 AND s.type='WORKER_QUESTION_SOURCE_RECORDED'
+                 AND json_extract(s.payload_json,'$.question')=?3))
+             ORDER BY a.id DESC LIMIT 256",
         )?
-        .query_map((task, since), |r| {
+        .query_map((task, since, &form.question), |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    for (id, text, options, answer) in rows {
-        let matches = |identity| wanted == identity || substantially_same(&wanted, &identity);
-        let options = labels(&serde_json::from_str::<Vec<Value>>(&options).unwrap_or_default());
-        if matches(question_identity(&text, &options)) {
-            return Ok(Some((id, answer)));
-        }
+    let matches = |question: &str, options: &[Value], metadata: &Value| {
+        form.question == question
+            && topic == metadata["topic"].as_str()
+            && form.description.as_deref() == metadata["description"].as_str()
+            && form.options.len() == options.len()
+            && form
+                .options
+                .iter()
+                .zip(options)
+                .all(|(a, b)| option_label(a) == option_label(b) && a["detail"] == b["detail"])
+    };
+    for (id, text, options, answer, scope) in rows {
         if let Some(source) = question_source_tx(db, task, &id)? {
-            let question = source["question"].as_str().unwrap_or_default();
-            let options = source["options"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-            if matches(question_identity(question, &labels(options))) {
-                return Ok(Some((id.clone(), worker_answer_tx(db, task, &id)?.unwrap_or(answer))));
+            if let (Some(question), Some(options), Some(_topic)) = (
+                source["question"].as_str(),
+                source["options"].as_array(),
+                source.get("topic"),
+            ) {
+                if matches(question, options, &source) {
+                    return Ok(Some((
+                        id.clone(),
+                        worker_answer_tx(db, task, &id)?.unwrap_or(answer),
+                    )));
+                }
+            }
+            continue;
+        }
+        // An older question without a retained topic cannot establish exact
+        // scope. Runtime questions, permissions, and skill consent lack this
+        // record and are deliberately ineligible.
+        let scope = match scope {
+            Some(raw) => Some(serde_json::from_str::<Value>(&raw)?),
+            None => legacy_batch_question_tx(db, task, &id)?,
+        };
+        if let Some(scope) = scope {
+            let options: Vec<Value> = serde_json::from_str(&options)?;
+            if matches(&text, &options, &scope) {
+                return Ok(Some((id, answer)));
             }
         }
     }
     Ok(None)
+}
+
+/// Older batches include a distinct projection for each member. Older scalar
+/// presentations could omit a supplied topic and cannot establish scope.
+fn legacy_batch_question_tx(db: &Connection, task: &str, id: &str) -> CoreResult<Option<Value>> {
+    let raw: Option<String> = db.query_row(
+        "SELECT member.value FROM runtime_events e,
+             json_each(e.payload_json,'$.questions') member
+         WHERE e.task_id=? AND json_extract(member.value,'$.question_id')=? AND
+         ((e.type='USER_QUESTION_REQUESTED' AND json_extract(e.payload_json,'$.skill_proposal') IS NULL)
+          OR (e.type='WORKER_WAIT_CHANGED' AND json_extract(e.payload_json,'$.status')='open'))
+         ORDER BY e.id DESC LIMIT 1",
+        (task, id), |r| r.get(0),
+    ).optional()?;
+    Ok(raw.map(|raw| serde_json::from_str(&raw)).transpose()?)
+}
+
+pub(super) fn record_question_scope_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    id: &str,
+    topic: Option<&str>,
+    description: Option<&str>,
+) -> CoreResult<()> {
+    let mut scope = json!({"question_id":id,"topic":topic});
+    if let Some(description) = description {
+        scope["description"] = json!(description);
+    }
+    event_tx(db, task, "OWNER_QUESTION_SCOPE_RECORDED", scope)?;
+    Ok(())
 }
 fn question_source_tx(db: &Connection, task: &str, id: &str) -> CoreResult<Option<Value>> {
     let source: Option<String> = db.query_row(
@@ -297,56 +505,93 @@ fn question_source_tx(db: &Connection, task: &str, id: &str) -> CoreResult<Optio
 }
 
 fn worker_answer_tx(db: &Connection, task: &str, id: &str) -> CoreResult<Option<String>> {
-    Ok(db.query_row(
-        "SELECT json_extract(payload_json,'$.worker_answer') FROM runtime_events
+    Ok(db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.worker_answer') FROM runtime_events
          WHERE task_id=? AND type='NATIVE_QUESTION_ANSWERED'
          AND json_extract(payload_json,'$.question_id')=? ORDER BY id DESC LIMIT 1",
-        (task, id), |r| r.get(0),
-    ).optional()?.flatten())
+            (task, id),
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
 }
 
-/// The refusal of a question set whose members the owner already answered: every
-/// repeated member with the earlier answer, and `LOOP_BROKEN`. `None` when no member
-/// repeats an answered question. The owner is never asked the same question twice.
-pub(crate) fn already_answered_tx(
+/// Match each batch member independently and preserve its original position.
+pub(super) fn reused_answers_tx(
     db: &Transaction<'_>,
     task: &str,
     node: Option<&str>,
     forms: &[QuestionForm],
-) -> CoreResult<Option<Value>> {
-    let mut answers = Vec::new();
-    for f in forms {
-        if let Some((id, answer)) = answered_question_tx(db, task, &f.question, &labels(&f.options))? {
-            answers.push(json!({"question":f.question,"question_id":id,"answer":answer}));
-        }
-    }
-    if answers.is_empty() {
-        return Ok(None);
-    }
-    for a in &answers {
-        let (question, mut options) = (a["question"].as_str().unwrap_or(""), Vec::new());
-        if let Some(f) = forms.iter().find(|f| f.question == question) {
-            options = labels(&f.options);
-            options.sort();
-        }
+    topics: &[Option<String>],
+) -> CoreResult<BTreeMap<usize, Value>> {
+    let mut answers = BTreeMap::new();
+    for (index, form) in forms.iter().enumerate() {
+        let topic = topics.get(index).and_then(Option::as_deref);
+        let Some((id, answer)) = answered_question_tx(db, task, form, topic)? else {
+            continue;
+        };
+        let subject = json!({"question":form.question,"options":form.options,"topic":topic});
         event_tx(
             db,
             task,
             "LOOP_BROKEN",
-            json!({"key":super::review::loop_key("owner_question", node.unwrap_or(""),
-                    &format!("{question}\n{}", options.join("\n"))),
+            json!({"key":super::review::loop_key("owner_question", node.unwrap_or(""), &subject.to_string()),
                 "kind":"owner_question","node":node,"action":"earlier_answer_returned",
-                "question_id":a["question_id"],"limits":[]}),
+                "question_id":id,"limits":[]}),
         )?;
+        answers.insert(
+            index,
+            json!({"index":index,"question":form.question,"question_id":id,"answer":answer}),
+        );
     }
+    Ok(answers)
+}
+
+pub(super) fn already_answered(answers: &BTreeMap<usize, Value>) -> Value {
     let mut v = json!({"outcome":"refused","error":"question_already_answered","recorded":false,
-        "answers":answers,
-        "next":"The owner already answered this exact question; nothing was asked again. Continue from the recorded answer above. Ask only a question that is genuinely new."});
+        "answers":answers.values().collect::<Vec<_>>(),
+        "next":"The owner already made these decisions. Continue from the recorded answers above."});
     if answers.len() == 1 {
-        v["question_id"] = answers[0]["question_id"].clone();
-        v["answer"] = answers[0]["answer"].clone();
+        v["question_id"] = answers[&0]["question_id"].clone();
+        v["answer"] = answers[&0]["answer"].clone();
     }
-    Ok(Some(v))
+    v
+}
+
+pub(super) fn batch_member(index: usize, id: &Value, reused: bool) -> Value {
+    json!({"index":index,"question_id":id,"reused":reused})
+}
+
+/// Read the durable decision for each member of a mixed batch in request order.
+/// A pending batch has no complete answer set.
+pub(crate) fn batch_answers_tx(
+    db: &Connection,
+    task: &str,
+    members: &[Value],
+) -> CoreResult<Option<Vec<Value>>> {
+    let mut answers = Vec::new();
+    for member in members {
+        let id = field(member, "question_id")?;
+        let row: Option<(String, String)> = db.query_row(
+            "SELECT text,answer_text FROM pending_questions
+             WHERE task_id=? AND id=? AND status='answered' AND answer_source IN ('text','elicitation')",
+            (task, id), |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        let Some((mut question, mut answer)) = row else {
+            return Ok(None);
+        };
+        if let Some(source) = question_source_tx(db, task, id)? {
+            question = field(&source, "question")?.to_owned();
+            answer = worker_answer_tx(db, task, id)?.unwrap_or(answer);
+        }
+        let mut entry = member.clone();
+        entry["question"] = json!(question);
+        entry["answer"] = json!(answer);
+        entry["answer_ref"] = json!(format!("{id}:answer"));
+        answers.push(entry);
+    }
+    Ok(Some(answers))
 }
 /// Channel identity is obtained by the adapter, not accepted as model-selected
 /// authority. Recheck its exact task/attempt/epoch and assignment in this transaction.
@@ -373,10 +618,32 @@ pub fn request_tx_bound_topics(
     request_question(db, task, channel, key, forms, topics, None)
 }
 
+/// Avoid a localization turn when every source member already has an answer.
+/// The caller checks this and submits the request in the same transaction.
+pub fn all_questions_answered_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    forms: &[QuestionForm],
+    topics: &[Option<String>],
+) -> CoreResult<bool> {
+    validate_forms(forms)?;
+    for (index, form) in forms.iter().enumerate() {
+        let topic = topics.get(index).and_then(Option::as_deref);
+        if answered_question_tx(db, task, form, topic)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Read only the exact recorded receipt before opening an independent mediation turn.
 pub fn question_replay_tx(
-    db: &Transaction<'_>, task: &str, channel: &str, key: &str,
-    forms: &[QuestionForm], topics: &[Option<String>],
+    db: &Transaction<'_>,
+    task: &str,
+    channel: &str,
+    key: &str,
+    forms: &[QuestionForm],
+    topics: &[Option<String>],
 ) -> CoreResult<Option<Value>> {
     let exists: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?)",
@@ -385,8 +652,16 @@ pub fn question_replay_tx(
     if !exists {
         return Ok(None);
     }
-    request_tx(db, task, channel, key, "ask_question", &question_payload(forms, topics),
-        || refuse("question_receipt_missing")).map(Some)
+    request_tx(
+        db,
+        task,
+        channel,
+        key,
+        "ask_question",
+        &question_payload(forms, topics),
+        || refuse("question_receipt_missing"),
+    )
+    .map(Some)
 }
 
 pub struct QuestionPresentation<'a> {
@@ -395,28 +670,49 @@ pub struct QuestionPresentation<'a> {
 }
 
 pub fn request_mediated_question_tx(
-    db: &Transaction<'_>, task: &str, channel: &str, key: &str,
-    source: QuestionPresentation<'_>, owner: QuestionPresentation<'_>,
+    db: &Transaction<'_>,
+    task: &str,
+    channel: &str,
+    key: &str,
+    source: QuestionPresentation<'_>,
+    owner: QuestionPresentation<'_>,
 ) -> CoreResult<Value> {
-    request_question(db, task, channel, key, source.forms, source.topics, Some(owner))
+    request_question(
+        db,
+        task,
+        channel,
+        key,
+        source.forms,
+        source.topics,
+        Some(owner),
+    )
 }
 
 fn question_payload(forms: &[QuestionForm], topics: &[Option<String>]) -> Value {
     // An absent topic keeps the historical request digest.
     json!({"forms":forms.iter().enumerate().map(|(i,f)|{
         let mut v=json!({"question":f.question,"options":f.options});
+        if let Some(description)=&f.description {v["description"]=json!(description);}
         if let Some(Some(t))=topics.get(i) {v["topic"]=json!(t);}
         v}).collect::<Vec<_>>()})
 }
 
 fn request_question(
-    db: &Transaction<'_>, task: &str, channel: &str, key: &str,
-    forms: &[QuestionForm], topics: &[Option<String>], owner: Option<QuestionPresentation<'_>>,
+    db: &Transaction<'_>,
+    task: &str,
+    channel: &str,
+    key: &str,
+    forms: &[QuestionForm],
+    topics: &[Option<String>],
+    owner: Option<QuestionPresentation<'_>>,
 ) -> CoreResult<Value> {
     validate_forms(forms)?;
     let valid_topics = |forms: &[QuestionForm], topics: &[Option<String>]| {
-        topics.len() <= forms.len() && topics.iter().flatten()
-            .all(|t| !t.trim().is_empty() && t.chars().count() <= 24)
+        topics.len() <= forms.len()
+            && topics
+                .iter()
+                .flatten()
+                .all(|t| !t.trim().is_empty() && t.chars().count() <= 24)
     };
     if !valid_topics(forms, topics) {
         return refuse("question_topic_invalid");
@@ -429,7 +725,9 @@ fn request_question(
                 || owner.forms.len() != forms.len()
                 || owner.forms.iter().zip(forms).any(|(shown, source)| {
                     shown.options.len() != source.options.len()
-                        || recommended_position(&shown.options) != recommended_position(&source.options)
+                        || shown.description.is_some() != source.description.is_some()
+                        || recommended_position(&shown.options)
+                            != recommended_position(&source.options)
                 })
             {
                 return refuse("worker_question_mediation_invalid");
@@ -439,22 +737,39 @@ fn request_question(
         None => (forms, topics),
     };
     let topic = |i: usize| display_topics.get(i).cloned().flatten();
-    let row:Option<(String,String,Option<String>,i64)>=db.query_row(
-        "SELECT n.assignment_ref,p.attempt_id,p.engine_session_ref,c.owner_epoch FROM trusted_channels c
+    let row:Option<(String,String,Option<String>,i64,String,String)>=db.query_row(
+        "SELECT n.assignment_ref,p.attempt_id,p.engine_session_ref,c.owner_epoch,p.role_id,n.node_id FROM trusted_channels c
         JOIN delegation_provisioning p ON p.channel_id=c.channel_id AND p.task_id=c.task_id AND p.attempt_id=c.attempt_id
         JOIN runtime_nodes n ON n.task_id=p.task_id AND n.assignment_ref=p.idempotency_key
         JOIN runtime_tasks t ON t.task_id=n.task_id AND t.revision=n.revision
         JOIN task_owners o ON o.task_id=c.task_id AND o.epoch=c.owner_epoch
         WHERE c.task_id=? AND c.channel_id=? AND c.role='worker' AND c.revoked_at IS NULL
         AND (c.expires_at IS NULL OR c.expires_at>?) AND n.status='running' AND t.state IN ('EXECUTING','REVIEWING')",
-        (task,channel,crate::now()),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-    let (assignment, attempt, session, epoch) =
+        (task,channel,crate::now()),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
+    let (assignment, attempt, session, epoch, role, node) =
         row.ok_or(CoreError::Refused("stale_worker_authority"))?;
+    let asked_by = role
+        .strip_prefix("worker-")
+        .filter(|slug| !slug.is_empty())
+        .unwrap_or("worker");
+    let (_, revision) = domain::task_tx(db, task)?;
     let payload = question_payload(forms, topics);
     request_tx(db, task, channel, key, "ask_question", &payload, || {
+        // A replacement worker must be able to recover the outstanding card
+        // before the normal mutation guard sees the old wait as blocking.
+        if let Some(receipt) = rebind_question_tx(
+            db,
+            task,
+            &node,
+            &assignment,
+            channel,
+            &attempt,
+            &session,
+            &payload,
+        )? {
+            return Ok(receipt);
+        }
         check_mutation_tx(db, task, &assignment)?;
-        // A question the owner already answered is not asked again: the reply
-        // carries the earlier answer and no wait is opened.
         let node: Option<String> = db
             .query_row(
                 "SELECT node_id FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
@@ -462,40 +777,71 @@ fn request_question(
                 |r| r.get(0),
             )
             .optional()?;
-        if let Some(mut refused) = already_answered_tx(db, task, node.as_deref(), forms)? {
+        let reused = reused_answers_tx(db, task, node.as_deref(), forms, topics)?;
+        if reused.len() == forms.len() {
+            let mut refused = already_answered(&reused);
             refused["complete"] = json!(true);
             refused["status"] = json!("answered");
             return Ok(refused);
         }
-        let (state, revision) = domain::task_tx(db, task)?;
+        let (state, _) = domain::task_tx(db, task)?;
         let mut questions = Vec::new();
+        let mut members = Vec::new();
         for (i, f) in display.iter().enumerate() {
+            if let Some(answer) = reused.get(&i) {
+                members.push(batch_member(i, &answer["question_id"], true));
+                continue;
+            }
             let id = format!("pq_{}", uuid::Uuid::new_v4().simple());
             db.execute("INSERT INTO pending_questions(id,task_id,assignment_ref,dedup_key,text,options_json,status,created_at)
                 VALUES (?,?,?,?,?,?,'open',?)",
                 (&id,task,&assignment,format!("{channel}:{key}:{i}"),&f.question,json!(f.options).to_string(),crate::now()))?;
             if mediated {
-                event_tx(db, task, "WORKER_QUESTION_SOURCE_RECORDED",
-                    json!({"question_id":id,"question":forms[i].question,"options":forms[i].options,
-                        "topic":topics.get(i).cloned().flatten()}))?;
+                let mut source = json!({"question_id":id,"question":forms[i].question,"options":forms[i].options,
+                        "topic":topics.get(i).cloned().flatten()});
+                if let Some(description) = &forms[i].description {
+                    source["description"] = json!(description);
+                }
+                event_tx(db, task, "WORKER_QUESTION_SOURCE_RECORDED", source)?;
             }
-            let mut q = json!({"question_id":id,"question":f.question,"options":labels(&f.options)});
+            if !mediated || f.description.is_some() {
+                record_question_scope_tx(
+                    db,
+                    task,
+                    &id,
+                    topic(i).as_deref(),
+                    f.description.as_deref(),
+                )?;
+            }
+            let mut q =
+                json!({"question_id":id,"question":f.question,"options":labels(&f.options)});
+            if let Some(description) = &f.description {
+                q["description"] = json!(description);
+            }
             if let Some(position) = recommended_position(&f.options) {
                 q["recommended"] = json!(position);
             }
             if let Some(t) = topic(i) {
                 q["topic"] = json!(t);
             }
+            members.push(batch_member(i, &q["question_id"], false));
             questions.push(q);
         }
         let mut w = json!({"wait_id":format!("ww_{}",uuid::Uuid::new_v4().simple()),"task_id":task,
             "assignment_ref":assignment,"attempt_id":attempt,"channel_id":channel,"owner_epoch":epoch,
-            "engine_session_ref":session,"revision":revision,"created_at":crate::now(),"status":"open",
-            "question_id":questions[0]["question_id"],"question":display[0].question,"options":questions[0]["options"]});
+            "node_id":node,"engine_session_ref":session,"revision":revision,"created_at":crate::now(),"status":"open",
+            "question_id":questions[0]["question_id"],"question":questions[0]["question"],"options":questions[0]["options"],
+            "asked_by":asked_by});
+        if let Some(description) = questions[0].get("description") {
+            w["description"] = description.clone();
+        }
         if let Some(position) = questions[0].get("recommended") {
             w["recommended"] = position.clone();
         }
-        if forms.len() > 1 {
+        if !reused.is_empty() {
+            w["batch_members"] = json!(members);
+        }
+        if questions.len() > 1 {
             w["batch_id"] = json!(format!("qb_{}", uuid::Uuid::new_v4().simple()));
             w["questions"] = json!(questions);
         }
@@ -504,17 +850,24 @@ fn request_question(
                 db,
                 task,
                 "USER_QUESTION_REQUESTED",
-                json!({"question_id":w["question_id"],"resume_state":state,"questions":questions}),
+                json!({"question_id":w["question_id"],"resume_state":state,"questions":questions,"asked_by":asked_by,
+                    "batch_members":w["batch_members"]}),
             )?;
             domain::state_tx(db, task, TaskState::WaitingUser, None)?;
-            return Ok(
-                json!({"question_id":w["question_id"],"state":"WAITING_USER","complete":true}),
-            );
+            let mut receipt = json!({"question_id":w["question_id"],"state":"WAITING_USER","complete":reused.is_empty()});
+            if !reused.is_empty() {
+                receipt["answers"] = json!(reused.values().collect::<Vec<_>>());
+            }
+            return Ok(receipt);
         }
         change_tx(db, &mut w)?;
-        Ok(
-            json!({"question_id":w["question_id"],"wait_id":w["wait_id"],"status":"waiting_for_answer","complete":true,"questions":questions}),
-        )
+        let mut receipt = json!({"question_id":w["question_id"],"wait_id":w["wait_id"],
+            "status":"waiting_for_answer","complete":true,"questions":questions});
+        if !reused.is_empty() {
+            receipt["complete"] = json!(false);
+            receipt["answers"] = json!(reused.values().collect::<Vec<_>>());
+        }
+        Ok(receipt)
     })
 }
 fn question_ids(w: &Value) -> Vec<String> {
@@ -538,7 +891,17 @@ pub fn cancel_tx(
     status: &str,
 ) -> CoreResult<()> {
     for mut w in projection_tx(db, task)? {
-        if active(&w) && assignment.is_none_or(|a| w["assignment_ref"] == a) {
+        if (active(&w) || restart_question(&w))
+            && assignment.is_none_or(|a| w["assignment_ref"] == a)
+        {
+            if status == "orphaned"
+                && reason == "runtime_restart"
+                && restart_question_current(db, &w)?
+            {
+                w["status"] = json!("orphaned");
+                change_tx(db, &mut w)?;
+                continue;
+            }
             w["status"] = json!(status);
             w["reason"] = json!(reason);
             change_tx(db, &mut w)?;
@@ -560,7 +923,10 @@ pub fn cancel_tx(
 pub fn cancel_unauthorized_tx(db: &Transaction<'_>, task: &str) -> CoreResult<usize> {
     let mut cancelled = 0;
     for mut w in projection_tx(db, task)? {
-        if active(&w) && !valid_tx(db, &w)? {
+        if (active(&w) || restart_question(&w))
+            && !valid_tx(db, &w)?
+            && !restart_question_current(db, &w)?
+        {
             w["status"] = json!("cancelled");
             w["reason"] = json!("authority_lost");
             change_tx(db, &mut w)?;
@@ -593,14 +959,31 @@ pub fn cancel_lost_tx(db: &Transaction<'_>, task: &str) -> CoreResult<usize> {
             || (w["status"] == "ready"
                 && matches!(w["kind"].as_str(), Some("command" | "external_job")));
         if lost && w["continuation_required"] == true && !valid_tx(db, &w)? {
-            w["status"] = json!("cancelled");
-            w["reason"] = json!("authority_lost");
+            // A service restart revokes the old channel before the replacement
+            // attempt can rebind it. Keep the exact worker question actionable
+            // during that short recovery window; cancelling its pending row
+            // would make it impossible to restore the visible card. Explicit
+            // owner cancellation/replan uses a different reason and remains
+            // terminal.
+            let restart_question = restart_question_current(db, &w)?;
+            w["status"] = json!(if restart_question {
+                "orphaned"
+            } else {
+                "cancelled"
+            });
+            w["reason"] = json!(if restart_question {
+                "native_session_lost"
+            } else {
+                "authority_lost"
+            });
             change_tx(db, &mut w)?;
-            for q in question_ids(&w) {
-                db.execute(
-                    "UPDATE pending_questions SET status='cancelled' WHERE id=? AND status='open'",
-                    [q],
-                )?;
+            if !restart_question {
+                for q in question_ids(&w) {
+                    db.execute(
+                        "UPDATE pending_questions SET status='cancelled' WHERE id=? AND status='open'",
+                        [q],
+                    )?;
+                }
             }
             cancelled += 1;
         }
@@ -621,8 +1004,13 @@ pub fn answer_tx(
 
 /// The owner wire adapter has already verified the selected option ID.
 pub fn answer_selected_tx(
-    db: &Transaction<'_>, task: &str, question: &str, text: &str, source: &str,
-    session: Option<&str>, selected: Option<usize>,
+    db: &Transaction<'_>,
+    task: &str,
+    question: &str,
+    text: &str,
+    source: &str,
+    session: Option<&str>,
+    selected: Option<usize>,
 ) -> CoreResult<bool> {
     if !["text", "elicitation"].contains(&source) || text.trim().is_empty() {
         return refuse("question_answer_invalid");
@@ -644,7 +1032,7 @@ pub fn answer_selected_tx(
         .rev()
         .find(|w| question_ids(w).iter().any(|q| q == question));
     if let Some(w) = wait.as_mut() {
-        if w["status"] != "open" || !valid_tx(db, w)? {
+        if (w["status"] != "open" || !valid_tx(db, w)?) && !restart_question_current(db, w)? {
             if active(w) {
                 w["status"] = json!("cancelled");
                 w["reason"] = json!("authority_lost");
@@ -666,7 +1054,8 @@ pub fn answer_selected_tx(
     }
     let node_question: bool = db.query_row(
         "SELECT dedup_key LIKE 'obstacle:%' FROM pending_questions WHERE task_id=? AND id=?",
-        (task, question), |r| r.get(0),
+        (task, question),
+        |r| r.get(0),
     )?;
     if node_question && !super::obstacles::node_question_is_current(db, task, question)? {
         return Ok(false);
@@ -674,16 +1063,21 @@ pub fn answer_selected_tx(
     let mut worker_answer = None;
     let mut lift_text = text;
     if let Some(selected) = selected {
-      if let Some(original) = question_source_tx(db, task, question)? {
-        let raw: String = db.query_row(
-            "SELECT options_json FROM pending_questions WHERE task_id=? AND id=?",
-            (task, question), |r| r.get(0),
-        )?;
-        let options: Vec<Value> = serde_json::from_str(&raw)?;
-        let shown = options.get(selected).and_then(option_label).ok_or(CoreError::Refused("invalid_question_form"))?;
+        if let Some(original) = question_source_tx(db, task, question)? {
+            let raw: String = db.query_row(
+                "SELECT options_json FROM pending_questions WHERE task_id=? AND id=?",
+                (task, question),
+                |r| r.get(0),
+            )?;
+            let options: Vec<Value> = serde_json::from_str(&raw)?;
+            let shown = options
+                .get(selected)
+                .and_then(option_label)
+                .ok_or(CoreError::Refused("invalid_question_form"))?;
             let original = option_label(&original["options"][selected])
                 .ok_or(CoreError::Refused("invalid_question_form"))?;
-            let suffix = text.strip_prefix(shown)
+            let suffix = text
+                .strip_prefix(shown)
                 .ok_or(CoreError::Refused("question_answer_invalid"))?;
             if !suffix.is_empty() && !suffix.starts_with("\n\n") {
                 return refuse("question_answer_invalid");
@@ -706,22 +1100,26 @@ pub fn answer_selected_tx(
             super::steering::lift_tx(db, task, path, &format!("answer:{question}"))?;
         }
     }
-    event_tx(
-        db,
-        task,
-        "NATIVE_QUESTION_ANSWERED",
-        {
-            let mut payload = json!({"question_id":question,"session_id":session,"answer_source":source});
-            if let Some(worker_answer) = worker_answer { payload["worker_answer"] = json!(worker_answer); }
-            payload
-        },
-    )?;
+    event_tx(db, task, "NATIVE_QUESTION_ANSWERED", {
+        let mut payload =
+            json!({"question_id":question,"session_id":session,"answer_source":source});
+        if let Some(worker_answer) = worker_answer {
+            payload["worker_answer"] = json!(worker_answer);
+        }
+        payload
+    })?;
     if node_question {
-        event_tx(db, task, "OWNER_DECISION_ANSWERED", json!({"question_id":question,"answer_source":source}))?;
+        event_tx(
+            db,
+            task,
+            "OWNER_DECISION_ANSWERED",
+            json!({"question_id":question,"answer_source":source}),
+        )?;
         if state == TaskState::Executing {
             let assignment: String = db.query_row(
                 "SELECT assignment_ref FROM pending_questions WHERE task_id=? AND id=?",
-                (task, question), |r| r.get(0),
+                (task, question),
+                |r| r.get(0),
             )?;
             super::obstacles::retry_unblocked_assignment_tx(db, task, Some(&assignment))?;
         }
@@ -773,11 +1171,18 @@ pub fn answer_selected_tx(
                 return Ok(true);
             }
         }
-        event_tx(
-            db,
-            task,
-            "USER_ANSWER_RECEIVED",
-            json!({"question_id":saved["question_id"],"answer_source":source}),
+        event_tx(db, task, "USER_ANSWER_RECEIVED", {
+            let mut payload = json!({"question_id":saved["question_id"],"answer_source":source});
+            // Preserve the authenticated wire selection separately from its
+            // rendered label. Reconciliation can then apply a typed owner
+            // action without interpreting arbitrary prose.
+            if let Some(selected) = selected {
+                payload["selected_option_index"] = json!(selected);
+            }
+            payload
+        })?;
+        super::review::private_handoff::record_answer_tx(
+            db, task, &saved, question, text, selected,
         )?;
         // A coordinator question ends its engine turn while the task waits for
         // the owner. Persist the relaunch obligation with the answer so the
@@ -875,26 +1280,40 @@ pub fn claim_tx(
         return Ok(None);
     }
     let answer = if w["kind"] == "command" {
-        let result = w["command_outcome"].as_object().ok_or(CoreError::Refused("command_outcome_unknown"))?;
-        json!(format!("Cortex continued this assignment after the command you selected. Retained outcome: {}. Inspect retained output if needed; an incomplete or unknown outcome is not a pass. A repeat is a new command, only if safe and needed.", json!(result)))
+        let result = w["command_outcome"]
+            .as_object()
+            .ok_or(CoreError::Refused("command_outcome_unknown"))?;
+        json!(format!(
+            "Cortex continued this assignment after the command you selected. Retained outcome: {}. Inspect retained output if needed; an incomplete or unknown outcome is not a pass. A repeat is a new command, only if safe and needed.",
+            json!(result)
+        ))
     } else if w["kind"] == "external_job" {
-        let outcome = w["external_job_outcome"].as_object().ok_or(CoreError::Refused("external_job_outcome_unknown"))?;
-        json!(format!("Cortex continued this assignment after observing an existing external job. Retained observation: {}. Treat this as the producer’s stated status; verification still requires its own evidence.", json!(outcome)))
+        let outcome = w["external_job_outcome"]
+            .as_object()
+            .ok_or(CoreError::Refused("external_job_outcome_unknown"))?;
+        json!(format!(
+            "Cortex continued this assignment after observing an existing external job. Retained observation: {}. Treat this as the producer’s stated status; verification still requires its own evidence.",
+            json!(outcome)
+        ))
     } else if w["kind"] == "access" {
         // Access decisions must be freshly revalidated by the policy provider.
         crate::scheduler::policy::revalidate_access_tx(db, &mut w)?;
         w["access_decision"].clone()
+    } else if let Some(members) = w["batch_members"].as_array() {
+        json!(batch_answers_tx(db, task, members)?
+            .ok_or(CoreError::Refused("worker_wait_answer_missing"))?)
     } else {
         let mut answers = Vec::new();
         for q in question_ids(&w) {
-            let a:Option<(String,String)>=db.query_row("SELECT answer_text,answer_source FROM pending_questions WHERE id=? AND status='answered'",
-                [&q],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            let a:Option<(String,String)>=db.query_row("SELECT answer_text,answer_source FROM pending_questions WHERE task_id=? AND id=? AND status='answered'",
+                (task,&q),|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
             let (text, source) = a.ok_or(CoreError::Refused("worker_wait_answer_missing"))?;
             if !["text", "elicitation"].contains(&source.as_str()) {
                 return refuse("worker_wait_answer_missing");
             }
             let answer = worker_answer_tx(db, task, &q)?.unwrap_or(text);
-            answers.push(json!({"question_id":q,"answer":answer,"answer_ref":format!("{q}:answer")}));
+            answers
+                .push(json!({"question_id":q,"answer":answer,"answer_ref":format!("{q}:answer")}));
         }
         if answers.len() == 1 {
             answers[0]["answer"].clone()
@@ -929,37 +1348,68 @@ pub fn finish_tx(
     }
     Ok(false)
 }
+
+/// A lost delivery can affect recovery only while its exact attempt still
+/// owns an unfinished node in the current phase. Its process may already
+/// have been settled and its channel revoked during restart recovery.
+pub fn active_delivery_unknown_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
+    let (state, revision) = domain::task_tx(db, task)?;
+    let paused = if state == TaskState::Paused {
+        domain::pause_saved_tx(db, task)?
+    } else {
+        None
+    };
+    let phase = paused
+        .as_ref()
+        .and_then(|saved| saved["resumeState"].as_str())
+        .unwrap_or(state.as_str());
+    let stage = match phase {
+        "EXECUTING" => "execution",
+        "REVIEWING" => "review",
+        _ => return Ok(false),
+    };
+    let mut bound = db.prepare(
+        "SELECT EXISTS(SELECT 1 FROM runtime_nodes n JOIN delegation_provisioning p
+         ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
+         WHERE n.task_id=? AND n.revision=? AND n.stage=? AND n.status='running'
+         AND n.result_json IS NULL AND n.assignment_ref=? AND p.attempt_id=?)",
+    )?;
+    for w in projection_tx(db, task)? {
+        if (w["status"] == "resuming"
+            || w["status"] == "orphaned" && w["reason"] == "answer_continuation_unconfirmed")
+            && w["revision"].as_i64() == Some(revision)
+            && bound.query_row(
+                (
+                    task,
+                    revision,
+                    stage,
+                    w["assignment_ref"].as_str(),
+                    w["attempt_id"].as_str(),
+                ),
+                |r| r.get::<_, bool>(0),
+            )?
+            && command::recorded_exit(db, &w)?.is_none()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn recover_deliveries_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     for mut w in projection_tx(db, task)? {
         if w["status"] == "resuming" {
             w["status"] = json!("orphaned");
-            w["reason"] = json!("answer_continuation_unconfirmed");
+            if let Some(result) = command::recorded_exit(db, &w)? {
+                // The old ACP turn cannot be replayed. The normal lost-worker
+                // continuation reads this receipt for the same node and revision.
+                w["reason"] = json!("command_continuation_interrupted");
+                w["command_outcome"] = result;
+            } else {
+                w["reason"] = json!("answer_continuation_unconfirmed");
+            }
             change_tx(db, &mut w)?;
         }
     }
     Ok(())
-}
-
-fn tokens(text: &str) -> std::collections::BTreeSet<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 3)
-        .map(str::to_owned)
-        .collect()
-}
-fn jaccard(a: &std::collections::BTreeSet<String>, b: &std::collections::BTreeSet<String>) -> f64 {
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    a.intersection(b).count() as f64 / a.union(b).count() as f64
-}
-/// Two questions that ask the same thing in other words: high word overlap of the
-/// question text, or of the text together with the options.
-fn substantially_same(a: &(String, Vec<String>), b: &(String, Vec<String>)) -> bool {
-    let (qa, qb) = (tokens(&a.0), tokens(&b.0));
-    let all = |q: &std::collections::BTreeSet<String>, o: &[String]| {
-        let mut s = q.clone();
-        s.extend(o.iter().flat_map(|o| tokens(o)));
-        s
-    };
-    jaccard(&qa, &qb) >= 0.7 || jaccard(&all(&qa, &a.1), &all(&qb, &b.1)) >= 0.6
 }

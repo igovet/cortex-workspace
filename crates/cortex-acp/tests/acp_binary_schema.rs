@@ -299,7 +299,9 @@ fn binary_frames_are_schema_valid_and_startup_dispatches_no_engine() {
     let state = probe.root.join("home/state");
     let (state, store_channel) = if channel == "dev" {
         (
-            workspace_protocol::channel::dev().state_dir(&state).join("state"),
+            workspace_protocol::channel::dev()
+                .state_dir(&state)
+                .join("state"),
             cortex_core::StoreChannel::Dev,
         )
     } else {
@@ -311,9 +313,15 @@ fn binary_frames_are_schema_valid_and_startup_dispatches_no_engine() {
         .unwrap();
     let store = cortex_core::Store::open(key.clone(), cortex_core::OpenMode::LiveReadOnly).unwrap();
     assert_eq!(Some(store.key().directory()), key.home_directory());
-    let persisted: String = store.read(|db| {
-        Ok(db.query_row("SELECT session_id FROM acp_host_sessions", [], |row| row.get(0))?)
-    }).unwrap();
+    let persisted: String = store
+        .read(|db| {
+            Ok(
+                db.query_row("SELECT session_id FROM acp_host_sessions", [], |row| {
+                    row.get(0)
+                })?,
+            )
+        })
+        .unwrap();
     assert_eq!(persisted, sid);
     drop(store);
     let ids = |options: &Value| -> BTreeSet<String> {
@@ -532,9 +540,9 @@ fn binary_frames_are_schema_valid_and_startup_dispatches_no_engine() {
     );
 
     let store = cortex_core::Store::open(key, cortex_core::OpenMode::LiveReadOnly).unwrap();
-    let count: i64 = store.read(|db| {
-        Ok(db.query_row("SELECT count(*) FROM tasks", [], |row| row.get(0))?)
-    }).unwrap();
+    let count: i64 = store
+        .read(|db| Ok(db.query_row("SELECT count(*) FROM tasks", [], |row| row.get(0))?))
+        .unwrap();
     assert_eq!(count, 0);
     drop(store);
 

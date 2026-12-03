@@ -6,9 +6,9 @@ const cortexTools = [
   "answer_submit", "replan_request", "scope_request", "escalation_request",
   "project_read", "project_write", "project_edit", "project_delete", "project_mkdir", "project_git", "draft_write", "command_run", "command_status",
   "create_task", "set_governance", "create_draft", "read_draft", "write_report",
-  "list_reports", "read_report", "task_get_context", "plan_submit", "steer_plan", "steer_worker", "command_wait", "synthesis_submit",
+  "list_reports", "read_report", "task_get_context", "plan_submit", "steer_plan", "steer_worker", "command_wait", "external_job_wait", "synthesis_submit",
   "user_question_request", "result_submit", "list_sources", "read_source",
-  "read_skill", "read_capsule", "read_large_output", "read_diagnostics", "ask_question",
+  "read_skill", "list_project_skills", "read_capsule", "read_large_output", "read_diagnostics", "ask_question", "owner_decision_retry",
   "list_route_options", "read_batch", "tools_discover", "check_preflight", "verification_submit",
   "access_request", "project_skill_link", "outside_write", "outside_command", "sprint_plan_submit", "sprint_revision_submit", "sprint_graph", "sprint_task_result",
 ];

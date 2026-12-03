@@ -30,7 +30,7 @@ type Option = { id: string; kind: "file" | "command" | "skill" | "cortex"; label
 const sameOption = (a: Option, b: Option) => a.kind === b.kind && a.label === b.label && a.sub === b.sub && a.why === b.why && a.file === b.file && same(a.skill, b.skill) && same(a.cortex, b.cortex);
 
 /** The field's hint where `@` files and `/` commands and skills are all offered. */
-export const SUGGEST_HINT = "Message the agent, tag @files, or use /commands and /skills";
+export const SUGGEST_HINT = "Message the coordinator, tag @files, or use /commands and /skills";
 export const MAX_SHOWN = 20;
 /** How long typing rests before the file list is looked through again. */
 export const FILE_DEBOUNCE_MS = 120;

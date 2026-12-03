@@ -118,10 +118,11 @@ pub fn require_prior_worker_repairs(
          AND json_extract(c.value,'$.outcome')='passed' AND json_extract(c.value,'$.evidence_strength')='verified'
          AND json_extract(c.value,'$.revision_digest')=?",
     )?;
-    // A worker's check receipt names the whole checkout it ran against; a
-    // verification bound to the task's files records that checkout separately.
-    let checkout = verification["checkout_digest"]
+    // Worker receipts can carry a whole-checkout observation even where review
+    // was limited to the task's files.
+    let checkout = verification["observed_checkout_digest"]
         .as_str()
+        .or(verification["checkout_digest"].as_str())
         .or(verification["revision_digest"].as_str());
     let rows = current.query_map((task, revision, checkout), |r| {
         Ok((
@@ -135,10 +136,13 @@ pub fn require_prior_worker_repairs(
         let run = receipt(db, task, &assignment, &reference)?;
         failures.retain(|failed| {
             !(failed.run.same_intent(&run)
-                || ((failed.run.receipt.get("checkout").is_none() && run.receipt.get("checkout").is_none()
+                || ((failed.run.receipt.get("checkout").is_none()
+                    && run.receipt.get("checkout").is_none()
                     || (failed.run.receipt.get("checkout") == run.receipt.get("checkout")
                         && failed.run.receipt["cwd"] == run.receipt["cwd"]))
-                    && name.as_deref().is_some_and(|n| !n.trim().is_empty() && failed.check["name"] == n)))
+                    && name
+                        .as_deref()
+                        .is_some_and(|n| !n.trim().is_empty() && failed.check["name"] == n)))
         });
     }
     for check in verification["checks"].as_array().into_iter().flatten() {
@@ -166,7 +170,8 @@ pub fn require_prior_worker_repairs(
         if let [raw] = receipts.as_slice() {
             let receipt: Value = serde_json::from_str(raw)?;
             if !crate::workspace::worktrees::receipt_matches(db, task, &receipt, true)?
-                || check.get("checkout") != receipt.get("checkout") {
+                || check.get("checkout") != receipt.get("checkout")
+            {
                 continue;
             }
             failures.retain(|f| {

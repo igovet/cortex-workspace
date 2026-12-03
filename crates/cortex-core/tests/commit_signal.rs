@@ -1,8 +1,8 @@
 mod support;
 
 use cortex_core::{
+    store::{executor::StoreExecutor, CommitSignal},
     CoreError, CoreResult, OpenMode, Store, StoreChannel,
-    store::{CommitSignal, executor::StoreExecutor},
 };
 use rusqlite::Transaction;
 use std::{
@@ -134,7 +134,10 @@ fn purge_signals_a_committed_intent_even_if_the_final_commit_fails() {
 
     assert!(hint(&signal).is_pending());
     purge_with_deferred_constraint();
-    assert!(hint(&signal).is_ready(), "the new deletion intent committed");
+    assert!(
+        hint(&signal).is_ready(),
+        "the new deletion intent committed"
+    );
     assert_eq!(support::count(&store, "pending_deletions"), 1);
     assert_eq!(support::count(&store, "workspace_tasks"), 1);
     assert!(hint(&signal).is_pending());
@@ -151,7 +154,10 @@ fn purge_signals_a_committed_intent_even_if_the_final_commit_fails() {
             Ok(())
         })
         .unwrap();
-    assert!(hint(&signal).is_ready(), "consume the fixture write's permit");
+    assert!(
+        hint(&signal).is_ready(),
+        "consume the fixture write's permit"
+    );
     assert_eq!(
         store.purge_workspace_task("p", "draft", false).unwrap()["deleted"],
         true
@@ -180,7 +186,9 @@ fn permits_coalesce_and_a_commit_during_polling_is_retained() {
     store
         .read(|db| {
             let count = |db: &rusqlite::Connection| {
-                db.query_row("SELECT count(*) FROM signal_rows", [], |r| r.get::<_, i64>(0))
+                db.query_row("SELECT count(*) FROM signal_rows", [], |r| {
+                    r.get::<_, i64>(0)
+                })
             };
             assert_eq!(count(db)?, 1);
             for id in 2..=4 {
@@ -192,7 +200,10 @@ fn permits_coalesce_and_a_commit_during_polling_is_retained() {
         .unwrap();
 
     assert!(hint(&signal).is_ready(), "a trailing poll is still owed");
-    assert!(hint(&signal).is_pending(), "three commits leave just one permit");
+    assert!(
+        hint(&signal).is_pending(),
+        "three commits leave just one permit"
+    );
     assert_eq!(support::count(&store, "signal_rows"), 4);
 }
 
@@ -279,17 +290,15 @@ fn writer_signals_after_commit_not_after_body_or_failed_group() {
         "test_savepoint"
     );
     assert!(hint(&signal).is_pending(), "savepoint-only rollback");
-    assert!(
-        executor
-            .write(|tx| {
-                tx.execute("INSERT INTO signal_child VALUES (99)", [])?;
-                Ok(())
-            })
-            .unwrap()
-            .blocking_recv()
-            .unwrap()
-            .is_err()
-    );
+    assert!(executor
+        .write(|tx| {
+            tx.execute("INSERT INTO signal_child VALUES (99)", [])?;
+            Ok(())
+        })
+        .unwrap()
+        .blocking_recv()
+        .unwrap()
+        .is_err());
     assert!(hint(&signal).is_pending(), "whole group failed to commit");
     assert!(hint(&signal).is_pending());
     let store = Store::open(project.key(), OpenMode::LiveReadOnly).unwrap();
@@ -345,6 +354,9 @@ fn deferred_and_store_jobs_signal_their_commits_not_the_job_result() {
         .unwrap()
         .unwrap_err();
     assert_eq!(error.code(), "test_error_after_commit");
-    assert!(hint(&signal).is_ready(), "an earlier commit stands despite the job error");
+    assert!(
+        hint(&signal).is_ready(),
+        "an earlier commit stands despite the job error"
+    );
     assert!(hint(&signal).is_pending());
 }

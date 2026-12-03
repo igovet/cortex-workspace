@@ -71,18 +71,25 @@ fn skill_proposal_header_uses_effective_language_without_changing_option_labels(
         let (p, s, mut args) = setup();
         args["question"] = json!(question);
         args["options"] = json!(options);
-        let evidence_id = args["skill_proposal"]["evidence"][0]["report_id"].as_str().unwrap();
-        let (text, stored_options) = s.write(|db| {
-            cortex_core::lifecycle::event_tx(
-                db, "t", "NATIVE_TASK_SETTINGS", json!({"settings":{"language":language}}),
-            )?;
-            let receipt = skills::request(db, &p.0, "t", "c", "q", &args)?;
-            Ok(db.query_row(
-                "SELECT text,options_json FROM pending_questions WHERE id=?",
-                [receipt["question_id"].as_str().unwrap()],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )?)
-        }).unwrap();
+        let evidence_id = args["skill_proposal"]["evidence"][0]["report_id"]
+            .as_str()
+            .unwrap();
+        let (text, stored_options) = s
+            .write(|db| {
+                cortex_core::lifecycle::event_tx(
+                    db,
+                    "t",
+                    "NATIVE_TASK_SETTINGS",
+                    json!({"settings":{"language":language}}),
+                )?;
+                let receipt = skills::request(db, &p.0, "t", "c", "q", &args)?;
+                Ok(db.query_row(
+                    "SELECT text,options_json FROM pending_questions WHERE id=?",
+                    [receipt["question_id"].as_str().unwrap()],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )?)
+            })
+            .unwrap();
         assert!(text.starts_with(&format!("case-skill ({action_label})\n")));
         assert!(text.contains(&format!("- {evidence_id} Case: one")));
         assert!(text.ends_with(question));

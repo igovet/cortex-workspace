@@ -112,11 +112,14 @@ export type Project = {
   /** Whether the project folder is a Git repository, once the machine has said. Unknown until then. */
   hasGit?: boolean;
 };
-export type CheckoutChoice = { kind: "main" } | { kind: "worktree"; branch?: string; path?: string };
-export type Checkout = { kind: "main"; branch: string } | { kind: "worktree"; branch: string; path: string; id?: string; unavailable?: boolean; cleanupRetryReady?: boolean };
+export type CheckoutChoice = { kind: "main"; existingBranch?: string } | { kind: "worktree"; branch?: string; path?: string; existingBranch?: string };
+export type Checkout = { kind: "main"; branch: string } | { kind: "worktree"; branch: string; path: string; id?: string; unavailable?: boolean; cleanupRetryReady?: boolean; existingBranch?: string };
 export type CheckOutcome = "passed" | "failed" | "not_run" | "unverified";
-export type Check = { name: string; outcome: CheckOutcome; detail: string; source?: "runtime" | "worker"; technicalReason?: string; kind?: "automated" | "manual" | "policy"; command?: string[]; cwd?: string; rerunnable?: boolean; output?: string; exitCode?: number; running?: boolean };
-export type Result = { kind?: "answer" | "work" | "unknown"; acceptanceAvailable?: boolean; sourceVersion?: string; evidence?: {reference: string; digest: string}[]; warnings?: string[]; version: number; digest: string; checks: Check[]; summary: string; at?: number | null; automaticReady?: boolean; mock?: true };
+export type Check = { name: string; outcome: CheckOutcome; detail: string; source?: "runtime" | "worker"; technicalReason?: string; kind?: "automated" | "manual" | "policy"; blocking?: boolean; command?: string[]; cwd?: string; rerunnable?: boolean; output?: string; exitCode?: number; running?: boolean };
+export type ResultCriterion = { id: string; statement: string; status: "reported_done" | "open" | "owner_closed"; evidence?: string };
+export type ResultOpenCheck = { name: string; detail?: string };
+export type ResultHandoff = { recipientTaskId: string | null; recipientRuntimeTaskId: string; argv: string[] };
+export type Result = { confirmedHandoffs?: ResultHandoff[]; criteriaPartial?: boolean; originalGoal?: string; criteria?: ResultCriterion[]; openChecks?: ResultOpenCheck[]; kind?: "answer" | "work" | "unknown"; acceptanceAvailable?: boolean; sourceVersion?: string; evidence?: {reference: string; digest: string}[]; warnings?: string[]; version: number; digest: string; checks: Check[]; summary: string; at?: number | null; automaticReady?: boolean; mock?: true };
 /** `failed` and `cancelled` are runtime ends. Neither is Done: Done is an owner decision. */
 export type TaskStatus = "draft" | "working" | "needs_you" | "stopping" | "paused" | "review" | "ready_to_merge" | "done" | "closed_unverified" | "failed" | "cancelled";
 /** Exactly what the owner accepted. `open` keeps the checks that had not passed, so an override can never read as a clean pass. */
@@ -196,6 +199,10 @@ export type Task = {
   /** Set when the runtime chose this task's model from its plan complexity. */
   sprintRoute?: SprintRoute;
   checkout: Checkout; targetBranch: string | null; dependencies: string[];
+  /** Last observed symbolic HEAD for the task checkout. Null when there is no verified branch. */
+  checkoutBranch?: string | null;
+  /** Existing branch chosen for a draft whose worktree has not started. */
+  checkoutBranchSelection?: string | null;
   status: TaskStatus; resumeStatus: "working" | "needs_you"; issue: string | null;
   executionId: string | null; result: Result | null; workspaceDigest: string | null;
   /** Runtime authority observed for this exact execution. Used only to scope local text drafts. */
@@ -227,7 +234,7 @@ export type Task = {
   lastConfirmedAt?: number | null;
   observedPhase?: string; warnings?: string[]; automaticContinuation?: AutomaticContinuation;
   /** Display-only file wait; separate from issue, which can be replaced by a pending decision. */
-  filesWait?: { message: string | null; holder?: { holderTaskId: string; releaseTarget: string } };
+  filesWait?: { message: string | null; holder?: { holderTaskId: string; releaseTarget: string; paths?: string[] } };
   /** Assignment-local waits reconstructed from durable runtime events. */
   orchestrationWaits?: { node: string | null; revision: number; assignmentRef: string | null; reason: string; nextActor: string; resumeWhen: string; recheckAt?: string | null }[];
   /** Confirmed runtime route, separate from editable task settings. */
@@ -342,6 +349,8 @@ export type WorkerStatus = "working" | "waiting_you" | "pending" | "not_started"
 export type ActivityKind = "note" | "assignment" | "divider" | "tools" | "tool" | "edit" | "command" | "message";
 export type CommandState = "running" | "stopping" | "stopped" | "passed" | "failed" | "native";
 /** A retained broker receipt, scoped to the row's project and task. Not an output artifact ID. */
+export type EditDiffRef = { eventId: number; attemptId: string } | { callId: string };
+export type EditDiffPage = { kind: "patch" | "replacements" | "unavailable"; lines: string[]; nextOffset: number | null; partial: boolean };
 export type CommandOutputRef = { attemptId: string; toolCallRef: string };
 export type CommandOutputRead = CommandOutputRef & { projectId: string; taskId: string; offset?: number; limit?: number };
 export type CommandOutput = {
@@ -363,6 +372,8 @@ export type Activity = {
   sequence: number; text: string; error?: boolean; kind: ActivityKind; at: number | null; mock?: true;
   code?: string; note?: string; toolCallRef?: string; commandOutputRef?: CommandOutputRef;
   verificationRun?: string; verificationIndex?: number | null; verificationRevision?: number | null;
+  /** A submitted worker check that the runtime verified against this attempt's exact command receipt. */
+  verificationCheck?: string;
   rows?: { icon: "file" | "search"; code: string; note: string }[];
   /** The call's input and output as the machine recorded them, shown when the owner opens the step. */
   args?: string;
@@ -399,6 +410,8 @@ export type ExternalJobWait = {
   runId: string; open: boolean; state: string | null; observedAt: number | null; nextCheck: number | null; deadline: number | null;
 };
 export type Worker = {
+  /** Immutable native attempt bound to this worker assignment. */
+  runtimeAttemptId?: string;
   externalWait?: ExternalJobWait;
   /** A current host resource wait matched to this exact assignment by the app. */
   resourceWait?: string;
@@ -462,7 +475,7 @@ export type Decision = {
   /** The runtime's resolved task language, when available in the question projection. */
   language?: "ru" | "en";
   /** `sub` says what choosing the option does; `recommended` marks the runtime's recommended answer. */
-  text: string; unavailable?: string; options: { label: string; sub?: string; optionId?: string; recommended?: true }[];
+  text: string; description?: string; unavailable?: string; options: { label: string; sub?: string; optionId?: string; recommended?: true }[];
   effect?: string; scope?: string; ifDenied?: string;
   /** `attachments`: the files the owner attached to this answer, as saved references. */
   answer: { text: string; at: number | null; attachments?: AttachmentRef[] } | null; withdrawn: boolean; suspended?: boolean;
@@ -482,13 +495,18 @@ export type Decision = {
   permission?: { operation: string; paths: string[]; reason: string; reasonText: string; access: string; /** A command request: its redacted command line, working directory and concrete reason. */ command?: string; cwd?: string; why?: string };
 };
 export type TimelineEntry =
-  | { id: string; kind: "cortex"; text: string }
+  /** `at` is the recorded start of the message, in epoch milliseconds. */
+  | { id: string; kind: "cortex"; text: string; at?: number; streaming?: true }
   /** What the owner said, as the runtime recorded it. */
   | { id: string; kind: "said"; text: string }
   /** `all` is the same turn with the runtime's own steps counted and listed too; present only when they differ from `text` and `steps`. */
   | { id: string; kind: "fold"; text: string; steps: string[]; all?: { text: string; steps: string[] } }
   | { id: string; kind: "plan" }
   | { id: string; kind: "workers"; title: string; workerIds: string[] }
+  /** One authenticated worker dispatch, in the retained conversation order. */
+  | { id: string; kind: "worker_attempt"; workerId: string; attemptId: string; at?: number; route?: WorkerRoute }
+  /** The first supervised command start of a runtime verification run. */
+  | { id: string; kind: "runtime_verification"; runId: string; at?: number }
   | { id: string; kind: "message"; messageId: string }
   | { id: string; kind: "decision"; decisionId: string }
   | { id: string; kind: "line"; icon: string; text: string; at: number | null; rule: boolean }
@@ -509,6 +527,7 @@ export type TaskSession = {
    *  and nothing derived from the timeline speaks for what came before it. `available`: earlier rows can be read on
    *  request; `loading`: they are being read; `failed`: the last such read did not complete, with its reason. */
   historyEarlier?: { state: "available" | "loading"; since: number | null } | { state: "failed"; reason: string; since: number | null };
+  historyLater?: {state: "available" | "loading"; until: number | null} | {state: "failed"; reason: string; until: number | null};
   context: { used: number; window: number } | null; tokens: number | null;
   planUsage: { percent: number; observedAt: number } | null;
   coordinator: { note: string; elapsedMs: number | null; runningSince?: number | null; usage: number | null };
@@ -579,7 +598,7 @@ export type WorkspaceCommand =
   | { type: "activate_project"; projectId: string }
   | { type: "rename_project"; projectId: string; name: string }
   | { type: "remove_project"; projectId: string; confirmed: boolean }
-  | { type: "open_editor"; projectId: string; checkoutId?: string; file?: string; line?: number }
+  | { type: "open_editor"; projectId: string; checkoutId?: string; file?: string; line?: number; column?: number }
   | { type: "reveal_file"; projectId: string; checkoutId: string; file: string }
   | { type: "pair_machine"; id: string; name: string; code: string; fingerprintsMatch: boolean; now?: number }
   | { type: "rename_machine"; machineId: string; name: string }
@@ -616,7 +635,7 @@ export type WorkspaceCommand =
   | { type: "revoke_device"; machineId: string; deviceId: string | null; confirmed: boolean }
   | ({ type: "create_task" } & NewTask)
   | { type: "rename_task"; taskId: string; title: string }
-  | { type: "edit_task"; taskId: string; expectedVersion: string; title: string; description: string; attachments: AttachmentInput[]; settings: TaskSettings; checkout: { kind: CheckoutChoice["kind"] } }
+  | { type: "edit_task"; taskId: string; expectedVersion: string; title: string; description: string; attachments: AttachmentInput[]; settings: TaskSettings; checkout: { kind: CheckoutChoice["kind"]; existingBranch?: string } }
   | { type: "generate_title"; taskId: string; fail?: boolean }
   | { type: "generate_sprint_title"; sprintId: string }
   | { type: "start_task" | "continue_task" | "retry_task" | "confirm_stop" | "clear_issue" | "restore_task" | "flush_queue" | "stop_resolution" | "finish_merge"; taskId: string; now?: number }

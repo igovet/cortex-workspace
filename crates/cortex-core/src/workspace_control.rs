@@ -10,7 +10,16 @@ mod coordinator_card_tests {
         let store = Store::open(key, crate::OpenMode::Initialize).unwrap();
         let machine = lifecycle::TaskMachine::new(&store);
         let owner = machine.create("t", "g", "o").unwrap();
-        machine.transition("t", &owner, "plan", TaskState::Planning, None, &lifecycle::FoundationGuards).unwrap();
+        machine
+            .transition(
+                "t",
+                &owner,
+                "plan",
+                TaskState::Planning,
+                None,
+                &lifecycle::FoundationGuards,
+            )
+            .unwrap();
         store.write(|db| {
             let q = lifecycle::skill_proposals::request(
                 db, &root, "t", "c", "ask",
@@ -56,7 +65,14 @@ mod coordinator_card_tests {
         let machine = lifecycle::TaskMachine::new(&store);
         let owner = machine.create("t", "g", "o").unwrap();
         machine
-            .transition("t", &owner, "plan", TaskState::Planning, None, &lifecycle::FoundationGuards)
+            .transition(
+                "t",
+                &owner,
+                "plan",
+                TaskState::Planning,
+                None,
+                &lifecycle::FoundationGuards,
+            )
             .unwrap();
         store
             .write(|db| {
@@ -125,7 +141,7 @@ mod coordinator_card_tests {
                     goal: "g".into(),
                 };
                 let first = decisions_tx(db, &b)?[0].clone();
-                assert!(first.get("askedBy").is_none(), "{first}");
+                assert_eq!(first["askedBy"], "coordinator");
                 lifecycle::event_tx(
                     db,
                     "t",
@@ -160,51 +176,90 @@ mod coordinator_card_tests {
         let machine = lifecycle::TaskMachine::new(&store);
         let owner = machine.create("t", "g", "o").unwrap();
         machine
-            .transition("t", &owner, "plan", TaskState::Planning, None, &lifecycle::FoundationGuards)
+            .transition(
+                "t",
+                &owner,
+                "plan",
+                TaskState::Planning,
+                None,
+                &lifecycle::FoundationGuards,
+            )
             .unwrap();
         let receipt = store.write(|db| {
             lifecycle::skill_proposals::request(
                 db, &root, "t", "c", "ask",
                 &json!({"questions":[
-                    {"recommended":1,"question":"Keep it?", "options":[{"label":"Yes","detail":"Keeps `src/a.rs:42`"}, "No"]},
+                    {"recommended":1,"question":"Keep it?", "description":"Compare `./old.mp3` with `./new.mp3`.", "options":[{"label":"Yes","detail":"Keeps `src/a.rs:42`"}, "No"]},
                     {"recommended":2,"question":"Try again?", "options":["Retry", "Stop"]},
                 ]}),
             )
         }).unwrap();
         drop(store);
         let store = Store::open(key, crate::OpenMode::Initialize).unwrap();
-        store.write(|db| {
-            let b = Binding {
-                task: "t".into(), draft: "d".into(), session: "s".into(), owner,
-                version: 1, execution_version: 1, goal: "g".into(),
-            };
-            let cards = decisions_tx(db, &b)?;
-            assert_eq!(cards[0]["kind"], "question_batch");
-            assert_eq!(cards[0]["options"][0]["label"], "Yes");
-            assert_eq!(cards[0]["options"][0]["detail"], "Keeps `src/a.rs:42`");
-            let option = workspace_protocol::DecisionOption::try_from(cards[0]["options"][0].clone())
-                .expect("ordinary detail must survive the existing Workspace wire decoder");
-            assert_eq!(option.as_value()["detail"], "Keeps `src/a.rs:42`");
-            assert_eq!(option.as_value()["recommended"], true);
-            assert!(cards[0]["options"][1].get("recommended").is_none());
-            assert!(cards[1]["options"][0].get("recommended").is_none());
-            assert_eq!(cards[1]["options"][1]["recommended"], true);
-            assert!(cards[0]["options"][1].get("detail").is_none());
-            assert_eq!(cards[1]["options"][0]["label"], "Retry");
-            assert!(cards[1]["options"][0].get("detail").is_none());
-            let id = receipt["question_id"].as_str().unwrap();
-            waits::answer_tx(db, "t", id, "Yes", "text", None)?;
-            let answered = &decisions_tx(db, &b)?[0];
-            assert_eq!(answered["answerText"], "Yes");
-            assert_eq!(answered["options"], cards[0]["options"]);
-            assert!(crate::routing::evidence(db, "t", &root)?.inputs.iter()
-                .any(|i| i.text == "Yes" && i.selected_option));
-            assert_eq!(
-                waits::answered_question_tx(db, "t", "Keep it?", &["Yes".into(), "No".into()])?,
-                Some((id.into(), "Yes".into()))
-            );
-            Ok(())
-        }).unwrap();
+        store
+            .write(|db| {
+                let b = Binding {
+                    task: "t".into(),
+                    draft: "d".into(),
+                    session: "s".into(),
+                    owner,
+                    version: 1,
+                    execution_version: 1,
+                    goal: "g".into(),
+                };
+                let cards = decisions_tx(db, &b)?;
+                assert_eq!(cards[0]["kind"], "question_batch");
+                assert_eq!(cards[0]["askedBy"], "coordinator");
+                assert_eq!(cards[1]["askedBy"], "coordinator");
+                assert_eq!(cards[0]["prompt"], "Keep it?");
+                assert_eq!(
+                    cards[0]["description"],
+                    "Compare `./old.mp3` with `./new.mp3`."
+                );
+                assert!(cards[1].get("description").is_none());
+                assert_eq!(cards[0]["options"][0]["label"], "Yes");
+                assert_eq!(cards[0]["options"][0]["detail"], "Keeps `src/a.rs:42`");
+                let option =
+                    workspace_protocol::DecisionOption::try_from(cards[0]["options"][0].clone())
+                        .expect("ordinary detail must survive the existing Workspace wire decoder");
+                assert_eq!(option.as_value()["detail"], "Keeps `src/a.rs:42`");
+                assert_eq!(option.as_value()["recommended"], true);
+                assert!(cards[0]["options"][1].get("recommended").is_none());
+                assert!(cards[1]["options"][0].get("recommended").is_none());
+                assert_eq!(cards[1]["options"][1]["recommended"], true);
+                assert!(cards[0]["options"][1].get("detail").is_none());
+                assert_eq!(cards[1]["options"][0]["label"], "Retry");
+                assert!(cards[1]["options"][0].get("detail").is_none());
+                let id = receipt["question_id"].as_str().unwrap();
+                waits::answer_tx(db, "t", id, "Yes", "text", None)?;
+                let answered = &decisions_tx(db, &b)?[0];
+                assert_eq!(answered["answerText"], "Yes");
+                assert_eq!(answered["askedBy"], "coordinator");
+                assert_eq!(answered["description"], cards[0]["description"]);
+                assert_eq!(answered["options"], cards[0]["options"]);
+                assert!(crate::routing::evidence(db, "t", &root)?
+                    .inputs
+                    .iter()
+                    .any(|i| i.text == "Yes" && i.selected_option));
+                assert_eq!(
+                    waits::answered_question_tx(
+                        db,
+                        "t",
+                        &waits::QuestionForm {
+                            question: "Keep it?".into(),
+                            description: Some("Compare `./old.mp3` with `./new.mp3`.".into()),
+                            options: vec![
+                                json!({"label":"Yes","detail":"Keeps `src/a.rs:42`"}),
+                                json!("No")
+                            ],
+                        },
+                        None
+                    )?,
+                    Some((id.into(), "Yes".into()))
+                );
+                Ok(())
+            })
+            .unwrap();
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -363,7 +418,7 @@ mod coordinator_card_tests {
             let c=crate::channels::issue_tx(db,"t",&owner,crate::channels::Principal::Worker{assignment:"assignment"})?;
             crate::channels::bind_session_tx(db,&c,"engine")?;
             let wait = waits::request_tx_bound(db,"t",&c.channel_id,"question",&[waits::QuestionForm{
-                question:"Continue?".into(),options:vec![json!({"label":"Yes","detail":"Keep the current route"}),"No".into()]}])?;
+                question:"Continue?".into(), description: Some("The original route is still available.".into()),options:vec![json!({"label":"Yes","detail":"Keep the current route"}),"No".into()]}])?;
             assert_eq!(wait["questions"][0]["options"], json!(["Yes", "No"]));
             let mut b=Binding{task:"t".into(),draft:"d".into(),session:"s".into(),owner:owner.clone(),version:1,execution_version:1,goal:"g".into()};
             let first=decisions_tx(db,&b)?[0].clone();
@@ -377,6 +432,7 @@ mod coordinator_card_tests {
             let second=decisions_tx(db,&b)?[0].clone();
             assert_eq!(first["version"],second["version"]);
             assert_eq!(second["status"],"pending");
+            assert_eq!(second["description"],"The original route is still available.");
             crate::channels::revoke_tx(db,&c.channel_id)?;
             assert_eq!(decisions_tx(db,&b)?[0]["status"],"superseded");
             Ok(())
@@ -421,7 +477,9 @@ mod coordinator_card_tests {
             crate::OpenMode::Initialize,
         )
         .unwrap();
-        let owner = lifecycle::TaskMachine::new(&store).create("t", "g", "o").unwrap();
+        let owner = lifecycle::TaskMachine::new(&store)
+            .create("t", "g", "o")
+            .unwrap();
         store.write(|db| {
             db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
             lifecycle::event_tx(db, "t", "NATIVE_TASK_SETTINGS", json!({"settings":{"language":"ru"}}))?;
@@ -469,6 +527,7 @@ mod coordinator_card_tests {
             assert_eq!(cards[0]["replacedBy"],cards[1]["decisionId"]);
             let card=&cards[1];
             assert_eq!(card["status"],"pending");
+            assert_eq!(card["askedBy"],"runtime");
             assert_eq!(card["runtimeStop"],true);
             assert_eq!(card["options"][0]["action"],"continue");
             assert_eq!(card["options"][0]["recommended"],true);
@@ -926,7 +985,8 @@ pub fn owner_rework_event(db: &Connection, task: &str) -> CoreResult<Option<i64>
     Ok(db.query_row(
         "SELECT max(id) FROM runtime_events WHERE task_id=? AND type='TASK_REOPENED'
          AND json_extract(payload_json,'$.origin')='owner_rework'",
-        [task], |r| r.get(0),
+        [task],
+        |r| r.get(0),
     )?)
 }
 
@@ -939,13 +999,18 @@ pub fn owner_resolution_current(db: &Connection, task: &str) -> CoreResult<bool>
     )?)
 }
 
-pub fn rework_allowed(
-    db: &Connection, task: &str, closed: bool, archived: bool,
-) -> CoreResult<()> {
+pub fn rework_allowed(db: &Connection, task: &str, closed: bool, archived: bool) -> CoreResult<()> {
     if archived {
         return refuse("task_archived");
     }
-    match db.query_row("SELECT state FROM runtime_tasks WHERE task_id=?", [task], |r| r.get::<_, String>(0))?.as_str() {
+    match db
+        .query_row(
+            "SELECT state FROM runtime_tasks WHERE task_id=?",
+            [task],
+            |r| r.get::<_, String>(0),
+        )?
+        .as_str()
+    {
         "CANCELLED" | "FAILED" => {}
         "COMPLETED" if closed || owner_resolution_current(db, task)? => {}
         "PAUSED" if closed => {}
@@ -955,12 +1020,18 @@ pub fn rework_allowed(
 }
 
 pub fn rework_binding(
-    db: &Connection, root: &str, project: &str, actor: &str, request: &Value,
+    db: &Connection,
+    root: &str,
+    project: &str,
+    actor: &str,
+    request: &Value,
 ) -> CoreResult<Binding> {
     if request["projectId"] != project || request["action"] != "rework" {
         return refuse("invalid_request");
     }
-    let execution = request["executionId"].as_str().ok_or(CoreError::Refused("invalid_execution"))?;
+    let execution = request["executionId"]
+        .as_str()
+        .ok_or(CoreError::Refused("invalid_execution"))?;
     let b = rework_binding_for_execution(db, root, project, actor, execution)?;
     if request["taskId"] != b.draft {
         return refuse("invalid_task");
@@ -974,13 +1045,20 @@ pub fn rework_binding(
 /// A close without confirmation grants no runtime authority. It is eligible
 /// only once the exact underlying execution can be independently reconciled.
 pub fn rework_binding_for_execution(
-    db: &Connection, root: &str, project: &str, actor: &str, execution: &str,
+    db: &Connection,
+    root: &str,
+    project: &str,
+    actor: &str,
+    execution: &str,
 ) -> CoreResult<Binding> {
     let b = binding_with(db, root, project, actor, execution, true)?;
     let raw = projections::task_with_disposition(db, project, root, &b.draft, false, false)?
         .ok_or(CoreError::Refused("native_execution_binding_invalid"))?;
     if raw.execution_id.as_deref() != Some(execution)
-        || raw.warnings.iter().any(|w| w == projections::CONTRADICTORY_EVIDENCE)
+        || raw
+            .warnings
+            .iter()
+            .any(|w| w == projections::CONTRADICTORY_EVIDENCE)
     {
         return refuse("native_execution_binding_invalid");
     }
@@ -988,7 +1066,11 @@ pub fn rework_binding_for_execution(
 }
 
 pub fn unconfirmed_close_current(
-    db: &Connection, project: &str, root: &str, task: &str, execution: &str,
+    db: &Connection,
+    project: &str,
+    root: &str,
+    task: &str,
+    execution: &str,
 ) -> CoreResult<bool> {
     Ok(projections::unconfirmed_close_at(db, project, root, task, execution)?.is_some())
 }
@@ -998,11 +1080,17 @@ pub fn replay_rework(db: &Connection, b: &Binding, request: &Value) -> CoreResul
         "SELECT digest,result_json FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?",
         (&b.task, &b.owner.owner, key(request)?), |r| Ok((r.get(0)?,r.get(1)?)),
     ).optional()?;
-    prior.map(|(digest,result)| {
-        let expected = crate::digest(&serde_json::to_vec(&json!({"operation":OWNER_REWORK,"payload":request}))?);
-        if digest != expected { return refuse("payload_conflict"); }
-        Ok(serde_json::from_str(&result)?)
-    }).transpose()
+    prior
+        .map(|(digest, result)| {
+            let expected = crate::digest(&serde_json::to_vec(
+                &json!({"operation":OWNER_REWORK,"payload":request}),
+            )?);
+            if digest != expected {
+                return refuse("payload_conflict");
+            }
+            Ok(serde_json::from_str(&result)?)
+        })
+        .transpose()
 }
 
 /// Reopen, bind the working base, keep the owner's new input, and record the
@@ -1013,9 +1101,14 @@ pub fn rework_result_current(db: &Connection, task: &str, request: &Value) -> Co
     if request.get("resultVersion").is_none() && request.get("resultDigest").is_none() {
         return Ok(false);
     }
-    let version = request["resultVersion"].as_str().and_then(|s| s.parse::<i64>().ok())
+    let version = request["resultVersion"]
+        .as_str()
+        .and_then(|s| s.parse::<i64>().ok())
         .ok_or(CoreError::Refused("stale_result"))?;
-    if !request["resultDigest"].as_str().is_some_and(|s| !s.is_empty() && s.len() <= 512) {
+    if !request["resultDigest"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty() && s.len() <= 512)
+    {
         return refuse("stale_result");
     }
     let current: bool = db.query_row(
@@ -1095,13 +1188,25 @@ fn unsettled_tx(db: &rusqlite::Transaction<'_>, task: &str) -> CoreResult<bool> 
     )?)
 }
 pub(super) fn checked_owner_text(request: &Value) -> CoreResult<(&str, Vec<String>, Vec<String>)> {
-    let text=request["text"].as_str().filter(|s|!s.trim().is_empty()&&s.chars().count()<=workspace_protocol::TEXT_CHARACTERS).ok_or(CoreError::Refused("invalid_message"))?;
-    if request.get("attachments").is_some_and(|a|a.as_array().is_none_or(|a|!a.is_empty())) {return refuse("native_attachments_unavailable");}
+    let text = request["text"]
+        .as_str()
+        .filter(|s| {
+            !s.trim().is_empty() && s.chars().count() <= workspace_protocol::TEXT_CHARACTERS
+        })
+        .ok_or(CoreError::Refused("invalid_message"))?;
+    if request
+        .get("attachments")
+        .is_some_and(|a| a.as_array().is_none_or(|a| !a.is_empty()))
+    {
+        return refuse("native_attachments_unavailable");
+    }
     // Parsed before anything is kept: a denial outside the project refuses whole.
-    let denied=lifecycle::steering::parse_denials(text)?;
-    let lifted=lifecycle::steering::parse_lifts(text)?;
+    let denied = lifecycle::steering::parse_denials(text)?;
+    let lifted = lifecycle::steering::parse_lifts(text)?;
     // One message never both denies and allows the same path.
-    if lifted.iter().any(|p|denied.contains(p)) {return refuse("write_rule_conflict");}
+    if lifted.iter().any(|p| denied.contains(p)) {
+        return refuse("write_rule_conflict");
+    }
     Ok((text, denied, lifted))
 }
 
@@ -1116,23 +1221,46 @@ pub(super) fn owner_message_tx(
     boundary: bool,
 ) -> CoreResult<()> {
     let (text, denied, lifted) = checked_owner_text(request)?;
-    let sessions=db.prepare("SELECT session_id FROM acp_host_sessions WHERE task_id=?
-        AND json_extract(client_info,'$.name')='cortex-rust-acp'")?
-        .query_map([&b.task],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
-    if sessions.len()>1 {return refuse("incoming_session_binding_conflict");}
-    let attachments=match capture {
-        Some(c)=>Some(c.persist(store,db,&b.task,sessions.first().unwrap_or(&b.session),text)?),
-        None=>None,
+    let sessions = db
+        .prepare(
+            "SELECT session_id FROM acp_host_sessions WHERE task_id=?
+        AND json_extract(client_info,'$.name')='cortex-rust-acp'",
+        )?
+        .query_map([&b.task], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if sessions.len() > 1 {
+        return refuse("incoming_session_binding_conflict");
+    }
+    let attachments = match capture {
+        Some(c) => Some(c.persist(
+            store,
+            db,
+            &b.task,
+            sessions.first().unwrap_or(&b.session),
+            text,
+        )?),
+        None => None,
     };
-    let mut steering=json!({"text":text,"request":key(request)?,"deny_write":denied,
+    let mut steering = json!({"text":text,"request":key(request)?,"deny_write":denied,
         "delivery":if boundary {lifecycle::steering::BOUNDARY} else {lifecycle::steering::RESTART}});
-    if !lifted.is_empty() {steering["allow_write"]=json!(lifted);}
-    if let Some(a)=&attachments {steering["attachments"]=a.clone();}
-    lifecycle::event_tx(db,&b.task,"USER_STEERING",steering)?;
+    if !lifted.is_empty() {
+        steering["allow_write"] = json!(lifted);
+    }
+    if let Some(a) = &attachments {
+        steering["attachments"] = a.clone();
+    }
+    lifecycle::event_tx(db, &b.task, "USER_STEERING", steering)?;
     // A restart applies the message now: the relaunched coordinator gets it.
-    if !boundary {lifecycle::event_tx(db,&b.task,"STEERING_APPLIED",json!({"request":key(request)?,"state":state}))?;}
-    let attachments=attachments.map(|a|a.to_string());
-    let at=crate::now();
+    if !boundary {
+        lifecycle::event_tx(
+            db,
+            &b.task,
+            "STEERING_APPLIED",
+            json!({"request":key(request)?,"state":state}),
+        )?;
+    }
+    let attachments = attachments.map(|a| a.to_string());
+    let at = crate::now();
     for session in std::iter::once(&b.session).chain(sessions.iter()) {
         let seq:i64=db.query_row("SELECT coalesce(max(seq),-1)+1 FROM (
             SELECT seq FROM host_transcript WHERE session_id=? UNION ALL SELECT seq FROM host_updates WHERE session_id=?)",
@@ -1287,7 +1415,16 @@ pub fn finish(
             if unsettled && !(closing && state.terminal()) && !boundary {return refuse("native_shutdown_unconfirmed");}
             if restart && !boundary {domain::native_continue_tx(db,&b.task)?;}
             if closing {
-                let mut resolved=json!({"certified":state==TaskState::Completed});
+                let acknowledged: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=?
+                     AND json_extract(result_json,'$.settled_by')='owner_close_as_is'
+                     AND json_extract(result_json,'$.outcome_unknown')=1)",
+                    [&b.task], |row| row.get(0),
+                )?;
+                let certified = state == TaskState::Completed
+                    && !acknowledged
+                    && lifecycle::automatic::unknown_effects(db, &b.task)?.is_empty();
+                let mut resolved=json!({"certified":certified});
                 if unsettled {resolved["processes_unconfirmed"]=json!(true);}
                 lifecycle::event_tx(db,&b.task,"OWNER_TASK_RESOLVED",resolved)?;
             }
@@ -1445,11 +1582,16 @@ fn answer_attachments_tx(
     Ok(out)
 }
 fn decisions_tx(db: &Transaction<'_>, b: &Binding) -> CoreResult<Vec<Value>> {
+    decision_items(db, b, false)
+}
+
+fn decision_items(db: &Transaction<'_>, b: &Binding, open_only: bool) -> CoreResult<Vec<Value>> {
     let waits = waits::projection_tx(db, &b.task)?;
     let language = domain::task_language_tx(db, &b.task)?;
-    let rows=db.prepare("SELECT id,text,options_json,status,created_at,answered_at,answer_text,assignment_ref,dedup_key FROM pending_questions WHERE task_id=? ORDER BY rowid LIMIT 1001")?
+    let filter = if open_only { " AND status='open'" } else { "" };
+    let rows=db.prepare(&format!("SELECT id,text,options_json,status,created_at,answered_at,answer_text,assignment_ref,dedup_key,{} FROM pending_questions WHERE task_id=?{filter} ORDER BY rowid LIMIT 1001", waits::QUESTION_DESCRIPTION_SQL))?
         .query_map([&b.task],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,
-            r.get::<_,String>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,Option<String>>(7)?,r.get::<_,String>(8)?)))?
+            r.get::<_,String>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,Option<String>>(7)?,r.get::<_,String>(8)?,r.get::<_,Option<String>>(9)?)))?
         .collect::<Result<Vec<_>,_>>()?;
     if rows.len() > 1000 {
         return refuse("native_decision_history_limit");
@@ -1467,13 +1609,18 @@ fn decisions_tx(db: &Transaction<'_>, b: &Binding) -> CoreResult<Vec<Value>> {
     } else {
         None
     };
-    let attached = answer_attachments_tx(db, &b.task)?;
-    rows.into_iter().map(|(id,text,options,status,created,answered,answer,assignment,dedup)| {
+    let attached = if open_only {
+        Default::default()
+    } else {
+        answer_attachments_tx(db, &b.task)?
+    };
+    rows.into_iter().map(|(id,text,options,status,created,answered,answer,assignment,dedup,description)| {
         if dedup.starts_with(crate::permission_decisions::DEDUP_PREFIX) {
             return permission_item(db,b,requirement,state,&id,&text,&status,&created,answered,answer,assignment);
         }
         let w=waits.iter().rev().find(|w|w["question_id"]==id||w["questions"].as_array().is_some_and(|qs|qs.iter().any(|q|q["question_id"]==id)));
         let resumable=match w {Some(w)=>waits::valid_tx(db,w)?,None=>false};
+        let retain_answer=match w { Some(w)=>waits::restart_question_current(db,w)?,None=>false };
         let interrupted=w.is_some_and(|w| w["reason"]=="native_session_lost"
             && matches!(w["status"].as_str(),Some("open"|"ready"))
             && w["continuation_required"]==true) && !resumable;
@@ -1483,7 +1630,7 @@ fn decisions_tx(db: &Transaction<'_>, b: &Binding) -> CoreResult<Vec<Value>> {
         let valid=if node_question {
             lifecycle::obstacles::node_question_is_current(db,&b.task,&id)?
         } else {
-            match w {Some(w)=>w["status"]=="open"&&(interrupted||resumable),None=>assignment.is_none()&&(state==TaskState::WaitingUser||paused_question)}
+            match w {Some(w)=>retain_answer || w["status"]=="open"&&(interrupted||resumable),None=>assignment.is_none()&&(state==TaskState::WaitingUser||paused_question)}
         };
         let status=match status.as_str() {"answered"=>"answered","open" if valid=>"pending",_=>"superseded"};
         let stored: Vec<Value> = serde_json::from_str(options.as_deref().unwrap_or("[]"))?;
@@ -1493,50 +1640,62 @@ fn decisions_tx(db: &Transaction<'_>, b: &Binding) -> CoreResult<Vec<Value>> {
             if let Some(detail) = option["detail"].as_str() {
                 wire["detail"] = json!(detail);
             }
+                            if let Some(action) = option["action"].as_str() {
+                                wire["action"] = json!(action);
+                            }
             if option["recommended"] == true {
                 wire["recommended"] = json!(true);
             }
             Ok(wire)
         }).collect::<CoreResult<Vec<_>>>()?;
-        let saved_batch: Option<String> = if w.is_none() {
-            db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=? AND type='USER_QUESTION_REQUESTED'
-                AND EXISTS(SELECT 1 FROM json_each(json_extract(payload_json,'$.questions'))
-                    WHERE json_extract(value,'$.question_id')=?) ORDER BY id DESC LIMIT 1",
-                (&b.task,&id),|r|r.get(0)).optional()?
+        let opening: Option<(i64,String)> = if w.is_none() {
+            db.query_row("SELECT id,payload_json FROM runtime_events WHERE task_id=? AND type='USER_QUESTION_REQUESTED'
+                AND (json_extract(payload_json,'$.question_id')=?2 OR EXISTS(SELECT 1 FROM json_each(json_extract(payload_json,'$.questions'))
+                    WHERE json_extract(value,'$.question_id')=?2)) ORDER BY id DESC LIMIT 1",
+                (&b.task,&id),|r|Ok((r.get(0)?,r.get(1)?))).optional()?
         } else { None };
-        let saved_batch: Value = saved_batch.map(|s|serde_json::from_str(&s)).transpose()?.unwrap_or(Value::Null);
+        let saved_batch: Value = opening.as_ref().map(|(_,s)|serde_json::from_str(s)).transpose()?.unwrap_or(Value::Null);
         let batch=w.and_then(|w|w.get("batch_id")).cloned().unwrap_or_else(||saved_batch["batch_id"].clone());
-        // Each card binds its own question/wait, never unrelated turn or
-        // activity events arriving between display and the answer transaction.
+        // The card binds its exact wait/opening, including when a batch reused an answer.
         let question_version: Option<i64> = if let Some(w)=w {
             w["event_id"].as_i64()
         } else if assignment.is_none() || node_question {
-            db.query_row("SELECT id FROM runtime_events WHERE task_id=? AND type='USER_QUESTION_REQUESTED'
-                AND (json_extract(payload_json,'$.question_id')=? OR EXISTS(
-                    SELECT 1 FROM json_each(json_extract(payload_json,'$.questions'))
-                    WHERE json_extract(value,'$.question_id')=?)) ORDER BY id DESC LIMIT 1",
-                (&b.task,&id,&id),|r|r.get(0)).optional()?
+            opening.as_ref().map(|(event,_)|*event)
         } else { None };
         let version=question_version.unwrap_or(b.execution_version).to_string();
-        // A worker's question is answered in the task's Conversation like the coordinator's, so it names the role that asked:
-        // its assignment is the worker's provisioning key. A coordinator question (no assignment) names none.
-        let asked_by: Option<String> = match &assignment {
-            Some(_) if node_question => db.query_row(
-                "SELECT json_extract(payload_json,'$.asked_by') FROM runtime_events
-                 WHERE task_id=? AND type='USER_QUESTION_REQUESTED' AND json_extract(payload_json,'$.question_id')=?
-                 ORDER BY id DESC LIMIT 1",
-                (&b.task, &id), |r| r.get::<_, Option<String>>(0),
-            ).optional()?.flatten(),
-            Some(key) => db.query_row("SELECT role_id FROM delegation_provisioning WHERE task_id=? AND idempotency_key=? AND role_id<>'orchestrator'",
-                (&b.task,key),|r|r.get::<_,String>(0)).optional()?.map(|role| role.strip_prefix("worker-").unwrap_or(&role).to_owned()),
-            None => None,
+        // Runtime journal actors cannot establish who authored a question.
+        let recorded_by = w.unwrap_or(&saved_batch)["asked_by"].as_str();
+        let asked_by: Option<String> = match (&assignment,recorded_by) {
+            (_,Some(source)) => Some(source.trim_start_matches("worker-").to_owned()),
+            (None,None) if saved_batch["coordinator"]==true => Some("coordinator".into()),
+            (None,None) if saved_batch["runtime_stop"]==true || saved_batch["runtime_loop"].is_object()
+                || saved_batch["private_handoff_review"].is_object() => Some("runtime".into()),
+            (Some(_),None) if node_question => None,
+            (Some(key),None) => db.query_row("SELECT role_id FROM delegation_provisioning WHERE task_id=? AND idempotency_key=? AND role_id LIKE 'worker-%'",
+                (&b.task,key),|r|r.get::<_,String>(0)).optional()?.map(|role|role.trim_start_matches("worker-").to_owned()),
+            (None,None) => None,
         };
         let mut value=json!({"decisionId":format!("wd_{id}"),"questionId":id,"kind":if batch.is_null(){"question"}else{"question_batch"},
             "batchId":batch,"executionId":Value::Null,"acpSessionId":b.session,"scope":assignment.unwrap_or("task".into()),"prompt":text,"language":language,
             "options":options,"version":version,"ownerEpoch":b.owner.epoch.to_string(),"requirementRevision":requirement.to_string(),
-            "status":status,"allowedOperations":if status=="pending"&&state!=TaskState::Paused&&!interrupted{vec!["decisions.answer"]}else{vec![]},
+            "status":status,"allowedOperations":if status=="pending"&&state!=TaskState::Paused&&(!interrupted||retain_answer){vec!["decisions.answer"]}else{vec![]},
             "createdAt":created,"answeredAt":answered,"answerText":answer});
         if let Some(role)=asked_by {value["askedBy"]=json!(role);}
+        if let Some(description)=description {value["description"]=json!(description);}
+        if let Some(action) = saved_batch["owner_action"].as_str() {
+            value["ownerAction"] = json!(action);
+            if let (Some(options), Some(details)) =
+                (value["options"].as_array_mut(), saved_batch["option_details"].as_array())
+            {
+                for (option, detail) in options.iter_mut().zip(details) {
+                    if option["label"] == detail["label"] {
+                        if let Some(action) = detail["action"].as_str() {
+                            option["action"] = json!(action);
+                        }
+                    }
+                }
+            }
+        }
         // A batch member's optional short label, kept with the question it names.
         let topic=w.unwrap_or(&saved_batch)["questions"].as_array().and_then(|q|q.iter()
             .find(|q|q["question_id"]==json!(id))).and_then(|q|q["topic"].as_str()).map(str::to_owned);
@@ -1560,10 +1719,11 @@ fn decisions_tx(db: &Transaction<'_>, b: &Binding) -> CoreResult<Vec<Value>> {
                 if stop["targets"].is_array() {value["targets"]=stop["targets"].clone();}
                 if stop["headline"].is_string() {value["headline"]=stop["headline"].clone();}
             }
-            // The runtime's stop question and a skill proposal act on the chosen option
-            // itself, so an option answer to them takes no added words.
+            // These decisions act on the selected option itself.
             let proposal: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='USER_QUESTION_REQUESTED'
-                AND json_extract(payload_json,'$.question_id')=? AND json_extract(payload_json,'$.skill_proposal') IS NOT NULL)",
+                AND json_extract(payload_json,'$.question_id')=?
+                AND (json_extract(payload_json,'$.skill_proposal') IS NOT NULL OR
+                     json_extract(payload_json,'$.private_handoff_review') IS NOT NULL))",
                 (&b.task,&id),|r|r.get(0))?;
             if proposal || value["runtimeStop"]==true {value["optionsOnly"]=json!(true);}
         }
@@ -1726,7 +1886,10 @@ pub(crate) fn history_follow_decisions(
     let (items, revision) = if has_questions {
         conversation_decisions(db, root, project, actor, execution, &binding)?
     } else {
-        (Vec::new(), decision_revision(project, execution, &binding.session, &[])?)
+        (
+            Vec::new(),
+            decision_revision(project, execution, &binding.session, &[])?,
+        )
     };
     if previous == Some(revision.as_str()) || items.len() > 64 {
         return Ok((revision, None));
@@ -1766,6 +1929,38 @@ pub(crate) fn history_decision_revision(
     };
     let (_, revision) = conversation_decisions(db, root, project, actor, &execution, &b)?;
     Ok(Some(revision))
+}
+
+/// The current actionable decision IDs and stop-notice labels consumed by Workspace notifications.
+pub fn notification_decisions(
+    db: &Transaction<'_>,
+    root: &str,
+    project: &str,
+    actor: &str,
+    execution: &str,
+) -> CoreResult<Vec<Value>> {
+    let open: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pending_questions q JOIN workspace_executions e
+         ON e.runtime_task_id=q.task_id WHERE e.execution_id=? AND q.status='open')",
+        [execution],
+        |row| row.get(0),
+    )?;
+    if !open {
+        return Ok(Vec::new());
+    }
+    let b = match read_binding(db, root, project, actor, execution) {
+        Ok(binding) => binding,
+        Err(CoreError::Refused("native_execution_binding_invalid")) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    Ok(decision_items(db, &b, true)?
+        .into_iter()
+        .filter(|item| item["status"] == "pending")
+        .map(|item| {
+            json!({"decisionId":item["decisionId"],"status":item["status"],
+            "runtimeStop":item["runtimeStop"],"headline":item["headline"]})
+        })
+        .collect())
 }
 
 pub fn decisions(store: &Store, project: &str, actor: &str, request: &Value) -> CoreResult<Value> {
@@ -1934,6 +2129,7 @@ fn answer_in_transaction(
                 }
                 let mut converted = Vec::new();
                 let mut deferred = Vec::new();
+                let mut selected_close_task = false;
                 for d in members {
                     let matching: Vec<_> = answers
                         .iter()
@@ -1974,6 +2170,13 @@ fn answer_in_transaction(
                             .find(|(_, o)| o["optionId"] == a["optionId"])
                             .and_then(|(i, o)| Some((i, o["label"].as_str()?)))
                             .ok_or(CoreError::Refused("invalid_request"))?;
+                        // The runtime supplies both the proposal and its option.
+                        // The existing runtime-stop form has its own lifecycle.
+                        if d["ownerAction"] == "close_as_is"
+                            && d["options"][selected]["action"] == "close_as_is"
+                        {
+                            selected_close_task = true;
+                        }
                         if typed.is_empty() || typed == label {
                             (label.to_owned(), false, Some(selected))
                         } else {
@@ -1999,7 +2202,9 @@ fn answer_in_transaction(
                     if comment && d["optionsOnly"] == true {
                         return refuse("option_comment_unavailable");
                     }
-                    if !permission && a["optionId"].is_null() && d["optionsOnly"] != true
+                    if !permission
+                        && a["optionId"].is_null()
+                        && d["optionsOnly"] != true
                         && defer_answer(&text)
                     {
                         deferred.push(d["questionId"].as_str().unwrap().to_owned());
@@ -2016,6 +2221,10 @@ fn answer_in_transaction(
                     .map(|(_, t, _, _)| t.as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
+                let answered_question_ids = converted
+                    .iter()
+                    .map(|(q, _, _, _)| q.clone())
+                    .collect::<Vec<_>>();
                 // Which answered question each captured file came with, when the
                 // transport said so: one question id per file, each answered here.
                 let owners = match (p.get("captureQuestions"), capture) {
@@ -2071,6 +2280,38 @@ fn answer_in_transaction(
                 if !deferred.is_empty() {
                     pause_after_answer_tx(db, &b, key(command)?, &deferred)?;
                 }
+                if selected_close_task {
+                    // This is the same runtime-owned terminal transition used by
+                    // the explicit Close task control.  It records the owner's
+                    // decision once and leaves the result as not verified when
+                    // the close bypasses certification.
+                    let processes_unconfirmed: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM delegation_provisioning WHERE task_id=? AND status!='terminated')
+                         OR EXISTS(SELECT 1 FROM capacity_reservations WHERE task_id=? AND state!='released')",
+                        (&b.task, &b.task),
+                        |row| row.get(0),
+                    )?;
+                    domain::cancel_task_tx(
+                        db,
+                        &b.task,
+                        "owner_resolved_without_certification",
+                    )?;
+                    let mut resolved = json!({
+                        "certified": false,
+                        "disposition": "owner_close_as_is",
+                        "question_ids": answered_question_ids,
+                    });
+                    if processes_unconfirmed {
+                        resolved["processes_unconfirmed"] = json!(true);
+                    }
+                    lifecycle::event_tx(db, &b.task, "OWNER_TASK_RESOLVED", resolved)?;
+                    lifecycle::event_tx(
+                        db,
+                        &b.task,
+                        "OWNER_SELECTED_CLOSE_TASK",
+                        json!({"question_ids": answered_question_ids}),
+                    )?;
+                }
                 Ok(super::receipt(
                     command,
                     "recorded",
@@ -2085,7 +2326,11 @@ fn answer_in_transaction(
 /// An explicit future owner callback or defer directive can pause the task.
 /// Ordinary options and open-ended answers still follow the question's route.
 fn defer_answer(text: &str) -> bool {
-    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let normalized = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
     [
         "/cortex-defer",
         "завершим, сообщу, когда обработка закончится",
@@ -2111,7 +2356,9 @@ fn pause_after_answer_tx(
         (crate::now(), &binding.task),
     )?;
     lifecycle::event_tx(
-        db, &binding.task, "OWNER_ANSWER_DEFERRED",
+        db,
+        &binding.task,
+        "OWNER_ANSWER_DEFERRED",
         json!({"question_ids":questions,"request_key":key}),
     )?;
     Ok(())

@@ -134,9 +134,20 @@ fn undelivered_goal_replans_use_the_ladder_without_waiving_delivery() {
     assert_eq!(count(&store, &task, "RETURNED_TO_COORDINATOR"), 2);
     assert_eq!(count(&store, &task, "VERIFICATION_PASSED"), 0);
     let question = latest(&store, &task, "USER_QUESTION_REQUESTED");
-    assert_eq!(question["option_ids"], json!(["retry_now", "other_approach", "retry_later"]));
-    assert!(question["question"].as_str().unwrap().contains("The changes are delivered"));
-    let owed = answer(&store, &task, question["question_id"].as_str().unwrap(), "accept_unverified");
+    assert_eq!(
+        question["option_ids"],
+        json!(["retry_now", "other_approach", "retry_later"])
+    );
+    assert!(question["question"]
+        .as_str()
+        .unwrap()
+        .contains("The changes are delivered"));
+    let owed = answer(
+        &store,
+        &task,
+        question["question_id"].as_str().unwrap(),
+        "accept_unverified",
+    );
     assert_eq!(owed.evidence["owner_choice"], "other_approach");
     assert_eq!(latest(&store, &task, "LOOP_BROKEN")["action"], "ask_owner");
 }
@@ -164,7 +175,14 @@ fn resume_and_plan(db: &Transaction<'_>, task: &str, n: i64) -> Value {
     let owed = automatic::owed(db, task).unwrap().unwrap();
     assert!(owed.waiting.is_empty(), "continuation {n} waits");
     automatic::resume_tx(db, task, owed.event).unwrap().unwrap();
-    plan::accept_tx(db, task, "coordinator", &format!("plan-{n}"), &support::with_goal(&test_plan())).unwrap();
+    plan::accept_tx(
+        db,
+        task,
+        "coordinator",
+        &format!("plan-{n}"),
+        &support::with_goal(&test_plan()),
+    )
+    .unwrap();
     owed.evidence
 }
 
@@ -232,7 +250,10 @@ fn the_same_stop_walks_every_rung_once_then_the_runtime_asks_the_owner_once() {
     assert!(text.starts_with("Задача «Implement the change»"), "{text}");
     assert!(text.contains("проверка результата не прошла"), "{text}");
     assert!(text.contains("scripts/cortex-xtask.sh"), "{text}");
-    assert!(text.contains("1 раз"), "{text}");
+    // This is the ordinal of the owner question for this loop, not the
+    // number of failed checks or recovery strategies.
+    assert!(text.contains("Вопрос №1."), "{text}");
+    assert_eq!(text.matches('?').count(), 1);
     let asked = latest(&s, &task, "USER_QUESTION_REQUESTED");
     assert_eq!(
         asked["option_ids"],
@@ -243,12 +264,15 @@ fn the_same_stop_walks_every_rung_once_then_the_runtime_asks_the_owner_once() {
             "retry_later"
         ])
     );
-    assert_eq!(asked["options"], json!([
-        "Повторить сейчас: начать новый круг всех стратегий",
-                "Другой подход: опишите в ответе, что сделать иначе",
-                "Принять без проверки: отметить как непроверенное и завершить задачу",
-                "Повторить позже: автоматически через 30 минут",
-    ]));
+    assert_eq!(
+        asked["options"],
+        json!([
+            "Повторить сейчас: начать новый круг всех стратегий",
+            "Другой подход: опишите в ответе, что сделать иначе",
+            "Принять без проверки: отметить как непроверенное и завершить задачу",
+            "Повторить позже: автоматически через 30 минут",
+        ])
+    );
     assert!(asked["runtime_stop"].is_null());
     let broken = latest(&s, &task, "LOOP_BROKEN");
     assert_eq!(broken["action"], "ask_owner");
@@ -269,7 +293,13 @@ fn the_same_stop_walks_every_rung_once_then_the_runtime_asks_the_owner_once() {
     assert!(owed.waiting.is_empty());
     s.write(|db| {
         automatic::resume_tx(db, &task, owed.event)?.unwrap();
-        plan::accept_tx(db, &task, "coordinator", "after-answer", &support::with_goal(&test_plan()))?;
+        plan::accept_tx(
+            db,
+            &task,
+            "coordinator",
+            "after-answer",
+            &support::with_goal(&test_plan()),
+        )?;
         Ok(())
     })
     .unwrap();
@@ -299,7 +329,8 @@ fn the_same_stop_walks_every_rung_once_then_the_runtime_asks_the_owner_once() {
         })
         .unwrap();
     assert_ne!(second, question);
-    assert!(text.starts_with("Попытка 2."), "{text}");
+    assert!(text.contains("Вопрос №2."), "{text}");
+    assert_eq!(text.matches('?').count(), 1);
     assert_eq!(support::count(&s, "pending_questions"), 2);
 }
 
@@ -608,7 +639,13 @@ fn real_progress_resets_the_coordinator_interruption_series_but_plan_acceptance_
             if n >= 3 {
                 assert_eq!(evidence["pause_kind"], "infrastructure");
             }
-            plan::accept_tx(db, &task, "coordinator", &format!("plan-{n}"), &support::with_goal(&test_plan()))?;
+            plan::accept_tx(
+                db,
+                &task,
+                "coordinator",
+                &format!("plan-{n}"),
+                &support::with_goal(&test_plan()),
+            )?;
         }
         lifecycle::event_tx(
             db,
@@ -675,21 +712,32 @@ fn the_owner_sees_the_coordinator_reason_and_can_delay_or_give_new_direction() {
         assert_eq!(card["status"], "pending");
         assert_eq!(card["allowedOperations"], json!(["decisions.answer"]));
         let prompt = card["prompt"].as_str().unwrap();
-        let labels: Vec<_> = card["options"].as_array().unwrap().iter().map(|o| o["label"].as_str().unwrap()).collect();
+        let labels: Vec<_> = card["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["label"].as_str().unwrap())
+            .collect();
         if language == "ru" {
             assert!(prompt.contains("ход координатора был прерван"));
-            assert_eq!(labels, [
-                "Повторить сейчас: продолжить с текущим подходом",
-                "Другой подход: опишите в ответе, что сделать иначе",
-                "Повторить позже: автоматически через 30 минут",
-            ]);
+            assert_eq!(
+                labels,
+                [
+                    "Повторить сейчас: продолжить с текущим подходом",
+                    "Другой подход: опишите в ответе, что сделать иначе",
+                    "Повторить позже: автоматически через 30 минут",
+                ]
+            );
         } else {
             assert!(prompt.contains("the coordinator's turn was interrupted"));
-            assert_eq!(labels, [
-                "Retry now: continue on the current approach",
-                "Another approach: describe in your answer what to do differently",
-                "Retry later: try again automatically in 30 minutes",
-            ]);
+            assert_eq!(
+                labels,
+                [
+                    "Retry now: continue on the current approach",
+                    "Another approach: describe in your answer what to do differently",
+                    "Retry later: try again automatically in 30 minutes",
+                ]
+            );
         }
 
         let owed = answer(&s, &task, &question, answer_text);
@@ -830,7 +878,8 @@ fn incomplete_review(db: &Transaction<'_>, task: &str, revision: i64, blocked: V
 }
 
 #[test]
-fn a_review_dead_end_on_every_rung_asks_the_owner_and_only_their_close_as_is_reaches_verification() {
+fn a_review_dead_end_on_every_rung_asks_the_owner_and_only_their_close_as_is_reaches_verification()
+{
     let (_p, s, task) = start();
     let blocked = json!([
         {"blocker":"other_role_work","item":"channels/data/generated-index.json (66 KB generated)","reason":"generated by the build role"},
@@ -858,7 +907,10 @@ fn a_review_dead_end_on_every_rung_asks_the_owner_and_only_their_close_as_is_rea
         .unwrap();
     assert_eq!(latest(&s, &task, "LOOP_BROKEN")["action"], "ask_owner");
     assert_eq!(count(&s, &task, "REVIEW_LIMIT_DISCLOSED"), 0);
-    assert_eq!(count(&s, &task, "VERIFICATION_PASSED") + count(&s, &task, "VERIFICATION_FAILED"), 0);
+    assert_eq!(
+        count(&s, &task, "VERIFICATION_PASSED") + count(&s, &task, "VERIFICATION_FAILED"),
+        0
+    );
     // The owner closes the unreachable parts as is.
     let owed = answer(
         &s,
@@ -869,7 +921,13 @@ fn a_review_dead_end_on_every_rung_asks_the_owner_and_only_their_close_as_is_rea
     assert_eq!(owed.evidence["owner_choice"], "accept_unverified");
     s.write(|db| {
         automatic::resume_tx(db, &task, owed.event)?.unwrap();
-        plan::accept_tx(db, &task, "coordinator", "after-close", &support::with_goal(&test_plan()))?;
+        plan::accept_tx(
+            db,
+            &task,
+            "coordinator",
+            "after-close",
+            &support::with_goal(&test_plan()),
+        )?;
         incomplete_review(db, &task, 30, blocked.clone());
         lifecycle::review::advance_tx(db, &task)?;
         assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Verifying);
@@ -934,7 +992,8 @@ fn an_incomplete_review_with_a_cross_cutting_finding_is_fixed_never_verified() {
 #[test]
 fn unreachable_review_parts_get_one_narrow_follow_up_then_the_owner_decides() {
     let (_p, s, task) = start();
-    let unreachable = json!([{"item":"assets/cover.png","blocker":"tool_unavailable","reason":"image"}]);
+    let unreachable =
+        json!([{"item":"assets/cover.png","blocker":"tool_unavailable","reason":"image"}]);
     s.write(|db| {
         db.execute(
             "UPDATE runtime_tasks SET state='REVIEWING',revision=5,plan_json=?,review_cycle=1 WHERE task_id=?",
@@ -969,10 +1028,16 @@ fn unreachable_review_parts_get_one_narrow_follow_up_then_the_owner_decides() {
     })
     .unwrap();
     let rerun = latest(&s, &task, "REVIEW_RERUN");
-    assert_eq!((rerun["review"].as_str(), rerun["rerun"].as_str()), (Some("_review_1"), Some("_review_2")));
+    assert_eq!(
+        (rerun["review"].as_str(), rerun["rerun"].as_str()),
+        (Some("_review_1"), Some("_review_2"))
+    );
     let routed = latest(&s, &task, "REVIEW_DEAD_END_ROUTED");
     assert_eq!(routed["blocked"][0]["blocker"], "owner_decision");
-    assert_eq!(latest(&s, &task, "AUTOMATIC_CONTINUATION")["strategy"], "ask_owner");
+    assert_eq!(
+        latest(&s, &task, "AUTOMATIC_CONTINUATION")["strategy"],
+        "ask_owner"
+    );
     assert_eq!(count(&s, &task, "REVIEW_LIMIT_DISCLOSED"), 0);
 }
 

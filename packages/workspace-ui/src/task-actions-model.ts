@@ -5,7 +5,7 @@ import { archiveBlocked, archiveLabel, gitItems } from "./git-actions-model";
 import { revealCard, revealKey } from "./reveal-intent";
 import { repoOf, taskCheckout } from "./review-model";
 import type { Route } from "./router";
-import { closeBlocked, EXTERNAL_DONE_LABEL, externalDoneBlocked, offersExternalDone, pausedExternalClose, pausedExternalCloseBlocked, REWORK_LABEL, resumeState, reworkBinding, sessionModel, unconfirmedState } from "./session-model";
+import { closeBlocked, EXTERNAL_DONE_LABEL, externalDoneBlocked, offersExternalDone, pausedExternalClose, pausedExternalCloseBlocked, REWORK_LABEL, resumeState, reworkBinding, sessionModel, stopTaskBlocked, unconfirmedState } from "./session-model";
 import { automaticAcceptanceHold, decisionRoute, ownerHold, REVISION_WAIT, reviewDeadEnd, type TaskView } from "./selectors";
 
 export type TaskAction = {
@@ -56,7 +56,7 @@ export function taskActionsFor(v: TaskView, ws: ActionScope): TaskAction[] {
   const answering = model?.mode === "live" && task.conflict === "none" && (model.open.length > 0 || (v.column === "needs" && task.observedPhase !== "recovery"));
   if (answering) add("answer", "Answer", "message", () => reveal([".conversation-actions .dc:not(.dc-done)"], true));
   if (model?.mode === "review" && task.status === "review")
-    add("review", "Review changes", "check", () => ws.go({ name: "task", machine: machine.id, task: id, tab: "changes", sub: "diff" }));
+    add("review", project.hasGit === false ? "Review result" : "Review changes", "check", () => ws.go({ name: "task", machine: machine.id, task: id, tab: "changes", sub: "diff" }));
   if (automaticAcceptanceHold(v))
     add("review_result", "Review result", "check", () => ws.go(decisionRoute(v)));
   if (model) {
@@ -71,7 +71,7 @@ export function taskActionsFor(v: TaskView, ws: ActionScope): TaskAction[] {
     gate("start_task", unknown ?? (v.fact.text === REVISION_WAIT ? "A sprint revision holds this task back. Apply or reject it on the sprint page first"
       : v.fact.icon === "hourglass" ? "Start is controlled by its dependencies or the sprint queue" : undefined)));
   add("stop", "Stop", "stop", () => ws.stopTask(id),
-    gate("stop_task", ["working", "needs_you"].includes(task.status) ? unknown : "This task is not running"), { keys: "Ctrl+." });
+    gate("stop_task", stopTaskBlocked(v)), { keys: "Ctrl+." });
   if (resume?.action === "retry_task") add("continue", "Continue", "play", () => send("retry_task"), gate("retry_task", unknown));
   add("resume", "Resume", "play", () => send("continue_task"),
     gate("continue_task", resume?.action === "continue_task" ? unknown : resume?.action === "retry_task" ? "This task is not paused. Use Continue task to go on from the recorded state" : resume?.why || "This task is not paused"));
@@ -82,7 +82,7 @@ export function taskActionsFor(v: TaskView, ws: ActionScope): TaskAction[] {
   add("close", "Close task…", "x", () => ws.closeTask(id, task.integrationFacts?.alreadyInTarget && model?.mode === "review" && task.status === "ready_to_merge" ? "already_in_target" : undefined), closeWhy);
   if (offersExternalDone(v)) add("external-done", EXTERNAL_DONE_LABEL, "check", () => ws.closeTask(id, "external"),
     gate("close_task", model ? (pausedExternalClose(v) ? pausedExternalCloseBlocked(model) : externalDoneBlocked(model)) ?? undefined : unknown));
-  if (task.checkout.kind === "worktree" && task.checkout.id && !task.archive) {
+  if (project.hasGit !== false && task.checkout.kind === "worktree" && task.checkout.id && !task.archive) {
     const cleanup = task.checkout.cleanupRetryReady === true ? undefined : task.checkout.cleanupRetryReady === false
       ? "Worktree cleanup is unavailable." : !checkout ? ws.t("worktreeUnavailable")
       : checkout.files.length ? "Commit or remove uncommitted files first." : undefined;
@@ -99,19 +99,19 @@ export function taskActionsFor(v: TaskView, ws: ActionScope): TaskAction[] {
   }
   add("archive", archiveLabel(task), "archive", () => ws.archiveTask(id), gate("archive_task", archiveBlocked(task, machine)));
   add("pin", ws.panels.pins().includes(id) ? "Unpin" : "Pin", "pin", () => ws.panels.togglePin(id));
-  const git = gitItems({ checkout, repo: repoOf(state, project.id), task: v, mode: model?.mode, running: null,
+  const git = project.hasGit === false ? [] : gitItems({ checkout, repo: repoOf(state, project.id), task: v, mode: model?.mode, running: null,
     gate: ws.gate, offered: type => ws.can(capabilityOf(type)) });
   for (const item of git) {
     if (item.id === "update") add("update", item.label, item.icon, () => ws.open({ kind: "update", taskId: id }), item.why);
     if (item.id === "view_pr") add("view_pr", item.label, item.icon, () => ws.run({ type: "open_pull_request", projectId: project.id, taskId: id }), item.why);
   }
-  const missingWorktree = task.checkout.kind === "worktree" && !checkout;
+  const missingWorktree = project.hasGit !== false && task.checkout.kind === "worktree" && !checkout;
   const noEditor = ws.noOpener("workspace.open_editor", "noExternal");
   add("open_editor", ws.externalLabel(), "external",
     () => ws.run({ type: "open_editor", projectId: project.id, ...(checkout ? { checkoutId: checkout.id } : {}) }),
     noEditor ?? (missingWorktree ? "Worktree unavailable" : undefined),
     { group: "workspace", sub: !noEditor && missingWorktree ? "This task’s worktree is no longer available. Refresh the project." : undefined });
-  add("copy_branch", "Copy branch", "branch", () => ws.copyText(task.checkout.branch), undefined, { group: "workspace" });
+  if (project.hasGit !== false) add("copy_branch", "Copy branch", "branch", () => ws.copyText(task.checkout.branch), undefined, { group: "workspace" });
   add("diagnostics", "Diagnostics", "help", () => ws.go({ name: "settings", section: "diagnostics", machine: machine.id }), undefined, { group: "workspace" });
   return result;
 }

@@ -55,18 +55,20 @@ describe("a run that ended by itself", () => {
 });
 
 describe("a closed task", () => {
-  it("offers Archive in the title band as one command, with no question or dialog", async () => {
+  it("offers Archive in the task menu as one command, with no question or dialog", async () => {
     const p = await mount(world({ status: "done", closedAs: "as_is", notVerifiedByCortex: true, doneAt: 1000 }));
-    const archive = button("Archive", band())!;
+    document.querySelector<HTMLButtonElement>('.titlebar [aria-label="Task actions"]')!.click(); await settle();
+    const archive = document.querySelector<HTMLElement>('#m-task [data-task-action="archive"]')!;
     expect(archive.getAttribute("aria-disabled")).toBeNull();
     archive.click(); await settle();
     expect(p.commands).toHaveLength(1);
     expect(p.commands[0].payload).toMatchObject({ type: "archive_task", taskId: "t" });
     expect(document.querySelector("dialog[open]")).toBeNull();
   });
-  it("in a folder without Git, a closed task still offers Archive in the title band", async () => {
+  it("in a folder without Git, a closed task still offers Archive in its menu", async () => {
     const p = await mount(world({ status: "done", closedAs: "as_is", doneAt: 1000 }, { hasGit: false }));
-    button("Archive", band())!.click(); await settle();
+    document.querySelector<HTMLButtonElement>('.titlebar [aria-label="Task actions"]')!.click(); await settle();
+    document.querySelector<HTMLElement>('#m-task [data-task-action="archive"]')!.click(); await settle();
     expect(p.commands.map(c => c.payload)).toEqual([expect.objectContaining({ type: "archive_task", taskId: "t" })]);
   });
 });

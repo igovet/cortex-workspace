@@ -18,7 +18,7 @@ const connected: TransportEvent = { type: "connection", state: "connected" };
  */
 const LIVENESS = "service.status";
 /** Reads carry no acknowledgement to lose: closing never waits for them. Anything not listed is a write. */
-const READS = new Set(["native.query", "native.board", "sidebar.read", "service.status", "service.capabilities", "projects.list", "projects.status", "releaseQualification.log", "projectRelease.propose", "projectRelease.show", "projectRelease.status",
+const READS = new Set(["native.query", "native.board","native.board.snapshot", "sidebar.read", "service.status", "service.capabilities", "projects.list", "projects.status", "releaseQualification.log", "projectRelease.propose", "projectRelease.show", "projectRelease.status",
   "capabilities.get", "project.snapshot", "tasks.list", "tasks.get", "executions.get", "decisions.list", "decisions.get",
   "results.get", "reports.read", "history.page", "events.page", "requests.get", "directories.search", "terminal.read", "voice.read", "voice.settings", "remote.status", "askpass.list", "owner_actions.list"]);
 const MACHINE_READS = new Set(["config.read", "project.config.read", "product.read", "product.facts", "product.board", "workers",
@@ -32,7 +32,12 @@ function isRead(operation: string, message: unknown): boolean {
 function eventOf(raw: unknown): TransportEvent | null {
   if (!raw || typeof raw !== "object") return null;
   const e = raw as Record<string, unknown>;
-  if (e.type === "invalidated" && typeof e.projectId === "string") return { type: "invalidated", projectId: e.projectId, ...(e.source === "runtime" ? {source:"runtime" as const} : {}) };
+  // The development Web adapter delivers raw service events. The Rust
+  // desktop bridge already normalizes these two frames.
+  if ((e.type === "invalidated" || e.type === "invalidation" || e.type === "public_events") && typeof e.projectId === "string") {
+    return { type: "invalidated", projectId: e.projectId,
+      ...(e.type === "public_events" || (e.type === "invalidated" && e.source === "runtime") ? {source:"runtime" as const} : {}) };
+  }
   if (e.type === "native_delta") { const delta = nativeDelta(e); return delta ? { type: "native_delta", ...delta } : typeof e.projectId === "string" ? {type:"native_resync",projectId:e.projectId} : null; }
   if (e.type === "native_resync" && typeof e.projectId === "string") return { type: "native_resync", projectId: e.projectId };
   if (e.type === "code_lsp_resync") return { type: "code_lsp_resync" };

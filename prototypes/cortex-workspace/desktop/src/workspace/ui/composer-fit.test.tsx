@@ -26,42 +26,48 @@ async function mount(path: string) {
   dispose = render(() => <Workspace autoplay={false} />, root);
   await new Promise(r => setTimeout(r, 0));
 }
-const all = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)];
-const bars = () => all(".composer > .c-bar");
+const all = <T extends HTMLElement = HTMLElement>(selector: string) => [...document.querySelectorAll<T>(selector)];
+const bars = () => all(".composer > .c-bar").filter(bar => !bar.closest("[hidden]"));
 
 describe("composer bar", () => {
   const screens: [string, string][] = [
     ["a running task", SESSION], ["a result in review", task(WORKSPACE_CASES.review)], ["a paused task", task(WORKSPACE_CASES.paused)],
     ["a closed task", task(WORKSPACE_CASES.closedAsIs)], ["a new task", `/m/${LOCAL}/new`], ["a worker", `${SESSION}/workers/${W.backend}/live`],
   ];
-  it.each(screens)("keeps every right-hand control in the group that never gives up width, on %s", async (_, path) => {
+  it.each(screens)("keeps composer tools and send actions outside the shrinking route group on %s", async (_, path) => {
     await mount(path);
+    all<HTMLButtonElement>(".mc-fold button").forEach(button => button.click());
     expect(bars().length).toBeGreaterThan(0);
     for (const bar of bars()) {
       const end = bar.querySelector(":scope > .c-end")!;
       expect(end, "right-hand group").toBeTruthy();
-      expect(end.querySelector('[aria-label="Voice input"]'), "mic").toBeTruthy();
+      expect(bar.querySelector(':scope > .mc-tools [aria-label="Voice input"]'), "mic").toBeTruthy();
+      for (const action of bar.querySelectorAll(".mc-send")) expect(end.contains(action)).toBe(true);
       expect(bar.querySelector(":scope > .grow"), "no spacer left to squeeze").toBeNull();
-      for (const sel of bar.querySelectorAll(".sel")) expect(sel.closest(".c-route"), "selector sits in the shrinking half").toBeTruthy();
+      for (const sel of bar.querySelectorAll(".sel")) {
+        if (sel.getAttribute("aria-label")?.startsWith("Delivery:")) expect(end.contains(sel)).toBe(true);
+        else expect(sel.closest(".c-route"), "route selector sits in the shrinking group").toBeTruthy();
+      }
     }
   });
 
   it("orders the selectors by what stays longest, and an icon-only selector still names its value", async () => {
     await mount(SESSION);
-    const sels = all(".dock .composer .c-route > .sel");
-    expect(sels.map(s => s.getAttribute("aria-label")!.split(":")[0])).toEqual(["Coordinator model", "Reasoning effort", "Access mode", "Message language"]);
+    all<HTMLButtonElement>(".mc-fold button").forEach(button => button.click());
+    const sels = all(".task-conversation .dock .composer .c-route > .sel");
+    expect(sels.map(s => s.getAttribute("aria-label")!.split(":")[0])).toEqual(["Coordinator model", "Reasoning effort"]);
     for (const sel of sels) {
       const label = sel.querySelector(".sel-t")!.textContent!;
       expect(sel.getAttribute("aria-label")).toContain(label);
-      expect(sel.title).toContain(label);
+      expect(label).toBeTruthy();
     }
+    const settings = document.querySelector(".task-conversation .c-route > .c-set");
+    expect(settings?.getAttribute("aria-label")).toMatch(/Settings\. Access mode: .+, Message language: .+/);
+    const menu = document.getElementById(settings!.getAttribute("popovertarget")!);
+    expect(menu?.textContent).toMatch(/Access mode.+Message language/);
   });
 
-  it("collapses language first, then mode, effort and model, and lets nothing clip the bar", () => {
-    const widths = ["nth-of-type(4)", "nth-of-type(3)", "nth-of-type(2):not(:last-of-type)", "first-of-type:not(:only-of-type):not(:nth-last-of-type(2))"]
-      .map(sel => { const at = css.indexOf(`.sel:${sel} { --sel-min`), rule = css.lastIndexOf("@container c-route (max-width: ", at); return parseFloat(css.slice(rule + 31)); });
-    expect(widths.every(Number.isFinite)).toBe(true);
-    expect(widths).toEqual([...widths].sort((a, b) => b - a));
+  it("keeps bounded, wrapping groups so the route controls give up space before actions clip", () => {
     const rule = (name: string) => new RegExp(`^${name} \\{(.*)\\}$`, "m").exec(css)![1];
     expect(rule("\\.c-bar")).toContain("flex-wrap: wrap");
     expect(rule("\\.c-bar")).not.toMatch(/(^|[^-])height:|overflow/);
@@ -69,40 +75,30 @@ describe("composer bar", () => {
     expect(rule("\\.c-end")).not.toContain("overflow");
     expect(rule("\\.c-route")).toContain("min-width: 0");
   });
-
-  it("keeps the app's design tokens identical to the mockup's", () => {
-    const tokens = (text: string) => [...text.matchAll(/^(?::root|:root, \[data-theme="dark"\]|\[data-theme="light"\]) \{[^}]*\}/gm)].map(m => m[0]);
-    expect(tokens(css).length).toBe(3);
-    expect(tokens(css)).toEqual(tokens(read("../../../../mockups/styles.css")));
-  });
 });
 
 describe("figures with no data", () => {
   const placeholder = /(^|\s)[—–-](\s|$)|unavailable/i;
   it.each([["closed", WORKSPACE_CASES.closedAsIs], ["paused", WORKSPACE_CASES.paused], ["stopping", WORKSPACE_CASES.stopping], ["offline", WORKSPACE_CASES.offline]])(
-    "a %s task with no context or usage shows neither a meter nor a placeholder", async (_, id) => {
-      await mount(task(id));
-      expect(document.querySelector(".composer .ctx"), "composer figures").toBeNull();
-      expect(document.querySelector(".composer .ring"), "context ring").toBeNull();
-      expect(document.querySelector(".planbar .meter"), "plan bar meter").toBeNull();
-      expect(document.querySelector(".planbar")!.textContent).not.toMatch(/Context|Usage/);
-      for (const el of all(".composer .c-end, .planbar")) expect(el.textContent).not.toMatch(placeholder);
+    "a %s task without reported figures omits them from Work details", async (_, id) => {
+      await mount(`${task(id)}/workers`);
+      const details = document.querySelector(".work-dock:not([hidden]) .work-dock-overview");
+      expect(details).toBeTruthy();
+      expect(details?.querySelector(".meter")).toBeNull();
+      expect(details?.textContent).not.toMatch(/Context|Task tokens|Plan \d+%/);
+      for (const el of all(".work-dock-overview dd")) expect(el.textContent).not.toMatch(placeholder);
     });
 
-  it("shows the meter and figures as soon as there is data", async () => {
-    await mount(SESSION);
-    expect(document.querySelector(".composer .ring")).toBeTruthy();
-    expect(document.querySelector(".composer .ctx-t")!.textContent).toBe("41%");
-    expect(document.querySelector(".composer .ctx-n")!.textContent).toBe("182k");
-    expect(document.querySelector(".planbar .meter")).toBeTruthy();
+  it("shows recorded context and token use in Work details", async () => {
+    await mount(`${SESSION}/workers`);
+    const details = document.querySelector(".work-dock:not([hidden]) .work-dock-overview");
+    expect(details?.textContent).toContain("41%");
+    expect(details?.textContent).toContain("182k");
   });
 
-  it("leaves unreported figures out of the inspector and the worker details", async () => {
-    await mount(task(WORKSPACE_CASES.closedAsIs));
-    const inspector = document.querySelector(".inspector")!.textContent!;
-    expect(inspector).not.toMatch(/Unavailable|Task tokens/);
-    dispose?.(); document.body.innerHTML = "";
+  it("leaves unreported figures out of a worker's expanded details", async () => {
     await mount(`${SESSION}/workers/${W.migration}`);
-    expect(document.querySelector(".detail .d-grid")!.textContent).not.toMatch(/Unavailable|Context|Usage/);
+    document.querySelector<HTMLButtonElement>(".work-dock .ws-head-toggle")!.click();
+    expect(document.querySelector(".work-dock .ws-head-body")!.textContent).not.toMatch(/Unavailable|Context|Usage/);
   });
 });

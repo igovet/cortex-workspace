@@ -1,8 +1,8 @@
 //! Assignment-local wait for an already-authorized broker command.
 use super::{change_tx, current_tx, domain, field, projection_tx, request_tx, valid_tx};
-use crate::{CoreError, CoreResult, error::refuse};
-use rusqlite::{Connection, OptionalExtension, Transaction};
-use serde_json::{Value, json};
+use crate::{error::refuse, CoreError, CoreResult};
+use rusqlite::{Connection, Transaction};
+use serde_json::{json, Value};
 
 fn receipt(
     db: &Connection,
@@ -10,7 +10,7 @@ fn receipt(
     channel: &str,
     reference: &str,
 ) -> CoreResult<Option<(String, Value)>> {
-    let raw: Option<(String, String)> = db.query_row(
+    let mut statement = db.prepare(
         "SELECT operation, CASE WHEN json_extract(result_json,'$.tool_call_ref')=?3
           THEN result_json ELSE json_extract(result_json,'$.reply.structuredContent') END
          FROM runtime_requests WHERE task_id=?1 AND actor=?2
@@ -20,10 +20,40 @@ fn receipt(
                AND json_extract(result_json,'$.reply.isError')=0
                AND json_extract(result_json,'$.reply.structuredContent.settled')=1
                AND json_extract(result_json,'$.reply.structuredContent.tool_call_ref')=?3))",
-        (task,channel,reference), |r| Ok((r.get(0)?,r.get(1)?)),
-    ).optional()?;
+    )?;
+    let mut rows = statement.query((task, channel, reference))?;
+    let raw: Option<(String, String)> = rows
+        .next()?
+        .map(|row| -> rusqlite::Result<_> { Ok((row.get(0)?, row.get(1)?)) })
+        .transpose()?;
+    if rows.next()?.is_some() {
+        return Ok(None);
+    }
     raw.map(|(op, raw)| Ok((op, serde_json::from_str(&raw)?)))
         .transpose()
+}
+
+pub(super) fn recorded_exit(db: &Connection, wait: &Value) -> CoreResult<Option<Value>> {
+    if wait["kind"] != "command" {
+        return Ok(None);
+    }
+    let (Some(task), Some(channel), Some(reference), Some(operation)) = (
+        wait["task_id"].as_str(),
+        wait["channel_id"].as_str(),
+        wait["tool_call_ref"].as_str(),
+        wait["operation"].as_str(),
+    ) else {
+        return Ok(None);
+    };
+    let Some((_, record)) = receipt(db, task, channel, reference)?.filter(|(op, record)| {
+        op == operation
+            && record["settled"] == true
+            && record["complete"] == true
+            && record["exit_code"].as_i64().is_some()
+    }) else {
+        return Ok(None);
+    };
+    outcome(db, task, reference, operation, &record)
 }
 
 fn outcome(
@@ -317,7 +347,9 @@ mod tests {
             ("different-tool", "channel", "command_run", false, true),
         ] {
             save(
-                reference, channel, operation,
+                reference,
+                channel,
+                operation,
                 json!({"complete":true,"reply":{"isError":is_error,"structuredContent":{
                     "tool_call_ref":reference,"settled":settled,"complete":false,
                     "failure":"owner_stopped",
@@ -349,11 +381,9 @@ mod tests {
         );
         check_command_lease_tx(&db, "t", "a", "owned").unwrap();
         assert!(check_command_lease_tx(&db, "t", "a", "foreign").is_err());
-        assert!(
-            super::super::claim_tx(&db, "t", "a", "session")
-                .unwrap()
-                .is_none()
-        );
+        assert!(super::super::claim_tx(&db, "t", "a", "session")
+            .unwrap()
+            .is_none());
         save(
             "owned",
             "channel",
@@ -366,11 +396,9 @@ mod tests {
         let delivery = super::super::claim_tx(&db, "t", "a", "session")
             .unwrap()
             .unwrap();
-        assert!(
-            super::super::claim_tx(&db, "t", "a", "session")
-                .unwrap()
-                .is_none()
-        );
+        assert!(super::super::claim_tx(&db, "t", "a", "session")
+            .unwrap()
+            .is_none());
         super::super::finish_tx(
             &db,
             "t",
@@ -393,14 +421,16 @@ mod tests {
         assert_eq!(wait["command_outcome"]["state"], "unknown");
         assert_eq!(wait["command_outcome"]["complete"], false);
         assert_eq!(wait["command_outcome"]["settled"], false);
-        super::super::cancel_tx(&db, "t", Some("a"), "owner_stopped", "cancelled").unwrap();
-        assert!(
-            super::super::claim_tx(&db, "t", "a", "session")
-                .unwrap()
-                .is_none()
-        );
+        assert!(super::super::claim_tx(&db, "t", "a", "session")
+            .unwrap()
+            .is_some());
+        assert!(super::super::active_delivery_unknown_tx(&db, "t").unwrap());
+        super::super::recover_deliveries_tx(&db, "t").unwrap();
+        assert!(super::super::claim_tx(&db, "t", "a", "session")
+            .unwrap()
+            .is_none());
         let history = command_wait_history(&db, "t", Some("a")).unwrap();
-        assert_eq!(history[0]["wait_state"], "cancelled");
+        assert_eq!(history[0]["wait_state"], "orphaned");
         assert_eq!(history[0]["outcome"]["state"], "unknown");
         assert_eq!(history[1]["outcome"]["exit_code"], 7);
         db.execute(
@@ -412,10 +442,8 @@ mod tests {
             command_wait_history(&db, "t", Some("replacement")).unwrap(),
             history
         );
-        assert!(
-            command_wait_history(&db, "t", Some("unrelated"))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(command_wait_history(&db, "t", Some("unrelated"))
+            .unwrap()
+            .is_empty());
     }
 }

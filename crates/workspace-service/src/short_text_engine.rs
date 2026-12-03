@@ -109,9 +109,10 @@ fn read_only_mode(options: &Value) -> Option<&'static str> {
         })
     }
     ["read-only", "plan"].into_iter().find(|m| {
-        options
-            .as_array()
-            .is_some_and(|a| a.iter().any(|o| o["id"] == "mode" && listed(&o["options"], m)))
+        options.as_array().is_some_and(|a| {
+            a.iter()
+                .any(|o| o["id"] == "mode" && listed(&o["options"], m))
+        })
     })
 }
 
@@ -187,7 +188,10 @@ fn side_files_call(call: &Value) -> bool {
                 || n.starts_with(&format!("{server}."))
         })
     };
-    let raw = call.get("rawInput").or_else(|| call.get("raw_input")).unwrap_or(&Value::Null);
+    let raw = call
+        .get("rawInput")
+        .or_else(|| call.get("raw_input"))
+        .unwrap_or(&Value::Null);
     raw["server"] == server
         || named(&call["name"])
         || named(&call["title"])
@@ -226,7 +230,16 @@ pub async fn side_answer(
         return Err("no_checkout");
     }
     let system = editorial_system(system);
-    turn(launch, model, parameters, &system, prompt, budget, Some(checkout)).await
+    turn(
+        launch,
+        model,
+        parameters,
+        &system,
+        prompt,
+        budget,
+        Some(checkout),
+    )
+    .await
 }
 
 async fn turn(
@@ -248,16 +261,24 @@ async fn turn(
     let claude = launch.engine == EngineKind::Claude;
     // A Claude side chat reads in the checkout; everything else works in the scratch.
     let side = checkout.is_some();
-    let reading = checkout.filter(|_| claude).map(std::path::Path::to_path_buf);
+    let reading = checkout
+        .filter(|_| claude)
+        .map(std::path::Path::to_path_buf);
     if let Some(checkout) = checkout.filter(|_| !claude) {
         let server = crate::side_chat_files::entry(checkout).ok_or("no_file_server")?;
-        let launcher = launch.codex_launcher.take().ok_or("codex_hardening_unavailable")?;
+        let launcher = launch
+            .codex_launcher
+            .take()
+            .ok_or("codex_hardening_unavailable")?;
         launch.codex_launcher = Some(launcher.with_mcp_servers(vec![server]));
     }
     // Codex's code mode does not list MCP tools in any tool description: say where they are.
     let codex_system;
     let system = if side && !claude {
-        codex_system = format!("{system}\n\n{}", crate::side_chat_files::codex_cheat_sheet());
+        codex_system = format!(
+            "{system}\n\n{}",
+            crate::side_chat_files::codex_cheat_sheet()
+        );
         codex_system.as_str()
     } else {
         system
@@ -292,8 +313,7 @@ async fn turn(
             let mut meta = crate::native_engine_policy::claude_session_meta();
             meta["systemPrompt"] = Value::from(system);
             if side {
-                if let Some(tools) =
-                    meta["claudeCode"]["options"]["disallowedTools"].as_array_mut()
+                if let Some(tools) = meta["claudeCode"]["options"]["disallowedTools"].as_array_mut()
                 {
                     tools.extend(SIDE_CHAT_DISALLOWED_TOOLS.iter().map(|t| Value::from(*t)));
                 }
@@ -357,6 +377,8 @@ async fn turn(
         tokio::pin!(pending);
         let reply = loop {
             tokio::select! {
+                // A reply already delivered by the reader precedes its close marker.
+                biased;
                 reply = &mut pending => break reply,
                 event = engine.next_event() => match event {
                     Some(Event::Update(params)) => collect(&params),

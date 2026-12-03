@@ -26,7 +26,7 @@ it("archives and restores a queued draft through the real port without starting 
   let sequence = 0;
   const transport: RealTransport = {request:async (operation,message) => {
     if(operation==="capabilities.get") { const status=await rpc("projects.status",{projectId:project}); return capabilities("editing-fixture","0",status.capabilities.operations); }
-    return rpc(["service.capabilities","projects.list","projects.status","native.query","native.board","machine.call","executions.control"].includes(operation)?operation:"workspace",message);
+    return rpc(["service.capabilities","projects.list","projects.status","native.query","native.board","native.board.snapshot","machine.call","executions.control"].includes(operation)?operation:"workspace",message);
   },subscribe:() => () => {}};
   const port = createRealPort({transport,actorId:"owner",registry:true});
   const command = (payload: WorkspaceCommand) => port.command({requestId:"edit-flow-"+(++sequence),operation:payload.type,expectedVersion:null,payload});

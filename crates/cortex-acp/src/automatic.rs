@@ -183,7 +183,10 @@ impl FirstRun {
                 continue;
             };
             if let Err((stage, error)) = self.setup_engine(engine, package) {
-                self.write_status(engine, &failed_status_body("setup_failed", stage, error.code()))?;
+                self.write_status(
+                    engine,
+                    &failed_status_body("setup_failed", stage, error.code()),
+                )?;
             }
         }
         Ok(())
@@ -225,7 +228,11 @@ impl FirstRun {
         let state = Registry::parse(bytes.as_deref())?;
         Ok((bytes, state))
     }
-    fn setup_engine(&self, engine: &'static str, package: &str) -> Result<(), (&'static str, CoreError)> {
+    fn setup_engine(
+        &self,
+        engine: &'static str,
+        package: &str,
+    ) -> Result<(), (&'static str, CoreError)> {
         let adapter = |error| ("installing_adapter", error);
         let connections = |error| ("reading_connections", error);
         let connect = |error| ("connecting", error);
@@ -237,8 +244,15 @@ impl FirstRun {
         let Some((_, launch)) = adapters::discover(engine, package, &self.host)
             .filter(|(version, _)| adapters::qualified(engine, version))
         else {
-            let reason = installation.as_ref().err().map_or("qualified_adapter_unavailable", CoreError::code);
-            return self.write_status(engine, &failed_status_body("download_failed", "installing_adapter", reason))
+            let reason = installation
+                .as_ref()
+                .err()
+                .map_or("qualified_adapter_unavailable", CoreError::code);
+            return self
+                .write_status(
+                    engine,
+                    &failed_status_body("download_failed", "installing_adapter", reason),
+                )
                 .map_err(adapter);
         };
         let (_, state) = self.registry().map_err(connections)?;
@@ -267,12 +281,14 @@ impl FirstRun {
                 return self.status(engine, "ready", None).map_err(saved_catalog);
             }
         }
-        self.status(engine, "refreshing_models", None).map_err(refresh)?;
+        self.status(engine, "refreshing_models", None)
+            .map_err(refresh)?;
         let (phase, reason) = self.observe(&id);
         // Best effort first, then a required rewrite keeping the recorded code.
         let _ = self.status(engine, phase, reason.as_deref());
         let reason = self.status_reason(engine).map_err(refresh)?;
-        self.status(engine, phase, reason.as_deref()).map_err(refresh)
+        self.status(engine, phase, reason.as_deref())
+            .map_err(refresh)
     }
     fn reuse_saved_catalog(&self, id: &str) -> CoreResult<bool> {
         match self.has_snapshot(id) {
@@ -577,13 +593,17 @@ mod tests {
 
     #[test]
     fn malformed_newest_catalog_uses_fresh_observation_and_unsafe_files_refuse() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-        let root = std::env::temp_dir().join(format!("first-run-catalog-{}", random_hex().unwrap()));
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root =
+            std::env::temp_dir().join(format!("first-run-catalog-{}", random_hex().unwrap()));
         let id = "cn_000000000001";
         let folder = root.join("cortex/catalog").join(id);
         fs::create_dir_all(&folder).unwrap();
         let environment = RouteEnvironment {
-            home: root.clone(), config: root.join("config"), state: root.clone(), routing_override: None,
+            home: root.clone(),
+            config: root.join("config"),
+            state: root.clone(),
+            routing_override: None,
         };
         let pass = FirstRun::from_process(&environment, &root);
         let write = |name: &str, content: &[u8]| {
@@ -602,12 +622,19 @@ mod tests {
             "label":"Fixture","disambiguated_label":"Fixture","evidence":{}
         }]});
         let original = write("cs_000000000001.json", catalogue.to_string().as_bytes());
-        fs::File::options().write(true).open(&original).unwrap()
-            .set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&original)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
+            .unwrap();
         assert!(pass.reuse_saved_catalog(id).unwrap());
         let newest = write("cs_000000000002.json", b"{");
         assert!(!pass.reuse_saved_catalog(id).unwrap());
-        write("cs_000000000002.json", br#"{"snapshot_id":"cs_000000000002","created_at":"fixture","entries":[{}]}"#);
+        write(
+            "cs_000000000002.json",
+            br#"{"snapshot_id":"cs_000000000002","created_at":"fixture","entries":[{}]}"#,
+        );
         assert!(!pass.reuse_saved_catalog(id).unwrap());
         fs::remove_file(&newest).unwrap();
         let alias_target = write("not-a-catalog.json", b"{}");
@@ -619,12 +646,21 @@ mod tests {
     #[test]
     fn failed_setup_records_only_allowlisted_code_shapes() {
         let safe: Value = serde_json::from_str(&failed_status_body(
-            "setup_failed", "checking_saved_catalog", "unsafe_storage",
-        )).unwrap();
-        assert_eq!(safe, json!({"phase":"setup_failed","stage":"checking_saved_catalog","reason":"unsafe_storage"}));
+            "setup_failed",
+            "checking_saved_catalog",
+            "unsafe_storage",
+        ))
+        .unwrap();
+        assert_eq!(
+            safe,
+            json!({"phase":"setup_failed","stage":"checking_saved_catalog","reason":"unsafe_storage"})
+        );
         let unsafe_reason: Value = serde_json::from_str(&failed_status_body(
-            "setup_failed", "checking_saved_catalog", "/private/location",
-        )).unwrap();
+            "setup_failed",
+            "checking_saved_catalog",
+            "/private/location",
+        ))
+        .unwrap();
         assert!(unsafe_reason.get("reason").is_none());
     }
 }

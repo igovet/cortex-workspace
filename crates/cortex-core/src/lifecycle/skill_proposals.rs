@@ -208,6 +208,12 @@ pub fn request(
             } else {
                 None
             };
+            let owner_action = args["owner_action"].as_str();
+            if owner_action.is_some_and(|action| action != "close_as_is")
+                || owner_action.is_some() && (proposal.is_some() || args.get("questions").is_some())
+            {
+                return refuse("owner_action_invalid");
+            }
             let forms = args["questions"]
                 .as_array()
                 .cloned()
@@ -238,7 +244,9 @@ pub fn request(
                     .collect();
                 let unique: BTreeSet<_> = labels.iter().collect();
                 if !(2..=8).contains(&options.len())
-                    || options.iter().any(|o| !super::waits::valid_question_option(o, 1000))
+                    || options
+                        .iter()
+                        .any(|o| !super::waits::valid_question_option(o, 1000))
                     || unique.len() != options.len()
                     || labels.iter().any(|s| {
                         s.as_ref().is_none_or(|s| {
@@ -258,6 +266,10 @@ pub fn request(
                 }
                 asked.push(super::waits::QuestionForm {
                     question: f["question"].as_str().unwrap().to_owned(),
+                    description: super::waits::question_description(
+                        f,
+                        f["question"].as_str().unwrap(),
+                    )?,
                     options: super::waits::recommended_options(
                         options.clone(),
                         &f["recommended"],
@@ -265,19 +277,51 @@ pub fn request(
                     )?,
                 });
             }
-            // A question the owner already answered (the same text and options) is
-            // not asked again: the reply carries the earlier answer
-            // (`waits::already_answered_tx`). A skill proposal has its own rules.
-            if proposal.is_none() {
-                if let Some(mut refused) =
-                    super::waits::already_answered_tx(db, task, None, &asked)?
-                {
+            if owner_action == Some("close_as_is") {
+                let close = if domain::task_language_tx(db, task)? == "ru" {
+                    "Закрыть задачу как есть"
+                } else {
+                    "Close task as is"
+                };
+                let continue_label = if domain::task_language_tx(db, task)? == "ru" {
+                    "Продолжить работу"
+                } else {
+                    "Continue working"
+                };
+                asked[0].options = vec![
+                    json!({"label":close,"action":"close_as_is"}),
+                    json!({"label":continue_label,"action":"continue"}),
+                ];
+            }
+            let topics: Vec<_> = forms
+                .iter()
+                .map(|form| form["topic"].as_str().map(str::to_owned))
+                .collect();
+            let reused = if proposal.is_none() {
+                let reused = super::waits::reused_answers_tx(db, task, None, &asked, &topics)?;
+                if reused.len() == asked.len() {
+                    let mut refused = super::waits::already_answered(&reused);
                     refused["state"] = json!(state);
                     return Ok(refused);
                 }
-            }
+                for (i, form) in asked.iter().enumerate() {
+                    if !reused.contains_key(&i)
+                        && super::reconciliation::close_decision_already_recorded(db, task, form)?
+                    {
+                        return refuse("owner_close_decision_already_recorded");
+                    }
+                }
+                reused
+            } else {
+                Default::default()
+            };
             let mut questions = Vec::new();
-            for (f, asked) in forms.into_iter().zip(asked) {
+            let mut members = Vec::new();
+            for (i, (f, asked)) in forms.into_iter().zip(asked).enumerate() {
+                if let Some(answer) = reused.get(&i) {
+                    members.push(super::waits::batch_member(i, &answer["question_id"], true));
+                    continue;
+                }
                 let options = &asked.options;
                 let id = format!("pq_{}", uuid::Uuid::new_v4().simple());
                 let mut text = asked.question;
@@ -300,21 +344,55 @@ pub fn request(
                     text = format!("{header}\n{text}");
                 }
                 db.execute("INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at) VALUES (?,?,?,?,?,'open',?)",
-                (&id,task,format!("{key}:{}",questions.len()),&text,json!(options).to_string(),crate::now()))?;
-                let labels: Vec<_> = options.iter().filter_map(super::waits::option_label).collect();
-                let mut question = json!({"question_id":id,"question":text,"options":labels,"topic":f["topic"]});
+                (&id,task,format!("{key}:{i}"),&text,json!(options).to_string(),crate::now()))?;
+                if proposal.is_none() {
+                    super::waits::record_question_scope_tx(
+                        db,
+                        task,
+                        &id,
+                        topics[i].as_deref(),
+                        asked.description.as_deref(),
+                    )?;
+                }
+                let labels: Vec<_> = options
+                    .iter()
+                    .filter_map(super::waits::option_label)
+                    .collect();
+                let mut question =
+                    json!({"question_id":id,"question":text,"options":labels,"topic":f["topic"]});
+                if owner_action.is_some() {
+                    question["option_details"] = json!(options);
+                }
+                if let Some(description) = asked.description {
+                    question["description"] = json!(description);
+                }
                 if let Some(position) = super::waits::recommended_position(options) {
                     question["recommended"] = json!(position);
                 }
+                members.push(super::waits::batch_member(
+                    i,
+                    &question["question_id"],
+                    false,
+                ));
                 questions.push(question);
             }
             let mut saved = json!({"question_id":questions[0]["question_id"],"question":questions[0]["question"],
-            "options":questions[0]["options"],"resume_state":"PLANNING","revision":revision,"channel_id":channel,"coordinator":true});
+            "options":questions[0]["options"],"resume_state":"PLANNING","revision":revision,"channel_id":channel,"coordinator":true,"asked_by":"coordinator"});
+            if let Some(description) = questions[0].get("description") {
+                saved["description"] = description.clone();
+            }
             if let Some(position) = questions[0].get("recommended") {
                 saved["recommended"] = position.clone();
             }
+            if let Some(action) = owner_action {
+                saved["owner_action"] = json!(action);
+                saved["option_details"] = questions[0]["option_details"].clone();
+            }
             if state == TaskState::Reconciling {
                 saved["after_verification"] = json!(true);
+            }
+            if !reused.is_empty() {
+                saved["batch_members"] = json!(members);
             }
             if questions.len() > 1 {
                 saved["batch_id"] = json!(format!("qb_{}", uuid::Uuid::new_v4().simple()));
@@ -335,6 +413,9 @@ pub fn request(
             if !saved["batch_id"].is_null() {
                 receipt["batch_id"] = saved["batch_id"].clone();
                 receipt["question_ids"] = saved["question_ids"].clone();
+            }
+            if !reused.is_empty() {
+                receipt["answers"] = json!(reused.values().collect::<Vec<_>>());
             }
             Ok(receipt)
         },
@@ -432,6 +513,10 @@ pub fn continuation(
         } else {
             text.push_str(&format!(" The user did not approve the proposed project skill ({decision}). Do not create, update or link it and do not propose it again; leave the project unchanged for it. Otherwise close with answer_submit."));
         }
+    } else if let Some(members) = q["batch_members"].as_array() {
+        let answers = super::waits::batch_answers_tx(db, task, members)?
+            .ok_or(CoreError::Refused("runtime_question_missing"))?;
+        text = format!("Recorded answers for the completed question batch in request order. Continue planning from retained state.\n{}", json!(answers));
     } else if let Some(forms) = q["questions"].as_array() {
         for f in forms {
             let a: String = db.query_row(

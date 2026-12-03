@@ -3,7 +3,7 @@ import { createRoot } from "solid-js";
 import { createWorkspaceStore } from "../src/store";
 import { createRealPort } from "../src/port/real";
 import { nativeDelta } from "../src/port/native";
-import { capabilitiesWire, scriptedTransport, wireTask } from "./support";
+import { capabilitiesWire, scriptedTransport, wireTask, wireDecision } from "./support";
 import type { NativeTaskDelta, PortUpdate } from "@cortex/workspace-domain";
 
 const delta = (version = "2", from = "4", through = "5", base = "1"): NativeTaskDelta => ({
@@ -29,6 +29,113 @@ function fixture() {
   return { s, p: createRealPort({ transport: s.transport, actorId: "native", registry: true }) };
 }
 describe("native read path", () => {
+  it.each([true, false])("reads detailed results only for an opened or changed task (typed deltas: %s)", async typed => {
+    const {s,p} = fixture();
+    const resultTask = (taskId: string, version = "1") => wireTask({
+      taskId, version, executionId:`exec-${taskId}`, phase:"result", runtimeState:"COMPLETED", executionState:"result",
+    });
+    const items = [resultTask("a"), resultTask("b"), resultTask("c")];
+    s.answers["service.capabilities"] = () => ({
+      methods:["native.query","native.board","native.board.snapshot"], machine:true, nativeTaskDeltas:typed,
+    });
+    s.answers["capabilities.get"] = () => capabilitiesWire([
+      "capabilities.get","project.snapshot","history.page","decisions.list","executions.get","results.get",
+    ], 13);
+    s.answers["native.board.snapshot"] = () => ({
+      projection:{protocol:{major:2,mapping:2},projectId:"p",generation:"generation",version:"2",highWatermark:"3",
+        data:{type:"board",value:{items,nextCursor:null,highWatermark:"3"}}},
+      boardProduct:{tasks:{},sprints:[]},
+    });
+    s.answers["decisions.list"] = () => ({items:[],nextCursor:null,highWatermark:"0",decisionRevision:"5".repeat(64)});
+    s.answers["executions.get"] = raw => {
+      const executionId = (raw as {target:string}).target, taskId = executionId.slice("exec-".length);
+      return {executionId,taskId,version:"2",runtimeTaskId:`runtime-${taskId}`,acpSessionId:`session-${taskId}`,
+        runtimePlanRevision:"0",ownerEpoch:"3",state:"result",warnings:[],resultId:`res-${taskId}`};
+    };
+    s.answers["results.get"] = raw => {
+      const resultId = (raw as {target:string}).target, taskId = resultId.slice("res-".length);
+      return {kind:"answer",resultId,taskId,executionId:`exec-${taskId}`,version:"1",text:`Done ${taskId}`,
+        evidence:[],checks:[],observedWorkspaceDigest:null};
+    };
+    s.answers["machine.call"] = raw => {
+      const op = (raw as {op:string}).op;
+      return {ok:true,result:op === "repo.snapshot" ? null : op === "workers" ? [] : {tasks:{},sprints:[]}};
+    };
+    const resultTargets = () => s.calls.filter(call => call.operation === "results.get").map(call => (call.message as {target:string}).target);
+    const stop = p.subscribe(() => {});
+    let closeTask: (() => void) | undefined;
+    try {
+      await p.query("capabilities.get",{});
+      expect(await p.query("project.snapshot",{})).toHaveLength(1);
+      await vi.waitFor(() => expect(s.calls.filter(call => call.operation === "decisions.list").length).toBeGreaterThanOrEqual(3));
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(resultTargets()).toEqual([]);
+      closeTask = p.interest!("p","facts","a",false);
+      await vi.waitFor(() => expect(resultTargets()).toEqual(["res-a"]));
+      s.send({type:"native_delta",projectId:"p",
+        ...(typed && {taskChanges:[{taskId:"b",history:false,card:true,decisions:false,result:true}]}),
+        batch:{generation:"generation",streamKey:{scope:"project",project_id:"p"},fromSequence:"4",throughSequence:"4",
+          changes:[{kind:"task",id:"b",baseVersion:"1",newVersion:"2",operation:{type:"upsert",
+            data:{kind:"task_projection",data:resultTask("b","2")}}}]}});
+      await vi.waitFor(() => expect(resultTargets()).toEqual(["res-a","res-b"]));
+    } finally { closeTask?.(); stop(); }
+  });
+
+  it.each([false, true])("publishes a newly saved draft after scoped worker facts (racing: %s)", async racing => {
+    const {s,p} = fixture();
+    const old = wireTask({executionId:"worker-execution",phase:"execution",executionState:"running",runtimeState:"EXECUTING"});
+    const draft = wireTask({taskId:"created-draft",title:null,description:"Description is not the title"});
+    let created = false, pickedTitle = "Opened worker task", entered = false, finish: (() => void) | undefined;
+    s.answers["service.capabilities"] = () => ({methods:["native.query","native.board","native.board.snapshot"],machine:true,nativeTaskDeltas:true});
+    s.answers["capabilities.get"] = () => capabilitiesWire(["capabilities.get","project.snapshot","tasks.create"],17);
+    s.answers["native.board.snapshot"] = async () => {
+      if (created && racing && !entered) {
+        entered = true;
+        await new Promise<void>(resolve => { finish = resolve; });
+      }
+      const highWatermark = created ? "4" : "3";
+      return {
+        projection:{protocol:{major:2,mapping:2},projectId:"p",generation:"generation",version:highWatermark,highWatermark,
+          data:{type:"board",value:{items:created ? [old,draft] : [old],nextCursor:null,highWatermark}}},
+        boardProduct:{tasks:{"task-1":{title:"Board task title"}, ...(created ? {"created-draft":{ title:"Saved draft title", titleState:"user" }} : {})},sprints:[]},
+      };
+    };
+    s.answers["tasks.create"] = raw => {
+      const command = raw as {requestId:string;payload:{draftTitle:string}};
+      expect(command.payload.draftTitle).toBe("Saved draft title");
+      created = true;
+      return {requestId:command.requestId,target:draft.taskId,outcome:"recorded",entityVersion:"1",recordedAt:"2026-11-05T00:00:00Z"};
+    };
+    s.answers["machine.call"] = raw => {
+      const {op} = raw as {op:string};
+      return {ok:true,result:op === "product.read" ? {tasks:{"task-1":{title:pickedTitle}},sprints:[]}
+        : op === "workers" ? [] : op === "overview" ? {name:"Machine"} : null};
+    };
+    let dispose!: () => void;
+    const store = createRoot(end => { dispose = end; return createWorkspaceStore(p); });
+    let closeWorker: (() => void) | undefined;
+    const title = (id: string) => store.state().tasks.find(task => task.id === id)?.title;
+    try {
+      await vi.waitFor(() => expect(title("task-1")).toBe("Board task title"));
+      closeWorker = store.interest("p","facts","task-1",false);
+      await vi.waitFor(() => expect(title("task-1")).toBe("Opened worker task"));
+      closeWorker();
+      closeWorker = undefined;
+      const receipt = await store.dispatch({type:"create_task",projectId:"p",description:draft.description,draftTitle:"Saved draft title",checkout:{kind:"main"}});
+      expect(receipt.ok).toBe(true);
+      if (racing) {
+        await vi.waitFor(() => expect(entered).toBe(true));
+        pickedTitle = "Later worker title";
+        await store.refreshProjectFacts("p", false, "task-1", true);
+        expect(title("task-1")).toBe("Later worker title");
+        finish?.();
+      }
+      await vi.waitFor(() => expect(title(draft.taskId)).toBe("Saved draft title"));
+      expect(store.state().tasks.find(task => task.id === draft.taskId)?.titleState).toBe("user");
+      expect(title("task-1")).toBe(racing ? "Later worker title" : "Board task title");
+    } finally { finish?.(); closeWorker?.(); dispose(); }
+  });
+
   it("only requests full text on demand and refuses a different task or edit version", async () => {
     const { s, p } = fixture();
     const description = "Ж🌱".repeat(60_000);
@@ -276,6 +383,44 @@ describe("native read path", () => {
       expect(store.connection().state).toBe("connected");
     } finally {dispose();}
   });
+  it.each([false, true])("reconnects while a pre-break board reply is pending (generation changed: %s)", async restarted => {
+    const {s,p} = fixture();
+    s.answers["service.capabilities"] = () => ({methods:["native.query","native.board"]});
+    let mode: "initial" | "stalled" | "current" = "initial";
+    let stale: (() => void) | undefined;
+    const board = (next: boolean) => ({
+      protocol:{major:2,mapping:2},projectId:"p",generation:next && restarted ? "new-generation" : "generation",version:"2",highWatermark:next ? restarted ? "1" : "5" : "3",
+      data:{type:"board",value:{items:[wireTask(next ? {
+        version:"2", description:"Committed during disconnect", executionId:"execution",
+        phase:"recovery", executionState:"recovering", runtimeState:"RECOVERING", waitReason:"turn_interrupted",
+      } : {})],nextCursor:null,highWatermark:next ? restarted ? "1" : "5" : "3"}},
+    });
+    s.answers["native.board"] = () => mode === "stalled"
+      ? new Promise(resolve => { stale = () => resolve(board(false)); })
+      : board(mode === "current");
+
+    let dispose!: () => void;
+    const store = createRoot(d => {dispose=d; return createWorkspaceStore(p);});
+    try {
+      await vi.waitFor(() => expect(store.state().tasks[0]).toMatchObject({id:"task-1",status:"draft"}));
+      mode = "stalled";
+      const beforeBreak = p.query("project.snapshot",{projectId:"p"});
+      await vi.waitFor(() => expect(stale).toBeTypeOf("function"));
+      s.send({type:"connection",state:"disconnected"});
+      mode = "current";
+      // Desktop resubscription explicitly marks the gap even if a concurrent
+      // request already reported the service connection as live again.
+      s.send({type:"refresh"});
+      s.send({type:"connection",state:"connected"});
+      await vi.waitFor(() => expect(store.state().tasks[0]).toMatchObject({
+        id:"task-1",description:"Committed during disconnect",observedPhase:"recovery",
+      }));
+      stale!();
+      expect(await beforeBreak).toEqual([]);
+      expect(store.state().tasks[0]).toMatchObject({description:"Committed during disconnect"});
+    } finally { stale?.(); dispose(); }
+  });
+
   it("uses native task/history reads and patches one task without refetching snapshots or machine facts", async () => {
     const { s, p } = fixture();
     await p.query("capabilities.get", {});
@@ -506,7 +651,7 @@ describe("native read path", () => {
         return {...board,data:{type:"history",value:{items:[historyRow(0,"assistant","First delivered")],
           nextCursor:null,highWatermark:"1",decisionRevision:revision,tailCursor:"tail-1"}}};
       }
-      expect(payload.cursor).toBe("tail-2");
+      expect(payload.cursor).toBe("tail-3");
       return {...board,data:{type:"history",value:{items:[historyRow(4,"assistant","Fallback")],
         nextCursor:null,highWatermark:"5",decisionRevision:revision,tailCursor:"tail-5"}}};
     };
@@ -514,9 +659,9 @@ describe("native read path", () => {
     s.transport.followHistory = follow;
     const updates: PortUpdate[] = [], stop = p.subscribe(u=>updates.push(u));
     let release = p.interest!("p","facts","task-1",true);
-    const packet = (throughSequence: string, fromCursor: string | null, position: number, text: string) => ({
+    const packet = (throughSequence: string, fromCursor: string | null, position: number, text: string, kind = "assistant", replyTurn?: string) => ({
       type:"native_history_page",projectId:"p",taskId:"task-1",executionId:"execution",generation:"generation",throughSequence,fromCursor,
-      page:{items:[historyRow(position-1,"assistant",text)],nextCursor:null,prevCursor:null,tailCursor:"tail-"+position,
+      page:{items:[{...historyRow(position-1,kind,text),replyTurn}],nextCursor:null,prevCursor:null,tailCursor:"tail-"+position,
         highWatermark:String(position),decisionRevision:revision},
       decisions:{items:[],nextCursor:null,highWatermark:"0",decisionRevision:revision},
     });
@@ -528,27 +673,121 @@ describe("native read path", () => {
       const [request, receive] = follow.mock.calls[0];
       expect(request).toMatchObject({projectId:"p",taskId:"task-1",executionId:"execution",generation:"generation",cursor:"tail-1"});
       expect(transcript()).toContain("First delivered");
-      receive(packet("5","tail-1",2,"Awaiting the board"));
+      const replyTurn = "f".repeat(24);
+      receive(packet("5","tail-1",2,"Awaiting the board", "assistant", replyTurn));
       expect(transcript()).not.toContain("Awaiting the board");
       s.send({type:"native_delta",...delta()});
       await vi.waitFor(()=>expect(transcript()).toContain("Awaiting the board"));
+      const reply = () => updates.flatMap(u=>u.kind==="conversation" ? u.conversation.timeline : [])
+        .reverse().find(row=>row.kind==="cortex" && row.text==="Awaiting the board");
+      expect(reply()).toMatchObject({streaming:true});
+      receive(packet("6","tail-2",3,"Display update: Reply closed","system",replyTurn));
+      s.send({type:"native_delta",...delta("3","6","6","2")});
+      await vi.waitFor(()=>expect(reply()).not.toHaveProperty("streaming"));
       expect(s.calls.filter(c=>c.operation==="native.query").map(c=>c.message)).toEqual([
         expect.objectContaining({operation:"history.earlier",payload:expect.objectContaining({cursor:null,limit:request.limit})}),
       ]);
       release();
       expect(end).toHaveBeenCalledTimes(1);
-      receive(packet("6","tail-2",3,"Retired view"));
+      receive(packet("7","tail-3",4,"Retired view"));
       expect(transcript()).not.toContain("Retired view");
       release = p.interest!("p","facts","task-1",true);
-      expect(follow.mock.calls[1][0].cursor).toBe("tail-2");
-      follow.mock.calls[1][1](packet("6","different-cursor",4,"Untrusted row"));
+      expect(follow.mock.calls[1][0].cursor).toBe("tail-3");
+      follow.mock.calls[1][1](packet("7","different-cursor",4,"Untrusted row"));
       await vi.waitFor(()=>expect(transcript()).toContain("Fallback"));
       expect(transcript()).not.toContain("Untrusted row");
     } finally {release();stop();}
   });
+  it("batches typed and unscoped native changes, retains owner questions, and refreshes on gaps", async () => {
+    const {s,p} = fixture();
+    const running = (id: string, version: string) => wireTask({taskId:id, version, executionId:"execution-" + id,
+      phase:"execution", executionState:"running", runtimeState:"EXECUTING"});
+    s.answers["service.capabilities"] = () => ({methods:["native.query","native.board","native.board.snapshot"],machine:true,nativeTaskDeltas:true});
+    s.answers["capabilities.get"] = () => capabilitiesWire(["capabilities.get","project.snapshot","history.page","decisions.list"],12);
+    s.answers["native.board.snapshot"] = () => ({
+      projection:{protocol:{major:2,mapping:2},projectId:"p",generation:"generation",version:"2",highWatermark:"3",
+        data:{type:"board",value:{items:[running("task-1","1"),running("task-2","1"),running("task-3","1")],nextCursor:null,highWatermark:"3"}}},
+      boardProduct:{tasks:{},sprints:[]},
+    });
+    let pending = false;
+    s.answers["decisions.list"] = raw => ({
+      items:pending && (raw as {target:string}).target === "execution-task-2"
+        ? [wireDecision({executionId:"execution-task-2",prompt:"Please choose a branch.",
+          conversationSequence:"1",conversationTieBreaker:"01"})] : [],
+      nextCursor:null,highWatermark:"0",decisionRevision:"0".repeat(64),
+    });
+    s.answers["machine.call"] = raw => {
+      const {op} = raw as {op:string};
+      return {ok:true,result:op === "product.read" ? {tasks:{"task-1":{}},sprints:[]} : op === "workers" ? [] : null};
+    };
+    p.declareConversationViews();
+    const updates: PortUpdate[] = [], stop = p.subscribe(u => updates.push(u));
+    const send = (version: string, base: string, sequence: string, card: boolean | undefined, taskId = "task-1") => {
+      const event = delta(version, sequence, sequence, base), row = event.batch.changes[0];
+      row.id = taskId;
+      row.operation = {type:"upsert",data:{kind:"task_projection",data:running(taskId,version)}};
+      if (card !== undefined) event.taskChanges = [{taskId,history:true,card,decisions:card,result:false}];
+      s.send({type:"native_delta",...event});
+    };
+    let release = () => {};
+    try {
+      await p.query("capabilities.get",{});
+      await p.query("project.snapshot",{});
+      await vi.waitFor(() => expect(s.calls.filter(c => c.operation === "decisions.list")).toHaveLength(3));
+      await new Promise(resolve => setTimeout(resolve, 0));
+      release = p.interest!("p","facts","task-1",false);
+      const beforeOpen = s.calls.length;
+      const opened = await p.query("project.facts", {projectId:"p",taskId:"task-1",fresh:true,git:false});
+      expect(opened[0]).toMatchObject({taskScope:["task-1"]});
+      expect(s.calls.slice(beforeOpen).filter(c => c.operation === "machine.call")).toEqual([
+        expect.objectContaining({message:expect.objectContaining({op:"product.facts",params:{scoped:true,taskIds:["task-1"],defer:true}})}),
+      ]);
+      const beforeBoard = s.calls.length;
+      await p.query("project.facts", {projectId:"p",onOpen:true,fresh:true,git:false});
+      expect(s.calls.slice(beforeBoard).filter(c => c.operation === "machine.call")).toEqual([]);
+      const before = s.calls.length;
+      const taskFacts = () => s.calls.slice(before).filter(c => c.operation === "machine.call" && (c.message as {op:string}).op === "product.facts");
+      send("2","1","4",false);
+      send("3","2","5",false);
+      const patches = () => updates.flatMap(u => u.kind === "delta" && u.update.scope === "project" ? [u.update] : []);
+      await vi.waitFor(() => expect(patches().map(patch => patch.version)).toEqual(["5"]));
+      expect(patches()[0].patchedTaskIds).toEqual([]);
+      expect(s.calls.slice(before).filter(c => ["native.board","native.query","decisions.list"].includes(c.operation))).toEqual([]);
+      expect(taskFacts()).toEqual([]);
+      send("4","3","6",true);
+      await vi.waitFor(() => expect(patches()[1]?.patchedTaskIds).toEqual(["task-1"]));
+      await vi.waitFor(() => expect(s.calls.slice(before).filter(c => c.operation === "decisions.list")).toHaveLength(1));
+      expect(s.calls.slice(before).find(c => c.operation === "decisions.list")?.message).toMatchObject({target:"execution-task-1"});
+      await vi.waitFor(() => expect(taskFacts()).toHaveLength(1));
+      expect(taskFacts()[0].message).toMatchObject({params:{scoped:true,taskIds:["task-1"]}});
+      expect(s.calls.slice(before).filter(c => ["native.board","native.board.snapshot"].includes(c.operation))).toHaveLength(0);
+      const beforeMixed = s.calls.length;
+      pending = true;
+      // The service can queue a frame after its scope hint expired. Interleave
+      // that structural change with a different task's typed history appends.
+      send("5","4","7",false);
+      send("2","1","8",undefined,"task-2");
+      send("6","5","9",false);
+      await vi.waitFor(() => expect(updates).toContainEqual(expect.objectContaining({
+        kind:"enrichment",update:expect.objectContaining({version:"9",patchedTaskIds:["task-2"],
+          slice:expect.objectContaining({tasks:[expect.objectContaining({id:"task-2",status:"needs_you",issue:"Please choose a branch."})]})}),
+      })));
+      expect(s.calls.slice(beforeMixed).filter(c => c.operation === "decisions.list").map(c => c.message)).toEqual([
+        expect.objectContaining({target:"execution-task-2"}),
+      ]);
+      expect(s.calls.slice(beforeMixed).filter(c => ["native.board","native.board.snapshot"].includes(c.operation))).toHaveLength(0);
+      send("7","6","11",true);
+      await vi.waitFor(() => expect(updates).toContainEqual({kind:"refresh",projectId:"p"}));
+      expect(patches().map(patch => patch.version)).toEqual(["5","6","9"]);
+    } finally { release(); stop(); }
+  });
+
   it("accepts only bounded, identity-matched history hints and keeps a valid batch without them", () => {
     const head = { taskId: "task-1", executionId: "execution", position: "9007199254740993", questionsEmpty: true };
     expect(nativeDelta({ ...delta(), historyHeads: [head] })?.historyHeads).toEqual([head]);
+    const scope = { taskId:"task-1",history:true,historyReset:false,card:false,decisions:false,result:false };
+    expect(nativeDelta({ ...delta(), taskChanges:[scope] })?.taskChanges).toEqual([scope]);
+    expect(nativeDelta({ ...delta(), taskChanges:[{...scope,taskId:"other"}] })?.taskChanges).toBeUndefined();
     for (const heads of [[{ ...head, executionId: "different" }], [{ ...head, position: "01" }],
       [{ ...head, questionsEmpty: "true" }], [head, head], Array(65).fill(head)]) {
       expect(nativeDelta({ ...delta(), historyHeads: heads })).toEqual(delta());
@@ -601,5 +840,32 @@ describe("native read path", () => {
     expect(nativeDelta({ ...delta(), batch: { ...delta().batch, throughSequence: 9007199254740992 } })).toBeNull();
     const bad = delta(); bad.batch.changes[0].id = "different";
     expect(nativeDelta(bad)).toBeNull();
+  });
+});
+
+describe("branch browsing compatibility", () => {
+  it("refuses an older service before asking for a branch snapshot", async () => {
+    const { s, p } = fixture();
+    s.answers["service.capabilities"] = () => ({ methods: ["native.query"], machine: true });
+    s.answers["capabilities.get"] = () => capabilitiesWire(["capabilities.get", "project.snapshot"], 20);
+    await p.query("capabilities.get", {});
+    await expect(p.readBranch!("p", "dev", {})).rejects.toThrow("newer machine service");
+    expect(s.calls.filter(call => call.operation === "machine.call")).toHaveLength(0);
+  });
+
+  it("rejects an ordinary snapshot or mismatched branch reply from a newer service", async () => {
+    const { s, p } = fixture();
+    s.answers["service.capabilities"] = () => ({ methods: ["native.query"], machine: true });
+    s.answers["capabilities.get"] = () => capabilitiesWire(["capabilities.get", "project.snapshot"], 21);
+    let reply: unknown = { branches: [], checkouts: [] };
+    s.answers["machine.call"] = () => ({ ok: true, result: reply });
+    await p.query("capabilities.get", {});
+    await expect(p.readBranch!("p", "dev", {})).rejects.toThrow("invalid branch view");
+    reply = { branch: "dev", headSha: "a".repeat(40), directory: "other", entries: [], commits: [] };
+    await expect(p.readBranch!("p", "dev", { directory: "src" })).rejects.toThrow("invalid branch view");
+    reply = { branch: "dev", headSha: "a".repeat(40), path: "other", text: "wrong" };
+    await expect(p.readBranch!("p", "dev", { file: "src/file", headSha: "a".repeat(40) })).rejects.toThrow("invalid branch view");
+    reply = { branch: "dev", headSha: "a".repeat(40), directory: "", entries: [], commits: [] };
+    await expect(p.readBranch!("p", "dev", {})).resolves.toMatchObject({ branch: "dev" });
   });
 });

@@ -148,7 +148,9 @@ pub(crate) fn redact(input: &str) -> String {
             };
             let name = c[1].to_lowercase();
             // A token count (`max_tokens=100`) is a number, not a credential.
-            let count = name.contains("token") && !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit());
+            let count = name.contains("token")
+                && !inner.is_empty()
+                && inner.bytes().all(|b| b.is_ascii_digit());
             if (_q.is_empty() && marker(inner)) || count || name == "hidden_secret" {
                 c[0].into()
             } else {
@@ -194,7 +196,10 @@ pub(crate) fn redact(input: &str) -> String {
         &s,
         r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})",
         |c| {
-            if c[0].starts_with("sk-") && !c[0].starts_with("sk-proj-") && !c[0].bytes().any(|b| b.is_ascii_digit()) {
+            if c[0].starts_with("sk-")
+                && !c[0].starts_with("sk-proj-")
+                && !c[0].bytes().any(|b| b.is_ascii_digit())
+            {
                 c[0].into()
             } else {
                 hidden(&c[0])
@@ -202,18 +207,33 @@ pub(crate) fn redact(input: &str) -> String {
         },
     );
     // A bare `Basic <base64>` credential (after the assignment forms, which the frozen oracle fixes).
-    s = replace(&s, r"(?i:(?:\b(Bearer|token|Basic)\s+)?)\b(Basic)\s+([A-Za-z0-9+/]{8,}=*)", |c| {
-        if c.get(1).is_none() && c[3].bytes().any(|b| b.is_ascii_digit() || b == b'=' || b == b'+' || b == b'/') {
-            format!("{} [REDACTED]", &c[2])
-        } else {
-            c[0].into()
-        }
-    });
-    s = replace(&s, r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)", |_| "[REDACTED]".into());
+    s = replace(
+        &s,
+        r"(?i:(?:\b(Bearer|token|Basic)\s+)?)\b(Basic)\s+([A-Za-z0-9+/]{8,}=*)",
+        |c| {
+            if c.get(1).is_none()
+                && c[3]
+                    .bytes()
+                    .any(|b| b.is_ascii_digit() || b == b'=' || b == b'+' || b == b'/')
+            {
+                format!("{} [REDACTED]", &c[2])
+            } else {
+                c[0].into()
+            }
+        },
+    );
+    s = replace(
+        &s,
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
+        |_| "[REDACTED]".into(),
+    );
     s = replace(&s, r"\b[A-Za-z0-9]{24,}\b", |c| {
         // A lowercase hex string of a digest length (MD5, SHA-1, SHA-256, SHA-512) is a digest or revision, as Git and
         // sha*sum print them; it is not a credential. Mixed or upper case stays a suspected secret.
-        let hex = matches!(c[0].len(), 32 | 40 | 64 | 128) && c[0].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        let hex = matches!(c[0].len(), 32 | 40 | 64 | 128)
+            && c[0]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
         if !hex && c[0].bytes().any(|b| b.is_ascii_digit()) {
             hidden(&c[0])
         } else {
@@ -250,13 +270,45 @@ pub(crate) fn secret_name(name: &str) -> bool {
     let pair = |a: &str, b: &str| words.windows(2).any(|p| p[0] == a && p[1] == b);
     // A token is a credential unless the name counts or limits tokens.
     let counted = words.iter().any(|w| {
-        matches!(w.as_str(), "count" | "counts" | "usage" | "limit" | "max" | "min" | "total" | "budget" | "used" | "input" | "output" | "cached" | "reasoning" | "prompt" | "completion")
+        matches!(
+            w.as_str(),
+            "count"
+                | "counts"
+                | "usage"
+                | "limit"
+                | "max"
+                | "min"
+                | "total"
+                | "budget"
+                | "used"
+                | "input"
+                | "output"
+                | "cached"
+                | "reasoning"
+                | "prompt"
+                | "completion"
+        )
     });
-    ["password", "passwd", "passphrase", "secret", "secrets", "authorization", "credential", "credentials", "apikey", "apikeys"]
-        .iter()
-        .any(|w| has(w))
+    [
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "secrets",
+        "authorization",
+        "credential",
+        "credentials",
+        "apikey",
+        "apikeys",
+    ]
+    .iter()
+    .any(|w| has(w))
         || (has("token") && !counted)
-        || ["api", "access", "private", "secret", "auth", "ssh", "signing"].iter().any(|a| pair(a, "key"))
+        || [
+            "api", "access", "private", "secret", "auth", "ssh", "signing",
+        ]
+        .iter()
+        .any(|a| pair(a, "key"))
         || pair("client", "secret")
         || pair("bearer", "token")
 }
@@ -283,13 +335,33 @@ mod tests {
             "client_secret: abcdef12",
         ] {
             let out = redact(text);
-            for leak in ["qa0123", "abcDEF", "0123456789abcdefghij", "11ABCDEFG", "123456789012", "IOSFODNN7", "abc\n", "hbGciOi", "abcdefgh12", "dXNlcjpw", "hunter2", "a b c", "abcdef12"] {
+            for leak in [
+                "qa0123",
+                "abcDEF",
+                "0123456789abcdefghij",
+                "11ABCDEFG",
+                "123456789012",
+                "IOSFODNN7",
+                "abc\n",
+                "hbGciOi",
+                "abcdefgh12",
+                "dXNlcjpw",
+                "hunter2",
+                "a b c",
+                "abcdef12",
+            ] {
                 assert!(!out.contains(leak), "{text:?} -> {out:?}");
             }
         }
         let out = redact("printf 'OPENAI_API_KEY=sk-qa0123456789abcdefghijklmnop\\n'");
-        assert!(out.starts_with("printf 'OPENAI_API_KEY=[REDACTED]"), "{out}");
-        assert_eq!(redact(&redact("API_TOKEN=abcdef12 x")), redact("API_TOKEN=abcdef12 x"));
+        assert!(
+            out.starts_with("printf 'OPENAI_API_KEY=[REDACTED]"),
+            "{out}"
+        );
+        assert_eq!(
+            redact(&redact("API_TOKEN=abcdef12 x")),
+            redact("API_TOKEN=abcdef12 x")
+        );
     }
     #[test]
     fn harmless_text_is_kept() {
@@ -310,14 +382,46 @@ mod tests {
     #[test]
     fn secret_names_match_whole_words() {
         for name in [
-            "api_key", "apiKey", "API_KEY", "apikey", "token", "authToken", "secret", "password", "passwd", "Authorization",
-            "credential", "credentials", "private_key", "client_secret", "access_key", "sudo_password", "sudoPassword", "SECRET_TOKEN",
+            "api_key",
+            "apiKey",
+            "API_KEY",
+            "apikey",
+            "token",
+            "authToken",
+            "secret",
+            "password",
+            "passwd",
+            "Authorization",
+            "credential",
+            "credentials",
+            "private_key",
+            "client_secret",
+            "access_key",
+            "sudo_password",
+            "sudoPassword",
+            "SECRET_TOKEN",
         ] {
             assert!(secret_name(name), "{name}");
         }
         for name in [
-            "graphRevision", "revision", "tokens", "input_tokens", "output_tokens", "tokenCount", "token_count", "max_tokens", "usage",
-            "keyboard", "key", "monkey", "authority", "passport", "secretary", "cwd", "command", "sort_key",
+            "graphRevision",
+            "revision",
+            "tokens",
+            "input_tokens",
+            "output_tokens",
+            "tokenCount",
+            "token_count",
+            "max_tokens",
+            "usage",
+            "keyboard",
+            "key",
+            "monkey",
+            "authority",
+            "passport",
+            "secretary",
+            "cwd",
+            "command",
+            "sort_key",
         ] {
             assert!(!secret_name(name), "{name}");
         }

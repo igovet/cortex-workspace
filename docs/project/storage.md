@@ -42,7 +42,7 @@ install locks. Back up this machine state separately to preserve read marks.
 
 An initializing open checks both locations under the project access fence.
 A home store with a matching binding can restore a missing location marker
-only if the project and Git identities still match. Conflicting source and
+when its canonical project root and directory identity still match. Removing Git metadata from that same directory preserves the existing store. If Git metadata exists at both checks its recorded device and inode must match. A missing marker for a previously non-Git project cannot be reattached automatically after Git appears. Conflicting source and
 destination databases, a marker for a different location, or a missing or
 foreign destination are refused. Keep both locations and migration backups when
 an open reports a conflict. See [format migration](format-migration.md) and
@@ -198,8 +198,9 @@ order of deferred display writes are unchanged.
 Read-only document tools (`read_report`, `read_draft`, `list_reports`,
 `tools_discover`) run on the reader pool, against a WAL snapshot, and never queue
 behind the writer or its fsync. A reader-pool store refuses every write with
-`storage_read_lane`. A read that needs a crash reconciliation write is then repeated
-whole on the writer. The `REPORT_PAGE_READ` receipt of a report page is submitted to
+`storage_read_lane`. A same-task read that needs crash reconciliation is repeated
+whole on the writer. Background report reads use the exact committed edition and
+leave publication recovery to the writer. The `REPORT_PAGE_READ` receipt of a report page is submitted to
 the writer without waiting for it, so the reply does not wait for its commit. It is
 an ordinary grouped write with `synchronous=FULL`, ordered before every later write
 of the same process, including the review result that relies on it. If that write
@@ -219,6 +220,12 @@ operating-system crash, never a process crash. It can lose the newest display ro
 committed since the last FULL commit. The database stays consistent. State
 transitions, results, receipts, owner actions and every other write commit FULL,
 and so do deferred rows that commit in the same group as such a write.
+
+Review assignment claims commit before the runtime builds the reviewer packet.
+Checkout reads, hashing and Git run outside the writer lane. A separate
+transaction validates the active assignment and prepared inputs and records
+the packet and its starting evidence together. Events for other tasks can
+commit while the packet is being built.
 
 ## Rust Core storage domain
 
@@ -327,6 +334,8 @@ runs below.
 
 ## Runtime indexes and offloaded worker activity
 
+Conversation worker dispatches use the additive `trusted_channels_by_worker_attempt` and `runtime_events_configured_channel` indexes to find the configured route of the exact attempt. Initializing opens install them in the existing format; inspection and read-only opens leave the store untouched. When either index is absent, that historical route is unconfirmed until an initializing open installs them. The lookup excludes malformed event JSON.
+
 The `runtime_events_settled_channel_time` partial index covers settled native
 turns by task, channel and timestamp. The transcript writer compares the latest
 settlement for its active channel to the previous chunk's timestamp before
@@ -344,9 +353,38 @@ Two partial indexes cover assignment references for `WORKER_RELEASED` and
 `ACCESS_GRANTED` events. The scheduler uses them when rebuilding active file
 reservations and their granted scopes from the current transaction.
 
+The `runtime_question_descriptions` partial index covers question-description
+events by task and question identity. The Workspace decision projection and
+source reader use the same lookup. A writable initializing open installs the
+index on format 12, and older stores without the index still return the stored
+questions.
+
 The runtime adds `runtime_events_type` on `runtime_events(type, task_id, id)` and `capacity_by_attempt` on `capacity_reservations(attempt_id)`. It also adds `runtime_events_by_tool_call_ref` on `runtime_events(task_id, json_extract(payload_json,'$.tool_call_ref'), type, id)` and the partial `runtime_events_finished_ref` on `runtime_events(task_id, json_extract(payload_json,'$.receipt.tool_call_ref'), id) WHERE type='NATIVE_COMMAND_FINISHED'`, so a tool-call or command-receipt lookup in one task no longer parses every `TOOL_COMPLETED`, `TOOL_AUTHORIZED`, `COMMAND_*` or `NATIVE_COMMAND_*` payload of that task (the first writable open builds them under the exclusive access lock; a lookup that can end on a missing reference took seconds on a large store before). The saved-engine-retry notice read in the board projection names `assignment_ref IS NULL`, so it uses `task_events_by_assignment` instead of parsing every worker-activity `progress` payload. The initializing schema also adds `task_events_by_activity_ref` on `task_events(task_id, json_extract(payload_json,'$.activity_ref'), id)` and `runtime_requests_by_operation` on `runtime_requests(task_id, actor, operation)`, and `host_updates_by_call` on `host_updates(session_id, json_extract(update_json,'$.toolCallId'), seq)` for updates whose `update_json` is valid JSON. The conversation history and coordinator pages find a tool call's earlier updates through `host_updates_by_call`; their lookups name the same `json_valid(update_json)` condition so SQLite can use the partial index. A malformed update is still stored and is never evaluated by it. Worker split-tool lookups use unary `+` on assignment and ordering expressions so SQLite chooses the activity index without `ANALYZE`. These are `CREATE INDEX IF NOT EXISTS` statements in the initializing schema. A writable `OpenMode::Initialize` open therefore installs them on an existing format-12 database, without a format change. Inspection and non-initializing opens never install them. The install runs inside that open's exclusive `.access.lock` and its `BEGIN IMMEDIATE` schema transaction, so a missing index is built once, the first time the runtime writer opens the project. Store validation checks the header, table groups and columns, never indexes. A store without one of these indexes is therefore still accepted, and its lookups are only slower. A store that has them is accepted by a binary whose schema predates them. The same install adds `host_transcript_by_message` on `host_transcript(session_id, kind, message_id)` once the `message_id` column exists, so it is also built when a format-11 store is upgraded. A worker page reads that worker's narration (agent messages whose identity starts with `{attempt}:`) as the range [`{attempt}:`, `{attempt};`) through it, instead of walking every message of the session once per worker. After the install, every initializing open runs SQLite's `PRAGMA optimize=0x10002` with `analysis_limit=1000`: it writes planner statistics (`sqlite_stat1`) for a table never analyzed or grown many times over since, sampling a bounded number of rows, so its cost does not grow with the store. It runs under the same exclusive `.access.lock` in SQLite's own transaction. Read-only and inspection opens neither build the indexes nor write statistics; they accept a store with or without them. On a private copy of a 191 MB release store, the first initializing open built the index and the statistics in 116 ms and 41 ms. No `VACUUM` runs on open: it would rewrite the whole file under the exclusive lock while every read waits, and that store had no free pages to reclaim. Task retention keeps its own `VACUUM`.
 
 A read that an owner is waiting on never fails because Cortex itself holds the exclusive access lock. A project's migration or initialization (index install, `PRAGMA optimize`, format upgrade) can hold `.access.lock` for tens of seconds on a slow disk. Owner reads therefore open the store with `Store::open_waiting` (the Workspace service's `LiveReadOnly` opens in `machine/context.rs`, the native projection reader in `core_host.rs`, and the executor's read lanes), and a store opened that way keeps the same wait on every later `read`. The wait polls the shared lock with a growing back-off (10 ms up to 250 ms) in the calling thread, so it adds no threads beyond the existing read lanes, and it ends after `READ_ACCESS_WAIT` (10 minutes). Only a holder that outlasts that still yields `busy`; Workspace clients treat `busy` (and the "project store is busy" diagnostic) on a read as a waiting state, keeping the skeleton or last confirmed view and reading again, never as an error. Ordinary `Store::open` keeps the two-second wait, and mutations, retention and every writable open still refuse `busy` at once rather than queue.
+
+New native command logs record hashes for consecutive 64 KiB blocks in the
+private `large_output_blocks` table. Cortex commits the block hashes and
+whole-file SHA-256 with the retained output record. `read_large_output`
+locates the overlapping blocks by output ID and ordinal, checks the file size
+and verifies those blocks before returning bytes. Earlier native logs retain
+full-file verification on each read. A replacement worker in the same revision
+can page the exact command output from its immediate predecessor's recovered
+wait. The original
+channel retains ownership of the output. Check acceptance still verifies the
+whole file. An initializing open adds this optional format-12 table and newer
+artifacts populate it at settlement. Task retention deletes the associated
+block hashes with each output record.
+
+An approved host command records its supervisor before release and the
+supervisor records the payload identity before exec. The supervisor publishes
+exit status and output fingerprints independently of the service's receipt
+transaction. Recovery can import that exact status and output at restart or
+before resuming a worker wait whose live monitor ended. A live recovery pass
+also checks a finished supervisor when its monitor has stalled. If a
+service-unit stop also terminates the supervisor and payload, process evidence
+can settle the command as unknown. A launch that never reached release settles
+as not started.
 
 Worker-panel activity envelopes are redacted before they are persisted. An envelope of 64 KiB or less stays inline in its `progress` event. A larger one is kept whole in the private large-output store under coordinator owner scope, with `tool_result` as its source kind and the event reference as its source reference. The event then keeps bounded 512-byte field previews, `payload_offloaded`, the `large_output_id`, the full SHA-256 and the byte count. The body is read through the coordinator's scoped `read_large_output`, and replaying the same event reuses the stored body. The body is written before the event, so an interruption between the two can leave an unreferenced body, and no cleanup runs for it. Offloading does not rewrite the rows a store already holds.
 

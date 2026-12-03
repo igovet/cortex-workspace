@@ -156,13 +156,160 @@ pub fn product(state: &Path, project: &str) -> Result<Value> {
     normalize_product(state, project, saved)
 }
 
-pub(super) fn normalize_product(state: &Path, project: &str, mut saved: Value) -> Result<Value> {
+pub(crate) mod board_snapshot {
+    use super::*;
+    use cortex_core::{lifecycle::release_qualification, CoreError, CoreResult, ProjectKey, Store};
+    use std::{collections::BTreeMap, fs::File};
+
+    type Sources = BTreeMap<String, (PathBuf, Option<String>)>;
+
+    fn checkout(
+        db: &rusqlite::Connection,
+        key: &ProjectKey,
+        project: &str,
+        execution: &str,
+    ) -> Option<PathBuf> {
+        let binding = cortex_core::workspace::worktrees::desktop_checkout_on(
+            db,
+            key,
+            project,
+            None,
+            Some(execution),
+        )
+        .ok()?;
+        Some(
+            binding
+                .and_then(|checkout| checkout.worktree)
+                .map_or_else(|| key.checkout_root().to_owned(), |worktree| worktree.path),
+        )
+    }
+
+    /// The folder observation is presentation evidence. Gather it before the
+    /// SQLite transaction and use it only if the checkout still binds to it.
+    pub(crate) fn release_folders(
+        store: &Store,
+        project: &str,
+    ) -> CoreResult<Vec<(String, PathBuf)>> {
+        store.read(|db| {
+            let rows = super::super::task_facts::release_board_rows(db, project)?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|(_, execution, _)| {
+                    let folder = checkout(db, store.key(), project, &execution)?;
+                    Some((execution, folder))
+                })
+                .collect())
+        })
+    }
+
+    pub(crate) async fn observations(folders: Vec<(String, PathBuf)>) -> Sources {
+        let mut digests: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
+        let mut sources = BTreeMap::new();
+        for (execution, folder) in folders {
+            let digest = if let Some(value) = digests.get(&folder) {
+                value
+            } else {
+                let value = super::super::task_facts::presented_observation(&folder).await;
+                digests.entry(folder.clone()).or_insert(value)
+            };
+            sources.insert(execution, (folder, digest.clone()));
+        }
+        sources
+    }
+
+    pub(crate) struct SavedProduct {
+        path: PathBuf,
+        file: Option<File>,
+        value: Value,
+    }
+
+    impl SavedProduct {
+        pub(crate) fn read(state: &Path, project: &str) -> CoreResult<Self> {
+            let path = product_path(state, project).map_err(|e| CoreError::Refused(e.code))?;
+            let (value, file) = settings::read_json_snapshot(&path, json!({}))
+                .map_err(|e| CoreError::Refused(e.code))?;
+            Ok(Self { path, file, value })
+        }
+
+        pub(crate) fn project(
+            mut self,
+            db: &rusqlite::Connection,
+            store: &Store,
+            state: &Path,
+            project: &str,
+            sources: &Sources,
+            branches: &super::super::task_branches::Branches,
+        ) -> CoreResult<Value> {
+            use super::super::{sprint_materialize, task_facts, task_rework};
+            if !settings::json_snapshot_is_current(&self.path, self.file.as_ref())
+                .map_err(|e| CoreError::Refused(e.code))?
+            {
+                return Err(CoreError::Refused("snapshot_expired"));
+            }
+            sprint_materialize::resolve_publication_on(db, project, &mut self.value)?;
+            if !self.value.is_object() {
+                return Err(CoreError::Refused("state_unreadable"));
+            }
+            let mut product = normalize_product(state, project, self.value)
+                .map_err(|e| CoreError::Refused(e.code))?;
+            if !product["tasks"].is_object() || !product["sprints"].is_array() {
+                return Err(CoreError::Refused("state_unreadable"));
+            }
+            let root = store.key().checkout_root().to_string_lossy();
+            task_rework::project_on(db, project, &root, &mut product, true)?;
+            crate::native_owner_controls::project_board_owner_fields_on(
+                db,
+                project,
+                &root,
+                &mut product,
+            )?;
+            super::super::task_branches::project_on(
+                db,
+                project,
+                store.key().checkout_root(),
+                &mut product,
+                branches,
+                None,
+            )?;
+            task_facts::release_drafts_on(db, project, &mut product)?;
+            for (task, execution, runtime) in task_facts::release_board_rows(db, project)? {
+                if let Some(record) = product["tasks"].get_mut(&task) {
+                    let source = sources.get(&execution).and_then(|(folder, digest)| {
+                        (checkout(db, store.key(), project, &execution).as_ref() == Some(folder))
+                            .then_some(digest.as_deref())
+                            .flatten()
+                    });
+                    record["releaseQualification"] =
+                        json!(release_qualification::status(db, &runtime, source)?);
+                }
+            }
+            Ok(board_product(product))
+        }
+    }
+}
+
+fn board_product(mut product: Value) -> Value {
+    json!({"hasGit":product["hasGit"].take(),"tasks":product["tasks"].take(),"sprints":product["sprints"].take(),"messages":[],"comments":{},"drafts":{}})
+}
+
+pub(super) fn normalize_product(state: &Path, project: &str, saved: Value) -> Result<Value> {
+    normalize_product_with_migration(state, project, saved, true)
+}
+
+pub(super) fn normalize_product_with_migration(
+    state: &Path,
+    project: &str,
+    mut saved: Value,
+    migrate_attachments: bool,
+) -> Result<Value> {
     // Unmarked files predate Hybrid: their "automatic" meant queueing and
     // acceptance, never automatic integration. The next product write persists
     // the migrated values and marker together in the same atomic replacement.
     let mut value = json!({"tasks":{},"sprints":[],"drafts":{},"messages":[],"comments":{}});
     // Inline bodies saved by an earlier version move to private files once.
-    super::attachment_files::migrate(state, project, &mut saved)?;
+    if migrate_attachments {
+        super::attachment_files::migrate(state, project, &mut saved)?;
+    }
     if saved.get("sprintRunModeVersion").is_none() {
         let mut migrated = false;
         for sprint in saved
@@ -181,9 +328,9 @@ pub(super) fn normalize_product(state: &Path, project: &str, mut saved: Value) -
             saved["sprintRunModeVersion"] = json!(1);
         }
     }
-    if let Some(map) = saved.as_object() {
-        for (k, v) in map {
-            value[k] = v.clone();
+    if let Value::Object(map) = saved {
+        for (key, entry) in map {
+            value[key] = entry;
         }
     }
     Ok(value)
@@ -212,6 +359,7 @@ pub fn supported(op: &str) -> bool {
             | "cleanup.run"
             | "workers"
             | "command.output"
+            | "edit.diff"
             | "maintenance"
             | "workflow.describe"
             | "product.board"
@@ -254,7 +402,9 @@ pub async fn run(
         "config.mcp.marketplace.search" => super::mcp_marketplace::search(params, deadline).await,
         "config.mcp.marketplace.card" => super::mcp_marketplace::card(params, deadline).await,
         "config.mcp.discover" => Ok(match root {
-            Some(root) => super::mcp_discovery::discover_in_project(&params["server"], config, root).await,
+            Some(root) => {
+                super::mcp_discovery::discover_in_project(&params["server"], config, root).await
+            }
             None => super::mcp_discovery::discover(&params["server"], config).await,
         }),
         "cleanup.run" => {
@@ -265,16 +415,25 @@ pub async fn run(
         "product.board" => {
             let mut saved = product(state, project)?;
             if let Some(root) = root {
+                saved["hasGit"] = json!(git::Git::for_service(config).is_repo(root).await?);
                 if let Some(store) = context::open(root, cortex_core::OpenMode::LiveReadOnly)? {
                     super::task_rework::project(&store, project, &mut saved, true)?;
-                    crate::native_owner_controls::project_board_owner_fields(&store, project, &mut saved)
+                    crate::native_owner_controls::project_board_owner_fields(
+                        &store, project, &mut saved,
+                    )
+                    .map_err(context::core)?;
+                    let branches = super::task_branches::observe_for_service(root, config).await;
+                    store
+                        .read(|db| {
+                            super::task_branches::project_on(
+                                db, project, root, &mut saved, &branches, None,
+                            )
+                        })
                         .map_err(context::core)?;
                     super::task_facts::release_board(&store, root, project, &mut saved).await?;
                 }
             }
-            Ok(
-                json!({"tasks":saved["tasks"],"sprints":saved["sprints"],"messages":[],"comments":{},"drafts":{}}),
-            )
+            Ok(board_product(saved))
         }
         "logs.folder" => Ok(json!({"folder":settings::log_folder(state)?})),
         "machine.update" => settings::update(state, params, projects).await,
@@ -304,10 +463,12 @@ pub async fn run(
             let root = root.ok_or_else(|| refuse("project_required", "Unknown project."))?;
             // The profile's routes as they are now; unreadable settings leave
             // every task on the owner's default coordinator.
-            let resolver = super::config_read::environment(config).ok().and_then(|env| {
-                let directory = super::context::directory(root).ok()?;
-                crate::native_routes::RouteResolver::load(root, &directory, env).ok()
-            });
+            let resolver = super::config_read::environment(config)
+                .ok()
+                .and_then(|env| {
+                    let directory = super::context::directory(root).ok()?;
+                    crate::native_routes::RouteResolver::load(root, &directory, env).ok()
+                });
             super::sprint_materialize::materialize_routed(root, project, state, params, &|c| {
                 resolver.as_ref()?.sprint_route(c).ok().flatten()
             })
@@ -315,10 +476,12 @@ pub async fn run(
         "product.sprint" if super::sprint_live::handles(params) => {
             let root = root.ok_or_else(|| refuse("project_required", "Unknown project."))?;
             // Revision-added tasks route by complexity like a created sprint's tasks.
-            let resolver = super::config_read::environment(config).ok().and_then(|env| {
-                let directory = super::context::directory(root).ok()?;
-                crate::native_routes::RouteResolver::load(root, &directory, env).ok()
-            });
+            let resolver = super::config_read::environment(config)
+                .ok()
+                .and_then(|env| {
+                    let directory = super::context::directory(root).ok()?;
+                    crate::native_routes::RouteResolver::load(root, &directory, env).ok()
+                });
             super::sprint_live::owner_action(root, state, project, params, &|c| {
                 resolver.as_ref()?.sprint_route(c).ok().flatten()
             })
@@ -327,8 +490,12 @@ pub async fn run(
             let mut reply = private_product::sprint(state, project, params, root)?;
             // A new sprint is named in the background by the cheapest light model.
             if params["action"] == "create" {
-                if let (Some(root), Some(id)) = (root, reply["sprintId"].as_str().map(str::to_owned)) {
-                    if let Ok(Some(job)) = super::short_text::start_sprint_title(root, project, state, config, &id) {
+                if let (Some(root), Some(id)) =
+                    (root, reply["sprintId"].as_str().map(str::to_owned))
+                {
+                    if let Ok(Some(job)) =
+                        super::short_text::start_sprint_title(root, project, state, config, &id)
+                    {
                         reply["titleJobId"] = json!(job);
                     }
                 }
@@ -340,16 +507,35 @@ pub async fn run(
             let root = root.ok_or_else(|| refuse("project_required", "Unknown project."))?;
             let git = git::Git::for_service(config);
             // An owner read waits for a slow repository instead of failing it.
-            let mut git = if super::owner_read(op, params) { git.owner_read() } else { git };
+            let mut git = if super::owner_read(op, params) {
+                git.owner_read()
+            } else {
+                git
+            };
             match op {
                 "product.read" if params["attachments"] == true => {
                     context::attachments(root, state, project, string(params, "taskId")?)
+                }
+                "edit.diff" => {
+                    let store = context::open(root, cortex_core::OpenMode::LiveReadOnly)?
+                        .ok_or_else(|| {
+                            refuse(
+                                "edit_receipt_unavailable",
+                                "The edit receipt is unavailable.",
+                            )
+                        })?;
+                    crate::owner_edit_diff::read(&store, project, params).map_err(context::core)
                 }
                 "command.output" => {
                     use crate::owner_command_output::{self, ReadOutput};
                     let request = ReadOutput::parse(params).map_err(context::core)?;
                     let store = context::open(root, cortex_core::OpenMode::LiveReadOnly)?
-                        .ok_or_else(|| refuse("command_receipt_not_found", "The command receipt is unavailable."))?;
+                        .ok_or_else(|| {
+                            refuse(
+                                "command_receipt_not_found",
+                                "The command receipt is unavailable.",
+                            )
+                        })?;
                     owner_command_output::read(&store, project, request).map_err(context::core)
                 }
                 "project.config.read" => super::project_config::read(root, config),
@@ -358,16 +544,27 @@ pub async fn run(
                     use super::{files, paste_file, settings::Lock};
                     let id = string(params, "uploadId")?;
                     let wanted = string(params, "checkoutId")?;
-                    let task = params.get("taskId").map(|value| {
-                        value.as_str().filter(|id| !id.is_empty() && id.len() <= 200)
-                            .ok_or_else(|| refuse("invalid_request", "Select a valid task."))
-                    }).transpose()?;
-                    if id.len() != 36 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
-                        || wanted.is_empty() || wanted.len() > 200
+                    let task = params
+                        .get("taskId")
+                        .map(|value| {
+                            value
+                                .as_str()
+                                .filter(|id| !id.is_empty() && id.len() <= 200)
+                                .ok_or_else(|| refuse("invalid_request", "Select a valid task."))
+                        })
+                        .transpose()?;
+                    if id.len() != 36
+                        || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+                        || wanted.is_empty()
+                        || wanted.len() > 200
                     {
-                        return Err(refuse("invalid_request", "Select a valid checkout and upload."));
+                        return Err(refuse(
+                            "invalid_request",
+                            "Select a valid checkout and upload.",
+                        ));
                     }
-                    let scope = files::revision(json!([project, wanted, task, id]).to_string().as_bytes());
+                    let scope =
+                        files::revision(json!([project, wanted, task, id]).to_string().as_bytes());
                     let _upload = Lock::new(state, "paste-uploads.lock")?;
                     let staging = crate::local::private_directory(&state.join("paste-uploads"))?;
                     let scoped = staging.join(&scope);
@@ -385,19 +582,27 @@ pub async fn run(
                             // Starts also take this lock before admitting a writer.
                             let _machine = Lock::new(state, "machine.lock")?;
                             let checkout = context::paste_checkout(root, project, wanted, task)?;
-                            if checkout == root && super::pull_handoff::active(
-                                &super::pull_handoff::read(state, project, root)?
-                            ) {
+                            if checkout == root
+                                && super::pull_handoff::active(&super::pull_handoff::read(
+                                    state, project, root,
+                                )?)
+                            {
                                 return Err(super::pull_handoff::busy());
                             }
                             context::require_idle_checkout(root, project, &checkout)?;
                             paste_file::write(&scoped, &checkout, &params["chunks"])
                         }
-                        _ => Err(refuse("confirmation_required", "Confirm saving the pasted text to the selected checkout.")),
+                        _ => Err(refuse(
+                            "confirmation_required",
+                            "Confirm saving the pasted text to the selected checkout.",
+                        )),
                     }
                 }
                 "automatic.finish" if params["sprintMerge"] == true => {
-                    super::integration::automatic_sprint_merge(root, project, state, params, &mut git).await
+                    super::integration::automatic_sprint_merge(
+                        root, project, state, params, &mut git,
+                    )
+                    .await
                 }
                 "automatic.finish" => {
                     super::integration::automatic(root, project, state, params, &mut git).await
@@ -452,6 +657,12 @@ pub async fn run(
                     Ok(json!({"product":product,"workers":workers}))
                 }
                 "repo.context" => context::product(root, state, project, &mut git).await,
+                "repo.snapshot" if params.get("branch").is_some() => tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    git.branch_preview(root, params),
+                )
+                .await
+                .map_err(|_| refuse("git_timeout", "Git took too long to read this branch."))?,
                 "repo.snapshot" => {
                     // Keep the owner-read lane and let normal large checkouts finish, but
                     // a stuck Git inspection must not leave the Git tab pending forever.
@@ -463,7 +674,9 @@ pub async fn run(
                         git.snapshot(root, project, state, Some(&context)).await
                     })
                     .await
-                    .map_err(|_| refuse("git_timeout", "Git took too long to read this checkout."))?
+                    .map_err(|_| {
+                        refuse("git_timeout", "Git took too long to read this checkout.")
+                    })?
                 }
                 "git" | "git_init" => {
                     let p = if op == "git_init" {

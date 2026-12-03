@@ -38,8 +38,14 @@ fn sandbox_read_only(mode: &str, relative: &str) -> bool {
     let first = relative.split('/').next().unwrap_or("");
     [".git", ".codex", ".agents"].contains(&first)
         || (mode == PROFILE_MODE
-            && [".cortex", ".cortex-dev", ".cortex-dev-owner.json", ".cortex-workspace-dev.json", ".env"]
-                .contains(&first))
+            && [
+                ".cortex",
+                ".cortex-dev",
+                ".cortex-dev-owner.json",
+                ".cortex-workspace-dev.json",
+                ".env",
+            ]
+            .contains(&first))
 }
 fn config_with(value: &str, effort: &str) -> Value {
     let select = |id: &str, category: &str, current: &str, values: &[&str]| {
@@ -159,7 +165,13 @@ async fn read_capsule(server: &Value) -> Value {
 // Use the authenticated relay supplied to this session, not the server process directly.
 async fn terminal_fixture_call(server: &Value, params: Value) -> Value {
     let mut child = tokio::process::Command::new(server["command"].as_str().unwrap())
-        .args(server["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()))
+        .args(
+            server["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap()),
+        )
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -167,9 +179,12 @@ async fn terminal_fixture_call(server: &Value, params: Value) -> Value {
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
-    wire::write_frame(&mut input,
-        &json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":params}))
-        .await.unwrap();
+    wire::write_frame(
+        &mut input,
+        &json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":params}),
+    )
+    .await
+    .unwrap();
     let reply = wire::read_frame(&mut output).await.unwrap().unwrap();
     assert_eq!(reply["id"], 42);
     assert!(reply.get("error").is_none(), "{reply}");
@@ -178,6 +193,15 @@ async fn terminal_fixture_call(server: &Value, params: Value) -> Value {
     child.kill().await.unwrap();
     reply["result"].clone()
 }
+const STAGE_STEERING_TEXT: &str = "Сделай только для stage";
+const STAGE_STEERING_OBJECTIVE: &str = "Write the stage-only value to stage.txt";
+const STAGE_STEERING_ORIGINAL: &str = "Write the default value to stage.txt";
+
+fn stage_steering_node(objective: &str) -> Value {
+    json!({"id":"stage","role":"general","objective":objective,"dependencies":["work"],
+        "scope":["stage.txt"],"competencies":["testing"],"delivers":["goal"]})
+}
+
 async fn steering_fixture(
     server: &Value,
     snapshot: &Value,
@@ -187,26 +211,66 @@ async fn steering_fixture(
 ) -> String {
     let messages = snapshot["owner_messages"].as_array().unwrap();
     let mut relay = tokio::process::Command::new(server["command"].as_str().unwrap())
-        .args(server["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()))
-        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
-        .kill_on_drop(true).spawn().unwrap();
+        .args(
+            server["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap()),
+        )
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
     let mut input = relay.stdin.take().unwrap();
     let mut output = BufReader::new(relay.stdout.take().unwrap());
     let rpc = async |input: &mut tokio::process::ChildStdin,
                      output: &mut BufReader<tokio::process::ChildStdout>,
-                     id: u64, method: &str, params: Value| {
-        wire::write_frame(input, &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).await.unwrap();
+                     id: u64,
+                     method: &str,
+                     params: Value| {
+        wire::write_frame(
+            input,
+            &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+        )
+        .await
+        .unwrap();
         wire::read_frame(output).await.unwrap().unwrap()
     };
     let list = rpc(&mut input, &mut output, 1, "tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert!(tools.iter().all(|t| matches!(t["name"].as_str(), Some("steer_plan" | "steer_worker" | "steer_worker_stop"))
-        || cortex_engine::schema::active_steering_read(t["name"].as_str().unwrap())));
+    assert!(tools.iter().all(|t| matches!(
+        t["name"].as_str(),
+        Some("steer_plan" | "steer_worker" | "steer_worker_stop" | "peer_coordination")
+    ) || cortex_engine::schema::active_steering_read(
+        t["name"].as_str().unwrap()
+    )));
     assert!(tools.iter().any(|t| t["name"] == "steer_plan"));
     assert!(tools.iter().any(|t| t["name"] == "steer_worker"));
-    assert!(rpc(&mut input, &mut output, 2, "tools/call", json!({"name":"replan_request","arguments":{}})).await["error"].is_object());
+    assert!(rpc(
+        &mut input,
+        &mut output,
+        2,
+        "tools/call",
+        json!({"name":"replan_request","arguments":{}})
+    )
+    .await["error"]
+        .is_object());
     for msg in messages {
         let request = msg["request"].clone();
+        if msg["text"] == STAGE_STEERING_TEXT {
+            let amended = rpc(&mut input, &mut output, 3, "tools/call", json!({
+                "name":"steer_plan","arguments":{"source_request":request,
+                    "request_key":"stage-only-amendment","expected_plan":snapshot["plan_digest"],
+                    "changes":{"upsert_tasks":[stage_steering_node(STAGE_STEERING_OBJECTIVE)]}}
+            })).await;
+            assert_eq!(
+                amended["result"]["structuredContent"]["nodes"],
+                json!({"added":[],"changed":["stage"],"cancelled":[]}),
+                "{amended}"
+            );
+        }
         let gate = match msg["text"].as_str() {
             Some("Hold the first steering reply") => Some("first"),
             Some("Hold the final steering reply") => Some("final"),
@@ -220,58 +284,124 @@ async fn steering_fixture(
                 while !std::path::Path::new(&release).exists() {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
         }
         if msg["text"] == "Stop the first worker and replan" {
-            let target = snapshot["live_attempts"].as_array().unwrap().iter().find(|t| t["node"] == "work").unwrap();
+            let target = snapshot["live_attempts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["node"] == "work")
+                .unwrap();
             let args = json!({"source_request":request,"request_key":"stop-work","node":target["node"],
                 "assignment_ref":target["assignment_ref"],"attempt":target["attempt"],
                 "reason":"The owner needs a different approach."});
             let mut foreign = args.clone();
             foreign["node"] = json!("missing-node");
-            let refused = rpc(&mut input, &mut output, 61, "tools/call",
-                json!({"name":"steer_worker_stop","arguments":foreign})).await;
-            assert!(refused.to_string().contains("active_worker_stop_not_live"), "{refused}");
-            assert!(refused.to_string().contains("continue at the ordinary planning boundary"), "{refused}");
+            let refused = rpc(
+                &mut input,
+                &mut output,
+                61,
+                "tools/call",
+                json!({"name":"steer_worker_stop","arguments":foreign}),
+            )
+            .await;
+            assert!(
+                refused.to_string().contains("active_worker_stop_not_live"),
+                "{refused}"
+            );
+            assert!(
+                refused
+                    .to_string()
+                    .contains("continue at the ordinary planning boundary"),
+                "{refused}"
+            );
             let stop = json!({"name":"steer_worker_stop","arguments":args});
             let accepted = rpc(&mut input, &mut output, 62, "tools/call", stop.clone()).await;
-            assert_eq!(accepted["result"]["structuredContent"]["settled"], true, "{accepted}");
+            assert_eq!(
+                accepted["result"]["structuredContent"]["settled"], true,
+                "{accepted}"
+            );
             let retry = rpc(&mut input, &mut output, 63, "tools/call", stop.clone()).await;
-            assert_eq!(accepted["result"]["structuredContent"], retry["result"]["structuredContent"]);
+            assert_eq!(
+                accepted["result"]["structuredContent"],
+                retry["result"]["structuredContent"]
+            );
             let mut stale = stop;
             stale["arguments"]["request_key"] = json!("new-key-after-stop");
             let refused = rpc(&mut input, &mut output, 64, "tools/call", stale).await;
-            assert!(refused.to_string().contains("active_worker_stop_not_live"), "{refused}");
+            assert!(
+                refused.to_string().contains("active_worker_stop_not_live"),
+                "{refused}"
+            );
         }
         if msg["text"] == "Amend pending work and guide one worker" {
-            let target = snapshot["live_attempts"].as_array().unwrap().iter().find(|t| t["node"] == "work").unwrap();
-            assert!(snapshot["locked_nodes"].as_array().unwrap().contains(&json!("work")));
+            let target = snapshot["live_attempts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["node"] == "work")
+                .unwrap();
+            assert!(snapshot["locked_nodes"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("work")));
             let mut plan = snapshot["plan"].clone();
             plan["tasks"][0]["objective"] = json!("Illegally replace the live work");
             let invalid = json!({"name":"steer_plan","arguments":{"source_request":request,
                 "request_key":"live-node","expected_plan":snapshot["plan_digest"],"plan":plan}});
             let refused = rpc(&mut input, &mut output, 3, "tools/call", invalid).await;
-            assert!(refused.to_string().contains("active_plan_node_already_claimed"), "{refused}");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("active_plan_node_already_claimed"),
+                "{refused}"
+            );
             let mut plan = snapshot["plan"].clone();
-            let third = plan["tasks"].as_array_mut().unwrap().iter_mut().find(|n| n["id"] == "obsolete").unwrap();
+            let third = plan["tasks"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|n| n["id"] == "obsolete")
+                .unwrap();
             third["id"] = json!("third");
             third["objective"] = json!("Use the amended pending objective");
             let mut cycle = plan.clone();
-            cycle["tasks"].as_array_mut().unwrap().iter_mut().find(|n| n["id"] == "third").unwrap()["dependencies"] = json!(["third"]);
+            cycle["tasks"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|n| n["id"] == "third")
+                .unwrap()["dependencies"] = json!(["third"]);
             let cyclic = json!({"name":"steer_plan","arguments":{"source_request":request,
                 "request_key":"cycle","expected_plan":snapshot["plan_digest"],"plan":cycle}});
             let refused = rpc(&mut input, &mut output, 10, "tools/call", cyclic).await;
-            assert!(refused.to_string().contains("dependency_cycle"), "{refused}");
-            let third = plan["tasks"].as_array_mut().unwrap().iter_mut().find(|n| n["id"] == "third").unwrap();
-            third["delivers"].as_array_mut().unwrap().push(json!("owner_addition"));
+            assert!(
+                refused.to_string().contains("dependency_cycle"),
+                "{refused}"
+            );
+            let third = plan["tasks"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|n| n["id"] == "third")
+                .unwrap();
+            third["delivers"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("owner_addition"));
             let routed = json!({"name":"steer_plan","arguments":{"source_request":request,
-                "request_key":"amend","expected_plan":snapshot["plan_digest"],
-                "changes":{"cancel_tasks":["obsolete"],"upsert_tasks":[third],"add_outcomes":[
-                    {"id":"owner_addition","statement":"The additional requirement is delivered"}
-                ]}}});
+            "request_key":"amend","expected_plan":snapshot["plan_digest"],
+            "changes":{"cancel_tasks":["obsolete"],"upsert_tasks":[third],"add_outcomes":[
+                {"id":"owner_addition","statement":"The additional requirement is delivered"}
+            ]}}});
             // The installed adapter emits this standalone approval when it
             // has no preceding MCP item to correlate by call ID.
-            for (id, server_name, option) in [(702, "unattached", "cancel"), (703, "cortex", "allow_once")] {
+            for (id, server_name, option) in
+                [(702, "unattached", "cancel"), (703, "cortex", "allow_once")]
+            {
                 wire::write_frame(acp_output, &json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission",
                     "params":{"sessionId":session,"toolCall":{"toolCallId":format!("elicitation:{session}:{server_name}:{id}"),"kind":"execute",
                         "status":"pending","title":"MCP tool call approval",
@@ -281,12 +411,20 @@ async fn steering_fixture(
                             {"optionId":"cancel","name":"Cancel","kind":"reject_once"}]}})).await.unwrap();
                 let approval = acp_input.recv().await.unwrap();
                 assert_eq!(approval["id"], id, "{approval}");
-                assert_eq!(approval["result"]["outcome"], json!({"outcome":"selected","optionId":option}));
+                assert_eq!(
+                    approval["result"]["outcome"],
+                    json!({"outcome":"selected","optionId":option})
+                );
             }
             let amended = rpc(&mut input, &mut output, 4, "tools/call", routed.clone()).await;
-            assert_eq!(amended["result"]["structuredContent"]["changed"], true, "{amended}");
-            assert_eq!(amended["result"]["structuredContent"]["nodes"],
-                json!({"added":["third"],"changed":[],"cancelled":["obsolete"]}));
+            assert_eq!(
+                amended["result"]["structuredContent"]["changed"], true,
+                "{amended}"
+            );
+            assert_eq!(
+                amended["result"]["structuredContent"]["nodes"],
+                json!({"added":["third"],"changed":[],"cancelled":["obsolete"]})
+            );
             let replay = rpc(&mut input, &mut output, 5, "tools/call", routed).await;
             assert_eq!(amended["result"], replay["result"]);
             let guidance = json!({"name":"steer_worker","arguments":{"source_request":request,
@@ -294,7 +432,12 @@ async fn steering_fixture(
             let mut foreign = guidance.clone();
             foreign["arguments"]["source_request"] = json!("not-in-this-turn");
             let refused = rpc(&mut input, &mut output, 6, "tools/call", foreign).await;
-            assert!(refused.to_string().contains("active_steering_source_not_handed"), "{refused}");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("active_steering_source_not_handed"),
+                "{refused}"
+            );
             // codex-acp identifies the MCP tool in the start update. Its later
             // permission frame carries the same call ID and omits the tool name.
             let call_id = "steer-worker-fixture-call";
@@ -302,8 +445,13 @@ async fn steering_fixture(
                 "kind":"execute","status":"in_progress","title":"mcp.cortex.steer_worker",
                 "rawInput":{"server":"cortex","tool":"steer_worker","arguments":guidance["arguments"]},
                 "_meta":{"is_mcp_tool_call":true}});
-            wire::write_frame(acp_output, &json!({"jsonrpc":"2.0","method":"session/update",
-                "params":{"sessionId":session,"update":update}})).await.unwrap();
+            wire::write_frame(
+                acp_output,
+                &json!({"jsonrpc":"2.0","method":"session/update",
+                "params":{"sessionId":session,"update":update}}),
+            )
+            .await
+            .unwrap();
             wire::write_frame(acp_output, &json!({"jsonrpc":"2.0","id":701,"method":"session/request_permission",
                 "params":{"sessionId":session,"toolCall":{"toolCallId":call_id,"kind":"execute","status":"pending"},
                     "_meta":{"is_mcp_tool_approval":true},"options":[
@@ -311,9 +459,15 @@ async fn steering_fixture(
                         {"optionId":"cancel","name":"Cancel","kind":"reject_once"}]}})).await.unwrap();
             let approval = acp_input.recv().await.unwrap();
             assert_eq!(approval["id"], 701, "{approval}");
-            assert_eq!(approval["result"]["outcome"], json!({"outcome":"selected","optionId":"allow_once"}));
+            assert_eq!(
+                approval["result"]["outcome"],
+                json!({"outcome":"selected","optionId":"allow_once"})
+            );
             let accepted = rpc(&mut input, &mut output, 7, "tools/call", guidance.clone()).await;
-            assert_eq!(accepted["result"]["structuredContent"]["delivery"], "queued", "{accepted}");
+            assert_eq!(
+                accepted["result"]["structuredContent"]["delivery"], "queued",
+                "{accepted}"
+            );
             wire::write_frame(acp_output, &json!({"jsonrpc":"2.0","method":"session/update","params":{
                 "sessionId":session,"update":{"sessionUpdate":"tool_call_update","toolCallId":call_id,
                     "status":"completed","rawOutput":{"result":accepted["result"],"error":null}}}})).await.unwrap();
@@ -331,7 +485,10 @@ async fn steering_fixture(
                     "request_key":"refused-amendment","expected_plan":"0".repeat(64),
                     "changes":{"add_outcomes":[{"id":"refused","statement":"Carry the requested change to the next plan","deferred":"Needs follow-up planning"}]}}
             })).await;
-            assert!(refused.to_string().contains("active_plan_changed"), "{refused}");
+            assert!(
+                refused.to_string().contains("active_plan_changed"),
+                "{refused}"
+            );
         }
         if msg["text"] == "Add the burst follow-up" {
             let amended = rpc(&mut input, &mut output, 13, "tools/call", json!({
@@ -342,15 +499,24 @@ async fn steering_fixture(
                         "scope":["burst.txt"],"model":"auto","competencies":["testing"],"delivers":["burst_addition"]}],
                         "add_outcomes":[{"id":"burst_addition","statement":"The burst follow-up is delivered"}]}}
             })).await;
-            assert_eq!(amended["result"]["structuredContent"]["changed"], true, "{amended}");
+            assert_eq!(
+                amended["result"]["structuredContent"]["changed"], true,
+                "{amended}"
+            );
         }
         if msg["text"] == "Try the worker that finishes before tool admission" {
             let attempt = std::fs::read_to_string(".git/steer-target").unwrap();
             let args = json!({"name":"steer_worker","arguments":{"source_request":request,
                 "request_key":"finished-race","attempt":attempt,"text":"Do not deliver this."}});
             let refused = rpc(&mut input, &mut output, 8, "tools/call", args).await;
-            assert!(refused.to_string().contains("native_worker_not_live"), "{refused}");
-            assert!(snapshot["locked_nodes"].as_array().unwrap().contains(&json!("work")));
+            assert!(
+                refused.to_string().contains("native_worker_not_live"),
+                "{refused}"
+            );
+            assert!(snapshot["locked_nodes"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("work")));
             let amended = rpc(&mut input, &mut output, 11, "tools/call", json!({
                 "name":"steer_plan","arguments":{"source_request":request,
                     "request_key":"successive-amendment","expected_plan":snapshot["plan_digest"],
@@ -359,11 +525,21 @@ async fn steering_fixture(
                         "scope":["fourth.txt"],"model":"auto","competencies":["testing"],"delivers":["later_addition"]}],
                         "add_outcomes":[{"id":"later_addition","statement":"The later requirement is delivered"}]}}
             })).await;
-            assert_eq!(amended["result"]["structuredContent"]["nodes"],
-                json!({"added":["fourth"],"changed":[],"cancelled":[]}), "{amended}");
+            assert_eq!(
+                amended["result"]["structuredContent"]["nodes"],
+                json!({"added":["fourth"],"changed":[],"cancelled":[]}),
+                "{amended}"
+            );
         }
     }
-    format!("Steering reply: {}", messages.iter().filter_map(|m| m["text"].as_str()).collect::<Vec<_>>().join(" / "))
+    format!(
+        "Steering reply: {}",
+        messages
+            .iter()
+            .filter_map(|m| m["text"].as_str())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    )
 }
 
 /// Fill the goal-outcome fields the advertised contract requires when a fixture
@@ -379,7 +555,11 @@ fn contract_defaults(mut params: Value, mode: &str) -> Value {
         Some("plan_submit") if arguments["plan"]["outcomes"].is_null() => {
             arguments["plan"]["outcomes"] =
                 json!([{"id":"goal","statement":"The requested change is made"}]);
-            for task in arguments["plan"]["tasks"].as_array_mut().into_iter().flatten() {
+            for task in arguments["plan"]["tasks"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+            {
                 if task["delivers"].is_null() {
                     task["delivers"] = json!(["goal"]);
                 }
@@ -389,7 +569,9 @@ fn contract_defaults(mut params: Value, mode: &str) -> Value {
             arguments["outcomes"] = json!([{"id":"goal","status":"done","evidence":"fixture"}]);
         }
         Some("result_submit") if mode == "desktop-reviewer" || !arguments["verdict"].is_null() => {
-            if arguments["verdict"].as_str().is_some_and(|v| v.eq_ignore_ascii_case("APPROVE"))
+            if arguments["verdict"]
+                .as_str()
+                .is_some_and(|v| v.eq_ignore_ascii_case("APPROVE"))
                 && arguments["goal_coverage"].is_null()
             {
                 arguments["goal_coverage"] = json!([{"id":"goal","delivered":true}]);
@@ -446,15 +628,22 @@ fn reconciliation_fixture(mode: &str, scenario: &str, context: &Value) -> Option
     // The replaced failed check stays an open obligation until the owner answers.
     // "reconcile-repair-late" asks only once the runtime returned the refused
     // completion to the coordinator (ASK_USER_REQUIRED).
-    if (scenario == "reconcile-question"
-        || scenario == "reconcile-repair" && has("VERIFICATION_REVISED")
+    if (matches!(
+        scenario,
+        "reconcile-question" | "reconcile-question-file-menu" | "reconcile-question-edited"
+    ) || scenario == "reconcile-repair" && has("VERIFICATION_REVISED")
         || scenario == "reconcile-repair-late"
             && has("VERIFICATION_REVISED")
             && has("ASK_USER_REQUIRED"))
         && !has("USER_ANSWER_RECEIVED")
     {
+        let question = if scenario == "reconcile-question-file-menu" {
+            "How should we finish? Compare [Menu evidence](file-menu-evidence.txt:180:7)."
+        } else {
+            "How should we finish?"
+        };
         return Some(
-            json!({"name":"user_question_request","arguments":{"question":"How should we finish?","recommended":1,"options":["Explain and finish","Plan changes"],"request_key":"reconcile-question"}}),
+            json!({"name":"user_question_request","arguments":{"question":question,"recommended":1,"options":["Explain and finish","Plan changes"],"request_key":"reconcile-question"}}),
         );
     }
     if context["revision"] == 1 && !has("REPLAN_REQUEST_ACCEPTED") {
@@ -518,6 +707,33 @@ pub async fn main() {
     let mut session_cwds: HashMap<String, String> = HashMap::new();
     let mut input = BufReader::new(tokio::io::stdin());
     let mut output = tokio::io::stdout();
+    let logical_project_root = || -> std::path::PathBuf {
+        if std::fs::read_to_string("scenario.txt")
+            .map(|value| value.trim() != "peer-multi")
+            .unwrap_or(true)
+        {
+            return std::env::current_dir().unwrap();
+        }
+        let result = std::process::Command::new("/usr/bin/git")
+            .args(["rev-parse", "--git-common-dir"])
+            .output();
+        result
+            .ok()
+            .and_then(|result| {
+                if !result.status.success() {
+                    return None;
+                }
+                let raw = String::from_utf8_lossy(&result.stdout).trim().to_owned();
+                let git = std::path::Path::new(&raw);
+                let git = if git.is_absolute() {
+                    git.to_owned()
+                } else {
+                    std::env::current_dir().ok()?.join(git)
+                };
+                git.parent().map(std::path::Path::to_path_buf)
+            })
+            .unwrap_or_else(|| std::env::current_dir().unwrap())
+    };
     let mut external_graph = None;
     let mut count = 0;
     let mut permissions: HashMap<String, (Value, String)> = HashMap::new();
@@ -629,11 +845,21 @@ pub async fn main() {
                     continue;
                 }
                 "tools/call" if tool == "search_code" && args["pair"] == true => {
-                    let graph_id = external_graph.take().expect("graph did not reach the peer first");
-                    wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","id":id,"result":{"tool":"search_code"}}))
-                        .await.unwrap();
-                    wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","id":graph_id,"result":{"tool":"search_graph"}}))
-                        .await.unwrap();
+                    let graph_id = external_graph
+                        .take()
+                        .expect("graph did not reach the peer first");
+                    wire::write_frame(
+                        &mut output,
+                        &json!({"jsonrpc":"2.0","id":id,"result":{"tool":"search_code"}}),
+                    )
+                    .await
+                    .unwrap();
+                    wire::write_frame(
+                        &mut output,
+                        &json!({"jsonrpc":"2.0","id":graph_id,"result":{"tool":"search_graph"}}),
+                    )
+                    .await
+                    .unwrap();
                     continue;
                 }
                 "tools/call" if args["hold"] == true => {
@@ -646,7 +872,12 @@ pub async fn main() {
                 "tools/call" => json!({"tool":tool}),
                 _ => json!({}),
             };
-            wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","id":id,"result":result})).await.unwrap();
+            wire::write_frame(
+                &mut output,
+                &json!({"jsonrpc":"2.0","id":id,"result":result}),
+            )
+            .await
+            .unwrap();
             continue;
         }
         if mode == "external" || mode == "mismatch" {
@@ -676,7 +907,9 @@ pub async fn main() {
                 if mode == "stderr-exit" {
                     // More than the retained tail, then a synthetic secret in the last line.
                     eprintln!("{}", "x".repeat(20_000));
-                    eprintln!("fixture crash: apiKey=\"sk-fixture-abcdefghijklmnop0123\" Bearer fixture-bearer-value \u{1b}[0m session 89a921a6-3f1e-42ed-9a9e-aaec73cb7ed6");
+                    eprintln!(
+                        "fixture crash: apiKey=\"sk-fixture-abcdefghijklmnop0123\" Bearer fixture-bearer-value \u{1b}[0m session 89a921a6-3f1e-42ed-9a9e-aaec73cb7ed6"
+                    );
                     std::process::exit(5);
                 }
                 // A project holding `initialize-after` answers only once the marker
@@ -699,7 +932,9 @@ pub async fn main() {
                 if mode == "session-hang" {
                     continue;
                 }
-                if mode == "desktop-coordinator" && std::path::Path::new(".git/steer-regression-slow-start").exists() {
+                if mode == "desktop-coordinator"
+                    && std::path::Path::new(".git/steer-regression-slow-start").exists()
+                {
                     // This session starts more slowly than the steering prompt's
                     // own deadline. Its reply budget starts after configuration.
                     tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
@@ -767,7 +1002,10 @@ pub async fn main() {
                     Err(_) => acp,
                 };
                 session_metas.insert(sid.clone(), r["params"]["_meta"].clone());
-                session_cwds.insert(sid.clone(), r["params"]["cwd"].as_str().unwrap_or_default().to_owned());
+                session_cwds.insert(
+                    sid.clone(),
+                    r["params"]["cwd"].as_str().unwrap_or_default().to_owned(),
+                );
                 servers.insert(sid.clone(), listed.first().cloned().unwrap_or(Value::Null));
                 external_entries.insert(
                     sid.clone(),
@@ -801,7 +1039,9 @@ pub async fn main() {
                     if once {
                         std::fs::write("configure-crashed", "").unwrap();
                     }
-                    eprintln!("fixture adapter: configure crashed; token=sk-fixture-0123456789abcdefghijklmnop Authorization: Bearer fixture-bearer-value");
+                    eprintln!(
+                        "fixture adapter: configure crashed; token=sk-fixture-0123456789abcdefghijklmnop Authorization: Bearer fixture-bearer-value"
+                    );
                     std::process::exit(3);
                 }
                 let value = r["params"]["value"].as_str().unwrap().to_owned();
@@ -838,15 +1078,24 @@ pub async fn main() {
                 // A read-only session (a reviewer) cannot write there and is simply not recorded.
                 // A reviewer never writes it, even where its sandbox would allow the write:
                 // a reviewer's own project change refuses its review.
-                if std::path::Path::new("record-prompts").exists()
+                let logical_root = logical_project_root();
+                if (std::path::Path::new("record-prompts").exists()
+                    || logical_root.join("record-prompts").exists())
                     && !replayed
                     && mode != "desktop-reviewer"
                 {
                     use std::io::Write as _;
+                    let log_path = if std::fs::read_to_string("scenario.txt")
+                        .is_ok_and(|value| value.trim() == "peer-multi")
+                    {
+                        logical_root.join("prompt-log.jsonl")
+                    } else {
+                        std::path::PathBuf::from("prompt-log.jsonl")
+                    };
                     if let Ok(mut log) = std::fs::OpenOptions::new()
                         .create(true)
                         .append(true)
-                        .open("prompt-log.jsonl")
+                        .open(log_path)
                     {
                         let _ = writeln!(
                             log,
@@ -856,6 +1105,46 @@ pub async fn main() {
                     }
                 }
                 let raw = r["params"]["prompt"][0]["text"].as_str().unwrap_or("");
+                if matches!(
+                    mode.as_str(),
+                    "event-burst-permission" | "event-burst-cancel" | "event-burst-exit"
+                ) {
+                    for sequence in 0..384 {
+                        wire::write_frame(
+                            &mut output,
+                            &json!({"jsonrpc":"2.0","method":"session/update","params":{
+                                "sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk",
+                                "content":{"type":"text","text":sequence.to_string()}}
+                            }}),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    if mode == "event-burst-permission" {
+                        let request_id = json!("burst-permission");
+                        permissions.insert(request_id.to_string(), (id, sid.clone()));
+                        wire::write_frame(
+                            &mut output,
+                            &json!({"jsonrpc":"2.0","method":"session/request_permission","id":request_id,
+                                "params":{"sessionId":sid,"toolCall":{"title":"Burst fixture"},
+                                "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                    } else if mode == "event-burst-cancel" {
+                        held.insert(sid, id);
+                    } else {
+                        wire::write_frame(
+                            &mut output,
+                            &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
+                        )
+                        .await
+                        .unwrap();
+                        std::process::exit(0);
+                    }
+                    continue;
+                }
                 let base = if let Some(text) = session_metas
                     .get(&sid)
                     .and_then(|v| v["systemPrompt"].as_str())
@@ -886,10 +1175,16 @@ pub async fn main() {
                     assert_eq!(answer, "The fixture returned one sample.");
                     let receipt = terminal_fixture_call(&servers[&sid],
                         json!({"name":"answer_submit","arguments":{"text":answer,"request_key":"fixture-answer"}})).await;
-                    assert_eq!(receipt["structuredContent"]["state"], "ANSWER_READY", "{receipt}");
-                    wire::write_frame(&mut output,
-                        &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}))
-                        .await.unwrap();
+                    assert_eq!(
+                        receipt["structuredContent"]["state"], "ANSWER_READY",
+                        "{receipt}"
+                    );
+                    wire::write_frame(
+                        &mut output,
+                        &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
+                    )
+                    .await
+                    .unwrap();
                     continue;
                 }
                 if mode == "mcp-host" {
@@ -1060,18 +1355,288 @@ pub async fn main() {
                 .unwrap_or(Value::Null);
                 let is_second = assignment["node"] == "second";
                 let is_third = assignment["node"] == "third";
+                let full_scenario = std::fs::read_to_string("scenario.txt").unwrap_or_default();
+                if full_scenario.trim() == "peer-owner-wait" && mode == "desktop-coordinator" {
+                    let is_waiter = raw.contains("Owner wait source");
+                    let marker = if is_waiter {
+                        ".git/owner-wait-source-planned"
+                    } else {
+                        ".git/owner-wait-target-planned"
+                    };
+                    if !std::path::Path::new(marker).exists() {
+                        let tasks = if is_waiter {
+                            json!([
+                                {"id":"second","role":"general","objective":"Finish the existing safe change","dependencies":[],"scope":["other.txt"],"model":"auto"},
+                                {"id":"third","role":"general","objective":"Continue after the peer wait","dependencies":["second"],"scope":["third.txt"],"model":"auto"}
+                            ])
+                        } else {
+                            json!([{"id":"work","role":"general","objective":"Complete the peer result","dependencies":[],"scope":["work.txt"],"model":"auto"}])
+                        };
+                        let plan = contract_defaults(
+                            json!({"name":"plan_submit","arguments":{"request_key":"owner-wait-plan",
+                            "plan":{"tasks":tasks,"verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]}}}),
+                            mode,
+                        );
+                        let result = terminal_fixture_call(&servers[&sid], plan).await;
+                        assert!(result["structuredContent"]["state"].is_string(), "{result}");
+                        std::fs::write(marker, "ready").unwrap();
+                        wire::write_frame(
+                            &mut output,
+                            &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
+                        )
+                        .await
+                        .unwrap();
+                        continue;
+                    }
+                }
+                if full_scenario.trim() == "peer-owner-wait" && mode == "desktop-worker" {
+                    let node = assignment["node"].as_str().unwrap();
+                    std::fs::write(format!(".git/owner-wait-entered-{node}"), "ready").unwrap();
+                    if node != "third" {
+                        wait_checkout_yield_marker(&format!(".git/owner-wait-release-{node}"))
+                            .await;
+                    }
+                }
+                if full_scenario.trim() == "peer-yield" && mode == "desktop-coordinator" {
+                    let peer_turn = raw
+                        .contains("Handle the pending peer task messages supplied by the runtime.");
+                    let claimant = raw.contains("Yield claimant");
+                    let node = if claimant {
+                        "yield-claimant"
+                    } else {
+                        "yield-holder"
+                    };
+                    let planned = format!(".git/{node}-planned");
+                    if peer_turn || !std::path::Path::new(&planned).exists() {
+                        std::fs::write(".git/yield-coordinator-prompt", "entered").unwrap();
+                        if peer_turn || claimant {
+                            checkout_yield_fixture(&servers[&sid], peer_turn).await;
+                        }
+                        if !peer_turn {
+                            let plan = contract_defaults(
+                                json!({"name":"plan_submit","arguments":{"request_key":"yield-plan",
+                                "plan":{"tasks":[{"id":node,"role":"general","objective":"Change work.txt","dependencies":[],
+                                "scope":["work.txt"],"model":"auto"}],"verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]}}}),
+                                mode,
+                            );
+                            let result = terminal_fixture_call(&servers[&sid], plan).await;
+                            assert!(result["structuredContent"]["state"].is_string(), "{result}");
+                            std::fs::write(&planned, "ready").unwrap();
+                        }
+                        wire::write_frame(
+                            &mut output,
+                            &json!({"jsonrpc":"2.0","id":id,
+                            "result":{"stopReason":"end_turn"}}),
+                        )
+                        .await
+                        .unwrap();
+                        continue;
+                    }
+                }
+                if full_scenario.trim() == "peer-yield" && mode == "desktop-worker" {
+                    if assignment["node"] == "yield-holder" {
+                        std::fs::write(".git/yield-holder-entered", "ready").unwrap();
+                        wait_checkout_yield_marker(".git/yield-let-holder-finish").await;
+                    } else if assignment["node"] == "yield-claimant" {
+                        std::fs::write(".git/yield-claimant-entered", "ready").unwrap();
+                        wait_checkout_yield_marker(".git/yield-let-claimant-finish").await;
+                    }
+                }
+                if full_scenario.trim() == "peer-multi"
+                    && mode == "desktop-worker"
+                    && assignment["node"] == "peer-multi-a"
+                {
+                    let root = logical_project_root();
+                    std::fs::write(root.join("peer-multi-a-worker"), "entered").unwrap();
+                    let release = root.join("peer-multi-release");
+                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        while !release.exists() {
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                }
+                // Native no-paid peer coordination fixture.  Each coordinator must
+                // submit its own plan before the runtime will deliver a follow-up
+                // prompt.  Keep the exchange task-scoped: A asks B, B replies to A,
+                // and C never opens the private inbox.
+                if full_scenario.trim() == "peer-multi" && mode == "desktop-coordinator" {
+                    let role = if raw.contains("Coordinator A") {
+                        "a"
+                    } else if raw.contains("Coordinator B") {
+                        "b"
+                    } else if raw.contains("Coordinator C") {
+                        "c"
+                    } else {
+                        "unknown"
+                    };
+                    assert_ne!(
+                        role, "unknown",
+                        "peer-multi prompt did not identify its coordinator: {raw}"
+                    );
+                    let planned =
+                        logical_project_root().join(format!(".git/peer-multi-{role}-planned"));
+                    if !std::path::Path::new(&planned).exists() {
+                        if role == "a" {
+                            // Do this before plan_submit: the planner holds its
+                            // transaction while the tool call executes.
+                            let discovery = peer_coordination_call(
+                                &servers[&sid],
+                                json!({"action":"discover"}),
+                            )
+                            .await;
+                            let target = discovery["tasks"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .find(|task| task["description"] == "Coordinator B")
+                                .and_then(|task| task["runtime_task_id"].as_str())
+                                .expect("Coordinator B must be discoverable");
+                            let sent = peer_coordination_call(
+                                &servers[&sid],
+                                json!({
+                                    "action":"send","request_key":"peer-multi-ask","kind":"ask",
+                                    "target_task_id":target,
+                                    "body":"A asks B to confirm the shared checkout handoff."
+                                }),
+                            )
+                            .await;
+                            assert_eq!(sent["status"], "queued", "{sent}");
+                        }
+                        if role == "b" {
+                            // Consume A's ask before plan_submit acquires the
+                            // planner transaction on B's first prompt.
+                            let inbox =
+                                peer_coordination_call(&servers[&sid], json!({"action":"inbox"}))
+                                    .await;
+                            for message in inbox["messages"].as_array().unwrap() {
+                                if message["kind"] == "ask" {
+                                    let reply = peer_coordination_call(&servers[&sid], json!({
+                                        "action":"reply","message_id":message["message_id"],
+                                        "request_key":"peer-multi-reply",
+                                        "body":"B replies to A with the authenticated handoff confirmation."
+                                    })).await;
+                                    assert_eq!(reply["status"], "queued", "{reply}");
+                                    let root = logical_project_root();
+                                    std::fs::write(
+                                        root.join("peer-multi-result"),
+                                        format!(
+                                            "ask:{}:{}:{}\nreply:{}:{}:{}\n",
+                                            message["message_id"],
+                                            message["source_task_id"],
+                                            message["target_task_id"],
+                                            reply["message_id"],
+                                            reply["source_task_id"],
+                                            reply["target_task_id"]
+                                        ),
+                                    )
+                                    .unwrap();
+                                    break;
+                                }
+                            }
+                        }
+                        let plan = contract_defaults(
+                            json!({"name":"plan_submit","arguments":{
+                                "request_key":format!("peer-multi-plan-{role}"),
+                                "plan":{"tasks":[{"id":format!("peer-multi-{role}"),"role":"general",
+                                    "objective":"Record peer coordination","dependencies":[],
+                                    "scope":["work.txt"],"model":"auto"}],
+                                    "verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]}
+                            }}),
+                            mode,
+                        );
+                        let result = terminal_fixture_call(&servers[&sid], plan).await;
+                        assert!(result["structuredContent"]["state"].is_string(), "{result}");
+                        std::fs::write(&planned, "ready").unwrap();
+                        wire::write_frame(
+                            &mut output,
+                            &json!({"jsonrpc":"2.0","id":id,
+                            "result":{"stopReason":"end_turn"}}),
+                        )
+                        .await
+                        .unwrap();
+                        continue;
+                    }
+                    if role == "b" {
+                        let inbox =
+                            peer_coordination_call(&servers[&sid], json!({"action":"inbox"})).await;
+                        for message in inbox["messages"].as_array().unwrap() {
+                            if message["kind"] == "ask" {
+                                let reply = peer_coordination_call(&servers[&sid], json!({"action":"reply",
+                                    "message_id":message["message_id"],
+                                    "request_key":"peer-multi-reply",
+                                    "body":"B replies to A with the authenticated handoff confirmation."})).await;
+                                assert_eq!(reply["status"], "queued", "{reply}");
+                                break;
+                            }
+                        }
+                    } else if role == "a" {
+                        let inbox =
+                            peer_coordination_call(&servers[&sid], json!({"action":"inbox"})).await;
+                        for message in inbox["messages"].as_array().unwrap() {
+                            if message["kind"] == "reply" {
+                                let root = logical_project_root();
+                                std::fs::write(
+                                    root.join("peer-multi-result"),
+                                    format!(
+                                        "reply:{}:{}:{}\n",
+                                        message["message_id"],
+                                        message["source_task_id"],
+                                        message["target_task_id"]
+                                    ),
+                                )
+                                .unwrap();
+                                break;
+                            }
+                        }
+                    }
+                    // C deliberately does not call inbox; its task-scoped delivery
+                    // stream must remain free of A/B's private request.
+                    wire::write_frame(
+                        &mut output,
+                        &json!({"jsonrpc":"2.0","id":id,
+                        "result":{"stopReason":"end_turn"}}),
+                    )
+                    .await
+                    .unwrap();
+                    continue;
+                }
+                let routing_path = match full_scenario.as_str() {
+                    "routing-authors" => Some("docs/authors.md"),
+                    "routing-permission" => Some("src/permissions.conf"),
+                    _ => None,
+                };
+                if routing_path.is_some() && !replayed {
+                    use std::io::Write as _;
+                    let received = json!({"role":mode,"peer_pid":std::process::id(),"session_id":sid,"prompt_id":id});
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(".git/routing-prompts.jsonl")
+                        .unwrap()
+                        .write_all(format!("{received}\n").as_bytes())
+                        .unwrap();
+                }
                 // The runtime's single chat-language correction prompt: restate the
                 // withheld prose in the selected language, in the same session, and record
                 // the observed prompt (it never counts as a scenario prompt).
-                if raw.starts_with("Cortex chat-language correction.") && mode == "desktop-coordinator" {
+                if raw.starts_with("Cortex chat-language correction.")
+                    && mode == "desktop-coordinator"
+                {
                     assert!(raw.contains("\n\nWithheld text:\n"), "{raw}");
                     if !replayed {
                         use std::io::Write as _;
-                        std::fs::OpenOptions::new().create(true).append(true)
-                            .open(".git/language-correction").unwrap()
-                            .write_all(format!("{raw}\n---\n").as_bytes()).unwrap();
+                        std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(".git/language-correction")
+                            .unwrap()
+                            .write_all(format!("{raw}\n---\n").as_bytes())
+                            .unwrap();
                     }
-                    let scenario = std::fs::read_to_string(".git/language-stream").unwrap_or_default();
+                    let scenario =
+                        std::fs::read_to_string(".git/language-stream").unwrap_or_default();
                     let restated = if matches!(scenario.as_str(), "refusal" | "max_tokens") {
                         "Незаконченный перевод"
                     } else if raw.contains("Owner-selected response language: ru.") {
@@ -1079,36 +1644,51 @@ pub async fn main() {
                     } else {
                         "The import was scheduled after the checks finished.\n"
                     };
-                    let chunks = if scenario == "echo" { vec![&raw[..8], &raw[8..]] } else { vec![restated] };
+                    let chunks = if scenario == "echo" {
+                        vec![&raw[..8], &raw[8..]]
+                    } else {
+                        vec![restated]
+                    };
                     for chunk in chunks {
                         wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","method":"session/update",
                             "params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk",
                             "messageId":"fixture-language-correction","content":{"type":"text","text":chunk}}}}))
                             .await.unwrap();
                     }
-                    let stop = match scenario.as_str() { "refusal" | "max_tokens" => scenario.as_str(), _ => "end_turn" };
-                    wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":stop}}))
-                        .await.unwrap();
+                    let stop = match scenario.as_str() {
+                        "refusal" | "max_tokens" => scenario.as_str(),
+                        _ => "end_turn",
+                    };
+                    wire::write_frame(
+                        &mut output,
+                        &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":stop}}),
+                    )
+                    .await
+                    .unwrap();
                     continue;
                 }
                 let n = prompts.entry(sid.clone()).or_default();
                 if !replayed {
                     *n += 1;
                 }
-                let full_scenario = std::fs::read_to_string("scenario.txt").unwrap_or_default();
                 let language_fixture = full_scenario == "owner-language-probe";
                 if language_fixture && !replayed {
                     // Report only what came over session/prompt, not the base instructions.
-                    let directives: Vec<_> = raw.lines()
+                    let directives: Vec<_> = raw
+                        .lines()
                         .filter_map(|line| line.strip_prefix("Owner-selected response language: "))
                         .map(|line| line.split_once('.').unwrap_or((line, "")).0)
                         .collect();
-                    let capsule = raw.lines()
+                    let capsule = raw
+                        .lines()
                         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                         .find(|value| value["recipient"].is_object())
                         .unwrap_or_default();
-                    let has_event = |kind: &str| capsule["retained_decisions"].as_array()
-                        .is_some_and(|events| events.iter().any(|event| event["type"] == kind));
+                    let has_event = |kind: &str| {
+                        capsule["retained_decisions"]
+                            .as_array()
+                            .is_some_and(|events| events.iter().any(|event| event["type"] == kind))
+                    };
                     let phase = if mode != "desktop-coordinator" {
                         if mode == "desktop-reviewer" { "reviewer" } else { "worker" }
                     } else if raw.contains("\n\nLive steering snapshot") {
@@ -1128,7 +1708,8 @@ pub async fn main() {
                     } else {
                         "initial"
                     };
-                    let observation = format!("Owner language prompt: {phase}:{}", directives.join(","));
+                    let observation =
+                        format!("Owner language prompt: {phase}:{}", directives.join(","));
                     if phase == "recovery" {
                         // This retained checkpoint has no Workspace transcript binding.
                         std::fs::write(".git/owner-language-recovery", &observation).unwrap();
@@ -1151,24 +1732,38 @@ pub async fn main() {
                         continue;
                     }
                 }
+                let stage_steering = full_scenario.starts_with("stage-steering-");
                 let steering_regression = full_scenario.trim() == "active-steering-regression-hold";
                 let active_steering = full_scenario.trim() == "active-steering-hold";
                 let coordinator_stop = full_scenario.trim() == "active-steering-stop";
                 if mode == "desktop-coordinator" && full_scenario == "steering-planning-hold" {
-                    if let Some((_, guidance)) = raw.rsplit_once("\n\nOwner messages received while the work ran") {
+                    if let Some((_, guidance)) =
+                        raw.rsplit_once("\n\nOwner messages received while the work ran")
+                    {
                         assert!(guidance.contains("\n\n1. Add the first planning requirement\n\n2. Add the second planning requirement; deny-write: locked.txt"), "{guidance}");
                         let server = &servers[&sid];
-                        let proposal = contract_defaults(json!({"name":"plan_submit","arguments":{
+                        let proposal = contract_defaults(
+                            json!({"name":"plan_submit","arguments":{
                             "request_key":"plan-from-planning-burst","plan":{
                                 "tasks":[{"id":"work","role":"general","objective":"Deliver both planning requirements",
                                     "dependencies":[],"scope":["work.txt"],"model":"auto","delivers":["goal","first_owner","second_owner"]}],
                                 "outcomes":[{"id":"goal","statement":"The requested change is made"},
                                     {"id":"first_owner","statement":"The first planning requirement is delivered"},
                                     {"id":"second_owner","statement":"The second planning requirement is delivered"}],
-                                "verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]}}}), mode);
+                                "verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]}}}),
+                            mode,
+                        );
                         let result = terminal_fixture_call(server, proposal).await;
-                        assert!(result["structuredContent"]["revision"].is_number(), "{result}");
-                        wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})).await.unwrap();
+                        assert!(
+                            result["structuredContent"]["revision"].is_number(),
+                            "{result}"
+                        );
+                        wire::write_frame(
+                            &mut output,
+                            &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
+                        )
+                        .await
+                        .unwrap();
                         continue;
                     }
                     if !replayed && !std::path::Path::new(".git/steer-planning-release").exists() {
@@ -1222,13 +1817,29 @@ pub async fn main() {
                     let text = if language_fixture {
                         assert_eq!(snapshot["owner_messages"][0]["text"], "Language fixture steering");
                         "Steering reply observed.".to_owned()
+                    } else if full_scenario.trim() == "peer-owner-wait" {
+                        let source = snapshot["owner_messages"][0]["request"].clone();
+                        let discovery = terminal_fixture_call(&servers[&sid],
+                            json!({"name":"peer_coordination","arguments":{"action":"discover"}})).await;
+                        let target = discovery["structuredContent"]["tasks"].as_array().unwrap().iter()
+                            .find(|t| t["description"] == "Owner wait target").unwrap();
+                        let receipt = terminal_fixture_call(&servers[&sid],json!({"name":"peer_coordination",
+                            "arguments":{"action":"wait_for_task","request_key":"record-owner-wait",
+                            "source_request":source,"target_task_id":target["runtime_task_id"],"until":"completed"}})).await;
+                        assert_eq!(receipt["structuredContent"]["status"],"waiting");
+                        "I will continue after the target completes.".to_owned()
                     } else if full_scenario.trim() == "settings-ru" {
                         assert!(raw.contains("Owner-selected response language: ru."));
                         assert!(!base.contains("Owner-selected response language:"));
                         assert_eq!(models.get(&sid).map(String::as_str), Some("fixture-other"));
                         "Подтверждены модель и язык общения.".to_owned()
                     } else {
-                        steering_fixture(&servers[&sid], &snapshot, &sid, &mut output, &mut frames).await
+                        let reply = steering_fixture(&servers[&sid], &snapshot, &sid, &mut output, &mut frames).await;
+                        if stage_steering {
+                            "I will apply that instruction to the stage step only.".to_owned()
+                        } else {
+                            reply
+                        }
                     };
                     wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,
                         "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}})).await.unwrap();
@@ -1238,17 +1849,24 @@ pub async fn main() {
                 }
                 if active_steering && mode == "desktop-worker" && is_third {
                     assert_eq!(assignment["objective"], "Use the amended pending objective");
-                    assert!(!raw.contains("Use the directed output."), "another worker's guidance leaked into the brief");
+                    assert!(
+                        !raw.contains("Use the directed output."),
+                        "another worker's guidance leaked into the brief"
+                    );
                 }
-                let guided = active_steering && mode == "desktop-worker"
+                let guided = active_steering
+                    && mode == "desktop-worker"
                     && raw.contains("Coordinator guidance, oldest first");
                 if guided {
                     assert_eq!(*n, 2, "guidance must reach the original worker session");
                     assert!(raw.contains("Use the directed output."));
                     std::fs::write(".git/steer-guided", "same-session").unwrap();
                 }
-                if coordinator_stop && mode == "desktop-worker" && assignment["node"] == "work"
-                    && assignment["objective"] == "Change work.txt" && *n == 1
+                if coordinator_stop
+                    && mode == "desktop-worker"
+                    && assignment["node"] == "work"
+                    && assignment["objective"] == "Change work.txt"
+                    && *n == 1
                 {
                     let server = &servers[&sid];
                     let command = terminal_fixture_call(server, json!({"name":"command_run","arguments":{
@@ -1256,15 +1874,47 @@ pub async fn main() {
                         "timeout_seconds":100}})).await;
                     let reference = &command["structuredContent"]["tool_call_ref"];
                     assert!(reference.is_string(), "{command}");
-                    terminal_fixture_call(server, json!({"name":"command_wait","arguments":{
-                        "tool_call_ref":reference,"request_key":"park-stopped-worker"}})).await;
-                    wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})).await.unwrap();
+                    terminal_fixture_call(
+                        server,
+                        json!({"name":"command_wait","arguments":{
+                        "tool_call_ref":reference,"request_key":"park-stopped-worker"}}),
+                    )
+                    .await;
+                    wire::write_frame(
+                        &mut output,
+                        &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
+                    )
+                    .await
+                    .unwrap();
+                    continue;
+                }
+                if stage_steering
+                    && full_scenario.ends_with("-hold")
+                    && mode == "desktop-worker"
+                    && assignment["node"] == "work"
+                    && !replayed
+                    && !std::path::Path::new(".git/stage-steering-release").exists()
+                {
+                    std::fs::write(".git/stage-steering-dependency-held", "").unwrap();
+                    releasable.insert(sid.clone(), r.clone());
+                    held.insert(sid, id);
                     continue;
                 }
                 if (active_steering || steering_regression || (coordinator_stop && is_second))
-                    && mode == "desktop-worker" && (is_second || assignment["node"] == "work") && *n == 1 && !replayed
+                    && mode == "desktop-worker"
+                    && (is_second || assignment["node"] == "work")
+                    && *n == 1
+                    && !replayed
                 {
-                    std::fs::write(if is_second {".git/steer-second-held"} else {".git/steer-first-worker-held"}, "ready").unwrap();
+                    std::fs::write(
+                        if is_second {
+                            ".git/steer-second-held"
+                        } else {
+                            ".git/steer-first-worker-held"
+                        },
+                        "ready",
+                    )
+                    .unwrap();
                     releasable.insert(sid.clone(), r.clone());
                     held.insert(sid, id);
                     continue;
@@ -1272,8 +1922,11 @@ pub async fn main() {
                 // Local handoff journey (`handoff-*`): the independent branch `c` keeps its
                 // original assignment running (held) until the scenario drops `hold`.
                 let handoff_fixture = full_scenario.starts_with("handoff-");
-                if handoff_fixture && full_scenario.contains("hold") && mode == "desktop-worker"
-                    && assignment["node"] == "c" && !replayed
+                if handoff_fixture
+                    && full_scenario.contains("hold")
+                    && mode == "desktop-worker"
+                    && assignment["node"] == "c"
+                    && !replayed
                 {
                     std::fs::write(".git/handoff-c-entered", "ready").unwrap();
                     releasable.insert(sid.clone(), r.clone());
@@ -1283,8 +1936,11 @@ pub async fn main() {
                 // `handoff-restart-*`: the coordinator's handoff turn itself stays open (held) so the
                 // wait branches (A: handoff, B: dependency) can be read from the live service, and
                 // across a real service restart, until the scenario drops `hold`.
-                if handoff_fixture && full_scenario.contains("restart") && full_scenario.contains("hold")
-                    && mode == "desktop-coordinator" && !replayed
+                if handoff_fixture
+                    && full_scenario.contains("restart")
+                    && full_scenario.contains("hold")
+                    && mode == "desktop-coordinator"
+                    && !replayed
                     && raw.contains("A failed worker needs a scoped handoff.")
                 {
                     std::fs::write(".git/handoff-coordinator-held", "ready").unwrap();
@@ -1349,7 +2005,13 @@ pub async fn main() {
                     if let Some(command) = servers.get(&sid).and_then(|s| s["command"].as_str()) {
                         let server = &servers[&sid];
                         let mut relay = tokio::process::Command::new(command)
-                            .args(server["args"].as_array().into_iter().flatten().filter_map(|v| v.as_str()))
+                            .args(
+                                server["args"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|v| v.as_str()),
+                            )
                             .stdin(std::process::Stdio::piped())
                             .stdout(std::process::Stdio::piped())
                             .kill_on_drop(true)
@@ -1442,8 +2104,26 @@ pub async fn main() {
                     "compaction-coordinator" | "compaction-claude"
                 ) && mode == "desktop-coordinator")
                     || (full_scenario == "compaction-worker" && mode == "desktop-worker");
-                if compact && *n == 1 {
-                    assert!(raw.contains("Never lose constraint α"));
+                let compact_wait = mode == "desktop-worker"
+                    && matches!(
+                        full_scenario.as_str(),
+                        "question-compaction" | "command-wait-compaction"
+                    );
+                if compact && *n == 1 || compact_wait && *n == 2 {
+                    if full_scenario == "question-compaction" {
+                        assert_eq!(raw.rsplit("\n\n").next(), Some("custom free text"));
+                    } else if full_scenario == "command-wait-compaction" {
+                        let wake = raw.rsplit("\n\n").next().unwrap();
+                        assert!(
+                            wake.contains(
+                                "Cortex continued this assignment after the command you selected"
+                            ) && wake.contains("\"exit_code\":0")
+                                && wake.contains("\"state\":\"exited\""),
+                            "{raw}"
+                        );
+                    } else {
+                        assert!(raw.contains("Never lose constraint α"));
+                    }
                     for (kind, status) in [
                         ("tool_call", "in_progress"),
                         ("tool_call_update", "completed"),
@@ -1458,13 +2138,38 @@ pub async fn main() {
                             "update":{"sessionUpdate":kind,"toolCallId":"compact-once","title":"Not ordinary tool evidence",
                                 "status":status,"_meta":meta}}})).await.unwrap();
                     }
+                    let stop = if full_scenario == "question-compaction" {
+                        "max_tokens"
+                    } else {
+                        "end_turn"
+                    };
                     wire::write_frame(
                         &mut output,
-                        &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
+                        &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":stop}}),
                     )
                     .await
                     .unwrap();
                     continue;
+                }
+                if compact_wait && *n > 1 {
+                    assert_eq!(
+                        *n, 3,
+                        "expect the wait delivery once, then one compaction continuation"
+                    );
+                    assert_eq!(
+                        raw.rsplit("\n\n").next(),
+                        Some(
+                            "Continue from the rebuilt recovery capsule after observed compaction. Do not replay effects."
+                        )
+                    );
+                    assert!(
+                        raw.lines().any(|line| serde_json::from_str::<Value>(line)
+                            .ok()
+                            .is_some_and(|capsule| capsule["original_goal"].is_string()
+                                && capsule["recipient"].is_object())),
+                        "{raw}"
+                    );
+                    assert!(raw.contains("NATIVE_CONTEXT_COMPACTED"), "{raw}");
                 }
                 if compact {
                     assert_eq!(*n, 2);
@@ -1530,6 +2235,15 @@ pub async fn main() {
                     std::process::exit(17);
                 }
                 let automatic = if mode.starts_with("desktop-") {
+                    if mode == "desktop-worker"
+                        && matches!(scenario.trim(), "question" | "question-term")
+                        && raw.ends_with("\n\nDetailed\n\nRestart delivery proof")
+                    {
+                        use std::io::Write;
+                        let mut receipt = std::fs::OpenOptions::new().create(true).append(true)
+                            .open("worker-question-answer-received").unwrap();
+                        writeln!(receipt, "{sid}").unwrap();
+                    }
                     let proposal = std::fs::read_to_string("proposal.json").ok();
                     let params = if language_fixture && mode == "desktop-coordinator" {
                         match (context["state"].as_str(), context["revision"].as_u64()) {
@@ -1578,9 +2292,24 @@ pub async fn main() {
                             .unwrap_or_default()
                             .trim()
                             .to_owned();
-                        json!({"name":"handoff_retry","arguments":{"request_key":"handoff-a","node":"a",
-                            "previous_assignment":previous,"role":"general",
-                            "objective":"Finish the producer output","scope":["a.txt"]}})
+                        if full_scenario.contains("scope-recovery") {
+                            json!({"name":"handoff_retry","arguments":{"request_key":"handoff-a","node":"a",
+                                "previous_assignment":previous,
+                                "objective":"Fix the navigation defect and repeat the check.","scope":["src/form.rs"],
+                                "replan_reason":"Back navigation clears the saved status."}})
+                        } else {
+                            json!({"name":"handoff_retry","arguments":{"request_key":"handoff-a","node":"a",
+                                "previous_assignment":previous,"role":"general",
+                                "objective":"Finish the producer output","scope":["a.txt"]}})
+                        }
+                    } else if mode == "desktop-coordinator" && full_scenario.contains("handoff-scope-recovery")
+                        && context["state"] == "PLANNING"
+                        && raw.contains("Needed write paths: [\"src/form.rs\"]. Recorded reason: Back navigation clears the saved status.")
+                    {
+                        std::fs::write(".git/handoff-scope-received", "ready").unwrap();
+                        json!({"name":"plan_submit","arguments":{"request_key":"scope-plan","plan":{"tasks":[
+                            {"id":"repair","role":"general","objective":"Repair browser back navigation.","dependencies":[],"scope":["src/form.rs"],"model":"auto"}],
+                            "verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]}}})
                     } else if mode == "desktop-coordinator" && handoff_fixture
                         && context["state"] == "PLANNING" && context["revision"].as_u64() == Some(0)
                     {
@@ -1599,6 +2328,22 @@ pub async fn main() {
                         && context["state"] == "RECONCILING"
                     {
                         json!({"name":"synthesis_submit","arguments":{"text":"Typed output fixture complete."}})
+                    } else if mode == "desktop-coordinator" && stage_steering {
+                        if context["state"] == "RECONCILING" {
+                            let output = std::fs::read_to_string("stage.txt").unwrap();
+                            json!({"name":"synthesis_submit","arguments":{"text":format!("Stage output: {output}"),"request_key":"stage-synthesis"}})
+                        } else {
+                            let mut stage = stage_steering_node(STAGE_STEERING_ORIGINAL);
+                            stage["model"] = json!("auto");
+                            json!({"name":"plan_submit","arguments":{"request_key":"stage-plan","plan":{
+                                "tasks":[
+                                    {"id":"work","role":"general","objective":"Write the independent output","dependencies":[],"scope":["work.txt"],"model":"auto"},
+                                    stage
+                                ],
+                                "verification":[["/usr/bin/cmp","expected-stage.txt","stage.txt"],
+                                    ["/usr/bin/cmp","expected-work.txt","work.txt"]]
+                            }}})
+                        }
                     } else if mode == "desktop-coordinator" && full_scenario == "repair-failed-test"
                     {
                         if context["state"] == "RECONCILING" {
@@ -1628,6 +2373,12 @@ pub async fn main() {
                         json!({"name":"answer_submit","arguments":{
                             "text":"The new session can answer without changing the old project.",
                             "request_key":"legacy-open-answer"}})
+                    } else if mode == "desktop-coordinator" && routing_path.is_some()
+                        && context["state"] == "RECONCILING"
+                    {
+                        json!({"name":"synthesis_submit","arguments":{
+                            "text":"The requested change passed an independent review and its verification check.",
+                            "request_key":"routing-synthesis"}})
                     } else if mode == "desktop-coordinator" && proposal.is_some() {
                         if *n == 1 {
                             json!({"name":"user_question_request","arguments":serde_json::from_str::<Value>(&proposal.unwrap()).unwrap()})
@@ -1669,6 +2420,16 @@ pub async fn main() {
                             .trim()
                             == "slow-check";
                         let mut tasks = json!([{"id":"work","role":"general","objective":"Change work.txt","dependencies":[],"scope":["work.txt"],"model":"auto"}]);
+                        if let Some(path) = routing_path {
+                            let objective = if full_scenario == "routing-authors" {
+                                "Correct the spelling of an author's name in docs/authors.md"
+                            } else {
+                                "Restrict privileged workspace configuration changes to owners in src/permissions.conf"
+                            };
+                            assert!(raw.contains(objective), "the owner request must reach the planner");
+                            tasks[0]["objective"] = json!(objective);
+                            tasks[0]["scope"] = json!([path]);
+                        }
                         if full_scenario.starts_with("typed-deliverables") && context["revision"].as_u64().is_some_and(|v| v > 0) {
                             tasks[0]["id"] = json!(format!("typed-replan-{}", context["revision"]));
                         }
@@ -1712,7 +2473,7 @@ pub async fn main() {
                         } else {
                             json!({"name":"plan_submit","arguments":{"request_key":if coordinator_stop && context["revision"] == 1 {"stop-replacement-plan"} else {"plan"},"plan":{
                             "tasks":tasks,
-                            "verification":if slow {json!([["/bin/sh", VERIFICATION_STOP_SCRIPT]])} else if (full_scenario=="reconcile-repair" || full_scenario=="reconcile-repair-late") && context["revision"]==0 { json!([["/bin/false"]]) } else {json!([["/usr/bin/cmp","/dev/null","/dev/null"]])}}}})
+                            "verification":if let Some(path) = routing_path {json!([["/usr/bin/cmp","expected.txt",path]])} else if slow {json!([["/bin/sh", VERIFICATION_STOP_SCRIPT]])} else if (full_scenario=="reconcile-repair" || full_scenario=="reconcile-repair-late") && context["revision"]==0 { json!([["/bin/false"]]) } else {json!([["/usr/bin/cmp","/dev/null","/dev/null"]])}}}})
                         }
                     } else if mode == "desktop-worker"
                         && full_scenario == "reconcile-worker-replan"
@@ -1760,7 +2521,7 @@ pub async fn main() {
                         json!({"name":"ask_question","arguments":{"questions":[
                             {"recommended":2,"question":"Which output?","options":["Detailed","Brief"]},
                             {"question":"Which language?","recommended":1,"options":["English","Russian"]}],"request_key":"batch"}})
-                    } else if matches!(scenario.trim(), "question" | "question-exit") && *n == 1 {
+                    } else if matches!(scenario.trim(), "question" | "question-term" | "question-exit" | "question-compaction") && *n == 1 {
                         json!({"name":"ask_question","arguments":{"recommended":2,"question":"Which output?","options":["Detailed","Brief"],"request_key":"question"}})
                     } else {
                         if scenario.trim() == "access-retry" {
@@ -1786,7 +2547,32 @@ pub async fn main() {
                         let failing_explorer = handoff_fixture && mode == "desktop-worker"
                             && assignment["node"] == "a"
                             && assignment["role"].as_str().is_some_and(|r| r.contains("explorer"));
-                        if language_fixture && mode == "desktop-worker" && assignment["node"] != "first" {
+                        let stage_result = if stage_steering && mode == "desktop-worker" && assignment["node"] == "stage" {
+                            let value = match assignment["objective"].as_str() {
+                                Some(STAGE_STEERING_OBJECTIVE) => "stage-only",
+                                Some(STAGE_STEERING_ORIGINAL) => "default",
+                                _ => panic!("unexpected stage steering objective"),
+                            };
+                            let effect = terminal_fixture_call(&servers[&sid], json!({
+                                "name":"project_write","arguments":{
+                                    "path":"stage.txt","content":value,"expected_sha256":"absent","request_key":"write-stage-output"}
+                            })).await;
+                            assert!(effect["structuredContent"]["sha256"].is_string(), "{effect}");
+                            Some(format!("Stage output: {value}"))
+                        } else {
+                            None
+                        };
+                        if let Some(path) = routing_path {
+                            let expected = std::fs::read_to_string("expected.txt").unwrap();
+                            if mode == "desktop-worker" {
+                                assert_ne!(std::fs::read_to_string(path).unwrap(), expected);
+                                std::fs::write(path, expected).unwrap();
+                            } else {
+                                assert_eq!(mode, "desktop-reviewer");
+                                assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+                                assert!(raw.contains(path), "the review packet must name the changed path");
+                            }
+                        } else if language_fixture && mode == "desktop-worker" && assignment["node"] != "first" {
                             // A material change is needed to exercise independent review, not its no-change waiver.
                             std::fs::write("work.txt", assignment["node"].as_str().unwrap()).unwrap();
                         } else if handoff_fixture && mode == "desktop-worker" && !consultant {
@@ -1795,8 +2581,28 @@ pub async fn main() {
                                 let file = if ["a", "b", "c"].contains(&node) { format!("{node}.txt") } else { "work.txt".to_owned() };
                                 std::fs::write(file, "handoff").unwrap();
                             }
+                        } else if mode == "desktop-worker" && !consultant
+                            && full_scenario == "reconcile-question-edited"
+                        {
+                            let read = terminal_fixture_call(
+                                &servers[&sid],
+                                json!({"name":"project_read","arguments":{"path":"work.txt"}}),
+                            ).await;
+                            let expected = read["structuredContent"]["full_content_sha256"]
+                                .as_str()
+                                .expect("complete fixture file read");
+                            let write = terminal_fixture_call(
+                                &servers[&sid],
+                                json!({"name":"project_write","arguments":{
+                                    "path":"work.txt",
+                                    "expected_sha256":expected,
+                                    "content":"after inline diff fixture\n",
+                                    "request_key":"conversation-edited-fixture"
+                                }}),
+                            ).await;
+                            assert_eq!(write["structuredContent"]["outcome"], "written", "{write}");
                         } else if mode == "desktop-worker" && !consultant && !language_fixture
-                            && full_scenario != "typed-deliverables-auto"
+                            && full_scenario != "typed-deliverables-auto" && stage_result.is_none()
                         {
                             std::fs::write(
                                 if is_second {
@@ -1874,6 +2680,9 @@ pub async fn main() {
                             ));
                         }
                         let mut arguments = json!({"report":report,"summary":"Fixture result.","checks":[],"request_key":"result"});
+                        if let Some(summary) = stage_result {
+                            arguments["summary"] = json!(summary);
+                        }
                         if mode == "desktop-worker"
                             && (full_scenario.starts_with("reconcile-")
                                 || full_scenario.starts_with("incoming-language-"))
@@ -1886,7 +2695,7 @@ pub async fn main() {
                             arguments["objective_status"] = json!("partial");
                             // A plain technical failure (no named host, no handoff): the owner-language journey
                             // expects the ordinary coordinator continuation after it, not a handoff turn.
-                            arguments["blocker"] = json!({"kind":"tool_unavailable","detail":"Fixture technical failure"});
+                            arguments["blocker"] = json!({"kind":"tool_unavailable","capability":"fixture test runner","detail":"The fixture test runner was not found on the command path."});
                             arguments["remaining"] = json!(["Deliver fixture work"]);
                         }
                         if failing_explorer {
@@ -1895,7 +2704,7 @@ pub async fn main() {
                             arguments["blocker"] = if full_scenario.contains("outage") {
                                 // `handoff-restart-outage-*`: an outage of a supported host instead of a handoff;
                                 // the runtime parks A in an external wait with a scheduled recheck.
-                                json!({"kind":"tool_unavailable","detail":"curl: (7) Failed to connect to api.github.com port 443: Connection refused"})
+                                json!({"kind":"tool_unavailable","capability":"curl access to the GitHub API","detail":"curl: (7) Failed to connect to api.github.com port 443: Connection refused"})
                             } else {
                                 json!({"kind":"other_role_work","detail":"A writer role must produce the output; the explorer is read-only."})
                             };
@@ -1956,10 +2765,28 @@ pub async fn main() {
                 {
                     let mut params: Value = serde_json::from_str(&text[5..]).unwrap();
                     let expected = params.as_object_mut().unwrap().remove("__fixture_expect");
-                    let delayed_terminal_ack = params.as_object_mut().unwrap()
-                        .remove("__fixture_delayed_terminal_ack") == Some(Value::Bool(true));
+                    let capture_reply = params
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("__fixture_capture_reply")
+                        == Some(Value::Bool(true));
+                    let delayed_terminal_ack = params
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("__fixture_delayed_terminal_ack")
+                        == Some(Value::Bool(true));
+                    let drop_terminal_ack = params
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("__fixture_drop_terminal_ack")
+                        == Some(Value::Bool(true));
                     // A fixture that tests a missing contract field opts out of the defaults.
-                    if params.as_object_mut().unwrap().remove("__no_defaults").is_none() {
+                    if params
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("__no_defaults")
+                        .is_none()
+                    {
                         params = contract_defaults(params, mode);
                     }
                     // Fixture-only message chunks streamed before the tool call and after its reply.
@@ -2024,113 +2851,158 @@ pub async fn main() {
                     let tools = listing["result"]["tools"].as_array().unwrap();
                     for tool in tools {
                         let name = tool["name"].as_str().expect("tool name");
-                        assert!([
-                        "read_skill",
-                        "list_project_skills",
-                        "answer_submit",
-                        "synthesis_submit",
-                        "verification_submit",
-                        "replan_request",
-                        "scope_request",
-                        "escalation_request",
-                        "ask_question",
-                        "user_question_request",
-                        "owner_decision_retry",
-                        "handoff_retry",
-                        "plan_submit",
-                        "sprint_plan_submit",
-                        "list_route_options",
-                        "result_submit",
-                        "create_draft",
-                        "draft_write",
-                        "write_report",
-                        "list_reports",
-                        "read_report",
-                        "read_workspace_item",
-                        "release_verification_set",
-                        "workspace_task_create_propose",
-                        "workspace_task_edit_propose",
-                        "read_draft",
-                        "tools_discover",
-                        "outside_command",
-                        "outside_write",
-                        "list_sources",
-                        "read_source",
-                        "project_read",
-                        "project_write",
-                        "project_edit",
-                        "project_git",
-                        "command_run",
-                        "command_status",
-                        "command_wait",
-                        "external_job_wait",
-                        "read_large_output",
-                        "access_request",
-                        "shared_file_coordination",
-                        "project_mkdir",
-                        "project_delete",
-                        "project_skill_link",
-                        "task_get_context",
-                        "read_capsule",
-                        "check_preflight",
-                        "sprint_graph",
-                        "sprint_task_result",
-                        "sprint_revision_submit",
-                        "read_batch"
-                    ]
-                        .contains(&name), "unexpected fixture tool: {name}");
+                        assert!(
+                            [
+                                "read_skill",
+                                "list_project_skills",
+                                "answer_submit",
+                                "synthesis_submit",
+                                "verification_submit",
+                                "replan_request",
+                                "scope_request",
+                                "escalation_request",
+                                "ask_question",
+                                "user_question_request",
+                                "owner_decision_retry",
+                                "handoff_retry",
+                                "plan_submit",
+                                "sprint_plan_submit",
+                                "list_route_options",
+                                "result_submit",
+                                "create_draft",
+                                "draft_write",
+                                "write_report",
+                                "list_reports",
+                                "read_report",
+                                "read_workspace_item",
+                                "release_verification_set",
+                                "workspace_task_create_propose",
+                                "workspace_task_edit_propose",
+                                "read_draft",
+                                "tools_discover",
+                                "outside_command",
+                                "outside_write",
+                                "list_sources",
+                                "read_source",
+                                "project_read",
+                                "project_write",
+                                "project_edit",
+                                "project_git",
+                                "command_run",
+                                "command_status",
+                                "command_wait",
+                                "external_job_wait",
+                                "read_large_output",
+                                "access_request",
+                                "shared_file_coordination",
+                                "peer_coordination",
+                                "project_mkdir",
+                                "project_delete",
+                                "project_skill_link",
+                                "task_get_context",
+                                "read_capsule",
+                                "check_preflight",
+                                "sprint_graph",
+                                "sprint_task_result",
+                                "sprint_revision_submit",
+                                "read_batch"
+                            ]
+                            .contains(&name),
+                            "unexpected fixture tool: {name}"
+                        );
                     }
                     if mode == "native-host" && params["name"] == "__fixture_pipelined_calls" {
                         // Distinct newline-delimited MCP requests on one relay during
                         // this one ACP prompt. Deliberately send every frame before any
                         // response is read, then verify by ID instead of by arrival order.
-                        let (calls, sequential) = (&params["arguments"]["calls"], params["arguments"]["sequential"] == true);
+                        let (calls, sequential) = (
+                            &params["arguments"]["calls"],
+                            params["arguments"]["sequential"] == true,
+                        );
                         let mut pending = std::collections::BTreeMap::new();
-                        fn check_reply(pending: &mut std::collections::BTreeMap<String, Value>, reply: Value) {
-                            let expected = pending.remove(&reply["id"].to_string()).expect("unexpected or duplicate reply ID");
+                        fn check_reply(
+                            pending: &mut std::collections::BTreeMap<String, Value>,
+                            reply: Value,
+                        ) {
+                            let expected = pending
+                                .remove(&reply["id"].to_string())
+                                .expect("unexpected or duplicate reply ID");
                             assert_eq!(reply["jsonrpc"], "2.0");
                             if reply["id"] == "revoked-batch" {
                                 let metadata = json!({"id":reply["id"],"code":reply["error"]["data"]["code"],
                                     "has_result":reply.get("result").is_some()});
-                                std::fs::write("mcp-revocation-observed.tmp", metadata.to_string()).unwrap();
-                                std::fs::rename("mcp-revocation-observed.tmp", "mcp-revocation-observed.json").unwrap();
+                                std::fs::write("mcp-revocation-observed.tmp", metadata.to_string())
+                                    .unwrap();
+                                std::fs::rename(
+                                    "mcp-revocation-observed.tmp",
+                                    "mcp-revocation-observed.json",
+                                )
+                                .unwrap();
                             }
                             for (pointer, value) in expected.as_object().unwrap() {
-                                assert_eq!(reply.pointer(pointer), Some(value), "{pointer}: {reply}");
+                                assert_eq!(
+                                    reply.pointer(pointer),
+                                    Some(value),
+                                    "{pointer}: {reply}"
+                                );
                                 if pointer.starts_with("/error/") {
-                                    assert!(reply.get("result").is_none(), "refusal leaked a result body");
+                                    assert!(
+                                        reply.get("result").is_none(),
+                                        "refusal leaked a result body"
+                                    );
                                 }
                             }
                         }
                         for item in calls.as_array().unwrap() {
                             let rpc_id = item["id"].clone();
-                            assert!(pending.insert(rpc_id.to_string(), item["expect"].clone()).is_none());
+                            assert!(pending
+                                .insert(rpc_id.to_string(), item["expect"].clone())
+                                .is_none());
                             wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":rpc_id,
                                 "method":"tools/call","params":{"name":item["tool"],"arguments":item["arguments"]}}))
                                 .await.unwrap();
                             if sequential {
-                                check_reply(&mut pending, wire::read_frame(&mut stdout).await.unwrap().unwrap());
+                                check_reply(
+                                    &mut pending,
+                                    wire::read_frame(&mut stdout).await.unwrap().unwrap(),
+                                );
                             }
                         }
                         while !pending.is_empty() {
-                            check_reply(&mut pending, wire::read_frame(&mut stdout).await.unwrap().unwrap());
+                            check_reply(
+                                &mut pending,
+                                wire::read_frame(&mut stdout).await.unwrap().unwrap(),
+                            );
                         }
                         drop(stdin);
                         assert!(relay.wait().await.unwrap().success());
-                        wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","id":id,
-                            "result":{"stopReason":"end_turn"}})).await.unwrap();
+                        wire::write_frame(
+                            &mut output,
+                            &json!({"jsonrpc":"2.0","id":id,
+                            "result":{"stopReason":"end_turn"}}),
+                        )
+                        .await
+                        .unwrap();
                         continue;
                     }
-                    if *n == 1 && std::path::Path::new(".git/language-stream").exists()
+                    if *n == 1
+                        && std::path::Path::new(".git/language-stream").exists()
                         && matches!(mode, "desktop-coordinator" | "desktop-worker")
                     {
                         let chunks = if mode == "desktop-coordinator" {
-                            ["The import was sche", "duled after the checks finished and ",
-                             "the dashboard is ready.\n", "Проверка завершена, и отчёт готов. `report.json`\n"]
+                            [
+                                "The import was sche",
+                                "duled after the checks finished and ",
+                                "the dashboard is ready.\n",
+                                "Проверка завершена, и отчёт готов. `report.json`\n",
+                            ]
                         } else {
-                            ["Проверка завер", "шена, и все полученные данные ",
-                             "находятся в опубликованном отчёте.\n",
-                             "The fixture passed its check and recorded the result in `work.txt`.\n"]
+                            [
+                                "Проверка завер",
+                                "шена, и все полученные данные ",
+                                "находятся в опубликованном отчёте.\n",
+                                "The fixture passed its check and recorded the result in `work.txt`.\n",
+                            ]
                         };
                         for text in chunks {
                             wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","method":"session/update",
@@ -2227,34 +3099,73 @@ pub async fn main() {
                     if mode == "desktop-worker" || mode == "desktop-reviewer" {
                         assert!(!tools.iter().any(|t| t["name"] == "list_route_options"));
                     }
-                    if mode == "desktop-worker" && scenario.starts_with("external-job-wait-")
+                    if mode == "desktop-worker"
+                        && scenario.starts_with("external-job-wait-")
                         && params["name"] == "result_submit"
                     {
                         if *n == 1 {
-                            let call = async |input: &mut tokio::process::ChildStdin,
-                                              output: &mut BufReader<tokio::process::ChildStdout>,
-                                              id: u64, name: &str, arguments: Value| {
-                                wire::write_frame(input, &json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
-                                    "params":{"name":name,"arguments":arguments}})).await.unwrap();
-                                let reply = wire::read_frame(output).await.unwrap().unwrap();
-                                assert_eq!(reply["id"], id);
-                                reply
-                            };
+                            let call =
+                                async |input: &mut tokio::process::ChildStdin,
+                                       output: &mut BufReader<tokio::process::ChildStdout>,
+                                       id: u64,
+                                       name: &str,
+                                       arguments: Value| {
+                                    wire::write_frame(
+                                        input,
+                                        &json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                                    "params":{"name":name,"arguments":arguments}}),
+                                    )
+                                    .await
+                                    .unwrap();
+                                    let reply = wire::read_frame(output).await.unwrap().unwrap();
+                                    assert_eq!(reply["id"], id);
+                                    reply
+                                };
                             let blocked = call(&mut stdin, &mut stdout, 21, "external_job_wait",
                                 json!({"path":".git/job.json","run_id":"fixture-run","request_key":"private-job"})).await;
-                            assert!(blocked.to_string().contains("external_job_path_refused"), "{blocked}");
+                            assert!(
+                                blocked.to_string().contains("external_job_path_refused"),
+                                "{blocked}"
+                            );
                             assert!(!blocked.to_string().contains("wait_id"), "{blocked}");
-                            let path = if scenario == "external-job-wait-failure" { "external-job.jsonl" } else { "external-job.json" };
-                            let timeout = if scenario == "external-job-wait-deadline" { 3 } else { 20 };
+                            let path = if scenario == "external-job-wait-failure" {
+                                "external-job.jsonl"
+                            } else {
+                                "external-job.json"
+                            };
+                            let timeout = if scenario == "external-job-wait-deadline" {
+                                3
+                            } else {
+                                20
+                            };
                             let args = json!({"path":path,"run_id":"fixture-run","request_key":"watch-existing-job","timeout_seconds":timeout});
-                            let waiting = call(&mut stdin, &mut stdout, 22, "external_job_wait", args.clone()).await;
-                            assert_eq!(waiting["result"]["structuredContent"]["state"], "waiting", "{waiting}");
-                            let replay = call(&mut stdin, &mut stdout, 23, "external_job_wait", args).await;
-                            assert_eq!(replay["result"]["structuredContent"], waiting["result"]["structuredContent"]);
+                            let waiting = call(
+                                &mut stdin,
+                                &mut stdout,
+                                22,
+                                "external_job_wait",
+                                args.clone(),
+                            )
+                            .await;
+                            assert_eq!(
+                                waiting["result"]["structuredContent"]["state"], "waiting",
+                                "{waiting}"
+                            );
+                            let replay =
+                                call(&mut stdin, &mut stdout, 23, "external_job_wait", args).await;
+                            assert_eq!(
+                                replay["result"]["structuredContent"],
+                                waiting["result"]["structuredContent"]
+                            );
                             let effect = call(&mut stdin, &mut stdout, 24, "project_write",
                                 json!({"path":"escaped-while-waiting","content":"unexpected","expected_sha256":"absent",
                                     "request_key":"try-write-while-monitor-waits"})).await;
-                            assert!(effect.to_string().contains("worker_waiting_for_external_job"), "{effect}");
+                            assert!(
+                                effect
+                                    .to_string()
+                                    .contains("worker_waiting_for_external_job"),
+                                "{effect}"
+                            );
                             wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})).await.unwrap();
                             relay.kill().await.unwrap();
                             relay.wait().await.unwrap();
@@ -2271,37 +3182,70 @@ pub async fn main() {
                         assert!(raw.contains("Cortex continued this assignment after observing an existing external job"), "{raw}");
                         assert!(raw.contains(&format!("\"state\":\"{expected}\"")), "{raw}");
                         std::fs::write("external-job-fixture.delivery.tmp", expected).unwrap();
-                        std::fs::rename("external-job-fixture.delivery.tmp", "external-job-fixture.delivery").unwrap();
+                        std::fs::rename(
+                            "external-job-fixture.delivery.tmp",
+                            "external-job-fixture.delivery",
+                        )
+                        .unwrap();
                     }
                     if checkpoint && checkpoint_answer {
                         assert_eq!(mode, "desktop-worker");
                         assert_eq!(*n, 2, "answer must continue the original worker");
                         let call = async |input: &mut tokio::process::ChildStdin,
                                           output: &mut BufReader<tokio::process::ChildStdout>,
-                                          id: u64, name: &str, arguments: Value| {
-                            wire::write_frame(input, &json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
-                                "params":{"name":name,"arguments":arguments}})).await.unwrap();
+                                          id: u64,
+                                          name: &str,
+                                          arguments: Value| {
+                            wire::write_frame(
+                                input,
+                                &json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                                "params":{"name":name,"arguments":arguments}}),
+                            )
+                            .await
+                            .unwrap();
                             let reply = wire::read_frame(output).await.unwrap().unwrap();
-                            assert!(reply.get("error").is_none() && reply["result"]["isError"] != true, "{reply}");
+                            assert!(
+                                reply.get("error").is_none() && reply["result"]["isError"] != true,
+                                "{reply}"
+                            );
                             reply["result"]["structuredContent"].clone()
                         };
-                        let mut receipt = call(&mut stdin, &mut stdout, 50, "command_run", json!({
-                            "argv":["/bin/echo",CHECKPOINT_COMMAND],
-                            "timeout_seconds":10,"request_key":CHECKPOINT_COMMAND
-                        })).await;
+                        let mut receipt = call(
+                            &mut stdin,
+                            &mut stdout,
+                            50,
+                            "command_run",
+                            json!({
+                                "argv":["/bin/echo",CHECKPOINT_COMMAND],
+                                "timeout_seconds":10,"request_key":CHECKPOINT_COMMAND
+                            }),
+                        )
+                        .await;
                         let reference = receipt["tool_call_ref"].as_str().unwrap().to_owned();
                         tokio::time::timeout(std::time::Duration::from_secs(10), async {
                             let mut id = 50;
                             while receipt["settled"] == false {
                                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                                 id += 1;
-                                receipt = call(&mut stdin, &mut stdout, id, "command_status",
-                                    json!({"tool_call_ref":reference})).await;
+                                receipt = call(
+                                    &mut stdin,
+                                    &mut stdout,
+                                    id,
+                                    "command_status",
+                                    json!({"tool_call_ref":reference}),
+                                )
+                                .await;
                             }
-                        }).await.expect("checkpoint broker command did not settle");
+                        })
+                        .await
+                        .expect("checkpoint broker command did not settle");
                         assert_eq!(receipt["settled"], true, "{receipt}");
                         assert_eq!(receipt["exit_code"], 0, "{receipt}");
-                        assert_eq!(receipt["output"], format!("{CHECKPOINT_COMMAND}\n"), "{receipt}");
+                        assert_eq!(
+                            receipt["output"],
+                            format!("{CHECKPOINT_COMMAND}\n"),
+                            "{receipt}"
+                        );
                     }
                     let restart_wait = scenario == "command-restart-wait";
                     if (scenario.starts_with("command-wait-") || restart_wait)
@@ -2312,39 +3256,67 @@ pub async fn main() {
                         let code = if outside { 7 } else { 0 };
                         if *n == 1 {
                             assert!(!raw.contains("Cortex continued this assignment"));
-                            let operation = if outside { "outside_command" } else { "command_run" };
-                            let argv = ["/bin/sh", "-ec", if outside {
-                                "echo launch >> ../outside-launch-count; while [ ! -f release-command ]; do sleep 0.1; done; echo terminal-outside; exit 7"
-                            } else if restart_wait {
-                                "printf 'launch\\n' >> command-launches; printf 'before\\n'; head -c 70000 /dev/zero; touch command-entered; while [ ! -f command-release ]; do sleep 0.1; done; printf 'after\\n'; exit 7"
+                            let operation = if outside {
+                                "outside_command"
                             } else {
-                                "while [ ! -f release-command ]; do sleep 0.1; done; echo terminal-project"
-                            }];
+                                "command_run"
+                            };
+                            let argv = [
+                                "/bin/sh",
+                                "-ec",
+                                if outside {
+                                    "echo launch >> ../outside-launch-count; while [ ! -f release-command ]; do sleep 0.1; done; echo terminal-outside; exit 7"
+                                } else if restart_wait {
+                                    "printf 'launch\\n' >> command-launches; printf 'before\\n'; head -c 70000 /dev/zero; touch command-entered; while [ ! -f command-release ]; do sleep 0.1; done; printf 'after\\n'; exit 7"
+                                } else {
+                                    "while [ ! -f release-command ]; do sleep 0.1; done; echo terminal-project"
+                                },
+                            ];
                             wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":41,"method":"tools/call",
                                 "params":{"name":operation,"arguments":{"argv":argv,"timeout_seconds":if restart_wait { 60 } else { 25 },
                                     "request_key":"wait-launch","allow_wait":true}}})).await.unwrap();
                             let pending = wire::read_frame(&mut stdout).await.unwrap().unwrap();
                             let receipt = &pending["result"]["structuredContent"];
                             assert_eq!(receipt["settled"], false, "{pending}");
-                            let reference = receipt["tool_call_ref"].as_str().expect("running command reference");
+                            let reference = receipt["tool_call_ref"]
+                                .as_str()
+                                .expect("running command reference");
                             wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":42,"method":"tools/call",
                                 "params":{"name":"command_wait","arguments":{"tool_call_ref":reference,"request_key":"wait-register"}}})).await.unwrap();
                             let reply = wire::read_frame(&mut stdout).await.unwrap().unwrap();
-                            assert_eq!(reply["result"]["structuredContent"]["state"], "waiting", "{reply}");
-                            assert_eq!(reply["result"]["structuredContent"]["tool_call_ref"], reference);
+                            assert_eq!(
+                                reply["result"]["structuredContent"]["state"], "waiting",
+                                "{reply}"
+                            );
+                            assert_eq!(
+                                reply["result"]["structuredContent"]["tool_call_ref"],
+                                reference
+                            );
                             // The same channel must not gain write or launch authority during a wait.
                             wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":43,"method":"tools/call",
                                 "params":{"name":"project_write","arguments":{"path":"wait-escaped","content":"unexpected","expected_sha256":"absent","request_key":"wait-extra-write"}}})).await.unwrap();
                             let blocked = wire::read_frame(&mut stdout).await.unwrap().unwrap();
-                            assert!(blocked.to_string().contains("worker_waiting_for_command"), "{blocked}");
+                            assert!(
+                                blocked.to_string().contains("worker_waiting_for_command"),
+                                "{blocked}"
+                            );
                             wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})).await.unwrap();
                             relay.kill().await.unwrap();
                             relay.wait().await.unwrap();
                             continue;
                         }
-                        assert_eq!(*n, 2, "the worker must resume exactly once on its original session");
-                        assert!(raw.contains("Cortex continued this assignment after the command you selected"), "{raw}");
-                        assert!(raw.contains(&format!("\"exit_code\":{code}")) && raw.contains("\"state\":\"exited\""), "{raw}");
+                        if !compact_wait {
+                            assert_eq!(
+                                *n, 2,
+                                "the worker must resume exactly once on its original session"
+                            );
+                            assert!(raw.contains("Cortex continued this assignment after the command you selected"), "{raw}");
+                            assert!(
+                                raw.contains(&format!("\"exit_code\":{code}"))
+                                    && raw.contains("\"state\":\"exited\""),
+                                "{raw}"
+                            );
+                        }
                     }
                     let plain_pending_turn = scenario.trim() == "pending-end-turn"
                         && params["name"] == "result_submit"
@@ -2382,30 +3354,52 @@ pub async fn main() {
                         relay.wait().await.unwrap();
                         continue;
                     }
-                    if matches!(full_scenario.as_str(), "typed-deliverables-consumer" | "typed-deliverables-consumer-renew")
-                        && mode == "desktop-coordinator"
+                    if matches!(
+                        full_scenario.as_str(),
+                        "typed-deliverables-consumer" | "typed-deliverables-consumer-renew"
+                    ) && mode == "desktop-coordinator"
                         && !std::path::Path::new(".git/typed-output-read").exists()
                     {
                         let producer = std::fs::read_to_string(".git/typed-producer-id").unwrap();
-                        let read = |id, version| json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                        let read = |id, version| {
+                            json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
                             "params":{"name":"sprint_task_result","arguments":{"member_id":producer,
-                                "deliverable_name":"sample","deliverable_version":version}}});
-                        wire::write_frame(&mut stdin, &read(791,"2.0")).await.unwrap();
+                                "deliverable_name":"sample","deliverable_version":version}}})
+                        };
+                        wire::write_frame(&mut stdin, &read(791, "2.0"))
+                            .await
+                            .unwrap();
                         let wrong = wire::read_frame(&mut stdout).await.unwrap().unwrap();
-                        assert!(wrong["error"].is_object() || wrong["result"]["isError"] == true, "{wrong}");
-                        wire::write_frame(&mut stdin, &read(792,"1.0")).await.unwrap();
+                        assert!(
+                            wrong["error"].is_object() || wrong["result"]["isError"] == true,
+                            "{wrong}"
+                        );
+                        wire::write_frame(&mut stdin, &read(792, "1.0"))
+                            .await
+                            .unwrap();
                         let right = wire::read_frame(&mut stdout).await.unwrap().unwrap();
                         let renew = full_scenario == "typed-deliverables-consumer-renew";
-                        assert_eq!(right["result"]["structuredContent"]["deliverable"]["data"],
-                            json!({"answer":if renew {43} else {42}}), "{right}");
-                        assert_eq!(right["result"]["structuredContent"]["binding_status"],
-                            if renew {"prospective_replan"} else {"bound"}, "{right}");
+                        assert_eq!(
+                            right["result"]["structuredContent"]["deliverable"]["data"],
+                            json!({"answer":if renew {43} else {42}}),
+                            "{right}"
+                        );
+                        assert_eq!(
+                            right["result"]["structuredContent"]["binding_status"],
+                            if renew { "prospective_replan" } else { "bound" },
+                            "{right}"
+                        );
                         std::fs::write(".git/typed-output-read", "ok").unwrap();
                     }
                     let automatic_producer = full_scenario == "typed-deliverables-auto"
-                        && assignment["sprint_deliverables"]["produces"].as_array().is_some_and(|outputs| !outputs.is_empty());
-                    if (matches!(full_scenario.as_str(), "typed-deliverables" | "typed-deliverables-renew")
-                        || automatic_producer) && mode == "desktop-worker"
+                        && assignment["sprint_deliverables"]["produces"]
+                            .as_array()
+                            .is_some_and(|outputs| !outputs.is_empty());
+                    if (matches!(
+                        full_scenario.as_str(),
+                        "typed-deliverables" | "typed-deliverables-renew"
+                    ) || automatic_producer)
+                        && mode == "desktop-worker"
                         && params["name"] == "result_submit"
                     {
                         let call = async |input: &mut tokio::process::ChildStdin,
@@ -2415,52 +3409,82 @@ pub async fn main() {
                                           arguments: Value| {
                             wire::write_frame(input, &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}})).await.unwrap();
                             let reply = wire::read_frame(output).await.unwrap().unwrap();
-                            assert!(reply.get("error").is_none() && reply["result"]["isError"] != true, "{reply}");
+                            assert!(
+                                reply.get("error").is_none() && reply["result"]["isError"] != true,
+                                "{reply}"
+                            );
                             reply["result"]["structuredContent"].clone()
                         };
                         // An incomplete typed publication is rejected before the
                         // report is written. The worker stays on the same
                         // authenticated channel and corrects it in place.
-                        let call_expect_refusal = async |input: &mut tokio::process::ChildStdin,
-                                                         output: &mut BufReader<tokio::process::ChildStdout>,
-                                                         id: u64,
-                                                         name: &str,
-                                                         arguments: Value| {
-                            wire::write_frame(input, &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}})).await.unwrap();
-                            let reply = wire::read_frame(output).await.unwrap().unwrap();
-                            assert!(reply["error"].is_object() || reply["result"]["isError"] == true, "expected refusal: {reply}");
-                            reply.to_string()
-                        };
+                        let call_expect_refusal =
+                            async |input: &mut tokio::process::ChildStdin,
+                                   output: &mut BufReader<tokio::process::ChildStdout>,
+                                   id: u64,
+                                   name: &str,
+                                   arguments: Value| {
+                                wire::write_frame(input, &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}})).await.unwrap();
+                                let reply = wire::read_frame(output).await.unwrap().unwrap();
+                                assert!(
+                                    reply["error"].is_object()
+                                        || reply["result"]["isError"] == true,
+                                    "expected refusal: {reply}"
+                                );
+                                reply.to_string()
+                            };
                         let renew = full_scenario == "typed-deliverables-renew";
                         let omit = (renew && assignment["node"] == "typed-replan-1")
                             || (automatic_producer && assignment["node"] == "work");
                         if renew {
-                            let report = std::fs::read_to_string("typed-original-report.txt").unwrap();
+                            let report =
+                                std::fs::read_to_string("typed-original-report.txt").unwrap();
                             let mut stale = params.clone();
                             stale["arguments"]["report"] = json!(report);
                             stale["arguments"]["request_key"] = json!("stale-typed-result");
                             wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":800,"method":"tools/call","params":stale})).await.unwrap();
                             let reply = wire::read_frame(&mut stdout).await.unwrap().unwrap();
-                            assert!(reply.to_string().contains("result_report_not_owned"), "{reply}");
+                            assert!(
+                                reply.to_string().contains("result_report_not_owned"),
+                                "{reply}"
+                            );
                         }
                         if automatic_producer && !omit {
-                            let read = call(&mut stdin, &mut stdout, 796, "project_read",
-                                json!({"path":"work.txt"})).await;
-                            let expected = read["full_content_sha256"].as_str().expect("complete fixture read");
+                            let read = call(
+                                &mut stdin,
+                                &mut stdout,
+                                796,
+                                "project_read",
+                                json!({"path":"work.txt"}),
+                            )
+                            .await;
+                            let expected = read["full_content_sha256"]
+                                .as_str()
+                                .expect("complete fixture read");
                             call(&mut stdin, &mut stdout, 797, "project_write",
                                 json!({"path":"work.txt","expected_sha256":expected,"content":"typed output",
                                     "request_key":"auto-typed-write"})).await;
                         }
-                        let draft = call(&mut stdin, &mut stdout, 801, "create_draft",
-                            json!({"template":"general","request_key":"typed-draft"})).await;
+                        let draft = call(
+                            &mut stdin,
+                            &mut stdout,
+                            801,
+                            "create_draft",
+                            json!({"template":"general","request_key":"typed-draft"}),
+                        )
+                        .await;
                         let draft_id = draft["draft_id"].as_str().unwrap();
-                        let markdown = format!("{}\n\n{}",
+                        let markdown = format!(
+                            "{}\n\n{}",
                             draft["required_first_line"].as_str().unwrap(),
-                            params["arguments"]["report"].as_str().unwrap());
+                            params["arguments"]["report"].as_str().unwrap()
+                        );
                         let written = call(&mut stdin, &mut stdout, 802, "draft_write",
                             json!({"draft_id":draft_id,"content":markdown,"request_key":"typed-write"})).await;
                         assert_eq!(written["outcome"], "written", "{written}");
-                        let artifacts = if omit { json!([]) } else {
+                        let artifacts = if omit {
+                            json!([])
+                        } else {
                             json!([{"kind":"json","name":"sample","version":"1.0","data":{"answer":if renew {43} else {42}}}])
                         };
                         let publish_args = json!({"draft_id":draft_id,"request_key":"typed-publish","title":"Typed output",
@@ -2470,14 +3494,41 @@ pub async fn main() {
                             let mut duplicate = publish_args.clone();
                             duplicate["request_key"] = json!("duplicate-output");
                             duplicate["artifacts"] = json!([{ "kind":"json", "name":"sample", "version":"1.0", "data":{} }, { "kind":"json", "name":"sample", "version":"1.0", "data":{} }]);
-                            let refusal = call_expect_refusal(&mut stdin, &mut stdout, 805, "write_report", duplicate).await;
-                            assert!(refusal.contains("deliverable_output_duplicate"), "{refusal}");
+                            let refusal = call_expect_refusal(
+                                &mut stdin,
+                                &mut stdout,
+                                805,
+                                "write_report",
+                                duplicate,
+                            )
+                            .await;
+                            assert!(
+                                refusal.contains("deliverable_output_duplicate"),
+                                "{refusal}"
+                            );
                             let mut foreign = publish_args.clone();
                             foreign["request_key"] = json!("foreign-output");
                             foreign["artifacts"] = json!([{ "kind":"json", "name":"foreign", "version":"1.0", "data":{} }]);
-                            let refusal = call_expect_refusal(&mut stdin, &mut stdout, 806, "write_report", foreign).await;
-                            assert!(refusal.contains("deliverable_output_wrong_node"), "{refusal}");
-                            let refusal = call_expect_refusal(&mut stdin, &mut stdout, 803, "write_report", publish_args.clone()).await;
+                            let refusal = call_expect_refusal(
+                                &mut stdin,
+                                &mut stdout,
+                                806,
+                                "write_report",
+                                foreign,
+                            )
+                            .await;
+                            assert!(
+                                refusal.contains("deliverable_output_wrong_node"),
+                                "{refusal}"
+                            );
+                            let refusal = call_expect_refusal(
+                                &mut stdin,
+                                &mut stdout,
+                                803,
+                                "write_report",
+                                publish_args.clone(),
+                            )
+                            .await;
                             assert!(refusal.contains("deliverable_output_missing"), "{refusal}");
                         }
                         let published = if omit {
@@ -2488,7 +3539,8 @@ pub async fn main() {
                         } else {
                             call(&mut stdin, &mut stdout, 803, "write_report", publish_args).await
                         };
-                        params["arguments"]["report"] = json!(published["report_id"].as_str().unwrap());
+                        params["arguments"]["report"] =
+                            json!(published["report_id"].as_str().unwrap());
                     }
                     if mode == "desktop-reviewer" && params["name"] == "result_submit" {
                         // A reviewer finishes its coverage before its verdict: read every
@@ -2572,6 +3624,14 @@ pub async fn main() {
                     .await
                     .unwrap();
                     let reply = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                    if capture_reply {
+                        assert_eq!(mode, "native-host");
+                        std::fs::write(
+                            ".cortex-dev/fixture-tool-reply.json",
+                            serde_json::to_vec(&reply).unwrap(),
+                        )
+                        .unwrap();
+                    }
                     if let Some(expected) = expected {
                         for (pointer, value) in expected.as_object().unwrap() {
                             assert_eq!(
@@ -2587,12 +3647,21 @@ pub async fn main() {
                     // A refused call (a JSON-RPC refusal or a structured tool error) opened nothing.
                     let accepted =
                         reply.get("error").is_none() && reply["result"]["isError"] != true;
-                    if (active_steering || language_fixture) && !accepted {
-                        let code = reply.pointer("/error/data/code")
+                    if (active_steering || language_fixture || stage_steering) && !accepted {
+                        let code = reply
+                            .pointer("/error/data/code")
                             .or_else(|| reply.pointer("/result/structuredContent/code"))
-                            .and_then(Value::as_str).unwrap_or("unclassified");
-                        let field = reply.pointer("/error/data/field").and_then(Value::as_str).unwrap_or("");
-                        std::fs::write(".git/steer-fixture-refused", format!("{}: {code} {field}", params["name"])).unwrap();
+                            .and_then(Value::as_str)
+                            .unwrap_or("unclassified");
+                        let field = reply
+                            .pointer("/error/data/field")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        std::fs::write(
+                            ".git/steer-fixture-refused",
+                            format!("{}: {code} {field}", params["name"]),
+                        )
+                        .unwrap();
                     }
                     if mode == "native-host"
                         && full_scenario.trim() == "usage-exit-after-result"
@@ -2607,6 +3676,12 @@ pub async fn main() {
                         wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update",
                             "params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk",
                             "content":{"type":"text","text":"Post-question coordinator text"}}}})).await.unwrap();
+                        if !after.is_empty() {
+                            wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update",
+                                "params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk",
+                                "messageId":"fixture-question-acknowledgement",
+                                "content":{"type":"text","text":"I asked you a question about how to continue the task."}}}})).await.unwrap();
+                        }
                     }
                     if scenario.trim() == "stop-siblings" {
                         // Result commit precedes the ACP reply and owned process wait.
@@ -2630,8 +3705,16 @@ pub async fn main() {
                             "expected_sha256":"absent","request_key":"after-terminal-result"}}}))
                             .await.unwrap();
                         let refused = wire::read_frame(&mut stdout).await.unwrap().unwrap();
-                        assert!(refused.get("error").is_some() || refused["result"]["isError"] == true, "{refused}");
+                        assert!(
+                            refused.get("error").is_some() || refused["result"]["isError"] == true,
+                            "{refused}"
+                        );
                         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        if drop_terminal_ack {
+                            relay.kill().await.unwrap();
+                            relay.wait().await.unwrap();
+                            std::process::exit(19);
+                        }
                     }
                     // A real engine reports a failed tool call as that call's result and ends
                     // the turn normally; ACP `refusal` means the model declined, which the
@@ -2689,7 +3772,12 @@ pub async fn main() {
                     ] {
                         wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":update}})).await.unwrap();
                     }
-                    wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})).await.unwrap();
+                    wire::write_frame(
+                        &mut output,
+                        &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
+                    )
+                    .await
+                    .unwrap();
                     continue;
                 }
                 if mode == "native-host" && text == "native-chunked-next" {
@@ -2741,20 +3829,31 @@ pub async fn main() {
                         .and_then(|raw| serde_json::from_str(&raw).ok())
                         .unwrap_or(json!([]));
                     let answer = if let Some(entry) = servers.get(0) {
-                        let args: Vec<&str> = entry["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-                        let mut child = tokio::process::Command::new(entry["command"].as_str().unwrap())
-                            .args(args)
-                            .env_clear()
-                            .stdin(std::process::Stdio::piped())
-                            .stdout(std::process::Stdio::piped())
-                            .kill_on_drop(true)
-                            .spawn()
-                            .unwrap();
+                        let args: Vec<&str> = entry["args"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.as_str().unwrap())
+                            .collect();
+                        let mut child =
+                            tokio::process::Command::new(entry["command"].as_str().unwrap())
+                                .args(args)
+                                .env_clear()
+                                .stdin(std::process::Stdio::piped())
+                                .stdout(std::process::Stdio::piped())
+                                .kill_on_drop(true)
+                                .spawn()
+                                .unwrap();
                         let mut stdin = child.stdin.take().unwrap();
                         let mut stdout = BufReader::new(child.stdout.take().unwrap());
                         wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})).await.unwrap();
                         let _ = wire::read_frame(&mut stdout).await.unwrap().unwrap();
-                        wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await.unwrap();
+                        wire::write_frame(
+                            &mut stdin,
+                            &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                        )
+                        .await
+                        .unwrap();
                         wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":arguments}})).await.unwrap();
                         let reply = wire::read_frame(&mut stdout).await.unwrap().unwrap();
                         drop(stdin);
@@ -2766,20 +3865,37 @@ pub async fn main() {
                         ] {
                             wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":update}})).await.unwrap();
                         }
-                        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("").to_owned();
-                        if reply["result"]["isError"] == true { format!("error:{text}") } else { text }
+                        let text = reply["result"]["content"][0]["text"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned();
+                        if reply["result"]["isError"] == true {
+                            format!("error:{text}")
+                        } else {
+                            text
+                        }
                     } else {
                         "no-mcp".to_owned()
                     };
                     wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":answer}}}})).await.unwrap();
-                    wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})).await.unwrap();
+                    wire::write_frame(
+                        &mut output,
+                        &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
+                    )
+                    .await
+                    .unwrap();
                     continue;
                 }
                 // `echo-instructions`: answers with the session's whole instructions
                 // (Claude `systemPrompt`, Codex `model_instructions_file`).
                 if text == "echo-instructions" {
                     wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":base}}}})).await.unwrap();
-                    wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})).await.unwrap();
+                    wire::write_frame(
+                        &mut output,
+                        &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
+                    )
+                    .await
+                    .unwrap();
                     continue;
                 }
                 // `working-folder`: answers with the session's `cwd` and the
@@ -2821,12 +3937,6 @@ pub async fn main() {
                         .await
                         .unwrap();
                     output.flush().await.unwrap();
-                    continue;
-                }
-                if text == "flood" {
-                    for _ in 0..300 {
-                        wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{}}})).await.unwrap();
-                    }
                     continue;
                 }
                 if text == "hang" {
@@ -2885,7 +3995,8 @@ pub async fn main() {
                         .unwrap();
                         continue;
                     }
-                    static PATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    static PATCH: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
                     let n = PATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let pid = json!(format!("patch-{sid}-{n}"));
                     permissions.insert(pid.to_string(), (id, sid.clone()));
@@ -2957,5 +4068,101 @@ pub async fn main() {
             }
             _ => {}
         }
+    }
+}
+
+async fn wait_checkout_yield_marker(path: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !std::path::Path::new(path).exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing yield fixture marker {path}"));
+}
+
+async fn peer_coordination_call(server: &Value, arguments: Value) -> Value {
+    terminal_fixture_call(
+        server,
+        json!({"name":"peer_coordination","arguments":arguments}),
+    )
+    .await["structuredContent"]
+        .clone()
+}
+
+async fn checkout_yield_fixture(server: &Value, peer_turn: bool) {
+    async fn peer(server: &Value, arguments: Value) -> Value {
+        terminal_fixture_call(
+            server,
+            json!({"name":"peer_coordination","arguments":arguments}),
+        )
+        .await["structuredContent"]
+            .clone()
+    }
+    if !peer_turn {
+        let discovery = peer(server, json!({"action":"discover"})).await;
+        let holder = discovery["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["description"] == "Yield holder")
+            .unwrap();
+        let reply=peer(server,json!({"action":"send","request_key":"prepare-yield","kind":"ask",
+            "target_task_id":holder["runtime_task_id"],"body":"Coordinate checkout order after my plan starts."})).await;
+        assert_eq!(reply["status"], "queued");
+        std::fs::write(".git/yield-asked", "ok").unwrap();
+        return;
+    }
+    let inbox = peer(server, json!({"action":"inbox"})).await;
+    for message in inbox["messages"].as_array().unwrap() {
+        let done = format!(
+            ".git/yield-done-{}",
+            message["message_id"].as_str().unwrap()
+        );
+        if std::path::Path::new(&done).exists() {
+            continue;
+        }
+        match message["kind"].as_str() {
+            Some("ask") => {
+                wait_checkout_yield_marker(".git/yield-claimant-waiting").await;
+                let reply = peer(
+                    server,
+                    json!({"action":"reply","message_id":message["message_id"],
+                  "request_key":"prepare-yield-reply","body":"Send the exact checkout offer now."}),
+                )
+                .await;
+                assert_eq!(reply["status"], "queued");
+            }
+            Some("reply") => {
+                let offer = peer(
+                    server,
+                    json!({"action":"yield_offer","request_key":"fixture-yield-offer",
+                      "target_task_id":message["source_task_id"]}),
+                )
+                .await;
+                assert_eq!(offer["status"], "offered");
+            }
+            Some("yield_offer") => {
+                let fact: Value = serde_json::from_str(
+                    message["body"]
+                        .as_str()
+                        .unwrap()
+                        .rsplit_once('\n')
+                        .unwrap()
+                        .1,
+                )
+                .unwrap();
+                let decision = peer(
+                    server,
+                    json!({"action":"yield_accept","request_key":"fixture-yield-accept",
+                     "offer_id":fact["offer_id"]}),
+                )
+                .await;
+                assert_eq!(decision["status"], "accepted");
+            }
+            Some("yield_update") => {}
+            other => panic!("unexpected peer message kind {other:?}"),
+        }
+        std::fs::write(&done, "done").unwrap();
     }
 }

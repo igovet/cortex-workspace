@@ -21,11 +21,21 @@ fn observation(f: &Fixture, fixture: &Value, case: &Value) -> Value {
 /// The historical fixtures omitted merge identities. Pin the two known fixture
 /// parents so they still exercise their original Git behavior on today's surface.
 fn bind_fixture_merge(f: &Fixture, fixture: &Value, case: &Value) -> Option<Value> {
-    if !matches!(case["variant"].as_str(), Some(
-        "resolved" | "unresolved" | "markers" | "whitespace" | "no-merge-head" |
-        "worktree" | "no-store" | "extra-staged" |
-        "hook-failure" | "hook-changed-head"
-    )) {
+    if !matches!(
+        case["variant"].as_str(),
+        Some(
+            "resolved"
+                | "unresolved"
+                | "markers"
+                | "whitespace"
+                | "no-merge-head"
+                | "worktree"
+                | "no-store"
+                | "extra-staged"
+                | "hook-failure"
+                | "hook-changed-head"
+        )
+    ) {
         return None;
     }
     let path = f.replace(&case["taskPath"]);
@@ -35,10 +45,16 @@ fn bind_fixture_merge(f: &Fixture, fixture: &Value, case: &Value) -> Option<Valu
         assert!(out.status.success(), "{args:?}");
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     };
-    let completed = matches!(case["variant"].as_str(), Some("no-merge-head" | "already-finished"));
+    let completed = matches!(
+        case["variant"].as_str(),
+        Some("no-merge-head" | "already-finished")
+    );
     let source = read(&["rev-parse", if completed { "HEAD^1" } else { "HEAD" }]);
     let target = read(&["rev-parse", "other"]);
-    assert_eq!(target, read(&["rev-parse", if completed { "HEAD^2" } else { "MERGE_HEAD" }]));
+    assert_eq!(
+        target,
+        read(&["rev-parse", if completed { "HEAD^2" } else { "MERGE_HEAD" }])
+    );
     let binding = json!({"into":read(&["branch","--show-current"]),
         "sourceRevision":source,"targetRevision":target,"gitState":"stopped","conflictId":"fixture-merge"});
     let mut saved: Value = serde_json::from_slice(&fs::read(f.path()).unwrap()).unwrap();
@@ -121,11 +137,17 @@ async fn merge_finish_and_abort_match_real_git() {
                 expected["tasks"]["t1"]["automaticReady"] = json!(false);
                 if case["action"] == "finish_merge" {
                     let path = f.replace(&case["taskPath"]);
-                    let head = git(&f, &fixture, Path::new(path.as_str().unwrap()),
-                        &["rev-parse","HEAD"], None);
+                    let head = git(
+                        &f,
+                        &fixture,
+                        Path::new(path.as_str().unwrap()),
+                        &["rev-parse", "HEAD"],
+                        None,
+                    );
                     assert!(head.status.success());
                     let head = String::from_utf8(head.stdout).unwrap();
-                    expected["tasks"]["t1"]["changesBaseRevision"] = binding["targetRevision"].clone();
+                    expected["tasks"]["t1"]["changesBaseRevision"] =
+                        binding["targetRevision"].clone();
                     expected["tasks"]["t1"]["merge"]["gitState"] = json!("completed");
                     expected["tasks"]["t1"]["merge"]["freshChecks"] =
                         json!({"state":"not_requested","revision":head.trim(),"after":null});
@@ -208,21 +230,24 @@ async fn legacy_merge_record_can_be_cleared_after_owner_finishes_or_aborts_in_gi
 
         let path = f.replace(&case["taskPath"]);
         let path = Path::new(path.as_str().unwrap());
-        let legacy_request = |request| {
-            json!({"action":"abort_merge","taskId":"t1","requestId":request,"discardLegacy":true})
-        };
+        let legacy_request = |request| json!({"action":"abort_merge","taskId":"t1","requestId":request,"discardLegacy":true});
         if path == f.root {
             // The historical main-checkout fixtures use "main" in Git but save
             // "task" in the overlay. Refuse that mismatch, then correct only Git.
             let reply = f.call(legacy_request("wrong-branch")).await;
             assert_eq!(reply["code"], "unsafe_conflict", "{name}: {reply}");
             let out = git(&f, &fixture, path, &["branch", "-m", "task"], None);
-            assert!(out.status.success(), "{name}: could not rename fixture branch");
+            assert!(
+                out.status.success(),
+                "{name}: could not rename fixture branch"
+            );
             assert_eq!(fs::read(f.path()).unwrap(), saved_before);
         }
         let git_before = observation(&f, &fixture, case);
         for action in ["finish_merge", "abort_merge"] {
-            let reply = f.call(json!({"action":action,"taskId":"t1","requestId":action})).await;
+            let reply = f
+                .call(json!({"action":action,"taskId":"t1","requestId":action}))
+                .await;
             assert_eq!(reply["code"], "unsafe_conflict", "{reply}");
         }
         let reply = f.call(legacy_request("still-open")).await;
@@ -254,7 +279,10 @@ async fn legacy_merge_record_can_be_cleared_after_owner_finishes_or_aborts_in_gi
             assert_eq!(record["acceptance"], Value::Null);
             assert_eq!(record["automaticReady"], false);
             assert_eq!(record["resolvedBy"], Value::Null);
-            assert_eq!(record["changesBaseRevision"], saved["tasks"]["t1"]["changesBaseRevision"]);
+            assert_eq!(
+                record["changesBaseRevision"],
+                saved["tasks"]["t1"]["changesBaseRevision"]
+            );
         }
         assert_eq!(f.call(request).await, reply);
         assert_eq!(observation(&f, &fixture, case), git_after_external);

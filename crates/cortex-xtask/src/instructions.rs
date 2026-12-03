@@ -550,7 +550,10 @@ pub fn expected(root: &Path) -> Res<String> {
         profiles.set(&name, profile);
     }
     let catalogue = parse(&read_text(&root.join("profiles.json"))?)?;
-    let legacy = catalogue.req("legacy_report_templates")?.as_obj().ok_or("invalid legacy role metadata")?;
+    let legacy = catalogue
+        .req("legacy_report_templates")?
+        .as_obj()
+        .ok_or("invalid legacy role metadata")?;
     for (name, _) in legacy {
         let references = roles.reference_ids("worker", Some(name));
         let mut allowed = roles.shared_skill_ids("worker", Some(name));
@@ -567,7 +570,10 @@ pub fn expected(root: &Path) -> Res<String> {
                 }
             }
         }
-        legacy_skills.set(name, Value::Arr(allowed.iter().map(|s| Value::str(s.clone())).collect()));
+        legacy_skills.set(
+            name,
+            Value::Arr(allowed.iter().map(|s| Value::str(s.clone())).collect()),
+        );
     }
     let mut skill_map = Value::obj();
     for (id, text) in skills {

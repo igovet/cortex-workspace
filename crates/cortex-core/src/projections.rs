@@ -19,30 +19,28 @@ use workspace_protocol::{
 
 pub(super) fn row(db: &Connection, sql: &str, params: impl Params) -> CoreResult<Option<Value>> {
     let mut stmt = db.prepare(sql)?;
-    let names = stmt
-        .column_names()
-        .map(|s| s.to_string())
-        .collect::<Vec<_>>();
-    Ok(stmt
-        .query_row(params, |r| {
-            let mut value = serde_json::Map::new();
-            for (i, name) in names.iter().enumerate() {
-                use rusqlite::types::ValueRef;
-                value.insert(
-                    name.clone(),
-                    match r.get_ref(i)? {
-                        ValueRef::Null => Value::Null,
-                        ValueRef::Integer(n) => json!(n),
-                        ValueRef::Real(n) => json!(n),
-                        ValueRef::Text(s) => json!(String::from_utf8_lossy(s)),
-                        ValueRef::Blob(_) => Value::Null,
-                    },
-                );
-            }
-            Ok(Value::Object(value))
-        })
-        .optional()?)
+    Ok(stmt.query_row(params, json_row).optional()?)
 }
+
+fn json_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let stmt = row.as_ref();
+    let mut value = serde_json::Map::new();
+    for i in 0..stmt.column_count() {
+        use rusqlite::types::ValueRef;
+        value.insert(
+            stmt.column_name(i)?.to_owned(),
+            match row.get_ref(i)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(n) => json!(n),
+                ValueRef::Real(n) => json!(n),
+                ValueRef::Text(s) => json!(String::from_utf8_lossy(s)),
+                ValueRef::Blob(_) => Value::Null,
+            },
+        );
+    }
+    Ok(Value::Object(value))
+}
+
 fn field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v[key].as_str()
 }
@@ -107,9 +105,18 @@ pub(crate) fn unconfirmed_close_at(
          WHERE w.project_id=? AND p.project_root=? AND w.actor_id=p.activated_by
          AND w.request_id=? AND w.operation=?
          AND json_extract(w.receipt_json,'$.executionId')=?",
-        (project, root, unconfirmed_close_key(db, id, execution)?, CLOSE_UNCONFIRMED, execution),
+        (
+            project,
+            root,
+            unconfirmed_close_key(db, id, execution)?,
+            CLOSE_UNCONFIRMED,
+            execution,
+        ),
     )?;
-    Ok(close.as_ref().and_then(|v| field(v, "closed_at")).map(str::to_owned))
+    Ok(close
+        .as_ref()
+        .and_then(|v| field(v, "closed_at"))
+        .map(str::to_owned))
 }
 
 pub fn task_records(
@@ -150,14 +157,24 @@ fn read_orchestration_waits(
     if !active {
         return Ok(out);
     }
-    let mut add = |node: Option<String>, assignment: Option<String>, rev: i64, reason: &str,
-                   actor: &str, resume: &str, recheck_at: Option<String>| {
+    let mut add = |node: Option<String>,
+                   assignment: Option<String>,
+                   rev: i64,
+                   reason: &str,
+                   actor: &str,
+                   resume: &str,
+                   recheck_at: Option<String>| {
         // A wait names a branch of an accepted plan. Before the first plan revision there is none, and the wire
         // schema (`PositiveDecimal`) refuses revision 0: one such row would make the whole board read invalid.
         if rev < 1 {
             return;
         }
-        let key = format!("{}|{}|{}", node.as_deref().unwrap_or(""), assignment.as_deref().unwrap_or(""), reason);
+        let key = format!(
+            "{}|{}|{}",
+            node.as_deref().unwrap_or(""),
+            assignment.as_deref().unwrap_or(""),
+            reason
+        );
         if !seen.insert(key) {
             return;
         }
@@ -184,10 +201,21 @@ fn read_orchestration_waits(
          ORDER BY e.id DESC",
     )?;
     for row in stmt.query_map((task, revision), |r| {
-        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, Option<String>>(1)?,
+        ))
     })? {
         let (node, assignment) = row?;
-        add(node, assignment, revision, "file_scope", "runtime", "file_holder_releases", None);
+        add(
+            node,
+            assignment,
+            revision,
+            "file_scope",
+            "runtime",
+            "file_holder_releases",
+            None,
+        );
     }
     let mut stmt = db.prepare(
         "SELECT json_extract(e.payload_json,'$.node'),json_extract(e.payload_json,'$.assignment_ref')
@@ -200,13 +228,28 @@ fn read_orchestration_waits(
          ORDER BY e.id DESC",
     )?;
     for row in stmt.query_map((task, revision), |r| {
-        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, Option<String>>(1)?,
+        ))
     })? {
         let (node, assignment) = row?;
-        add(node, assignment, revision, "engine_capacity", "runtime", "engine_slot_released", None);
+        add(
+            node,
+            assignment,
+            revision,
+            "engine_capacity",
+            "runtime",
+            "engine_slot_released",
+            None,
+        );
     }
     for (node, assignment, reason) in resource_waits(db, task)? {
-        let resume = if reason.starts_with("memory_") { "memory_recovers" } else { "resource_slot_released" };
+        let resume = if reason.starts_with("memory_") {
+            "memory_recovers"
+        } else {
+            "resource_slot_released"
+        };
         add(node, assignment, revision, &reason, "runtime", resume, None);
     }
     // A pending node whose predecessor is not complete is a real graph wait.
@@ -220,12 +263,21 @@ fn read_orchestration_waits(
            AND p.node_id=dep.value
          WHERE n.task_id=?1 AND n.revision=?2 AND n.status='pending'
            AND (p.node_id IS NULL OR p.status!='completed')
-         ORDER BY n.rowid")?;
+         ORDER BY n.rowid",
+    )?;
     for row in stmt.query_map((task, revision), |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })? {
         let (node, predecessor) = row?;
-        add(Some(node), None, revision, &format!("dependency:{predecessor}"), "task", "dependency_completed", None);
+        add(
+            Some(node),
+            None,
+            revision,
+            &format!("dependency:{predecessor}"),
+            "task",
+            "dependency_completed",
+            None,
+        );
     }
     // A handoff is an open, node-local runtime decision. It disappears after
     // the exact assignment is retried or after the task reaches a terminal state.
@@ -248,10 +300,21 @@ fn read_orchestration_waits(
              AND json_extract(x.payload_json,'$.assignment_ref')=json_extract(e.payload_json,'$.assignment_ref'))
          ORDER BY e.id DESC")?;
     for row in stmt.query_map((task, revision), |r| {
-        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, Option<String>>(1)?,
+        ))
     })? {
         let (node, assignment) = row?;
-        add(node, assignment, revision, "handoff", "runtime", "coordinator_handoff", None);
+        add(
+            node,
+            assignment,
+            revision,
+            "handoff",
+            "runtime",
+            "coordinator_handoff",
+            None,
+        );
     }
     let mut stmt = db.prepare(
         "SELECT json_extract(e.payload_json,'$.node'),json_extract(e.payload_json,'$.assignment_ref'),json_extract(e.payload_json,'$.reason')
@@ -266,20 +329,48 @@ fn read_orchestration_waits(
          ORDER BY e.id DESC",
     )?;
     for row in stmt.query_map([task], |r| {
-        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
     })? {
         let (node, assignment, reason) = row?;
-        add(node, assignment, revision, reason.as_deref().unwrap_or("provider_capacity"), "runtime", "provider_recheck", None);
+        add(
+            node,
+            assignment,
+            revision,
+            reason.as_deref().unwrap_or("provider_capacity"),
+            "runtime",
+            "provider_recheck",
+            None,
+        );
     }
     for wait in crate::lifecycle::obstacles::open_actions(db, task)? {
         let node = wait["node"].as_str().map(str::to_owned);
         let assignment = wait["assignment_ref"].as_str().map(str::to_owned);
-        add(node, assignment, wait["revision"].as_i64().unwrap_or(revision), wait["kind"].as_str().unwrap_or("owner_action"), "owner", "owner_action", None);
+        add(
+            node,
+            assignment,
+            wait["revision"].as_i64().unwrap_or(revision),
+            wait["kind"].as_str().unwrap_or("owner_action"),
+            "owner",
+            "owner_action",
+            None,
+        );
     }
     for wait in crate::lifecycle::obstacles::open_decisions(db, task)? {
         let node = wait["node"].as_str().map(str::to_owned);
         let assignment = wait["assignment_ref"].as_str().map(str::to_owned);
-        add(node, assignment, wait["revision"].as_i64().unwrap_or(revision), "owner_decision", "owner", "owner_decision", None);
+        add(
+            node,
+            assignment,
+            wait["revision"].as_i64().unwrap_or(revision),
+            "owner_decision",
+            "owner",
+            "owner_decision",
+            None,
+        );
     }
     let mut stmt = db.prepare(
         "SELECT n.node_id,n.assignment_ref FROM pending_questions q
@@ -287,22 +378,52 @@ fn read_orchestration_waits(
          WHERE q.task_id=?1 AND q.status='open' ORDER BY q.id",
     )?;
     for row in stmt.query_map([task], |r| {
-        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, Option<String>>(1)?,
+        ))
     })? {
         let (node, assignment) = row?;
-        add(node, assignment, revision, "owner_question", "owner", "owner_answer", None);
+        add(
+            node,
+            assignment,
+            revision,
+            "owner_question",
+            "owner",
+            "owner_answer",
+            None,
+        );
     }
     for wait in crate::lifecycle::obstacles::open_waits(db, task)? {
-        if wait["revision"].as_i64().is_some_and(|wait_revision| wait_revision != revision) {
+        if wait["revision"]
+            .as_i64()
+            .is_some_and(|wait_revision| wait_revision != revision)
+        {
             continue;
         }
         let at = wait["next_check_at"].as_i64().and_then(|seconds| {
             chrono::DateTime::from_timestamp(seconds, 0).map(|d| d.to_rfc3339())
         });
-        add(wait["node"].as_str().map(str::to_owned), None, wait["revision"].as_i64().unwrap_or(revision), "external_outage", "runtime", "external_recheck", at);
+        add(
+            wait["node"].as_str().map(str::to_owned),
+            None,
+            wait["revision"].as_i64().unwrap_or(revision),
+            "external_outage",
+            "runtime",
+            "external_recheck",
+            at,
+        );
     }
     if !crate::lifecycle::automatic::unknown_effects(db, task)?.is_empty() {
-        add(None, None, revision, "effect_uncertain", "runtime", "effect_settlement", None);
+        add(
+            None,
+            None,
+            revision,
+            "effect_uncertain",
+            "runtime",
+            "effect_settlement",
+            None,
+        );
     }
     Ok(out)
 }
@@ -338,16 +459,74 @@ pub(crate) fn task_with_disposition(
     include_unconfirmed_close: bool,
     include_waits: bool,
 ) -> CoreResult<Option<TaskProjection>> {
-    let Some(t) = row(
-        db,
-        "SELECT t.*, json_extract(o.options_json, '$.planningSprintId') AS planning_sprint_id
-         FROM workspace_tasks t LEFT JOIN workspace_task_options o USING(task_id)
-         WHERE t.project_id=? AND t.task_id=?",
-        [project, id],
-    )?
-    else {
+    let sql = format!("{TASK_CARD_COLUMNS} WHERE t.project_id=? AND t.task_id=?");
+    let mut query = db.prepare(&sql)?;
+    let Some(row) = query.query_row((project, id), json_row).optional()? else {
         return Ok(None);
     };
+    task_card(
+        db,
+        project,
+        root,
+        &row,
+        include_unconfirmed_close,
+        include_waits,
+    )
+    .map(Some)
+}
+
+// Keep the large runtime plan and result text out of every card read. The
+// joins still allow a draft, an incomplete start and an unbound execution to
+// reach the same projection and fail-closed binding checks.
+const TASK_CARD_COLUMNS: &str = "
+    SELECT t.task_id,t.description,t.created_at,t.version,t.execution_id,
+           json_extract(o.options_json,'$.planningSprintId') AS planning_sprint_id,
+           e.runtime_task_id,e.acp_session_id,e.owner_epoch AS execution_epoch,
+           s.task_id AS session_task,s.project_root AS session_root,
+           ow.epoch AS owner_epoch,st.state AS start_state,
+           r.task_id AS runtime_row,r.state,r.revision,r.blocker,r.updated_at,
+           base.project_root,org.wait_reason
+    FROM workspace_tasks t
+    LEFT JOIN workspace_task_options o ON o.task_id=t.task_id
+    LEFT JOIN workspace_executions e ON e.execution_id=t.execution_id AND e.task_id=t.task_id
+    LEFT JOIN acp_host_sessions s ON s.session_id=e.acp_session_id
+    LEFT JOIN task_owners ow ON ow.task_id=e.runtime_task_id
+    LEFT JOIN workspace_starts st ON st.execution_id=e.execution_id
+    LEFT JOIN tasks base ON base.id=e.runtime_task_id
+    LEFT JOIN runtime_tasks r ON r.task_id=base.id
+    LEFT JOIN task_orchestration org ON org.task_id=r.task_id";
+
+fn validate_board_size(db: &Connection, project: &str) -> CoreResult<()> {
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM (SELECT 1 FROM workspace_tasks WHERE project_id=? LIMIT 1001)",
+        [project],
+        |row| row.get(0),
+    )?;
+    if count > 1000 {
+        return refuse("board_too_large");
+    }
+    Ok(())
+}
+
+fn listed_tasks_on(db: &Connection, project: &str, root: &str) -> CoreResult<Vec<TaskProjection>> {
+    let sql = format!("{TASK_CARD_COLUMNS} WHERE t.project_id=? ORDER BY t.sequence LIMIT 1000");
+    let mut query = db.prepare(&sql)?;
+    let mut cards = Vec::new();
+    for row in query.query_map([project], json_row)? {
+        cards.push(task_card(db, project, root, &row?, true, true)?);
+    }
+    Ok(cards)
+}
+
+fn task_card(
+    db: &Connection,
+    project: &str,
+    root: &str,
+    t: &Value,
+    include_unconfirmed_close: bool,
+    include_waits: bool,
+) -> CoreResult<TaskProjection> {
+    let id = field(t, "task_id").ok_or(CoreError::Refused("invalid_task"))?;
     let mut phase = "not_started";
     let mut state = "not_started";
     let mut runtime_state = None;
@@ -362,35 +541,12 @@ pub(crate) fn task_with_disposition(
     if let Some(execution) = field(&t, "execution_id") {
         phase = "unknown";
         state = "unknown";
-        let e = row(
-            db,
-            "SELECT * FROM workspace_executions WHERE execution_id=? AND task_id=?",
-            [execution, id],
-        )?;
-        if let Some(e) = e {
-            let runtime = field(&e, "runtime_task_id").unwrap_or("");
-            let r = row(db,"SELECT r.*,t.project_root FROM runtime_tasks r JOIN tasks t ON t.id=r.task_id WHERE r.task_id=?", [runtime])?;
-            let session = row(
-                db,
-                "SELECT * FROM acp_host_sessions WHERE session_id=?",
-                [field(&e, "acp_session_id").unwrap_or("")],
-            )?;
-            let owner = row(
-                db,
-                "SELECT epoch FROM task_owners WHERE task_id=?",
-                [runtime],
-            )?;
-            let start = row(
-                db,
-                "SELECT state FROM workspace_starts WHERE execution_id=?",
-                [execution],
-            )?;
-            let valid_binding = session.as_ref().is_some_and(|s| {
-                field(s, "project_root") == Some(root) && field(s, "task_id") == Some(runtime)
-            });
-            let epoch = owner.as_ref().map(|o| number(o, "epoch")).unwrap_or(0);
-            if valid_binding && epoch > 0 && epoch == number(&e, "owner_epoch") {
-                if let Some(session_id) = field(&e, "acp_session_id") {
+        if let Some(runtime) = field(t, "runtime_task_id") {
+            let valid_binding =
+                field(t, "session_root") == Some(root) && field(t, "session_task") == Some(runtime);
+            let epoch = number(t, "owner_epoch");
+            if valid_binding && epoch > 0 && epoch == number(t, "execution_epoch") {
+                if let Some(session_id) = field(t, "acp_session_id") {
                     draft_binding = Some(workspace_protocol::read::DraftBinding {
                         runtime_task_id: runtime.to_owned(),
                         session_id: session_id.to_owned(),
@@ -398,21 +554,21 @@ pub(crate) fn task_with_disposition(
                     });
                 }
             }
-            if let Some(r) = &r {
+            if field(t, "runtime_row").is_some() {
+                let r = t;
                 let raw = field(r, "state").unwrap_or("");
                 let mapped = lifecycle(raw);
                 let valid = valid_binding
                     && field(r, "project_root") == Some(root)
-                    && epoch == number(&e, "owner_epoch")
+                    && epoch == number(t, "execution_epoch")
                     && number(r, "revision") >= 0
                     && !(raw == "COMPLETED" && field(r, "blocker").is_some_and(|s| !s.is_empty()))
-                    && !start
-                        .as_ref()
-                        .is_some_and(|s| field(s, "state") == Some("unknown"));
+                    && field(t, "start_state") != Some("unknown");
                 if valid {
                     (phase, state) = mapped;
                     if include_waits {
-                        orchestration_waits = read_orchestration_waits(db, runtime, number(r, "revision"))?;
+                        orchestration_waits =
+                            read_orchestration_waits(db, runtime, number(r, "revision"))?;
                     }
                     automatic_continuation = crate::lifecycle::automatic::projection(db, runtime)?;
                     if let Some(value) = automatic_continuation.as_mut() {
@@ -430,8 +586,12 @@ pub(crate) fn task_with_disposition(
                     // owner's decision either way, never a run that is waiting for them.
                     // So is Finish chosen on the runtime's stop question (or "finish the
                     // task" given as its answer): `USER_FORCE_FINISHED` closes it as is.
-                    if raw=="CANCELLED" && (matches!(field(r, "blocker"), Some("owner_resolved_without_certification" | "user_force_finished"))
-                        || crate::workspace::control::owner_resolution_current(db, runtime)?) {
+                    if raw == "CANCELLED"
+                        && (matches!(
+                            field(r, "blocker"),
+                            Some("owner_resolved_without_certification" | "user_force_finished")
+                        ) || crate::workspace::control::owner_resolution_current(db, runtime)?)
+                    {
                         warnings.push("owner_resolved_without_certification".into());
                         if row(db, "SELECT 1 FROM runtime_events v WHERE v.task_id=? AND v.type='OWNER_TASK_RESOLVED'
                             AND json_extract(v.payload_json,'$.disposition')='external'
@@ -448,12 +608,7 @@ pub(crate) fn task_with_disposition(
                 }
                 at = field(r, "updated_at").map(str::to_owned);
                 if state != "unknown" {
-                    reason = row(
-                        db,
-                        "SELECT wait_reason FROM task_orchestration WHERE task_id=?",
-                        [runtime],
-                    )?
-                    .and_then(|v| field(&v, "wait_reason").map(str::to_owned));
+                    reason = field(t, "wait_reason").map(str::to_owned);
                     if let Some(pause) = automatic_continuation
                         .as_ref()
                         .and_then(|v| v["pause"]["reason"].as_str())
@@ -477,16 +632,25 @@ pub(crate) fn task_with_disposition(
                         }
                     }
                     if raw == "PAUSED" {
-                        if let Some((role, reference)) = crate::workspace::control::external_close_blocker(db, runtime)? {
+                        if let Some((role, reference)) =
+                            crate::workspace::control::external_close_blocker(db, runtime)?
+                        {
                             warnings.push("external_close_waiting_for_exit".into());
-                            reason = Some(reference.map_or(role.clone(), |reference| format!("{role} ({reference})")));
+                            reason =
+                                Some(reference.map_or(role.clone(), |reference| {
+                                    format!("{role} ({reference})")
+                                }));
                         }
                     }
                     // A step queued behind a writer or the owner's Code edit
                     // waits visibly for the affected files; it is not stopped.
                     if matches!(raw, "EXECUTING" | "REVIEWING")
-                        || (raw == "RECOVERING" && reason.as_deref() == Some("automatic_continuation_pending")) {
-                        if reason.is_none() || reason.as_deref() == Some("automatic_continuation_pending") {
+                        || (raw == "RECOVERING"
+                            && reason.as_deref() == Some("automatic_continuation_pending"))
+                    {
+                        if reason.is_none()
+                            || reason.as_deref() == Some("automatic_continuation_pending")
+                        {
                             if let Some((message, context)) = files_wait(
                                 db,
                                 project,
@@ -499,8 +663,15 @@ pub(crate) fn task_with_disposition(
                             }
                         }
                     }
-                    if state != "paused" && valid && matches!(raw, "PLANNING" | "EXECUTING" | "REVIEWING" | "VERIFYING" | "RECONCILING") {
-                        if let Some((_, _, code)) = resource_waits(db, runtime)?.into_iter().next() {
+                    if state != "paused"
+                        && valid
+                        && matches!(
+                            raw,
+                            "PLANNING" | "EXECUTING" | "REVIEWING" | "VERIFYING" | "RECONCILING"
+                        )
+                    {
+                        if let Some((_, _, code)) = resource_waits(db, runtime)?.into_iter().next()
+                        {
                             let (warning, message) = resource_notice(db, runtime, &code)?;
                             warnings.push(warning.into());
                             if reason.is_none() {
@@ -526,28 +697,21 @@ pub(crate) fn task_with_disposition(
                     }
                 }
             } else if valid_binding
-                && epoch >= number(&e, "owner_epoch")
-                && start
-                    .as_ref()
-                    .is_some_and(|s| matches!(field(s, "state"), Some("claimed" | "dispatched")))
+                && epoch >= number(t, "execution_epoch")
+                && matches!(field(t, "start_state"), Some("claimed" | "dispatched"))
+                && field(t, "project_root") == Some(root)
             {
-                let base = row(db, "SELECT project_root FROM tasks WHERE id=?", [runtime])?;
-                if base
-                    .as_ref()
-                    .is_some_and(|v| field(v, "project_root") == Some(root))
-                {
-                    (phase, state) = ("planning", "starting");
-                    if row(db,"SELECT task_id FROM task_stopped WHERE task_id=?", [runtime])?.is_some() {
-                        (phase,state)=("stopped","stopped");
-                    } else if let Some(notice)=row(db,"SELECT payload_json FROM task_events WHERE task_id=? AND event_type='progress' AND assignment_ref IS NULL AND json_valid(payload_json) AND json_extract(payload_json,'$.message_key') IN ('engine_retry.launch','engine_retry.gave_up','engine_retry.recovered') ORDER BY id DESC LIMIT 1", [runtime])? {
-                        let value: Value=serde_json::from_str(field(&notice,"payload_json").unwrap_or("{}"))?;
-                        match field(&value,"message_key") {
-                            Some("engine_retry.launch") => warnings.push("engine_launch_retrying".into()),
-                            Some("engine_retry.gave_up") => { (phase,state)=("blocked","blocked"); warnings.push("engine_launch_failed".into()); },
-                            _ => (),
-                        }
-                        if !warnings.is_empty() { reason=field(&value,"note").map(|s|s.chars().take(1000).collect()); }
+                (phase, state) = ("planning", "starting");
+                if row(db,"SELECT task_id FROM task_stopped WHERE task_id=?", [runtime])?.is_some() {
+                    (phase,state)=("stopped","stopped");
+                } else if let Some(notice)=row(db,"SELECT payload_json FROM task_events WHERE task_id=? AND event_type='progress' AND assignment_ref IS NULL AND json_valid(payload_json) AND json_extract(payload_json,'$.message_key') IN ('engine_retry.launch','engine_retry.gave_up','engine_retry.recovered') ORDER BY id DESC LIMIT 1", [runtime])? {
+                    let value: Value=serde_json::from_str(field(&notice,"payload_json").unwrap_or("{}"))?;
+                    match field(&value,"message_key") {
+                        Some("engine_retry.launch") => warnings.push("engine_launch_retrying".into()),
+                        Some("engine_retry.gave_up") => { (phase,state)=("blocked","blocked"); warnings.push("engine_launch_failed".into()); },
+                        _ => (),
                     }
+                    if !warnings.is_empty() { reason=field(&value,"note").map(|s|s.chars().take(1000).collect()); }
                 }
             }
             route = observed_route(db, runtime)?;
@@ -576,12 +740,12 @@ pub(crate) fn task_with_disposition(
     }
     let mut result = TaskProjection {
         task_id: id.into(),
-        planning_sprint_id: field(&t, "planning_sprint_id").map(str::to_owned),
-        description: field(&t, "description").unwrap_or("").into(),
+        planning_sprint_id: field(t, "planning_sprint_id").map(str::to_owned),
+        description: field(t, "description").unwrap_or("").into(),
         title: None,
         title_availability: "not_connected".into(),
-        version: ver(number(&t, "version"))?,
-        execution_id: field(&t, "execution_id").map(str::to_owned),
+        version: ver(number(t, "version"))?,
+        execution_id: field(t, "execution_id").map(str::to_owned),
         draft_binding,
         phase: phase.into(),
         runtime_state,
@@ -597,7 +761,9 @@ pub(crate) fn task_with_disposition(
         description_preview: None,
     };
     const TASK_ROW_BYTES: usize = 58_000;
-    if result.description.len() > TASK_ROW_BYTES || serde_json::to_vec(&result)?.len() > TASK_ROW_BYTES {
+    if result.description.len() > TASK_ROW_BYTES
+        || serde_json::to_vec(&result)?.len() > TASK_ROW_BYTES
+    {
         const PREVIEW_BYTES: usize = 160;
         let mut end = result.description.len().min(PREVIEW_BYTES);
         while !result.description.is_char_boundary(end) {
@@ -607,7 +773,9 @@ pub(crate) fn task_with_disposition(
         // Keep the editable field empty for clients that do not know about detail hydration.
         result.description = String::new();
         result.description_availability = Some("unavailable".into());
-        result.warnings.push("description_unavailable:page_limit".into());
+        result
+            .warnings
+            .push("description_unavailable:page_limit".into());
         if !preview.is_empty() {
             result.description_preview = Some(preview);
             if serde_json::to_vec(&result)?.len() > TASK_ROW_BYTES {
@@ -615,7 +783,7 @@ pub(crate) fn task_with_disposition(
             }
         }
     }
-    Ok(Some(result))
+    Ok(result)
 }
 /// The project's tasks whose runtime record is the owner's close as is (Finish on the
 /// runtime's stop question, or a Close task whose saved disposition was not written),
@@ -627,14 +795,28 @@ pub fn owner_closed(
     project: &str,
     root: &str,
 ) -> CoreResult<Vec<(String, Option<i64>, bool)>> {
-    let mut query = db.prepare(
+    owner_closed_scoped(db, project, root, None)
+}
+
+pub fn owner_closed_scoped(
+    db: &Connection,
+    project: &str,
+    root: &str,
+    scope: Option<&str>,
+) -> CoreResult<Vec<(String, Option<i64>, bool)>> {
+    let filter = if scope.is_some() {
+        "AND t.task_id IN (SELECT value FROM json_each(?2))"
+    } else {
+        "AND ?2 IS NULL"
+    };
+    let mut query = db.prepare(&format!(
         "SELECT t.task_id FROM workspace_tasks t
          JOIN workspace_executions e ON e.execution_id=t.execution_id AND e.task_id=t.task_id
          JOIN runtime_tasks r ON r.task_id=e.runtime_task_id
-         WHERE t.project_id=? AND r.state='CANCELLED' ORDER BY t.sequence LIMIT 10001",
-    )?;
+         WHERE t.project_id=? AND r.state='CANCELLED' {filter} ORDER BY t.sequence LIMIT 10001",
+    ))?;
     let ids = query
-        .query_map([project], |r| r.get::<_, String>(0))?
+        .query_map((project, scope), |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     if ids.len() > 10000 {
         return Err(CoreError::Refused("machine_reply_too_large"));
@@ -656,7 +838,13 @@ pub fn owner_closed(
                 .as_deref()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|d| d.timestamp_millis());
-            out.push((id, at, t.warnings.iter().any(|warning| warning == "owner_completed_externally")));
+            out.push((
+                id,
+                at,
+                t.warnings
+                    .iter()
+                    .any(|warning| warning == "owner_completed_externally"),
+            ));
         }
     }
     Ok(out)
@@ -687,13 +875,29 @@ fn resource_waits(db: &Connection, task: &str) -> CoreResult<Vec<ResourceWait>> 
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-fn resource_notice(db: &Connection, task: &str, code: &str) -> CoreResult<(&'static str, &'static str)> {
+fn resource_notice(
+    db: &Connection,
+    task: &str,
+    code: &str,
+) -> CoreResult<(&'static str, &'static str)> {
     let ru = crate::lifecycle::domain::task_language_tx(db, task)? == "ru";
     Ok(match (code, ru) {
-        ("heavy_command_slot", false) => ("waiting_for_heavy_command_slot", "Waiting for another heavy command to finish"),
-        ("heavy_command_slot", true) => ("waiting_for_heavy_command_slot", "Ожидаем завершения другой ресурсоёмкой команды"),
-        ("engine_start_slot", false) => ("waiting_for_engine_start_slot", "Waiting for another engine to start"),
-        ("engine_start_slot", true) => ("waiting_for_engine_start_slot", "Ожидаем запуска другого движка"),
+        ("heavy_command_slot", false) => (
+            "waiting_for_heavy_command_slot",
+            "Waiting for another heavy command to finish",
+        ),
+        ("heavy_command_slot", true) => (
+            "waiting_for_heavy_command_slot",
+            "Ожидаем завершения другой ресурсоёмкой команды",
+        ),
+        ("engine_start_slot", false) => (
+            "waiting_for_engine_start_slot",
+            "Waiting for another engine to start",
+        ),
+        ("engine_start_slot", true) => (
+            "waiting_for_engine_start_slot",
+            "Ожидаем запуска другого движка",
+        ),
         (_, false) => ("waiting_for_memory", "Waiting for memory"),
         (_, true) => ("waiting_for_memory", "Ожидаем освобождения памяти"),
     })
@@ -723,19 +927,25 @@ pub fn provider_route_wait(db: &Connection, task: &str) -> CoreResult<Option<&'s
     let ru = crate::lifecycle::domain::task_language_tx(db, task)? == "ru";
     Ok(match (reason, ru) {
         ("provider_rate_limited", false) => Some("Waiting for the provider's rate limit to reset"),
-        ("provider_rate_limited", true) => Some("Ожидаем сброса ограничения частоты запросов у провайдера"),
-        ("provider_quota_limited", false) => Some("Waiting for the provider's usage quota to reset"),
+        ("provider_rate_limited", true) => {
+            Some("Ожидаем сброса ограничения частоты запросов у провайдера")
+        }
+        ("provider_quota_limited", false) => {
+            Some("Waiting for the provider's usage quota to reset")
+        }
         ("provider_quota_limited", true) => Some("Ожидаем сброса квоты использования у провайдера"),
         _ => None,
     })
 }
 
 fn engine_capacity_notice(db: &Connection, task: &str) -> CoreResult<&'static str> {
-    Ok(if crate::lifecycle::domain::task_language_tx(db, task)? == "ru" {
-        "Ожидаем свободного места для подключения к движку"
-    } else {
-        "Waiting for an engine connection slot"
-    })
+    Ok(
+        if crate::lifecycle::domain::task_language_tx(db, task)? == "ru" {
+            "Ожидаем свободного места для подключения к движку"
+        } else {
+            "Waiting for an engine connection slot"
+        },
+    )
 }
 
 /// Observational only: the current claim of the active stage has an engine
@@ -800,7 +1010,9 @@ fn files_wait(
         {
             let ru = crate::lifecycle::domain::task_language_tx(db, runtime)? == "ru";
             let message = match (wait["paths"][0].as_str(), ru) {
-                (Some(path), true) => format!("Ожидаем, пока вы закончите редактировать {path} в Code"),
+                (Some(path), true) => {
+                    format!("Ожидаем, пока вы закончите редактировать {path} в Code")
+                }
                 (Some(path), false) => format!("Waiting for you to finish editing {path} in Code"),
                 (None, true) => "Ожидаем, пока вы освободите файл в Code".into(),
                 (None, false) => "Waiting for you to release the file in Code".into(),
@@ -893,7 +1105,10 @@ fn files_wait(
     };
     let context = field(&w, "workspace_holder").map(|holder| FilesWait {
         holder_task_id: holder.into(),
-        release_target: node.map_or(release_target.clone(), |node| format!("{release_target} (step {node})")),
+        release_target: node.map_or(release_target.clone(), |node| {
+            format!("{release_target} (step {node})")
+        }),
+        paths,
     });
     Ok(Some((message, context)))
 }
@@ -1045,9 +1260,15 @@ fn fallback_route(
         AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='NATIVE_TASK_SETTINGS' \
         AND json_extract(payload_json,'$.settings.model') IS NOT NULL AND json_extract(payload_json,'$.settings.model')!=''),0) \
         ORDER BY id DESC LIMIT 1", [runtime])? else { return Ok(None) };
-    let payload: Value = serde_json::from_str(field(&r, "payload_json").unwrap_or("{}")).unwrap_or(json!({}));
-    let Some(model) = payload["to"]["model"].as_str().filter(|m| !m.is_empty()) else { return Ok(None) };
-    let effort = match payload["to"]["parameters"]["thought_level"].as_str().unwrap_or("") {
+    let payload: Value =
+        serde_json::from_str(field(&r, "payload_json").unwrap_or("{}")).unwrap_or(json!({}));
+    let Some(model) = payload["to"]["model"].as_str().filter(|m| !m.is_empty()) else {
+        return Ok(None);
+    };
+    let effort = match payload["to"]["parameters"]["thought_level"]
+        .as_str()
+        .unwrap_or("")
+    {
         "engine_default" | "" => String::new(),
         "low" => "Low".into(),
         "medium" => "Medium".into(),
@@ -1058,13 +1279,16 @@ fn fallback_route(
         "none" => "None".into(),
         s => s.replace('_', " "),
     };
-    Ok(Some(workspace_protocol::read::RouteLabel { model: model.to_owned(), effort }))
+    Ok(Some(workspace_protocol::read::RouteLabel {
+        model: model.to_owned(),
+        effort,
+    }))
 }
 fn observed_route(
     db: &Connection,
     runtime: &str,
 ) -> CoreResult<Option<workspace_protocol::read::RouteLabel>> {
-    let Some(c)=row(db,"SELECT c.*,x.route_model FROM configuration_revisions c JOIN configuration_route_extras x ON x.revision_id=c.id AND x.task_id=c.task_id WHERE c.task_id=? AND c.state='active' AND c.confirmation_evidence_ref IS NOT NULL ORDER BY c.revision DESC LIMIT 1", [runtime])? else {return Ok(None);};
+    let Some(c)=row(db,"SELECT c.id,c.revision,c.confirmation_evidence_ref,c.route_engine,c.route_connection_id,c.parameters,x.route_model FROM configuration_revisions c JOIN configuration_route_extras x ON x.revision_id=c.id AND x.task_id=c.task_id WHERE c.task_id=? AND c.state='active' AND c.confirmation_evidence_ref IS NOT NULL ORDER BY c.revision DESC LIMIT 1", [runtime])? else {return Ok(None);};
     if field(&c, "confirmation_evidence_ref").is_none_or(str::is_empty) {
         return Ok(None);
     }
@@ -1079,7 +1303,7 @@ fn observed_route(
         .and_then(|v| field(v, "coordinator_attempt_ref"))
         .filter(|s| !s.is_empty())
     {
-        let a=row(db,"SELECT * FROM attempt_route_audit WHERE task_id=? AND attempt_id=? ORDER BY recorded_at DESC,rowid DESC LIMIT 1", [runtime,attempt])?;
+        let a=row(db,"SELECT model,engine,connection_id,config_revision_id,decision_detail_json FROM attempt_route_audit WHERE task_id=? AND attempt_id=? ORDER BY recorded_at DESC,rowid DESC LIMIT 1", [runtime,attempt])?;
         if !a.as_ref().is_some_and(|a| {
             field(a, "model") == field(&c, "route_model")
                 && field(a, "engine") == field(&c, "route_engine")
@@ -1090,7 +1314,7 @@ fn observed_route(
         }
         a
     } else {
-        row(db,"SELECT * FROM attempt_route_audit WHERE task_id=? AND role='coordinator' AND config_revision_id=? AND model=? ORDER BY recorded_at DESC,rowid DESC LIMIT 1", [runtime,field(&c,"id").unwrap_or(""),field(&c,"route_model").unwrap_or("")])?
+        row(db,"SELECT decision_detail_json FROM attempt_route_audit WHERE task_id=? AND role='coordinator' AND config_revision_id=? AND model=? ORDER BY recorded_at DESC,rowid DESC LIMIT 1", [runtime,field(&c,"id").unwrap_or(""),field(&c,"route_model").unwrap_or("")])?
     };
     let Some(model) = field(&c, "route_model").filter(|s| !s.is_empty() && *s != "unknown") else {
         return Ok(None);
@@ -1128,17 +1352,74 @@ fn observed_route(
     }))
 }
 
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDeltaScope {
+    task_id: String,
+    history: bool,
+    history_reset: bool,
+    card: bool,
+    decisions: bool,
+    result: bool,
+}
+
 struct Model {
     stream: EventStream,
     versions: BTreeMap<String, Version>,
     project_version: Version,
     history_heads: Vec<workspace_protocol::read::HistoryHead>,
+    task_changes: Vec<TaskDeltaScope>,
 }
 pub struct ProjectionReader {
     store: Store,
     project: String,
     actor: String,
     model: Mutex<Model>,
+}
+
+/// Read the board and its service-owned presentation fields against the same
+/// database snapshot, pinned to a published stream boundary. The owner-facing
+/// service opens this read connection separately from its live delta reader.
+pub fn board_snapshot<T>(
+    store: &Store,
+    project: &str,
+    actor: &str,
+    generation: String,
+    watermark: Version,
+    product: impl FnOnce(&Connection) -> CoreResult<T>,
+) -> CoreResult<(ReadReply, T)> {
+    let root = store.key().checkout_root().to_string_lossy();
+    let (version, items, product) = store.read(|db| {
+        let project_row = project_row(db, project, actor, &root)?;
+        let (high, _) = position(db, project)?;
+        if high != watermark {
+            return refuse("snapshot_expired");
+        }
+        validate_board_size(db, project)?;
+        let product = product(db)?;
+        Ok((
+            ver(number(&project_row, "version"))?,
+            listed_tasks_on(db, project, &root)?,
+            product,
+        ))
+    })?;
+    let reply = ReadReply {
+        protocol: Protocol::default(),
+        generation,
+        project_id: project.to_owned(),
+        version,
+        high_watermark: watermark,
+        data: QueryReply::Board(ReadPage {
+            items,
+            next_cursor: None,
+            high_watermark: watermark,
+            tail_cursor: None,
+            prev_cursor: None,
+            decision_revision: None,
+        }),
+    };
+    reply.validate().map_err(CoreError::Refused)?;
+    Ok((reply, product))
 }
 
 pub struct HistoryFollowRead {
@@ -1149,8 +1430,14 @@ pub struct HistoryFollowRead {
 }
 impl ProjectionReader {
     pub fn stream_position(&self) -> CoreResult<(String, Version)> {
-        let model = self.model.lock().map_err(|_| CoreError::Refused("storage_unavailable"))?;
-        Ok((model.stream.generation().into(), model.stream.high_watermark()))
+        let model = self
+            .model
+            .lock()
+            .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        Ok((
+            model.stream.generation().into(),
+            model.stream.high_watermark(),
+        ))
     }
 
     pub fn follow_history(
@@ -1163,7 +1450,11 @@ impl ProjectionReader {
             return refuse("invalid_project");
         }
         let (generation, published) = self.stream_position()?;
-        if request.generation.as_ref().is_some_and(|expected| expected != &generation) {
+        if request
+            .generation
+            .as_ref()
+            .is_some_and(|expected| expected != &generation)
+        {
             return refuse("history_reset");
         }
         let root = self.store.key().checkout_root().to_string_lossy();
@@ -1196,14 +1487,25 @@ impl ProjectionReader {
                 return refuse("history_follow_backlog");
             }
             let (revision, decisions) = crate::workspace::control::history_follow_decisions(
-                db, &root, &self.project, &self.actor, &request.task_id, &request.execution_id,
-                through, previous_decision,
+                db,
+                &root,
+                &self.project,
+                &self.actor,
+                &request.task_id,
+                &request.execution_id,
+                through,
+                previous_decision,
             )?;
             page.decision_revision = Some(revision);
             let value = serde_json::to_value(&page)?;
             workspace_protocol::validate("HistoryPage", &value)
                 .map_err(|_| CoreError::Refused("invalid_history_page"))?;
-            Ok(HistoryFollowRead { generation, through, page, decisions })
+            Ok(HistoryFollowRead {
+                generation,
+                through,
+                page,
+                decisions,
+            })
         })
     }
     pub fn new(store: Store, project: String, actor: String) -> CoreResult<Self> {
@@ -1240,6 +1542,7 @@ impl ProjectionReader {
                 versions,
                 project_version: ver(0)?,
                 history_heads: Vec::new(),
+                task_changes: Vec::new(),
             }),
         })
     }
@@ -1260,11 +1563,8 @@ impl ProjectionReader {
             let data=match query {
                 CoreQuery::TasksBoard(target)=>{
                     if target.id!=self.project {return refuse("invalid_project");}
-                    let ids=db.prepare("SELECT task_id FROM workspace_tasks WHERE project_id=? ORDER BY sequence LIMIT 1001")?
-                        .query_map([&self.project],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
-                    if ids.len()>1000 {return refuse("board_too_large");}
-                    let items=ids.iter().map(|id|listed_task(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),id)?
-                        .ok_or(CoreError::Refused("snapshot_expired"))).collect::<CoreResult<Vec<_>>>()?;
+                    validate_board_size(db, &self.project)?;
+                    let items=listed_tasks_on(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""))?;
                     QueryReply::Board(ReadPage {items,next_cursor:None,high_watermark:high,tail_cursor:None,prev_cursor:None,decision_revision:None})
                 },
                 CoreQuery::ProjectSnapshot(page)|CoreQuery::TasksPage(page)=>{
@@ -1336,27 +1636,57 @@ impl ProjectionReader {
         generation: &str,
         through: Version,
     ) -> Vec<workspace_protocol::read::HistoryHead> {
-        self.model.lock().ok().filter(|model| {
-            model.stream.generation() == generation && model.stream.high_watermark() == through
-        }).map(|model| model.history_heads.clone()).unwrap_or_default()
+        self.model
+            .lock()
+            .ok()
+            .filter(|model| {
+                model.stream.generation() == generation && model.stream.high_watermark() == through
+            })
+            .map(|model| model.history_heads.clone())
+            .unwrap_or_default()
     }
+    pub fn task_changes(&self, generation: &str, through: Version) -> Vec<TaskDeltaScope> {
+        self.model
+            .lock()
+            .ok()
+            .filter(|model| {
+                model.stream.generation() == generation && model.stream.high_watermark() == through
+            })
+            .map(|model| model.task_changes.clone())
+            .unwrap_or_default()
+    }
+
     fn poll_model(&self, model: &mut Model) -> CoreResult<()> {
         let after = model.stream.high_watermark();
         #[cfg(feature = "test-observations")]
-        let mut timings = crate::test_observations::observing(Some(self.store.key().checkout_root()))
-            .then(Vec::new);
-        let (high,changes,history_heads)=self.store.read(|db| {
+        let mut timings =
+            crate::test_observations::observing(Some(self.store.key().checkout_root()))
+                .then(Vec::new);
+        let (high,changes,history_heads,task_changes)=self.store.read(|db| {
             project_row(db,&self.project,&self.actor,self.store.key().checkout_root().to_str().unwrap_or(""))?;
             let (high,floor)=position(db,&self.project)?;
             if after<floor || after>high {return refuse("resync_required");}
-            if high==after {return Ok((high,Vec::new(),Vec::new()));}
+            if high==after {return Ok((high,Vec::new(),Vec::new(),Vec::new()));}
             let entries=db.prepare("SELECT sequence,entity_id,kind FROM workspace_outbox WHERE project_id=? AND sequence>? ORDER BY sequence LIMIT 10001")?
                 .query_map(rusqlite::params![self.project,after.get()],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?
                 .collect::<Result<Vec<_>,_>>()?;
             if entries.len()>10000 || entries.first().map(|r|r.0)!=Some(after.get()+1) || entries.last().map(|r|r.0)!=Some(high.get()) || entries.windows(2).any(|w| w[1].0!=w[0].0+1) {return refuse("resync_required");}
-            let ids=entries.iter().filter(|r|r.2=="task").map(|r|r.1.clone()).collect::<BTreeSet<_>>();
+            // The writer appends a task row immediately before its paired execution
+            // row. Any legacy or explicit task row conservatively refreshes details.
+            let mut scopes = BTreeMap::new();
+            for (index, (_, id, kind)) in entries.iter().enumerate() {
+                if kind != "task" { continue; }
+                let pair = entries.get(index + 1).map(|row| row.2.as_str());
+                let history_only = matches!(pair, Some("execution_history" | "execution_history_reset"));
+                let history_reset = pair == Some("execution_history_reset");
+                scopes.entry(id.clone()).and_modify(|(only, reset): &mut (bool, bool)| {
+                    *only &= history_only;
+                    *reset |= history_reset;
+                }).or_insert((history_only, history_reset));
+            }
             let mut changes=Vec::new();
-            for id in ids {
+            let mut task_changes=Vec::new();
+            for (id, (history_only, history_reset)) in scopes {
                 #[cfg(feature = "test-observations")]
                 let started = timings.as_ref().map(|_| std::time::Instant::now());
                 let base_version=model.versions.get(&id).copied().unwrap_or(ver(0)?);
@@ -1366,6 +1696,8 @@ impl ProjectionReader {
                     Some(_)=>continue,
                     None=>(ver(base_version.get().checked_add(1).ok_or(CoreError::Refused("resync_required"))?)?,DeltaOperation::Remove),
                 };
+                let result = matches!(&operation, DeltaOperation::Upsert(PublicEntity::TaskProjection(task)) if task.phase == "result");
+                task_changes.push(TaskDeltaScope {task_id:id.clone(),history:true,history_reset,card:!history_only,decisions:!history_only,result:!history_only && result});
                 changes.push(EntityChange {kind:EntityKind::Task,id,base_version,new_version,operation});
                 #[cfg(feature = "test-observations")]
                 if let (Some(timings), Some(started)) = (&mut timings, started) {
@@ -1390,7 +1722,7 @@ impl ProjectionReader {
             // or changes what it authorizes.
             let history_heads = history::heads(db, &self.project, self.store.key().checkout_root().to_str().unwrap_or(""), &head_ids)
                 .unwrap_or_default();
-            Ok((high,changes,history_heads))
+            Ok((high,changes,history_heads,task_changes))
         })?;
         if high == after {
             return Ok(());
@@ -1406,6 +1738,7 @@ impl ProjectionReader {
         };
         model.stream.publish(batch.clone())?;
         model.history_heads = history_heads;
+        model.task_changes = task_changes;
         #[cfg(feature = "test-observations")]
         if let Some(timings) = timings {
             use crate::test_observations::{record, Batch, Change, Observation};
@@ -1422,12 +1755,19 @@ impl ProjectionReader {
                     .iter()
                     .zip(timings)
                     .map(|(change, duration)| {
-                        let kind = if change.kind == EntityKind::Task { "task" } else { "project" };
-                        (Change {
-                            kind: kind.into(),
-                            id: change.id.clone(),
-                            version: change.new_version.get(),
-                        }, duration)
+                        let kind = if change.kind == EntityKind::Task {
+                            "task"
+                        } else {
+                            "project"
+                        };
+                        (
+                            Change {
+                                kind: kind.into(),
+                                id: change.id.clone(),
+                                version: change.new_version.get(),
+                            },
+                            duration,
+                        )
                     })
                     .collect(),
             });
@@ -1496,7 +1836,10 @@ pub(super) fn parse_cursor(cursor: Option<&str>, prefix: &str, binding: &str) ->
     Ok(value)
 }
 mod history;
-pub use history::{is_legacy_language_notice, retained_command_text, tool_step, tool_step_from};
+pub use history::{
+    is_legacy_language_notice, retained_command_text, tool_step, tool_step_from,
+    WORKSPACE_REPLY_PREFIX,
+};
 
 #[cfg(test)]
 mod latency_diagnostic {
@@ -1568,8 +1911,11 @@ mod files_wait_tests {
         let store = Store::open(
             crate::ProjectKey::new(&root, crate::StoreChannel::Dev).unwrap(),
             crate::OpenMode::Initialize,
-        ).unwrap();
-        lifecycle::TaskMachine::new(&store).create("t", "g", "o").unwrap();
+        )
+        .unwrap();
+        lifecycle::TaskMachine::new(&store)
+            .create("t", "g", "o")
+            .unwrap();
         store.write(|db| {
             db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
             for (language, engine, rate, quota) in [
@@ -1600,7 +1946,11 @@ mod files_wait_tests {
     fn recovering_file_wait_projection_clears_and_can_open_again() {
         let root = std::env::temp_dir().join(format!("recovering-files-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
-        let store = Store::open(crate::ProjectKey::new(&root, crate::StoreChannel::Dev).unwrap(), crate::OpenMode::Initialize).unwrap();
+        let store = Store::open(
+            crate::ProjectKey::new(&root, crate::StoreChannel::Dev).unwrap(),
+            crate::OpenMode::Initialize,
+        )
+        .unwrap();
         let machine = lifecycle::TaskMachine::new(&store);
         machine.create("t", "Work", "owner").unwrap();
         machine.create("h", "Holding", "owner").unwrap();
@@ -1694,6 +2044,7 @@ mod files_wait_tests {
                     Some(super::FilesWait {
                         holder_task_id: "holder-card".into(),
                         release_target: "test/a.js".into(),
+                        paths: vec!["test/a.js".into()],
                     }),
                 );
                 assert!(super::files_wait(db, "other", "t", &base)?.unwrap().1.is_none());
@@ -1752,7 +2103,8 @@ mod files_wait_tests {
         let store = Store::open(
             crate::ProjectKey::new(&root, crate::StoreChannel::Dev).unwrap(),
             crate::OpenMode::Initialize,
-        ).unwrap();
+        )
+        .unwrap();
         let machine = lifecycle::TaskMachine::new(&store);
         machine.create("t", "Plan", "o").unwrap();
         machine.create("h", "Write docs", "o").unwrap();
@@ -1765,9 +2117,13 @@ mod files_wait_tests {
                 json!({"node":"review","holder_task":"h","paths":[root.join("docs")]}))?;
             assert_eq!(super::files_wait(db, "p", "t", root.to_str().unwrap())?, None);
 
-            // The same retained wait is still visible for a change review while the writer is live.
+            // A change review also ignores the wait while the writer's scope is disjoint.
             db.execute("UPDATE runtime_nodes SET node_id='_review_1' WHERE task_id='t'", [])?;
             lifecycle::event_tx(db, "t", "NATIVE_PROJECT_WRITTEN", json!({"path":"src/lib.rs"}))?;
+            assert_eq!(super::files_wait(db, "p", "t", root.to_str().unwrap())?, None);
+
+            // Once the review includes a file in that scope, the live wait is visible.
+            lifecycle::event_tx(db, "t", "NATIVE_PROJECT_WRITTEN", json!({"path":"docs/guide.md"}))?;
             assert!(super::files_wait(db, "p", "t", root.to_str().unwrap())?.is_some());
             Ok(())
         }).unwrap();
@@ -1783,12 +2139,18 @@ mod files_wait_tests {
         let store = Store::open(
             crate::ProjectKey::new(&root, crate::StoreChannel::Dev).unwrap(),
             crate::OpenMode::Initialize,
-        ).unwrap();
-        lifecycle::TaskMachine::new(&store).create("t", "g", "o").unwrap();
+        )
+        .unwrap();
+        lifecycle::TaskMachine::new(&store)
+            .create("t", "g", "o")
+            .unwrap();
         let checkout = leases::Checkout::identify(&root).unwrap();
         let path = leases::RelativePath::new("file.txt").unwrap();
         let epoch = leases::EditorEpoch::new();
-        let editor = leases::Editor { epoch: &epoch, session: "fixture-owner" };
+        let editor = leases::Editor {
+            epoch: &epoch,
+            session: "fixture-owner",
+        };
         store.write(|db| {
             leases::activate_editor_tx(db, &epoch)?;
             let token = leases::acquire_tx(db, editor, &checkout, &path)?;
@@ -1828,7 +2190,9 @@ mod files_wait_tests {
             crate::OpenMode::Initialize,
         )
         .unwrap();
-        lifecycle::TaskMachine::new(&store).create("t", "g", "o").unwrap();
+        lifecycle::TaskMachine::new(&store)
+            .create("t", "g", "o")
+            .unwrap();
         store
             .write(|db| {
                 db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1", [])?;
@@ -1866,18 +2230,35 @@ mod fallback_route_tests {
     use super::*;
 
     #[test]
-    fn the_effective_route_after_a_fallback_replaces_the_stale_choice_until_the_owner_chooses_again() {
+    fn the_effective_route_after_a_fallback_replaces_the_stale_choice_until_the_owner_chooses_again(
+    ) {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE runtime_events(id INTEGER PRIMARY KEY,task_id TEXT,type TEXT,payload_json TEXT);").unwrap();
         let add = |kind: &str, payload: Value| {
-            db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t',?,?)", [kind, &payload.to_string()]).unwrap();
+            db.execute(
+                "INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t',?,?)",
+                [kind, &payload.to_string()],
+            )
+            .unwrap();
         };
-        add("NATIVE_TASK_SETTINGS", json!({"settings":{"model":"xr_removed","effort":"high"}}));
+        add(
+            "NATIVE_TASK_SETTINGS",
+            json!({"settings":{"model":"xr_removed","effort":"high"}}),
+        );
         assert_eq!(fallback_route(&db, "t").unwrap(), None);
-        add("NATIVE_ROUTE_FALLBACK", json!({"to":{"model":"Opus","parameters":{"thought_level":"high"}}}));
+        add(
+            "NATIVE_ROUTE_FALLBACK",
+            json!({"to":{"model":"Opus","parameters":{"thought_level":"high"}}}),
+        );
         let label = fallback_route(&db, "t").unwrap().unwrap();
-        assert_eq!((label.model.as_str(), label.effort.as_str()), ("Opus", "High"));
-        add("NATIVE_TASK_SETTINGS", json!({"settings":{"model":"xr_new","effort":"low"}}));
+        assert_eq!(
+            (label.model.as_str(), label.effort.as_str()),
+            ("Opus", "High")
+        );
+        add(
+            "NATIVE_TASK_SETTINGS",
+            json!({"settings":{"model":"xr_new","effort":"low"}}),
+        );
         assert_eq!(fallback_route(&db, "t").unwrap(), None);
     }
 }
@@ -1911,7 +2292,10 @@ mod orchestration_wait_tests {
         assert_eq!(waits[0].resume_when, "engine_slot_released");
         assert_eq!(waits[1].node.as_deref(), Some("b"));
         assert_eq!(waits[1].resume_when, "external_recheck");
-        assert!(waits[1].recheck_at.as_deref().is_some_and(|at| at.starts_with("2100-01-01")));
+        assert!(waits[1]
+            .recheck_at
+            .as_deref()
+            .is_some_and(|at| at.starts_with("2100-01-01")));
     }
 
     #[test]
@@ -1930,13 +2314,23 @@ mod orchestration_wait_tests {
               ('t','NATIVE_RESOURCE_WAITING','{\"wait_id\":\"w\",\"revision\":2,\"owner_epoch\":7,\"assignment_ref\":\"a\",\"reason\":\"memory_critical\"}'),
               ('t','NATIVE_RESOURCE_WAITING','{\"wait_id\":\"other\",\"revision\":2,\"owner_epoch\":6,\"assignment_ref\":null,\"reason\":\"memory_headroom\"}');",
         ).unwrap();
-        assert_eq!(resource_waits(&db, "t").unwrap(), [(Some("compile".into()), Some("a".into()), "memory_critical".into())]);
-        db.execute("INSERT INTO task_stopped VALUES ('t')", []).unwrap();
+        assert_eq!(
+            resource_waits(&db, "t").unwrap(),
+            [(
+                Some("compile".into()),
+                Some("a".into()),
+                "memory_critical".into()
+            )]
+        );
+        db.execute("INSERT INTO task_stopped VALUES ('t')", [])
+            .unwrap();
         assert!(resource_waits(&db, "t").unwrap().is_empty());
         db.execute("DELETE FROM task_stopped", []).unwrap();
-        db.execute("UPDATE runtime_nodes SET assignment_ref='replacement'", []).unwrap();
+        db.execute("UPDATE runtime_nodes SET assignment_ref='replacement'", [])
+            .unwrap();
         assert!(resource_waits(&db, "t").unwrap().is_empty());
-        db.execute("UPDATE runtime_nodes SET assignment_ref='a'", []).unwrap();
+        db.execute("UPDATE runtime_nodes SET assignment_ref='a'", [])
+            .unwrap();
         db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','NATIVE_RESOURCE_WAIT_ENDED','{\"wait_id\":\"w\"}')", []).unwrap();
         assert!(resource_waits(&db, "t").unwrap().is_empty());
     }
@@ -1960,10 +2354,14 @@ mod orchestration_wait_tests {
         ).unwrap();
         assert!(read_orchestration_waits(&db, "t", 0).unwrap().is_empty());
         // The same question after the first plan revision is an ordinary owner wait.
-        db.execute("UPDATE runtime_tasks SET revision=1 WHERE task_id='t'", []).unwrap();
+        db.execute("UPDATE runtime_tasks SET revision=1 WHERE task_id='t'", [])
+            .unwrap();
         let waits = read_orchestration_waits(&db, "t", 1).unwrap();
         assert_eq!(waits.len(), 1);
-        assert_eq!((waits[0].reason.as_str(), waits[0].next_actor.as_str()), ("owner_question", "owner"));
+        assert_eq!(
+            (waits[0].reason.as_str(), waits[0].next_actor.as_str()),
+            ("owner_question", "owner")
+        );
     }
 
     #[test]
@@ -1988,7 +2386,10 @@ mod orchestration_wait_tests {
             assert_eq!(waits.len(), 1);
             assert_eq!(waits[0].reason, "engine_capacity");
             assert_eq!(waits[0].resume_when, "engine_slot_released");
-            assert!(waits[0].recheck_at.is_none(), "no next-check time unless one is scheduled");
+            assert!(
+                waits[0].recheck_at.is_none(),
+                "no next-check time unless one is scheduled"
+            );
         }
         db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','NATIVE_WORKER_CAPACITY_WAIT_ENDED','{\"assignment_ref\":\"asg-a\"}')", []).unwrap();
         assert!(read_orchestration_waits(&db, "t", 2).unwrap().is_empty());
@@ -2005,21 +2406,38 @@ mod orchestration_wait_tests {
         std::fs::create_dir(&root).unwrap();
         let key = ProjectKey::new(&root, StoreChannel::Dev).unwrap();
         let summary = |store: &Store| -> Vec<(String, String, String, bool)> {
-            store.read(|db| {
-                Ok(read_orchestration_waits(db, "t", 1)?.into_iter()
-                    .map(|w| (w.node.clone().unwrap_or_default(), w.reason.clone(), w.resume_when.clone(), w.recheck_at.is_some()))
-                    .collect())
-            }).unwrap()
+            store
+                .read(|db| {
+                    Ok(read_orchestration_waits(db, "t", 1)?
+                        .into_iter()
+                        .map(|w| {
+                            (
+                                w.node.clone().unwrap_or_default(),
+                                w.reason.clone(),
+                                w.resume_when.clone(),
+                                w.recheck_at.is_some(),
+                            )
+                        })
+                        .collect())
+                })
+                .unwrap()
         };
         // The exact wire rows the Workspace UI receives. The UI test
         // (`orchestration-owner-view.test.tsx`) renders these same fixture rows as its
         // post-restart snapshot, so both sides are bound to one artifact.
-        let fixture: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/orchestration-waits-after-restart.json")).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/orchestration-waits-after-restart.json"
+        ))
+        .unwrap();
         let wire = |store: &Store| -> serde_json::Value {
-            store.read(|db| Ok(serde_json::to_value(read_orchestration_waits(db, "t", 1)?).unwrap())).unwrap()
+            store
+                .read(|db| Ok(serde_json::to_value(read_orchestration_waits(db, "t", 1)?).unwrap()))
+                .unwrap()
         };
         let store = Store::open(key.clone(), OpenMode::Initialize).unwrap();
-        lifecycle::TaskMachine::new(&store).create("t", "g", "o").unwrap();
+        lifecycle::TaskMachine::new(&store)
+            .create("t", "g", "o")
+            .unwrap();
         store.write(|db| {
             db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
             // A failed (handoff), B waits for A, C runs independently, D waits for an engine slot.
@@ -2032,27 +2450,83 @@ mod orchestration_wait_tests {
             Ok(())
         }).unwrap();
         let live = summary(&store);
-        assert!(live.iter().any(|w| w.0 == "a" && w.1 == "handoff" && w.2 == "coordinator_handoff"), "{live:?}");
-        assert!(live.iter().any(|w| w.0 == "b" && w.1 == "dependency:a"), "{live:?}");
-        assert!(live.iter().any(|w| w.0 == "d" && w.1 == "engine_capacity" && !w.3), "{live:?}");
-        assert!(!live.iter().any(|w| w.0 == "c"), "the independent running node is never a wait: {live:?}");
+        assert!(
+            live.iter()
+                .any(|w| w.0 == "a" && w.1 == "handoff" && w.2 == "coordinator_handoff"),
+            "{live:?}"
+        );
+        assert!(
+            live.iter().any(|w| w.0 == "b" && w.1 == "dependency:a"),
+            "{live:?}"
+        );
+        assert!(
+            live.iter()
+                .any(|w| w.0 == "d" && w.1 == "engine_capacity" && !w.3),
+            "{live:?}"
+        );
+        assert!(
+            !live.iter().any(|w| w.0 == "c"),
+            "the independent running node is never a wait: {live:?}"
+        );
         drop(store);
         let reopened = Store::open(key.clone(), OpenMode::Initialize).unwrap();
-        assert_eq!(summary(&reopened), live, "a restart must not change or lose any wait");
-        assert_eq!(wire(&reopened), fixture["reopened"], "wire rows after the restart: {}", wire(&reopened));
+        assert_eq!(
+            summary(&reopened),
+            live,
+            "a restart must not change or lose any wait"
+        );
+        assert_eq!(
+            wire(&reopened),
+            fixture["reopened"],
+            "wire rows after the restart: {}",
+            wire(&reopened)
+        );
         // Each end event is durable: reopen again and the wait stays gone.
-        reopened.write(|db| {
-            lifecycle::event_tx(db, "t", "NATIVE_WORKER_CAPACITY_WAIT_ENDED", json!({"assignment_ref":"asg-d"}))?;
-            lifecycle::event_tx(db, "t", "HANDOFF_COORDINATOR_FALLBACK", json!({"revision":1,"node":"a","assignment_ref":"asg-a"}))?;
-            Ok(())
-        }).unwrap();
+        reopened
+            .write(|db| {
+                lifecycle::event_tx(
+                    db,
+                    "t",
+                    "NATIVE_WORKER_CAPACITY_WAIT_ENDED",
+                    json!({"assignment_ref":"asg-d"}),
+                )?;
+                lifecycle::event_tx(
+                    db,
+                    "t",
+                    "HANDOFF_COORDINATOR_FALLBACK",
+                    json!({"revision":1,"node":"a","assignment_ref":"asg-a"}),
+                )?;
+                Ok(())
+            })
+            .unwrap();
         drop(reopened);
         let again = Store::open(key.clone(), OpenMode::Initialize).unwrap();
         let after = summary(&again);
-        assert!(!after.iter().any(|w| w.1 == "handoff" || w.1 == "engine_capacity"), "{after:?}");
-        assert!(after.iter().any(|w| w.0 == "b" && w.1 == "dependency:a"), "{after:?}");
-        assert_eq!(wire(&again), fixture["afterEnds"], "wire rows after the end events: {}", wire(&again));
-        again.write(|db| { db.execute("UPDATE runtime_tasks SET state='COMPLETED' WHERE task_id='t'", [])?; Ok(()) }).unwrap();
+        assert!(
+            !after
+                .iter()
+                .any(|w| w.1 == "handoff" || w.1 == "engine_capacity"),
+            "{after:?}"
+        );
+        assert!(
+            after.iter().any(|w| w.0 == "b" && w.1 == "dependency:a"),
+            "{after:?}"
+        );
+        assert_eq!(
+            wire(&again),
+            fixture["afterEnds"],
+            "wire rows after the end events: {}",
+            wire(&again)
+        );
+        again
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='COMPLETED' WHERE task_id='t'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         drop(again);
         let last = Store::open(key, OpenMode::Initialize).unwrap();
         assert!(summary(&last).is_empty());
@@ -2079,8 +2553,12 @@ mod orchestration_wait_tests {
                ('t','HANDOFF_COORDINATOR_REQUIRED','{\"revision\":3,\"node\":\"a\",\"assignment_ref\":\"asg-a\"}');",
         ).unwrap();
         let waits = read_orchestration_waits(&db, "t", 3).unwrap();
-        assert!(waits.iter().any(|w| w.node.as_deref() == Some("a") && w.reason == "handoff"));
-        assert!(waits.iter().any(|w| w.node.as_deref() == Some("b") && w.reason == "dependency:a"));
+        assert!(waits
+            .iter()
+            .any(|w| w.node.as_deref() == Some("a") && w.reason == "handoff"));
+        assert!(waits
+            .iter()
+            .any(|w| w.node.as_deref() == Some("b") && w.reason == "dependency:a"));
         assert!(!waits.iter().any(|w| w.node.as_deref() == Some("c")));
 
         db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','ASSIGNMENT_RETRIED','{\"revision\":3,\"node\":\"a\"}')", []).unwrap();
@@ -2090,7 +2568,11 @@ mod orchestration_wait_tests {
 
         // A bounded coordinator fallback also settles only the handoff branch;
         // unrelated graph waits remain truthful until their predecessor settles.
-        db.execute("UPDATE runtime_nodes SET status='failed', assignment_ref='asg-a' WHERE node_id='a'", []).unwrap();
+        db.execute(
+            "UPDATE runtime_nodes SET status='failed', assignment_ref='asg-a' WHERE node_id='a'",
+            [],
+        )
+        .unwrap();
         db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','HANDOFF_COORDINATOR_REQUIRED','{\"revision\":3,\"node\":\"a\",\"assignment_ref\":\"asg-a\"}'), ('t','HANDOFF_COORDINATOR_FALLBACK','{\"revision\":3,\"node\":\"a\",\"assignment_ref\":\"asg-a\"}')", []).unwrap();
         let waits = read_orchestration_waits(&db, "t", 3).unwrap();
         assert!(!waits.iter().any(|w| w.reason == "handoff"));
@@ -2098,7 +2580,11 @@ mod orchestration_wait_tests {
 
         // Settlement clears every branch, including a dependency that never
         // became runnable.  This protects restart/replay from stale waits.
-        db.execute("UPDATE runtime_tasks SET state='COMPLETED' WHERE task_id='t'", []).unwrap();
+        db.execute(
+            "UPDATE runtime_tasks SET state='COMPLETED' WHERE task_id='t'",
+            [],
+        )
+        .unwrap();
         assert!(read_orchestration_waits(&db, "t", 3).unwrap().is_empty());
     }
 }

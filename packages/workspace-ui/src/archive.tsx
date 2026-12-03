@@ -1,3 +1,4 @@
+import { TaskBranch } from "./task-branch";
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { previewPurge } from "@cortex/workspace-domain";
 import { archiveRow, archiveView, daysLeft, nextCleanup, NO_FILTER, OUTCOME_FILTERS, sizeText, type ArchiveFilter, type ArchiveRow } from "./archive-model";
@@ -14,7 +15,7 @@ const Row = (props: { row: ArchiveRow; checked: boolean; onCheck: (on: boolean) 
   const r = () => props.row, v = () => props.row.view;
   return <div class="gr ar-cols">
     <input type="checkbox" class="row-ck ws-ck" aria-label={`Select ${v().task.title}`} checked={props.checked} onChange={e => props.onCheck(e.currentTarget.checked)} />
-    <span class="trunc"><span class="w500">{v().task.title}</span><span class="sub trunc">{r().sub}</span></span>
+    <span class="trunc"><span class="w500">{v().task.title}</span><span class="sub trunc">{r().sub}</span><TaskBranch view={v()} /></span>
     <span class="cap muted trunc">{v().project.name}</span>
     <span class="cap muted trunc ar-opt">{v().machine.name}</span>
     <span class={`st ${r().outcomeTone}`}>{r().outcomeText}</span>
@@ -132,7 +133,7 @@ export function Archive() {
   </Show>;
   return <div class="page"><div class="page-in">
     <div class="page-h"><div><p><OverviewShown inline><>Kept for {ws.machine().retentionDays} days after archiving by default. Unfinished tasks aren’t cleaned up automatically.  </></OverviewShown><A class="lnk" to={{ name: "settings", section: "storage", machine: ws.machine().id }}>Change it for each machine.</A> Merged commits stay in Git.</p></div></div>
-    <Show when={ids().length > 0} fallback={<Toolbar class="tbar" label="Filter the Archive" start={<>
+    <Show when={ids().length > 0} fallback={<Toolbar class="tbar ws-archive-filter" label="Filter the Archive" start={<>
       <input class="inp ws-filter-wide" placeholder="Filter archived tasks" aria-label="Filter archived tasks" value={filter().text} onInput={e => setFilter({ ...filter(), text: e.currentTarget.value })} />
       <Picker id="m-ar-machine" label="Machine" value={machines().find(m => m.id === filter().machine)?.label ?? "All"} options={machines()} onPick={machine => setFilter({ ...filter(), machine })} />
       <Picker id="m-ar-project" label="Project" value={projects().find(p => p.id === filter().project)?.label ?? "All"} options={projects()} onPick={project => setFilter({ ...filter(), project })} />

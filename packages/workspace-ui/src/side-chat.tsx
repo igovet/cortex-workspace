@@ -3,10 +3,11 @@ import { orderedEfforts, type SessionOptions, type SideChatEntry, type SideChatP
 import { autoGrow } from "./autogrow";
 import { exceedsTextLimit, PASTE_ATTACH_CHARS, textAtSelection } from "./attachments";
 import { moveSideChatText } from "./composer";
-import { useWs } from "./ctx";
+import { useWs, WsContext } from "./ctx";
 import { ScreenActive } from "./freshness";
 import { I, Pop, closePop } from "./kit";
 import { ResultText } from "./result-text";
+import { clock } from "./selectors";
 import type { SideChatPlace } from "./prefs";
 import "./side-chat.css";
 
@@ -66,6 +67,7 @@ export type SideChatProps = {
   place: Accessor<SideChatPlace>;
   setPlace: (place: SideChatPlace) => void;
   phone?: boolean;
+  docked?: boolean;
   title: string;
   note: string;
   viewport?: () => Viewport;
@@ -79,14 +81,21 @@ export type SideChatProps = {
  * corner, collapsed to a pill (Esc or the minus) and closed with the cross; on a phone it is a bottom sheet.
  */
 export function SideChatPanel(props: SideChatProps) {
+  // The panel is also exercised as a standalone surface (and can be embedded
+  // by hosts without a full Workspace provider). Draft persistence is an
+  // optional workspace enhancement; side-chat behavior itself needs no ctx.
+  const ws = useContext(WsContext);
+  const draftStore = ws?.["drafts"];
   const viewport = () => props.viewport?.() ?? { w: window.innerWidth, h: window.innerHeight };
   const [entries, setEntries] = createSignal<SideChatEntry[]>([]);
-  const [text, setText] = createSignal("");
+  const draftKey = () => `side-chat:${props.taskId}`;
+  const [text, setText] = createSignal(draftStore?.get(draftKey()) ?? "");
+  const writeText = (value: string) => { setText(value); if (draftStore) { if (value) draftStore.set(draftKey(), value); else draftStore.delete(draftKey()); } };
   const [refusal, setRefusal] = createSignal<string | null>(null);
   const [sending, setSending] = createSignal(false);
   const [picked, setPicked] = createSignal<{ model?: string; effort?: string }>({});
   const model = () => picked().model ?? props.defaults().model;
-  const lists = createMemo(() => choices(props.options(), model()));
+  const lists = () => choices(props.options(), model());
   const effort = () => {
     const wanted = picked().effort ?? props.defaults().effort, offered = lists().efforts.map(e => e.id);
     return offered.length === 0 || offered.includes(wanted) ? wanted : offered[0];
@@ -94,42 +103,50 @@ export function SideChatPanel(props: SideChatProps) {
   const [view, setView] = createSignal(viewport());
   // While a drag lasts the panel follows the pointer; the place is remembered once, when it is let go.
   const [dragged, setDragged] = createSignal<Rect | null>(null);
-  const rect = createMemo(() => dragged() ?? clampPlace(props.place(), view()));
+  const rect = () => dragged() ?? clampPlace(props.place(), view());
   const running = () => entries().some(e => e.state === "running");
   let log: HTMLDivElement | undefined, field: HTMLTextAreaElement | undefined, box: HTMLElement | undefined, alive = true;
-  const polls = new Set<string>();
+  let generation = 0;
+  const polls = new Map<string, ReturnType<typeof setTimeout>>();
   onCleanup(() => { alive = false; });
 
   const keep = (entry: SideChatEntry) => setEntries(list => list.some(e => e.id === entry.id) ? list.map(e => e.id === entry.id ? entry : e) : [...list, entry]);
   const follow = (entryId: string, task: string) => {
     if (polls.has(entryId)) return;
-    polls.add(entryId);
+    const opened = generation;
+    const current = () => alive && isOpen() && opened === generation && task === props.taskId;
     const until = Date.now() + SIDE_POLL_FOR_MS;
     const tick = async () => {
-      if (!alive || task !== props.taskId) { polls.delete(entryId); return; }
+      if (!current()) return;
       const read = await props.port.poll(task, entryId).catch(() => null);
-      if (!alive || task !== props.taskId) { polls.delete(entryId); return; }
+      if (!current()) return;
       if (read) keep(read);
-      if ((read?.state ?? "running") === "running" && Date.now() < until) setTimeout(tick, SIDE_POLL_MS);
+      if ((read?.state ?? "running") === "running" && Date.now() < until) polls.set(entryId, setTimeout(tick, SIDE_POLL_MS));
       else polls.delete(entryId);
     };
-    setTimeout(tick, SIDE_POLL_MS);
+    polls.set(entryId, setTimeout(tick, SIDE_POLL_MS));
   };
   // Each task has its own history and starts on its own route. A closed chat asks the machine nothing.
   const isOpen = createMemo(() => props.place().open);
   createEffect(on([() => props.taskId, isOpen], ([task, open]) => {
-    setEntries([]); setPicked({}); setRefusal(null); polls.clear();
+    const opened = ++generation;
+    onCleanup(() => { for (const timer of polls.values()) clearTimeout(timer); polls.clear(); });
+    setEntries([]); setPicked({}); setRefusal(null);
     if (!open) return;
     void props.port.history(task).then(list => {
-      if (!alive || task !== props.taskId) return;
+      if (!alive || opened !== generation || !isOpen() || task !== props.taskId) return;
       setEntries(list);
       for (const e of list) if (e.state === "running") follow(e.id, task);
     });
   }));
   createEffect(on(() => entries().length, () => queueMicrotask(() => { if (log) log.scrollTop = log.scrollHeight; })));
   const onResize = () => setView(viewport());
-  window.addEventListener("resize", onResize);
-  onCleanup(() => window.removeEventListener("resize", onResize));
+  createEffect(() => {
+    if (!isOpen()) return;
+    onResize();
+    window.addEventListener("resize", onResize);
+    onCleanup(() => window.removeEventListener("resize", onResize));
+  });
 
   const save = (patch: Partial<SideChatPlace>) => props.setPlace({ ...props.place(), ...patch });
   const collapse = () => save({ collapsed: true });
@@ -139,7 +156,7 @@ export function SideChatPanel(props: SideChatProps) {
   const limitNotice = "Side chat accepts up to 4,000 characters and does not take files. Move longer text to the task conversation to attach it.";
   const move = () => {
     if (!props.moveToTask) return;
-    const reason = props.moveToTask(text(), () => { setText(""); close(); });
+    const reason = props.moveToTask(text(), () => { writeText(""); close(); });
     if (reason) setRefusal(reason);
   };
   const send = async () => {
@@ -150,7 +167,7 @@ export function SideChatPanel(props: SideChatProps) {
     try {
       const reply = await props.port.ask({ taskId: task, question, ...(model() ? { model: model() } : {}), ...(effort() ? { effort: effort() } : {}) });
       if (!alive || task !== props.taskId) return;
-      if (reply.ok) { if (text() === draft) setText(""); keep(reply.entry); if (reply.entry.state === "running") follow(reply.entry.id, task); }
+      if (reply.ok) { if (text() === draft) writeText(""); if (!isOpen()) return; keep(reply.entry); if (reply.entry.state === "running") follow(reply.entry.id, task); }
       else setRefusal(reply.message || "The question could not be asked.");
     } finally { setSending(false); }
   };
@@ -210,14 +227,14 @@ export function SideChatPanel(props: SideChatProps) {
       </div>
     }>
       {/* Focusable itself, so a press anywhere in the panel keeps focus inside it and Esc collapses it from there too. */}
-      <section ref={box} tabindex="-1" class="sidechat" classList={{ "sidechat-sheet": !!props.phone }} role="dialog" aria-modal="false" aria-label={props.title} style={style()}
-        onKeyDown={e => { if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); collapse(); } }}>
-        <header class="sidechat-head" onPointerDown={pointer("move")}>
+      <section ref={box} tabindex="-1" class="sidechat" classList={{ "sidechat-sheet": !!props.phone && !props.docked, "sidechat-docked": !!props.docked }} role={props.docked ? "region" : "dialog"} aria-modal={props.docked ? undefined : "false"} aria-label={props.title} style={props.docked ? undefined : style()}
+        onKeyDown={e => { if (!props.docked && e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); collapse(); } }}>
+        <header class="sidechat-head" onPointerDown={props.docked ? undefined : pointer("move")}>
           <I n="message" s={14} />
           <span class="sidechat-title">{props.title}</span>
           <span class="sidechat-note">{props.note}</span>
-          <button class="ib" aria-label={`Collapse ${props.title}`} onClick={collapse}><I n="minus" s={14} /></button>
-          <button class="ib" aria-label={`Close ${props.title}`} onClick={close}><I n="x" s={14} /></button>
+          <Show when={!props.docked}><button class="ib" aria-label={`Collapse ${props.title}`} onClick={collapse}><I n="minus" s={14} /></button>
+          <button class="ib" aria-label={`Close ${props.title}`} onClick={close}><I n="x" s={14} /></button></Show>
         </header>
         <div class="sidechat-route">
           {picker("model", "Side chat model", "cpu", () => lists().models.map(m => ({ id: m.id, label: m.label, sub: m.engine })), model, id => setPicked({ model: id }))}
@@ -228,10 +245,11 @@ export function SideChatPanel(props: SideChatProps) {
         <div class="sidechat-log" ref={log} aria-live="polite">
           <Show when={entries().length > 0} fallback={<p class="sidechat-empty">Ask about this task. Answers read the task, its reports, recent messages, its changes and files, and change nothing.</p>}>
             <For each={entries()}>{entry => <div class="sidechat-entry" data-state={entry.state}>
+              <Show when={props.docked}><p class="sidechat-author">You<Show when={entry.at > 0 && Number.isFinite(new Date(entry.at).getTime())}><span>{clock(entry.at)}</span></Show></p></Show>
               <p class="sidechat-q">{entry.question}</p>
               <Show when={entry.state === "running"}><p class="sidechat-wait" role="status"><I n="loader" s={12} class="spin" />Answering…</p></Show>
               {/* The answer is Markdown, rendered as task results are. */}
-              <Show when={entry.state === "done"}><div class="sidechat-a"><ResultText breaks text={entry.answer ?? ""} /></div></Show>
+              <Show when={entry.state === "done"}><Show when={props.docked}><p class="sidechat-author">{props.title}</p></Show><div class="sidechat-a"><ResultText breaks text={entry.answer ?? ""} /></div></Show>
               <Show when={entry.state === "failed" || entry.state === "interrupted"}><p class="sidechat-why">{sideChatReason(entry)}</p></Show>
               <Show when={entry.route?.model}>{m => <p class="sidechat-by">{label(props.options().models, m())}{entry.route?.effort ? ` · ${label(props.options().efforts, entry.route.effort)}` : ""}</p>}</Show>
             </div>}</For>
@@ -240,21 +258,21 @@ export function SideChatPanel(props: SideChatProps) {
         <Show when={refusal()}>{why => <p class="sidechat-why" role="alert">{why()}</p>}</Show>
         <Show when={overLimit()}><p class="sidechat-why" role="status">{limitNotice}</p></Show>
         <form class="sidechat-form" onSubmit={e => { e.preventDefault(); void send(); }}>
-          <textarea ref={el => { field = el; autoGrow(el, text); }} class="inp" rows={2} aria-label="Side chat question" placeholder="Ask about this task" value={text()} onInput={e => setText(e.currentTarget.value)}
+          <textarea ref={el => { field = el; autoGrow(el, text); }} class="inp" rows={props.docked ? 1 : 2} aria-label="Side chat question" placeholder="Ask about this task" value={text()} onInput={e => writeText(e.currentTarget.value)}
             onPaste={e => {
               const pasted = e.clipboardData?.getData("text/plain") ?? "";
               if (!exceedsTextLimit(pasted, PASTE_ATTACH_CHARS)) return;
               e.preventDefault();
-              setText(textAtSelection(e.currentTarget, pasted));
+              writeText(textAtSelection(e.currentTarget, pasted));
             }}
             onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send(); } }} />
           <div class="sidechat-actions">
             <button type="button" class="btn btn-sm" aria-disabled={entries().length === 0 ? "true" : undefined} data-why={entries().length === 0 ? "Nothing to clear yet" : undefined} onClick={() => { if (entries().length) void clear(); }}>Clear</button>
             <Show when={overLimit() && props.moveToTask}><button type="button" class="btn btn-line btn-sm" onClick={move}>Move text to task message</button></Show>
-            <button type="submit" class="btn btn-primary btn-sm" aria-disabled={!text().trim() || sending() || overLimit() ? "true" : undefined} data-why={!text().trim() ? "Write a question first" : sending() ? "Sending…" : overLimit() ? limitNotice : undefined}><I n="send" s={12} />Ask</button>
+            <button type="submit" aria-label="Ask" class="btn btn-primary btn-sm" aria-disabled={!text().trim() || sending() || overLimit() ? "true" : undefined} data-why={!text().trim() ? "Write a question first" : sending() ? "Sending…" : overLimit() ? limitNotice : undefined}><I n="send" s={props.docked ? 14 : 12} /><Show when={!props.docked}>Ask</Show></button>
           </div>
         </form>
-        <Show when={!props.phone}><span class="sidechat-grip" aria-hidden="true" onPointerDown={pointer("size")} /></Show>
+        <Show when={!props.phone && !props.docked}><span class="sidechat-grip" aria-hidden="true" onPointerDown={pointer("size")} /></Show>
       </section>
     </Show>
   </Show>;
@@ -267,7 +285,7 @@ export function toggleSideChat(place: SideChatPlace): SideChatPlace {
 }
 
 /** The side chat of the task on view, with its shortcut. Shown only while its screen is shown and the machine offers it. */
-export function SideChat(props: { taskId: string; defaults: Accessor<Pick<TaskSettings, "model" | "effort">> }) {
+export function SideChat(props: { taskId: string; defaults: Accessor<Pick<TaskSettings, "model" | "effort">>; dock?: { open: Accessor<boolean>; show: () => void; close: () => void } }) {
   const ws = useWs();
   const shown = useContext(ScreenActive);
   const port = () => ws.store.sideChat;
@@ -276,13 +294,16 @@ export function SideChat(props: { taskId: string; defaults: Accessor<Pick<TaskSe
     const onKey = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || !e.shiftKey || e.altKey || e.code !== "KeyJ" || document.querySelector("dialog[open]")) return;
       e.preventDefault();
-      ws.panels.setSideChat(toggleSideChat(ws.panels.sideChat()));
+      if (props.dock) (props.dock.open() ? props.dock.close : props.dock.show)();
+      else ws.panels.setSideChat(toggleSideChat(ws.panels.sideChat()));
     };
     document.addEventListener("keydown", onKey);
     onCleanup(() => document.removeEventListener("keydown", onKey));
   });
   return <Show when={shown() && port()}>{p => <SideChatPanel taskId={props.taskId} port={p()} defaults={props.defaults}
     moveToTask={(text, beforeMove) => moveSideChatText(ws, props.taskId, text, beforeMove)}
-    options={() => ws.store.state().options} place={ws.panels.sideChat} setPlace={ws.panels.setSideChat}
+    options={() => ws.store.state().options} docked={!!props.dock}
+    place={() => props.dock ? { ...ws.panels.sideChat(), open: props.dock.open(), collapsed: false } : ws.panels.sideChat()}
+    setPlace={place => props.dock ? (place.open && !place.collapsed ? props.dock.show : props.dock.close)() : ws.panels.setSideChat(place)}
     phone={ws.shell.kind === "phone"} title={ws.t("sideChat")} note={ws.t("sideChatNote")} />}</Show>;
 }

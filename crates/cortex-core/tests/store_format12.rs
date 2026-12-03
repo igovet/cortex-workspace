@@ -240,8 +240,10 @@ fn an_existing_store_gains_the_tool_call_indexes_on_a_writable_open_only() {
         .unwrap()
     };
     let db = Connection::open(p.key().database()).unwrap();
-    db.execute_batch("DROP INDEX runtime_events_by_tool_call_ref; DROP INDEX runtime_events_finished_ref;")
-        .unwrap();
+    db.execute_batch(
+        "DROP INDEX runtime_events_by_tool_call_ref; DROP INDEX runtime_events_finished_ref;",
+    )
+    .unwrap();
     drop(db);
     drop(Store::open(p.key(), OpenMode::InspectImmutable).unwrap());
     drop(Store::open(p.key(), OpenMode::LiveReadOnly).unwrap());
@@ -395,11 +397,17 @@ fn an_existing_store_gains_the_narration_index_and_statistics_on_a_writable_open
         }
     }
     drop(db);
-    assert_eq!(state(&Connection::open(p.key().database()).unwrap()), (false, false));
+    assert_eq!(
+        state(&Connection::open(p.key().database()).unwrap()),
+        (false, false)
+    );
     drop(Store::open(p.key(), OpenMode::InspectImmutable).unwrap());
     drop(Store::open(p.key(), OpenMode::LiveReadOnly).unwrap());
     drop(Store::open(p.key(), OpenMode::RuntimeValidate).unwrap());
-    assert_eq!(state(&Connection::open(p.key().database()).unwrap()), (false, false));
+    assert_eq!(
+        state(&Connection::open(p.key().database()).unwrap()),
+        (false, false)
+    );
     let plan = |db: &Connection| {
         db.prepare(
             "EXPLAIN QUERY PLAN SELECT seq,message_id,text FROM host_transcript
@@ -439,6 +447,33 @@ fn an_existing_store_gains_the_narration_index_and_statistics_on_a_writable_open
         drop(s);
     }
     // A store that has them is still read by every mode.
-    drop(Store::open(p.key(), OpenMode::InspectImmutable).unwrap_or_else(|e| panic!("{}", e.code())));
+    drop(
+        Store::open(p.key(), OpenMode::InspectImmutable).unwrap_or_else(|e| panic!("{}", e.code())),
+    );
     drop(Store::open(p.key(), OpenMode::LiveReadOnly).unwrap());
+}
+
+#[test]
+fn old_format12_gains_peer_tables_only_on_initialization() {
+    let p = Project::new();
+    drop(p.open());
+    let key = p.key();
+    let db = Connection::open(key.database()).unwrap();
+    db.execute_batch(
+        "DROP TABLE peer_task_waits; DROP TABLE peer_yields; DROP TABLE peer_messages; PRAGMA wal_checkpoint(TRUNCATE)",
+    )
+    .unwrap();
+    drop(db);
+    for mode in [OpenMode::InspectImmutable, OpenMode::LiveReadOnly] {
+        let store = Store::open(key.clone(), mode).unwrap();
+        store.read(|db| {
+            assert_eq!(db.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('peer_messages','peer_yields','peer_task_waits')", [], |row| row.get::<_,i64>(0))?, 0);
+            Ok(())
+        }).unwrap();
+    }
+    let store = Store::open(key, OpenMode::Initialize).unwrap();
+    store.read(|db| {
+        assert_eq!(db.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('peer_messages','peer_yields','peer_task_waits')", [], |row| row.get::<_,i64>(0))?, 3);
+        Ok(())
+    }).unwrap();
 }

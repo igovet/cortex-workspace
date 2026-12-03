@@ -177,9 +177,11 @@ it("renders pending, uncaptured and empty command output from the native service
     dispose = render(() => <Workspace port={p.port} />, document.body);
     p.emit(projection("1", state));
     await settle();
-    all("button.fold").forEach(fold => fold.click());
+    const feed = document.querySelector(suffix === "/workers/w" ? ".work-dock:not([hidden]) .livepane" : ".task-conversation-column")!;
+    expect(feed).toBeTruthy();
+    feed.querySelectorAll<HTMLButtonElement>("button.fold").forEach(fold => fold.click());
     await settle();
-    const rows = all("button.step-row");
+    const rows = [...feed.querySelectorAll<HTMLButtonElement>("button.step-row")];
     expect(rows).toHaveLength(3);
     rows.forEach(row => row.click());
     await settle();

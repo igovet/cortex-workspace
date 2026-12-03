@@ -3,8 +3,6 @@
 //! exclusive access fence; restore also excludes live reusable Rust connections.
 mod relocation;
 mod return_to_project;
-pub use return_to_project::return_to_project;
-pub(crate) use return_to_project::{PENDING as RETURN_PENDING, returned_locally};
 use super::{
     locks::{self, AccessLock},
     schema, ProjectKey,
@@ -13,6 +11,8 @@ use crate::{error::refuse, CoreError, CoreResult};
 pub(crate) use relocation::{
     relocate12, retained_identity, verify_retained_original, COMPLETE, INTENT,
 };
+pub use return_to_project::return_to_project;
+pub(crate) use return_to_project::{returned_locally, PENDING as RETURN_PENDING};
 use rusqlite::{backup::Backup, config::DbConfig, Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{

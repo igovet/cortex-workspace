@@ -1,6 +1,6 @@
-import { createMemo, createRoot, createSignal, For, getOwner, onCleanup, untrack } from "solid-js";
+import { batch, createMemo, createRoot, createSignal, For, getOwner, onCleanup, untrack } from "solid-js";
 import { setDragPreview } from "./drag-preview";
-import { I } from "./kit";
+import { closePop, I } from "./kit";
 import { hrefOf, parseRoute, type Route, type Router } from "./router";
 import { activeOf, addTab, closeTab, cycleTab, encodeTabs, hrefIn, isStoredTabs, jumpTab, moveTab, selectTab, startTabs, stepTab, tabOf, visitTab, type StoredTabs, type TabList } from "./tabs";
 import { persisted } from "./theme";
@@ -9,12 +9,18 @@ const here = () => location.pathname + location.search;
 
 /**
  * Every tab routes on its own; the window's address follows the active one. The address is only ever replaced, so the
- * webview's history stays out of the way of each tab's Back and Forward.
+ * webview's history stays out of the way of each tab's Back and Forward. Explicit navigation can open a panel;
+ * selecting, restoring, or stepping a tab leaves the owner's visibility choice in place.
  */
-export function createTabs(phonePairing?: string) {
+export function createTabs(phonePairing?: string, onNavigate?: (route: Route) => void) {
   const owner = getOwner();
   const [saved, save] = persisted<StoredTabs | null>("cw.ws.tabs", null, v => v === null || isStoredTabs(v));
-  const [list, setList] = createSignal<TabList>(startTabs(saved(), here()));
+  const restored = saved();
+  const address = here();
+  const [list, setList] = createSignal<TabList>(startTabs(restored, address));
+  if (address !== "/" && address !== restored?.tabs.find(tab => tab.id === restored.active)?.href) {
+    onNavigate?.(parseRoute(location.pathname, location.search));
+  }
   const publish = () => {
     const now = untrack(list), href = hrefIn(activeOf(now));
     if (here() !== href || (phonePairing && history.state?.phonePairing !== phonePairing)) {
@@ -40,7 +46,19 @@ export function createTabs(phonePairing?: string) {
       canBack: createMemo(() => (tab()?.at ?? 0) > 0),
       canForward: createMemo(() => { const t = tab(); return !!t && t.at < t.entries.length - 1; }),
       back: () => commit(stepTab(current(), id, -1)), forward: () => commit(stepTab(current(), id, 1)),
-      go(to: string | Route, opts: { replace?: boolean } = {}) { commit(visitTab(current(), id, typeof to === "string" ? to : hrefOf(to), !!opts.replace)); },
+      go(to: string | Route, opts: { replace?: boolean } = {}) {
+        const href = typeof to === "string" ? to : hrefOf(to);
+        const now = current();
+        batch(() => {
+          if (onNavigate && id === now.active) {
+            if (typeof to === "string") {
+              const search = href.indexOf("?");
+              onNavigate(search < 0 ? parseRoute(href) : parseRoute(href.slice(0, search), href.slice(search)));
+            } else onNavigate(to);
+          }
+          commit(visitTab(now, id, href, !!opts.replace));
+        });
+      },
     };
     routers.set(id, { router, dispose });
     return router;
@@ -108,4 +126,15 @@ export function TabStrip(props: { tabs: Tabs; title: (id: number) => string; onS
     }}</For>
     <button data-tooltip="New tab · Ctrl+T" class="ib ws-tab-new" aria-label="New tab" onClick={() => props.tabs.add()}><I n="plus" s={14} /></button>
   </div>;
+}
+
+export function CompactTabs(props: { tabs: Tabs; title: (id: number) => string; onSelect: (id: number) => void; onClose: (id: number) => void }) {
+  return <section class="compact-tab-list" aria-label="Open tabs">
+    <For each={props.tabs.ids()}>{id => <div class="compact-tab-row">
+      <button id={`ws-tab-${id}`} type="button" class="btn compact-tab-name" aria-current={props.tabs.activeId() === id ? "page" : undefined}
+        onClick={e => { closePop(e.currentTarget); props.onSelect(id); }}><span class="trunc">{props.title(id)}</span></button>
+      <button type="button" class="ib" aria-label={`Close ${props.title(id)}`} onClick={e => { closePop(e.currentTarget); props.onClose(id); }}><I n="x" s={14} /></button>
+    </div>}</For>
+    <button type="button" class="btn btn-line" onClick={e => { closePop(e.currentTarget); props.tabs.add(); }}><I n="plus" s={14} />New tab</button>
+  </section>;
 }

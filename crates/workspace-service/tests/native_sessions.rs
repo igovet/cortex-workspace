@@ -1,8 +1,13 @@
 //! Custom harness: this executable is also the disposable ACP peer and relay.
-#[path = "support/hermetic.rs"]
-mod hermetic;
 #[path = "support/command_acceptance.rs"]
 mod command_acceptance;
+#[path = "support/hermetic.rs"]
+mod hermetic;
+#[path = "support/orch_metrics.rs"]
+mod orch_metrics;
+#[cfg(feature = "test-observations")]
+#[path = "support/outside_restart.rs"]
+mod outside_restart;
 #[path = "../../cortex-engine/src/bin/fake-engine.rs"]
 mod peer;
 /// The Release journeys' gate. Test hook: `CORTEX_TEST_RELEASE_JOURNEYS_UNAVAILABLE=1`
@@ -10,7 +15,8 @@ mod peer;
 /// how the explicit and the default (aggregate) invocation report it. Every other
 /// case keeps the real observation.
 fn release_journey_verification_available(root: &std::path::Path) -> bool {
-    std::env::var_os("CORTEX_TEST_RELEASE_JOURNEYS_UNAVAILABLE").is_none() && verification_available(root)
+    std::env::var_os("CORTEX_TEST_RELEASE_JOURNEYS_UNAVAILABLE").is_none()
+        && verification_available(root)
 }
 fn verification_available(root: &std::path::Path) -> bool {
     match workspace_service::native_command_supervisor::observe_command_view(root, "read_only") {
@@ -87,7 +93,7 @@ impl Project {
         let mut route = self.route();
         route.launch.engine = EngineKind::OpenCode;
         let credentials = self.0.join(".cortex-dev/opencode");
-        std::fs::create_dir(&credentials).unwrap();
+        std::fs::create_dir_all(&credentials).unwrap();
         route.launch.credential_directory = credentials;
         route
     }
@@ -190,6 +196,7 @@ async fn review_reads(
                 .filter(|f| f["current_sha256"].is_string())
                 // Only the task's own changes are required reading.
                 .filter(|f| f["required"] != false)
+                .filter(|f| f["reviewed_before"] != true)
                 .filter_map(|f| f["path"].as_str().map(str::to_owned))
                 .collect();
             let reports = db
@@ -254,27 +261,50 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
     let home = Project::new();
     let current = Project::new_at(&home.0, "workspace");
     let state = home.0.join("state");
-    let service = Service::bind_native(Config {
-        runtime_dir: home.0.join("socket"), state_dir: state.clone(), allowed_root: home.0.clone(),
-        launch: LaunchSpec::bare(), request_timeout: Duration::from_secs(2),
-        shutdown_timeout: Duration::from_millis(150), event_capacity: 32,
-    }, std::sync::Arc::new(workspace_service::native_runtime::UnqualifiedRoutes)).await.unwrap();
-    let registered = service.register(&current.0, "Proposal fixture").await.unwrap();
+    let service = Service::bind_native(
+        Config {
+            runtime_dir: home.0.join("socket"),
+            state_dir: state.clone(),
+            allowed_root: home.0.clone(),
+            launch: LaunchSpec::bare(),
+            request_timeout: Duration::from_secs(2),
+            shutdown_timeout: Duration::from_millis(150),
+            event_capacity: 32,
+        },
+        std::sync::Arc::new(workspace_service::native_runtime::UnqualifiedRoutes),
+    )
+    .await
+    .unwrap();
+    let registered = service
+        .register(&current.0, "Proposal fixture")
+        .await
+        .unwrap();
     let project = registered["projectId"].as_str().unwrap();
     let other = Project::new_at(&home.0, "other");
     let foreign = service.register(&other.0, "Other fixture").await.unwrap();
-    let channel = if workspace_protocol::channel::current().is_dev() { StoreChannel::Dev } else { StoreChannel::Release };
+    let channel = if workspace_protocol::channel::current().is_dev() {
+        StoreChannel::Dev
+    } else {
+        StoreChannel::Release
+    };
     let key = ProjectKey::new(&current.0, channel).unwrap();
     let mut route = current.route();
     route.broker_parent = key.anchor_directory();
     let host = |key: ProjectKey, state: PathBuf| async move {
-        tokio::task::spawn_blocking(move || NativeHost::open_workspace(key, Default::default(), state))
-            .await.unwrap().unwrap()
+        tokio::task::spawn_blocking(move || {
+            NativeHost::open_workspace(key, Default::default(), state)
+        })
+        .await
+        .unwrap()
+        .unwrap()
     };
     let h = host(key.clone(), state.clone()).await;
     let s = Store::open(key.clone(), OpenMode::RuntimeValidate).unwrap();
     let actor = format!("uid:{}", unsafe { libc::geteuid() });
-    let owner = h.create("t".into(), "Propose drafts".into(), "owner".into()).await.unwrap();
+    let owner = h
+        .create("t".into(), "Propose drafts".into(), "owner".into())
+        .await
+        .unwrap();
     s.write(|db| {
         let root = current.0.to_str().unwrap();
         db.execute("INSERT INTO workspace_projects VALUES (?, ?, ?, 'now',1)", (project, root, &actor))?;
@@ -283,29 +313,46 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
         db.execute("INSERT INTO workspace_executions VALUES ('we','wt_source','t','host',?,1,'now')", [owner.epoch])?;
         cortex_core::access::switch_tx(db, "t", "auto", "fixture", "acp_set_mode")
     }).unwrap();
-    let drafts = || s.read(|db| {
+    let drafts = || {
+        s.read(|db| {
         let mut q = db.prepare("SELECT task_id,description,version FROM workspace_tasks WHERE project_id=? AND execution_id IS NULL ORDER BY sequence")?;
         let rows = q.query_map([project], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
-    }).unwrap();
+    }).unwrap()
+    };
     let pending = || async {
         tokio::time::timeout(Duration::from_secs(6), async {
             loop {
-                let page = control::decisions(&s, project, &actor,
-                    &json!({"operation":"decisions.list","target":"we","limit":100})).unwrap();
+                let page = control::decisions(
+                    &s,
+                    project,
+                    &actor,
+                    &json!({"operation":"decisions.list","target":"we","limit":100}),
+                )
+                .unwrap();
                 workspace_protocol::validate("DecisionPage", &page).unwrap();
-                if let Some(row) = page["items"].as_array().unwrap().iter().find(|d| {
-                    d["kind"] == "permission" && d["status"] == "pending"
-                }) {
+                if let Some(row) = page["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|d| d["kind"] == "permission" && d["status"] == "pending")
+                {
                     return row.clone();
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }).await.expect("owner card did not open")
+        })
+        .await
+        .expect("owner card did not open")
     };
     let answer = |d: &Value, label: &str, serial: &str| {
-        let option = d["options"].as_array().unwrap().iter().find(|o| o["label"] == label).unwrap();
+        let option = d["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["label"] == label)
+            .unwrap();
         control::answer(&s, project, &actor, &json!({"protocol":{"major":1,"minor":12},
             "projectId":project,"actorId":actor,"requestId":serial,"operation":"decisions.answer",
             "target":d["decisionId"],"expectedVersion":d["version"],"ownerEpoch":d["ownerEpoch"],
@@ -326,7 +373,11 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
             "call:{}",
             json!({"name":name,"arguments":args,"__fixture_expect":expected})
         );
-        assert_eq!(d.prompt(&prompt).await.unwrap().stop_reason, "end_turn", "{name}");
+        assert_eq!(
+            d.prompt(&prompt).await.unwrap().stop_reason,
+            "end_turn",
+            "{name}"
+        );
     }
     let create = "workspace_task_create_propose";
     let edit = "workspace_task_edit_propose";
@@ -334,29 +385,53 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
     let recorded = json!({"/result/isError":false,"/result/structuredContent/outcome":"recorded"});
     let used = || json!({"/result/isError":true,"/result/structuredContent/code":"task_proposal_request_used"});
     let no_target = || json!({"/result/isError":true,"/result/structuredContent/code":"task_proposal_target_unavailable"});
-    let stale = || json!({"/result/isError":true,"/result/structuredContent/code":"task_proposal_stale"});
-    let d = h.dispatch("t".into(), owner.clone(), SessionRole::Coordinator, route.clone()).await.unwrap();
-    check(&d, "tools_discover", json!({"name":create}), json!({"/result/structuredContent/tool/name":create})).await;
+    let stale =
+        || json!({"/result/isError":true,"/result/structuredContent/code":"task_proposal_stale"});
+    let d = h
+        .dispatch(
+            "t".into(),
+            owner.clone(),
+            SessionRole::Coordinator,
+            route.clone(),
+        )
+        .await
+        .unwrap();
+    check(
+        &d,
+        "tools_discover",
+        json!({"name":create}),
+        json!({"/result/structuredContent/tool/name":create}),
+    )
+    .await;
     check(&d, create, json!({"project_id":foreign["projectId"],"request_key":"foreign","title":"Foreign","description":"No effect"}), no_target()).await;
 
     eprintln!("proposal fixture: coordinator discovery and foreign target checked");
     let initial = json!({"request_key":"standalone","title":"Local draft","description":"Full request\nSecond line"});
-    let (_, first) = tokio::join!(check(&d, create, initial.clone(), recorded.clone()), async {
-        let card = pending().await;
-        assert_eq!(card["permission"]["operation"], create);
-        let snapshot = preview(&card);
-        assert_eq!(snapshot["proposed"]["description"], initial["description"]);
-        assert_eq!(snapshot["project"]["id"], project);
-        assert_eq!(snapshot["version"], "1");
-        assert!(snapshot["sprint"].is_null());
-        assert!(drafts().is_empty());
-        assert_eq!(answer(&card, "Allow once", "answer-create")["outcome"], "recorded");
-        card
-    });
+    let (_, first) = tokio::join!(
+        check(&d, create, initial.clone(), recorded.clone()),
+        async {
+            let card = pending().await;
+            assert_eq!(card["permission"]["operation"], create);
+            let snapshot = preview(&card);
+            assert_eq!(snapshot["proposed"]["description"], initial["description"]);
+            assert_eq!(snapshot["project"]["id"], project);
+            assert_eq!(snapshot["version"], "1");
+            assert!(snapshot["sprint"].is_null());
+            assert!(drafts().is_empty());
+            assert_eq!(
+                answer(&card, "Allow once", "answer-create")["outcome"],
+                "recorded"
+            );
+            card
+        }
+    );
     let local = &drafts()[0].0.clone();
     assert_eq!(preview(&first)["task_id"], *local);
     assert_eq!(drafts().len(), 1);
-    assert_eq!(answer(&first, "Allow once", "answer-create")["outcome"], "recorded");
+    assert_eq!(
+        answer(&first, "Allow once", "answer-create")["outcome"],
+        "recorded"
+    );
     check(&d, create, initial.clone(), used()).await;
     assert_eq!(drafts().len(), 1);
 
@@ -377,15 +452,28 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
         let shown = preview(&card);
         assert_eq!(shown["before"]["title"], "Local draft");
         assert_eq!(shown["proposed"], json!({"title":"Renamed draft"}));
-        assert_eq!(answer(&card, "Allow once", "answer-rename")["outcome"], "recorded");
+        assert_eq!(
+            answer(&card, "Allow once", "answer-rename")["outcome"],
+            "recorded"
+        );
     });
-    assert_eq!(drafts()[0], (local.clone(), initial["description"].as_str().unwrap().into(), 2));
+    assert_eq!(
+        drafts()[0],
+        (
+            local.clone(),
+            initial["description"].as_str().unwrap().into(),
+            2
+        )
+    );
 
     let conflict = json!({"request_key":"race","task_id":local,"expected_version":"2","description":"Proposed before the competing edit"});
     tokio::join!(check(&d, edit, conflict, stale()), async {
         let card = pending().await;
         workspace::edits::change(&s, project, local, Change::Rename("Owner edit")).unwrap();
-        assert_eq!(answer(&card, "Allow once", "answer-stale")["outcome"], "recorded");
+        assert_eq!(
+            answer(&card, "Allow once", "answer-stale")["outcome"],
+            "recorded"
+        );
     });
     assert_eq!(drafts()[0].2, 3);
     assert_eq!(drafts()[0].1, initial["description"]);
@@ -403,13 +491,27 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
         .write_all(
             json!({"sprints":[{"id":"sp_fixture","projectId":project,"title":"Sprint",
             "taskIds":[],"planning":"created","targetBranch":"main","queueState":"complete",
-            "checkout":{"kind":"main"},"runMode":"manual"}],"tasks":{}}).to_string().as_bytes()).unwrap();
+            "checkout":{"kind":"main"},"runMode":"manual"}],"tasks":{}})
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
     s.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
         db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-general','Work','[]','[]','execution','running','a',NULL)", [])?;
         Ok(())
     }).unwrap();
-    let w = h.dispatch("t".into(), owner.clone(), SessionRole::Worker {assignment:"a".into()}, route.clone()).await.unwrap();
+    let w = h
+        .dispatch(
+            "t".into(),
+            owner.clone(),
+            SessionRole::Worker {
+                assignment: "a".into(),
+            },
+            route.clone(),
+        )
+        .await
+        .unwrap();
     let sprint_create = json!({"request_key":"sprint","sprint_id":"sp_fixture","title":"Sprint draft","description":"Sprint draft v1"});
     tokio::join!(check(&w, create, sprint_create, recorded.clone()), async {
         let card = pending().await;
@@ -417,7 +519,10 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
         assert_eq!(shown["sprint"]["id"], "sp_fixture");
         assert_eq!(shown["proposed"]["checkout"]["kind"], "main");
         assert_eq!(drafts().len(), 1);
-        assert_eq!(answer(&card, "Allow once", "answer-sprint")["outcome"], "recorded");
+        assert_eq!(
+            answer(&card, "Allow once", "answer-sprint")["outcome"],
+            "recorded"
+        );
     });
     let sprint_task = drafts()[1].0.clone();
     let product = || serde_json::from_slice::<Value>(&std::fs::read(&saved).unwrap()).unwrap();
@@ -429,9 +534,15 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
     tokio::join!(check(&w, edit, update, recorded.clone()), async {
         let card = pending().await;
         assert_eq!(preview(&card)["sprint"]["id"], "sp_fixture");
-        assert_eq!(answer(&card, "Allow once", "answer-sprint-edit")["outcome"], "recorded");
+        assert_eq!(
+            answer(&card, "Allow once", "answer-sprint-edit")["outcome"],
+            "recorded"
+        );
     });
-    assert_eq!(drafts()[1], (sprint_task.clone(), "Sprint draft v2".into(), 2));
+    assert_eq!(
+        drafts()[1],
+        (sprint_task.clone(), "Sprint draft v2".into(), 2)
+    );
     assert_eq!(product()["sprints"][0]["taskIds"], json!([sprint_task]));
     check(&w, edit, json!({"request_key":"started-settings","task_id":"wt_source","expected_version":"1","settings":{"model":"fixture","effort":"","mode":"auto","language":"auto"}}), no_target()).await;
     w.shutdown().await.unwrap();
@@ -440,15 +551,39 @@ async fn approved_workspace_drafts_through_engine_and_relay() {
     eprintln!("proposal fixture: worker in-sprint changes and started-task refusal checked");
     // Reopen the real host on the same store. An orphaned owner card is withdrawn;
     // the earlier durable proposal keys still cannot create another task.
-    let orphan = s.write(|db| cortex_core::permission_decisions::open_tx(db, "t", None,
-        "closed-channel","orphan","A pending task proposal",&json!({"operation":create}))).unwrap();
+    let orphan = s
+        .write(|db| {
+            cortex_core::permission_decisions::open_tx(
+                db,
+                "t",
+                None,
+                "closed-channel",
+                "orphan",
+                "A pending task proposal",
+                &json!({"operation":create}),
+            )
+        })
+        .unwrap();
     let h = host(key, state.clone()).await;
-    assert_eq!(s.read(|db| cortex_core::permission_decisions::state_tx(db, &orphan)).unwrap().unwrap().0, "withdrawn");
+    assert_eq!(
+        s.read(|db| cortex_core::permission_decisions::state_tx(db, &orphan))
+            .unwrap()
+            .unwrap()
+            .0,
+        "withdrawn"
+    );
     s.write(|db| {
-        db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
+        db.execute(
+            "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
+            [],
+        )?;
         Ok(())
-    }).unwrap();
-    let d = h.dispatch("t".into(), owner, SessionRole::Coordinator, route).await.unwrap();
+    })
+    .unwrap();
+    let d = h
+        .dispatch("t".into(), owner, SessionRole::Coordinator, route)
+        .await
+        .unwrap();
     check(&d, create, initial, used()).await;
     assert_eq!(drafts().len(), 2);
     d.shutdown().await.unwrap();
@@ -467,20 +602,47 @@ async fn approved_task_proposal_attachments() {
     let home = Project::new();
     let current = Project::new_at(&home.0, "attachment-workspace");
     let state = home.0.join("state");
-    let service = Service::bind_native(Config {
-        runtime_dir: home.0.join("socket"), state_dir: state.clone(), allowed_root: home.0.clone(),
-        launch: LaunchSpec::bare(), request_timeout: Duration::from_secs(2),
-        shutdown_timeout: Duration::from_millis(150), event_capacity: 32,
-    }, std::sync::Arc::new(workspace_service::native_runtime::UnqualifiedRoutes)).await.unwrap();
-    let registered = service.register(&current.0, "Attachment fixture").await.unwrap();
+    let service = Service::bind_native(
+        Config {
+            runtime_dir: home.0.join("socket"),
+            state_dir: state.clone(),
+            allowed_root: home.0.clone(),
+            launch: LaunchSpec::bare(),
+            request_timeout: Duration::from_secs(2),
+            shutdown_timeout: Duration::from_millis(150),
+            event_capacity: 32,
+        },
+        std::sync::Arc::new(workspace_service::native_runtime::UnqualifiedRoutes),
+    )
+    .await
+    .unwrap();
+    let registered = service
+        .register(&current.0, "Attachment fixture")
+        .await
+        .unwrap();
     let project = registered["projectId"].as_str().unwrap().to_owned();
-    let channel = if workspace_protocol::channel::current().is_dev() { StoreChannel::Dev } else { StoreChannel::Release };
+    let channel = if workspace_protocol::channel::current().is_dev() {
+        StoreChannel::Dev
+    } else {
+        StoreChannel::Release
+    };
     let key = ProjectKey::new(&current.0, channel).unwrap();
-    let mut route = current.route(); route.broker_parent = key.anchor_directory();
-    let host = tokio::task::spawn_blocking({ let key = key.clone(); let state = state.clone(); move || NativeHost::open_workspace(key, Default::default(), state) }).await.unwrap().unwrap();
+    let mut route = current.route();
+    route.broker_parent = key.anchor_directory();
+    let host = tokio::task::spawn_blocking({
+        let key = key.clone();
+        let state = state.clone();
+        move || NativeHost::open_workspace(key, Default::default(), state)
+    })
+    .await
+    .unwrap()
+    .unwrap();
     let store = Store::open(key, OpenMode::RuntimeValidate).unwrap();
     let actor = format!("uid:{}", unsafe { libc::geteuid() });
-    let owner = host.create("t".into(), "Attachment proposal".into(), "owner".into()).await.unwrap();
+    let owner = host
+        .create("t".into(), "Attachment proposal".into(), "owner".into())
+        .await
+        .unwrap();
     store.write(|db| {
         let root = current.0.to_str().unwrap();
         db.execute("INSERT INTO workspace_projects VALUES (?, ?, ?, 'now',1)", (&project, root, &actor))?;
@@ -489,75 +651,187 @@ async fn approved_task_proposal_attachments() {
         db.execute("INSERT INTO workspace_executions VALUES ('we','wt_source','t','host',?,1,'now')", [owner.epoch])?;
         cortex_core::access::switch_tx(db, "t", "auto", "fixture", "acp_set_mode")
     }).unwrap();
-    let draft = |task: &str| store.read(|db| {
+    let draft = |task: &str| {
+        store.read(|db| {
         let row: Option<(String, i64)> = db.query_row("SELECT o.options_json,w.version FROM workspace_task_options o JOIN workspace_tasks w USING(task_id) WHERE w.task_id=?", [task], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         Ok(row.map(|(raw, version)| (serde_json::from_str::<Value>(&raw).unwrap(), version)))
-    }).unwrap();
-    let saved_attachments = |task: &str| cortex_core::workspace::draft_attachments(&store, &project, &actor, task).unwrap();
+    }).unwrap()
+    };
+    let saved_attachments = |task: &str| {
+        cortex_core::workspace::draft_attachments(&store, &project, &actor, task).unwrap()
+    };
     let pending = || async {
         tokio::time::timeout(Duration::from_secs(6), async {
             loop {
-                let page = control::decisions(&store, &project, &actor, &json!({"operation":"decisions.list","target":"we","limit":100})).unwrap();
-                if let Some(row) = page["items"].as_array().unwrap().iter().find(|d| d["kind"] == "permission" && d["status"] == "pending") { return row.clone(); }
+                let page = control::decisions(
+                    &store,
+                    &project,
+                    &actor,
+                    &json!({"operation":"decisions.list","target":"we","limit":100}),
+                )
+                .unwrap();
+                if let Some(row) = page["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|d| d["kind"] == "permission" && d["status"] == "pending")
+                {
+                    return row.clone();
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }).await.expect("attachment owner card did not open")
+        })
+        .await
+        .expect("attachment owner card did not open")
     };
     let answer = |card: &Value, label: &str, request: &str| {
-        let option = card["options"].as_array().unwrap().iter().find(|o| o["label"] == label).unwrap()["optionId"].clone();
+        let option = card["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["label"] == label)
+            .unwrap()["optionId"]
+            .clone();
         control::answer(&store, &project, &actor, &json!({"protocol":{"major":1,"minor":12},"projectId":project,"actorId":actor,"requestId":request,"operation":"decisions.answer","target":card["decisionId"],"expectedVersion":card["version"],"ownerEpoch":card["ownerEpoch"],"payload":{"executionId":"we","acpSessionId":"host","batchId":null,"answers":[{"decisionId":card["decisionId"],"questionId":card["questionId"],"expectedVersion":card["version"],"optionId":option,"text":null}]}})).unwrap()
     };
     let product_path = state.join("product").join(format!("{project}.json"));
     std::fs::create_dir_all(product_path.parent().unwrap()).unwrap();
     {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
-        let mut f = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&product_path).unwrap();
-        write!(f, "{}", json!({"tasks":{"wt_source":{"title":"Source"}},"sprints":[]})).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&product_path)
+            .unwrap();
+        write!(
+            f,
+            "{}",
+            json!({"tasks":{"wt_source":{"title":"Source"}},"sprints":[]})
+        )
+        .unwrap();
     }
-    let driver = host.dispatch("t".into(), owner, SessionRole::Coordinator, route).await.unwrap();
-    let epoch = store.read(|db| Ok(db.query_row("SELECT owner_epoch FROM workspace_executions WHERE execution_id='we'", [], |row| row.get::<_,i64>(0))?)).unwrap();
+    let driver = host
+        .dispatch("t".into(), owner, SessionRole::Coordinator, route)
+        .await
+        .unwrap();
+    let epoch = store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT owner_epoch FROM workspace_executions WHERE execution_id='we'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap();
     let version = cortex_core::workspace::edits::started_rename_version("we", epoch, 0);
-    let lookup = format!("call:{}", json!({"name":"read_workspace_item","arguments":{"project_id":project,"task_id":"wt_source"},"__fixture_expect":{"/result/isError":false,"/result/structuredContent/rename_version":version}}));
-    assert_eq!(driver.prompt(&lookup).await.unwrap().stop_reason, "end_turn");
-    let rename = format!("call:{}", json!({"name":"workspace_task_edit_propose","arguments":{"request_key":"rename-live","task_id":"wt_source","expected_version":version.to_string(),"title":"Owner-approved title"},"__fixture_expect":{"/result/isError":false,"/result/structuredContent/outcome":"recorded"}}));
+    let lookup = format!(
+        "call:{}",
+        json!({"name":"read_workspace_item","arguments":{"project_id":project,"task_id":"wt_source"},"__fixture_expect":{"/result/isError":false,"/result/structuredContent/rename_version":version}})
+    );
+    assert_eq!(
+        driver.prompt(&lookup).await.unwrap().stop_reason,
+        "end_turn"
+    );
+    let rename = format!(
+        "call:{}",
+        json!({"name":"workspace_task_edit_propose","arguments":{"request_key":"rename-live","task_id":"wt_source","expected_version":version.to_string(),"title":"Owner-approved title"},"__fixture_expect":{"/result/isError":false,"/result/structuredContent/outcome":"recorded"}})
+    );
     let (reply, ()) = tokio::join!(driver.prompt(&rename), async {
         let card = pending().await;
-        let preview: Value = serde_json::from_str(card["permission"]["why"].as_str().unwrap()).unwrap();
+        let preview: Value =
+            serde_json::from_str(card["permission"]["why"].as_str().unwrap()).unwrap();
         assert_eq!(preview["before"]["title"], "Source");
         assert_eq!(preview["action"], "Rename started Workspace task");
-        assert_eq!(answer(&card, "Allow once", "allow-rename")["outcome"], "recorded");
+        assert_eq!(
+            answer(&card, "Allow once", "allow-rename")["outcome"],
+            "recorded"
+        );
     });
     assert_eq!(reply.unwrap().stop_reason, "end_turn");
     let readback: Value = serde_json::from_slice(&std::fs::read(&product_path).unwrap()).unwrap();
-    assert_eq!(readback["tasks"]["wt_source"]["title"], "Owner-approved title");
-    assert_eq!(draft("wt_source").unwrap().0["draftTitle"], "Owner-approved title");
+    assert_eq!(
+        readback["tasks"]["wt_source"]["title"],
+        "Owner-approved title"
+    );
+    assert_eq!(
+        draft("wt_source").unwrap().0["draftTitle"],
+        "Owner-approved title"
+    );
     let file = json!({"name":"brief.txt","mimeType":"text/plain","data":"aGk="});
-    let create = format!("call:{}", json!({"name":"workspace_task_create_propose","arguments":{"request_key":"with-file","title":"With file","description":"Request","attachments":[file.clone()]},"__fixture_expect":{"/result/isError":false,"/result/structuredContent/outcome":"recorded"}}));
-    let task = format!("wt_{}", &format!("{:x}", sha2::Sha256::digest(json!(["t","with-file"]).to_string().as_bytes()))[..32]);
+    let create = format!(
+        "call:{}",
+        json!({"name":"workspace_task_create_propose","arguments":{"request_key":"with-file","title":"With file","description":"Request","attachments":[file.clone()]},"__fixture_expect":{"/result/isError":false,"/result/structuredContent/outcome":"recorded"}})
+    );
+    let task = format!(
+        "wt_{}",
+        &format!(
+            "{:x}",
+            sha2::Sha256::digest(json!(["t", "with-file"]).to_string().as_bytes())
+        )[..32]
+    );
     let (_, _card) = tokio::join!(driver.prompt(&create), async {
         let card = pending().await;
-        assert!(draft(&task).is_none(), "draft became visible before approval");
-        assert_eq!(card["permission"]["operation"], "workspace_task_create_propose");
+        assert!(
+            draft(&task).is_none(),
+            "draft became visible before approval"
+        );
+        assert_eq!(
+            card["permission"]["operation"],
+            "workspace_task_create_propose"
+        );
         let why = card["permission"]["why"].as_str().unwrap();
         assert!(why.contains("brief.txt"));
         assert!(!why.contains("aGk="));
-        assert_eq!(answer(&card, "Allow once", "allow-create")["outcome"], "recorded");
+        assert_eq!(
+            answer(&card, "Allow once", "allow-create")["outcome"],
+            "recorded"
+        );
         card
     });
     let (_, version) = draft(&task).expect("approved draft missing");
-    assert_eq!(version, 1); assert_eq!(saved_attachments(&task), json!([file.clone()]));
+    assert_eq!(version, 1);
+    assert_eq!(saved_attachments(&task), json!([file.clone()]));
 
-    let edit = |key: &str, expected: &str, extra: Value| call("workspace_task_edit_propose", json!({"request_key":key,"task_id":task,"expected_version":expected,"attachments":extra}));
-    let omitted = call("workspace_task_edit_propose", json!({"request_key":"omit","task_id":task,"expected_version":"1","description":"Updated"}));
-    let (_, _card) = tokio::join!(driver.prompt(&omitted), async { let card = pending().await; assert_eq!(answer(&card, "Allow once", "allow-omit")["outcome"], "recorded"); card });
+    let edit = |key: &str, expected: &str, extra: Value| {
+        call(
+            "workspace_task_edit_propose",
+            json!({"request_key":key,"task_id":task,"expected_version":expected,"attachments":extra}),
+        )
+    };
+    let omitted = call(
+        "workspace_task_edit_propose",
+        json!({"request_key":"omit","task_id":task,"expected_version":"1","description":"Updated"}),
+    );
+    let (_, _card) = tokio::join!(driver.prompt(&omitted), async {
+        let card = pending().await;
+        assert_eq!(
+            answer(&card, "Allow once", "allow-omit")["outcome"],
+            "recorded"
+        );
+        card
+    });
     assert_eq!(saved_attachments(&task), json!([file.clone()]));
     let clear = edit("clear", "2", json!([]));
-    let (_, _card) = tokio::join!(driver.prompt(&clear), async { let card = pending().await; assert_eq!(answer(&card, "Allow once", "allow-clear")["outcome"], "recorded"); card });
+    let (_, _card) = tokio::join!(driver.prompt(&clear), async {
+        let card = pending().await;
+        assert_eq!(
+            answer(&card, "Allow once", "allow-clear")["outcome"],
+            "recorded"
+        );
+        card
+    });
     assert_eq!(saved_attachments(&task), json!([]));
     let denied = edit("denied", "3", json!([file]));
-    let (_, _card) = tokio::join!(driver.prompt(&denied), async { let card = pending().await; assert_eq!(answer(&card, "Deny", "deny-file")["outcome"], "recorded"); card });
+    let (_, _card) = tokio::join!(driver.prompt(&denied), async {
+        let card = pending().await;
+        assert_eq!(answer(&card, "Deny", "deny-file")["outcome"], "recorded");
+        card
+    });
     assert_eq!(saved_attachments(&task), json!([]));
-    driver.shutdown().await.unwrap(); close(host).await; service.stop().await.unwrap();
+    driver.shutdown().await.unwrap();
+    close(host).await;
+    service.stop().await.unwrap();
     println!("approved task proposal attachments: held-before-approval, create, omitted edit, clear, and deny passed");
 }
 
@@ -569,60 +843,140 @@ async fn related_reports_through_engine_and_relay() {
     let current = Project::new_at(&home.0, "current");
     let other = Project::new_at(&home.0, "other");
     let state = home.0.join("state");
-    let service = Service::bind_native(Config {
-        runtime_dir: home.0.join("socket"), state_dir: state.clone(), allowed_root: home.0.clone(),
-        launch: LaunchSpec::bare(), request_timeout: Duration::from_secs(2),
-        shutdown_timeout: Duration::from_millis(150), event_capacity: 32,
-    }, std::sync::Arc::new(workspace_service::native_runtime::UnqualifiedRoutes)).await.unwrap();
+    let service = Service::bind_native(
+        Config {
+            runtime_dir: home.0.join("socket"),
+            state_dir: state.clone(),
+            allowed_root: home.0.clone(),
+            launch: LaunchSpec::bare(),
+            request_timeout: Duration::from_secs(2),
+            shutdown_timeout: Duration::from_millis(150),
+            event_capacity: 32,
+        },
+        std::sync::Arc::new(workspace_service::native_runtime::UnqualifiedRoutes),
+    )
+    .await
+    .unwrap();
     let source = service.register(&current.0, "Current").await.unwrap();
     let registered = service.register(&other.0, "Related").await.unwrap();
     let project = registered["projectId"].as_str().unwrap();
-    let channel = if workspace_protocol::channel::current().is_dev() { StoreChannel::Dev } else { StoreChannel::Release };
+    let channel = if workspace_protocol::channel::current().is_dev() {
+        StoreChannel::Dev
+    } else {
+        StoreChannel::Release
+    };
     let kind = |p: &Project| ProjectKey::new(&p.0, channel).unwrap();
     let key = kind(&current);
     let broker_parent = key.anchor_directory();
     let h = tokio::task::spawn_blocking(move || {
         NativeHost::open_workspace(key, Default::default(), state)
-    }).await.unwrap().unwrap();
+    })
+    .await
+    .unwrap()
+    .unwrap();
     let s = Store::open(kind(&current), OpenMode::RuntimeValidate).unwrap();
     let target = Store::open(kind(&other), OpenMode::Initialize).unwrap();
     let uid = format!("uid:{}", unsafe { libc::geteuid() });
-    let bind_project = |store: &Store, id: &str, p: &Project| store.write(|db| {
-        db.execute("INSERT INTO workspace_projects VALUES (?, ?, ?, 'now',1)",
-            (id, p.0.to_str().unwrap(), &uid))?;
-        Ok(())
-    }).unwrap();
+    let bind_project = |store: &Store, id: &str, p: &Project| {
+        store
+            .write(|db| {
+                db.execute(
+                    "INSERT INTO workspace_projects VALUES (?, ?, ?, 'now',1)",
+                    (id, p.0.to_str().unwrap(), &uid),
+                )?;
+                Ok(())
+            })
+            .unwrap()
+    };
     bind_project(&s, source["projectId"].as_str().unwrap(), &current);
     bind_project(&target, project, &other);
 
     let task = "t_related";
-    cortex_core::lifecycle::TaskMachine::new(&target).create(task, "Related task", "fixture").unwrap();
+    cortex_core::lifecycle::TaskMachine::new(&target)
+        .create(task, "Related task", "fixture")
+        .unwrap();
     let api = Publisher::new(&target);
-    let draft = api.create_draft(task, "fixture", "general", "draft").unwrap();
-    let body = format!("{}\n\n# Background\n\n{}", draft.markdown.lines().next().unwrap(), "line\n".repeat(100));
-    api.write_draft(task, "fixture", &draft.draft_id, &body).unwrap();
-    let report = api.publish(task, "fixture", &draft.draft_id, "publish", Publication {
-        title: "Background", summary: "context", author: "fixture",
-        source_revision: 0, artifacts: json!([]),
-    }).unwrap();
+    let draft = api
+        .create_draft(task, "fixture", "general", "draft")
+        .unwrap();
+    let body = format!(
+        "{}\n\n# Background\n\n{}",
+        draft.markdown.lines().next().unwrap(),
+        "line\n".repeat(100)
+    );
+    api.write_draft(task, "fixture", &draft.draft_id, &body)
+        .unwrap();
+    let report = api
+        .publish(
+            task,
+            "fixture",
+            &draft.draft_id,
+            "publish",
+            Publication {
+                title: "Background",
+                summary: "context",
+                author: "fixture",
+                source_revision: 0,
+                artifacts: json!([]),
+            },
+        )
+        .unwrap();
     let report_id = report.report_id.as_str();
-    let owner = h.create("t".into(), "Related lookup fixture".into(), "owner".into()).await.unwrap();
+    let owner = h
+        .create("t".into(), "Related lookup fixture".into(), "owner".into())
+        .await
+        .unwrap();
     let mut route = current.route();
     route.broker_parent = broker_parent;
 
-    async fn check(d: &workspace_service::native_sessions::SessionDriver, name: &str, args: Value, expected: Value) {
-        let prompt = format!("call:{}", json!({"name":name,"arguments":args,"__fixture_expect":expected}));
-        assert_eq!(d.prompt(&prompt).await.unwrap().stop_reason, "end_turn", "{name}");
+    async fn check(
+        d: &workspace_service::native_sessions::SessionDriver,
+        name: &str,
+        args: Value,
+        expected: Value,
+    ) {
+        let prompt = format!(
+            "call:{}",
+            json!({"name":name,"arguments":args,"__fixture_expect":expected})
+        );
+        assert_eq!(
+            d.prompt(&prompt).await.unwrap().stop_reason,
+            "end_turn",
+            "{name}"
+        );
     }
-    let d = h.dispatch("t".into(), owner.clone(), SessionRole::Coordinator, route.clone()).await.unwrap();
-    check(&d, "tools_discover", json!({"name":"read_workspace_item"}),
-        json!({"/result/structuredContent/tool/name":"read_workspace_item"})).await;
-    check(&d, "read_workspace_item", json!({"project_id":project}),
+    let d = h
+        .dispatch(
+            "t".into(),
+            owner.clone(),
+            SessionRole::Coordinator,
+            route.clone(),
+        )
+        .await
+        .unwrap();
+    check(
+        &d,
+        "tools_discover",
+        json!({"name":"read_workspace_item"}),
+        json!({"/result/structuredContent/tool/name":"read_workspace_item"}),
+    )
+    .await;
+    check(
+        &d,
+        "read_workspace_item",
+        json!({"project_id":project}),
         json!({"/result/isError":false,"/result/structuredContent/project_id":project,
-        "/result/structuredContent/kind":"project"})).await;
-    check(&d, "read_report", json!({"report_id":report_id,"limit":17}),
+        "/result/structuredContent/kind":"project"}),
+    )
+    .await;
+    check(
+        &d,
+        "read_report",
+        json!({"report_id":report_id,"limit":17}),
         json!({"/result/isError":false,"/result/structuredContent/report_id":report_id,
-        "/result/structuredContent/markdown":body[..17]})).await;
+        "/result/structuredContent/markdown":body[..17]}),
+    )
+    .await;
     d.shutdown().await.unwrap();
     s.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1,plan_json=? WHERE task_id='t'",
@@ -630,22 +984,53 @@ async fn related_reports_through_engine_and_relay() {
         db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-general','Work','[]','[\"src\"]','execution','running','a',NULL)",[])?;
         Ok(())
     }).unwrap();
-    let w = h.dispatch("t".into(), owner, SessionRole::Worker { assignment: "a".into() }, route).await.unwrap();
+    let w = h
+        .dispatch(
+            "t".into(),
+            owner,
+            SessionRole::Worker {
+                assignment: "a".into(),
+            },
+            route,
+        )
+        .await
+        .unwrap();
     s.write(|db| {
-        cortex_core::lifecycle::event_tx(db, "t", "USER_STEERING",
-            json!({"text":format!("Read project `{project}` and task `{task}` for background.")}))?;
+        cortex_core::lifecycle::event_tx(
+            db,
+            "t",
+            "USER_STEERING",
+            json!({"text":format!("Read project `{project}` and task `{task}` for background.")}),
+        )?;
         Ok(())
-    }).unwrap();
-    check(&w, "read_workspace_item", json!({"project_id":project}),
+    })
+    .unwrap();
+    check(
+        &w,
+        "read_workspace_item",
+        json!({"project_id":project}),
         json!({"/result/isError":false,"/result/structuredContent/project_id":project,
-        "/result/structuredContent/kind":"project"})).await;
-    check(&w, "read_report", json!({"project_id":project,"report_id":report_id,"limit":19}),
+        "/result/structuredContent/kind":"project"}),
+    )
+    .await;
+    check(
+        &w,
+        "read_report",
+        json!({"project_id":project,"report_id":report_id,"limit":19}),
         json!({"/result/isError":false,"/result/structuredContent/report_id":report_id,
-        "/result/structuredContent/markdown":body[..19]})).await;
+        "/result/structuredContent/markdown":body[..19]}),
+    )
+    .await;
     w.shutdown().await.unwrap();
-    let receipts: u32 = s.read(|db| Ok(db.query_row(
-        "SELECT count(*) FROM runtime_events WHERE type='REPORT_PAGE_READ' AND task_id='t'", [], |r| r.get(0)
-    )?)).unwrap();
+    let receipts: u32 = s
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE type='REPORT_PAGE_READ' AND task_id='t'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
     assert_eq!(receipts, 0);
     drop(target);
     drop(s);
@@ -659,37 +1044,103 @@ async fn release_verification_through_engine_and_relay() {
     let project = Project::new();
     let host = project.host().await;
     let store = project.store();
-    let owner = host.create("level".into(), "Change the desktop package".into(), "owner".into()).await.unwrap();
+    let owner = host
+        .create(
+            "level".into(),
+            "Change the desktop package".into(),
+            "owner".into(),
+        )
+        .await
+        .unwrap();
     let route = project.route();
-    let policy = |task: &str| store.read(|db| release_qualification::policy_for(db, task)).unwrap();
+    let policy = |task: &str| {
+        store
+            .read(|db| release_qualification::policy_for(db, task))
+            .unwrap()
+    };
 
     let call = |name: &str, args: Value, expected: Value| {
-        format!("call:{}", json!({"name":name,"arguments":args,"__fixture_expect":expected}))
+        format!(
+            "call:{}",
+            json!({"name":name,"arguments":args,"__fixture_expect":expected})
+        )
     };
-    let set = |channel: &str| json!({"channel":channel,"reason":"Changes the Dev package payload."});
-    let d = host.dispatch("level".into(), owner.clone(), SessionRole::Coordinator, route.clone()).await.unwrap();
-    d.prompt(&call("tools_discover", json!({"name":"release_verification_set"}),
-        json!({"/result/structuredContent/tool/name":"release_verification_set"}))).await.unwrap();
-    d.prompt(&call("release_verification_set", json!({"channel":"dev","reason":" "}),
-        json!({"/result/isError":true,"/result/structuredContent/code":"invalid_arguments"}))).await.unwrap();
+    let set =
+        |channel: &str| json!({"channel":channel,"reason":"Changes the Dev package payload."});
+    let d = host
+        .dispatch(
+            "level".into(),
+            owner.clone(),
+            SessionRole::Coordinator,
+            route.clone(),
+        )
+        .await
+        .unwrap();
+    d.prompt(&call(
+        "tools_discover",
+        json!({"name":"release_verification_set"}),
+        json!({"/result/structuredContent/tool/name":"release_verification_set"}),
+    ))
+    .await
+    .unwrap();
+    d.prompt(&call(
+        "release_verification_set",
+        json!({"channel":"dev","reason":" "}),
+        json!({"/result/isError":true,"/result/structuredContent/code":"invalid_arguments"}),
+    ))
+    .await
+    .unwrap();
     assert_eq!(policy("level"), None);
-    d.prompt(&call("release_verification_set", set("dev"),
-        json!({"/result/isError":false,"/result/structuredContent/channel":"dev"}))).await.unwrap();
+    d.prompt(&call(
+        "release_verification_set",
+        set("dev"),
+        json!({"/result/isError":false,"/result/structuredContent/channel":"dev"}),
+    ))
+    .await
+    .unwrap();
     d.prompt(&call("release_verification_set", set("release"),
         json!({"/result/isError":true,"/result/structuredContent/code":"release_qualification_already_bound"}))).await.unwrap();
-    assert_eq!(policy("level"), Some(Policy { channel: Channel::Dev, profile: Profile::CortexDesktopDebV1 }));
+    assert_eq!(
+        policy("level"),
+        Some(Policy {
+            channel: Channel::Dev,
+            profile: Profile::CortexDesktopDebV1
+        })
+    );
     d.shutdown().await.unwrap();
 
-    let owner = host.create("running".into(), "Ordinary running task".into(), "owner".into()).await.unwrap();
+    let owner = host
+        .create(
+            "running".into(),
+            "Ordinary running task".into(),
+            "owner".into(),
+        )
+        .await
+        .unwrap();
     store.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1,plan_json=? WHERE task_id='running'",
             [json!({"tasks":[{"id":"n","competencies":["testing"]}]}).to_string()])?;
         db.execute("INSERT INTO runtime_nodes VALUES ('running',1,'n','worker-general','Work','[]','[\"src\"]','execution','running','a',NULL)",[])?;
         Ok(())
     }).unwrap();
-    let w = host.dispatch("running".into(), owner, SessionRole::Worker { assignment:"a".into() }, route).await.unwrap();
-    w.prompt(&call("release_verification_set", set("release"),
-        json!({"/error/data/code":"tool_not_offered"}))).await.unwrap();
+    let w = host
+        .dispatch(
+            "running".into(),
+            owner,
+            SessionRole::Worker {
+                assignment: "a".into(),
+            },
+            route,
+        )
+        .await
+        .unwrap();
+    w.prompt(&call(
+        "release_verification_set",
+        set("release"),
+        json!({"/error/data/code":"tool_not_offered"}),
+    ))
+    .await
+    .unwrap();
     w.shutdown().await.unwrap();
     assert_eq!(policy("running"), None);
     drop(store);
@@ -1099,7 +1550,10 @@ async fn channel_source_project_and_commands() {
         a: Value,
         e: Value,
     ) {
-        let target = a["request_key"].as_str().or_else(|| a["path"].as_str()).unwrap_or("-");
+        let target = a["request_key"]
+            .as_str()
+            .or_else(|| a["path"].as_str())
+            .unwrap_or("-");
         let prompt = format!(
             "call:{}",
             json!({"name":n,"arguments":a,"__fixture_expect":e})
@@ -1153,13 +1607,130 @@ async fn channel_source_project_and_commands() {
         json!({"/result/structuredContent/chunk":"line\n","/result/structuredContent/total_size":huge.len(),"/result/structuredContent/next_offset":null})).await;
     check(&d,"read_source",json!({"source_ref":"pq_unknown:answer"}),
         json!({"/result/structuredContent/asked_by":"unknown","/result/structuredContent/session_id":"legacy-answer-session","/result/structuredContent/session_binding":"recorded"})).await;
+    let answer = "Ответ 🧪";
+    let (page_start, entry_200) = s.write(|db| {
+        db.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 3 UNION ALL SELECT i+1 FROM n WHERE i<201)
+             INSERT INTO pending_questions
+             SELECT 'legacy:'||i,'t',NULL,'answer-fixture:'||i,'Question','[]','answered',?,'text','fixture','fixture'
+             FROM n", [answer])?;
+        let rowid = |id| db.query_row("SELECT rowid FROM pending_questions WHERE id=?", [id], |r| r.get::<_, i64>(0));
+        db.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 777003 UNION ALL SELECT i+1 FROM n WHERE i<778503)
+             INSERT INTO task_events(id,task_id,event_type,payload_json,dedup_key,created_at,origin)
+             SELECT i,'t','user_message','{\"text\":\"newer constraint\"}','newer:'||i,'z','owner' FROM n",
+            [])?;
+        Ok((rowid("legacy:199")?, rowid("legacy:200")?))
+    }).unwrap();
+    check(
+        &d,
+        "list_sources",
+        json!({"answered_after":page_start,"limit":1}),
+        json!({"/result/structuredContent/answered_questions/0/question_id":"legacy:200",
+            "/result/structuredContent/next_answered_after":entry_200}),
+    )
+    .await;
+    check(
+        &d,
+        "list_sources",
+        json!({"answered_after":entry_200,"limit":1}),
+        json!({"/result/structuredContent/answered_questions/0/source_ref":"legacy:201:answer",
+            "/result/structuredContent/next_answered_after":null}),
+    )
+    .await;
+    d.prompt(&format!(
+        "call:{}",
+        json!({"name":"read_source","arguments":{
+        "source_ref":"legacy:201:answer","limit":1},"__fixture_capture_reply":true})
+    ))
+    .await
+    .unwrap();
+    let captured: Value = serde_json::from_slice(
+        &std::fs::read(p.0.join(".cortex-dev/fixture-tool-reply.json")).unwrap(),
+    )
+    .unwrap();
+    let page = &captured["result"]["structuredContent"];
+    assert!(page.get("answer_text").is_none());
+    assert_eq!(page["encoding"], "base64");
+    assert_eq!(page["chunk"], "0A==");
+    assert_eq!(page["next_offset"], 1);
+    assert_eq!(
+        page["sha256"],
+        format!("{:x}", Sha256::digest(answer.as_bytes()))
+    );
+    // The constraint index is ordered by event id and capped at eight entries.
+    // Capture its actual first full page before reading an exact later event.
+    d.prompt(&format!(
+        "call:{}",
+        json!({"name":"list_sources","arguments":{
+        "constraint_after":"0","limit":8},"__fixture_capture_reply":true})
+    ))
+    .await
+    .unwrap();
+    let first_constraints: Value = serde_json::from_slice(
+        &std::fs::read(p.0.join(".cortex-dev/fixture-tool-reply.json")).unwrap(),
+    )
+    .unwrap();
+    let first_page = &first_constraints["result"]["structuredContent"];
+    let entries = first_page["constraints"].as_array().unwrap();
+    assert_eq!(entries.len(), 8);
+    assert!(entries.iter().all(|entry| {
+        let reference = entry["source_ref"].as_str().unwrap();
+        let id = reference
+            .strip_suffix(":constraint")
+            .unwrap()
+            .strip_prefix("steering:")
+            .unwrap_or_else(|| reference.strip_suffix(":constraint").unwrap());
+        id.parse::<i64>().unwrap() < 777020
+    }));
+    assert!(first_page["next_constraint_after"].is_string());
+    check(
+        &d,
+        "list_sources",
+        json!({"constraint_after":"777019:constraint","limit":1}),
+        json!({"/result/structuredContent/constraints/0/source_ref":"777020:constraint"}),
+    )
+    .await;
+    check(
+        &d,
+        "read_source",
+        json!({"source_ref":"777020:constraint"}),
+        json!({"/result/isError":false,"/result/structuredContent/chunk":"newer constraint",
+            "/result/structuredContent/event_id":777020}),
+    )
+    .await;
+    check(
+        &d,
+        "list_sources",
+        json!({"constraint_after":"777000:constraint","limit":1}),
+        json!({"/result/structuredContent/constraints/0/source_ref":"777001:constraint",
+            "/result/structuredContent/next_constraint_after":"777001:constraint"}),
+    )
+    .await;
+    check(
+        &d,
+        "list_sources",
+        json!({"constraint_after":"777001:constraint","limit":1}),
+        json!({"/result/structuredContent/constraints/0/source_ref":"777003:constraint"}),
+    )
+    .await;
     let steering_ref = format!("steering:{steering_id}:constraint");
-    check(&d, "read_source", json!({"source_ref":steering_ref}),
+    check(
+        &d,
+        "read_source",
+        json!({"source_ref":steering_ref}),
         json!({"/result/isError":false,"/result/structuredContent/chunk":"Steered owner constraint",
             "/result/structuredContent/event_type":"owner_steering",
-            "/result/structuredContent/trust_label":"user_direct"})).await;
-    check(&d, "read_source", json!({"source_ref":"steering:777001:constraint"}),
-        json!({"/result/isError":true,"/result/structuredContent/code":"unknown_source_ref"})).await;
+            "/result/structuredContent/trust_label":"user_direct"}),
+    )
+    .await;
+    check(
+        &d,
+        "read_source",
+        json!({"source_ref":"steering:777001:constraint"}),
+        json!({"/result/isError":true,"/result/structuredContent/code":"unknown_source_ref"}),
+    )
+    .await;
     check(&d, "read_batch", json!({"calls":[
         {"id":"source-image","tool":"read_source","arguments":{"source_ref":format!("{source}:0")}},
         {"id":"constraint","tool":"read_source","arguments":{"source_ref":"777001:constraint"}}
@@ -1383,7 +1954,10 @@ async fn channel_source_project_and_commands() {
             "/result/structuredContent/current_read/content":"later"}),
     )
     .await;
-    assert_eq!(std::fs::read_to_string(p.0.join("src/value")).unwrap(), "later");
+    assert_eq!(
+        std::fs::read_to_string(p.0.join("src/value")).unwrap(),
+        "later"
+    );
     check(
         &w,
         "project_edit",
@@ -1391,7 +1965,10 @@ async fn channel_source_project_and_commands() {
         json!({"/result/structuredContent/outcome":"written"}),
     )
     .await;
-    assert_eq!(std::fs::read_to_string(p.0.join("src/value")).unwrap(), "stale");
+    assert_eq!(
+        std::fs::read_to_string(p.0.join("src/value")).unwrap(),
+        "stale"
+    );
     std::fs::write(p.0.join("src/value"), "later").unwrap();
     check(
         &w,
@@ -1444,24 +2021,34 @@ async fn channel_source_project_and_commands() {
     let diff=s.read(|db|Ok(db.query_row("SELECT json_extract(result_json,'$.output') FROM runtime_requests WHERE request_key='git-diff'",[],|r|r.get::<_,String>(0))?)).unwrap();
     assert!(diff.contains("-one") && diff.contains("+written"));
     // History reads need no host command: every kind runs for any worker on any engine.
-    for (kind,extra,expected) in [
-        ("log",json!({"max_count":5}),"fixture"),
-        ("show",json!({"rev":"HEAD","path":"src/value"}),"+one"),
-        ("cat_file",json!({"rev":"HEAD","path":"src/value"}),"one"),
-        ("ls_files",json!({"path":"src"}),"src/value"),
-        ("blame",json!({"path":"src/value","rev":"HEAD"}),"one"),
+    for (kind, extra, expected) in [
+        ("log", json!({"max_count":5}), "fixture"),
+        ("show", json!({"rev":"HEAD","path":"src/value"}), "+one"),
+        ("cat_file", json!({"rev":"HEAD","path":"src/value"}), "one"),
+        ("ls_files", json!({"path":"src"}), "src/value"),
+        ("blame", json!({"path":"src/value","rev":"HEAD"}), "one"),
     ] {
-        let key=format!("git-history-{kind}");
-        let mut a=json!({"kind":kind,"request_key":key});
-        a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        check(&w,"project_git",a,json!({"/result/structuredContent/exit_code":0})).await;
+        let key = format!("git-history-{kind}");
+        let mut a = json!({"kind":kind,"request_key":key});
+        a.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        check(
+            &w,
+            "project_git",
+            a,
+            json!({"/result/structuredContent/exit_code":0}),
+        )
+        .await;
         let output=s.read(|db|Ok(db.query_row("SELECT json_extract(result_json,'$.output') FROM runtime_requests WHERE request_key=?",[&key],|r|r.get::<_,String>(0))?)).unwrap();
-        assert!(output.contains(expected),"{kind}: {output}");
+        assert!(output.contains(expected), "{kind}: {output}");
     }
-    for bad in [json!({"kind":"log","rev":"--output=/tmp/x","request_key":"git-bad-rev"}),
+    for bad in [
+        json!({"kind":"log","rev":"--output=/tmp/x","request_key":"git-bad-rev"}),
         json!({"kind":"show","path":"../x","request_key":"git-bad-path"}),
-        json!({"kind":"cat_file","request_key":"git-cat-missing"})] {
-        check(&w,"project_git",bad,json!({"/result/isError":true})).await;
+        json!({"kind":"cat_file","request_key":"git-cat-missing"}),
+    ] {
+        check(&w, "project_git", bad, json!({"/result/isError":true})).await;
     }
 
     // This filter exists only through an include. The required but inert
@@ -1470,16 +2057,27 @@ async fn channel_source_project_and_commands() {
     std::fs::write(
         p.0.join(".git/filter-fixture.conf"),
         "[filter \"synthetic\"]\n\tclean = /usr/bin/false\n\trequired = true\n",
-    ).unwrap();
+    )
+    .unwrap();
     use std::io::Write as _;
     writeln!(
-        std::fs::OpenOptions::new().append(true).open(p.0.join(".git/config")).unwrap(),
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(p.0.join(".git/config"))
+            .unwrap(),
         "[include]\n\tpath = filter-fixture.conf"
-    ).unwrap();
+    )
+    .unwrap();
     // Verify the include is effective in the fixture without running the
     // filter itself. The gateway disables the resolved filter drivers.
     let included = std::process::Command::new("/usr/bin/git")
-        .args(["config", "--local", "--includes", "--get", "filter.synthetic.required"])
+        .args([
+            "config",
+            "--local",
+            "--includes",
+            "--get",
+            "filter.synthetic.required",
+        ])
         .current_dir(&p.0)
         .env_clear()
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -1495,12 +2093,17 @@ async fn channel_source_project_and_commands() {
             "project_git",
             json!({"kind":kind,"request_key":key}),
             json!({"/result/structuredContent/exit_code":0}),
-        ).await;
-        let output = s.read(|db| Ok(db.query_row(
+        )
+        .await;
+        let output = s
+            .read(|db| {
+                Ok(db.query_row(
             "SELECT json_extract(result_json,'$.output') FROM runtime_requests WHERE request_key=?",
             [&key],
             |r| r.get::<_,String>(0),
-        )?)).unwrap();
+        )?)
+            })
+            .unwrap();
         assert!(output.contains(expected), "{kind}: {output}");
     }
     std::fs::write(p.0.join("src/paged"), "a\nb\n").unwrap();
@@ -1786,14 +2389,27 @@ async fn channel_source_project_and_commands() {
             json!({"argv":["/bin/sleep","10"],"request_key":"parallel-timeout","timeout_seconds":1}),
             json!({"/result/isError":false,"/result/structuredContent/settled":true,
                 "/result/structuredContent/complete":false,"/result/structuredContent/failure":"timeout"})).await;
-        let command = |key: &str| s.read(|db| {
-            let raw: String = db.query_row(
+        let command = |key: &str| {
+            s.read(|db| {
+                let raw: String = db.query_row(
                 "SELECT coalesce(json_extract(result_json,'$.reply.structuredContent'),result_json)
                  FROM runtime_requests WHERE request_key=? AND operation='outside_command'",
                 [format!("{key}.host")], |row| row.get(0))?;
-            Ok(serde_json::from_str::<Value>(&raw)?)
+                Ok(serde_json::from_str::<Value>(&raw)?)
+            })
+            .unwrap()
+        };
+        let pending: Value = s.read(|db| {
+            let raw: String = db.query_row(
+                "SELECT result_json FROM runtime_requests WHERE request_key='parallel-live.host' AND operation='outside_command'",
+                [], |row| row.get(0),
+            )?;
+            Ok(serde_json::from_str(&raw)?)
         }).unwrap();
-        assert_ne!(command("parallel-live")["settled"], true);
+        assert_eq!(pending["complete"], false);
+        assert_eq!(pending["wait_supported"], true);
+        assert!(pending["tool_call_ref"].is_string());
+        assert_ne!(pending["settled"], true);
         let timed = command("parallel-timeout");
         assert!(timed["tool_call_ref"].is_string());
         check(&w, "command_run",
@@ -1801,10 +2417,14 @@ async fn channel_source_project_and_commands() {
             json!({"/result/isError":false,"/result/structuredContent/settled":true,
                 "/result/structuredContent/complete":false,"/result/structuredContent/failure":"process_signalled",
                 "/result/structuredContent/signal":15})).await;
-        check(&w, "command_run",
+        check(
+            &w,
+            "command_run",
             json!({"argv":["/bin/sh","-c","exit 7"],"request_key":"parallel-nonzero"}),
             json!({"/result/isError":false,"/result/structuredContent/complete":true,
-                "/result/structuredContent/exit_code":7})).await;
+                "/result/structuredContent/exit_code":7}),
+        )
+        .await;
         check(&w, "command_wait",
             json!({"tool_call_ref":command("parallel-signal")["tool_call_ref"],"request_key":"wait-parallel-signal"}),
             json!({"/result/isError":false,"/result/structuredContent/state":"incomplete",
@@ -1814,24 +2434,40 @@ async fn channel_source_project_and_commands() {
             json!({"/result/isError":false,"/result/structuredContent/state":"exited",
                 "/result/structuredContent/exit_code":7})).await;
         assert_ne!(command("parallel-live")["settled"], true);
-        check(&w,"command_wait",
+        check(
+            &w,
+            "command_wait",
             json!({"tool_call_ref":timed["tool_call_ref"],"request_key":"wait-parallel-timeout"}),
             json!({"/result/isError":false,"/result/structuredContent/state":"incomplete",
-                "/result/structuredContent/failure":"timeout"})).await;
+                "/result/structuredContent/failure":"timeout"}),
+        )
+        .await;
         std::fs::write(p.0.join("release-parallel"), "ready").unwrap();
         tokio::time::timeout(Duration::from_secs(8), async {
             while command("parallel-live")["settled"] != true {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let finished = command("parallel-live");
-        check(&w,"command_wait",
+        check(
+            &w,
+            "command_wait",
             json!({"tool_call_ref":finished["tool_call_ref"],"request_key":"wait-parallel-live"}),
             json!({"/result/isError":false,"/result/structuredContent/state":"exited",
-                "/result/structuredContent/exit_code":0})).await;
+                "/result/structuredContent/exit_code":0}),
+        )
+        .await;
         // The rest of the journey exercises the sandboxed (Landlock) Development profile and its receipts.
         s.write(|db| {
-            cortex_core::access::switch_tx(db, "t", "development", "fixture-development-2", "acp_set_mode")
+            cortex_core::access::switch_tx(
+                db,
+                "t",
+                "development",
+                "fixture-development-2",
+                "acp_set_mode",
+            )
         })
         .unwrap();
         check(&w,"command_run",json!({"argv":["/bin/cat","src/value"],"request_key":"cat"}),json!({"/result/structuredContent/exit_code":0,"/result/structuredContent/output":"written","/result/structuredContent/complete":true})).await;
@@ -1864,7 +2500,11 @@ async fn channel_source_project_and_commands() {
         // This legacy fixture grants the whole checkout. Landlock cannot mask
         // a name inside that open write tree. Use fixture text so command output
         // proves the access without reading or exporting a live database file.
-        std::fs::write(p.0.join(".cortex-dev/command-fixture.txt"), "legacy checkout fixture").unwrap();
+        std::fs::write(
+            p.0.join(".cortex-dev/command-fixture.txt"),
+            "legacy checkout fixture",
+        )
+        .unwrap();
         check(&w,"command_run",json!({"argv":["/bin/cat",".cortex-dev/command-fixture.txt"],"request_key":"private"}),json!({"/result/structuredContent/exit_code":0,"/result/structuredContent/output":"legacy checkout fixture"})).await;
         // Exercise nested private-state writes before the existing timeout cases.
         // Removing the synthetic store changes its parent's ctime; the later
@@ -1941,10 +2581,46 @@ async fn channel_source_project_and_commands() {
         )
         .await;
         s.write(|db| {
-            cortex_core::access::switch_tx(db, "t", "development", "fixture-development-3", "acp_set_mode")
+            cortex_core::access::switch_tx(
+                db,
+                "t",
+                "development",
+                "fixture-development-3",
+                "acp_set_mode",
+            )
         })
         .unwrap();
-        submit_result(&h,&w,"t",&o,"a",json!({"report":"# Tool evidence\nObserved native tools.","summary":"Native tools checked","request_key":"result","checks":[{"name":"cmp","outcome":"passed","command":["/usr/bin/cmp","src/value","src/value"],"tool_call_ref":receipt["tool_call_ref"]},{"name":"tampered","outcome":"passed","tool_call_ref":reference},{"name":"cat","outcome":"passed","tool_call_ref":trivial_ref},{"name":"unknown","outcome":"passed","tool_call_ref":"native-command:unknown"}]})).await;
+        check(
+            &w,
+            "command_run",
+            json!({"argv":["/bin/sleep","30"], "request_key":"uncited-live","timeout_seconds":30}),
+            json!({"/result/structuredContent/state":"running"}),
+        )
+        .await;
+        let stray: String = s.read(|db| Ok(db.query_row(
+            "SELECT json_extract(result_json,'$.tool_call_ref') FROM runtime_requests WHERE request_key='uncited-live'",
+            [], |row| row.get(0))?)).unwrap();
+        let args = json!({"report":"# Tool evidence\nObserved native tools.","summary":"Native tools checked","request_key":"result","checks":[{"name":"cmp","outcome":"passed","command":["/usr/bin/cmp","src/value","src/value"],"tool_call_ref":receipt["tool_call_ref"]},{"name":"tampered","outcome":"passed","tool_call_ref":reference},{"name":"cat","outcome":"passed","tool_call_ref":trivial_ref},{"name":"unknown","outcome":"passed","tool_call_ref":"native-command:unknown"}]});
+        check(&w, "result_submit", args.clone(),
+            json!({"/result/structuredContent/code":"report_sections_missing","/result/structuredContent/recorded":false})).await;
+        check(&w, "command_status", json!({"tool_call_ref":stray}),
+            json!({"/result/structuredContent/state":"running","/result/structuredContent/tool_call_ref":stray})).await;
+        submit_result(&h, &w, "t", &o, "a", args.clone()).await;
+        let _ = w.prompt(&call("result_submit", with_sections(args))).await;
+        s.read(|db| {
+            let settlements = db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='NATIVE_COMMAND_FINISHED'
+                 AND json_extract(payload_json,'$.receipt.tool_call_ref')=?",
+                [&stray], |row| row.get::<_, i64>(0),
+            )?;
+            assert_eq!(settlements, 1, "accepted submission stops the same command once");
+            let outcome: String = db.query_row(
+                "SELECT json_extract(result_json,'$.failure') FROM runtime_requests WHERE request_key='uncited-live'",
+                [], |row| row.get(0),
+            )?;
+            assert!(matches!(outcome.as_str(), "owner_stopped" | "authority_changed"), "{outcome}");
+            Ok(())
+        }).unwrap();
         s.read(|db| {
             let result: String = db.query_row(
                 "SELECT result_json FROM runtime_nodes WHERE assignment_ref='a'",
@@ -2198,7 +2874,14 @@ async fn command_start_never_waits_for_project_observation() {
     let p = Project::new_temp("command-start-latency");
     let git = |args: &[&str], at: &std::path::Path| {
         assert!(std::process::Command::new("git")
-            .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=/dev/null"])
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null"
+            ])
             .args(args)
             .current_dir(at)
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -2213,7 +2896,11 @@ async fn command_start_never_waits_for_project_observation() {
         Err(_) => {
             std::fs::create_dir_all(p.0.join("src")).unwrap();
             for n in 0..200 {
-                std::fs::write(p.0.join(format!("src/f{n}.rs")), format!("fn f{n}() {{}}\n").repeat(200)).unwrap();
+                std::fs::write(
+                    p.0.join(format!("src/f{n}.rs")),
+                    format!("fn f{n}() {{}}\n").repeat(200),
+                )
+                .unwrap();
             }
             git(&["init", "-q"], &p.0);
             git(&["add", "."], &p.0);
@@ -2223,9 +2910,19 @@ async fn command_start_never_waits_for_project_observation() {
     std::fs::write(p.0.join("edited-by-command"), "0\n").unwrap();
     git(&["add", "edited-by-command"], &p.0);
     git(&["commit", "-qm", "edit target"], &p.0);
-    let ignored: usize = std::env::var("CORTEX_LATENCY_IGNORED").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let ignored: usize = std::env::var("CORTEX_LATENCY_IGNORED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     use std::io::Write as _;
-    writeln!(std::fs::OpenOptions::new().append(true).open(p.0.join(".git/info/exclude")).unwrap(), "/bulk/").unwrap();
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(p.0.join(".git/info/exclude"))
+            .unwrap(),
+        "/bulk/"
+    )
+    .unwrap();
     for n in 0..ignored {
         let dir = p.0.join(format!("bulk/pkg{}/lib", n / 100));
         if n % 100 == 0 {
@@ -2234,7 +2931,10 @@ async fn command_start_never_waits_for_project_observation() {
         std::fs::write(dir.join(format!("m{n}.js")), "module.exports = 1;\n").unwrap();
     }
     let h = p.host().await;
-    let o = h.create("t".into(), "Command start latency".into(), "owner".into()).await.unwrap();
+    let o = h
+        .create("t".into(), "Command start latency".into(), "owner".into())
+        .await
+        .unwrap();
     let s = p.store();
     s.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
@@ -2243,37 +2943,78 @@ async fn command_start_never_waits_for_project_observation() {
     })
     .unwrap();
     let d = h
-        .dispatch("t".into(), o, SessionRole::Worker { assignment: "a".into() }, p.legacy_route())
+        .dispatch(
+            "t".into(),
+            o,
+            SessionRole::Worker {
+                assignment: "a".into(),
+            },
+            p.legacy_route(),
+        )
         .await
         .unwrap();
-    let python = ["/usr/bin/python3", "/bin/python3"].into_iter().find(|p| std::path::Path::new(p).exists());
+    let python = ["/usr/bin/python3", "/bin/python3"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists());
     let quick: Vec<String> = match python {
         Some(py) => vec![py.into(), "-c".into(), "pass".into()],
         None => vec!["/bin/sh".into(), "-c".into(), ":".into()],
     };
     let edit: Vec<String> = match python {
-        Some(py) => vec![py.into(), "-c".into(), "open('edited-by-command','a').write('x\\n')".into()],
-        None => vec!["/bin/sh".into(), "-c".into(), "echo x >> edited-by-command".into()],
+        Some(py) => vec![
+            py.into(),
+            "-c".into(),
+            "open('edited-by-command','a').write('x\\n')".into(),
+        ],
+        None => vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo x >> edited-by-command".into(),
+        ],
     };
     let mut supervised = false;
     // Guarded hides the project's secret files (the whole-checkout grant needs none);
     // a Guarded command cannot run outside the checkout, so it runs the edit series only.
     for (index, mode) in ["development", "guarded", "auto"].into_iter().enumerate() {
-        s.write(|db| cortex_core::access::switch_tx(db, "t", mode, &format!("fixture-{mode}"), "acp_set_mode")).unwrap();
+        s.write(|db| {
+            cortex_core::access::switch_tx(
+                db,
+                "t",
+                mode,
+                &format!("fixture-{mode}"),
+                "acp_set_mode",
+            )
+        })
+        .unwrap();
         for (series, argv, cwd) in [("tmp", &quick, Some("/tmp")), ("edit", &edit, None)] {
             if mode == "guarded" && series == "tmp" {
                 continue;
             }
-            let first: i64 = s.read(|db| Ok(db.query_row("SELECT coalesce(max(id),0) FROM runtime_events", [], |r| r.get(0))?)).unwrap();
+            let first: i64 = s
+                .read(|db| {
+                    Ok(
+                        db.query_row("SELECT coalesce(max(id),0) FROM runtime_events", [], |r| {
+                            r.get(0)
+                        })?,
+                    )
+                })
+                .unwrap();
             let started = std::time::Instant::now();
             for n in 0..20 {
                 let mut args = json!({"argv":argv,"request_key":format!("{mode}-{series}-{n}"),"timeout_seconds":60});
                 if let Some(cwd) = cwd {
                     args["cwd"] = json!(cwd);
                 }
-                let prompt = format!("call:{}", json!({"name":"command_run","arguments":args,
-                    "__fixture_expect":{"/result/structuredContent/exit_code":0}}));
-                assert_eq!(d.prompt(&prompt).await.unwrap().stop_reason, "end_turn", "{mode} {series} {n}");
+                let prompt = format!(
+                    "call:{}",
+                    json!({"name":"command_run","arguments":args,
+                    "__fixture_expect":{"/result/structuredContent/exit_code":0}})
+                );
+                assert_eq!(
+                    d.prompt(&prompt).await.unwrap().stop_reason,
+                    "end_turn",
+                    "{mode} {series} {n}"
+                );
             }
             let total = started.elapsed().as_millis();
             let (mut latencies, processes): (Vec<f64>, Vec<Value>) = s
@@ -2325,8 +3066,17 @@ async fn command_start_never_waits_for_project_observation() {
         {
             for record in &records {
                 assert_eq!(record["changed_paths_complete"], true, "{record}");
-                assert!(record["changed_paths"].as_array().unwrap().contains(&json!("edited-by-command")), "{record}");
-                assert!(record["revision_digest"].is_null(), "a writing command binds no revision: {record}");
+                assert!(
+                    record["changed_paths"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("edited-by-command")),
+                    "{record}"
+                );
+                assert!(
+                    record["revision_digest"].is_null(),
+                    "a writing command binds no revision: {record}"
+                );
                 assert!(record["before_observation"].is_string(), "{record}");
             }
         }
@@ -2588,7 +3338,10 @@ async fn sudo_prompts_and_host_reroute() {
     let leaked = marker.exists();
     let _ = std::fs::remove_file(&marker);
     // Auto: every role (read-only included) runs its command unsandboxed on the host as the owner.
-    assert!(leaked, "an Auto read-only role command did not run on the host");
+    assert!(
+        leaked,
+        "an Auto read-only role command did not run on the host"
+    );
     let asked: i64 = s
         .read(|db| Ok(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='NATIVE_OUTSIDE_REQUESTED'", [], |r| r.get(0))?))
         .unwrap();
@@ -2638,7 +3391,11 @@ async fn real_sudo_prompt_cancel() {
     let p = Project::new();
     let h = p.host().await;
     let o = h
-        .create("t".into(), "Real sudo prompt fixture".into(), "owner".into())
+        .create(
+            "t".into(),
+            "Real sudo prompt fixture".into(),
+            "owner".into(),
+        )
         .await
         .unwrap();
     let s = p.store();
@@ -2667,12 +3424,12 @@ async fn real_sudo_prompt_cancel() {
         .unwrap();
     let cancel = tokio::spawn(async {
         for _ in 0..450 {
-            if let Some(prompt) = askpass::pending()
-                .into_iter()
-                .find(|p| p["taskId"] == "t")
-            {
+            if let Some(prompt) = askpass::pending().into_iter().find(|p| p["taskId"] == "t") {
                 assert_eq!(prompt["title"], "Password for sudo");
-                assert!(prompt["command"].as_str().unwrap().contains("/usr/bin/true"));
+                assert!(prompt["command"]
+                    .as_str()
+                    .unwrap()
+                    .contains("/usr/bin/true"));
                 let id = prompt["promptId"].as_str().unwrap().to_owned();
                 askpass::answer(&id, askpass::Answer::Cancel).unwrap();
                 return prompt;
@@ -2709,7 +3466,10 @@ async fn real_sudo_prompt_cancel() {
     let receipt = stored["reply"]["structuredContent"].clone();
     assert_eq!(receipt["sudo_prompts"][0], "cancelled", "{receipt}");
     assert_eq!(receipt["exit_code"], 1, "{receipt}");
-    assert!(prompt.get("password").is_none(), "prompt leaked a secret field");
+    assert!(
+        prompt.get("password").is_none(),
+        "prompt leaked a secret field"
+    );
     d.shutdown().await.unwrap();
     drop(s);
     close(h).await;
@@ -2850,6 +3610,36 @@ async fn access_modes_and_outside_routes() {
                 checked(&d,"outside_command",json!({"argv":["/bin/sleep","5"],"timeout_seconds":1,"request_key":"timeout"}),
                     json!({"/result/structuredContent/complete":false,"/result/structuredContent/exit_code":null,
                         "/result/structuredContent/failure":"timeout"}),"end_turn").await;
+                let lingering = json!({"argv":["/bin/sh","-c",
+                    "printf '%s' \"$CORTEX_COMMAND_TMPDIR\" > scratch-path; /bin/sleep 15 >/dev/null & printf '%s' \"$!\" > descendant; /bin/sleep 0.3"],
+                    "cwd":outside.0,"request_key":"descendant-stderr"});
+                let expected = json!({"/result/structuredContent/settled":true,
+                    "/result/structuredContent/launched":true,"/result/structuredContent/exit_code":0,
+                    "/result/structuredContent/complete":false,"/result/structuredContent/output_complete":false,
+                    "/result/structuredContent/failure":"output_incomplete"});
+                tokio::time::timeout(
+                    Duration::from_secs(8),
+                    checked(
+                        &d,
+                        "outside_command",
+                        lingering.clone(),
+                        expected.clone(),
+                        "end_turn",
+                    ),
+                )
+                .await
+                .expect("stderr holder must settle within the drain window");
+                let scratch = std::fs::read_to_string(outside.0.join("scratch-path")).unwrap();
+                assert!(!scratch.is_empty() && !std::path::Path::new(&scratch).exists());
+                let pid = std::fs::read_to_string(outside.0.join("descendant")).unwrap();
+                let alive = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .ok()
+                    .and_then(|stat| {
+                        stat.rsplit_once(") ")
+                            .map(|(_, rest)| !rest.starts_with('Z'))
+                    });
+                assert_ne!(alive, Some(true), "stderr holder survived group cleanup");
+                checked(&d, "outside_command", lingering, expected, "end_turn").await;
                 assert_eq!(
                     std::fs::read_to_string(outside.0.join("count")).unwrap(),
                     "effect"
@@ -2865,8 +3655,14 @@ async fn access_modes_and_outside_routes() {
                 let target = outside.0.join(store).join("db");
                 std::fs::write(&target, "fixture").unwrap();
                 if mode == "auto" {
-                    checked(&d,"outside_write",json!({"path":target,"content":"yes","request_key":store}),
-                        json!({"/result/isError":false}),"end_turn").await;
+                    checked(
+                        &d,
+                        "outside_write",
+                        json!({"path":target,"content":"yes","request_key":store}),
+                        json!({"/result/isError":false}),
+                        "end_turn",
+                    )
+                    .await;
                     assert_eq!(std::fs::read_to_string(&target).unwrap(), "yes");
                 } else {
                     checked(&d,"outside_write",json!({"path":target,"content":"no","request_key":store}),
@@ -2880,8 +3676,14 @@ async fn access_modes_and_outside_routes() {
                 } else {
                     json!({"/result/isError":true,"/result/content/0/text":"cortex_live_store"})
                 };
-                checked(&d,"outside_write",json!({"path":live,"content":"updated","request_key":format!("{store}-live")}),
-                    live_reply,"end_turn").await;
+                checked(
+                    &d,
+                    "outside_write",
+                    json!({"path":live,"content":"updated","request_key":format!("{store}-live")}),
+                    live_reply,
+                    "end_turn",
+                )
+                .await;
                 assert_eq!(
                     std::fs::read_to_string(live).unwrap(),
                     if mode == "auto" { "updated" } else { "fixture" },
@@ -2962,7 +3764,11 @@ async fn access_modes_and_outside_routes() {
         ] {
             // Auto runs every role's commands unsandboxed on the host as the owner; a
             // read-only role still cannot write through the outside_write route.
-            let expected = if name == "outside_command" { "end_turn" } else { "refusal" };
+            let expected = if name == "outside_command" {
+                "end_turn"
+            } else {
+                "refusal"
+            };
             assert_eq!(
                 d.prompt(&call(name, args)).await.unwrap().stop_reason,
                 expected
@@ -3533,6 +4339,64 @@ async fn desktop_permission_decisions() {
     close(h).await;
 }
 /// Exercise an explicit host command through a dispatched channel in each task mode.
+async fn outside_tool_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let settings = Project::new();
+    let tools = Project::new();
+    let script = tools.0.join("cortex-fixture-npm");
+    std::fs::write(&script, "#!/usr/bin/env cortex-fixture-node\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let interpreter = tools.0.join("cortex-fixture-node");
+    std::fs::write(
+        &interpreter,
+        "#!/bin/sh\nprintf 'fixture tests ran\\n'\nexit 7\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(interpreter, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        settings.0.join("machine.json"),
+        json!({"toolPathExtra":[tools.0]}).to_string(),
+    )
+    .unwrap();
+    workspace_service::tool_path::start(&settings.0);
+
+    let project = Project::new();
+    let host = project.host().await;
+    let owner = host
+        .create("t".into(), "Run project checks".into(), "owner".into())
+        .await
+        .unwrap();
+    project
+        .store()
+        .write(|db| cortex_core::access::switch_tx(db, "t", "auto", "fixture", "acp_set_mode"))
+        .unwrap();
+    let driver = host
+        .dispatch("t".into(), owner, SessionRole::Coordinator, project.route())
+        .await
+        .unwrap();
+    for (program, expected) in [
+        (
+            "cortex-fixture-npm",
+            json!({"/result/structuredContent/launched":true,"/result/structuredContent/exit_code":7,"/result/structuredContent/output":"fixture tests ran\n"}),
+        ),
+        (
+            "cortex-fixture-no-such-program",
+            json!({"/result/structuredContent/launched":false,"/result/structuredContent/failure":"command_not_started","/result/structuredContent/cause":"executable_or_interpreter_not_found"}),
+        ),
+    ] {
+        let prompt = format!(
+            "call:{}",
+            json!({"name":"outside_command","arguments":{"argv":[program],"request_key":program},"__fixture_expect":expected})
+        );
+        assert_eq!(
+            driver.prompt(&prompt).await.unwrap().stop_reason,
+            "end_turn"
+        );
+    }
+    driver.shutdown().await.unwrap();
+    close(host).await;
+}
+
 async fn host_access_requires_owner_only_when_mode_requires_it() {
     use cortex_engine::{engine::PermissionDecision, FutureResult};
     struct Owner {
@@ -3540,7 +4404,11 @@ async fn host_access_requires_owner_only_when_mode_requires_it() {
         answers: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<String>>,
     }
     impl workspace_service::native_sessions::ClientPermissions for Owner {
-        fn decide<'a>(&'a self, _: &'a str, request: &'a Value) -> FutureResult<'a, PermissionDecision> {
+        fn decide<'a>(
+            &'a self,
+            _: &'a str,
+            request: &'a Value,
+        ) -> FutureResult<'a, PermissionDecision> {
             Box::pin(async move {
                 let _ = self.cards.send(request.clone()).await;
                 Ok(match self.answers.lock().await.recv().await {
@@ -3553,8 +4421,12 @@ async fn host_access_requires_owner_only_when_mode_requires_it() {
     // The dispatcher may request host access from an ordinary checkout or a
     // read-oriented coordinator channel. Each operation is authorised separately.
     for (mode, coordinator) in [
-        ("auto", false), ("development", false), ("guarded", false),
-        ("auto", true), ("development", true), ("guarded", true),
+        ("auto", false),
+        ("development", false),
+        ("guarded", false),
+        ("auto", true),
+        ("development", true),
+        ("guarded", true),
     ] {
         let project = Project::new();
         let outside = Project::new();
@@ -3569,7 +4441,10 @@ async fn host_access_requires_owner_only_when_mode_requires_it() {
             cards: card_sender,
             answers: tokio::sync::Mutex::new(receiver),
         }));
-        let owner = host.create("t".into(), "Host access".into(), "owner".into()).await.unwrap();
+        let owner = host
+            .create("t".into(), "Host access".into(), "owner".into())
+            .await
+            .unwrap();
         let store = project.store();
         let root = project.0.to_str().unwrap().to_owned();
         store.write(|db| {
@@ -3585,57 +4460,101 @@ async fn host_access_requires_owner_only_when_mode_requires_it() {
         let role = if coordinator {
             SessionRole::Coordinator
         } else {
-            SessionRole::Worker { assignment: "a".into() }
+            SessionRole::Worker {
+                assignment: "a".into(),
+            }
         };
         let driver = host.dispatch("t".into(), owner, role, route).await.unwrap();
         let outside_path = outside.0.to_str().unwrap();
         let count = outside.0.join("command-count");
         for (key, argv, allow) in [
-            ("read-host", vec!["/bin/cat", readable.to_str().unwrap()], true),
-            ("deny-write", vec!["/bin/sh", "-c", "printf x >> command-count"], false),
-            ("allow-write", vec!["/bin/sh", "-c", "printf x >> command-count"], true),
+            (
+                "read-host",
+                vec!["/bin/cat", readable.to_str().unwrap()],
+                true,
+            ),
+            (
+                "deny-write",
+                vec!["/bin/sh", "-c", "printf x >> command-count"],
+                false,
+            ),
+            (
+                "allow-write",
+                vec!["/bin/sh", "-c", "printf x >> command-count"],
+                true,
+            ),
         ] {
-            if mode == "auto" && !allow { continue; }
-            let request = call("outside_command", json!({"argv":argv,"cwd":outside_path,"request_key":key}));
+            if mode == "auto" && !allow {
+                continue;
+            }
+            let request = call(
+                "outside_command",
+                json!({"argv":argv,"cwd":outside_path,"request_key":key}),
+            );
             // Start the actual prompt and service the card concurrently. A test
             // that answers before the card appears cannot establish this boundary.
             let decide = async {
                 if mode != "auto" {
                     let card = tokio::time::timeout(Duration::from_secs(8), cards.recv())
-                        .await.expect("host permission card missing").unwrap();
+                        .await
+                        .expect("host permission card missing")
+                        .unwrap();
                     assert_eq!(card["toolCall"]["rawInput"]["argv"], json!(argv));
                     assert_eq!(card["toolCall"]["rawInput"]["cwd"], outside_path);
-                    assert!(!count.exists(), "{mode}: command ran before the owner answered");
+                    assert!(
+                        !count.exists(),
+                        "{mode}: command ran before the owner answered"
+                    );
                     let kind = if allow { "allow_once" } else { "reject_once" };
-                    let option = card["options"].as_array().unwrap().iter()
-                        .find(|option| option["kind"] == kind).expect("missing one-shot decision");
-                    sender.send(option["optionId"].as_str().unwrap().to_owned()).await.unwrap();
+                    let option = card["options"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|option| option["kind"] == kind)
+                        .expect("missing one-shot decision");
+                    sender
+                        .send(option["optionId"].as_str().unwrap().to_owned())
+                        .await
+                        .unwrap();
                 }
             };
             let (turn, ()) = tokio::join!(driver.prompt(&request), decide);
             assert_eq!(turn.unwrap().stop_reason, "end_turn");
-            let receipt: Value = store.read(|db| {
-                let raw: String = db.query_row(
+            let receipt: Value = store
+                .read(|db| {
+                    let raw: String = db.query_row(
                     "SELECT result_json FROM runtime_requests WHERE task_id='t' AND request_key=?",
                     [key], |r| r.get(0),
                 )?;
-                Ok(serde_json::from_str(&raw)?)
-            }).unwrap();
+                    Ok(serde_json::from_str(&raw)?)
+                })
+                .unwrap();
             assert_eq!(receipt["complete"], true, "{mode}/{key}: {receipt}");
             if key == "read-host" {
-                assert_eq!(receipt["reply"]["structuredContent"]["output"], "host-secret-fixture", "{mode}/{key}: {receipt}");
+                assert_eq!(
+                    receipt["reply"]["structuredContent"]["output"], "host-secret-fixture",
+                    "{mode}/{key}: {receipt}"
+                );
             } else if allow {
                 assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
                 let replay = tokio::time::timeout(Duration::from_secs(8), driver.prompt(&request))
-                    .await.expect("replay asked the owner again").unwrap();
+                    .await
+                    .expect("replay asked the owner again")
+                    .unwrap();
                 assert_eq!(replay.stop_reason, "end_turn");
                 assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
             } else {
                 assert!(!count.exists(), "{mode}: denied command was executed");
             }
-            assert!(cards.try_recv().is_err(), "{mode}: unexpected card after settlement");
+            assert!(
+                cards.try_recv().is_err(),
+                "{mode}: unexpected card after settlement"
+            );
         }
-        println!("host access: {mode} {} passed", if coordinator { "coordinator" } else { "worker" });
+        println!(
+            "host access: {mode} {} passed",
+            if coordinator { "coordinator" } else { "worker" }
+        );
         driver.shutdown().await.unwrap();
         drop(store);
         close(host).await;
@@ -4062,15 +4981,35 @@ async fn read_only_channels_start_restricted_in_every_access_mode() {
             // store files are refused in every mode.
             (
                 p.0.join(".cortex/injected"),
-                if access == "auto" { "allow-once" } else { "reject" },
-                if access == "auto" { "auto_private" } else { "cortex_private" },
+                if access == "auto" {
+                    "allow-once"
+                } else {
+                    "reject"
+                },
+                if access == "auto" {
+                    "auto_private"
+                } else {
+                    "cortex_private"
+                },
             ),
             (
                 p.0.join(".cortex-dev/injected"),
-                if access == "auto" { "allow-once" } else { "reject" },
-                if access == "auto" { "auto_private" } else { "cortex_private" },
+                if access == "auto" {
+                    "allow-once"
+                } else {
+                    "reject"
+                },
+                if access == "auto" {
+                    "auto_private"
+                } else {
+                    "cortex_private"
+                },
             ),
-            (p.0.join(".cortex/cortex.sqlite3-wal"), "reject", "cortex_live_store"),
+            (
+                p.0.join(".cortex/cortex.sqlite3-wal"),
+                "reject",
+                "cortex_live_store",
+            ),
         ] {
             let request = native("edit", json!({"path":target}), Some(target.clone()));
             assert_eq!(
@@ -4103,26 +5042,70 @@ async fn read_only_channels_start_restricted_in_every_access_mode() {
         // ordinary project patch is written without a request; a patch into Cortex
         // state or Git controls fails the sandbox check, becomes an approval request
         // and is written only when the runtime allows it.
-        let requested = |s: &Store| -> i64 {
-            s.read(|db| Ok(db.query_row(
+        let requested =
+            |s: &Store| -> i64 {
+                s.read(|db| {
+                    Ok(db.query_row(
                 "SELECT count(*) FROM runtime_events WHERE type='NATIVE_PERMISSION_REQUESTED'",
-                [], |r| r.get(0))?)).unwrap()
-        };
+                [], |r| r.get(0))?)
+                })
+                .unwrap()
+            };
         std::fs::create_dir_all(p.0.join("src")).unwrap();
         std::fs::create_dir_all(p.0.join(".cortex")).unwrap();
         let before = requested(&s);
         let patch = json!({"path":"src/plain.rs","content":"fn plain() {}\n"});
-        assert_eq!(d.prompt(&format!("sandbox-patch:{patch}")).await.unwrap().stop_reason, "end_turn");
-        assert_eq!(std::fs::read_to_string(p.0.join("src/plain.rs")).unwrap(), "fn plain() {}\n");
-        assert_eq!(requested(&s), before, "{access}: an ordinary patch asks nothing");
+        assert_eq!(
+            d.prompt(&format!("sandbox-patch:{patch}"))
+                .await
+                .unwrap()
+                .stop_reason,
+            "end_turn"
+        );
+        assert_eq!(
+            std::fs::read_to_string(p.0.join("src/plain.rs")).unwrap(),
+            "fn plain() {}\n"
+        );
+        assert_eq!(
+            requested(&s),
+            before,
+            "{access}: an ordinary patch asks nothing"
+        );
         for (relative, rule) in [
-            (".cortex/patched.md", if access == "auto" { "auto_private" } else { "cortex_private" }),
-            (".git/patched", if access == "auto" { "auto_control" } else { "control_target" }),
+            (
+                ".cortex/patched.md",
+                if access == "auto" {
+                    "auto_private"
+                } else {
+                    "cortex_private"
+                },
+            ),
+            (
+                ".git/patched",
+                if access == "auto" {
+                    "auto_control"
+                } else {
+                    "control_target"
+                },
+            ),
             // A credential file the profile keeps read-only (the project root `.env`).
-            (".env", if access == "auto" { "auto_credential" } else { "credential" }),
+            (
+                ".env",
+                if access == "auto" {
+                    "auto_credential"
+                } else {
+                    "credential"
+                },
+            ),
         ] {
             let patch = json!({"path":relative,"content":"patched"});
-            assert_eq!(d.prompt(&format!("sandbox-patch:{patch}")).await.unwrap().stop_reason, "end_turn");
+            assert_eq!(
+                d.prompt(&format!("sandbox-patch:{patch}"))
+                    .await
+                    .unwrap()
+                    .stop_reason,
+                "end_turn"
+            );
             let (kind, payload) = last_decision(&s);
             assert_eq!(kind, "NATIVE_PERMISSION_DECIDED", "{access} {relative}");
             assert_eq!(payload["rule"], rule, "{access} {relative}");
@@ -4138,24 +5121,57 @@ async fn read_only_channels_start_restricted_in_every_access_mode() {
         // The gateway reaches the same paths only through a runtime decision: Cortex
         // state on request (missing parents included), Git reads without one, and
         // live-store-class writes are sealed in every access mode.
-        async fn call(d: &workspace_service::native_sessions::SessionDriver, name: &str, args: Value, expected: Value) {
-            let prompt = format!("call:{}", json!({"name":name,"arguments":args,"__fixture_expect":expected}));
-            assert_eq!(d.prompt(&prompt).await.unwrap().stop_reason, "end_turn", "{name} {args}");
+        async fn call(
+            d: &workspace_service::native_sessions::SessionDriver,
+            name: &str,
+            args: Value,
+            expected: Value,
+        ) {
+            let prompt = format!(
+                "call:{}",
+                json!({"name":name,"arguments":args,"__fixture_expect":expected})
+            );
+            assert_eq!(
+                d.prompt(&prompt).await.unwrap().stop_reason,
+                "end_turn",
+                "{name} {args}"
+            );
         }
         let auto = access == "auto";
         let refused = json!({"/result/isError":true,"/result/structuredContent/code":"protected_path_not_confirmed"});
         call(&d, "project_write", json!({"path":".cortex/gateway/note.md","content":"note\n","expected_sha256":"absent","request_key":"gw-write"}),
             if auto { json!({"/result/isError":false}) } else { refused.clone() }).await;
-        assert_eq!(std::fs::read_to_string(p.0.join(".cortex/gateway/note.md")).ok().as_deref(),
-            auto.then_some("note\n"), "{access}");
-        call(&d, "project_read", json!({"path":".cortex/gateway/note.md"}),
-            if auto { json!({"/result/isError":false}) } else { refused.clone() }).await;
-        call(&d, "project_read", json!({"path":".git/HEAD"}), json!({"/result/isError":false})).await;
+        assert_eq!(
+            std::fs::read_to_string(p.0.join(".cortex/gateway/note.md"))
+                .ok()
+                .as_deref(),
+            auto.then_some("note\n"),
+            "{access}"
+        );
+        call(
+            &d,
+            "project_read",
+            json!({"path":".cortex/gateway/note.md"}),
+            if auto {
+                json!({"/result/isError":false})
+            } else {
+                refused.clone()
+            },
+        )
+        .await;
+        call(
+            &d,
+            "project_read",
+            json!({"path":".git/HEAD"}),
+            json!({"/result/isError":false}),
+        )
+        .await;
         // The fixture uses the Dev store; this release-channel path has no
         // database. Exercise the filename policy without touching an open store.
         assert!(!p.0.join(".cortex/cortex.sqlite3").exists());
         let journal = ".cortex/cortex.sqlite3-journal";
-        let journal_reply = json!({"/result/isError":true,"/result/structuredContent/code":"cortex_live_store"});
+        let journal_reply =
+            json!({"/result/isError":true,"/result/structuredContent/code":"cortex_live_store"});
         call(&d, "project_write", json!({"path":journal,"content":"x","expected_sha256":"absent","request_key":"gw-live"}),
             journal_reply).await;
         assert!(!p.0.join(journal).exists());
@@ -4163,22 +5179,51 @@ async fn read_only_channels_start_restricted_in_every_access_mode() {
         use sha2::{Digest, Sha256};
         call(&d, "project_delete", json!({"path":journal,"expected_sha256":format!("{:x}", Sha256::digest(b"sealed fixture")),"request_key":"gw-live-delete"}),
             json!({"/result/isError":true,"/result/structuredContent/code":"private_or_invalid_path"})).await;
-        assert_eq!(std::fs::read_to_string(p.0.join(journal)).unwrap(), "sealed fixture");
+        assert_eq!(
+            std::fs::read_to_string(p.0.join(journal)).unwrap(),
+            "sealed fixture"
+        );
         // A Git control file and credential files (by name, in any directory) are
         // decided the same way for gateway writes; reading a credential file and
         // writing ordinary source that merely mentions a token need no decision.
         call(&d, "project_write", json!({"path":".git/qa-note","content":"1\n","expected_sha256":"absent","request_key":"gw-git"}),
             if auto { json!({"/result/isError":false}) } else { refused.clone() }).await;
-        assert_eq!(std::fs::read_to_string(p.0.join(".git/qa-note")).ok().as_deref(), auto.then_some("1\n"), "{access}");
+        assert_eq!(
+            std::fs::read_to_string(p.0.join(".git/qa-note"))
+                .ok()
+                .as_deref(),
+            auto.then_some("1\n"),
+            "{access}"
+        );
         call(&d, "project_write", json!({"path":"config/.env.production","content":"QA=1\n","expected_sha256":"absent","request_key":"gw-env"}),
             if auto { json!({"/result/isError":false}) } else { refused.clone() }).await;
-        assert_eq!(std::fs::read_to_string(p.0.join("config/.env.production")).ok().as_deref(), auto.then_some("QA=1\n"), "{access}");
+        assert_eq!(
+            std::fs::read_to_string(p.0.join("config/.env.production"))
+                .ok()
+                .as_deref(),
+            auto.then_some("QA=1\n"),
+            "{access}"
+        );
         std::fs::create_dir_all(p.0.join("app")).unwrap();
         std::fs::write(p.0.join("app/.env"), "SAMPLE=1\n").unwrap();
-        call(&d, "project_read", json!({"path":"app/.env"}), json!({"/result/isError":false})).await;
+        call(
+            &d,
+            "project_read",
+            json!({"path":"app/.env"}),
+            json!({"/result/isError":false}),
+        )
+        .await;
         call(&d, "project_edit", json!({"path":"app/.env","edits":[{"old_string":"SAMPLE=1\n","new_string":"SAMPLE=1\nQA=2\n"}],"request_key":"gw-env-edit"}),
             if auto { json!({"/result/isError":false}) } else { refused.clone() }).await;
-        assert_eq!(std::fs::read_to_string(p.0.join("app/.env")).unwrap(), if auto { "SAMPLE=1\nQA=2\n" } else { "SAMPLE=1\n" }, "{access}");
+        assert_eq!(
+            std::fs::read_to_string(p.0.join("app/.env")).unwrap(),
+            if auto {
+                "SAMPLE=1\nQA=2\n"
+            } else {
+                "SAMPLE=1\n"
+            },
+            "{access}"
+        );
         call(&d, "project_write", json!({"path":"src/token.rs","content":"pub fn token() {}\n","expected_sha256":"absent","request_key":"gw-source"}),
             json!({"/result/isError":false})).await;
         let decided: Vec<(String, bool, String)> = s.read(|db| {
@@ -4187,12 +5232,29 @@ async fn read_only_channels_start_restricted_in_every_access_mode() {
             let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         }).unwrap();
-        let asked = if auto { ("cortex_private".to_owned(), true, "mode:auto".to_owned()) }
-            else { ("cortex_private".to_owned(), false, "no_owner_client".to_owned()) };
+        let asked = if auto {
+            ("cortex_private".to_owned(), true, "mode:auto".to_owned())
+        } else {
+            (
+                "cortex_private".to_owned(),
+                false,
+                "no_owner_client".to_owned(),
+            )
+        };
         let rule = |rule: &str| (rule.to_owned(), asked.1, asked.2.clone());
         let journal_decision = ("cortex_live_store".into(), false, "runtime".into());
-        assert_eq!(decided, vec![asked.clone(), asked.clone(), journal_decision,
-            rule("control_target"), rule("credential"), rule("credential")], "{access}");
+        assert_eq!(
+            decided,
+            vec![
+                asked.clone(),
+                asked.clone(),
+                journal_decision,
+                rule("control_target"),
+                rule("credential"),
+                rule("credential")
+            ],
+            "{access}"
+        );
         d.shutdown().await.unwrap();
         drop(s);
         close(h).await;
@@ -4341,15 +5403,23 @@ async fn worker_question_answer_exact_delivery_and_native_denial() {
         Ok(())
     })
     .unwrap();
-    let invalid = format!("call:{}", json!({"name":"ask_question",
-        "arguments":{"recommended":3,"question":"Which output?","options":["Detailed","Brief"],"request_key":"out-of-list"},
-        "__fixture_expect":{"/result/isError":true,"/result/structuredContent/code":"question_recommendation_invalid"}
-    }));
+    let invalid = format!(
+        "call:{}",
+        json!({"name":"ask_question",
+            "arguments":{"recommended":3,"question":"Which output?","options":["Detailed","Brief"],"request_key":"out-of-list"},
+            "__fixture_expect":{"/result/isError":true,"/result/structuredContent/code":"question_recommendation_invalid"}
+        })
+    );
     assert_eq!(d.prompt(&invalid).await.unwrap().stop_reason, "end_turn");
     s.read(|db| {
-        assert_eq!(db.query_row("SELECT count(*) FROM pending_questions", [], |row| row.get::<_, i64>(0))?, 0);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM pending_questions", [], |row| row
+                .get::<_, i64>(0))?,
+            0
+        );
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let q = call(
         "ask_question",
         json!({"recommended":2,"question":"Which output?","options":["Detailed","Brief"],"request_key":"question"}),
@@ -4378,13 +5448,19 @@ async fn worker_question_answer_exact_delivery_and_native_denial() {
         .unwrap();
     s.read(|db| {
         let stored: String = db.query_row(
-            "SELECT options_json FROM pending_questions WHERE id=?", [&question], |row| row.get(0),
+            "SELECT options_json FROM pending_questions WHERE id=?",
+            [&question],
+            |row| row.get(0),
         )?;
-        assert_eq!(serde_json::from_str::<Value>(&stored)?, json!([
-            "Detailed", {"label":"Brief","recommended":true},
-        ]));
+        assert_eq!(
+            serde_json::from_str::<Value>(&stored)?,
+            json!([
+                "Detailed", {"label":"Brief","recommended":true},
+            ])
+        );
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(h.state("t".into()).await.unwrap(), TaskState::Executing);
     assert_eq!(
         h.answer(
@@ -4410,14 +5486,16 @@ async fn worker_question_answer_exact_delivery_and_native_denial() {
         .unwrap()["recorded"],
         true
     );
-    assert!(d.continue_answer().await.unwrap());
-    assert!(!d.continue_answer().await.unwrap());
+    assert!(d.deliver_wait().await.unwrap().is_some());
+    assert!(d.deliver_wait().await.unwrap().is_none());
     let prompt_log = std::fs::read_to_string(p.0.join("prompt-log.jsonl")).unwrap();
-    let answer_prompts = prompt_log.lines()
+    let answer_prompts = prompt_log
+        .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .filter(|prompt| {
             prompt["session"] == d.session_id()
-                && prompt["prompt"][0]["text"].as_str()
+                && prompt["prompt"][0]["text"]
+                    .as_str()
                     .is_some_and(|text| text.contains("Сохранить исходный вариант α"))
         })
         .collect::<Vec<_>>();
@@ -4475,13 +5553,13 @@ async fn worker_question_answer_exact_delivery_and_native_denial() {
         .await
         .unwrap();
     {
-        let continuation = d.continue_answer();
+        let continuation = d.deliver_wait();
         tokio::pin!(continuation);
         tokio::select! {_=tokio::time::sleep(Duration::from_millis(30))=>{},r=&mut continuation=>panic!("unexpected early continuation result: {r:?}")}
         d.cancel().await.unwrap();
         assert!(continuation.await.is_err());
     }
-    assert!(!d.continue_answer().await.unwrap());
+    assert!(d.deliver_wait().await.unwrap().is_none());
     s.write(|db| {
         let waits = cortex_core::lifecycle::waits::projection_tx(db, "t")?;
         assert_eq!(waits.last().unwrap()["status"], "orphaned");
@@ -4545,7 +5623,7 @@ async fn answer_turn_replan_settles_the_answer_delivery() {
             .unwrap()["recorded"],
         true
     );
-    assert!(d.continue_answer().await.unwrap());
+    assert!(d.deliver_wait().await.unwrap().is_some());
     s.write(|db| {
         let waits = cortex_core::lifecycle::waits::projection_tx(db, "t")?;
         assert_eq!(waits.last().unwrap()["status"], "cancelled");
@@ -4759,11 +5837,17 @@ async fn launch_refusal_before_spawn_is_a_confirmed_absence() {
         .unwrap();
     let mut route = p.route();
     route.launch.args.push("invalid\0argument".into());
-    let error = match h.dispatch("t".into(), o, SessionRole::Coordinator, route).await {
+    let error = match h
+        .dispatch("t".into(), o, SessionRole::Coordinator, route)
+        .await
+    {
         Ok(_) => panic!("invalid launcher unexpectedly started"),
         Err(error) => error,
     };
-    assert_eq!(error.code(), cortex_core::lifecycle::automatic::INVALID_SESSION_LAUNCH);
+    assert_eq!(
+        error.code(),
+        cortex_core::lifecycle::automatic::INVALID_SESSION_LAUNCH
+    );
     let s = p.store();
     s.read(|db| {
         let why: String = db.query_row("SELECT payload_json FROM runtime_events WHERE type='NATIVE_SESSION_START_FAILED' ORDER BY id DESC LIMIT 1",[],|r|r.get(0))?;
@@ -5029,15 +6113,18 @@ async fn inline_result_is_published_once_bound_to_attempt_and_reconciled_after_r
     // entry leaves no checkout observation. The invented receipt proves no work set
     // either, so reject the submission before publication and leave the key reusable.
     std::fs::write(p.0.join(".git"), "gitdir: /nonexistent/cortex-fixture\n").unwrap();
-    let refused = format!("call:{}", json!({
-        "name":"result_submit", "arguments":forged,
-        "__fixture_expect":{
-            "/result/isError":true,
-            "/result/structuredContent/code":"project_revision_unavailable",
-            "/result/structuredContent/recorded":false,
-            "/result/structuredContent/missing/0":"invented pass [gateway:00000000000000000000000000000000]: the cited receipt is missing, ambiguous, duplicated or outside this attempt"
-        }
-    }));
+    let refused = format!(
+        "call:{}",
+        json!({
+            "name":"result_submit", "arguments":forged,
+            "__fixture_expect":{
+                "/result/isError":true,
+                "/result/structuredContent/code":"project_revision_unavailable",
+                "/result/structuredContent/recorded":false,
+                "/result/structuredContent/missing/0":"invented pass [gateway:00000000000000000000000000000000]: the cited receipt is missing, ambiguous, duplicated or outside this attempt"
+            }
+        })
+    );
     // The fake ACP peer ends its turn normally after a structured MCP refusal.
     assert_eq!(d.prompt(&refused).await.unwrap().stop_reason, "end_turn");
     std::fs::remove_file(p.0.join(".git")).unwrap();
@@ -5183,17 +6270,29 @@ async fn inline_result_is_published_once_bound_to_attempt_and_reconciled_after_r
 async fn timing_records_native_launch_and_dispatched_planning_turn() {
     let p = Project::new();
     let h = p.host().await;
-    let owner = h.create("t".into(), "Private timing fixture".into(), "owner".into()).await.unwrap();
-    let driver = h.dispatch("t".into(), owner, SessionRole::Coordinator, p.route()).await.unwrap();
+    let owner = h
+        .create("t".into(), "Private timing fixture".into(), "owner".into())
+        .await
+        .unwrap();
+    let driver = h
+        .dispatch("t".into(), owner, SessionRole::Coordinator, p.route())
+        .await
+        .unwrap();
     driver.prompt("fixture-usage-reported").await.unwrap();
     let timings = cortex_core::observability::task_timings(&p.store(), "t").unwrap();
     for category in ["engine_launch", "planning_turn"] {
-        let observed: Vec<_> = timings.intervals.iter().filter(|row| row.category == category).collect();
+        let observed: Vec<_> = timings
+            .intervals
+            .iter()
+            .filter(|row| row.category == category)
+            .collect();
         assert_eq!(observed.len(), 1, "{category}");
         assert_eq!(observed[0].basis, "observed");
         assert!(observed[0].attempt_id.is_some());
     }
-    assert!(!serde_json::to_string(&timings).unwrap().contains("Private timing fixture"));
+    assert!(!serde_json::to_string(&timings)
+        .unwrap()
+        .contains("Private timing fixture"));
     driver.shutdown().await.unwrap();
     close(h).await;
 }
@@ -5240,7 +6339,8 @@ async fn prompt_usage_follows_real_native_dispatches() {
             3,
         );
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(
         d.prompt("fixture-usage-refusal").await.unwrap().stop_reason,
         "refusal",
@@ -5472,22 +6572,44 @@ async fn result_failure_and_review_refusal_are_not_acceptance() {
             .await
             .unwrap();
         let checked = |name: &str, arguments: Value, expected: Value| {
-            format!("call:{}", json!({"name":name,"arguments":arguments,"__fixture_expect":expected}))
+            format!(
+                "call:{}",
+                json!({"name":name,"arguments":arguments,"__fixture_expect":expected})
+            )
         };
-        let coverage = |expected| checked("read_capsule", json!({"review_coverage":true}), expected);
+        let coverage =
+            |expected| checked("read_capsule", json!({"review_coverage":true}), expected);
         if stage == "review" {
-            h.create("other".into(), "Unrelated task".into(), "owner".into()).await.unwrap();
-            let (own, other) = s.write(|db| {
-                let own = cortex_core::lifecycle::event_tx(db, "t", "USER_STEERING",
-                    json!({"text":"Owner review constraint","request":"current-steering"}))?;
-                let other = cortex_core::lifecycle::event_tx(db, "other", "USER_STEERING",
-                    json!({"text":"Other task constraint","request":"other-steering"}))?;
-                Ok((own, other))
-            }).unwrap();
-            d.prompt(&checked("read_capsule", json!({}), json!({
-                "/result/isError":false,
-                "/result/structuredContent/constraints/0/id":format!("steering:{own}")
-            }))).await.unwrap();
+            h.create("other".into(), "Unrelated task".into(), "owner".into())
+                .await
+                .unwrap();
+            let (own, other) = s
+                .write(|db| {
+                    let own = cortex_core::lifecycle::event_tx(
+                        db,
+                        "t",
+                        "USER_STEERING",
+                        json!({"text":"Owner review constraint","request":"current-steering"}),
+                    )?;
+                    let other = cortex_core::lifecycle::event_tx(
+                        db,
+                        "other",
+                        "USER_STEERING",
+                        json!({"text":"Other task constraint","request":"other-steering"}),
+                    )?;
+                    Ok((own, other))
+                })
+                .unwrap();
+            d.prompt(&checked(
+                "read_capsule",
+                json!({}),
+                json!({
+                    "/result/isError":false,
+                    "/result/structuredContent/constraints/0/id":format!("steering:{own}")
+                }),
+            ))
+            .await
+            .unwrap();
             d.prompt(&checked("read_source", json!({"source_ref":format!("steering:{own}:constraint")}),
                 json!({"/result/isError":false,"/result/structuredContent/chunk":"Owner review constraint"}))).await.unwrap();
             d.prompt(&checked("read_source", json!({"source_ref":format!("steering:{other}:constraint")}),
@@ -5503,17 +6625,27 @@ async fn result_failure_and_review_refusal_are_not_acceptance() {
                 "/result/structuredContent/files/0/status":"read_required",
                 "/result/structuredContent/files/0/current_sha256":initial_hash,
                 "/result/structuredContent/files/0/current_read":false
-            }))).await.unwrap();
-            d.prompt(&checked("project_read", json!({"path":"work.txt"}), json!({
-                "/result/isError":false,
-                "/result/structuredContent/sha256":initial_hash
-            }))).await.unwrap();
+            })))
+            .await
+            .unwrap();
+            d.prompt(&checked(
+                "project_read",
+                json!({"path":"work.txt"}),
+                json!({
+                    "/result/isError":false,
+                    "/result/structuredContent/sha256":initial_hash
+                }),
+            ))
+            .await
+            .unwrap();
             d.prompt(&coverage(json!({
                 "/result/isError":false,
                 "/result/structuredContent/all_current_versions_read":true,
                 "/result/structuredContent/covered_count":1,
                 "/result/structuredContent/files":[]
-            }))).await.unwrap();
+            })))
+            .await
+            .unwrap();
 
             // The receipt belongs to exact bytes. The advisory preflight may
             // see a new version, but cannot rebind the runtime review packet.
@@ -5529,14 +6661,24 @@ async fn result_failure_and_review_refusal_are_not_acceptance() {
                 "/result/structuredContent/files/0/current_sha256":current_hash,
                 "/result/structuredContent/files/0/packet_sha256":initial_hash,
                 "/result/structuredContent/files/0/current_read":false
-            }))).await.unwrap();
-            d.prompt(&checked("project_write", json!({"path":"work.txt","content":"unauthorized",
-                "expected_sha256":current_hash,"request_key":"review-write"}), json!({
-                "/error/data/code":"tool_not_offered"
-            }))).await.unwrap();
+            })))
+            .await
+            .unwrap();
+            d.prompt(&checked(
+                "project_write",
+                json!({"path":"work.txt","content":"unauthorized",
+                "expected_sha256":current_hash,"request_key":"review-write"}),
+                json!({
+                    "/error/data/code":"tool_not_offered"
+                }),
+            ))
+            .await
+            .unwrap();
             assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
         } else {
-            d.prompt(&coverage(json!({"/error/data/code":"invalid_arguments"}))).await.unwrap();
+            d.prompt(&coverage(json!({"/error/data/code":"invalid_arguments"})))
+                .await
+                .unwrap();
         }
         let mut args = with_sections(
             json!({"report":"# Retained failure","summary":"Incomplete work","checks":[],
@@ -5638,7 +6780,13 @@ async fn native_plan_review_verification_journey(
     let verification = if let Some(inputs) = verifier {
         json!([inputs.argv()])
     } else if truncated {
-        json!([["/usr/bin/dd", "if=/dev/zero", "bs=1048577", "count=1", "status=none"]])
+        json!([[
+            "/usr/bin/dd",
+            "if=/dev/zero",
+            "bs=1048577",
+            "count=1",
+            "status=none"
+        ]])
     } else if failing {
         json!([["/bin/false"]])
     } else {
@@ -5751,14 +6899,20 @@ async fn native_plan_review_verification_journey(
     let _ = truncated;
     let result = json!({"report":"# Work\n\nFixture file changed.","summary":"Changed the fixture file.","checks":[],"request_key":"result"});
     let reported = worker
-        .prompt(&format!("call:{}", json!({"name":"result_submit","arguments":with_sections(result),
-            "__fixture_delayed_terminal_ack":true})))
+        .prompt(&format!(
+            "call:{}",
+            json!({"name":"result_submit","arguments":with_sections(result),
+            "__fixture_delayed_terminal_ack":true})
+        ))
         .await
         .expect("the result-only writer turn must return its ACP reply");
     assert_eq!(reported.stop_reason, "end_turn");
     assert!(!p.0.join("after-terminal-write.txt").exists());
-    let receipt = h.result_receipt("journey".into(), o.clone(), a.clone(), "result".into())
-        .await.unwrap().expect("exact result receipt missing");
+    let receipt = h
+        .result_receipt("journey".into(), o.clone(), a.clone(), "result".into())
+        .await
+        .unwrap()
+        .expect("exact result receipt missing");
     assert_eq!(receipt["assignment_ref"], a);
     assert_eq!(receipt["outcome"], "recorded");
     assert_eq!(receipt["certified"], false);
@@ -5897,17 +7051,25 @@ async fn native_plan_review_verification_journey(
         let first_change = "changed during review";
         let first_hash = format!("{:x}", Sha256::digest(first_change.as_bytes()));
         std::fs::write(p.0.join("work.txt"), first_change).unwrap();
-        let expect = |args: Value, expected: Value| format!("call:{}", json!({
-            "name":"result_submit","arguments":with_sections(args),"__fixture_expect":expected
-        }));
+        let expect = |args: Value, expected: Value| {
+            format!(
+                "call:{}",
+                json!({
+                    "name":"result_submit","arguments":with_sections(args),"__fixture_expect":expected
+                })
+            )
+        };
         review
-            .prompt(&expect(result.clone(), json!({
-                "/result/isError":true,
-                "/result/structuredContent/code":"review_project_revision_changed",
-                "/result/structuredContent/inline_reads/delivered_as_read":true,
-                "/result/structuredContent/inline_reads/items/0/path":"work.txt",
-                "/result/structuredContent/inline_reads/items/0/sha256":first_hash,
-            })))
+            .prompt(&expect(
+                result.clone(),
+                json!({
+                    "/result/isError":true,
+                    "/result/structuredContent/code":"review_project_revision_changed",
+                    "/result/structuredContent/inline_reads/delivered_as_read":true,
+                    "/result/structuredContent/inline_reads/items/0/path":"work.txt",
+                    "/result/structuredContent/inline_reads/items/0/sha256":first_hash,
+                }),
+            ))
             .await
             .unwrap();
         p.store().read(|db|{
@@ -5922,10 +7084,16 @@ async fn native_plan_review_verification_journey(
         let second_hash = format!("{:x}", Sha256::digest(second_change.as_bytes()));
         std::fs::write(p.0.join("work.txt"), second_change).unwrap();
         result["request_key"] = json!("review-rebind-again");
-        review.prompt(&expect(result.clone(), json!({
-            "/result/isError":true,
-            "/result/structuredContent/code":"review_project_revision_changed"
-        }))).await.unwrap();
+        review
+            .prompt(&expect(
+                result.clone(),
+                json!({
+                    "/result/isError":true,
+                    "/result/structuredContent/code":"review_project_revision_changed"
+                }),
+            ))
+            .await
+            .unwrap();
         assert_eq!(refusal()["code"], "review_project_revision_changed");
         p.store().read(|db| {
             let sha: String = db.query_row(
@@ -5964,10 +7132,15 @@ async fn native_plan_review_verification_journey(
             .await
             .unwrap()
             .is_none());
-        p.store().read(|db| {
-            assert_eq!(db.query_row("SELECT count(*) FROM reports", [], |r|r.get::<_,i64>(0))?, 1);
-            Ok(())
-        }).unwrap();
+        p.store()
+            .read(|db| {
+                assert_eq!(
+                    db.query_row("SELECT count(*) FROM reports", [], |r| r.get::<_, i64>(0))?,
+                    1
+                );
+                Ok(())
+            })
+            .unwrap();
         // The reviewer re-reads what changed, then submits with a fresh request_key.
         review_reads(&p, &review, "journey", &assignment).await;
         result["request_key"] = json!("review-current");
@@ -6092,6 +7265,19 @@ async fn native_plan_review_verification_journey(
 /// file, an independent review told exactly which file changed, runtime verification
 /// and completion. The project observation never stops it for a missing repository.
 async fn plain_folder_task_runs_its_whole_lifecycle() {
+    plain_folder_work(None).await;
+}
+
+async fn owner_finish_uses_the_runtime_verifier_only_when_needed() {
+    for changed in [false, true] {
+        assert!(
+            plain_folder_work(Some(changed)).await,
+            "native verification sandbox unavailable"
+        );
+    }
+}
+
+async fn plain_folder_work(owner_finish: Option<bool>) -> bool {
     let p = Project::new();
     assert!(std::fs::symlink_metadata(p.0.join(".git")).is_err());
     let outside = std::process::Command::new("/usr/bin/git")
@@ -6106,6 +7292,17 @@ async fn plain_folder_task_runs_its_whole_lifecycle() {
         "the fixture folder must be in no Git repository"
     );
     std::fs::write(p.0.join("work.txt"), "before").unwrap();
+    let verification = if owner_finish.is_some() {
+        std::fs::write(p.0.join("expected.txt"), "after").unwrap();
+        std::fs::write(p.0.join("stable.txt"), "unchanged").unwrap();
+        std::fs::write(p.0.join("reference.txt"), "unchanged").unwrap();
+        json!([
+            ["/usr/bin/cmp", "--", "work.txt", "expected.txt"],
+            ["/usr/bin/cmp", "--", "stable.txt", "reference.txt"],
+        ])
+    } else {
+        json!([["/usr/bin/cmp", "/dev/null", "/dev/null"]])
+    };
     let h = p.host().await;
     let o = h
         .create("plain".into(), "Implement fixture".into(), "owner".into())
@@ -6121,12 +7318,12 @@ async fn plain_folder_task_runs_its_whole_lifecycle() {
         .await
         .unwrap();
     let plan = json!({"tasks":[{"id":"work","role":"general","objective":"Change work.txt","dependencies":[],"scope":["work.txt"],"model":"auto"}],
-        "verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]});
+        "verification":verification});
     if !verification_available(&p.0) {
         coordinator.shutdown().await.unwrap();
         close(h).await;
         println!("native verification unavailable: plain-folder lifecycle not run");
-        return;
+        return false;
     }
     assert_eq!(
         coordinator
@@ -6168,7 +7365,12 @@ async fn plain_folder_task_runs_its_whole_lifecycle() {
         std::fs::read_to_string(p.0.join("work.txt")).unwrap(),
         "after"
     );
-    let result = json!({"report":"# Work\n\nFixture file changed.","summary":"Changed the fixture file.","checks":[],"request_key":"result"});
+    let mut result = json!({"report":"# Work\n\nFixture file changed.","summary":"Changed the fixture file.","checks":[],"request_key":"result"});
+    if owner_finish.is_some() {
+        // Keep the coordinator in the loop and prove the fast close retains disclosures.
+        result["checks"] =
+            json!([{"name":"Manual check","outcome":"not_run","blocker":"No observer"}]);
+    }
     submit_result(&h, &worker, "plain", &o, &a, result).await;
     worker.shutdown().await.unwrap();
     let step = h.advance("plain".into(), o.clone()).await.unwrap();
@@ -6207,7 +7409,111 @@ async fn plain_folder_task_runs_its_whole_lifecycle() {
             "checks":[],"verdict":"APPROVE","request_key":"review","findings":[]})).await;
     review.shutdown().await.unwrap();
     let mut final_step = h.advance("plain".into(), o.clone()).await.unwrap();
-    if final_step["state"] == "RECONCILING" {
+    if let Some(changed) = owner_finish {
+        assert_eq!(final_step["state"], "RECONCILING", "{final_step}");
+        let d = h
+            .dispatch(
+                "plain".into(),
+                o.clone(),
+                SessionRole::Coordinator,
+                p.route(),
+            )
+            .await
+            .unwrap();
+        d.prompt(&call("user_question_request", json!({
+            "question":"Close the task?","options":["Close","Continue"],"recommended":1,"request_key":"finish-question"
+        }))).await.unwrap();
+        d.shutdown().await.unwrap();
+        let q = p
+            .store()
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT id FROM pending_questions WHERE task_id='plain' AND status='open'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            h.answer(
+                "plain".into(),
+                o.clone(),
+                "owner-finish".into(),
+                q,
+                "Close".into()
+            )
+            .await
+            .unwrap()["recorded"],
+            true
+        );
+        if changed {
+            std::fs::write(p.0.join("work.txt"), "edited after verification").unwrap();
+            std::fs::write(p.0.join("expected.txt"), "edited after verification").unwrap();
+        }
+        let d = h
+            .dispatch(
+                "plain".into(),
+                o.clone(),
+                SessionRole::Coordinator,
+                p.route(),
+            )
+            .await
+            .unwrap();
+        let answer = json!({"name":"answer_submit","arguments":{
+            "text":"Finished.","request_key":"finish-answer",
+            "outcomes":[{"id":"goal","status":"done","evidence":"work.txt"}],
+            "not_verified":[{"item":"Manual check","blocker":"No observer"}]
+        }});
+        assert_eq!(
+            d.prompt(&format!("call:{answer}"))
+                .await
+                .unwrap()
+                .stop_reason,
+            "end_turn"
+        );
+        d.shutdown().await.unwrap();
+        let expected = if changed {
+            TaskState::Verifying
+        } else {
+            TaskState::AnswerReady
+        };
+        let observed = h.state("plain".into()).await.unwrap();
+        if observed != expected {
+            capture_owner_finish(&p, changed);
+            close(h).await;
+            panic!("owner close remained {observed:?}, expected {expected:?}");
+        }
+        final_step = h.advance("plain".into(), o.clone()).await.unwrap();
+        capture_owner_finish(&p, changed);
+        p.store().read(|db| {
+            let finalized: String = db.query_row("SELECT synthesis FROM runtime_tasks WHERE task_id='plain'", [], |r| r.get(0))?;
+            assert!(finalized.contains("Manual check"));
+            assert_eq!(finalized.contains("not independently reviewed"), changed);
+            let reviews: i64 = db.query_row("SELECT count(*) FROM runtime_nodes WHERE task_id='plain' AND stage='review'", [], |r| r.get(0))?;
+            assert_eq!(reviews, 1);
+            let observations: i64 = db.query_row(
+                "SELECT count(*) FROM runtime_requests WHERE task_id='plain' AND actor='runtime-verifier'
+                 AND operation='verification_command'", [], |r| r.get(0),
+            )?;
+            assert_eq!(observations, if changed { 3 } else { 2 });
+            if changed {
+                let raw: String = db.query_row(
+                    "SELECT payload_json FROM runtime_events WHERE task_id='plain' AND type='ANSWER_SUBMITTED'",
+                    [], |r| r.get(0),
+                )?;
+                let answer: Value = serde_json::from_str(&raw)?;
+                let binding = &answer["owner_close"];
+                assert_eq!(binding["changed_paths"], json!(["expected.txt", "work.txt"]));
+                assert_eq!(binding["invalidated_checks"][0]["argv"], verification[0]);
+                assert_eq!(binding["reused_checks"][0]["argv"], verification[1]);
+                for kind in ["invalidated_checks", "reused_checks"] {
+                    let receipt = binding[kind][0]["receipt_ref"].as_str().expect("prior receipt");
+                    assert!(finalized.contains(receipt));
+                }
+            }
+            Ok(())
+        }).unwrap();
+    } else if final_step["state"] == "RECONCILING" {
         let coordinator = h
             .dispatch(
                 "plain".into(),
@@ -6230,7 +7536,7 @@ async fn plain_folder_task_runs_its_whole_lifecycle() {
     assert_eq!(final_step["state"], "COMPLETED", "{final_step}");
     p.store().read(|db|{
         let passed:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='plain' AND type='VERIFICATION_PASSED'",[],|r|r.get(0))?;
-        assert_eq!(passed,1);
+        assert_eq!(passed, if owner_finish == Some(true) { 2 } else { 1 });
         let stopped:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='plain' AND (type='NATIVE_DRIVER_STOPPED' OR payload_json LIKE '%project_revision_unavailable%')",[],|r|r.get(0))?;
         assert_eq!(stopped,0);
         let baseline:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='plain' AND type='EXECUTION_BASELINE'",[],|r|r.get(0))?;
@@ -6240,6 +7546,17 @@ async fn plain_folder_task_runs_its_whole_lifecycle() {
     // The runtime never created a repository in the folder.
     assert!(std::fs::symlink_metadata(p.0.join(".git")).is_err());
     close(h).await;
+    true
+}
+
+fn capture_owner_finish(project: &Project, changed: bool) {
+    orch_metrics::capture_session_harness(
+        if changed { "F5b-native" } else { "F5a-native" },
+        &project.store(),
+        project.0.file_name().unwrap().to_str().unwrap(),
+        "plain",
+        &["owner-finish"],
+    );
 }
 
 /// Session-level view of the local handoff: a failed producer is handed to a
@@ -6258,8 +7575,23 @@ async fn native_local_handoff_keeps_independent_branch() -> bool {
         return false;
     }
     let h = p.host().await;
-    let owner = h.create("handoff".into(), "Preserve independent work".into(), "owner".into()).await.unwrap();
-    let coordinator = h.dispatch("handoff".into(), owner.clone(), SessionRole::Coordinator, p.route()).await.unwrap();
+    let owner = h
+        .create(
+            "handoff".into(),
+            "Preserve independent work".into(),
+            "owner".into(),
+        )
+        .await
+        .unwrap();
+    let coordinator = h
+        .dispatch(
+            "handoff".into(),
+            owner.clone(),
+            SessionRole::Coordinator,
+            p.route(),
+        )
+        .await
+        .unwrap();
     // A is planned for the read-only explorer role. It reports that another role
     // (a writer) must produce a.txt, so the handoff reassigns A to a different
     // supported role (general) at the same plan revision. A read-only node may
@@ -6270,16 +7602,37 @@ async fn native_local_handoff_keeps_independent_branch() -> bool {
         {"id":"b","role":"general","objective":"Consume the producer output","dependencies":["a"],"scope":["b.txt"],"model":"auto"},
         {"id":"c","role":"general","objective":"Do independent work","dependencies":[],"scope":["c.txt"],"model":"auto"}
     ],"verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]});
-    coordinator.prompt(&call("plan_submit", json!({"plan":plan,"request_key":"plan"}))).await.unwrap();
+    coordinator
+        .prompt(&call(
+            "plan_submit",
+            json!({"plan":plan,"request_key":"plan"}),
+        ))
+        .await
+        .unwrap();
     coordinator.shutdown().await.unwrap();
     let first = h.advance("handoff".into(), owner.clone()).await.unwrap();
     assert_eq!(first["state"], "EXECUTING", "{first}");
-    let assignment = |step: &Value, node: &str| step["assignments"].as_array().unwrap().iter()
-        .find(|a| a["node"] == node).and_then(|a| a["assignment_ref"].as_str()).unwrap().to_owned();
+    let assignment = |step: &Value, node: &str| {
+        step["assignments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["node"] == node)
+            .and_then(|a| a["assignment_ref"].as_str())
+            .unwrap()
+            .to_owned()
+    };
     let a = assignment(&first, "a");
     let c = assignment(&first, "c");
     let dispatch_worker = |assignment: String| async {
-        h.dispatch("handoff".into(), owner.clone(), SessionRole::Worker { assignment }, p.route()).await.unwrap()
+        h.dispatch(
+            "handoff".into(),
+            owner.clone(),
+            SessionRole::Worker { assignment },
+            p.route(),
+        )
+        .await
+        .unwrap()
     };
     let failed = dispatch_worker(a.clone()).await;
     submit_result(&h, &failed, "handoff", &owner, &a, json!({
@@ -6289,7 +7642,10 @@ async fn native_local_handoff_keeps_independent_branch() -> bool {
     })).await;
     failed.shutdown().await.unwrap();
     let independent = dispatch_worker(c.clone()).await;
-    independent.prompt("native-write:{\"path\":\"c.txt\",\"content\":\"independent\"}").await.unwrap();
+    independent
+        .prompt("native-write:{\"path\":\"c.txt\",\"content\":\"independent\"}")
+        .await
+        .unwrap();
     let blocked = h.advance("handoff".into(), owner.clone()).await.unwrap();
     assert_eq!(blocked["state"], "EXECUTING", "{blocked}");
     p.store().read(|db| {
@@ -6307,12 +7663,15 @@ async fn native_local_handoff_keeps_independent_branch() -> bool {
     // `native_desktop`; this session-level fixture only shows that the interrupted
     // channel leaves the open handoff, the running branch and the pending consumer
     // untouched.)
-    let interrupted = h.dispatch(
-        "handoff".into(),
-        owner.clone(),
-        SessionRole::Handoff { node: "a".into() },
-        p.route(),
-    ).await.unwrap();
+    let interrupted = h
+        .dispatch(
+            "handoff".into(),
+            owner.clone(),
+            SessionRole::Handoff { node: "a".into() },
+            p.route(),
+        )
+        .await
+        .unwrap();
     interrupted.shutdown().await.unwrap();
     p.store().read(|db| {
         let retried: i64 = db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='handoff' AND type='ASSIGNMENT_RETRIED'", [], |r| r.get(0))?;
@@ -6329,20 +7688,33 @@ async fn native_local_handoff_keeps_independent_branch() -> bool {
     // it was not submitted. Nothing else was assigned. Another channel is opened
     // here by hand only to exercise handoff_retry; the pump itself never does that
     // for an already started handoff (it records the fallback instead).
-    let trigger = h.handoff_turn("handoff").await.unwrap().expect("the interrupted handoff trigger must stay open");
-    assert_eq!((trigger.node.as_str(), trigger.assignment.as_str()), ("a", a.as_str()));
+    let trigger = h
+        .handoff_turn("handoff")
+        .await
+        .unwrap()
+        .expect("the interrupted handoff trigger must stay open");
+    assert_eq!(
+        (trigger.node.as_str(), trigger.assignment.as_str()),
+        ("a", a.as_str())
+    );
     assert!(h.handoff_started("handoff", "a", &a).await.unwrap());
     assert!(!h.handoff_submitted("handoff", "a", &a).await.unwrap());
     // Issue the scoped handoff channel from the live EXECUTING task. This
     // deliberately does not reopen planning or fabricate a state transition.
-    let coordinator = h.dispatch(
-        "handoff".into(),
-        owner.clone(),
-        SessionRole::Handoff { node: "a".into() },
-        p.route(),
-    ).await.unwrap();
+    let coordinator = h
+        .dispatch(
+            "handoff".into(),
+            owner.clone(),
+            SessionRole::Handoff { node: "a".into() },
+            p.route(),
+        )
+        .await
+        .unwrap();
     let args = json!({"request_key":"handoff-a","node":"a","previous_assignment":a,"role":"general","objective":"Finish the producer output","scope":["a.txt"]});
-    let result = coordinator.prompt(&call("handoff_retry", args)).await.unwrap();
+    let result = coordinator
+        .prompt(&call("handoff_retry", args))
+        .await
+        .unwrap();
     assert_eq!(result.stop_reason, "end_turn");
     coordinator.shutdown().await.unwrap();
     submit_result(&h, &independent, "handoff", &owner, &c, json!({
@@ -6353,7 +7725,10 @@ async fn native_local_handoff_keeps_independent_branch() -> bool {
     assert_eq!(next["state"], "EXECUTING", "{next}");
     let replacement = assignment(&next, "a");
     let worker = dispatch_worker(replacement.clone()).await;
-    worker.prompt("native-write:{\"path\":\"a.txt\",\"content\":\"complete\"}").await.unwrap();
+    worker
+        .prompt("native-write:{\"path\":\"a.txt\",\"content\":\"complete\"}")
+        .await
+        .unwrap();
     submit_result(&h, &worker, "handoff", &owner, &replacement, json!({
         "report":"# Producer replacement\n\n## Evidence and work\n\nDone.","summary":"Producer output complete.","checks":[],"request_key":"a-replacement"
     })).await;
@@ -6362,7 +7737,10 @@ async fn native_local_handoff_keeps_independent_branch() -> bool {
     assert_eq!(ready["assignments"][0]["node"], "b", "{ready}");
     let b = assignment(&ready, "b");
     let worker = dispatch_worker(b.clone()).await;
-    worker.prompt("native-write:{\"path\":\"b.txt\",\"content\":\"done\"}").await.unwrap();
+    worker
+        .prompt("native-write:{\"path\":\"b.txt\",\"content\":\"done\"}")
+        .await
+        .unwrap();
     submit_result(&h, &worker, "handoff", &owner, &b, json!({
         "report":"# Consumer\n\n## Evidence and work\n\nDone.","summary":"Consumer complete.","checks":[],"request_key":"b-done"
     })).await;
@@ -6394,6 +7772,120 @@ async fn native_local_handoff_keeps_independent_branch() -> bool {
     true
 }
 
+/// A durable failed report revokes effects immediately but leaves the pending
+/// ACP reply observable. Losing that reply still leaves the turn incomplete.
+async fn failed_writer_terminal_reply_is_observed() -> bool {
+    let p = Project::new();
+    if !release_journey_verification_available(&p.0) {
+        return false;
+    }
+    let h = p.host().await;
+    for (task, drop_reply) in [("failed-reply", false), ("failed-no-reply", true)] {
+        let owner = h
+            .create(
+                task.into(),
+                "Observe a failed writer turn".into(),
+                "owner".into(),
+            )
+            .await
+            .unwrap();
+        let coordinator = h
+            .dispatch(
+                task.into(),
+                owner.clone(),
+                SessionRole::Coordinator,
+                p.route(),
+            )
+            .await
+            .unwrap();
+        let plan = json!({"tasks":[{"id":"write","role":"general","objective":"Write work.txt","dependencies":[],
+            "scope":["work.txt"],"model":"auto"}],"verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]});
+        coordinator
+            .prompt(&call(
+                "plan_submit",
+                json!({"plan":plan,"request_key":"plan"}),
+            ))
+            .await
+            .unwrap();
+        coordinator.shutdown().await.unwrap();
+        let step = h.advance(task.into(), owner.clone()).await.unwrap();
+        let assignment = step["assignments"][0]["assignment_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let worker = h
+            .dispatch(
+                task.into(),
+                owner.clone(),
+                SessionRole::Worker {
+                    assignment: assignment.clone(),
+                },
+                p.native_writer_route(),
+            )
+            .await
+            .unwrap();
+        let result = with_sections(
+            json!({"assignment_outcome":"failed","objective_status":"partial",
+            "blocker":{"kind":"tool_unavailable","capability":"fixture writer","detail":"The fixture writer is missing from the command path."},
+            "remaining":["Write the remaining content"],"report":"# Work\n\nThe fixture reports a failure.",
+            "summary":"The fixture tool was unavailable.","checks":[],"request_key":"failed-result"}),
+        );
+        let terminal = worker
+            .prompt(&format!(
+                "call:{}",
+                json!({"name":"result_submit","arguments":result,
+            "__fixture_delayed_terminal_ack":true,"__fixture_drop_terminal_ack":drop_reply})
+            ))
+            .await;
+        if drop_reply {
+            assert_eq!(terminal.unwrap_err().code(), "native_turn_outcome_unknown");
+        } else {
+            assert_eq!(
+                terminal
+                    .expect("a delayed failed result still has an ACP reply")
+                    .stop_reason,
+                "end_turn"
+            );
+        }
+        assert!(!p.0.join("after-terminal-write.txt").exists());
+        let receipt = h
+            .result_receipt(
+                task.into(),
+                owner.clone(),
+                assignment.clone(),
+                "failed-result".into(),
+            )
+            .await
+            .unwrap()
+            .expect("exact failed result was committed");
+        assert_eq!(receipt["outcome"], "recorded");
+        assert_eq!(receipt["certified"], false);
+        p.store().read(|db| {
+            let (node_status, changes, settled): (String, String, i64) = db.query_row(
+                "SELECT n.status,e.payload_json,(SELECT count(*) FROM runtime_events r
+                 WHERE r.task_id=n.task_id AND r.type='NATIVE_TURN_SETTLED'
+                 AND json_extract(r.payload_json,'$.channel_id')=c.channel_id)
+                 FROM runtime_nodes n JOIN trusted_channels c ON c.task_id=n.task_id AND c.assignment_id=n.assignment_ref
+                 JOIN runtime_events e ON e.task_id=n.task_id AND e.type='NATIVE_WRITER_TURN_CHANGES'
+                 AND json_extract(e.payload_json,'$.channel_id')=c.channel_id
+                 WHERE n.task_id=? AND n.assignment_ref=?", (task,&assignment),
+                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+            )?;
+            assert_eq!(node_status, "failed");
+            let change: Value = serde_json::from_str(&changes)?;
+            assert_eq!(change["changed_paths_complete"], !drop_reply, "{change}");
+            assert_eq!(settled, i64::from(!drop_reply));
+            if drop_reply {
+                assert_eq!(change["changed_paths_reason"], "turn_outcome_unknown", "{change}");
+            }
+            Ok(())
+        }).unwrap();
+        worker.shutdown().await.unwrap();
+    }
+    close(h).await;
+    true
+}
+
 /// Runs the Release journeys (`only` selects one explicit mode; `None` or
 /// `release-journeys` runs all) and returns the names of the journeys that did not
 /// pass because they could not run.
@@ -6413,9 +7905,36 @@ async fn release_journeys(only: Option<&str>) -> Vec<&'static str> {
             }
         };
     }
-    journey!("local-handoff", 90, native_local_handoff_keeps_independent_branch());
-    journey!("review-cross-branch", 120, native_review_cross_branch_fixes_leave_the_independent_branch_and_rereview());
-    journey!("review-rebind-limit", 120, native_review_second_misbinding_falls_back_to_every_branch());
+    journey!(
+        "local-handoff",
+        90,
+        native_local_handoff_keeps_independent_branch()
+    );
+    journey!(
+        "failed-writer-terminal",
+        45,
+        failed_writer_terminal_reply_is_observed()
+    );
+    journey!(
+        "review-diagnostic-retry",
+        90,
+        native_review_retries_a_failed_search_without_replanning()
+    );
+    journey!(
+        "review-cross-branch",
+        120,
+        native_review_fixes_leave_independent_branches(false)
+    );
+    journey!(
+        "review-local-repair",
+        120,
+        native_review_fixes_leave_independent_branches(true)
+    );
+    journey!(
+        "review-rebind-limit",
+        120,
+        native_review_second_misbinding_falls_back_to_every_branch()
+    );
     not_passed
 }
 
@@ -6428,16 +7947,38 @@ async fn xbranch_to_first_review(
     p: &Project,
     h: &NativeHost,
     task: &str,
-) -> (cortex_core::ownership::OwnerEpoch, BTreeMap<String, String>, String, workspace_service::native_sessions::SessionDriver) {
+    verification: Value,
+) -> (
+    cortex_core::ownership::OwnerEpoch,
+    BTreeMap<String, String>,
+    String,
+    workspace_service::native_sessions::SessionDriver,
+) {
     let writer = p.native_writer_route();
-    let o = h.create(task.into(), "Cross-branch review".into(), "owner".into()).await.unwrap();
-    let coordinator = h.dispatch(task.into(), o.clone(), SessionRole::Coordinator, p.route()).await.unwrap();
+    let o = h
+        .create(task.into(), "Cross-branch review".into(), "owner".into())
+        .await
+        .unwrap();
+    let coordinator = h
+        .dispatch(task.into(), o.clone(), SessionRole::Coordinator, p.route())
+        .await
+        .unwrap();
     let plan = json!({"tasks":[
         {"id":"a","role":"general","objective":"Write a.txt","dependencies":[],"scope":["a.txt"],"model":"auto"},
         {"id":"b","role":"general","objective":"Write b.txt","dependencies":[],"scope":["b.txt"],"model":"auto"},
         {"id":"c","role":"general","objective":"Write c.txt","dependencies":[],"scope":["c.txt"],"model":"auto"}
-    ],"verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]});
-    assert_eq!(coordinator.prompt(&call("plan_submit", json!({"plan":plan,"request_key":"plan"}))).await.unwrap().stop_reason, "end_turn");
+    ],"verification":verification});
+    assert_eq!(
+        coordinator
+            .prompt(&call(
+                "plan_submit",
+                json!({"plan":plan,"request_key":"plan"})
+            ))
+            .await
+            .unwrap()
+            .stop_reason,
+        "end_turn"
+    );
     coordinator.shutdown().await.unwrap();
     let step = h.advance(task.into(), o.clone()).await.unwrap();
     assert_eq!(step["state"], "EXECUTING", "{step}");
@@ -6446,8 +7987,24 @@ async fn xbranch_to_first_review(
     for item in step["assignments"].as_array().cloned().unwrap_or_default() {
         let node = item["node"].as_str().unwrap().to_owned();
         let assignment = item["assignment_ref"].as_str().unwrap().to_owned();
-        let worker = h.dispatch(task.into(), o.clone(), SessionRole::Worker { assignment: assignment.clone() }, writer.clone()).await.unwrap();
-        worker.prompt(&format!("native-write:{}", json!({"path":format!("{node}.txt"),"content":"first"}))).await.unwrap();
+        let worker = h
+            .dispatch(
+                task.into(),
+                o.clone(),
+                SessionRole::Worker {
+                    assignment: assignment.clone(),
+                },
+                writer.clone(),
+            )
+            .await
+            .unwrap();
+        worker
+            .prompt(&format!(
+                "native-write:{}",
+                json!({"path":format!("{node}.txt"),"content":"first"})
+            ))
+            .await
+            .unwrap();
         if node == "c" {
             running_c = Some((worker, assignment));
             continue;
@@ -6479,74 +8036,286 @@ async fn xbranch_to_first_review(
     finished.insert("c".into(), c_assignment);
     let step = h.advance(task.into(), o.clone()).await.unwrap();
     assert_eq!(step["state"], "REVIEWING", "{step}");
-    let first_review = step["assignments"][0]["assignment_ref"].as_str().unwrap().to_owned();
-    let review = h.dispatch(task.into(), o.clone(), SessionRole::Worker { assignment: first_review.clone() }, p.route()).await.unwrap();
+    let first_review = step["assignments"][0]["assignment_ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let review = h
+        .dispatch(
+            task.into(),
+            o.clone(),
+            SessionRole::Worker {
+                assignment: first_review.clone(),
+            },
+            p.route(),
+        )
+        .await
+        .unwrap();
     review_reads(p, &review, task, &first_review).await;
     (o, finished, first_review, review)
+}
+
+async fn native_review_retries_a_failed_search_without_replanning() -> bool {
+    let p = Project::new();
+    if !release_journey_verification_available(&p.0) {
+        return false;
+    }
+    let h = p.host().await;
+    let task = "review-search";
+    let (owner, producers, first, reviewer) =
+        xbranch_to_first_review(&p, &h, task, json!([["/usr/bin/cmp", "a.txt", "b.txt"]])).await;
+    // A printing search with a missing path reliably exits 2, without
+    // accessing the runtime's protected store.
+    let argv = json!(["rg", "-n", "first", "a.txt", "missing-input"]);
+    reviewer.prompt(&format!("call:{}", json!({
+        "name":"command_run","arguments":{"argv":argv,"request_key":"search"},
+        "__fixture_expect":{"/result/structuredContent/exit_code":2,"/result/structuredContent/profile":"read_only"}
+    }))).await.unwrap();
+    let reference = p.store().read(|db| {
+        let (reference, digest): (String, String) = db.query_row(
+            "SELECT json_extract(result_json,'$.tool_call_ref'),json_extract(result_json,'$.revision_digest')
+             FROM runtime_requests WHERE task_id=? AND operation='command_run' AND request_key='search'",
+            [task], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(digest.len(), 64);
+        Ok(reference)
+    }).unwrap();
+    let mut result = json!({
+        "report":"# Independent review\n\nOne consumer search could not finish.",
+        "summary":"Consumer search incomplete","request_key":"approve-with-open-check",
+        "checks":[{"name":"Consumer search","outcome":"failed","tool_call_ref":reference}],
+        "verdict":"APPROVE","findings":[]
+    });
+    reviewer.prompt(&format!("call:{}", json!({
+        "name":"result_submit","arguments":with_sections(result.clone()),
+        "__fixture_expect":{"/result/isError":true,"/result/structuredContent/code":"open_failed_check"}
+    }))).await.unwrap();
+    result["request_key"] = json!("review-failed");
+    result["verdict"] = json!("INCOMPLETE");
+    result["assignment_outcome"] = json!("failed");
+    result["blocker"] = json!({"kind":"missing_access","detail":"The diagnostic search could not read its extra input."});
+    result["not_covered"] = json!([{"item":"Consumer search","blocker":"missing_access",
+        "reason":"The printing search failed on an extra search path."}]);
+    submit_result(&h, &reviewer, task, &owner, &first, result).await;
+    reviewer.shutdown().await.unwrap();
+
+    let step = h.advance(task.into(), owner.clone()).await.unwrap();
+    assert_eq!(step["state"], "REVIEWING", "{step}");
+    let second = step["assignments"][0]["assignment_ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(first, second);
+    p.store().read(|db| {
+        let retry: i64 = db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='ASSIGNMENT_RETRIED'
+             AND json_extract(payload_json,'$.reason')='review_diagnostic_failed'
+             AND json_extract(payload_json,'$.previous_check')=?",
+            (task, &reference), |row| row.get(0),
+        )?;
+        assert_eq!(retry, 1);
+        assert_eq!(cortex_core::lifecycle::domain::task_tx(db, task)?.1, 1);
+        for (node, assignment) in &producers {
+            let retained: (String, String) = db.query_row(
+                "SELECT status,assignment_ref FROM runtime_nodes WHERE task_id=? AND revision=1 AND node_id=?",
+                (task, node), |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(retained, ("completed".into(), assignment.clone()));
+        }
+        Ok(())
+    }).unwrap();
+    let reviewer = h
+        .dispatch(
+            task.into(),
+            owner.clone(),
+            SessionRole::Worker {
+                assignment: second.clone(),
+            },
+            p.route(),
+        )
+        .await
+        .unwrap();
+    review_reads(&p, &reviewer, task, &second).await;
+    submit_result(&h, &reviewer, task, &owner, &second, json!({
+        "report":"# Independent review\n\nRead the changed files directly after narrowing the search.",
+        "summary":"Reviewed the three outputs","checks":[],"verdict":"APPROVE","findings":[],
+        "request_key":"review-approved"
+    })).await;
+    reviewer.shutdown().await.unwrap();
+    let mut end = h.advance(task.into(), owner.clone()).await.unwrap();
+    if end["state"] == "RECONCILING" {
+        let coordinator = h
+            .dispatch(
+                task.into(),
+                owner.clone(),
+                SessionRole::Coordinator,
+                p.route(),
+            )
+            .await
+            .unwrap();
+        coordinator
+            .prompt(&call(
+                "synthesis_submit",
+                json!({"text":"Reviewed and verified."}),
+            ))
+            .await
+            .unwrap();
+        coordinator.shutdown().await.unwrap();
+        end = h.advance(task.into(), owner).await.unwrap();
+    }
+    assert_eq!(end["state"], "COMPLETED", "{end}");
+    p.store().read(|db| {
+        let tied_to_retry: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events v JOIN runtime_events r
+              ON r.task_id=v.task_id AND r.id=json_extract(v.payload_json,'$.review_event')
+              WHERE v.task_id=? AND v.type='VERIFICATION_PASSED'
+                AND json_extract(v.payload_json,'$.revision')=1
+                AND r.type='WORKER_COMPLETED' AND json_extract(r.payload_json,'$.assignment_ref')=?)",
+            (task, second), |row| row.get(0),
+        )?;
+        assert!(tied_to_retry);
+        Ok(())
+    }).unwrap();
+    close(h).await;
+    true
 }
 
 /// One observed independent-review run on real native sessions. Three independent
 /// producers A, B and C finish (C last; a review is admitted only once every
 /// branch settled). The reviewer first submits a finding bound to an unknown plan
 /// node: it is refused before any report is published and is corrected once in the
-/// same review assignment. The corrected cross-cutting finding touches A and B
-/// only: fixes are scheduled for exactly those two branches, C keeps its completed
-/// assignment unchanged, and a fresh independent review (a new assignment) must
-/// approve before runtime verification and completion.
-async fn native_review_cross_branch_fixes_leave_the_independent_branch_and_rereview() -> bool {
+/// same review assignment. The corrected finding affects A alone or spans A and
+/// B. Completed independent branches retain their assignments, and a fresh
+/// independent review must approve before runtime verification and completion.
+async fn native_review_fixes_leave_independent_branches(local: bool) -> bool {
     let p = Project::new();
     if !release_journey_verification_available(&p.0) {
         println!("native verification unavailable: cross-branch review journey NOT RUN");
         return false;
     }
     let h = p.host().await;
-    let (o, finished, first_review, review) = xbranch_to_first_review(&p, &h, "xbranch").await;
-    let reports = || p.store().read(|db| Ok(db.query_row("SELECT count(*) FROM reports", [], |r| r.get::<_, i64>(0))?)).unwrap();
+    let argv = if local {
+        std::fs::write(p.0.join("expected-a.txt"), "aligned").unwrap();
+        json!(["/usr/bin/cmp", "expected-a.txt", "a.txt"])
+    } else {
+        json!(["/usr/bin/cmp", "/dev/null", "/dev/null"])
+    };
+    let (o, finished, first_review, review) =
+        xbranch_to_first_review(&p, &h, "xbranch", json!([argv])).await;
+    let reports = || {
+        p.store()
+            .read(
+                |db| Ok(db.query_row("SELECT count(*) FROM reports", [], |r| r.get::<_, i64>(0))?),
+            )
+            .unwrap()
+    };
     let reports_before = reports();
-    let finding = |node: &str| json!([{"node":node,"cross_cutting":true,"files":["a.txt","b.txt"],"fix":"Keep a.txt and b.txt aligned."}]);
-    let result = |key: &str, node: &str| json!({"report":"# Independent review\n\nA and B disagree.","summary":"Changes requested.",
-        "checks":[],"verdict":"REQUEST_CHANGES","request_key":key,"findings":finding(node)});
+    let finding = |node: &str| {
+        if local {
+            json!([{"node":node,"cross_cutting":false,"files":["a.txt"],"fix":"Write the expected value to a.txt."}])
+        } else {
+            json!([{"node":node,"cross_cutting":true,"files":["a.txt","b.txt"],"fix":"Keep a.txt and b.txt aligned."}])
+        }
+    };
+    let result = |key: &str, node: &str| {
+        json!({"report":if local {
+        "# Independent review\n\nA differs from the expected value."
+    } else {
+        "# Independent review\n\nA and B disagree."
+    },"summary":"Changes requested.",
+        "checks":[],"verdict":"REQUEST_CHANGES","request_key":key,"findings":finding(node)})
+    };
     // The misbound finding is refused before publication; the review stays the
     // one running review and nothing is scheduled.
     review.prompt(&format!("call:{}", json!({
         "name":"result_submit","arguments":with_sections(result("review-misbound", "no-such-node")),
-        "__fixture_expect":{"/result/isError":true,"/result/structuredContent/code":"review_findings_scope","/result/structuredContent/recorded":false}
+        "__fixture_expect":{"/result/isError":true,"/result/structuredContent/code":"review_findings_reference","/result/structuredContent/recorded":false}
     }))).await.unwrap();
-    assert_eq!(reports(), reports_before, "a refused finding must not publish a report");
+    review.prompt(&format!("call:{}", json!({
+        "name":"result_submit","arguments":with_sections(result("review-still-misbound", "no-such-node")),
+        "__fixture_expect":{"/result/isError":true,"/result/structuredContent/code":"review_findings_reference","/result/structuredContent/recorded":false}
+    }))).await.unwrap();
+    assert_eq!(
+        reports(),
+        reports_before,
+        "a refused finding must not publish a report"
+    );
     p.store().read(|db| {
         assert_eq!(db.query_row("SELECT count(*) FROM runtime_nodes WHERE task_id='xbranch' AND stage='review' AND status='running' AND result_json IS NULL", [], |r| r.get::<_, i64>(0))?, 1);
         assert_eq!(db.query_row("SELECT count(*) FROM runtime_nodes WHERE task_id='xbranch' AND node_id LIKE '_fix_%'", [], |r| r.get::<_, i64>(0))?, 0);
         Ok(())
     }).unwrap();
     // One correction in the same assignment is accepted.
-    submit_result(&h, &review, "xbranch", &o, &first_review, result("review-corrected", "a")).await;
+    submit_result(
+        &h,
+        &review,
+        "xbranch",
+        &o,
+        &first_review,
+        result("review-corrected", "a"),
+    )
+    .await;
     review.shutdown().await.unwrap();
     let fixing = h.advance("xbranch".into(), o.clone()).await.unwrap();
     assert_eq!(fixing["state"], "EXECUTING", "{fixing}");
-    let mut fix_nodes: Vec<String> = fixing["assignments"].as_array().unwrap().iter().map(|a| a["node"].as_str().unwrap().to_owned()).collect();
+    let mut fix_nodes: Vec<String> = fixing["assignments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["node"].as_str().unwrap().to_owned())
+        .collect();
     p.store().read(|db| {
         let all: Vec<String> = db.prepare("SELECT node_id FROM runtime_nodes WHERE task_id='xbranch' AND node_id LIKE '\\_fix\\_%' ESCAPE '\\' ORDER BY node_id")?
             .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        assert_eq!(all, ["_fix_1_a", "_fix_1_b"], "only the affected branches are repaired");
+        let expected = if local { vec!["_fix_1_a"] } else { vec!["_fix_1_a", "_fix_1_b"] };
+        assert_eq!(all, expected, "only the affected branches are repaired");
         let c: (String, Option<String>) = db.query_row("SELECT status,assignment_ref FROM runtime_nodes WHERE task_id='xbranch' AND node_id='c' AND stage='execution'", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         assert_eq!(c.0, "completed");
         assert_eq!(c.1.as_deref(), finished.get("c").map(String::as_str), "C keeps its original assignment");
         Ok(())
     }).unwrap();
     fix_nodes.sort();
-    assert!(fix_nodes.iter().all(|n| n.starts_with("_fix_1_") && n != "_fix_1_c"), "{fix_nodes:?}");
-    // Both repairs run (possibly across more than one advance).
+    assert!(
+        fix_nodes
+            .iter()
+            .all(|n| n.starts_with("_fix_1_") && n != "_fix_1_c"),
+        "{fix_nodes:?}"
+    );
+    // The affected repairs run, possibly across more than one advance.
     let mut repaired = 0;
     let mut current = fixing;
-    while repaired < 2 {
-        let list = current["assignments"].as_array().cloned().unwrap_or_default();
+    while repaired < if local { 1 } else { 2 } {
+        let list = current["assignments"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         assert!(!list.is_empty(), "repairs stalled: {current}");
         for item in list {
             let node = item["node"].as_str().unwrap().to_owned();
             let assignment = item["assignment_ref"].as_str().unwrap().to_owned();
-            let worker = h.dispatch("xbranch".into(), o.clone(), SessionRole::Worker { assignment: assignment.clone() }, p.route()).await.unwrap();
-            let file = if node.ends_with('a') { "a.txt" } else { "b.txt" };
-            std::fs::write(p.0.join(file), "aligned").unwrap();
+            let worker = h
+                .dispatch(
+                    "xbranch".into(),
+                    o.clone(),
+                    SessionRole::Worker {
+                        assignment: assignment.clone(),
+                    },
+                    p.native_writer_route(),
+                )
+                .await
+                .unwrap();
+            let file = if node.ends_with('a') {
+                "a.txt"
+            } else {
+                "b.txt"
+            };
+            worker
+                .prompt(&format!(
+                    "native-write:{}",
+                    json!({"path":file,"content":"aligned"})
+                ))
+                .await
+                .unwrap();
             submit_result(&h, &worker, "xbranch", &o, &assignment, json!({
                 "report":format!("# Repair {node}\n\n## Evidence and work\n\nAligned the file."),"summary":"Repaired.","checks":[],"request_key":format!("repair-{node}")
             })).await;
@@ -6557,24 +8326,110 @@ async fn native_review_cross_branch_fixes_leave_the_independent_branch_and_rerev
     }
     // A fresh independent review: a different assignment than the first.
     assert_eq!(current["state"], "REVIEWING", "{current}");
-    let second_review = current["assignments"][0]["assignment_ref"].as_str().unwrap().to_owned();
+    let second_review = current["assignments"][0]["assignment_ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert_ne!(second_review, first_review);
-    let review = h.dispatch("xbranch".into(), o.clone(), SessionRole::Worker { assignment: second_review.clone() }, p.route()).await.unwrap();
+    let review = h
+        .dispatch(
+            "xbranch".into(),
+            o.clone(),
+            SessionRole::Worker {
+                assignment: second_review.clone(),
+            },
+            p.route(),
+        )
+        .await
+        .unwrap();
     review_reads(&p, &review, "xbranch", &second_review).await;
-    submit_result(&h, &review, "xbranch", &o, &second_review, json!({"report":"# Fresh review\n\nThe repaired branches agree.","summary":"Approved.",
+    submit_result(&h, &review, "xbranch", &o, &second_review, json!({"report":"# Fresh review\n\nThe repaired output meets the finding.","summary":"Approved.",
         "checks":[],"verdict":"APPROVE","request_key":"review-fresh","findings":[]})).await;
     review.shutdown().await.unwrap();
     let mut last = h.advance("xbranch".into(), o.clone()).await.unwrap();
     if last["state"] == "RECONCILING" {
-        let coordinator = h.dispatch("xbranch".into(), o.clone(), SessionRole::Coordinator, p.route()).await.unwrap();
-        coordinator.prompt(&call("synthesis_submit", json!({"text":"Repaired work and runtime verification reconciled."}))).await.unwrap();
+        let coordinator = h
+            .dispatch(
+                "xbranch".into(),
+                o.clone(),
+                SessionRole::Coordinator,
+                p.route(),
+            )
+            .await
+            .unwrap();
+        coordinator
+            .prompt(&call(
+                "synthesis_submit",
+                json!({"text":"Repaired work and runtime verification reconciled."}),
+            ))
+            .await
+            .unwrap();
         coordinator.shutdown().await.unwrap();
         last = h.advance("xbranch".into(), o.clone()).await.unwrap();
     }
     assert_eq!(last["state"], "COMPLETED", "{last}");
+    if local {
+        orch_metrics::capture_session_harness(
+            "F4-local-review",
+            &p.store(),
+            p.0.file_name().unwrap().to_str().unwrap(),
+            "xbranch",
+            &[],
+        );
+    }
+    if local {
+        use sha2::{Digest, Sha256};
+        let packet = &current["assignments"][0]["review_packet"];
+        assert_eq!(packet["previous_review"]["assignment_ref"], first_review);
+        assert!(packet["previous_review"]["report_id"].is_string());
+        assert_eq!(
+            packet["previous_review"]["redo"],
+            json!({
+                "reason":"reviewed_file_bytes_changed",
+                "invalidated_reads":[{
+                    "path":"a.txt",
+                    "previous_sha256":format!("{:x}", Sha256::digest(b"first")),
+                    "current_sha256":format!("{:x}", Sha256::digest(b"aligned")),
+                    "previous_read_key":format!("file-read:{:x}", Sha256::digest(b"a.txt"))
+                }]
+            }),
+            "{packet}"
+        );
+        let retained: Vec<_> = packet["changed_files"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|file| file["reviewed_before"] == true)
+            .filter_map(|file| file["path"].as_str())
+            .collect();
+        assert_eq!(retained, ["b.txt", "c.txt"], "{packet}");
+        assert_eq!(
+            packet["changed_files"]["coverage_at_brief"]["listed_reads_remaining"],
+            1
+        );
+    }
     p.store().read(|db| {
         assert_eq!(db.query_row("SELECT count(DISTINCT json_extract(payload_json,'$.assignment_ref')) FROM runtime_events WHERE task_id='xbranch' AND type='REVIEW_PACKET'", [], |r| r.get::<_, i64>(0))?, 2);
         assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='xbranch' AND type='VERIFICATION_PASSED'", [], |r| r.get::<_, i64>(0))?, 1);
+        if local {
+            let raw: String = db.query_row("SELECT payload_json FROM runtime_events WHERE task_id='xbranch' AND type='VERIFICATION_PASSED'", [], |r| r.get(0))?;
+            let verification: Value = serde_json::from_str(&raw)?;
+            assert_eq!(verification["checks"].as_array().unwrap().len(), 1);
+            assert_eq!(verification["checks"][0]["argv"], argv);
+            assert_eq!(verification["checks"][0]["exit_code"], 0);
+            assert_eq!(verification["checks"][0]["complete"], true);
+            for node in ["b", "c"] {
+                let entries: Vec<(String, String)> = db.prepare(
+                    "SELECT status,assignment_ref FROM runtime_nodes WHERE task_id='xbranch' AND node_id=?"
+                )?.query_map([node], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+                assert_eq!(entries, [("completed".into(), finished[node].to_owned())]);
+                let attempts: i64 = db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE task_id='xbranch' AND type='ASSIGNMENT_CREATED'
+                     AND json_extract(payload_json,'$.node')=?", [node], |r| r.get(0)
+                )?;
+                assert_eq!(attempts, 1, "{node} was scheduled again");
+            }
+        }
         Ok(())
     }).unwrap();
     close(h).await;
@@ -6592,10 +8447,18 @@ async fn native_review_second_misbinding_falls_back_to_every_branch() -> bool {
         return false;
     }
     let h = p.host().await;
-    let (o, _finished, first_review, review) = xbranch_to_first_review(&p, &h, "rebind").await;
-    let result = |key: &str| json!({"report":"# Independent review\n\nA and B disagree.","summary":"Changes requested.",
+    let (o, _finished, first_review, review) = xbranch_to_first_review(
+        &p,
+        &h,
+        "rebind",
+        json!([["/usr/bin/cmp", "/dev/null", "/dev/null"]]),
+    )
+    .await;
+    let result = |key: &str| {
+        json!({"report":"# Independent review\n\nA and B disagree.","summary":"Changes requested.",
         "checks":[],"verdict":"REQUEST_CHANGES","request_key":key,
-        "findings":[{"node":"no-such-node","cross_cutting":true,"files":["a.txt","b.txt"],"fix":"Keep a.txt and b.txt aligned."}]});
+        "findings":[{"node":"a","cross_cutting":false,"files":["a.txt","b.txt"],"fix":"Keep a.txt and b.txt aligned."}]})
+    };
     review.prompt(&format!("call:{}", json!({
         "name":"result_submit","arguments":with_sections(result("review-misbound-1")),
         "__fixture_expect":{"/result/isError":true,"/result/structuredContent/code":"review_findings_scope","/result/structuredContent/recorded":false}
@@ -6606,7 +8469,15 @@ async fn native_review_second_misbinding_falls_back_to_every_branch() -> bool {
         Ok(())
     }).unwrap();
     // The same misbinding again is the limit: recorded, not refused a second time.
-    submit_result(&h, &review, "rebind", &o, &first_review, result("review-misbound-2")).await;
+    submit_result(
+        &h,
+        &review,
+        "rebind",
+        &o,
+        &first_review,
+        result("review-misbound-2"),
+    )
+    .await;
     review.shutdown().await.unwrap();
     let fixing = h.advance("rebind".into(), o.clone()).await.unwrap();
     assert_eq!(fixing["state"], "EXECUTING", "{fixing}");
@@ -6617,22 +8488,22 @@ async fn native_review_second_misbinding_falls_back_to_every_branch() -> bool {
         assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='rebind' AND type='LOOP_BROKEN' AND json_extract(payload_json,'$.code')='review_findings_scope'", [], |r| r.get::<_, i64>(0))?, 1,
             "the limit must be disclosed once");
         let fallback: String = db.query_row("SELECT json_extract(payload_json,'$.fallback') FROM runtime_events WHERE task_id='rebind' AND type='REVIEW_CHANGES_REQUESTED' ORDER BY id DESC LIMIT 1", [], |r| r.get(0))?;
-        assert_eq!(fallback, "unknown_node");
+        assert_eq!(fallback, "files_outside_scope");
         Ok(())
     }).unwrap();
     close(h).await;
     true
 }
 
-/// Two tasks sharing one checkout cannot let the second task mutate the tree while
-/// the first task is moving from execution into independent review. Releasing the
-/// sibling writer lets both tasks finish their own review and verification paths.
-async fn shared_checkout_writer_waits_until_review_and_both_verify() {
+/// A disjoint writer can run during an independent review. Its next step,
+/// which writes a reviewed file, waits until the first task finishes.
+async fn shared_checkout_writer_waits_until_review_and_both_verify() -> bool {
     use cortex_core::ownership::OwnerEpoch;
+    use sha2::{Digest, Sha256};
     let p = Project::new();
     if !verification_available(&p.0) {
         println!("native verification unavailable: shared checkout journey not run");
-        return;
+        return false;
     }
     let h = p.host().await;
     let plan = async |task: &str, extra: bool| {
@@ -6650,10 +8521,10 @@ async fn shared_checkout_writer_waits_until_review_and_both_verify() {
             .await
             .unwrap();
         let mut nodes = vec![
-            json!({"id":"work","role":"general","objective":"Update a file","dependencies":[],"scope":[task],"model":"auto"}),
+            json!({"id":"work","role":"general","objective":"Update a file","dependencies":[],"scope":[format!("{task}.txt")],"model":"auto"}),
         ];
         if extra {
-            nodes.push(json!({"id":"more","role":"general","objective":"Finish the file","dependencies":["work"],"scope":[task],"model":"auto"}));
+            nodes.push(json!({"id":"more","role":"general","objective":"Finish the file","dependencies":["work"],"scope":["a.txt"],"model":"auto"}));
         }
         coordinator.prompt(&call("plan_submit",json!({"request_key":"plan","plan":{"tasks":nodes,"verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]}}))).await.unwrap();
         coordinator.shutdown().await.unwrap();
@@ -6680,14 +8551,25 @@ async fn shared_checkout_writer_waits_until_review_and_both_verify() {
             result["findings"] = json!([]);
             review_reads(&p, &driver, task, &assignment).await;
         } else {
-            std::fs::write(p.0.join(task), node["node"].as_str().unwrap()).unwrap();
-            // The runtime sees a worker write only through its recorded effect; a bare
-            // file write is invisible, so a read-only review would not need the checkout.
-            let (task_id, node_id) = (task.to_owned(), node["node"].as_str().unwrap().to_owned());
-            p.store().write(|db| {
-                cortex_core::lifecycle::event_tx(db, &task_id, "NATIVE_PROJECT_WRITTEN", json!({"path":task_id,"node":node_id}))?;
-                Ok(())
-            }).unwrap();
+            let path = node["scope"][0].as_str().unwrap();
+            let content = node["node"].as_str().unwrap();
+            let expected = match std::fs::read(p.0.join(path)) {
+                Ok(bytes) => {
+                    driver
+                        .prompt(&call("project_read", json!({"path":path})))
+                        .await
+                        .unwrap();
+                    format!("{:x}", Sha256::digest(bytes))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => "absent".into(),
+                Err(error) => panic!("read {path}: {error}"),
+            };
+            driver.prompt(&format!("call:{}", json!({
+                "name":"project_write",
+                "arguments":{"path":path,"content":content,"expected_sha256":expected,"request_key":"write"},
+                "__fixture_expect":{"/result/isError":false,"/result/structuredContent/outcome":"written"}
+            }))).await.unwrap();
+            assert_eq!(std::fs::read_to_string(p.0.join(path)).unwrap(), content);
         }
         submit_result(&h, &driver, task, owner, &assignment, result).await;
         driver.shutdown().await.unwrap();
@@ -6722,11 +8604,28 @@ async fn shared_checkout_writer_waits_until_review_and_both_verify() {
     let (a, work_a) = plan("a", false).await;
     let (b, work_b) = plan("b", true).await;
     finish_step("a", &a, &work_a).await;
-    let waiting = h.advance("a".into(), a.clone()).await.unwrap();
-    assert_eq!(waiting["writeConflict"], true, "{waiting}");
+    let review_a = h.advance("a".into(), a.clone()).await.unwrap();
+    assert_eq!(review_a["writeConflict"], false, "{review_a}");
+    assert_eq!(review_a["assignments"][0]["stage"], "review", "{review_a}");
     finish_step("b", &b, &work_b).await;
     let queued = h.advance("b".into(), b.clone()).await.unwrap();
     assert_eq!(queued["writeConflict"], true, "{queued}");
+    assert!(
+        queued["assignments"].as_array().unwrap().is_empty(),
+        "{queued}"
+    );
+    p.store()
+        .write(|db| {
+            let conflict = cortex_core::scheduler::policy::write_conflict_tx(db, "b")?.unwrap();
+            assert_eq!(conflict["holder_task"], "a");
+            assert_eq!(conflict["node"], "more");
+            assert_eq!(
+                conflict["paths"],
+                json!([p.key().checkout_root().join("a.txt")])
+            );
+            Ok(())
+        })
+        .unwrap();
     complete("a", &a).await;
     let more = h.advance("b".into(), b.clone()).await.unwrap();
     assert_eq!(more["assignments"][0]["node"], "more", "{more}");
@@ -6740,6 +8639,7 @@ async fn shared_checkout_writer_waits_until_review_and_both_verify() {
         Ok(())
     }).unwrap();
     close(h).await;
+    true
 }
 
 async fn legacy_task_admission_and_session_lifetime_fence() {
@@ -6866,44 +8766,68 @@ async fn project_skills_read_through_the_channel() {
     let first = first["prompt"][0]["text"].as_str().unwrap();
     assert!(first.contains("Startup catalogue for this execution checkout"));
     assert!(first.contains(".agents/skills/topic-research/SKILL.md"));
-    let cursor = first.lines().find_map(|line| {
-        line.strip_prefix('`').and_then(|line| line.strip_suffix('`'))
-            .filter(|cursor| cursor.starts_with("64:"))
-    }).expect("startup catalogue continuation");
+    let cursor = first
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix('`')
+                .and_then(|line| line.strip_suffix('`'))
+                .filter(|cursor| cursor.starts_with("64:"))
+        })
+        .expect("startup catalogue continuation");
     assert!(!first.contains("z-fixture-63"));
     std::fs::create_dir_all(p.0.join(".agents/skills/added-later")).unwrap();
-    std::fs::write(p.0.join(".agents/skills/added-later/SKILL.md"), "# Added later\n").unwrap();
-    checked(&d, "added-later", json!({
-        "/result/isError":true,"/result/structuredContent/code":"project_skill_unlisted"
-    })).await;
-    checked(&d, "z-fixture-63", json!({
-        "/result/isError":true,"/result/structuredContent/code":"project_skill_unlisted"
-    })).await;
-    let page = format!("call:{}", json!({
-        "name":"list_project_skills","arguments":{"cursor":cursor},
-        "__fixture_expect":{
-            "/result/isError":false,
-            "/result/structuredContent/total":66,
-            "/result/structuredContent/next_cursor":null,
-            "/result/structuredContent/entries/0/selector":"z-fixture-62",
-            "/result/structuredContent/entries/1/selector":"z-fixture-63"
-        }
-    }));
+    std::fs::write(
+        p.0.join(".agents/skills/added-later/SKILL.md"),
+        "# Added later\n",
+    )
+    .unwrap();
+    checked(
+        &d,
+        "added-later",
+        json!({
+            "/result/isError":true,"/result/structuredContent/code":"project_skill_unlisted"
+        }),
+    )
+    .await;
+    checked(
+        &d,
+        "z-fixture-63",
+        json!({
+            "/result/isError":true,"/result/structuredContent/code":"project_skill_unlisted"
+        }),
+    )
+    .await;
+    let page = format!(
+        "call:{}",
+        json!({
+            "name":"list_project_skills","arguments":{"cursor":cursor},
+            "__fixture_expect":{
+                "/result/isError":false,
+                "/result/structuredContent/total":66,
+                "/result/structuredContent/next_cursor":null,
+                "/result/structuredContent/entries/0/selector":"z-fixture-62",
+                "/result/structuredContent/entries/1/selector":"z-fixture-63"
+            }
+        })
+    );
     assert_eq!(d.prompt(&page).await.unwrap().stop_reason, "end_turn");
     checked(&d, "z-fixture-63", json!({
         "/result/isError":false,"/result/structuredContent/path":".agents/skills/z-fixture-63/SKILL.md",
         "/result/structuredContent/body":"# Fixture 63\n"
     })).await;
-    let batch = format!("call:{}", json!({
-        "name":"read_batch","arguments":{"calls":[
-            {"id":"listed","tool":"read_skill","arguments":{"skill":"topic-research"}},
-            {"id":"later","tool":"read_skill","arguments":{"skill":"added-later"}}
-        ]},
-        "__fixture_expect":{
-            "/result/structuredContent/results/0/status":"ok",
-            "/result/structuredContent/results/1/error/code":"project_skill_unlisted"
-        }
-    }));
+    let batch = format!(
+        "call:{}",
+        json!({
+            "name":"read_batch","arguments":{"calls":[
+                {"id":"listed","tool":"read_skill","arguments":{"skill":"topic-research"}},
+                {"id":"later","tool":"read_skill","arguments":{"skill":"added-later"}}
+            ]},
+            "__fixture_expect":{
+                "/result/structuredContent/results/0/status":"ok",
+                "/result/structuredContent/results/1/error/code":"project_skill_unlisted"
+            }
+        })
+    );
     assert_eq!(d.prompt(&batch).await.unwrap().stop_reason, "end_turn");
     d.shutdown().await.unwrap();
     s.write(|db| {
@@ -6923,14 +8847,20 @@ async fn project_skills_read_through_the_channel() {
         )
         .await
         .unwrap();
-    let foreign_page = format!("call:{}", json!({
-        "name":"list_project_skills","arguments":{"cursor":cursor},
-        "__fixture_expect":{
-            "/result/isError":true,
-            "/result/structuredContent/code":"invalid_skill_cursor"
-        }
-    }));
-    assert_eq!(w.prompt(&foreign_page).await.unwrap().stop_reason, "end_turn");
+    let foreign_page = format!(
+        "call:{}",
+        json!({
+            "name":"list_project_skills","arguments":{"cursor":cursor},
+            "__fixture_expect":{
+                "/result/isError":true,
+                "/result/structuredContent/code":"invalid_skill_cursor"
+            }
+        })
+    );
+    assert_eq!(
+        w.prompt(&foreign_page).await.unwrap().stop_reason,
+        "end_turn"
+    );
     for form in [
         "topic-research",
         ".agents/skills/topic-research",
@@ -6947,19 +8877,30 @@ async fn project_skills_read_through_the_channel() {
     }
     // The Cortex id wins over the same-named project file; its path reads the file.
     let bundled: Value = serde_json::from_str(include_str!("../schema/instructions.json")).unwrap();
-    let modules: Value = s.read(|db| {
-        let selected: String = db.query_row("SELECT json_extract(payload_json,'$.competency_modules')
+    let modules: Value = s
+        .read(|db| {
+            let selected: String = db.query_row(
+                "SELECT json_extract(payload_json,'$.competency_modules')
             FROM runtime_events WHERE task_id='t' AND type='NATIVE_ATTEMPT_DELIVERY'
             AND json_extract(payload_json,'$.assignment_ref')='a' ORDER BY id LIMIT 1",
-            [], |r| r.get(0))?;
-        Ok(serde_json::from_str(&selected)?)
-    }).unwrap();
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(serde_json::from_str(&selected)?)
+        })
+        .unwrap();
     let source = bundled["competencies"]["database"].as_str().unwrap();
     let section = format!("\n\n## Competency: database\n\n{source}\n");
     use sha2::{Digest, Sha256};
     assert_eq!(modules[0]["id"], "database");
-    assert_eq!(modules[0]["source_sha256"], format!("{:x}", Sha256::digest(source)));
-    assert_eq!(modules[0]["section_sha256"], format!("{:x}", Sha256::digest(section)));
+    assert_eq!(
+        modules[0]["source_sha256"],
+        format!("{:x}", Sha256::digest(source))
+    );
+    assert_eq!(
+        modules[0]["section_sha256"],
+        format!("{:x}", Sha256::digest(section))
+    );
     checked(
         &w,
         "tool-discipline",
@@ -7001,43 +8942,72 @@ async fn skill_delivery_receipts_bind_exact_responses_and_attempts() {
     std::fs::create_dir_all(p.0.join(".agents/skills/audit-fixture")).unwrap();
     std::fs::write(p.0.join(skill_path), &body).unwrap();
     let h = p.host().await;
-    let owner = h.create("t".into(), "skill audit".into(), "owner".into()).await.unwrap();
+    let owner = h
+        .create("t".into(), "skill audit".into(), "owner".into())
+        .await
+        .unwrap();
     let s = p.store();
-    let d = h.dispatch("t".into(), owner.clone(), SessionRole::Coordinator, p.route())
-        .await.unwrap();
+    let d = h
+        .dispatch(
+            "t".into(),
+            owner.clone(),
+            SessionRole::Coordinator,
+            p.route(),
+        )
+        .await
+        .unwrap();
     let check = |name: &str, args: Value, expected: Value| {
-        format!("call:{}", json!({"name":name,"arguments":args,"__fixture_expect":expected}))
+        format!(
+            "call:{}",
+            json!({"name":name,"arguments":args,"__fixture_expect":expected})
+        )
     };
-    let receipts = || s.read(|db| {
+    let receipts = || {
+        s.read(|db| {
         let mut q = db.prepare("SELECT type,payload_json FROM runtime_events
             WHERE task_id='t' AND type IN ('NATIVE_SKILL_DEFERRED','NATIVE_SKILL_DELIVERED') ORDER BY id")?;
         let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?.into_iter()
             .map(|(kind, data)| (kind, serde_json::from_str::<Value>(&data).unwrap())).collect::<Vec<_>>())
-    }).unwrap();
+    }).unwrap()
+    };
 
-    let failed = check("read_skill", json!({"skill":"unknown-skill"}),
-        json!({"/result/isError":true}));
+    let failed = check(
+        "read_skill",
+        json!({"skill":"unknown-skill"}),
+        json!({"/result/isError":true}),
+    );
     assert_eq!(d.prompt(&failed).await.unwrap().stop_reason, "end_turn");
     assert!(receipts().is_empty());
-    let direct = check("read_skill", json!({"skill":"documentation-sync"}),
-        json!({"/result/isError":false}));
+    let direct = check(
+        "read_skill",
+        json!({"skill":"documentation-sync"}),
+        json!({"/result/isError":false}),
+    );
     assert_eq!(d.prompt(&direct).await.unwrap().stop_reason, "end_turn");
     assert_eq!(d.prompt(&direct).await.unwrap().stop_reason, "end_turn");
     assert_eq!(receipts().len(), 1);
-    let compiled: Value = serde_json::from_str(include_str!("../schema/instructions.json")).unwrap();
+    let compiled: Value =
+        serde_json::from_str(include_str!("../schema/instructions.json")).unwrap();
     let bundled = compiled["skills"]["documentation-sync"].as_str().unwrap();
     let inline = &receipts()[0].1;
     assert_eq!(inline["skill_id"], "documentation-sync");
     assert_eq!(inline["delivery"], "inline");
-    assert_eq!(inline["sha256"], format!("{:x}", Sha256::digest(bundled.as_bytes())));
+    assert_eq!(
+        inline["sha256"],
+        format!("{:x}", Sha256::digest(bundled.as_bytes()))
+    );
     assert_eq!(inline["bytes"], bundled.len());
 
-    let batch = check("read_batch", json!({"calls":[
-        {"id":"deferred","tool":"read_skill","arguments":{"skill":"audit-fixture"}},
-        {"id":"missing","tool":"read_skill","arguments":{"skill":"unknown-skill"}}
-    ]}), json!({"/result/isError":true, "/result/structuredContent/results/0/status":"deferred",
-        "/result/structuredContent/results/1/status":"error"}));
+    let batch = check(
+        "read_batch",
+        json!({"calls":[
+            {"id":"deferred","tool":"read_skill","arguments":{"skill":"audit-fixture"}},
+            {"id":"missing","tool":"read_skill","arguments":{"skill":"unknown-skill"}}
+        ]}),
+        json!({"/result/isError":true, "/result/structuredContent/results/0/status":"deferred",
+        "/result/structuredContent/results/1/status":"error"}),
+    );
     assert_eq!(d.prompt(&batch).await.unwrap().stop_reason, "end_turn");
     assert_eq!(d.prompt(&batch).await.unwrap().stop_reason, "end_turn");
     let events = receipts();
@@ -7050,7 +9020,10 @@ async fn skill_delivery_receipts_bind_exact_responses_and_attempts() {
     assert_eq!(offer["sha256"], expected_hash);
     assert_eq!(offer["version"], format!("sha256:{expected_hash}"));
     assert_eq!(offer["bytes"], body.len());
-    assert_eq!(offer["skill_id"], format!("project-sha256:{:x}", Sha256::digest(skill_path.as_bytes())));
+    assert_eq!(
+        offer["skill_id"],
+        format!("project-sha256:{:x}", Sha256::digest(skill_path.as_bytes()))
+    );
     assert!(!offer.to_string().contains("audit-fixture"));
     assert!(!offer.to_string().contains("Private fixture"));
     assert_eq!(offer["task_id"], "t");
@@ -7059,29 +9032,52 @@ async fn skill_delivery_receipts_bind_exact_responses_and_attempts() {
     assert_eq!(offer["assignment_ref"], Value::Null);
     assert!(offer["session"].is_string());
 
-    let read = |offset, limit| check("read_large_output",
-        json!({"large_output_id":id,"offset":offset,"limit":limit}),
-        json!({"/result/isError":false, "/result/structuredContent/integrity_verified":true}));
-    let retained = s.key().directory().join("t/.native-output").join(format!("skill-{id}.bin"));
+    let read = |offset, limit| {
+        check(
+            "read_large_output",
+            json!({"large_output_id":id,"offset":offset,"limit":limit}),
+            json!({"/result/isError":false, "/result/structuredContent/integrity_verified":true}),
+        )
+    };
+    let retained = s
+        .key()
+        .directory()
+        .join("t/.native-output")
+        .join(format!("skill-{id}.bin"));
     let bytes = std::fs::read(&retained).unwrap();
     let mut tampered = bytes.clone();
     tampered[0] = b'!';
     std::fs::write(&retained, tampered).unwrap();
-    let corrupt = check("read_large_output", json!({"large_output_id":id}),
+    let corrupt = check(
+        "read_large_output",
+        json!({"large_output_id":id}),
         json!({"/result/isError":true,
-            "/result/structuredContent/code":"output_integrity_mismatch"}));
+            "/result/structuredContent/code":"output_integrity_mismatch"}),
+    );
     assert_eq!(d.prompt(&corrupt).await.unwrap().stop_reason, "end_turn");
     assert_eq!(receipts().len(), 2);
     std::fs::write(&retained, bytes).unwrap();
-    assert_eq!(d.prompt(&read(count - 5, 5)).await.unwrap().stop_reason, "end_turn");
+    assert_eq!(
+        d.prompt(&read(count - 5, 5)).await.unwrap().stop_reason,
+        "end_turn"
+    );
     assert_eq!(receipts().len(), 2, "tail alone does not prove delivery");
-    let first = check("read_batch", json!({"calls":[{"id":"first","tool":"read_large_output",
+    let first = check(
+        "read_batch",
+        json!({"calls":[{"id":"first","tool":"read_large_output",
         "arguments":{"large_output_id":id,"offset":0,"limit":1024}}]}),
-        json!({"/result/isError":false, "/result/structuredContent/results/0/result/next_offset":1024}));
+        json!({"/result/isError":false, "/result/structuredContent/results/0/result/next_offset":1024}),
+    );
     assert_eq!(d.prompt(&first).await.unwrap().stop_reason, "end_turn");
     assert_eq!(receipts().len(), 2);
-    assert_eq!(d.prompt(&read(1024, 65536)).await.unwrap().stop_reason, "end_turn");
-    assert_eq!(d.prompt(&read(1024, 65536)).await.unwrap().stop_reason, "end_turn");
+    assert_eq!(
+        d.prompt(&read(1024, 65536)).await.unwrap().stop_reason,
+        "end_turn"
+    );
+    assert_eq!(
+        d.prompt(&read(1024, 65536)).await.unwrap().stop_reason,
+        "end_turn"
+    );
     let events = receipts();
     assert_eq!(events.len(), 3);
     assert_eq!(events[2].0, "NATIVE_SKILL_DELIVERED");
@@ -7092,10 +9088,22 @@ async fn skill_delivery_receipts_bind_exact_responses_and_attempts() {
     close(h).await;
 
     let h = p.host().await;
-    let fresh = h.dispatch("t".into(), owner, SessionRole::Coordinator, p.route())
-        .await.unwrap();
-    assert_eq!(fresh.prompt(&check("read_large_output", json!({"large_output_id":id}),
-        json!({"/result/isError":true}))).await.unwrap().stop_reason, "end_turn");
+    let fresh = h
+        .dispatch("t".into(), owner, SessionRole::Coordinator, p.route())
+        .await
+        .unwrap();
+    assert_eq!(
+        fresh
+            .prompt(&check(
+                "read_large_output",
+                json!({"large_output_id":id}),
+                json!({"/result/isError":true})
+            ))
+            .await
+            .unwrap()
+            .stop_reason,
+        "end_turn"
+    );
     assert_eq!(receipts().len(), 3);
     assert_eq!(fresh.prompt(&direct).await.unwrap().stop_reason, "end_turn");
     let events = receipts();
@@ -7110,31 +9118,64 @@ async fn coordinator_owner_decision_tools_bind_the_exact_failed_worker() {
 
     async fn checked(
         driver: &workspace_service::native_sessions::SessionDriver,
-        name: &str, args: Value, expected: Value, stop: &str,
+        name: &str,
+        args: Value,
+        expected: Value,
+        stop: &str,
     ) {
-        let prompt = format!("call:{}", json!({"name":name,"arguments":args,"__fixture_expect":expected}));
-        let turn = tokio::time::timeout(Duration::from_secs(8), driver.prompt(&prompt)).await
-            .unwrap_or_else(|_| panic!("decision fixture tool {name} did not settle")).unwrap();
+        let prompt = format!(
+            "call:{}",
+            json!({"name":name,"arguments":args,"__fixture_expect":expected})
+        );
+        let turn = tokio::time::timeout(Duration::from_secs(8), driver.prompt(&prompt))
+            .await
+            .unwrap_or_else(|_| panic!("decision fixture tool {name} did not settle"))
+            .unwrap();
         assert_eq!(turn.stop_reason, stop);
     }
 
-    for (language, action) in [("en", "retry"), ("en", "paged"), ("en", "ask"), ("ru", "ask")] {
+    for (language, action) in [
+        ("en", "retry"),
+        ("en", "paged"),
+        ("en", "ask"),
+        ("ru", "ask"),
+    ] {
         let p = Project::new();
         let h = p.host().await;
         let s = p.store();
-        let owner = h.create("decision".into(), "Fixture".into(), "owner".into()).await.unwrap();
+        let stage_continues = language == "en" && action == "ask";
+        let decision_text = if stage_continues {
+            "Release the backend to production?"
+        } else {
+            "Keep the existing API?"
+        };
+        let owner = h
+            .create("decision".into(), "Fixture".into(), "owner".into())
+            .await
+            .unwrap();
         std::fs::write(p.0.join("record-prompts"), "").unwrap();
         let verification = json!([["fixture-check", "--stop-on-any-failure"]]);
         let obstacle = s.write(|db| {
             db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1,plan_json=? WHERE task_id='decision'",
                 [json!({"verification":verification}).to_string()])?;
-            let failed = json!({"blocker":{"kind":"owner_decision","detail":"Keep the existing API?"}});
+            let failed = json!({"blocker":{"kind":"owner_decision","detail":decision_text}});
             db.execute("INSERT INTO runtime_nodes (task_id,revision,node_id,role,objective,scope_json,dependencies_json,stage,status,assignment_ref,result_json)
                 VALUES ('decision',1,'blocked','worker-backend-dev','Keep API compatible','[\"src/api.rs\"]','[\"checks\"]','execution','failed','failed-worker',?)",
                 [failed.to_string()])?;
             db.execute("INSERT INTO runtime_nodes VALUES ('decision',1,'checks','worker-qa-engineer','Check','[]','[]','execution','completed','checks-worker',?)",
                 [json!({"report_ref":"r_0123456789ab","report_structure":{"status":"complete"}}).to_string()])?;
             db.execute("INSERT INTO runtime_nodes VALUES ('decision',1,'other','worker-backend-dev','Unrelated','[]','[]','execution','completed','other-worker','{}')", [])?;
+            if stage_continues {
+                db.execute("UPDATE runtime_nodes SET status='pending',assignment_ref=NULL,result_json=NULL,
+                    objective='Check authorized staging work',scope_json='[\"stage.txt\"]'
+                    WHERE task_id='decision' AND node_id='other'", [])?;
+                db.execute("UPDATE runtime_nodes SET objective='Release the backend to production'
+                    WHERE task_id='decision' AND node_id='blocked'", [])?;
+                db.execute("INSERT INTO runtime_nodes
+                    (task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
+                    VALUES ('decision',1,'production_check','worker-explorer','Check production release',
+                        '[\"blocked\"]','[\"production.txt\"]','execution','pending')", [])?;
+            }
             event_tx(db, "decision", "NATIVE_TASK_SETTINGS", json!({"settings":{"language":language}}))?;
             event_tx(db, "decision", "USER_STEERING", json!({"deny_write":["protected.txt"]}))?;
             db.execute("INSERT INTO pending_questions(id,task_id,dedup_key,text,answer_text,answer_source,status,created_at)
@@ -7167,83 +9208,247 @@ async fn coordinator_owner_decision_tools_bind_the_exact_failed_worker() {
             obstacles::classify_failed_tx(db, "decision")?;
             Ok(obstacles::decision_trigger(db, "decision", None)?.unwrap().obstacle)
         }).unwrap();
-        let (_, prompt) = h.owner_decision_turn("decision", Some(&obstacle)).await.unwrap().unwrap();
-        let driver = tokio::time::timeout(Duration::from_secs(12), h.dispatch(
-            "decision".into(), owner, SessionRole::OwnerDecision { obstacle: obstacle.clone() }, p.route()
-        )).await.unwrap_or_else(|_| panic!("could not dispatch {language} decision session for {action}")).unwrap();
+        let (_, prompt) = h
+            .owner_decision_turn("decision", Some(&obstacle))
+            .await
+            .unwrap()
+            .unwrap();
+        let driver = tokio::time::timeout(
+            Duration::from_secs(12),
+            h.dispatch(
+                "decision".into(),
+                owner.clone(),
+                SessionRole::OwnerDecision {
+                    obstacle: obstacle.clone(),
+                },
+                p.route(),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("could not dispatch {language} decision session for {action}"))
+        .unwrap();
         driver.prompt(&prompt.unwrap()).await.unwrap();
         let log = std::fs::read_to_string(p.0.join("prompt-log.jsonl")).unwrap();
         let frame: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
-        let decision: Value = frame["prompt"].as_array().unwrap().iter()
+        let decision: Value = frame["prompt"]
+            .as_array()
+            .unwrap()
+            .iter()
             .filter_map(|part| part["text"].as_str())
             .find_map(|text| {
                 let (_, data) = text.split_once("Blocked execution node (runtime data):\n")?;
                 serde_json::from_str(data.lines().next()?).ok()
-            }).expect("the fake peer did not receive the decision payload");
+            })
+            .expect("the fake peer did not receive the decision payload");
         assert_eq!(decision["assignment_ref"], "failed-worker");
-        assert_eq!(decision["blocker"], "Keep the existing API?");
-        assert_eq!(decision["brief_origin"], if action == "retry" {
-            "worker_brief"
-        } else {
-            "reconstructed_from_current_records"
-        });
+        assert_eq!(decision["blocker"], decision_text);
+        assert_eq!(
+            decision["brief_origin"],
+            if action == "retry" {
+                "worker_brief"
+            } else {
+                "reconstructed_from_current_records"
+            }
+        );
         let brief = &decision["assignment_brief"];
         assert_eq!(brief["assignment_ref"], decision["assignment_ref"]);
-        assert_eq!(brief["objective"], "Keep API compatible");
+        assert_eq!(
+            brief["objective"],
+            if stage_continues {
+                "Release the backend to production"
+            } else {
+                "Keep API compatible"
+            }
+        );
         assert_eq!(brief["scope"], json!(["src/api.rs"]));
         assert_eq!(brief["acceptance"]["verification_commands"], verification);
-        assert_eq!(brief["constraints"]["write_denials"]["paths"], json!(["protected.txt"]));
-        assert_eq!(brief["predecessor_reports"][0]["report_id"], "r_0123456789ab");
+        assert_eq!(
+            brief["constraints"]["write_denials"]["paths"],
+            json!(["protected.txt"])
+        );
+        assert_eq!(
+            brief["predecessor_reports"][0]["report_id"],
+            "r_0123456789ab"
+        );
         assert_eq!(brief["predecessor_reports"][0]["node"], "checks");
-        assert_eq!(brief["predecessor_reports"][0]["report_structure"], "complete");
-        let count = |kind: &str| s.read(|db| Ok(db.query_row(
-            "SELECT count(*) FROM runtime_events WHERE task_id='decision' AND type=?", [kind], |r| r.get::<_, i64>(0),
-        )?)).unwrap();
+        assert_eq!(
+            brief["predecessor_reports"][0]["report_structure"],
+            "complete"
+        );
+        let count = |kind: &str| {
+            s.read(|db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE task_id='decision' AND type=?",
+                    [kind],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap()
+        };
         if action == "retry" || action == "paged" {
             if action == "paged" {
                 let retry = json!({"obstacle":obstacle,"owner_question_id":"prior","refined_brief":"Keep it until migration.","request_key":"before"});
                 let incomplete = json!({"/result/structuredContent/code":"owner_decision_prior_answer_incomplete"});
                 checked(&driver,"list_sources",json!({"answered_after":0,"limit":1}),
                     json!({"/result/structuredContent/answered_questions/0/question_source_ref":"prior:question"}),"end_turn").await;
-                checked(&driver,"read_source",json!({"source_ref":"permission:answer"}),
-                    json!({"/result/structuredContent/code":"unknown_source_ref"}),"end_turn").await;
-                checked(&driver,"owner_decision_retry",retry.clone(),incomplete.clone(),"end_turn").await;
-                for (offset,expected) in [(0,json!({"/result/structuredContent/next_offset":2048})),
-                    (4096,json!({"/result/structuredContent/chunk":"only after the migration."}))] {
-                    checked(&driver,"read_source",json!({"source_ref":"prior:answer","offset":offset}),expected,"end_turn").await;
+                checked(
+                    &driver,
+                    "read_source",
+                    json!({"source_ref":"permission:answer"}),
+                    json!({"/result/structuredContent/code":"unknown_source_ref"}),
+                    "end_turn",
+                )
+                .await;
+                checked(
+                    &driver,
+                    "owner_decision_retry",
+                    retry.clone(),
+                    incomplete.clone(),
+                    "end_turn",
+                )
+                .await;
+                for (offset, expected) in [
+                    (0, json!({"/result/structuredContent/next_offset":2048})),
+                    (
+                        4096,
+                        json!({"/result/structuredContent/chunk":"only after the migration."}),
+                    ),
+                ] {
+                    checked(
+                        &driver,
+                        "read_source",
+                        json!({"source_ref":"prior:answer","offset":offset}),
+                        expected,
+                        "end_turn",
+                    )
+                    .await;
                 }
-                checked(&driver,"read_source",json!({"source_ref":"prior:question","limit":4}),
-                    json!({"/result/structuredContent/chunk":"Keep"}),"end_turn").await;
-                checked(&driver,"owner_decision_retry",retry.clone(),incomplete.clone(),"end_turn").await;
-                checked(&driver,"read_source",json!({"source_ref":"prior:answer","offset":2048}),
-                    json!({"/result/structuredContent/next_offset":4096}),"end_turn").await;
-                checked(&driver,"owner_decision_retry",retry,incomplete,"end_turn").await;
-                checked(&driver,"read_source",json!({"source_ref":"prior:question","offset":4}),
-                    json!({"/result/structuredContent/chunk":" the existing API?"}),"end_turn").await;
+                checked(
+                    &driver,
+                    "read_source",
+                    json!({"source_ref":"prior:question","limit":4}),
+                    json!({"/result/structuredContent/chunk":"Keep"}),
+                    "end_turn",
+                )
+                .await;
+                checked(
+                    &driver,
+                    "owner_decision_retry",
+                    retry.clone(),
+                    incomplete.clone(),
+                    "end_turn",
+                )
+                .await;
+                checked(
+                    &driver,
+                    "read_source",
+                    json!({"source_ref":"prior:answer","offset":2048}),
+                    json!({"/result/structuredContent/next_offset":4096}),
+                    "end_turn",
+                )
+                .await;
+                checked(
+                    &driver,
+                    "owner_decision_retry",
+                    retry,
+                    incomplete,
+                    "end_turn",
+                )
+                .await;
+                checked(
+                    &driver,
+                    "read_source",
+                    json!({"source_ref":"prior:question","offset":4}),
+                    json!({"/result/structuredContent/chunk":" the existing API?"}),
+                    "end_turn",
+                )
+                .await;
             }
             checked(&driver, "owner_decision_retry", json!({
                 "obstacle":obstacle,"owner_question_id":"prior","refined_brief":"Keep the existing API. No release.",
                 "request_key":"retry"
             }), json!({"/result/isError":false,"/result/structuredContent/decided_by":"coordinator",
                 "/result/structuredContent/node":"blocked"}), "end_turn").await;
-            assert_eq!(count("USER_QUESTION_REQUESTED"),0);
-            assert_eq!(count("OWNER_DECISION_ANSWERED"),0);
+            assert_eq!(count("USER_QUESTION_REQUESTED"), 0);
+            assert_eq!(count("OWNER_DECISION_ANSWERED"), 0);
         } else {
             let (question, options) = if language == "ru" {
                 ("Сохранить прежний API?", ["Сохранить", "Удалить"])
             } else {
-                ("Keep the existing API?", ["Keep it", "Remove it"])
+                (
+                    decision_text,
+                    [
+                        "Continue with staging only",
+                        "Approve the production release",
+                    ],
+                )
             };
-            let args = json!({"question":question,"options":options,"recommended":1,"request_key":"ask"});
+            let args =
+                json!({"question":question,"options":options,"recommended":1,"request_key":"ask"});
             checked(&driver, "user_question_request", args.clone(), json!({
                 "/result/isError":false, "/result/structuredContent/language":language,
                 "/result/structuredContent/question":question, "/result/structuredContent/options/0/label":options[0],
                 "/result/structuredContent/options/1":options[1],
             }), "end_turn").await;
-            checked(&driver, "user_question_request", args, json!({
-                "/result/isError":false, "/result/structuredContent/obstacle":obstacle,
-            }), "end_turn").await;
-            assert_eq!(count("USER_QUESTION_REQUESTED"),1);
+            checked(
+                &driver,
+                "user_question_request",
+                args,
+                json!({
+                    "/result/isError":false, "/result/structuredContent/obstacle":obstacle,
+                }),
+                "end_turn",
+            )
+            .await;
+            assert_eq!(count("USER_QUESTION_REQUESTED"), 1);
+            if stage_continues {
+                std::fs::write(p.0.join("stage.txt"), "Staging fixture\n").unwrap();
+                let step = h.advance("decision".into(), owner.clone()).await.unwrap();
+                assert_eq!(step["state"], "EXECUTING", "{step}");
+                let assignments = step["assignments"].as_array().unwrap();
+                assert_eq!(assignments.len(), 1, "{step}");
+                assert_eq!(assignments[0]["node"], "other");
+                let assignment = assignments[0]["assignment_ref"].as_str().unwrap();
+                let worker = h
+                    .dispatch(
+                        "decision".into(),
+                        owner.clone(),
+                        SessionRole::Worker {
+                            assignment: assignment.into(),
+                        },
+                        p.route(),
+                    )
+                    .await
+                    .unwrap();
+                checked(&worker, "command_run",
+                    json!({"argv":["/usr/bin/test","-s","stage.txt"],"request_key":"check-stage"}),
+                    json!({"/result/structuredContent/exit_code":0,"/result/structuredContent/complete":true}), "end_turn").await;
+                let observation: Value = s.read(|db| {
+                    let raw: String = db.query_row("SELECT result_json FROM runtime_requests
+                        WHERE task_id='decision' AND request_key='check-stage' AND operation='command_run'",
+                        [], |row| row.get(0))?;
+                    Ok(serde_json::from_str(&raw)?)
+                }).unwrap();
+                submit_result(&h, &worker, "decision", &owner, assignment, json!({
+                    "report":"# Stage check\n\nThe staged file is present and nonempty.",
+                    "summary":"The staging check passed.",
+                    "checks":[{"name":"Staging file is nonempty","outcome":"passed","tool_call_ref":observation["tool_call_ref"]}],
+                    "request_key":"stage-done"
+                })).await;
+                worker.shutdown().await.unwrap();
+                s.read(|db| {
+                    let (question, stage, production, dependent): (String, String, String, String) = db.query_row(
+                        "SELECT q.status, s.status, p.status, d.status FROM pending_questions q
+                          JOIN runtime_nodes s ON s.task_id=q.task_id AND s.node_id='other'
+                          JOIN runtime_nodes p ON p.task_id=q.task_id AND p.node_id='blocked'
+                          JOIN runtime_nodes d ON d.task_id=q.task_id AND d.node_id='production_check'
+                          WHERE q.task_id='decision' AND q.assignment_ref='failed-worker'",
+                        [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
+                    assert_eq!((question.as_str(), stage.as_str(), production.as_str(), dependent.as_str()),
+                        ("open", "completed", "failed", "pending"));
+                    Ok(())
+                }).unwrap();
+            }
             s.write(|db| {
                 let id: String = db.query_row("SELECT id FROM pending_questions WHERE task_id='decision' AND dedup_key=? AND assignment_ref='failed-worker'",
                     [format!("obstacle:{obstacle}")], |r| r.get(0))?;
@@ -7256,13 +9461,27 @@ async fn coordinator_owner_decision_tools_bind_the_exact_failed_worker() {
         assert_eq!(count("ASSIGNMENT_RETRIED"), 1);
         s.read(|db| {
             assert_eq!(steering::write_denials(db, "decision")?, ["protected.txt"]);
-            let rows: String = db.query_row("SELECT group_concat(node_id||':'||status, ',') FROM
-                (SELECT * FROM runtime_nodes WHERE task_id='decision' ORDER BY node_id)", [], |r| r.get(0))?;
-            assert_eq!(rows,"blocked:pending,checks:completed,other:completed");
+            let rows: String = db.query_row(
+                "SELECT group_concat(node_id||':'||status, ',') FROM
+                (SELECT * FROM runtime_nodes WHERE task_id='decision' ORDER BY node_id)",
+                [],
+                |r| r.get(0),
+            )?;
+            let expected = if stage_continues {
+                "blocked:pending,checks:completed,other:completed,production_check:pending"
+            } else {
+                "blocked:pending,checks:completed,other:completed"
+            };
+            assert_eq!(rows, expected);
             Ok(())
-        }).unwrap();
-        tokio::time::timeout(Duration::from_secs(8), driver.shutdown()).await
-            .unwrap_or_else(|_| panic!("could not settle {language} decision session after {action}")).unwrap();
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(8), driver.shutdown())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("could not settle {language} decision session after {action}")
+            })
+            .unwrap();
         close(h).await;
     }
 }
@@ -7373,12 +9592,21 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
     let encoded = serde_json::to_string(&page).unwrap();
     assert!(encoded.contains("Native public response."));
     assert!(encoded.contains("orchestrator: Fixture step"));
-    assert!(!encoded.contains("private-fixture-value"), "a thought and a credential-named argument are never retained");
-    assert!(encoded.contains("shown-fixture-input") && encoded.contains("shown-fixture-output"), "{encoded}");
+    assert!(
+        !encoded.contains("private-fixture-value"),
+        "a thought and a credential-named argument are never retained"
+    );
+    assert!(
+        encoded.contains("shown-fixture-input") && encoded.contains("shown-fixture-output"),
+        "{encoded}"
+    );
     assert!(!encoded.contains("Skills already included"));
     assert!(page.next_cursor.is_none());
     // Cortex MCP calls in both engine shapes keep their real arguments and results; only the credential-named value is masked.
-    assert_eq!(driver.prompt("native-cortex-tools").await.unwrap().updates, 5);
+    assert_eq!(
+        driver.prompt("native-cortex-tools").await.unwrap().updates,
+        5
+    );
     let rows: Vec<String> = s
         .read(|db| {
             Ok(db
@@ -7388,7 +9616,13 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
         })
         .unwrap();
     let retained = rows.join("\n");
-    for want in ["read_batch", "r_fixture", "batch result text", "report body text", "[REDACTED]"] {
+    for want in [
+        "read_batch",
+        "r_fixture",
+        "batch result text",
+        "report body text",
+        "[REDACTED]",
+    ] {
         assert!(retained.contains(want), "{want}: {retained}");
     }
     assert!(!retained.contains("hidden-fixture-token"), "{retained}");
@@ -7398,13 +9632,31 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
     let steps: Vec<Value> = page
         .items
         .iter()
-        .filter_map(|r| r.text.as_deref()?.strip_prefix("Workspace step: ").map(|s| serde_json::from_str(s).unwrap()))
+        .filter_map(|r| {
+            r.text
+                .as_deref()?
+                .strip_prefix("Workspace step: ")
+                .map(|s| serde_json::from_str(s).unwrap())
+        })
         .collect();
-    let step = |id: &str| steps.iter().rev().find(|s| s["callId"].as_str().is_some_and(|c| c.ends_with(id))).cloned().unwrap_or_else(|| panic!("{id}: {steps:?}"));
-    assert!(step(":claude-batch")["input"].as_str().unwrap().contains("r_fixture"));
+    let step = |id: &str| {
+        steps
+            .iter()
+            .rev()
+            .find(|s| s["callId"].as_str().is_some_and(|c| c.ends_with(id)))
+            .cloned()
+            .unwrap_or_else(|| panic!("{id}: {steps:?}"))
+    };
+    assert!(step(":claude-batch")["input"]
+        .as_str()
+        .unwrap()
+        .contains("r_fixture"));
     assert_eq!(step(":claude-batch")["output"], "batch result text");
     assert_eq!(step(":codex-report")["output"], "report body text");
-    assert!(step(":codex-report")["input"].as_str().unwrap().contains("r_fixture"));
+    assert!(step(":codex-report")["input"]
+        .as_str()
+        .unwrap()
+        .contains("r_fixture"));
     assert_eq!(
         h.state("runtime".into()).await.unwrap(),
         TaskState::Planning
@@ -7501,6 +9753,10 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
         .collect();
     assert!(
         joined.contains("Findings: the layout has two options and one risk."),
+        "{joined}"
+    );
+    assert!(
+        !joined.contains("I asked you a question about how to continue the task."),
         "{joined}"
     );
     assert_eq!(
@@ -7655,7 +9911,10 @@ async fn configured_external_worker_grants() {
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(30), d.prompt(expectation))
                 .await
-                .unwrap_or_else(|_| panic!("fixture {role}/{expectation}: prompt did not finish; {}", std::fs::read_to_string(p.0.join("mcp-probe")).unwrap_or_default()))
+                .unwrap_or_else(|_| panic!(
+                    "fixture {role}/{expectation}: prompt did not finish; {}",
+                    std::fs::read_to_string(p.0.join("mcp-probe")).unwrap_or_default()
+                ))
                 .unwrap_or_else(|e| panic!(
                     "fixture {role}: {e}; {}",
                     std::fs::read_to_string(p.0.join("mcp-probe")).unwrap_or_default()
@@ -7671,7 +9930,9 @@ async fn configured_external_worker_grants() {
             );
             assert!(boundary.contains("exact name advertised by the engine"));
             assert!(boundary.contains("use the engine's tool list or search if offered"));
-            assert!(boundary.contains("search the task checkout with rg or grep through command_run where available"));
+            assert!(boundary.contains(
+                "search the task checkout with rg or grep through command_run where available"
+            ));
             assert!(boundary.contains("use authorized project reads where available"));
             assert!(boundary.contains("Do not guess a tool name"));
             assert!(!boundary.contains("mcp__fixture__"));
@@ -7800,7 +10061,10 @@ async fn external_server_added_after_host_open_is_attached_and_called() {
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(30), d.prompt("read"))
             .await
-            .unwrap_or_else(|_| panic!("added server: prompt did not finish; withheld: {}", withheld()))
+            .unwrap_or_else(|_| panic!(
+                "added server: prompt did not finish; withheld: {}",
+                withheld()
+            ))
             .unwrap_or_else(|e| panic!("added server: {e}; withheld: {}", withheld()))
             .stop_reason,
         "end_turn"
@@ -7950,7 +10214,12 @@ async fn uncontained_external_server_runs_with_owner_authority() {
     // The owner opt-out is offered identically to both engines; one engine per process
     // (modes `uncontained-external-codex` and `uncontained-external-claude`).
     let claude = std::env::args().nth(1).as_deref() == Some("uncontained-external-claude");
-    uncontained_on(if claude { EngineKind::Claude } else { EngineKind::Codex }).await;
+    uncontained_on(if claude {
+        EngineKind::Claude
+    } else {
+        EngineKind::Codex
+    })
+    .await;
 }
 
 async fn uncontained_on(engine: EngineKind) {
@@ -8252,9 +10521,13 @@ async fn reopened_synthesis_feedback() -> bool {
                 .unwrap();
             if revision == 2 {
                 s.write(|db| {
-                    assert_eq!(cortex_core::lifecycle::steering::deliver_tx(db, "retry")?.len(), 1);
+                    assert_eq!(
+                        cortex_core::lifecycle::steering::undelivered(db, "retry")?.len(),
+                        1
+                    );
                     Ok(())
-                }).unwrap();
+                })
+                .unwrap();
                 let stale_answer = json!({"name":"answer_submit","arguments":{
                     "text":"The previous check still applies.","request_key":"stale-answer",
                     "not_verified":[{"item":old,"blocker":"pytest is not installed"}]
@@ -8264,14 +10537,18 @@ async fn reopened_synthesis_feedback() -> bool {
                     "/result/structuredContent/recorded":false
                 }});
                 assert_eq!(
-                    d.prompt(&format!("call:{stale_answer}")).await.unwrap().stop_reason,
+                    d.prompt(&format!("call:{stale_answer}"))
+                        .await
+                        .unwrap()
+                        .stop_reason,
                     "end_turn"
                 );
                 assert_eq!(h.state("retry".into()).await.unwrap(), TaskState::Planning);
-                s.write(|db| {
-                    cortex_core::lifecycle::steering::confirm_tx(db, "retry")?;
+                s.read(|db| {
+                    assert!(cortex_core::lifecycle::steering::undelivered(db, "retry")?.is_empty());
                     Ok(())
-                }).unwrap();
+                })
+                .unwrap();
             }
             // Permission and a valid schema cannot bypass the task-state gate; the refusal
             // is a structured tool error naming synthesis_not_expected.
@@ -8310,38 +10587,57 @@ async fn reopened_synthesis_feedback() -> bool {
                 let mut dropped = plan.clone();
                 dropped["outcomes"] = json!([{"id":"recheck","statement":"The file is rechecked"}]);
                 dropped["tasks"][0]["delivers"] = json!(["recheck"]);
-                d.prompt(&format!("call:{}", json!({"name":"plan_submit",
+                d.prompt(&format!(
+                    "call:{}",
+                    json!({"name":"plan_submit",
                     "arguments":{"request_key":"plan-dropped","plan":dropped},
                     "__fixture_expect":{"/result/isError":true,
                         "/result/structuredContent/code":"plan_outcome_dropped",
                         "/result/structuredContent/recorded":false,
                         "/result/structuredContent/missing_outcomes/0/id":"goal",
-                        "/result/structuredContent/missing_outcomes/0/statement":statement}})))
-                    .await.unwrap();
+                        "/result/structuredContent/missing_outcomes/0/statement":statement}})
+                ))
+                .await
+                .unwrap();
                 // A plan whose delivers names an undefined id is answered with that id.
                 let mut ghost = plan.clone();
                 ghost["outcomes"] = json!([{"id":"goal"}]);
                 ghost["tasks"][0]["delivers"] = json!(["goal", "ghost"]);
-                d.prompt(&format!("call:{}", json!({"name":"plan_submit",
+                d.prompt(&format!(
+                    "call:{}",
+                    json!({"name":"plan_submit",
                     "arguments":{"request_key":"plan-ghost","plan":ghost},
                     "__fixture_expect":{"/result/isError":true,
                         "/result/structuredContent/code":"plan_outcome_unknown",
                         "/result/structuredContent/recorded":false,
                         "/result/structuredContent/unknown_delivers/0/id":"ghost",
                         "/result/structuredContent/unknown_delivers/0/task":"recheck",
-                        "/result/structuredContent/defined_outcome_ids/0":"goal"}})))
-                    .await.unwrap();
+                        "/result/structuredContent/defined_outcome_ids/0":"goal"}})
+                ))
+                .await
+                .unwrap();
                 assert_eq!(h.state("retry".into()).await.unwrap(), TaskState::Planning);
                 plan["outcomes"] = json!([{"id":"goal"}]);
                 plan["tasks"][0]["delivers"] = json!(["goal"]);
             }
-            d.prompt(&call("plan_submit", json!({
-                "request_key":format!("plan-{revision}"),
-                "plan":plan
-            }))).await.unwrap();
+            d.prompt(&call(
+                "plan_submit",
+                json!({
+                    "request_key":format!("plan-{revision}"),
+                    "plan":plan
+                }),
+            ))
+            .await
+            .unwrap();
             if revision == 2 {
-                let kept = s.read(|db| cortex_core::lifecycle::plan::task_outcomes(db, "retry")).unwrap().unwrap();
-                assert_eq!(kept, vec![json!({"id":"goal","statement":"The requested change is made"})]);
+                let kept = s
+                    .read(|db| cortex_core::lifecycle::plan::task_outcomes(db, "retry"))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    kept,
+                    vec![json!({"id":"goal","statement":"The requested change is made"})]
+                );
             }
             d.shutdown().await.unwrap();
             let step = h.advance("retry".into(), o.clone()).await.unwrap();
@@ -8481,12 +10777,18 @@ async fn reopened_synthesis_feedback() -> bool {
                 // and tells the coordinator to continue the work instead.
                 let continue_now = "Nothing was recorded: the original goal is not met, so the task cannot finish. Do not synthesize unfinished work. Continue now: call replan_request and then submit a plan whose tasks deliver every outcome that is not done (keep every outcome and the unresolved verification commands), or, when only the owner can decide (for example whether to close the task as is), ask with user_question_request.";
                 for (arguments, code) in [
-                    (json!({"text":"Rechecked, but the goal is not met.",
+                    (
+                        json!({"text":"Rechecked, but the goal is not met.",
                         "not_verified":[{"item":gap,"blocker":"pytest is not installed"}],
-                        "outcomes":[{"id":"goal","status":"not_done"}]}), "completion_goal_not_met"),
-                    (json!({"text":"Rechecked.",
+                        "outcomes":[{"id":"goal","status":"not_done"}]}),
+                        "completion_goal_not_met",
+                    ),
+                    (
+                        json!({"text":"Rechecked.",
                         "not_verified":[{"item":gap,"blocker":"pytest is not installed"},
-                            {"item":"Push the branch","blocker":"not done"}]}), "not_verified_not_a_check"),
+                            {"item":"Push the branch","blocker":"not done"}]}),
+                        "not_verified_not_a_check",
+                    ),
                 ] {
                     let mut expect = json!({"/result/isError":true,
                         "/result/structuredContent/code":code,
@@ -8927,7 +11229,14 @@ async fn native_read_overlap_timing() {
     });
     let p = Project::new();
     let host = p.host().await;
-    let owner = host.create("t".into(), "Project read timing fixture".into(), "owner".into()).await.unwrap();
+    let owner = host
+        .create(
+            "t".into(),
+            "Project read timing fixture".into(),
+            "owner".into(),
+        )
+        .await
+        .unwrap();
     let store = p.store();
     let paths = ["gate-one.txt", "gate-two.txt", "gate-three.txt"];
     for path in paths {
@@ -8938,7 +11247,9 @@ async fn native_read_overlap_timing() {
         db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-backend-dev','Read fixture','[]','[\"**\"]','execution','running','a',NULL)", [])?;
         Ok(())
     }).unwrap();
-    let pipeline = cortex_core::pipeline::sync(&store, "t", None).unwrap().unwrap();
+    let pipeline = cortex_core::pipeline::sync(&store, "t", None)
+        .unwrap()
+        .unwrap();
     let race_path = "revoked-in-capture.txt";
     std::fs::write(p.0.join(race_path), "never deliver this fixture body").unwrap();
     let observed_gate = gate.clone();
@@ -8946,9 +11257,10 @@ async fn native_read_overlap_timing() {
         if path == race_path {
             let release = observed_gate.race_can_finish.lock().unwrap();
             observed_gate.race_wake.notify_one();
-            let (allowed, _) = observed_gate.race_release.wait_timeout_while(
-                release, Duration::from_secs(4), |allowed| !*allowed,
-            ).unwrap();
+            let (allowed, _) = observed_gate
+                .race_release
+                .wait_timeout_while(release, Duration::from_secs(4), |allowed| !*allowed)
+                .unwrap();
             assert!(*allowed, "owner never released the revocation race");
             return;
         }
@@ -8959,19 +11271,34 @@ async fn native_read_overlap_timing() {
             if *count == paths.len() {
                 observed_gate.all_entered.notify_all();
             } else {
-                let (end, _) = observed_gate.all_entered.wait_timeout_while(
-                    reached, Duration::from_secs(4), |current| *current != Some(paths.len()),
-                ).unwrap();
+                let (end, _) = observed_gate
+                    .all_entered
+                    .wait_timeout_while(reached, Duration::from_secs(4), |current| {
+                        *current != Some(paths.len())
+                    })
+                    .unwrap();
                 reached = end;
-                assert_eq!(*reached, Some(paths.len()), "the real read lane serialized independent paths");
+                assert_eq!(
+                    *reached,
+                    Some(paths.len()),
+                    "the real read lane serialized independent paths"
+                );
             }
         }
         drop(reached);
         std::thread::sleep(Duration::from_millis(150));
     }));
-    let worker = host.dispatch(
-        "t".into(), owner, SessionRole::Worker { assignment: "a".into() }, p.route(),
-    ).await.unwrap();
+    let worker = host
+        .dispatch(
+            "t".into(),
+            owner,
+            SessionRole::Worker {
+                assignment: "a".into(),
+            },
+            p.route(),
+        )
+        .await
+        .unwrap();
     let mut separate: Vec<Value> = paths.iter().enumerate().map(|(index,path)| json!({
         "id":format!("rpc-{index}"),"tool":"project_read","arguments":{"path":path,"line_numbers":false},
         "expect":{"/result/structuredContent/content":format!("body for {path}")},
@@ -8984,41 +11311,97 @@ async fn native_read_overlap_timing() {
         "id":item["id"].as_str().unwrap_or("list"),"tool":item["tool"],"arguments":item["arguments"]
     })).collect::<Vec<_>>();
     let mut expected_batch = serde_json::Map::new();
-    expected_batch.insert("/result/structuredContent/outcome".into(), json!("complete"));
+    expected_batch.insert(
+        "/result/structuredContent/outcome".into(),
+        json!("complete"),
+    );
     for (position, member) in members.iter().enumerate() {
-        expected_batch.insert(format!("/result/structuredContent/results/{position}/id"), member["id"].clone());
-        let result = if position < 3 { "content" } else { "reports/0/report_id" };
-        expected_batch.insert(format!("/result/structuredContent/results/{position}/result/{result}"),
-            if position < 3 { json!(format!("body for {}",paths[position])) } else { json!(pipeline) });
+        expected_batch.insert(
+            format!("/result/structuredContent/results/{position}/id"),
+            member["id"].clone(),
+        );
+        let result = if position < 3 {
+            "content"
+        } else {
+            "reports/0/report_id"
+        };
+        expected_batch.insert(
+            format!("/result/structuredContent/results/{position}/result/{result}"),
+            if position < 3 {
+                json!(format!("body for {}", paths[position]))
+            } else {
+                json!(pipeline)
+            },
+        );
     }
 
-    let run = |calls: Vec<Value>, sequential| call("__fixture_pipelined_calls", json!({"calls":calls,"sequential":sequential}));
+    let run = |calls: Vec<Value>, sequential| {
+        call(
+            "__fixture_pipelined_calls",
+            json!({"calls":calls,"sequential":sequential}),
+        )
+    };
     let started = std::time::Instant::now();
-    assert_eq!(worker.prompt(&run(separate.clone(), true)).await.unwrap().stop_reason, "end_turn");
+    assert_eq!(
+        worker
+            .prompt(&run(separate.clone(), true))
+            .await
+            .unwrap()
+            .stop_reason,
+        "end_turn"
+    );
     let sequential = started.elapsed();
     *gate.reached.lock().unwrap() = Some(0);
     let started = std::time::Instant::now();
-    assert_eq!(worker.prompt(&run(separate, false)).await.unwrap().stop_reason, "end_turn");
+    assert_eq!(
+        worker
+            .prompt(&run(separate, false))
+            .await
+            .unwrap()
+            .stop_reason,
+        "end_turn"
+    );
     let pipelined = started.elapsed();
     assert_eq!(*gate.reached.lock().unwrap(), Some(paths.len()));
     *gate.reached.lock().unwrap() = Some(0);
     let started = std::time::Instant::now();
-    assert_eq!(worker.prompt(&run(vec![json!({"id":"batch","tool":"read_batch",
-        "arguments":{"calls":members},"expect":expected_batch})], false)).await.unwrap().stop_reason, "end_turn");
+    assert_eq!(
+        worker
+            .prompt(&run(
+                vec![json!({"id":"batch","tool":"read_batch",
+        "arguments":{"calls":members},"expect":expected_batch})],
+                false
+            ))
+            .await
+            .unwrap()
+            .stop_reason,
+        "end_turn"
+    );
     let batch = started.elapsed();
     assert_eq!(*gate.reached.lock().unwrap(), Some(paths.len()));
     println!("native file lane, three actual files and a report listing, with a synthetic 150 ms/file delay: serial {} ms, separate pipelined MCP calls {} ms, one ordered read_batch {} ms; both concurrent modes reached all three capture barriers before release",
         sequential.as_millis(), pipelined.as_millis(), batch.as_millis());
-    let race = run(vec![json!({"id":"revoked-batch","tool":"read_batch","arguments":{"calls":[
+    let race = run(
+        vec![
+            json!({"id":"revoked-batch","tool":"read_batch","arguments":{"calls":[
         {"id":"report","tool":"list_reports","arguments":{"limit":5}},
         {"id":"in-flight","tool":"project_read","arguments":{"path":race_path,"line_numbers":false}}
-    ]},"expect":{"/error/data/code":"channel_authority_refused"}})], false);
+    ]},"expect":{"/error/data/code":"channel_authority_refused"}}),
+        ],
+        false,
+    );
     let revoke = async {
         gate.race_wake.notified().await;
-        store.write(|db| {
-            let channel: String = db.query_row("SELECT channel_id FROM trusted_channels WHERE task_id='t' AND role='worker'", [], |r| r.get(0))?;
-            cortex_core::channels::revoke_tx(db, &channel)
-        }).unwrap();
+        store
+            .write(|db| {
+                let channel: String = db.query_row(
+                    "SELECT channel_id FROM trusted_channels WHERE task_id='t' AND role='worker'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                cortex_core::channels::revoke_tx(db, &channel)
+            })
+            .unwrap();
         *gate.race_can_finish.lock().unwrap() = true;
         gate.race_release.notify_all();
     };
@@ -9034,18 +11417,35 @@ async fn native_read_overlap_timing() {
                 Err(error) => panic!("unreadable MCP observation: {error}"),
             }
         }
-    }).await.unwrap_or_else(|_| panic!("no MCP revocation reply reached the fake peer; ACP turn: {:?}",
-        turn.as_ref().map(|turn| turn.stop_reason.as_str()).map_err(|error| error.code())));
-    assert_eq!(evidence, json!({"id":"revoked-batch","code":"channel_authority_refused","has_result":false}));
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "no MCP revocation reply reached the fake peer; ACP turn: {:?}",
+            turn.as_ref()
+                .map(|turn| turn.stop_reason.as_str())
+                .map_err(|error| error.code())
+        )
+    });
+    assert_eq!(
+        evidence,
+        json!({"id":"revoked-batch","code":"channel_authority_refused","has_result":false})
+    );
     match turn {
         Ok(turn) => assert_eq!(turn.stop_reason, "end_turn"),
         Err(error) => assert_eq!(error.code(), "native_turn_outcome_unknown"),
     }
     use sha2::{Digest, Sha256};
     let key = format!("file-read:{:x}", Sha256::digest(race_path));
-    let coverage: i64 = store.read(|db| Ok(db.query_row(
-        "SELECT count(*) FROM runtime_requests WHERE task_id='t' AND request_key=?", [&key], |r| r.get(0),
-    )?)).unwrap();
+    let coverage: i64 = store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM runtime_requests WHERE task_id='t' AND request_key=?",
+                [&key],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
     assert_eq!(coverage, 0, "revoked read must not commit coverage");
     println!("revoked on capture lane: whole batch withheld, no sibling bodies or read coverage");
     worker.shutdown().await.unwrap();
@@ -9057,51 +11457,79 @@ async fn native_read_overlap_timing() {
 async fn pipelined_native_read_calls() {
     let p = Project::new();
     let host = p.host().await;
-    let owner = host.create("t".into(), "Pipelined MCP fixture".into(), "owner".into()).await.unwrap();
+    let owner = host
+        .create("t".into(), "Pipelined MCP fixture".into(), "owner".into())
+        .await
+        .unwrap();
     let store = p.store();
     store.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
         db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-backend-dev','Read fixture','[]','[\"**\"]','execution','running','a',NULL)", [])?;
         Ok(())
     }).unwrap();
-    for (name, body) in [("native.txt", "native-direct"), ("batch.txt", "native-batch"), ("unused.txt", "preflight-must-withhold")] {
+    for (name, body) in [
+        ("native.txt", "native-direct"),
+        ("batch.txt", "native-batch"),
+        ("unused.txt", "preflight-must-withhold"),
+    ] {
         std::fs::write(p.0.join(name), body).unwrap();
     }
-    let pipeline = cortex_core::pipeline::sync(&store, "t", None).unwrap().unwrap();
-    let worker = host.dispatch(
-        "t".into(), owner, SessionRole::Worker { assignment: "a".into() }, p.route(),
-    ).await.unwrap();
+    let pipeline = cortex_core::pipeline::sync(&store, "t", None)
+        .unwrap()
+        .unwrap();
+    let worker = host
+        .dispatch(
+            "t".into(),
+            owner,
+            SessionRole::Worker {
+                assignment: "a".into(),
+            },
+            p.route(),
+        )
+        .await
+        .unwrap();
     let started = std::time::Instant::now();
-    let prompt = call("__fixture_pipelined_calls", json!({"calls":[
-        {"id":"file-A","tool":"project_read","arguments":{"path":"native.txt","line_numbers":false},
-            "expect":{"/result/structuredContent/content":"native-direct"}},
-        {"id":42,"tool":"list_reports","arguments":{"limit":5},
-            "expect":{"/result/structuredContent/reports/0/report_id":pipeline}},
-        {"id":"isolated","tool":"project_read","arguments":{"path":"../invalid.txt"},
-            "expect":{"/result/structuredContent/code":"private_or_invalid_path"}},
-        {"id":"batch","tool":"read_batch","arguments":{"calls":[
-            {"id":"first","tool":"list_reports","arguments":{"limit":5}},
-            {"id":"deny","tool":"project_read","arguments":{"path":".cortex-dev/cortex.sqlite3"}},
-            {"id":"third","tool":"project_read","arguments":{"path":"batch.txt","line_numbers":false}}
-        ]},"expect":{"/result/structuredContent/outcome":"incomplete",
-            "/result/structuredContent/results/0/id":"first","/result/structuredContent/results/0/result/reports/0/report_id":pipeline,
-            "/result/structuredContent/results/1/id":"deny","/result/structuredContent/results/1/status":"error",
-            "/result/structuredContent/results/2/id":"third","/result/structuredContent/results/2/result/content":"native-batch"}},
-        {"id":"preflight","tool":"read_batch","arguments":{"calls":[
-            {"id":"first","tool":"project_read","arguments":{"path":"unused.txt"}},
-            {"id":"duplicate","tool":"list_reports","arguments":{}},
-            {"id":"duplicate","tool":"list_reports","arguments":{}}
-        ]},"expect":{"/result/structuredContent/code":"invalid_arguments","/result/structuredContent/field":"calls[2].id"}}
-    ]}));
-    assert_eq!(worker.prompt(&prompt).await.unwrap().stop_reason, "end_turn");
-    let coverage: Vec<String> = store.read(|db| {
-        let mut q = db.prepare("SELECT request_key FROM runtime_requests
-            WHERE operation='native_file_read' ORDER BY 1")?;
-        let rows = q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        Ok(rows)
-    }).unwrap();
+    let prompt = call(
+        "__fixture_pipelined_calls",
+        json!({"calls":[
+            {"id":"file-A","tool":"project_read","arguments":{"path":"native.txt","line_numbers":false},
+                "expect":{"/result/structuredContent/content":"native-direct"}},
+            {"id":42,"tool":"list_reports","arguments":{"limit":5},
+                "expect":{"/result/structuredContent/reports/0/report_id":pipeline}},
+            {"id":"isolated","tool":"project_read","arguments":{"path":"../invalid.txt"},
+                "expect":{"/result/structuredContent/code":"private_or_invalid_path"}},
+            {"id":"batch","tool":"read_batch","arguments":{"calls":[
+                {"id":"first","tool":"list_reports","arguments":{"limit":5}},
+                {"id":"deny","tool":"project_read","arguments":{"path":".cortex-dev/cortex.sqlite3"}},
+                {"id":"third","tool":"project_read","arguments":{"path":"batch.txt","line_numbers":false}}
+            ]},"expect":{"/result/structuredContent/outcome":"incomplete",
+                "/result/structuredContent/results/0/id":"first","/result/structuredContent/results/0/result/reports/0/report_id":pipeline,
+                "/result/structuredContent/results/1/id":"deny","/result/structuredContent/results/1/status":"error",
+                "/result/structuredContent/results/2/id":"third","/result/structuredContent/results/2/result/content":"native-batch"}},
+            {"id":"preflight","tool":"read_batch","arguments":{"calls":[
+                {"id":"first","tool":"project_read","arguments":{"path":"unused.txt"}},
+                {"id":"duplicate","tool":"list_reports","arguments":{}},
+                {"id":"duplicate","tool":"list_reports","arguments":{}}
+            ]},"expect":{"/result/structuredContent/code":"invalid_arguments","/result/structuredContent/field":"calls[2].id"}}
+        ]}),
+    );
+    assert_eq!(
+        worker.prompt(&prompt).await.unwrap().stop_reason,
+        "end_turn"
+    );
+    let coverage: Vec<String> = store
+        .read(|db| {
+            let mut q = db.prepare(
+                "SELECT request_key FROM runtime_requests
+            WHERE operation='native_file_read' ORDER BY 1",
+            )?;
+            let rows = q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
     use sha2::{Digest, Sha256};
-    let mut expected = ["batch.txt", "native.txt"].map(|path| format!("file-read:{:x}", Sha256::digest(path)));
+    let mut expected =
+        ["batch.txt", "native.txt"].map(|path| format!("file-read:{:x}", Sha256::digest(path)));
     expected.sort();
     assert_eq!(coverage, expected);
     println!("native fake ACP worker: five separate MCP IDs, ordered batch, denied private reads and preflight isolation ({} ms)", started.elapsed().as_millis());
@@ -9111,6 +11539,211 @@ async fn pipelined_native_read_calls() {
 
 /// Recovery reads, preflight, directory/delete/skill-link effects and the
 /// structured tool errors, all through the real gateway with the fake engine.
+async fn read_batch_original_size_and_image_delivery() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use cortex_core::store::documents::{Publication, Publisher};
+    use sha2::{Digest, Sha256};
+
+    let p = Project::new();
+    let host = p.host().await;
+    let owner = host
+        .create("t".into(), "Batch delivery fixture".into(), "owner".into())
+        .await
+        .unwrap();
+    let store = p.store();
+    let driver = host
+        .dispatch("t".into(), owner, SessionRole::Coordinator, p.route())
+        .await
+        .unwrap();
+    let reply_path = p.0.join(".cortex-dev/fixture-tool-reply.json");
+    let invoke = async |name: &str, args: Value| {
+        let prompt = format!(
+            "call:{}",
+            json!({
+                "name":name, "arguments":args, "__fixture_capture_reply":true,
+            })
+        );
+        assert_eq!(
+            driver.prompt(&prompt).await.unwrap().stop_reason,
+            "end_turn",
+            "{name}"
+        );
+        let reply: Value = serde_json::from_slice(&std::fs::read(&reply_path).unwrap()).unwrap();
+        std::fs::remove_file(&reply_path).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{name}");
+        reply["result"].clone()
+    };
+
+    let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf2kAAAAASUVORK5CYII=";
+    let image_bytes = STANDARD.decode(image).unwrap();
+    std::fs::write(p.0.join("fixture.png"), &image_bytes).unwrap();
+    std::fs::write(p.0.join("fixture.txt"), "Inline text").unwrap();
+    let image_args = json!({"path":"fixture.png"});
+    let mut calls = vec![
+        json!({"id":"text","tool":"project_read","arguments":{"path":"fixture.txt","line_numbers":false}}),
+        json!({"id":"image","tool":"project_read","arguments":image_args}),
+    ];
+    let mut expected = Vec::new();
+    let publisher = Publisher::new(&store);
+    let publish = |key: &str, artifacts: Value| {
+        let draft = publisher
+            .create_draft("t", "runtime", "general", key)
+            .unwrap();
+        let markdown = format!(
+            "{}\n\n# Unicode fixture\n\nПример 🙂\n",
+            draft.markdown.lines().next().unwrap()
+        );
+        publisher
+            .write_draft("t", "runtime", &draft.draft_id, &markdown)
+            .unwrap();
+        let report = publisher
+            .publish(
+                "t",
+                "runtime",
+                &draft.draft_id,
+                key,
+                Publication {
+                    title: "Boundary report",
+                    summary: "Batch boundary fixture",
+                    author: "runtime",
+                    source_revision: 0,
+                    artifacts,
+                },
+            )
+            .unwrap();
+        (json!({"report_id":report.report_id}), markdown)
+    };
+    let read_output = async |id: &str, size: usize| {
+        let mut assembled = Vec::new();
+        loop {
+            let reply = invoke(
+                "read_large_output",
+                json!({
+                    "large_output_id":id, "offset":assembled.len(), "limit":8192,
+                }),
+            )
+            .await;
+            let page = &reply["structuredContent"];
+            assert_eq!(page["byte_count"], size);
+            assert_eq!(page["integrity_verified"], true);
+            let chunk = page["chunk"].as_str().unwrap();
+            match page["encoding"].as_str().unwrap() {
+                "utf-8" => assembled.extend_from_slice(chunk.as_bytes()),
+                "base64" => assembled.extend(STANDARD.decode(chunk).unwrap()),
+                encoding => panic!("unexpected encoding {encoding}"),
+            }
+            if page["next_offset"].is_null() {
+                break;
+            }
+            assert_eq!(page["next_offset"], assembled.len());
+            assert!(assembled.len() < size);
+        }
+        assembled
+    };
+    let artifacts = |mut padding: usize| {
+        let entries = (0..8)
+            .map(|index| {
+                let extra = padding.min(4095);
+                padding -= extra;
+                json!({"reference":"x".repeat(1 + extra),"version":format!("v{index}")})
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(padding, 0);
+        json!(entries)
+    };
+    // Measure a real publication before choosing the padding for the next four
+    // reports. IDs, hashes, timestamps and markdown lengths have fixed widths.
+    let (calibration, _) = publish("calibration", artifacts(0));
+    let native = invoke("read_report", calibration).await;
+    let base_len = serde_json::to_vec(&native["structuredContent"])
+        .unwrap()
+        .len();
+    for (index, size) in [6144, 6145, 32768, 32769].into_iter().enumerate() {
+        let key = format!("boundary-{index}");
+        let report_artifacts = artifacts(size - base_len);
+        let (args, markdown) = publish(&key, report_artifacts.clone());
+        let direct = invoke("read_report", args.clone()).await;
+        let native = &direct["structuredContent"];
+        let bytes = if size > 32768 {
+            assert_eq!(native["deferred"], true);
+            read_output(native["large_output_id"].as_str().unwrap(), size).await
+        } else {
+            serde_json::to_vec(native).unwrap()
+        };
+        assert_eq!(bytes.len(), size);
+        let report: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(report["report_id"], args["report_id"]);
+        assert_eq!(report["markdown"], markdown);
+        assert_eq!(report["artifacts"], report_artifacts);
+        calls.push(json!({"id":key,"tool":"read_report","arguments":args}));
+        expected.push(bytes);
+    }
+
+    let retention_count = || {
+        store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM large_outputs WHERE task_id='t'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    let before = retention_count();
+    let batch = invoke("read_batch", json!({"calls":calls})).await;
+    let envelope = &batch["structuredContent"];
+    assert_eq!(envelope["outcome"], "complete");
+    assert_eq!(envelope["executed_count"], 6);
+    assert_eq!(envelope["returned_count"], 2);
+    assert_eq!(envelope["deferred_count"], 4);
+    let members = envelope["results"].as_array().unwrap();
+    assert_eq!(members.len(), 6);
+    assert_eq!(members[0]["status"], "ok");
+    assert_eq!(members[0]["result"]["content"], "Inline text");
+    let image_item = &members[1];
+    assert_eq!(image_item["status"], "deferred");
+    assert_eq!(image_item["reason"], "image_requires_individual_read");
+    assert!(image_item["hint"]
+        .as_str()
+        .unwrap()
+        .contains("Call project_read individually with the same arguments"));
+    assert!(image_item.get("large_output_id").is_none());
+    assert_eq!(image_item["result"]["size_bytes"], image_bytes.len());
+    assert_eq!(
+        image_item["result"]["sha256"],
+        format!("{:x}", Sha256::digest(&image_bytes))
+    );
+    let direct = invoke("project_read", image_args).await;
+    assert_eq!(
+        direct["content"][1],
+        json!({"type":"image","mimeType":"image/png","data":image})
+    );
+
+    assert_eq!(members[2]["status"], "ok");
+    assert_eq!(
+        serde_json::to_vec(&members[2]["result"]).unwrap(),
+        expected[0]
+    );
+    for (index, (member, bytes)) in members[3..].iter().zip(&expected[1..]).enumerate() {
+        assert_eq!(member["id"], format!("boundary-{}", index + 1));
+        assert_eq!(member["status"], "deferred");
+        assert_eq!(member["byte_count"], bytes.len());
+        let output = member["large_output_id"].as_str().unwrap();
+        let digest = member["result_sha256"].as_str().unwrap();
+        let assembled = read_output(output, bytes.len()).await;
+        assert_eq!(&assembled, bytes);
+        assert_eq!(format!("{:x}", Sha256::digest(&assembled)), digest);
+    }
+    assert_eq!(
+        retention_count() - before,
+        3,
+        "one retained original per deferred batch document"
+    );
+    driver.shutdown().await.unwrap();
+    close(host).await;
+}
+
 async fn recovery_project_operations_and_structured_tool_errors() {
     async fn checked(
         d: &workspace_service::native_sessions::SessionDriver,
@@ -9119,10 +11752,18 @@ async fn recovery_project_operations_and_structured_tool_errors() {
         expected: Value,
         stop: &str,
     ) {
-        let batch_members = args["calls"].as_array().map(|calls| calls.iter()
-            .filter_map(|call| call["id"].as_str()).collect::<Vec<_>>().join(","));
-        let target = args["request_key"].as_str().or_else(|| args["path"].as_str())
-            .or(batch_members.as_deref()).unwrap_or("-");
+        let batch_members = args["calls"].as_array().map(|calls| {
+            calls
+                .iter()
+                .filter_map(|call| call["id"].as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+        let target = args["request_key"]
+            .as_str()
+            .or_else(|| args["path"].as_str())
+            .or(batch_members.as_deref())
+            .unwrap_or("-");
         let prompt = format!(
             "call:{}",
             json!({"name":name,"arguments":args,"__fixture_expect":expected})
@@ -9268,30 +11909,60 @@ async fn recovery_project_operations_and_structured_tool_errors() {
     std::fs::write(p.0.join(source), reference).unwrap();
     std::fs::write(p.0.join(&target), "public fixture").unwrap();
     std::os::unix::fs::symlink("narration", p.0.join("episode/linked")).unwrap();
-    checked(&d, "project_read", json!({"path":target,"line_numbers":false}),
+    checked(
+        &d,
+        "project_read",
+        json!({"path":target,"line_numbers":false}),
         json!({"/result/isError":false,"/result/structuredContent/path":target,
-            "/result/structuredContent/content":"public fixture"}), "end_turn").await;
+            "/result/structuredContent/content":"public fixture"}),
+        "end_turn",
+    )
+    .await;
     let refused = [
         (format!("{parent}/{reference}"), "private_or_invalid_path"),
         ("../outside.txt".into(), "private_or_invalid_path"),
         ("episode/linked/U01.receipt.json".into(), "symlink_refused"),
     ];
     for (path, code) in &refused {
-        checked(&d, "project_read", json!({"path":path}),
+        checked(
+            &d,
+            "project_read",
+            json!({"path":path}),
             json!({"/result/isError":true,"/result/structuredContent/code":code,
-                "/result/structuredContent/field":"path"}), "end_turn").await;
+                "/result/structuredContent/field":"path"}),
+            "end_turn",
+        )
+        .await;
     }
-    checked(&d, "project_read", json!({"path":".cortex-dev/cortex.sqlite3"}),
-        json!({"/result/isError":true}), "end_turn").await;
-    let mut calls = vec![json!({"id":"sibling","tool":"project_read","arguments":{"path":target,"line_numbers":false}})];
+    checked(
+        &d,
+        "project_read",
+        json!({"path":".cortex-dev/cortex.sqlite3"}),
+        json!({"/result/isError":true}),
+        "end_turn",
+    )
+    .await;
+    let mut calls = vec![
+        json!({"id":"sibling","tool":"project_read","arguments":{"path":target,"line_numbers":false}}),
+    ];
     let mut expected = json!({"/result/isError":true,"/result/structuredContent/outcome":"incomplete",
         "/result/structuredContent/results/0/status":"ok",
         "/result/structuredContent/results/0/result/content":"public fixture"});
     for (index, (path, code)) in refused.iter().enumerate() {
-        calls.push(json!({"id":format!("bad{index}"),"tool":"project_read","arguments":{"path":path}}));
-        expected[format!("/result/structuredContent/results/{}/error/code", index + 1)] = json!(code);
+        calls.push(
+            json!({"id":format!("bad{index}"),"tool":"project_read","arguments":{"path":path}}),
+        );
+        expected[format!("/result/structuredContent/results/{}/error/code", index + 1)] =
+            json!(code);
     }
-    checked(&d, "read_batch", json!({"calls":calls}), expected, "end_turn").await;
+    checked(
+        &d,
+        "read_batch",
+        json!({"calls":calls}),
+        expected,
+        "end_turn",
+    )
+    .await;
 
     // Newly batchable reads run through their own handlers. A private path is refused
     // inside the batch (a direct project_read of it is decided by the runtime and
@@ -9324,12 +11995,19 @@ async fn recovery_project_operations_and_structured_tool_errors() {
     // Pagination alone is a successful delivery. Consume the exact native cursor
     // without inventing a batch-level continuation.
     std::fs::write(p.0.join("paged.txt"), "first\nsecond\n").unwrap();
-    checked(&d, "read_batch", json!({"calls":[
-        {"id":"page","tool":"project_read","arguments":{"path":"paged.txt","limit":1}}
-    ]}), json!({"/result/isError":false,"/result/structuredContent/outcome":"complete",
+    checked(
+        &d,
+        "read_batch",
+        json!({"calls":[
+            {"id":"page","tool":"project_read","arguments":{"path":"paged.txt","limit":1}}
+        ]}),
+        json!({"/result/isError":false,"/result/structuredContent/outcome":"complete",
         "/result/structuredContent/results/0/status":"ok",
         "/result/structuredContent/results/0/result/complete":false,
-        "/result/structuredContent/results/0/result/next_offset":2}), "end_turn").await;
+        "/result/structuredContent/results/0/result/next_offset":2}),
+        "end_turn",
+    )
+    .await;
     checked(&d, "read_batch", json!({"calls":[
         {"id":"page","tool":"project_read","arguments":{"path":"paged.txt","offset":2,"limit":1}}
     ]}), json!({"/result/isError":false,"/result/structuredContent/results/0/result/content":"2\tsecond\n",
@@ -9400,15 +12078,27 @@ async fn recovery_project_operations_and_structured_tool_errors() {
             Ok(db.query_row("SELECT id,filename,source_ref FROM large_outputs WHERE task_id='t' ORDER BY rowid DESC LIMIT 1",
                 [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?)
         }).unwrap();
-        let original = std::fs::read(s.key().directory().join("t/.native-output").join(&filename)).unwrap();
-        assert_eq!(format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&original)), digest);
+        let original =
+            std::fs::read(s.key().directory().join("t/.native-output").join(&filename)).unwrap();
+        assert_eq!(
+            format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&original)),
+            digest
+        );
         let full = std::str::from_utf8(&original).unwrap();
         assert!(original.len() > 6144);
         checked(&d, "read_large_output", json!({"large_output_id":retained}),
             json!({"/result/isError":false,"/result/structuredContent/complete":true,
                 "/result/structuredContent/next_offset":null,"/result/structuredContent/chunk":full}), "end_turn").await;
-        let retention_count = || s.read(|db| Ok(db.query_row(
-            "SELECT count(*) FROM large_outputs WHERE task_id='t'", [], |r| r.get::<_, i64>(0))?)).unwrap();
+        let retention_count = || {
+            s.read(|db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM large_outputs WHERE task_id='t'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap()
+        };
         let before = retention_count();
         // Begin with the screenshot shape (a default-size retained read mixed
         // with another read), then consume each asserted byte cursor in order.
@@ -9416,10 +12106,17 @@ async fn recovery_project_operations_and_structured_tool_errors() {
         for (page, bytes) in original.chunks(1536).enumerate() {
             let start = page * 1536;
             let end = start + bytes.len();
-            let next = if end < original.len() { json!(end) } else { Value::Null };
+            let next = if end < original.len() {
+                json!(end)
+            } else {
+                Value::Null
+            };
             let (encoding, chunk) = match std::str::from_utf8(bytes) {
                 Ok(text) => ("utf-8", text.to_owned()),
-                Err(_) => ("base64", base64::engine::general_purpose::STANDARD.encode(bytes)),
+                Err(_) => (
+                    "base64",
+                    base64::engine::general_purpose::STANDARD.encode(bytes),
+                ),
             };
             let mut args = json!({"large_output_id":retained,"offset":start});
             if page != 0 {
@@ -9441,7 +12138,11 @@ async fn recovery_project_operations_and_structured_tool_errors() {
                     "/result/structuredContent/results/1/result/encoding":encoding,
                     "/result/structuredContent/results/1/result/chunk":chunk}), "end_turn").await;
         }
-        assert_eq!(retention_count(), before, "continuations never spool a new result");
+        assert_eq!(
+            retention_count(),
+            before,
+            "continuations never spool a new result"
+        );
         // An item error still makes the batch incomplete and an MCP error.
         checked(&d, "read_batch", json!({"calls":[{"id":"big","tool":"read_report","arguments":{"report_id":large.report_id}},
             {"id":"gone","tool":"read_report","arguments":{"report_id":"r_000000000000"}}]}),
@@ -9456,17 +12157,29 @@ async fn recovery_project_operations_and_structured_tool_errors() {
     use cortex_core::store::owner_file_leases as leases;
     let checkout = leases::Checkout::identify(&p.0).unwrap();
     let epoch = leases::EditorEpoch::new();
-    let editor = leases::Editor { epoch: &epoch, session: "fixture-editor" };
+    let editor = leases::Editor {
+        epoch: &epoch,
+        session: "fixture-editor",
+    };
     // Model an effect that reaches the gateway after a lease was granted,
     // independent of whether normal scheduler admission would have held it.
     std::fs::create_dir_all(p.0.join(".claude/skills")).unwrap();
     std::fs::create_dir_all(p.0.join(".agents/skills/lease-demo")).unwrap();
     std::fs::write(p.0.join(".agents/skills/lease-demo/SKILL.md"), "fixture").unwrap();
-    let held = ["src/file.txt", "src/fenced-dir", ".claude/skills/lease-demo"].map(|p| leases::RelativePath::new(p).unwrap());
-    let token = s.write(|db| {
-        leases::activate_editor_tx(db, &epoch)?;
-        held.iter().map(|path| leases::acquire_tx(db, editor, &checkout, path)).collect::<cortex_core::CoreResult<Vec<_>>>()
-    }).unwrap();
+    let held = [
+        "src/file.txt",
+        "src/fenced-dir",
+        ".claude/skills/lease-demo",
+    ]
+    .map(|p| leases::RelativePath::new(p).unwrap());
+    let token = s
+        .write(|db| {
+            leases::activate_editor_tx(db, &epoch)?;
+            held.iter()
+                .map(|path| leases::acquire_tx(db, editor, &checkout, path))
+                .collect::<cortex_core::CoreResult<Vec<_>>>()
+        })
+        .unwrap();
     s.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
         db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-backend-dev','Work','[]','[\"src\",\".claude\",\".gitignore\"]','execution','running','a',NULL)", [])?;
@@ -9495,11 +12208,26 @@ async fn recovery_project_operations_and_structured_tool_errors() {
     )
     .await;
     let fenced = [
-        ("project_write", json!({"path":"src/file.txt","content":"bad","expected_sha256":file_sha,"request_key":"lease-write"})),
-        ("project_edit", json!({"path":"src/file.txt","edits":[{"old_string":"remove me","new_string":"bad"}],"request_key":"lease-edit"})),
-        ("project_delete", json!({"path":"src/file.txt","expected_sha256":file_sha,"request_key":"lease-delete"})),
-        ("project_mkdir", json!({"path":"src/fenced-dir","request_key":"lease-mkdir"})),
-        ("project_skill_link", json!({"action":"link","name":"lease-demo","request_key":"lease-link"})),
+        (
+            "project_write",
+            json!({"path":"src/file.txt","content":"bad","expected_sha256":file_sha,"request_key":"lease-write"}),
+        ),
+        (
+            "project_edit",
+            json!({"path":"src/file.txt","edits":[{"old_string":"remove me","new_string":"bad"}],"request_key":"lease-edit"}),
+        ),
+        (
+            "project_delete",
+            json!({"path":"src/file.txt","expected_sha256":file_sha,"request_key":"lease-delete"}),
+        ),
+        (
+            "project_mkdir",
+            json!({"path":"src/fenced-dir","request_key":"lease-mkdir"}),
+        ),
+        (
+            "project_skill_link",
+            json!({"action":"link","name":"lease-demo","request_key":"lease-link"}),
+        ),
     ];
     for replay in [false, true] {
         if replay {
@@ -9508,7 +12236,8 @@ async fn recovery_project_operations_and_structured_tool_errors() {
                     leases::release_tx(db, editor, &checkout, path, token.expose())?;
                 }
                 Ok(())
-            }).unwrap();
+            })
+            .unwrap();
         }
         for (name, args) in &fenced {
             checked(&w, name, args.clone(), json!({
@@ -9517,12 +12246,21 @@ async fn recovery_project_operations_and_structured_tool_errors() {
                 "/result/structuredContent/hint":"The owner is editing this file in Code. Leave it unchanged and report the conflict. Read it again after the lease is released before making a new request."
             }), "end_turn").await;
         }
-        assert_eq!(std::fs::read(p.0.join("src/file.txt")).unwrap(), b"remove me");
+        assert_eq!(
+            std::fs::read(p.0.join("src/file.txt")).unwrap(),
+            b"remove me"
+        );
         assert!(!p.0.join("src/fenced-dir").exists());
         assert!(!p.0.join(".claude/skills/lease-demo").exists());
     }
-    checked(&w, "project_mkdir", json!({"path":"src/fenced-dir","request_key":"after-lease"}),
-        json!({"/result/structuredContent/created":true}), "end_turn").await;
+    checked(
+        &w,
+        "project_mkdir",
+        json!({"path":"src/fenced-dir","request_key":"after-lease"}),
+        json!({"/result/structuredContent/created":true}),
+        "end_turn",
+    )
+    .await;
 
     // A fully rendered text page exceeds the batch inline bound: the batch trims the
     // page to fit inline and records only what it returned.
@@ -9836,9 +12574,15 @@ async fn recovery_project_operations_and_structured_tool_errors() {
     std::fs::write(p.0.join(".gitignore"), "target/\n").unwrap();
     let ignore_sha = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(b"target/\n"));
     // Root .gitignore deletion preserves the channel's store exclusion.
-    checked(&w, "project_delete", json!({"path":".gitignore","expected_sha256":ignore_sha}),
+    checked(
+        &w,
+        "project_delete",
+        json!({"path":".gitignore","expected_sha256":ignore_sha}),
         json!({"/result/isError":false,"/result/structuredContent/deleted":false,
-            "/result/structuredContent/gitignore_guard":true}), "end_turn").await;
+            "/result/structuredContent/gitignore_guard":true}),
+        "end_turn",
+    )
+    .await;
     assert_eq!(
         std::fs::read_to_string(p.0.join(".gitignore")).unwrap(),
         "/.cortex-dev/\n"
@@ -9867,20 +12611,43 @@ async fn linked_checkout_command_journey() {
     let home = Project::new_at(&scratch.0, "engine-home");
     std::fs::create_dir(home.0.join(".claude")).unwrap();
     let git = |argv: &[&str]| {
-        let out = std::process::Command::new("/usr/bin/git").args(argv).current_dir(&p.0)
-            .env_clear().env("PATH", "/usr/bin:/bin").env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
-        assert!(out.status.success(), "{argv:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let out = std::process::Command::new("/usr/bin/git")
+            .args(argv)
+            .current_dir(&p.0)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{argv:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
     git(&["init", "-q"]);
     std::fs::write(p.0.join("fixture.txt"), "checkout bytes\n").unwrap();
     git(&["add", "fixture.txt"]);
-    git(&["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "base",
+    ]);
     let store = Store::open(p.key(), OpenMode::Initialize).unwrap();
-    store.write(|db| {
-        db.execute("INSERT INTO workspace_projects VALUES ('p',?,'owner','now',1)", [p.0.to_str()])?;
-        Ok(())
-    }).unwrap();
+    store
+        .write(|db| {
+            db.execute(
+                "INSERT INTO workspace_projects VALUES ('p',?,'owner','now',1)",
+                [p.0.to_str()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let make = |id: &str| {
         use cortex_core::workspace::{create_draft, start_native_worktree, worktrees::resolve};
         let draft = create_draft(&store, "p", "owner", &json!({
@@ -9888,14 +12655,22 @@ async fn linked_checkout_command_journey() {
             "actorId":"owner","operation":"tasks.create","target":"p","expectedVersion":"0","ownerEpoch":null,
             "payload":{"description":format!("Linked task {id}"),"checkout":{"kind":"worktree"}}
         })).unwrap();
-        let started = start_native_worktree(&store, "p", "owner", &json!({
-            "protocol":{"major":1,"minor":8},"requestId":format!("start-{id}"),"projectId":"p",
-            "actorId":"owner","operation":"tasks.start","target":draft.receipt["target"],
-            "expectedVersion":"1","ownerEpoch":null,"payload":{}
-        }), &trees.0).unwrap();
+        let started = start_native_worktree(
+            &store,
+            "p",
+            "owner",
+            &json!({
+                "protocol":{"major":1,"minor":8},"requestId":format!("start-{id}"),"projectId":"p",
+                "actorId":"owner","operation":"tasks.start","target":draft.receipt["target"],
+                "expectedVersion":"1","ownerEpoch":null,"payload":{}
+            }),
+            &trees.0,
+        )
+        .unwrap();
         let task = started["task"].as_str().unwrap().to_owned();
         let owner = cortex_core::ownership::OwnerEpoch {
-            owner:"owner".into(), epoch:started["owner"]["epoch"].as_i64().unwrap(),
+            owner: "owner".into(),
+            epoch: started["owner"]["epoch"].as_i64().unwrap(),
         };
         let checkout = resolve(&store, &task, &owner).unwrap().worktree.unwrap();
         (task, owner, checkout)
@@ -9923,25 +12698,58 @@ async fn linked_checkout_command_journey() {
     std::fs::create_dir(&subdir).unwrap();
     let key = p.key();
     let state_path = state.0.clone();
-    let host = tokio::task::spawn_blocking(move || NativeHost::open_workspace(key, Default::default(), state_path))
-        .await.unwrap().unwrap();
+    let host = tokio::task::spawn_blocking(move || {
+        NativeHost::open_workspace(key, Default::default(), state_path)
+    })
+    .await
+    .unwrap()
+    .unwrap();
     let mut route = p.legacy_route();
     route.launch.native_home = home.0.clone();
     route.launch.credential_directory = home.0.join(".claude");
-    route.launch.base_environment.insert("PATH".into(), "/usr/bin:/bin".into());
-    let driver = host.dispatch(task.clone(), owner.clone(), SessionRole::Worker { assignment }, route.clone()).await.unwrap();
-    async fn probe(driver: &workspace_service::native_sessions::SessionDriver, name: &str, args: Value, expected: Value) {
+    route
+        .launch
+        .base_environment
+        .insert("PATH".into(), "/usr/bin:/bin".into());
+    let driver = host
+        .dispatch(
+            task.clone(),
+            owner.clone(),
+            SessionRole::Worker { assignment },
+            route.clone(),
+        )
+        .await
+        .unwrap();
+    async fn probe(
+        driver: &workspace_service::native_sessions::SessionDriver,
+        name: &str,
+        args: Value,
+        expected: Value,
+    ) {
         let key = args["request_key"].as_str().unwrap_or("-").to_owned();
-        let prompt = format!("call:{}", json!({"name":name,"arguments":args,"__fixture_expect":expected}));
-        tokio::time::timeout(Duration::from_secs(20), driver.prompt(&prompt)).await
+        let prompt = format!(
+            "call:{}",
+            json!({"name":name,"arguments":args,"__fixture_expect":expected})
+        );
+        tokio::time::timeout(Duration::from_secs(20), driver.prompt(&prompt))
+            .await
             .unwrap_or_else(|_| panic!("{name} {key} did not settle"))
             .unwrap_or_else(|e| panic!("{name} {key}: {e:?}"));
     }
-    probe(&driver, "project_read", json!({"path":"fixture.txt","line_numbers":false}),
-        json!({"/result/structuredContent/content":"checkout bytes\n"})).await;
+    probe(
+        &driver,
+        "project_read",
+        json!({"path":"fixture.txt","line_numbers":false}),
+        json!({"/result/structuredContent/content":"checkout bytes\n"}),
+    )
+    .await;
     let main_only = p.0.join("main-only");
     std::fs::write(&main_only, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&main_only, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(
+        &main_only,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
     probe(&driver, "check_preflight", json!({"argv":["/usr/bin/git","diff","--check","HEAD"]}),
         json!({"/result/structuredContent/available":true,"/result/structuredContent/evidence":false})).await;
     probe(&driver, "check_preflight", json!({"argv":[main_only]}),
@@ -9966,19 +12774,55 @@ async fn linked_checkout_command_journey() {
         json!({"/result/structuredContent/exit_code":0,"/result/structuredContent/cwd":subdir,
             "/result/structuredContent/checkout/id":checkout.id})).await;
     for (name, args, error) in [
-        ("command_run", json!({"argv":["/usr/bin/true"],"cwd":p.0,"request_key":"main-cwd"}), "worktree_command_cwd_refused"),
-        ("command_run", json!({"argv":["/usr/bin/true"],"cwd":sibling.path,"request_key":"sibling-cwd"}), "worktree_command_cwd_refused"),
-        ("command_run", json!({"argv":["sudo","/usr/bin/true"],"request_key":"sudo"}), "worktree_host_effect_unavailable"),
-        ("outside_write", json!({"path":p.0.join("docs/tmp/new.txt"),"content":"x","request_key":"outside-write"}), "worktree_host_effect_unavailable"),
+        (
+            "command_run",
+            json!({"argv":["/usr/bin/true"],"cwd":p.0,"request_key":"main-cwd"}),
+            "worktree_command_cwd_refused",
+        ),
+        (
+            "command_run",
+            json!({"argv":["/usr/bin/true"],"cwd":sibling.path,"request_key":"sibling-cwd"}),
+            "worktree_command_cwd_refused",
+        ),
+        (
+            "command_run",
+            json!({"argv":["sudo","/usr/bin/true"],"request_key":"sudo"}),
+            "worktree_host_effect_unavailable",
+        ),
+        (
+            "outside_write",
+            json!({"path":p.0.join("docs/tmp/new.txt"),"content":"x","request_key":"outside-write"}),
+            "worktree_host_effect_unavailable",
+        ),
     ] {
-        probe(&driver, name, args, json!({"/result/isError":true,"/result/structuredContent/code":error})).await;
+        probe(
+            &driver,
+            name,
+            args,
+            json!({"/result/isError":true,"/result/structuredContent/code":error}),
+        )
+        .await;
     }
-    probe(&driver, "project_read", json!({"path":p.0.join("docs/tmp/doc.txt"),"line_numbers":false}),
-        json!({"/result/structuredContent/content":"host doc\n"})).await;
-    probe(&driver, "project_read", json!({"path":p.0.join("docs/tmp")}),
-        json!({"/result/structuredContent/entries/0":"doc.txt"})).await;
+    probe(
+        &driver,
+        "project_read",
+        json!({"path":p.0.join("docs/tmp/doc.txt"),"line_numbers":false}),
+        json!({"/result/structuredContent/content":"host doc\n"}),
+    )
+    .await;
+    probe(
+        &driver,
+        "project_read",
+        json!({"path":p.0.join("docs/tmp")}),
+        json!({"/result/structuredContent/entries/0":"doc.txt"}),
+    )
+    .await;
     // Auto: the owner's outside command runs on the host as the owner.
-    p.store().write(|db| cortex_core::access::switch_tx(db, &task, "auto", "fixture-auto", "acp_set_mode")).unwrap();
+    p.store()
+        .write(|db| {
+            cortex_core::access::switch_tx(db, &task, "auto", "fixture-auto", "acp_set_mode")
+        })
+        .unwrap();
     probe(&driver, "outside_command", json!({"argv":["/usr/bin/cat","docs/tmp/doc.txt"],"cwd":p.0,"request_key":"outside-read"}),
         json!({"/result/structuredContent/exit_code":0,"/result/structuredContent/output":"host doc\n"})).await;
     // Use a harmless administrative command fixture. It only writes a marker.
@@ -9987,16 +12831,46 @@ async fn linked_checkout_command_journey() {
     std::fs::create_dir(&admin_dir).unwrap();
     let marker = admin_dir.join("ran");
     let admin_program = admin_dir.join("systemctl");
-    std::fs::write(&admin_program, format!("#!/bin/sh\nprintf ran > '{}'\n", marker.display())).unwrap();
-    std::fs::set_permissions(&admin_program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    let execution = p.store().read(|db| Ok(db.query_row(
-        "SELECT execution_id FROM workspace_executions WHERE runtime_task_id=?", [&task], |r| r.get::<_, String>(0))?)).unwrap();
-    let session = p.store().read(|db| Ok(db.query_row(
-        "SELECT session_id FROM acp_host_sessions WHERE task_id=?", [&task], |r| r.get::<_, String>(0))?)).unwrap();
+    std::fs::write(
+        &admin_program,
+        format!("#!/bin/sh\nprintf ran > '{}'\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &admin_program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let execution = p
+        .store()
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT execution_id FROM workspace_executions WHERE runtime_task_id=?",
+                [&task],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap();
+    let session = p
+        .store()
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT session_id FROM acp_host_sessions WHERE task_id=?",
+                [&task],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap();
     let admin_store = p.store();
-    probe(&driver, "outside_command", json!({
-        "argv":[admin_program,"restart","fixture"],"cwd":p.0,"request_key":"admin-auto"
-    }), json!({"/result/structuredContent/exit_code":0})).await;
+    probe(
+        &driver,
+        "outside_command",
+        json!({
+            "argv":[admin_program,"restart","fixture"],"cwd":p.0,"request_key":"admin-auto"
+        }),
+        json!({"/result/structuredContent/exit_code":0}),
+    )
+    .await;
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "ran");
     std::fs::remove_file(&marker).unwrap();
     let settled = admin_store.read(|db| {
@@ -10012,32 +12886,78 @@ async fn linked_checkout_command_journey() {
     assert_eq!(settled["allowed"], true);
     assert_eq!(settled["mode"], "auto");
     assert_eq!(settled["decider"], "mode:auto");
-    let items = cortex_core::workspace::control::decisions(&admin_store, "p", "owner", &json!({
-        "operation":"decisions.list","target":execution,"limit":100,
-    })).unwrap();
-    assert!(items["items"].as_array().unwrap().is_empty(), "Auto raised a permission card");
-    admin_store.write(|db| cortex_core::access::switch_tx(db, &task, "guarded", "fixture-guarded", "acp_set_mode")).unwrap();
+    let items = cortex_core::workspace::control::decisions(
+        &admin_store,
+        "p",
+        "owner",
+        &json!({
+            "operation":"decisions.list","target":execution,"limit":100,
+        }),
+    )
+    .unwrap();
+    assert!(
+        items["items"].as_array().unwrap().is_empty(),
+        "Auto raised a permission card"
+    );
+    admin_store
+        .write(|db| {
+            cortex_core::access::switch_tx(db, &task, "guarded", "fixture-guarded", "acp_set_mode")
+        })
+        .unwrap();
     async fn answer_admin(
-        store: &Store, execution: &str, session: &str, request_id: &str, label: &str,
+        store: &Store,
+        execution: &str,
+        session: &str,
+        request_id: &str,
+        label: &str,
     ) {
         use cortex_core::workspace::control;
         let item = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let items = control::decisions(store, "p", "owner", &json!({
-                    "operation":"decisions.list","target":execution,"limit":100,
-                })).unwrap()["items"].as_array().cloned().unwrap_or_default();
-                if let Some(item) = items.into_iter().find(|d| d["status"] == "pending" && d["kind"] == "permission") {
+                let items = control::decisions(
+                    store,
+                    "p",
+                    "owner",
+                    &json!({
+                        "operation":"decisions.list","target":execution,"limit":100,
+                    }),
+                )
+                .unwrap()["items"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(item) = items
+                    .into_iter()
+                    .find(|d| d["status"] == "pending" && d["kind"] == "permission")
+                {
                     break item;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }).await.unwrap_or_else(|_| panic!("administrative permission card did not open: {:?}", control::decisions(store, "p", "owner", &json!({"operation":"decisions.list","target":execution,"limit":100}))));
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "administrative permission card did not open: {:?}",
+                control::decisions(
+                    store,
+                    "p",
+                    "owner",
+                    &json!({"operation":"decisions.list","target":execution,"limit":100})
+                )
+            )
+        });
         assert_eq!(item["permission"]["operation"], "run");
         assert_eq!(item["permission"]["access"], "guarded");
         assert!(!item["prompt"].as_str().unwrap().is_empty());
         assert_eq!(item["permission"]["rule"], "outside_command");
-        let option = item["options"].as_array().unwrap().iter()
-            .find(|o| o["label"] == label).unwrap()["optionId"].clone();
+        let option = item["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["label"] == label)
+            .unwrap()["optionId"]
+            .clone();
         control::answer(store, "p", "owner", &json!({
             "protocol":{"major":1,"minor":8},"projectId":"p","actorId":"owner",
             "requestId":request_id,"operation":"decisions.answer","target":item["decisionId"],
@@ -10047,48 +12967,103 @@ async fn linked_checkout_command_journey() {
             }]}
         })).unwrap();
     }
-    let denied_call = call("outside_command", json!({
-        "argv":[admin_program,"restart","fixture"],"cwd":p.0,"request_key":"admin-deny"
-    }));
+    let denied_call = call(
+        "outside_command",
+        json!({
+            "argv":[admin_program,"restart","fixture"],"cwd":p.0,"request_key":"admin-deny"
+        }),
+    );
     let denied = driver.prompt(&denied_call);
-    let deny_answer = answer_admin(&admin_store, &execution, &session, "admin-deny-answer", "Deny");
+    let deny_answer = answer_admin(
+        &admin_store,
+        &execution,
+        &session,
+        "admin-deny-answer",
+        "Deny",
+    );
     let (denied, ()) = tokio::join!(denied, deny_answer);
     assert_eq!(denied.unwrap().stop_reason, "end_turn");
     assert!(!marker.exists(), "denied administrative command ran");
-    let allowed_call = call("outside_command", json!({
-        "argv":[admin_program,"restart","fixture"],"cwd":p.0,"request_key":"admin-allow"
-    }));
+    let allowed_call = call(
+        "outside_command",
+        json!({
+            "argv":[admin_program,"restart","fixture"],"cwd":p.0,"request_key":"admin-allow"
+        }),
+    );
     let allowed = driver.prompt(&allowed_call);
-    let allow_answer = answer_admin(&admin_store, &execution, &session, "admin-allow-answer", "Allow once");
+    let allow_answer = answer_admin(
+        &admin_store,
+        &execution,
+        &session,
+        "admin-allow-answer",
+        "Allow once",
+    );
     let (allowed, ()) = tokio::join!(allowed, allow_answer);
     assert_eq!(allowed.unwrap().stop_reason, "end_turn");
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "ran");
     std::fs::remove_file(&marker).unwrap();
-    let allowed_again_call = call("outside_command", json!({
-        "argv":[admin_program,"restart","fixture"],"cwd":p.0,"request_key":"admin-allow-again"
-    }));
+    let allowed_again_call = call(
+        "outside_command",
+        json!({
+            "argv":[admin_program,"restart","fixture"],"cwd":p.0,"request_key":"admin-allow-again"
+        }),
+    );
     let allowed_again = driver.prompt(&allowed_again_call);
-    let allow_again_answer = answer_admin(&admin_store, &execution, &session, "admin-allow-again-answer", "Deny");
+    let allow_again_answer = answer_admin(
+        &admin_store,
+        &execution,
+        &session,
+        "admin-allow-again-answer",
+        "Deny",
+    );
     let (allowed_again, ()) = tokio::join!(allowed_again, allow_again_answer);
     assert_eq!(allowed_again.unwrap().stop_reason, "end_turn");
     assert!(!marker.exists(), "Allow once token was reused");
-    p.store().write(|db| cortex_core::access::switch_tx(db, &task, "development", "fixture-dev-again", "acp_set_mode")).unwrap();
+    p.store()
+        .write(|db| {
+            cortex_core::access::switch_tx(
+                db,
+                &task,
+                "development",
+                "fixture-dev-again",
+                "acp_set_mode",
+            )
+        })
+        .unwrap();
     probe(&driver, "project_git", json!({"kind":"status","request_key":"linked-git"}),
         json!({"/result/structuredContent/exit_code":0,"/result/structuredContent/cwd":checkout.path,
             "/result/structuredContent/checkout/id":checkout.id})).await;
-    for (kind, extra) in [("log", json!({})), ("show", json!({"rev":"HEAD"})), ("cat_file", json!({"rev":"HEAD","path":"fixture.txt"})),
-        ("ls_files", json!({})), ("blame", json!({"path":"fixture.txt"}))] {
+    for (kind, extra) in [
+        ("log", json!({})),
+        ("show", json!({"rev":"HEAD"})),
+        ("cat_file", json!({"rev":"HEAD","path":"fixture.txt"})),
+        ("ls_files", json!({})),
+        ("blame", json!({"path":"fixture.txt"})),
+    ] {
         let mut a = json!({"kind":kind,"request_key":format!("linked-git-{kind}")});
-        a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        probe(&driver, "project_git", a, json!({"/result/structuredContent/exit_code":0,
-            "/result/structuredContent/checkout/id":checkout.id})).await;
+        a.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        probe(
+            &driver,
+            "project_git",
+            a,
+            json!({"/result/structuredContent/exit_code":0,
+            "/result/structuredContent/checkout/id":checkout.id}),
+        )
+        .await;
     }
     // The shell above only inspects the view, so it must not count as a
     // nontrivial check. Use a real Git check to exercise work-set evidence.
-    probe(&driver, "command_run", json!({"argv":["/usr/bin/git","diff","--check","HEAD"],
+    probe(
+        &driver,
+        "command_run",
+        json!({"argv":["/usr/bin/git","diff","--check","HEAD"],
         "cwd":subdir,"request_key":"linked-check"}),
         json!({"/result/structuredContent/exit_code":0,"/result/structuredContent/cwd":subdir,
-            "/result/structuredContent/checkout/id":checkout.id})).await;
+            "/result/structuredContent/checkout/id":checkout.id}),
+    )
+    .await;
     let store = p.store();
     let binding = store.read(|db| {
         let raw: String = db.query_row("SELECT result_json FROM runtime_requests WHERE task_id=? AND request_key='linked-check'", [&task], |r|r.get(0))?;
@@ -10099,8 +13074,15 @@ async fn linked_checkout_command_journey() {
     }).unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let record = store.read(|db| cortex_core::lifecycle::worker_checks::work_set_record(
-            db, &task, binding["tool_call_ref"].as_str().unwrap())).unwrap();
+        let record = store
+            .read(|db| {
+                cortex_core::lifecycle::worker_checks::work_set_record(
+                    db,
+                    &task,
+                    binding["tool_call_ref"].as_str().unwrap(),
+                )
+            })
+            .unwrap();
         if let Some(record) = record {
             assert_eq!(record["checkout"], binding["checkout"]);
             assert_eq!(record["cwd"], binding["cwd"]);
@@ -10108,34 +13090,82 @@ async fn linked_checkout_command_journey() {
             // Compute the expected work-set witness from the fixture's Git file.
             use sha2::{Digest, Sha256};
             let leaf = Sha256::digest(b"checkout bytes\n");
-            let expected = Sha256::digest(format!("cortex-work-set-v1\nfixture.txt\n\0fixture.txt\0file:644:{leaf:x}\n"));
+            let expected = Sha256::digest(format!(
+                "cortex-work-set-v1\nfixture.txt\n\0fixture.txt\0file:644:{leaf:x}\n"
+            ));
             assert_eq!(record["end_digest"], format!("{expected:x}"));
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "no retained work-set observation");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no retained work-set observation"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     driver.shutdown().await.unwrap();
-    assert_eq!(std::fs::read_to_string(p.0.join("fixture.txt")).unwrap(), "main bytes\n");
-    assert_eq!(std::fs::read_to_string(checkout.path.join("fixture.txt")).unwrap(), "checkout bytes\n");
-    assert_eq!(std::fs::read_to_string(sibling.path.join("fixture.txt")).unwrap(), "checkout bytes\n");
+    assert_eq!(
+        std::fs::read_to_string(p.0.join("fixture.txt")).unwrap(),
+        "main bytes\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(checkout.path.join("fixture.txt")).unwrap(),
+        "checkout bytes\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(sibling.path.join("fixture.txt")).unwrap(),
+        "checkout bytes\n"
+    );
 
-    let reader = store.write(|db| {
-        db.execute("UPDATE runtime_nodes SET role='worker-explorer' WHERE task_id=?", [&sibling_task])?;
-        cortex_core::access::switch_tx(db, &sibling_task, "auto", "fixture-auto", "acp_set_mode")?;
-        Ok(db.query_row("SELECT assignment_ref FROM runtime_nodes WHERE task_id=?", [&sibling_task], |r| r.get(0))?)
-    }).unwrap();
-    let reader = host.dispatch(sibling_task, sibling_owner, SessionRole::Worker { assignment: reader }, route).await.unwrap();
+    let reader = store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_nodes SET role='worker-explorer' WHERE task_id=?",
+                [&sibling_task],
+            )?;
+            cortex_core::access::switch_tx(
+                db,
+                &sibling_task,
+                "auto",
+                "fixture-auto",
+                "acp_set_mode",
+            )?;
+            Ok(db.query_row(
+                "SELECT assignment_ref FROM runtime_nodes WHERE task_id=?",
+                [&sibling_task],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let reader = host
+        .dispatch(
+            sibling_task,
+            sibling_owner,
+            SessionRole::Worker { assignment: reader },
+            route,
+        )
+        .await
+        .unwrap();
     // Install a locked local dependency with no registry, credentials or lifecycle scripts.
     let dependency = sibling.path.join("fixture-dep");
     std::fs::create_dir(&dependency).unwrap();
-    std::fs::write(dependency.join("package.json"), r#"{"name":"fixture-dep","version":"1.0.0"}"#).unwrap();
-    std::fs::write(sibling.path.join("package.json"), r#"{"name":"fixture","dependencies":{"fixture-dep":"file:fixture-dep"}}"#).unwrap();
+    std::fs::write(
+        dependency.join("package.json"),
+        r#"{"name":"fixture-dep","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        sibling.path.join("package.json"),
+        r#"{"name":"fixture","dependencies":{"fixture-dep":"file:fixture-dep"}}"#,
+    )
+    .unwrap();
     std::fs::write(sibling.path.join("package-lock.json"), r#"{"name":"fixture","lockfileVersion":3,"packages":{"":{"name":"fixture","dependencies":{"fixture-dep":"file:fixture-dep"}},"fixture-dep":{"version":"1.0.0"},"node_modules/fixture-dep":{"resolved":"fixture-dep","link":true}}}"#).unwrap();
     probe(&reader, "command_run", json!({"argv":["/bin/sh","-ec",
         r#"printf '%s' "$CORTEX_COMMAND_TMPDIR" > scratch-path; npm ci --offline --ignore-scripts --no-audit --no-fund --cache "$CORTEX_COMMAND_TMPDIR/npm" > "$CORTEX_COMMAND_TMPDIR/install.log"; test -f node_modules/fixture-dep/package.json"#],
         "request_key":"reader-install"}), json!({"/result/structuredContent/exit_code":0})).await;
-    assert!(sibling.path.join("node_modules/fixture-dep/package.json").is_file());
+    assert!(sibling
+        .path
+        .join("node_modules/fixture-dep/package.json")
+        .is_file());
     let scratch_path = std::fs::read_to_string(sibling.path.join("scratch-path")).unwrap();
     assert!(!scratch_path.is_empty() && !std::path::Path::new(&scratch_path).exists());
     reader.shutdown().await.unwrap();
@@ -10211,6 +13241,35 @@ fn main() {
     )
     .then(command_acceptance::Inputs::new);
     tokio::runtime::Runtime::new().unwrap().block_on(async {
+        if mode == "question-narration" {
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                native_workspace_binding_projects_activity_and_scoped_skills(),
+            )
+            .await
+            .expect("question narration scenario exceeded deadline");
+            println!("question publication, post-question progress and recovery passed");
+            return;
+        }
+        #[cfg(feature = "test-observations")]
+        if mode == "outside-restart-child" {
+            let phase = std::env::args().nth(2).unwrap();
+            let base = PathBuf::from(std::env::args_os().nth(3).unwrap());
+            outside_restart::child(&phase, &base).await;
+            return;
+        }
+        #[cfg(feature = "test-observations")]
+        if mode == "outside-restart" {
+            tokio::time::timeout(Duration::from_secs(100), outside_restart::run()).await
+                .expect("outside restart scenario exceeded deadline");
+            println!("outside restart: pre-launch no effect and completed exit/output survived two restarts");
+            return;
+        }
+        if mode == "outside-tool-path" {
+            tokio::time::timeout(Duration::from_secs(60), outside_tool_path()).await.unwrap();
+            println!("outside command tool search path and exec failure passed");
+            return;
+        }
         if mode == "host-access" {
             tokio::time::timeout(
                 Duration::from_secs(60),
@@ -10332,6 +13391,11 @@ fn main() {
             println!("recovery project operations, including batch read coverage, passed");
             return;
         }
+        if mode == "read-batch-delivery" {
+            tokio::time::timeout(Duration::from_secs(30), read_batch_original_size_and_image_delivery())
+                .await.expect("batch delivery scenario exceeded deadline");
+            return;
+        }
         if mode == "answer-replan" {
             tokio::time::timeout(
                 Duration::from_secs(45),
@@ -10399,7 +13463,7 @@ fn main() {
         // The Release journeys report their own pass. One that could not run (the
         // verification sandbox is unavailable) is a non-pass in every invocation: the
         // explicit modes and the aggregate suite share `release_journeys`.
-        if matches!(mode.as_str(), "local-handoff" | "review-cross-branch" | "review-rebind-limit" | "release-journeys") {
+        if matches!(mode.as_str(), "local-handoff" | "failed-writer-terminal" | "review-diagnostic-retry" | "review-cross-branch" | "review-local-repair" | "review-rebind-limit" | "release-journeys") {
             let not_passed = release_journeys(Some(mode.as_str())).await;
             if !not_passed.is_empty() {
                 eprintln!("release journeys NOT PASSED (native verification unavailable): {not_passed:?}");
@@ -10409,13 +13473,31 @@ fn main() {
             return;
         }
         if mode == "shared-checkout" {
-            tokio::time::timeout(
+            let passed = tokio::time::timeout(
                 Duration::from_secs(90),
                 shared_checkout_writer_waits_until_review_and_both_verify(),
             )
             .await
             .expect("shared checkout journey exceeded deadline");
+            if !passed {
+                std::process::exit(3);
+            }
             println!("shared checkout writer barrier passed");
+            return;
+        }
+        if mode == "owner-finish" {
+            tokio::time::timeout(Duration::from_secs(60), owner_finish_uses_the_runtime_verifier_only_when_needed())
+                .await.expect("owner finish journey exceeded deadline");
+            println!("Owner finish reused unchanged evidence and ran only verification for edited files");
+            return;
+        }
+        if let Some(changed) = match mode.as_str() {
+            "owner-finish-unchanged" => Some(false),
+            "owner-finish-drift" => Some(true),
+            _ => None,
+        } {
+            assert!(tokio::time::timeout(Duration::from_secs(60), plain_folder_work(Some(changed)))
+                .await.expect("owner finish journey exceeded deadline"), "native verification sandbox unavailable");
             return;
         }
         if mode == "synthesis-feedback" {
@@ -10541,7 +13623,7 @@ fn main() {
                 };
                 tokio::time::timeout(Duration::from_secs($seconds), $case)
                     .await
-                    .unwrap_or_else(|_| panic!("native session case exceeded {}s: {name}", $seconds));
+                    .unwrap_or_else(|_| panic!("native session case exceeded {}s: {name}", $seconds))
             }};
         }
         macro_rules! run_group {
@@ -10567,6 +13649,11 @@ fn main() {
             run_group!("access-and-host", {
             run_case!(read_only_channels_start_restricted_in_every_access_mode());
             run_case!(reopened_synthesis_feedback());
+            if verification_available(std::path::Path::new(".")) {
+                run_case!(owner_finish_uses_the_runtime_verifier_only_when_needed());
+            } else {
+                eprintln!("native verification unavailable: owner finish journey not run");
+            }
             run_case!(access_modes_and_outside_routes());
             run_case!(sudo_prompts_and_host_reroute(), 90);
             });
@@ -10581,6 +13668,7 @@ fn main() {
             run_case!(project_skills_read_through_the_channel());
             run_case!(skill_delivery_receipts_bind_exact_responses_and_attempts());
             run_case!(recovery_project_operations_and_structured_tool_errors());
+            run_case!(read_batch_original_size_and_image_delivery());
             });
             run_group!("lifecycle-controls", {
             run_case!(legacy_task_admission_and_session_lifetime_fence());
@@ -10610,7 +13698,9 @@ fn main() {
             run_group!("completion", {
             run_case!(plain_folder_task_runs_its_whole_lifecycle());
             not_passed.extend(release_journeys(None).await);
-            run_case!(shared_checkout_writer_waits_until_review_and_both_verify());
+            if !run_case!(shared_checkout_writer_waits_until_review_and_both_verify()) {
+                not_passed.push("shared-checkout");
+            }
             run_case!(verification_drift_blocks_the_pass());
             });
         })

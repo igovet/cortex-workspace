@@ -242,7 +242,6 @@ pub(crate) fn private(name: &OsStr) -> bool {
         || crate::native_sandbox::secret_name(name)
 }
 
-
 /// The owner's tool and cache directories a profile may write: for Guarded and
 /// Development every non-sensitive dot directory of HOME (and `go`), the
 /// application data below `~/.local/share` (not keyrings or desktop
@@ -306,8 +305,13 @@ pub(super) fn tool_caches(
     let real_root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
     out.retain(|p| {
         p.canonicalize().is_ok_and(|real| {
-            real != Path::new("/") && !real.starts_with(&real_root) && !real_root.starts_with(&real)
-                && home.canonicalize().map(|h| h != real && !h.starts_with(&real)).unwrap_or(true)
+            real != Path::new("/")
+                && !real.starts_with(&real_root)
+                && !real_root.starts_with(&real)
+                && home
+                    .canonicalize()
+                    .map(|h| h != real && !h.starts_with(&real))
+                    .unwrap_or(true)
         })
     });
     Ok(out)

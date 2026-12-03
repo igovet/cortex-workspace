@@ -66,6 +66,61 @@ or a latency guarantee. The [web-loop launcher](../project/verification.md#fast-
 and the focused `packages/workspace-ui/test/tabs-flow.test.tsx` tests reproduce
 the navigation and retention checks.
 
+The conversation viewport mounts measured rows around the viewport with
+500 pixels of overscan on each side. The current question, permissions and
+result controls remain outside that window. Focus the conversation history
+region and use the standard scrolling keys to reach additional rows. Ctrl+F
+or Command+F searches loaded conversation entries, including rows outside
+the rendered window. Earlier pages remain available through scrolling or
+**Show earlier**.
+
+On the conversation scroll path, the window and its reopen bookmark share one
+viewport sample. A mounted row's measured height comes from the resize
+notification. While reading earlier messages, upward input leaves anchor
+selection to the scroll event. The pending-question control resolves its
+coordinator reply by row identity.
+
+In a local headless Chrome 158 diagnostic at 1440×900, browser wheel input
+crossed a synthetic history of about 660 entries, with long formatted replies,
+one open 14-call tool group and an update every 400 ms. Across 155 scroll
+events, geometry reads on the viewport, window and mounted rows dropped from
+4,163 to 2,298. Both runs performed 182 layouts and measured 33.4 ms at frame
+interval p95. This diagnostic establishes less repeated work. It does not
+establish a frame-rate improvement. A separate delayed earlier-page read
+preserved the visible row, its DOM node and its offset in Chrome.
+
+WebKitGTK on a private Xvfb screen exposed a 190-pixel jump after an earlier
+page arrived. The first layout kept the reading row in place, but the
+unmeasured row before it extended past its estimate and overlapped the
+viewport. The follow controller selected that preceding row as the anchor
+and held it through the next measurement. In the history window, the anchor
+now uses the ordered row starts, so the existing reading row keeps its
+position while the estimate is corrected.
+
+The **Stream replies** appearance setting controls client display.
+The host still records assistant fragments, tools and decisions and makes
+them available through the same history reads and subscription. With the
+setting off, the client leaves a marked reply out of the conversation until
+the host records the end of its prompt. That preference does not reduce
+engine, storage or transport work.
+
+Three runs at each setting in headless Chrome 158 replayed the same 90
+assistant fragments and one recorded closing boundary at 30 ms intervals.
+Each run ended with identical rendered text. The median number of layouts
+fell from 180 to 3, and timeline mutation records from 97 to 8. Median
+browser main-thread task time fell from 906 to 722 ms. The production UI
+fixture fed the conversation projector and store directly. These figures
+measure browser work under replay, without a service process or a model.
+
+The client keeps at most eight closed native histories, subject to a combined
+limit of 2,000 raw rows and approximately 4 MiB of serialized row data.
+It keeps row identities and scroll offsets separately. A cached conversation
+retains its paging cursors. After eviction, reopening at the latest reply
+reads the normal initial window. Reopening at an earlier row uses its
+service-issued page cursor to read at most three nearby pages before restoring
+the offset. **Show newer** extends the restored range one page at a time.
+**Go to latest** opens the normal initial window at the end.
+
 ## Proposed budgets pending acceptance
 
 The rows below are proposals from backlog items. They are not measurements and are not accepted targets until the owner accepts them and a recorded measurement exists.
@@ -164,7 +219,7 @@ With nothing changing, CPU is effectively zero; with work running, cost follows 
 | Machine facts | about every 5 minutes, lined up with the engine limits snapshot, while the window is visible | the startup configuration read publishes the channel’s saved machine name before waiting for project settings. The same subscription updates the title bar after a confirmed rename. The sidebar also shows engine limits; the machine overview is read when a screen that shows it opens (again only when older than 60 s), joins this poll only while such a screen is on view, and is never read at startup |
 | Engine limits refresh in the service | one background pass when a settings read asks for it, at most one pass per 15 s, each connection at most once per 5 minutes | no thread runs between reads: with no window reading settings, no engine CLI starts |
 | Sprint loop in the service | once per project at start or activation; on an owner or loop change of a sprint or task record; on a runtime task event while the project has a sprint in motion (a queue running, planning, or a result waiting for an automatic settle); every 30 s for such a project as a safety tick | at most one pass per project per 2 s however often it is woken; a project with no sprint in motion costs nothing between changes; automatic acceptance rides the same passes |
-| Conversation history | only for the task on view (its page or board preview); newest-first, in pages sized for the window and capped at 100 rows. With ordered history the first reveal looks for a complete coordinator reply and about one screen of entries, up to a budget of about 150 rows. Later reads use the same cursor-bound page size. Forward reads follow task stream events. Earlier pages are prefetched near the visible boundary | at most one forward or first-window read in flight per visible task. The next streaming read starts at least 120 ms after the previous began. A parked task's in-flight page does not hold the next task's request in the client. A forward read seeks through the display tables' (session, seq) indexes (in-memory synthetic session, debug build: about 5,100 SQLite VM steps, 1.5–2 ms, to read 10 new rows after 200 or after 10,000 rows). A service without forward cursors reads the whole conversation. Incomplete reads are never cached |
+| Conversation history | only for the task on view (its page or board preview); newest-first, in pages sized for the window and capped at 100 rows. With ordered history the first reveal looks for a complete coordinator reply and about one screen of entries. If about 150 source rows yield no complete reply, a bounded walk of up to twenty 100-row pages looks farther back before the feed appears. If it still has no complete reply, confirmed messages stay visible while the view continues reading earlier history in batches of up to twenty pages. A dense tail of owner messages appears before one background probe of up to twenty pages. A probe that finds no reply or cut reply leaves the tail and cursors unchanged. Later reads use the same cursor-bound page size. Forward reads follow task stream events. Earlier pages are prefetched near the visible boundary | at most one forward or first-window read in flight per visible task. The next streaming read starts at least 120 ms after the previous began. A parked task's in-flight page does not hold the next task's request in the client. A forward read seeks through the display tables' (session, seq) indexes (in-memory synthetic session, debug build: about 5,100 SQLite VM steps, 1.5–2 ms, to read 10 new rows after 200 or after 10,000 rows). A service without forward cursors reads the whole conversation. Incomplete reads are never cached |
 | A view's first reveal (`first-view.ts`) | once per machine, project, task and execution in a window | the conversation waits for its latest transcript window, its execution's questions and the first facts read naming the task, then shows all of them at once; nothing else (Git settlement, older history, report bodies, other tasks) is waited for; the questions of the task on view are read on their own first, and the board's read of every task's questions waits for that read, for at most 5 s (`FIRST_VIEW_MS`); a slow first read is waited for with the skeleton however long it takes, and only a genuine failure or going offline shows what was confirmed with a notice naming the rest; a view already shown is never gated again |
 | Worker and coordinator activity | first screen from the rows the worker's facts already carry | about one screen of the newest rows is drawn; held rows are drawn as the reader nears the top, and the next older page is read (`workers` with its cursor) only once all held rows are drawn; the service's first page is fixed (up to 200 events per worker), so this bounds what is drawn, not what that first read sends; rows read stay with the Work details pane while another worker is picked |
 | Working indicators | animated only while something is pending | a pressed control's bar sweeps by `transform` after 150 ms; a loader icon turns in 12 steps (0.9 s a turn while waiting for a reply or a page, 2.4 s for a long-running working status); all are removed when the work settles and paused in a parked tab or a hidden window; reduced motion pulses opacity every 2 s instead |

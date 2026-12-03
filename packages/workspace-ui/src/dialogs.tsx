@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, Show, type JSX } from "solid-js";
-import { acceptedVersionSuffix, capabilityOf, FEATURES, type Attachment, type Check, type WorkspaceCommand } from "@cortex/workspace-domain";
+import { acceptedVersionSuffix, capabilityOf, FEATURES, type Attachment, type AttachmentRef, type Check, type WorkspaceCommand } from "@cortex/workspace-domain";
 import { draftNotice, WRITING_CHANGES } from "./copy";
 import { autoGrow } from "./autogrow";
 import { EditTask, InitialTaskTitle } from "./task-edit";
@@ -37,7 +37,7 @@ export type WsDialog =
   /** A description of work, written in the shared composer: the plane creates the task, nothing starts it. */
   | { kind: "describe"; title: string; label: string; placeholder: string; effect: string; send: string; optional?: boolean; settings: Parameters<ReturnType<typeof useWs>["route"]>[0]; go: (text: string, run: ReturnType<typeof useWs>["run"], draftTitle: string) => boolean | Promise<boolean> }
   | { kind: "add-machine" } | { kind: "add-project" } | { kind: "add-connection" } | { kind: "clear-old" }
-  | { kind: "attachment"; file: Attachment };
+  | { kind: "attachment"; file: Attachment | AttachmentRef };
 type Of<K extends WsDialog["kind"]> = Extract<WsDialog, { kind: K }>;
 
 const Head = (props: { title: JSX.Element; close: string; onClose: () => void }) => <div class="dlg-h"><h2>{props.title}</h2><button data-tooltip={`${props.close} · Esc`} class="ib" aria-label={props.close} onClick={() => props.onClose()}><I n="x" /></button></div>;

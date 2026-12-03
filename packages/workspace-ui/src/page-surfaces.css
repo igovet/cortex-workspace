@@ -1,0 +1,270 @@
+/* Reading titles share the conversation's Charter scale. Labels, actions and data stay in Inter. */
+:is(.page-h h1, .set-title, .create-in h1, .ph-body h1, .dlg-h h2, .home-in .l-sect-t, .ws-read .ws-read-t, .ws-app .d-title, .ws-app .rcard-title) {
+  font: 500 21px/1.3 var(--serif);
+  letter-spacing: -.005em;
+}
+:is(.page-h p, .set-lead, .ph-body.center > p) {
+  max-inline-size: 68ch;
+  margin-block-start: 4px;
+  color: var(--fg-2);
+  font-size: var(--t-reading);
+  line-height: 1.5;
+}
+.home-in { row-gap: 24px; }
+.page-in, .set-in { gap: 16px; grid-template-columns: minmax(0, 1fr); }
+:is(.home, .page, .set-main) { padding-block-start: 24px; }
+:is(.home-in, .page-in, .set-in) .surface {
+  border: 0;
+  border-block-start: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+}
+:is(.home-in, .page-in, .set-in) .ws-empty {
+  padding-inline: 8px;
+  color: var(--fg-3);
+}
+:is(.page-in, .set-in) .srow {
+  min-inline-size: 0;
+  padding: 12px 8px;
+}
+:is(.page-in, .set-in) .srow .t {
+  font-size: var(--t-reading);
+  line-height: 1.45;
+}
+:is(.page-in, .set-in) .srow .d {
+  max-inline-size: 70ch;
+  margin-block-start: 3px;
+  font-size: var(--t-reading);
+  line-height: 1.45;
+}
+:is(.page-in, .set-in) .srow .ctl {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+:is(.set-h, .git-g, .ws-wg) .l-sect-t, .ph-screen .ph-h {
+  --section-title-weight: 600;
+  font: 600 11.5px/1.3 var(--font);
+  letter-spacing: .07em;
+  text-transform: uppercase;
+  color: var(--fg-3);
+}
+
+@container page (max-width: 560px) {
+  :is(.page-in, .set-in) .ws-name-edit { inline-size: 100%; }
+  :is(.page-in, .set-in) .ws-name-edit .ws-fe-in { flex-basis: 110px; }
+}
+
+/* Each board entry stays one focusable title with its action row beneath it.
+   Preserve the lane scroller and the measured row slots. */
+.board-wrap .card {
+  border: 0;
+  border-block-start: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+}
+.board-wrap .card:hover { background: var(--bg-hover); }
+.board-wrap .card[aria-current="true"] { background: var(--bg-selected); }
+.board-wrap .card.need-you { border-inline-start: 2px solid var(--accent); }
+.board-wrap .card.bad { border-inline-start: 2px solid var(--danger); }
+.board-wrap .card-f { border-block-start: 0; }
+.board-wrap .card-t { color: var(--fg); }
+.board-wrap .card-project { color: var(--fg-3); }
+.board-wrap .quick {
+  border: 0;
+  color: var(--fg-2);
+  background: var(--bg-input);
+}
+.board-wrap .quick:hover { color: var(--fg); background: var(--bg-hover); }
+.ws-list .lrow.need-you { background: transparent; box-shadow: inset 2px 0 var(--accent), inset 0 1px var(--line); }
+.ws-list .lrow.need-you:hover { background: var(--bg-hover); }
+.ws-list .lrow[aria-current="true"] { background: var(--bg-selected); }
+.ws-list .ws-list-h { font-size: 14px; }
+.ws-list .lrow .w500, .board-wrap .card-t, .home-in .need .ask, .sp-plan .pt-row .tt {
+  font: 500 17px/1.4 var(--serif);
+}
+
+.create-in { max-inline-size: 44rem; gap: 16px; }
+/* The open Inspector shares the grid with the creation form. A floating
+   Inspector would intercept the save action at the end of the composer. */
+.ws-app[data-page="new"][data-inspector="shown"] .workspace > .inspector {
+  position: static;
+  margin: 0;
+  width: clamp(240px, 25vw, 320px);
+  border: 0;
+  border-inline-start: 1px solid var(--line);
+  border-radius: 0;
+  box-shadow: none;
+}
+@media (max-width: 1023px) {
+  .ws-app[data-page="new"][data-overlay="open"] .workspace {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) minmax(0, min(30%, 12rem));
+  }
+  .ws-app[data-page="new"][data-overlay="open"][data-sidebar="shown"]:not([data-drawer]) .workspace {
+    grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+  }
+  .ws-app[data-page="new"][data-overlay="open"] .workspace > .sidebar { grid-row: 1 / -1; }
+  .ws-app[data-page="new"][data-overlay="open"] .workspace > .inspector {
+    grid-column: -2 / -1;
+    grid-row: 2;
+    width: auto;
+    border-inline-start: 0;
+    border-block-start: 1px solid var(--line);
+  }
+}
+.create-in .rc {
+  --choice-text-size: 15px;
+  gap: 12px;
+  min-height: 44px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  font: 400 var(--choice-text-size)/1.5 var(--font);
+}
+.create-in .rc:hover { background: var(--bg-hover); }
+.create-in .rc .t { font: 550 var(--choice-text-size)/1.5 var(--font); }
+.create-in .rc .d { margin-block-start: 1px; font: 400 var(--t-reading)/1.5 var(--font); }
+.create-in .rc input {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  margin-block-start: 3px;
+  border: 1.5px solid var(--fg-3);
+}
+.create-in .rc:has(input:checked):not(:hover) { background: transparent; }
+.create-in .rc:has(input:checked) .t { color: var(--accent); }
+.create-in .rc input:checked { border-color: var(--accent); }
+.create-in .rc input:checked::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+.create-in .rc:focus-within { outline: var(--focus-line); outline-offset: -1px; }
+.create-in .note-box.plain { background: transparent; padding-inline: 0; }
+.create-in .two { border-block-start: 1px solid var(--line); padding-block-start: 8px; }
+
+.sp-page .sum-grid {
+  border: 0;
+  border-block: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+}
+.sp-page .sum-grid > div { background: transparent; border: 0; }
+.sp-page .sum-grid .v { font: 500 21px/1.3 var(--font); font-variant-numeric: tabular-nums; }
+.sp-page .sum-grid .l { white-space: normal; }
+.summary-checks-label { display: none; }
+@container page (max-width: 640px) {
+  .sprint-summary-list .gr.th { display: none; }
+  .sprint-summary-list a.gr {
+    grid-template-columns: 14px minmax(0, 1fr) auto;
+    row-gap: 4px;
+    padding-block: 10px;
+  }
+  .sprint-summary-list .summary-checks,
+  .sprint-summary-list .summary-branch { grid-column: 2 / -1; }
+  .sprint-summary-list .summary-checks { white-space: normal; overflow-wrap: anywhere; }
+  .sprint-summary-list .summary-checks-label { display: inline; }
+  .sprint-summary-list .summary-branch:empty { display: none; }
+}
+.sp-plan .pt-row .ds { margin-block-start: 3px; }
+.ws-app[data-page="project"] :is(.git-body, .code-body) .side-pane {
+  background: var(--bg-canvas);
+}
+.ws-app[data-page="project"] :is(.git-body, .code-body) :is(.tn, .gf) {
+  min-height: 30px;
+  border-radius: 7px;
+}
+.ws-app[data-page="project"] .git-body .cdetail { background: var(--bg-canvas); }
+.ws-app[data-page="project"] .code-body .tn > .trunc {
+  font: 400 12px/1.9 var(--mono);
+  color: var(--fg-2);
+}
+.ws-app[data-page="project"] .code-body .tn[aria-current="true"] > .trunc { color: var(--fg); }
+.git-body .ws-gf .p { font: 400 12px/1.5 var(--mono); }
+.git-body .git-right { container: git-history / inline-size; }
+@container page (max-width: 700px) {
+  .git-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 42%) minmax(0, 1fr);
+  }
+  .git-body > .side-pane {
+    overflow-y: auto;
+    border-inline-end: 0;
+    border-block-end: 1px solid var(--line);
+  }
+  .git-body > .side-pane .gscroll { min-block-size: 4rem; }
+}
+@container git-history (max-width: 560px) {
+  .git-checkouts .gr {
+    grid-template-columns: minmax(0, 1fr) max-content auto;
+    grid-template-areas: "branch branch action" "task count state";
+    row-gap: 4px;
+    padding-block: 8px;
+  }
+  .git-checkouts .gr > :nth-child(1) { grid-area: branch; }
+  .git-checkouts .gr > :nth-child(2) { grid-area: task; }
+  .git-checkouts .gr > :nth-child(3) { grid-area: count; }
+  .git-checkouts .gr > :nth-child(4) { grid-area: state; }
+  .git-checkouts .gr > :nth-child(5) { grid-area: action; justify-self: end; }
+  .git-checkouts .sub { overflow: hidden; text-overflow: ellipsis; }
+  .cdetail .cdetail-h { flex-wrap: wrap; height: auto; gap: 4px; padding-block: 6px; }
+  .cdetail-h .l-sect-t { flex-basis: 100%; }
+}
+
+.ws-app:not([data-page="task"]) dialog.dlg {
+  border: 1px solid var(--line-strong);
+  background: var(--bg-raised);
+  box-shadow: none;
+}
+.ws-app:not([data-page="task"]) .dlg-h { padding: 16px 20px 8px; }
+.ws-app:not([data-page="task"]) .dlg-b { padding-inline: 20px; line-height: 1.5; }
+.ws-app:not([data-page="task"]) .dlg-f { padding-inline: 20px; background: var(--bg-raised); }
+.ws-palette .ws-pal-h { height: 48px; }
+.ws-palette .ws-pal-o {
+  min-height: 30px;
+  padding: 0 10px;
+  gap: 10px;
+  border-radius: 6px;
+  font: 400 14px/1.5 var(--font);
+}
+.ws-palette .mi-h {
+  margin: 10px 10px 6px;
+  padding: 0;
+  color: var(--fg-3);
+  font: 600 11px/1 var(--font);
+  letter-spacing: .07em;
+  text-transform: uppercase;
+}
+.ws-palette .mi-h:first-child { margin-block-start: 6px; }
+.ws-palette .ws-pal-o .sub { line-height: 1.4; }
+
+.ph-screen .ph-group {
+  border: 0;
+  border-block-start: 1px solid var(--line);
+  border-radius: 0;
+}
+.ph-screen .ph-note { border: 0; }
+.ph-sheet { background: var(--bg-raised); }
+
+@media (max-width: 720px) {
+  :is(.home, .page, .set-main, .create) { padding-block-start: 16px; }
+  .create-in .rc { --choice-text-size: 16px; }
+  .ws-palette .ws-pal-o { min-height: 42px; font-size: 16px; }
+  .ws-palette .mi-h { margin-block: 8px 4px; }
+  html[data-shell="phone"] .ws-palette .ws-pal-o { min-height: 44px; }
+  .ws-app:not([data-page="task"]) .dlg-h,
+  .ws-app:not([data-page="task"]) .dlg-b,
+  .ws-app:not([data-page="task"]) .dlg-f { padding-inline: 16px; }
+  .ws-app:not([data-page="task"]) dialog.dlg { max-inline-size: calc(100vw - 24px); }
+  html[data-shell="phone"] .ws-app:not([data-page="task"]) dialog.dlg { max-inline-size: 100vw; }
+}
+
+/* Use the reading face for authored content wherever its reader is mounted. */
+:is(.ws-read-d, .ws-report-reader .dlg-b, .sidechat-a, .worker-outcome-fact) > .ws-result-copy,
+.ws-app .rcard-b > .ws-result-copy {
+  font: 400 17px/1.62 var(--serif);
+}
+.ws-app .d-title :is(.st, button) { font-family: var(--font); }
+
+.ws-app :is(.hint, .ws-empty, .l-strip-t, .l-startup-notice, .ph-note),
+.ph-screen .ph-row-t > :is(.muted, .cap) {
+  font-size: var(--t-reading);
+  line-height: 1.45;
+}

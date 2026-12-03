@@ -84,7 +84,7 @@ const button = (text: string, within = "body") => all(`${within} button`).find(b
 /** Chooses Queue as the delivery, then presses the plane, which now reads Queue message. */
 const queue = () => { button("Queue", ".mc-delivery")!.click(); button("Queue message")!.click(); };
 /** Opens the folded team line of the conversation. */
-const openTeam = async () => { all(".timeline button.fold").find(b => /working|finished/.test(b.textContent ?? "") && b.getAttribute("aria-expanded") === "false")?.click(); await settled(); };
+const openTeam = async () => { $<HTMLButtonElement>(".ws-team-all")!.click(); await settled(); };
 const type = (label: string, value: string) => { const el = $<HTMLTextAreaElement>(`[aria-label="${label}"]`)!; el.value = value; el.dispatchEvent(new Event("input", { bubbles: true })); };
 const prompts = (s: ReturnType<typeof machine>) => s.calls.filter(c => c.operation === "executions.prompt").map(c => (c.message as { text: string }).text);
 const TASK = `/m/${LOCAL_MACHINE_ID}/t/task-1`;
@@ -492,12 +492,12 @@ describe("Accept pressed before the machine settled the result", () => {
     // A deferring read answers before the folder check ends: the result has no source version yet.
     const unsettled = {kind:"work",version:2,digest:"first-look",summary:"Native result",checks,acceptanceAvailable:true};
     const settled = {kind:"work",version:settledVersion,sourceVersion:"47",digest:"native-review-digest",summary:"Native result",checks,acceptanceAvailable:true};
-    let accepted = false, settledRead = false;
+    let accepted = false, actionStarted = false, settledRead = false;
     s.answers["machine.call"] = message => {
       const call = message as {op:string;params?:{action:string;defer?:boolean}};
       if (call.op === "product.read") {
-        if (call.params?.defer !== true) settledRead = true;
-        const result = call.params?.defer === true && !settledRead ? unsettled : settled;
+        if (actionStarted && call.params?.defer !== true) settledRead = true;
+        const result = settledRead ? settled : unsettled;
         return {ok:true,result:{tasks:{"task-1":{result,workspaceDigest:result.digest,reviewActions:{accept:true},
           ...(accepted ? {status:"ready_to_merge",acceptance:{version:"47",digest:settled.digest}} : {})}},sprints:[],messages:[]}};
       }
@@ -505,12 +505,13 @@ describe("Accept pressed before the machine settled the result", () => {
       return answer(message);
     };
     const accepts = () => s.calls.filter(c => c.operation === "machine.call" && (c.message as {params?:{action:string}}).params?.action === "accept");
-    return { s, accepts };
+    return { s, accepts, start: () => { actionStarted = true; } };
   };
   it("reads the settled result once and accepts it on the first press", async () => {
-    const { s, accepts } = setup(2);
+    const { s, accepts, start } = setup(2);
     await open(s, TASK + "/changes");
     expect(button("Accept v2")).toBeTruthy();
+    start();
     button("Accept v2")!.click();
     await settled();
     expect(accepts()).toHaveLength(1);
@@ -518,8 +519,9 @@ describe("Accept pressed before the machine settled the result", () => {
     expect(document.body.textContent).not.toContain("Acceptance was not confirmed");
   });
   it("follows a result that truly changed without an error strip and without accepting it", async () => {
-    const { s, accepts } = setup(3);
+    const { s, accepts, start } = setup(3);
     await open(s, TASK + "/changes");
+    start();
     button("Accept v2")!.click();
     await settled();
     expect(accepts()).toHaveLength(0);
@@ -718,11 +720,11 @@ describe("task session on real data", () => {
 
   it("names the state and the runtime phase, and marks only that phase as now", async () => {
     await open(machine(), TASK);
-    // The state reads in the strip and the inspector; the title band carries no state chip.
+    // The title band links to the recorded state and phase in Work details.
     expect($(".tb-actions .chip, .tb-actions .tb-state")).toBeNull();
-    expect($(".inspector")?.textContent).toContain("Working");
-    // Progress reads as the current runtime phase in words; no permanent phase strip and no invented percentage.
-    expect($(".taskbar .td-progress")?.textContent).toBe("Executing");
+    button("Work panel")!.click(); await settled();
+    expect($(".work-dock-overview")?.textContent).toContain("Working");
+    expect($('.work-dock-overview [aria-label="Runtime phase"]')?.textContent).toBe("Executing");
     expect($(".phases")).toBeNull();
   });
 
@@ -731,16 +733,18 @@ describe("task session on real data", () => {
     expect($(".phases")).toBeNull();
   });
 
-  it("opens the inspector, with what the machine sets for every task and no empty row", async () => {
+  it("opens Work details, with what the machine sets for every task and no empty row", async () => {
     await open(machine(), TASK);
-    const inspector = $(".inspector")!;
+    expect($<HTMLElement>(".work-dock")?.hidden).toBe(true);
+    button("Work panel")!.click(); await settled();
+    const inspector = $(".work-dock-overview")!;
     expect(inspector.textContent).toContain("Branchdev");
     expect(inspector.textContent).toContain("Opus, High");
     expect(inspector.textContent).toContain("Auto");
     expect(inspector.textContent).toContain("Russian");
     expect(inspector.textContent).toContain("What this machine sets for every task.");
-    expect(all(".inspector dd").filter(dd => !dd.textContent?.trim())).toEqual([]);
-    expect($(".ws-app")?.getAttribute("data-inspector")).toBe("shown");
+    expect(all(".work-dock-overview dd").filter(dd => !dd.textContent?.trim())).toEqual([]);
+    expect($(".inspector")).toBeNull();
   });
 
   it("loads older guidance with its delivery and attachments through the combined cursor", async () => {
@@ -777,8 +781,11 @@ describe("task session on real data", () => {
     const workers = [worker({}), worker({ id: "w2", role: "code-reviewer", status: "completed", lane: "review", result: { summary: "No findings", checks: [] } })];
     await open(machine(undefined, workers), TASK);
     await openTeam();
-    expect(all(".wrow").map(r => r.textContent)).toEqual([expect.stringContaining("Code reviewer"), expect.stringContaining("Frontend dev")]);
-    expect($(".inspector")?.textContent).toContain("1 active, 1 finished");
+    expect(all(".work-dock-worker").map(r => r.textContent)).toEqual([expect.stringContaining("Frontend dev")]);
+    $<HTMLButtonElement>(".work-dock-roster-open")!.click(); await settled();
+    const roster = $(".dock-worker-directory")!;
+    expect(roster.querySelector("a[href$='/workers/w2']")?.textContent).toContain("Code reviewer");
+    expect(roster.textContent).toContain("1 active, 1 finished");
     dispose?.(); document.body.innerHTML = "";
     await open(machine(undefined, workers), `${TASK}/workers/w2`);
     expect($(".livepane .d-title")?.textContent).toContain("Code reviewer");
@@ -818,12 +825,12 @@ describe("task session on real data", () => {
       };
       metrics(null, now - 5000, 4 * min - 1000, now - 2 * min, now);
       const s = machine(undefined, [], { taskFacts });
-      await open(s, `${TASK}/workers/cortex`);
+      await open(s, `${TASK}/workers`);
+      const details = all<HTMLDetailsElement>(".work-fold").find(el => el.querySelector("summary")?.textContent?.includes("Run details"))!;
+      details.open = true;
       const shown = (elapsed: string, spend: string) => {
-        expect($('[role="tab"][aria-selected="true"].wcard .l3')?.textContent).toContain(elapsed);
-        expect($('[aria-label="Coordinator activity"] .d-grid')?.textContent).toContain(`Elapsed${elapsed}`);
-        expect($(".ws-spend")?.textContent).toContain(`Spent ${spend} working`);
-        expect(all(".inspector dt").find(dt => dt.textContent === "Time working")?.nextElementSibling?.textContent).toBe(spend);
+        expect(details.textContent).toContain(`Coordinator elapsed${elapsed}`);
+        expect(details.textContent).toContain(`Time working${spend}`);
       };
       const factsReads = () => s.calls.filter(c => c.operation === "machine.call" && (c.message as { op?: string }).op === "product.facts").length;
       shown("5s", "3 min");
@@ -940,7 +947,7 @@ describe("task session on real data", () => {
     expect(report().querySelector('[role="alert"]')).not.toBeNull();
     expect(report().textContent).not.toContain("Opening line");
     broken = false;
-    button("Retry")!.click(); await settled();
+    report().querySelector<HTMLButtonElement>('[role="alert"] button')!.click(); await settled();
     expect(report().querySelector('[role="alert"]')).toBeNull();
     expect(report().textContent).toContain("Closing line");
     expect(s.calls.filter(c=>c.operation==="reports.read")).toHaveLength(5);
@@ -989,7 +996,7 @@ describe("task session on real data", () => {
 
   it("reports the runtime's verification, never a fixed Not run", async () => {
     await open(machine([wireTask({ executionId: "e", phase: "result", runtimeState: "COMPLETED", executionState: "result" })]), `${TASK}/workers/verification`);
-    expect($(".wlist")?.textContent).toContain("1 passed");
+    expect($(".livepane .d-title")?.textContent).toContain("1 passed");
     expect($(".livepane")?.textContent).toContain("pytest");
     expect($(".livepane")?.textContent).not.toContain("Not run");
   });
@@ -1124,6 +1131,7 @@ describe("messages on real data", () => {
     // The queued row shows only its text; its files come back in Edit.
     expect($(".queue")?.textContent).toContain("With files");
     expect($(".queue")?.textContent).not.toMatch(/pick.txt|drop.txt|paste.png/);
+    button("Actions for queued message 1")!.click();
     button("Edit")!.click();
     await settled();
     expect($(".queue")).toBeNull();
@@ -1155,6 +1163,7 @@ describe("messages on real data", () => {
     expect($(".queue")?.textContent).toContain("Use the other file");
     expect($<HTMLTextAreaElement>('[aria-label="Message"]')?.value).toBe("");
     expect(prompts(s)).toEqual([]);
+    button("Actions for queued message 1")!.click();
     button("Edit")!.click();
     await settled();
     expect($(".queue")).toBeNull();
@@ -1168,6 +1177,7 @@ describe("messages on real data", () => {
     type("Message", "Second thought");
     queue();
     await settled();
+    button("Actions for queued message 1")!.click();
     button("Send now")!.click();
     await settled();
     expect(prompts(s)).toEqual(["Second thought"]);
@@ -1182,6 +1192,7 @@ describe("messages on real data", () => {
     queue();
     await settled();
     s.answers["executions.prompt"] = () => { throw new Error("socket closed"); };
+    button("Actions for queued message 1")!.click();
     button("Send now")!.click();
     await settled();
     expect($(".queue")?.textContent).toContain("Keep me");
@@ -1270,6 +1281,20 @@ describe("new task on real data", () => {
     expect(radio("Separate worktree").textContent).toContain("Created when the task starts");
     expect(radio("Separate worktree").querySelector("input")!.checked).toBe(true);
     expect($(".task-workspace__facts dd.mono")?.textContent).toBe("dev");
+  });
+
+  it("saves the default checked-out dev branch with the project folder on the wire", async () => {
+    const s = machine([]);
+    s.answers["service.capabilities"] = () => ({ methods:["machine.call", "executions.control"], machine:true, taskWorktrees:true });
+    s.answers["capabilities.get"] = () => capabilitiesWire(OFFERED, 21);
+    await open(s, NEW);
+    expect($<HTMLSelectElement>('[aria-label="Working branch"]')?.value).toBe("dev");
+    type("Describe the task", "Work on the open dev branch");
+    button("Save draft")!.click();
+    await settled();
+    expect(s.calls.find(call => call.operation === "tasks.create")?.message).toMatchObject({
+      payload:{ checkout:{ kind:"main", existingBranch:"dev" } },
+    });
   });
 
   it("offers per-task routing and a target branch choice", async () => {
@@ -1424,4 +1449,49 @@ describe("what no screen says", () => {
     expect([...document.querySelectorAll(".n, .count, .task-row.all")].map(n => n.textContent?.trim())).not.toContain("0");
     expect(document.body.textContent).not.toMatch(/All 0/);
   });
+});
+
+it("shows the task checkout branch across task rows and omits unavailable and legacy labels", async () => {
+  const branch = "feature/exact-task-checkout";
+  const s = machine([
+    wireTask({ executionId: "e", phase: "execution", runtimeState: "EXECUTING", executionState: "running" }),
+    wireTask({ taskId: "unavailable", description: "Missing checkout" }),
+    wireTask({ taskId: "old", description: "Old task" }),
+    wireTask({ taskId: "selected", description: "Project-folder draft with saved branch" }),
+    wireTask({ taskId: "selected-worktree", description: "Draft with existing worktree branch" }),
+    wireTask({ taskId: "saved-archive", description: "Archived task" }),
+  ], [], { taskFacts: {
+    "task-1": { checkoutBranch: branch, checkoutBranchSelection: "older-selection", checkout: { kind: "worktree", path: "/task", branch: "old-task-head" } },
+    unavailable: { checkoutBranch: null, checkout: { kind: "worktree", path: "/missing", branch: "stale-head", unavailable: true } },
+    old: { checkout: { kind: "main", branch: "guessed-main" } },
+    selected: { checkout: { kind: "main", branch: "staging" }, checkoutBranch: "staging", checkoutBranchSelection: "dev" },
+    "selected-worktree": { checkoutBranch: null, checkoutBranchSelection: "topic" },
+    "saved-archive": { archive: { at: Date.now(), previousStatus: "draft" }, checkoutBranch: "archive-head" },
+  } });
+  s.answers["decisions.list"] = () => ({ items: [wireDecision()], nextCursor: null, highWatermark: "4" });
+  const base = `/m/${LOCAL_MACHINE_ID}`;
+  await open(s, `${base}/board`);
+  const branchText = (selector: string) => [...document.querySelectorAll(`${selector} .task-branch`)].map(node => node.textContent);
+  const next = async (target: string) => {
+    history.pushState(null, "", target);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    await settled();
+  };
+  expect(branchText(".task-row")).toContain(branch);
+  expect(branchText(".card").sort()).toEqual(["dev", branch, "topic"]);
+  button("Active work")!.click(); await settled();
+  expect(branchText(".task-row")).toContain(branch);
+  await next(`${base}/board?view=list`);
+  expect(branchText(".lrow").sort()).toEqual(["dev", branch, "topic"]);
+  await next(base);
+  expect(branchText(".need")).toEqual([branch]);
+  await next(`${base}/inbox`);
+  expect(branchText(".need")).toEqual([branch]);
+  await next(`${base}/archive`);
+  expect(branchText(".ar-cols")).toContain("archive-head");
+  button("Search")!.click();
+  const search = document.querySelector<HTMLInputElement>('[role="combobox"]')!;
+  search.value = branch;
+  search.dispatchEvent(new Event("input", { bubbles: true }));
+  expect(branchText('[role="option"]')).toEqual([branch]);
 });

@@ -157,7 +157,9 @@ pub(super) async fn run(
             return Err(super::pull_handoff::busy());
         }
         Some(lock)
-    } else { None };
+    } else {
+        None
+    };
     let path = RelativePath::new(name).map_err(|_| refuse("invalid_path", "Invalid path."))?;
     let checkout = Checkout::identify(&checkout).map_err(lease_error)?;
     let actor = crate::actor();
@@ -194,44 +196,56 @@ pub(super) async fn run(
         }
     };
     match op {
-        "repo.file.lease.acquire" => store.write(|db| {
-            check_binding(db, &store, project, &wanted, &checkout)?;
-            let token = leases::acquire_tx(db, editor, &checkout, &path)?;
-            Ok(json!({"leaseToken":token.expose(),"expiresInMs":leases::TTL_SECONDS * 1000,
-                "renewAfterMs":leases::RENEW_INTERVAL_SECONDS * 1000}))
-        }).map_err(lease_error),
+        "repo.file.lease.acquire" => store
+            .write(|db| {
+                check_binding(db, &store, project, &wanted, &checkout)?;
+                let token = leases::acquire_tx(db, editor, &checkout, &path)?;
+                Ok(
+                    json!({"leaseToken":token.expose(),"expiresInMs":leases::TTL_SECONDS * 1000,
+                "renewAfterMs":leases::RENEW_INTERVAL_SECONDS * 1000}),
+                )
+            })
+            .map_err(lease_error),
         "repo.file.lease.renew" | "repo.file.lease.release" => {
             let token = token(params)?;
-            store.write(|db| {
-                if op == "repo.file.lease.renew" {
-                    check_binding(db, &store, project, &wanted, &checkout)?;
-                    leases::renew_tx(db, editor, &checkout, &path, token)?;
-                    Ok(json!({"expiresInMs":leases::TTL_SECONDS * 1000}))
-                } else {
-                    leases::release_tx(db, editor, &checkout, &path, token)?;
-                    Ok(json!({"released":true}))
-                }
-            }).map_err(lease_error)
+            store
+                .write(|db| {
+                    if op == "repo.file.lease.renew" {
+                        check_binding(db, &store, project, &wanted, &checkout)?;
+                        leases::renew_tx(db, editor, &checkout, &path, token)?;
+                        Ok(json!({"expiresInMs":leases::TTL_SECONDS * 1000}))
+                    } else {
+                        leases::release_tx(db, editor, &checkout, &path, token)?;
+                        Ok(json!({"released":true}))
+                    }
+                })
+                .map_err(lease_error)
         }
-        "repo.file.lease.status" => store.read(|db| {
-            if let Some(token) = params.get("leaseToken") {
-                let token = token.as_str().ok_or(CoreError::Refused("edit_lease_lost"))?;
-                let leases::Status::Yours { remaining_ms } = leases::status_with_token(db, editor, &checkout, &path, token)? else {
-                    return Err(CoreError::Refused("edit_lease_lost"));
-                };
-                return Ok(json!({"status":"yours","expiresInMs":remaining_ms}));
-            }
-            // An existing format-12 store may predate the optional lease
-            // schema. Writable Initialize installs it; status never does.
-            if !lease_schema_installed(db)? {
-                return Ok(json!({"status":"available"}));
-            }
-            let coverage = leases::Coverage::FileConfined(std::slice::from_ref(&path));
-            Ok(match leases::writer_blocker(db, &checkout, coverage)? {
-                Some(lease) => json!({"status":"held","expiresInMs":lease.remaining_ms}),
-                None => json!({"status":"available"}),
+        "repo.file.lease.status" => store
+            .read(|db| {
+                if let Some(token) = params.get("leaseToken") {
+                    let token = token
+                        .as_str()
+                        .ok_or(CoreError::Refused("edit_lease_lost"))?;
+                    let leases::Status::Yours { remaining_ms } =
+                        leases::status_with_token(db, editor, &checkout, &path, token)?
+                    else {
+                        return Err(CoreError::Refused("edit_lease_lost"));
+                    };
+                    return Ok(json!({"status":"yours","expiresInMs":remaining_ms}));
+                }
+                // An existing format-12 store may predate the optional lease
+                // schema. Writable Initialize installs it; status never does.
+                if !lease_schema_installed(db)? {
+                    return Ok(json!({"status":"available"}));
+                }
+                let coverage = leases::Coverage::FileConfined(std::slice::from_ref(&path));
+                Ok(match leases::writer_blocker(db, &checkout, coverage)? {
+                    Some(lease) => json!({"status":"held","expiresInMs":lease.remaining_ms}),
+                    None => json!({"status":"available"}),
+                })
             })
-        }).map_err(lease_error),
+            .map_err(lease_error),
         "repo.file.save" => {
             let token = token(params)?;
             // Start takes machine.lock before BEGIN IMMEDIATE. Match that
@@ -244,9 +258,12 @@ pub(super) async fn run(
                     check_binding(db, &store, project, &wanted, &checkout)?;
                     let validate = || leases::validate_save_tx(db, editor, &checkout, &path, token);
                     validate()?;
-                    Ok(files::save_locked_with(checkout.path(), params, &lock, || {
-                        validate().map_err(lease_error)
-                    }))
+                    Ok(files::save_locked_with(
+                        checkout.path(),
+                        params,
+                        &lock,
+                        || validate().map_err(lease_error),
+                    ))
                 })
                 .map_err(lease_error)?
         }

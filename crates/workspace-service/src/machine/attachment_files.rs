@@ -237,7 +237,11 @@ pub fn resolve(state: &Path, items: &Value) -> Result<Value> {
 }
 /// Every `attachments` list in a command resolved to inline bodies for Core.
 pub fn resolve_all(state: &Path, value: &mut Value) -> Result<()> {
-    fn resolve_tree(state: &Path, value: &mut Value, lock: &mut Option<settings::Lock>) -> Result<()> {
+    fn resolve_tree(
+        state: &Path,
+        value: &mut Value,
+        lock: &mut Option<settings::Lock>,
+    ) -> Result<()> {
         match value {
             Value::Object(map) => {
                 for (key, v) in map.iter_mut() {
@@ -249,8 +253,10 @@ pub fn resolve_all(state: &Path, value: &mut Value) -> Result<()> {
                         // Admission to Core can finish before the product receipt is
                         // written. Renew a body read for that in-flight input.
                         for item in v.as_array().into_iter().flatten() {
-                            let path = body_path(state, item["sha256"].as_str().ok_or_else(invalid)?)?;
-                            let file = OpenOptions::new().write(true)
+                            let path =
+                                body_path(state, item["sha256"].as_str().ok_or_else(invalid)?)?;
+                            let file = OpenOptions::new()
+                                .write(true)
                                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                                 .open(path)?;
                             if !file.metadata()?.is_file() {
@@ -544,33 +550,39 @@ fn keep_answer_digests(state: &Path, kept: &mut HashSet<String>) -> Result<()> {
             Err(error) if !activated && crate::local::store_missing(&key, &error) => continue,
             Err(error) => return Err(super::context::core(error)),
         };
-        store.read(|db| {
-            let mut query = db.prepare(
-                "SELECT e.payload_json FROM workspace_tasks t
+        store
+            .read(|db| {
+                let mut query = db.prepare(
+                    "SELECT e.payload_json FROM workspace_tasks t
                  JOIN workspace_executions x ON x.task_id=t.task_id
                  JOIN runtime_events e ON e.task_id=x.runtime_task_id
                  WHERE t.project_id=? AND e.type='USER_ANSWER_ATTACHMENTS' LIMIT 10001",
-            )?;
-            let mut rows = query.query([&project])?;
-            let mut count = 0;
-            while let Some(row) = rows.next()? {
-                count += 1;
-                if count > 10000 {
-                    return Err(cortex_core::CoreError::Refused("attachment_references_too_large"));
-                }
-                let payload: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
-                let attachments = payload["attachments"].as_array()
-                    .ok_or(cortex_core::CoreError::Refused("attachment_references_unreadable"))?;
-                for item in attachments {
-                    if item["availability"] == "stored" {
-                        let sha = item["sha256"].as_str().filter(|sha| digest_ok(sha))
-                            .ok_or(cortex_core::CoreError::Refused("attachment_references_unreadable"))?;
-                        kept.insert(sha.to_owned());
+                )?;
+                let mut rows = query.query([&project])?;
+                let mut count = 0;
+                while let Some(row) = rows.next()? {
+                    count += 1;
+                    if count > 10000 {
+                        return Err(cortex_core::CoreError::Refused(
+                            "attachment_references_too_large",
+                        ));
+                    }
+                    let payload: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+                    let attachments = payload["attachments"].as_array().ok_or(
+                        cortex_core::CoreError::Refused("attachment_references_unreadable"),
+                    )?;
+                    for item in attachments {
+                        if item["availability"] == "stored" {
+                            let sha = item["sha256"].as_str().filter(|sha| digest_ok(sha)).ok_or(
+                                cortex_core::CoreError::Refused("attachment_references_unreadable"),
+                            )?;
+                            kept.insert(sha.to_owned());
+                        }
                     }
                 }
-            }
-            Ok(())
-        }).map_err(super::context::core)?;
+                Ok(())
+            })
+            .map_err(super::context::core)?;
     }
     Ok(())
 }
@@ -579,7 +591,8 @@ fn keep_answer_digests(state: &Path, kept: &mut HashSet<String>) -> Result<()> {
 /// enumeration before removing any bytes.
 pub fn sweep_locked(state: &Path, now: SystemTime) -> Result<usize> {
     let days = settings::machine(state)?["unreferencedAttachmentRetentionDays"]
-        .as_u64().filter(|n| (1..=3650).contains(n))
+        .as_u64()
+        .filter(|n| (1..=3650).contains(n))
         .ok_or_else(unavailable)?;
     let grace = Duration::from_secs(days * 86_400);
     let safe_dir = |path: &Path| -> Result<bool> {

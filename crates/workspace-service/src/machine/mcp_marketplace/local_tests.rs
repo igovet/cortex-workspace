@@ -472,7 +472,11 @@ async fn marketplace_real_npx_ignores_writable_configuration_at_probe_and_attach
     crate::local::private_tree(&leaf.join("etc")).unwrap();
     // Either config would make a successful npx spawn impossible if loaded.
     fs::write(leaf.join(".npmrc"), "script-shell=/missing-project-shell\n").unwrap();
-    fs::write(leaf.join("etc/npmrc"), "script-shell=/missing-global-shell\n").unwrap();
+    fs::write(
+        leaf.join("etc/npmrc"),
+        "script-shell=/missing-global-shell\n",
+    )
+    .unwrap();
     fs::write(
         package.join("package.json"),
         r#"{"name":"fixture","version":"1.2.3","bin":{"fixture":"fixture"}}"#,
@@ -488,17 +492,15 @@ async fn marketplace_real_npx_ignores_writable_configuration_at_probe_and_attach
     // Supply a local tarball in place of the public pin for this offline test.
     // Preserve every launcher setting, and let npm install/link the binary.
     let tarball = f.base.join("fixture.tgz");
-    assert!(
-        std::process::Command::new("tar")
-            .arg("-czf")
-            .arg(&tarball)
-            .arg("-C")
-            .arg(&f.base)
-            .arg("package")
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&tarball)
+        .arg("-C")
+        .arg(&f.base)
+        .arg("package")
+        .status()
+        .unwrap()
+        .success());
     f.script(&format!(
         r#"test "$#" = 7 && test "$7" = fixture@1.2.3 || exit 64
 exec {} {} --offline --package={} "$1" "$2" "$3" "$4" "$5" "$6" fixture"#,
@@ -523,7 +525,8 @@ exec {} {} --offline --package={} "$1" "$2" "$3" "$4" "$5" "$6" fixture"#,
     assert_eq!(probe["tools"], json!([{"name":"read","hint":null}]));
     let starts = leaf.join("starts");
     assert_eq!(fs::read_to_string(&starts).unwrap(), "started\n");
-    let revision = crate::machine::project_config_save::token(Some(&fs::read(&f.registry).unwrap()));
+    let revision =
+        crate::machine::project_config_save::token(Some(&fs::read(&f.registry).unwrap()));
     let mut params = install(request, &probe["probeId"], &revision);
     params["allowedTools"] = json!(["read"]);
     probes
@@ -593,7 +596,10 @@ exec {} {} --offline --package={} "$1" "$2" "$3" "$4" "$5" "$6" fixture"#,
     let entry = attached.pop().unwrap();
     let detail = entry.stderr_line();
     entry.shutdown().await.unwrap();
-    assert!(started.is_ok(), "saved npm launch did not start: {detail:?}");
+    assert!(
+        started.is_ok(),
+        "saved npm launch did not start: {detail:?}"
+    );
 }
 
 /// The Official MCP Registry Filesystem 2.4.1 card: one required, repeated,
@@ -662,8 +668,14 @@ printf 'package-data\n' > "$npm_config_cache/cold-start"
         )
         .await
         .unwrap();
-    assert_eq!(observed["tools"], json!([{"name":"list_directory","hint":null}]));
-    assert_eq!(fs::read_to_string(leaf.join("cold-start")).unwrap(), "package-data\n");
+    assert_eq!(
+        observed["tools"],
+        json!([{"name":"list_directory","hint":null}])
+    );
+    assert_eq!(
+        fs::read_to_string(leaf.join("cold-start")).unwrap(),
+        "package-data\n"
+    );
 }
 
 // Live npm registry qualification, never part of the offline suite. The
@@ -682,15 +694,20 @@ async fn marketplace_real_npx_cold_filesystem_probe_save_attach_and_read() {
 
     let plan = filesystem_241();
     let leaf = plan.cache_path(&f.cache).unwrap();
-    assert!(!leaf.exists(), "the probe must receive a genuinely cold cache");
+    assert!(
+        !leaf.exists(),
+        "the probe must receive a genuinely cold cache"
+    );
     let request = filesystem_draft(&plan, &fixture);
-    let expected = plan.resolve(
-        "contained",
-        false,
-        &BTreeMap::new(),
-        &BTreeMap::from([(0, fixture.to_str().unwrap().into())]),
-        &f.cache,
-    ).unwrap();
+    let expected = plan
+        .resolve(
+            "contained",
+            false,
+            &BTreeMap::new(),
+            &BTreeMap::from([(0, fixture.to_str().unwrap().into())]),
+            &f.cache,
+        )
+        .unwrap();
     let locate = |name: &str| match name {
         "npx" => Some(npx.clone()),
         "node" => Some(node.clone()),
@@ -709,7 +726,11 @@ async fn marketplace_real_npx_cold_filesystem_probe_save_attach_and_read() {
         .await
         .unwrap();
     assert!(leaf.join("_npx").is_dir());
-    assert!(observed["tools"].as_array().unwrap().iter().any(|t| t["name"] == "list_directory"));
+    assert!(observed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "list_directory"));
     assert_eq!(fs::read(&f.registry).unwrap(), before);
     let revision = crate::machine::project_config_save::token(Some(&before));
     let mut params = install(request, &observed["probeId"], &revision);
@@ -781,13 +802,19 @@ async fn marketplace_real_npx_cold_filesystem_probe_save_attach_and_read() {
         )
         .await
         .unwrap();
-    assert!(withheld.is_empty(), "{:?}", withheld.iter().map(|w| w.reason).collect::<Vec<_>>());
+    assert!(
+        withheld.is_empty(),
+        "{:?}",
+        withheld.iter().map(|w| w.reason).collect::<Vec<_>>()
+    );
     assert_eq!(attached.len(), 1);
     let entry = attached.pop().unwrap();
     assert_eq!(entry.offered(), Some(json!({"server":"files","tools":1})));
     entry.bind(std::process::id()).unwrap();
     let endpoint = serde_json::to_value(entry.entry()).unwrap()["args"][0]
-        .as_str().map(PathBuf::from).unwrap();
+        .as_str()
+        .map(PathBuf::from)
+        .unwrap();
     let token = fs::read_to_string(endpoint.parent().unwrap().join("relay.token")).unwrap();
     let observed = tokio::time::timeout(Duration::from_secs(30), async {
         let mut relay = BufReader::new(UnixStream::connect(endpoint).await.unwrap());
@@ -950,7 +977,10 @@ read -r line
         "/".into(),
     ] {
         assert_eq!(
-            observe(draft("contained", &refused)).await.unwrap_err().code,
+            observe(draft("contained", &refused))
+                .await
+                .unwrap_err()
+                .code,
             "mcp_marketplace_invalid_draft",
             "{refused}"
         );
@@ -962,7 +992,11 @@ read -r line
     let writable = filesystem_241().cache_path(&f.cache).unwrap();
     let child = writable.join("nested");
     crate::local::private_tree(&child).unwrap();
-    for dir in [writable.as_path(), writable.parent().unwrap(), child.as_path()] {
+    for dir in [
+        writable.as_path(),
+        writable.parent().unwrap(),
+        child.as_path(),
+    ] {
         let refused = observe(draft("contained", dir.to_str().unwrap()))
             .await
             .unwrap_err();
@@ -981,7 +1015,11 @@ read -r line
         json!([{"name":"list_directory","hint":"read"},{"name":"write_file","hint":null}])
     );
     assert!(!fixture.join("written").exists());
-    assert_eq!(fs::read(&f.registry).unwrap(), before, "a probe writes no registry");
+    assert_eq!(
+        fs::read(&f.registry).unwrap(),
+        before,
+        "a probe writes no registry"
+    );
     let revision = crate::machine::project_config_save::token(Some(&before));
     let mut params = install(request, &observed["probeId"], &revision);
     params["allowedTools"] = json!(["list_directory"]);
@@ -1015,9 +1053,17 @@ read -r line
     let installed = &data["servers"]["files"];
     let cache = filesystem_241().cache_path(&f.cache).unwrap();
     assert_eq!(installed["containment"], "contained");
-    assert_eq!(installed["args"].as_array().unwrap().last().unwrap(), &json!(root));
     assert_eq!(
-        installed["args"].as_array().unwrap().iter().filter(|a| a.as_str() == Some(root.as_str())).count(),
+        installed["args"].as_array().unwrap().last().unwrap(),
+        &json!(root)
+    );
+    assert_eq!(
+        installed["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a.as_str() == Some(root.as_str()))
+            .count(),
         1,
         "one literal argv element"
     );
@@ -1073,7 +1119,11 @@ read -r line
             )
             .await
             .unwrap();
-        assert!(withheld.is_empty(), "{:?}", withheld.iter().map(|w| w.reason).collect::<Vec<_>>());
+        assert!(
+            withheld.is_empty(),
+            "{:?}",
+            withheld.iter().map(|w| w.reason).collect::<Vec<_>>()
+        );
         assert_eq!(attached.len(), usize::from(present));
         for a in attached {
             a.shutdown().await.unwrap();
@@ -1188,7 +1238,10 @@ async fn marketplace_machine_routes_refuse_docker_probe_and_install() {
     for kind in ["oci", "docker"] {
         let draft = stale_docker_draft(kind);
         for (op, params) in [
-            (workspace_protocol::mcp_marketplace::PROBE, json!({"draft":draft})),
+            (
+                workspace_protocol::mcp_marketplace::PROBE,
+                json!({"draft":draft}),
+            ),
             (
                 "config.mcp.marketplace.install",
                 install(draft, &json!("b".repeat(64)), "absent"),
@@ -1272,7 +1325,8 @@ async fn marketplace_time_uvx_can_probe_and_install_with_explicit_grants() {
         .await
         .unwrap();
     assert_eq!(observed["tools"].as_array().unwrap().len(), 2);
-    let revision = crate::machine::project_config_save::token(Some(&fs::read(&f.registry).unwrap()));
+    let revision =
+        crate::machine::project_config_save::token(Some(&fs::read(&f.registry).unwrap()));
     let request = install(draft, &observed["probeId"], &revision);
     let installed = probes
         .commit(

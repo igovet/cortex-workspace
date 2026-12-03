@@ -42,7 +42,11 @@ impl Fixture {
         })
         .await
         .unwrap();
-        Self { base, root, service }
+        Self {
+            base,
+            root,
+            service,
+        }
     }
 
     fn git(&self, args: &[&str]) {
@@ -55,7 +59,11 @@ impl Fixture {
             .env("GIT_TERMINAL_PROMPT", "0")
             .output()
             .unwrap();
-        assert!(output.status.success(), "Fixture Git failed: {args:?}: {:?}", output.status);
+        assert!(
+            output.status.success(),
+            "Fixture Git failed: {args:?}: {:?}",
+            output.status
+        );
     }
 
     fn init(&self) {
@@ -68,7 +76,10 @@ impl Fixture {
     }
 
     async fn register(&self, root: &Path) -> String {
-        self.service.register(root, "Snapshot fixture").await.unwrap()["projectId"]
+        self.service
+            .register(root, "Snapshot fixture")
+            .await
+            .unwrap()["projectId"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -105,7 +116,13 @@ async fn sync_fetches_through_machine_and_preserves_a_conflict_until_abort() {
     f.git(&["push", "-u", "origin", "main"]);
     f.git(&["clone", bare, other]);
     f.git(&["-C", other, "config", "user.name", "Fixture"]);
-    f.git(&["-C", other, "config", "user.email", "fixture@example.invalid"]);
+    f.git(&[
+        "-C",
+        other,
+        "config",
+        "user.email",
+        "fixture@example.invalid",
+    ]);
     let publish = |body: &str| {
         fs::write(Path::new(other).join("base.txt"), body).unwrap();
         f.git(&["-C", other, "commit", "-am", "Remote update"]);
@@ -114,14 +131,22 @@ async fn sync_fetches_through_machine_and_preserves_a_conflict_until_abort() {
     let id = f.register(&f.root).await;
     assert_eq!(f.snapshot(&id).await["checkouts"][0]["behind"], 0);
     publish("first upstream change\n");
-    let fetch = f.call(&id, "git", json!({"action":"fetch_background"})).await;
+    let fetch = f
+        .call(&id, "git", json!({"action":"fetch_background"}))
+        .await;
     assert_eq!(fetch["result"]["fetched"], true, "{fetch}");
     let snapshot = f.snapshot(&id).await;
     assert_eq!(snapshot["checkouts"][0]["behind"], 1);
-    assert_eq!(snapshot["checkouts"][0]["incoming"][0]["subject"], "Remote update");
+    assert_eq!(
+        snapshot["checkouts"][0]["incoming"][0]["subject"],
+        "Remote update"
+    );
     let pull = || f.call(&id, "git", json!({"action":"pull","mode":"merge"}));
     assert_eq!(pull().await["ok"], true);
-    assert_eq!(fs::read_to_string(f.root.join("base.txt")).unwrap(), "first upstream change\n");
+    assert_eq!(
+        fs::read_to_string(f.root.join("base.txt")).unwrap(),
+        "first upstream change\n"
+    );
     assert_eq!(f.snapshot(&id).await["checkouts"][0]["behind"], 0);
 
     fs::write(f.root.join("base.txt"), "local change\n").unwrap();
@@ -130,11 +155,19 @@ async fn sync_fetches_through_machine_and_preserves_a_conflict_until_abort() {
     let conflict = pull().await;
     assert_eq!(conflict["code"], "pull_conflict", "{conflict}");
     let snapshot = f.snapshot(&id).await;
-    assert_eq!(snapshot["checkouts"][0]["operation"]["conflicts"], json!(["base.txt"]));
-    let abort = f.call(&id, "git", json!({"action":"pull_abort","confirmed":true})).await;
+    assert_eq!(
+        snapshot["checkouts"][0]["operation"]["conflicts"],
+        json!(["base.txt"])
+    );
+    let abort = f
+        .call(&id, "git", json!({"action":"pull_abort","confirmed":true}))
+        .await;
     assert_eq!(abort["ok"], true, "{abort}");
     assert!(f.snapshot(&id).await["checkouts"][0]["operation"].is_null());
-    assert_eq!(fs::read_to_string(f.root.join("base.txt")).unwrap(), "local change\n");
+    assert_eq!(
+        fs::read_to_string(f.root.join("base.txt")).unwrap(),
+        "local change\n"
+    );
     f.service.stop().await.unwrap();
 }
 
@@ -148,7 +181,11 @@ async fn large_dirty_checkout_still_reports_branch_files_and_history() {
     f.git(&["add", "."]);
     f.git(&["commit", "-m", "Tracked fixture files"]);
     for n in 0..115 {
-        fs::write(f.root.join(format!("tracked-{n:03}.txt")), "after\n".repeat(900)).unwrap();
+        fs::write(
+            f.root.join(format!("tracked-{n:03}.txt")),
+            "after\n".repeat(900),
+        )
+        .unwrap();
     }
     for n in 0..12 {
         fs::write(f.root.join(format!("local-{n:03}.txt")), "untracked\n").unwrap();
@@ -157,7 +194,10 @@ async fn large_dirty_checkout_still_reports_branch_files_and_history() {
     let snapshot = f.snapshot(&id).await;
     assert_eq!(snapshot["hasGit"], true);
     assert_eq!(snapshot["openBranch"], "main");
-    assert_eq!(snapshot["checkouts"][0]["files"].as_array().unwrap().len(), 127);
+    assert_eq!(
+        snapshot["checkouts"][0]["files"].as_array().unwrap().len(),
+        127
+    );
     assert_eq!(snapshot["commits"].as_array().unwrap().len(), 2);
     f.service.stop().await.unwrap();
 }
@@ -180,6 +220,12 @@ async fn snapshot_distinguishes_plain_folder_from_failed_probe_and_recovers() {
     let recovered = f.snapshot(&id).await;
     assert_eq!(recovered["hasGit"], true);
     assert_eq!(recovered["openBranch"], "main");
+
+    fs::remove_dir_all(f.root.join(".git")).unwrap();
+    let removed = f.snapshot(&id).await;
+    assert_eq!(removed["hasGit"], false);
+    assert_eq!(removed["openBranch"], "");
+    assert!(removed["commits"].as_array().unwrap().is_empty());
     f.service.stop().await.unwrap();
 }
 
@@ -199,7 +245,13 @@ async fn registered_linked_worktree_is_the_project_checkout_in_snapshot_and_file
     assert_eq!(checkout["path"], linked.to_str().unwrap());
     assert_eq!(checkout["branch"], "linked");
     assert_eq!(checkout["files"][0]["path"], "base.txt");
-    let read = f.call(&id, "repo.file", json!({"checkoutId":format!("{id}:main"),"file":"base.txt"})).await;
+    let read = f
+        .call(
+            &id,
+            "repo.file",
+            json!({"checkoutId":format!("{id}:main"),"file":"base.txt"}),
+        )
+        .await;
     assert_eq!(read["ok"], true, "{read}");
     assert_eq!(read["result"]["text"], "only in linked checkout\n");
     f.service.stop().await.unwrap();

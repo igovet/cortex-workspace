@@ -212,10 +212,20 @@ pub fn retry_lost_tx(
         return refuse("lost_worker_result_changed");
     }
     let mut wait = waits::current_tx(db, task, assignment)?;
-    let continuing = match wait.as_ref() {
+    let preserved = match wait.as_ref() {
         Some(w) => waits::preserved_tx(db, w)?,
         None => false,
     };
+    let restart_question = wait
+        .as_ref()
+        .map(|w| waits::restart_question_current(db, w))
+        .transpose()?
+        .unwrap_or(false);
+    // A restart question must be rebound before continuation is scheduled. If
+    // we mark it `continued` here, the replacement request can no longer find
+    // the durable card and an answer delivered during the boot/retry race is
+    // stranded. The ordinary retry path orphans it and rebinds the same card.
+    let continuing = preserved && !restart_question;
     if continuing
         && !(wait.as_ref().unwrap()["status"] == "ready"
             && waits::valid_tx(db, wait.as_ref().unwrap())?)
@@ -267,11 +277,9 @@ pub fn retry_lost_tx(
     // Attempt-ending facts are retained under `ending`; accept the legacy
     // top-level shape too. Native auth failures are replay-safe only when the
     // runtime explicitly recorded that no mutating action was in flight.
-    let auth_replay_safe = failure["auth_replay_safe"] == true
-        || failure["ending"]["auth_replay_safe"] == true;
-    if auth
-        && (!auth_replay_safe || retries.iter().any(|r| r["auth_retry"] == true))
-    {
+    let auth_replay_safe =
+        failure["auth_replay_safe"] == true || failure["ending"]["auth_replay_safe"] == true;
+    if auth && (!auth_replay_safe || retries.iter().any(|r| r["auth_retry"] == true)) {
         return refuse("engine_authentication_required");
     }
     let route = class == "capacity_unavailable" || failure["route_failure"] == true;
@@ -430,7 +438,11 @@ pub fn retry_lost_tx(
             db,
             task,
             Some(assignment),
-            "recovered_replacement",
+            if class == "runtime_restart" {
+                "runtime_restart"
+            } else {
+                "recovered_replacement"
+            },
             "orphaned",
         )?;
     }
@@ -517,12 +529,17 @@ pub fn record_attempt_ending_tx(
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             ).optional()?;
             if let Some((connection, engine, model)) = route {
-                event_tx(db, task, "ROUTE_UNAVAILABLE", json!({
-                    "connection_id":connection,"engine":engine,"observed_model":model,
-                    "reason":"engine_authentication_required","assignment_ref":assignment,
-                    "observed_at_ms":chrono::Utc::now().timestamp_millis(),
-                    "expires_at":(chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339()
-                }))?;
+                event_tx(
+                    db,
+                    task,
+                    "ROUTE_UNAVAILABLE",
+                    json!({
+                        "connection_id":connection,"engine":engine,"observed_model":model,
+                        "reason":"engine_authentication_required","assignment_ref":assignment,
+                        "observed_at_ms":chrono::Utc::now().timestamp_millis(),
+                        "expires_at":(chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339()
+                    }),
+                )?;
             }
         }
         event_tx(

@@ -44,8 +44,7 @@ fn peer_script() -> String {
                  action. Check the same operation in a second project to verify \
                  that it does not reuse state from the first."
             );
-            let dependencies: Vec<_> =
-                (n > 1).then(|| format!("t{}", n - 1)).into_iter().collect();
+            let dependencies: Vec<_> = (n > 1).then(|| format!("t{}", n - 1)).into_iter().collect();
             json!({"key":format!("t{n}"), "title":format!("{area}: scenario {n}"),
                 "description":description, "dependsOn":dependencies})
         })
@@ -56,8 +55,7 @@ fn peer_script() -> String {
         "fixture must exceed the old limit"
     );
     let detailed_plan = json!(detailed_plan);
-    let first =
-        json!(json!({"question":"Choose the scope?","options":["Two parts"]}).to_string());
+    let first = json!(json!({"question":"Choose the scope?","options":["Two parts"]}).to_string());
     let second =
         json!(json!({"question":"Choose the order?","options":["Part one first"]}).to_string());
     let fixture = json!("Fixture coordinator.").to_string();
@@ -148,7 +146,9 @@ pub(super) struct Peer(pub(super) Option<std::path::PathBuf>);
 impl NativeRoutes for Peer {
     fn route(&self, root: &Path, _: &str) -> CoreResult<SessionRoute> {
         if root.join(".git/refuse-merge-route").is_file() {
-            return Err(cortex_core::CoreError::Refused("fixture_merge_route_refused"));
+            return Err(cortex_core::CoreError::Refused(
+                "fixture_merge_route_refused",
+            ));
         }
         let load_route = root.join("load-route-enabled").is_file();
         Ok(SessionRoute {
@@ -193,8 +193,7 @@ impl NativeRoutes for Peer {
 pub(super) async fn call(service: &Service, op: &str, project: &str, params: Value) -> Value {
     let reply = service
         .machine(
-            serde_json::from_value(json!({"op":op,"projectId":project,"params":params}))
-                .unwrap(),
+            serde_json::from_value(json!({"op":op,"projectId":project,"params":params})).unwrap(),
         )
         .await
         .unwrap();
@@ -257,9 +256,8 @@ fn rule(tasks: Value) -> (&'static str, String) {
 #[test]
 fn sprint_plan_rules_keep_only_content_fields_and_are_lenient_where_unambiguous() {
     use super::sprints::validate_tasks;
-    let kept =
-        validate_tasks(&json!([{"key":"a","description":"Do A","dependsOn":[],"extra":1}]))
-            .unwrap();
+    let kept = validate_tasks(&json!([{"key":"a","description":"Do A","dependsOn":[],"extra":1}]))
+        .unwrap();
     assert_eq!(
         kept,
         vec![json!({"key":"a","description":"Do A","dependsOn":[]})]
@@ -342,7 +340,10 @@ fn sprint_plan_rules_name_the_failing_task_and_rule() {
     );
     assert_eq!(
         rule(json!([ok("t1"), {"key":"t2","description":"D","dependsOn":["t1","t1"]}])),
-        ("invalid_dependencies", "task 2 (t2) repeats the same dependency".into())
+        (
+            "invalid_dependencies",
+            "task 2 (t2) repeats the same dependency".into()
+        )
     );
     assert_eq!(
         rule(
@@ -379,8 +380,7 @@ fn sprint_plan_submit_is_a_coordinator_tool_with_the_plan_contract() {
     assert!(super::sprints::validate_tasks(&args["tasks"]).is_ok());
     for profile in ["worker-explorer", "worker-backend-dev"] {
         let worker =
-            cortex_engine::schema::catalogue("worker", Some(profile), Some("execution"))
-                .unwrap();
+            cortex_engine::schema::catalogue("worker", Some(profile), Some("execution")).unwrap();
         assert!(
             !worker.iter().any(|t| t["name"] == "sprint_plan_submit"),
             "{profile}"
@@ -397,9 +397,7 @@ fn sprint_cross_task_reads_are_coordinator_only() {
         .iter()
         .find(|t| t["name"] == "sprint_graph")
         .expect("sprint_graph advertised");
-    assert!(
-        cortex_engine::schema::validate(&graph["inputSchema"], &json!({"limit": 20})).is_ok()
-    );
+    assert!(cortex_engine::schema::validate(&graph["inputSchema"], &json!({"limit": 20})).is_ok());
     let result = coordinator
         .iter()
         .find(|t| t["name"] == "sprint_task_result")
@@ -412,8 +410,7 @@ fn sprint_cross_task_reads_are_coordinator_only() {
     assert!(cortex_engine::schema::validate(&result["inputSchema"], &json!({})).is_err());
     for profile in ["worker-explorer", "worker-backend-dev"] {
         let worker =
-            cortex_engine::schema::catalogue("worker", Some(profile), Some("execution"))
-                .unwrap();
+            cortex_engine::schema::catalogue("worker", Some(profile), Some("execution")).unwrap();
         assert!(!worker.iter().any(|t| t["name"] == "sprint_graph"));
         assert!(!worker.iter().any(|t| t["name"] == "sprint_task_result"));
     }
@@ -533,20 +530,47 @@ async fn native_sprint_plans_read_only_and_runs_its_queue_in_dependency_order() 
     assert_eq!(materialized["created"], 2);
     let created = materialized["taskIds"].as_array().unwrap();
     let board = call(&service, "product.board", &id, json!({})).await;
-    assert_eq!(board["tasks"][created[0].as_str().unwrap()]["title"], "First");
-    assert_eq!(board["tasks"][created[1].as_str().unwrap()]["title"], "Second");
-    assert_eq!(board["tasks"][created[1].as_str().unwrap()]["dependencies"], json!([created[0]]));
+    assert_eq!(
+        board["tasks"][created[0].as_str().unwrap()]["title"],
+        "First"
+    );
+    assert_eq!(
+        board["tasks"][created[1].as_str().unwrap()]["title"],
+        "Second"
+    );
+    assert_eq!(
+        board["tasks"][created[1].as_str().unwrap()]["dependencies"],
+        json!([created[0]])
+    );
     let runtime = service.state.lock().await.native.get(&id).unwrap().clone();
-    let expected: Vec<_> = created.iter().zip(&items).map(|(id, item)| {
-        (id.as_str().unwrap().to_owned(), item["description"].as_str().unwrap().to_owned())
-    }).collect();
-    runtime.host.executor.read(move |db| {
-        for (id, description) in expected {
-            let saved: String = db.query_row("SELECT description FROM workspace_tasks WHERE task_id=?", [id], |r| r.get(0))?;
-            assert_eq!(saved, description);
-        }
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    let expected: Vec<_> = created
+        .iter()
+        .zip(&items)
+        .map(|(id, item)| {
+            (
+                id.as_str().unwrap().to_owned(),
+                item["description"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    runtime
+        .host
+        .executor
+        .read(move |db| {
+            for (id, description) in expected {
+                let saved: String = db.query_row(
+                    "SELECT description FROM workspace_tasks WHERE task_id=?",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(saved, description);
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     call(
         &service,
         "product.sprint",
@@ -579,7 +603,9 @@ async fn native_sprint_plans_read_only_and_runs_its_queue_in_dependency_order() 
     .await;
     let runtime = service.state.lock().await.native.get(&id).unwrap().clone();
     let t = first.clone();
-    let digest = crate::native_effects::observe_digest(folder.clone()).await.unwrap();
+    let digest = crate::native_effects::observe_digest(folder.clone())
+        .await
+        .unwrap();
     runtime.host.executor.write(move |db| {
         let runtime_task: String = db.query_row(
             "SELECT e.runtime_task_id FROM workspace_tasks w JOIN workspace_executions e ON e.execution_id=w.execution_id WHERE w.task_id=?",
@@ -602,8 +628,7 @@ async fn native_sprint_plans_read_only_and_runs_its_queue_in_dependency_order() 
         folder.join(".git/sprint-child-prompt").is_file()
     })
     .await;
-    let child_prompt =
-        std::fs::read_to_string(folder.join(".git/sprint-child-prompt")).unwrap();
+    let child_prompt = std::fs::read_to_string(folder.join(".git/sprint-child-prompt")).unwrap();
     assert!(
         child_prompt.contains(&first),
         "dependent prompt omitted predecessor {first}"

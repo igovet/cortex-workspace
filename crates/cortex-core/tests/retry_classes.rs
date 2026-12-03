@@ -130,12 +130,17 @@ fn an_expired_native_login_publishes_route_unavailable_for_the_next_dispatch() {
     let x = "auth-attempt";
     s.write(|db| {
         running(db, 2, "_review_1", a, x, "auth-channel")?;
-        event_tx(db, "t", "NATIVE_ROUTE_SELECTED", json!({
-            "assignment_ref": a,
-            "engine": "claude-agent-acp",
-            "model": "sonnet",
-            "connection_id": "cn_claude",
-        }))?;
+        event_tx(
+            db,
+            "t",
+            "NATIVE_ROUTE_SELECTED",
+            json!({
+                "assignment_ref": a,
+                "engine": "claude-agent-acp",
+                "model": "sonnet",
+                "connection_id": "cn_claude",
+            }),
+        )?;
         record_attempt_ending_tx(
             db,
             "t",

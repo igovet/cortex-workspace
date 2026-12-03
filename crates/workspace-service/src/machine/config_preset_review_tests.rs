@@ -52,8 +52,14 @@ impl Fixture {
         let mut routing: Value = serde_json::from_slice(&routing).unwrap();
         let mut defaults: Value = serde_json::from_slice(&defaults).unwrap();
         edit(&mut routing, &mut defaults);
-        self.put("routing.json", serde_json::to_string_pretty(&routing).unwrap().as_bytes());
-        self.put("defaults.json", serde_json::to_string_pretty(&defaults).unwrap().as_bytes());
+        self.put(
+            "routing.json",
+            serde_json::to_string_pretty(&routing).unwrap().as_bytes(),
+        );
+        self.put(
+            "defaults.json",
+            serde_json::to_string_pretty(&defaults).unwrap().as_bytes(),
+        );
     }
     fn review(&self) -> Value {
         review(&self.config).unwrap()
@@ -101,14 +107,21 @@ fn startup_baseline_marks_a_later_preset_as_an_update_without_writing_settings()
 
     let mut later_defaults = parse(&defaults).unwrap();
     later_defaults["defaults"]["language"] = json!("en");
-    let later = [routing.clone(), serde_json::to_vec_pretty(&later_defaults).unwrap()];
+    let later = [
+        routing.clone(),
+        serde_json::to_vec_pretty(&later_defaults).unwrap(),
+    ];
     let view = review_with_payloads(&f.config, &later).unwrap();
     assert_ne!(view["shippedRevision"], original["shippedRevision"]);
     assert_eq!(view["state"], "review");
     assert_eq!(ids(&view), vec!["defaults:/defaults/language"]);
     assert_eq!(view["entries"][0]["yours"], "null");
     assert_eq!(view["entries"][0]["shipped"], "\"en\"");
-    for (file, expected) in [("routing.json", routing), ("defaults.json", defaults), (RECORD, baseline)] {
+    for (file, expected) in [
+        ("routing.json", routing),
+        ("defaults.json", defaults),
+        (RECORD, baseline),
+    ] {
         assert_eq!(fs::read(f.folder().join(file)).unwrap(), expected);
     }
 }
@@ -116,7 +129,9 @@ fn startup_baseline_marks_a_later_preset_as_an_update_without_writing_settings()
 #[test]
 fn long_values_are_displayed_in_full() {
     let f = Fixture::new();
-    let models = json!((0..100).map(|i| format!("custom-model-{i}")).collect::<Vec<_>>());
+    let models = json!((0..100)
+        .map(|i| format!("custom-model-{i}"))
+        .collect::<Vec<_>>());
     f.install(|routing, _| routing["enabled"]["claude-agent-acp"] = models.clone());
     let review = f.review();
     assert_eq!(review["state"], "comparison");
@@ -139,7 +154,9 @@ fn an_over_budget_review_never_offers_or_applies_a_partial_diff() {
     assert!(review["problem"].as_str().unwrap().contains("too large"));
     let before = f.json("defaults.json");
     assert_eq!(
-        f.take(&["defaults:/defaults/language"], &review).unwrap_err().code,
+        f.take(&["defaults:/defaults/language"], &review)
+            .unwrap_err()
+            .code,
         "preset_review_too_large"
     );
     assert_eq!(f.json("defaults.json"), before);
@@ -162,7 +179,10 @@ fn language_and_missing_fields_are_listed_as_exact_differences() {
     f.install(|routing, defaults| {
         routing["enabled"]["claude-agent-acp"] = json!(["opus"]);
         defaults["defaults"]["language"] = json!("ru");
-        defaults["defaults"].as_object_mut().unwrap().remove("coordinator");
+        defaults["defaults"]
+            .as_object_mut()
+            .unwrap()
+            .remove("coordinator");
         // Fields only the owner has are never listed.
         defaults["defaults"]["extra"] = json!(true);
     });
@@ -178,13 +198,24 @@ fn language_and_missing_fields_are_listed_as_exact_differences() {
             "routing:/enabled/claude-agent-acp"
         ]
     );
-    let by = |id: &str| view["entries"].as_array().unwrap().iter().find(|e| e["id"] == id).unwrap().clone();
+    let by = |id: &str| {
+        view["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == id)
+            .unwrap()
+            .clone()
+    };
     assert_eq!(by("defaults:/defaults/language")["kind"], "changed");
     assert_eq!(by("defaults:/defaults/language")["yours"], "\"ru\"");
     assert_eq!(by("defaults:/defaults/language")["shipped"], "null");
     assert_eq!(by("defaults:/defaults/coordinator")["kind"], "added");
     assert!(by("defaults:/defaults/coordinator")["yours"].is_null());
-    assert_eq!(by("routing:/enabled/claude-agent-acp")["file"], "routing.json");
+    assert_eq!(
+        by("routing:/enabled/claude-agent-acp")["file"],
+        "routing.json"
+    );
 }
 
 #[test]
@@ -205,7 +236,11 @@ fn taking_one_difference_changes_only_that_field_and_keeps_a_backup() {
     assert_eq!(defaults["defaults"]["extra"], true);
     assert_eq!(f.json("routing.json"), before_routing);
     let backup = f.folder().join("defaults.json.cortex-backup-T");
-    assert_eq!(serde_json::from_slice::<Value>(&fs::read(backup).unwrap()).unwrap()["defaults"]["language"], "ru");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(backup).unwrap()).unwrap()["defaults"]
+            ["language"],
+        "ru"
+    );
     assert!(!f.folder().join("routing.json.cortex-backup-T").exists());
     // One difference remains and the shipped preset is not yet reviewed.
     let again = f.review();
@@ -245,8 +280,14 @@ fn taking_every_difference_counts_as_reviewed() {
     assert_eq!(reply["remaining"], 0);
     assert_eq!(f.review()["state"], "none");
     let [routing, defaults] = preset::payloads().unwrap();
-    assert_eq!(f.json("routing.json"), serde_json::from_slice::<Value>(&routing).unwrap());
-    assert_eq!(f.json("defaults.json"), serde_json::from_slice::<Value>(&defaults).unwrap());
+    assert_eq!(
+        f.json("routing.json"),
+        serde_json::from_slice::<Value>(&routing).unwrap()
+    );
+    assert_eq!(
+        f.json("defaults.json"),
+        serde_json::from_slice::<Value>(&defaults).unwrap()
+    );
     assert!(f.folder().join(RECORD).exists());
 }
 
@@ -291,11 +332,22 @@ fn stale_shipped_and_owner_revisions_refuse_before_taking_or_dismissing() {
     f.install(|_, defaults| defaults["defaults"]["language"] = json!("ru"));
     let mut view = f.review();
     view["shippedRevision"] = json!("sha256:older");
-    assert_eq!(f.take(&["defaults:/defaults/language"], &view).unwrap_err().code, "revision_conflict");
-    assert_eq!(dismiss(&f.config, &view).unwrap_err().code, "revision_conflict");
+    assert_eq!(
+        f.take(&["defaults:/defaults/language"], &view)
+            .unwrap_err()
+            .code,
+        "revision_conflict"
+    );
+    assert_eq!(
+        dismiss(&f.config, &view).unwrap_err().code,
+        "revision_conflict"
+    );
     let view = f.review();
     f.install(|_, defaults| defaults["defaults"]["language"] = json!("en"));
-    assert_eq!(dismiss(&f.config, &view).unwrap_err().code, "revision_conflict");
+    assert_eq!(
+        dismiss(&f.config, &view).unwrap_err().code,
+        "revision_conflict"
+    );
     assert!(!f.folder().join(RECORD).exists());
     assert!(!f.folder().join("defaults.json.cortex-backup-T").exists());
     assert_eq!(f.json("defaults.json")["defaults"]["language"], "en");
@@ -310,6 +362,8 @@ fn a_selection_that_would_break_the_settings_is_refused() {
         routing["providers"] = json!("broken");
     });
     let view = f.review();
-    let error = f.take(&["routing:/model_policy_version"], &view).unwrap_err();
+    let error = f
+        .take(&["routing:/model_policy_version"], &view)
+        .unwrap_err();
     assert_eq!(error.code, "preset_difference_invalid");
 }

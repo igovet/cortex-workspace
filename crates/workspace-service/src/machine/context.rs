@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 pub(super) fn core(error: CoreError) -> Refused {
     match error.storage_diagnostic() {
         Some(diagnostic) => refuse(diagnostic.reason, diagnostic.message),
-        None => refuse(error.code(), "The project store could not confirm this operation."),
+        None => refuse(
+            error.code(),
+            "The project store could not confirm this operation.",
+        ),
     }
 }
 pub fn key(root: &Path) -> Result<cortex_core::ProjectKey> {
@@ -61,15 +64,27 @@ pub(super) fn checkout_unavailable(error: CoreError) -> Refused {
 }
 
 pub(super) fn owned_checkout(
-    root: &Path, project: &str, task: &str,
+    root: &Path,
+    project: &str,
+    task: &str,
 ) -> Result<Option<cortex_core::workspace::worktrees::Worktree>> {
     use cortex_core::workspace::worktrees;
-    let Some(store) = open(root, OpenMode::LiveReadOnly)? else { return Ok(None); };
-    store.read(|db| {
-        let Some(_) = worktrees::owned_on(db, project, task)? else { return Ok(None); };
-        let checkout = worktrees::desktop_checkout_on(db, store.key(), project, Some(task), None)?;
-        checkout.and_then(|c| c.worktree).map(Some).ok_or(CoreError::Refused("worktree_binding_invalid"))
-    }).map_err(checkout_unavailable)
+    let Some(store) = open(root, OpenMode::LiveReadOnly)? else {
+        return Ok(None);
+    };
+    store
+        .read(|db| {
+            let Some(_) = worktrees::owned_on(db, project, task)? else {
+                return Ok(None);
+            };
+            let checkout =
+                worktrees::desktop_checkout_on(db, store.key(), project, Some(task), None)?;
+            checkout
+                .and_then(|c| c.worktree)
+                .map(Some)
+                .ok_or(CoreError::Refused("worktree_binding_invalid"))
+        })
+        .map_err(checkout_unavailable)
 }
 
 pub(super) fn set_worktree(record: &mut Value, w: &cortex_core::workspace::worktrees::Worktree) {
@@ -88,6 +103,16 @@ pub(super) fn set_worktree(record: &mut Value, w: &cortex_core::workspace::workt
 }
 
 pub async fn product(root: &Path, state: &Path, project: &str, git: &mut Git) -> Result<Value> {
+    product_scoped(root, state, project, git, None).await
+}
+
+pub(super) async fn product_scoped(
+    root: &Path,
+    state: &Path,
+    project: &str,
+    git: &mut Git,
+    scope: Option<&str>,
+) -> Result<Value> {
     let (mut value, options) = match open(root, OpenMode::LiveReadOnly)? {
         None => (super::native::product(state, project)?, Vec::new()),
         Some(store) => {
@@ -96,9 +121,10 @@ pub async fn product(root: &Path, state: &Path, project: &str, git: &mut Git) ->
             for _ in 0..3 {
                 let (mut saved, file) = settings::read_json_snapshot(&path, json!({}))?;
                 let observed = store.read(|db| {
-                    let mut query = db.prepare("SELECT t.task_id,o.options_json FROM workspace_tasks t
-                        JOIN workspace_task_options o USING(task_id) WHERE t.project_id=? ORDER BY t.sequence LIMIT 10001")?;
-                    let rows = query.query_map([project], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?
+                    let filter = super::task_scope_sql(scope, 2);
+                    let mut query = db.prepare(&format!("SELECT t.task_id,o.options_json FROM workspace_tasks t
+                        JOIN workspace_task_options o USING(task_id) WHERE t.project_id=? {filter} ORDER BY t.sequence LIMIT 10001"))?;
+                    let rows = query.query_map((project, scope), |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?
                         .collect::<std::result::Result<Vec<_>,_>>()?;
                     if rows.len() > 10000 { return Err(CoreError::Refused("machine_reply_too_large")); }
                     // A publication can replace the JSON before committing the options.
@@ -133,18 +159,29 @@ pub async fn product(root: &Path, state: &Path, project: &str, git: &mut Git) ->
                     break;
                 }
             }
-            let (saved, rows) = snapshot
-                .ok_or_else(|| refuse("machine_busy", "Saved project state changed. Refresh the project."))?;
-            let mut value = super::native::normalize_product(state, project, saved)?;
+            let (saved, rows) = snapshot.ok_or_else(|| {
+                refuse(
+                    "machine_busy",
+                    "Saved project state changed. Refresh the project.",
+                )
+            })?;
+            let mut value = super::native::normalize_product_with_migration(
+                state,
+                project,
+                saved,
+                scope.is_none(),
+            )?;
             if !value["tasks"].is_object() {
                 return Err(refuse("state_unreadable", "Saved tasks are unreadable."));
             }
-            super::task_rework::project(&store, project, &mut value, false)?;
-            owner_closed(&store, project, &mut value)?;
+            super::task_rework::project_scoped(&store, project, &mut value, false, scope)?;
+            owner_closed_scoped(&store, project, &mut value, scope)?;
             // Files attached to answers are kept like message files. An answer recorded
             // before this was kept becomes referenced here; the save happens now when the
             // machine lock is free, otherwise with the caller's own save.
-            if super::attachment_files::answer_references(&store, state, project, &mut value)? {
+            if scope.is_none()
+                && super::attachment_files::answer_references(&store, state, project, &mut value)?
+            {
                 if let Ok(Some(_lock)) = settings::Lock::try_new(state, "machine.lock") {
                     let path = product_path(state, project)?;
                     let mut fresh = settings::read_json(&path, json!({}))?;
@@ -173,7 +210,12 @@ pub async fn product(root: &Path, state: &Path, project: &str, git: &mut Git) ->
         if !record.is_object() {
             *record = json!({});
         }
-        for name in ["checkout", "settings", "baseRevision", "projectReleaseQualification"] {
+        for name in [
+            "checkout",
+            "settings",
+            "baseRevision",
+            "projectReleaseQualification",
+        ] {
             if let Some(v) = options.get(name) {
                 record[name] = v.clone();
             }
@@ -184,7 +226,9 @@ pub async fn product(root: &Path, state: &Path, project: &str, git: &mut Git) ->
         }
         if let Some(w) = owned {
             set_worktree(record, &w);
-            if missing { record["checkout"]["unavailable"] = json!(true); }
+            if missing {
+                record["checkout"]["unavailable"] = json!(true);
+            }
             if let Some(ready) = cleanup_retry_ready {
                 record["checkout"]["cleanupRetryReady"] = json!(ready);
             }
@@ -200,6 +244,11 @@ pub async fn product(root: &Path, state: &Path, project: &str, git: &mut Git) ->
                 });
             }
             record["checkout"]["branch"] = json!(branch);
+        } else if record["checkout"]["existingBranch"].is_string() {
+            // The chosen branch is draft intent. Only a witnessed Start can
+            // publish an actual checkout, path or branch.
+            record["checkout"]["path"] = json!("");
+            record["checkout"]["branch"] = json!("");
         } else if record["checkout"]["kind"] == "worktree"
             && record["checkout"]["path"].is_null()
             && has_git
@@ -238,10 +287,13 @@ pub async fn product(root: &Path, state: &Path, project: &str, git: &mut Git) ->
     }
     value["hasGit"] = json!(has_git);
     value["ghAvailable"] = json!(settings::available("gh"));
-    if serde_json::to_vec(&value)
-        .map_err(|_| refuse("state_unreadable", "Invalid state."))?
-        .len()
-        > FRAME_BUDGET
+    // Scoped reads retain saved sprint edges until rework is projected. Their
+    // frame bound applies after unrelated overlays have been removed.
+    if scope.is_none()
+        && serde_json::to_vec(&value)
+            .map_err(|_| refuse("state_unreadable", "Invalid state."))?
+            .len()
+            > FRAME_BUDGET
     {
         return Err(refuse(
             "machine_reply_too_large",
@@ -255,9 +307,18 @@ pub async fn product(root: &Path, state: &Path, project: &str, git: &mut Git) ->
 /// reads, archives, settles its sprint and is cleaned up like one. A saved status or
 /// archive always wins; nothing here certifies the work.
 pub(super) fn owner_closed(store: &Store, project: &str, value: &mut Value) -> Result<()> {
+    owner_closed_scoped(store, project, value, None)
+}
+
+fn owner_closed_scoped(
+    store: &Store,
+    project: &str,
+    value: &mut Value,
+    scope: Option<&str>,
+) -> Result<()> {
     let key = store.key().checkout_root().to_string_lossy().into_owned();
     let closed = store
-        .read(|db| cortex_core::projections::owner_closed(db, project, &key))
+        .read(|db| cortex_core::projections::owner_closed_scoped(db, project, &key, scope))
         .map_err(core)?;
     for (task, at, external) in closed {
         let record = &mut value["tasks"][&task];
@@ -337,15 +398,24 @@ fn writer(
     )?;
     let rows = query
         .query_map((project, strict), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     if rows.len() > 10000 {
         return Err(CoreError::Refused("writer_unconfirmed"));
     }
     for (task, raw, owner_project, registered) in rows {
-        if let Some(binding) = cortex_core::workspace::worktrees::owned_on(db, &owner_project, &task)? {
-            if binding.path == checkout { return Ok(Some(task)); }
+        if let Some(binding) =
+            cortex_core::workspace::worktrees::owned_on(db, &owner_project, &task)?
+        {
+            if binding.path == checkout {
+                return Ok(Some(task));
+            }
             continue;
         }
         let raw = raw.ok_or(CoreError::Refused("writer_unconfirmed"))?;
@@ -361,7 +431,11 @@ fn writer(
             .as_str()
             .is_none_or(|k| k == "main")
         {
-            if strict { PathBuf::from(registered) } else { root.to_path_buf() }
+            if strict {
+                PathBuf::from(registered)
+            } else {
+                root.to_path_buf()
+            }
         } else if let Some(path) = options["checkout"]["path"].as_str() {
             PathBuf::from(path)
         } else {
@@ -380,26 +454,42 @@ fn writer(
     Ok(None)
 }
 pub(super) fn require_idle_checkout(root: &Path, project: &str, checkout: &Path) -> Result<()> {
-    let Some(store) = open(root, OpenMode::LiveReadOnly)? else { return Ok(()); };
-    if store.read(|db| writer(db, project, root, checkout, None, false)).map_err(core)?.is_some() {
-        return Err(refuse("checkout_busy", "A task is still using this checkout. Wait for it to stop before changing it."));
+    let Some(store) = open(root, OpenMode::LiveReadOnly)? else {
+        return Ok(());
+    };
+    if store
+        .read(|db| writer(db, project, root, checkout, None, false))
+        .map_err(core)?
+        .is_some()
+    {
+        return Err(refuse(
+            "checkout_busy",
+            "A task is still using this checkout. Wait for it to stop before changing it.",
+        ));
     }
     Ok(())
 }
 
 pub(super) fn require_quiet_pull_checkout(root: &Path, project: &str) -> Result<()> {
     use cortex_core::store::owner_file_leases::{self as leases, Checkout, Coverage};
-    let Some(store) = open(root, OpenMode::LiveReadOnly)? else { return Ok(()); };
-    let blocked = store.read(|db| {
-        if writer(db, project, root, root, None, true)?.is_some() {
-            return Ok(true);
-        }
-        let installed: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='code_owner_file_leases')",
-            [], |row| row.get(0),
-        )?;
-        Ok(installed && leases::writer_blocker(db, &Checkout::identify(root)?, Coverage::Broad)?.is_some())
-    }).map_err(core)?;
+    let Some(store) = open(root, OpenMode::LiveReadOnly)? else {
+        return Ok(());
+    };
+    let blocked = store
+        .read(|db| {
+            if writer(db, project, root, root, None, true)?.is_some() {
+                return Ok(true);
+            }
+            let installed: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='code_owner_file_leases')",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(installed
+                && leases::writer_blocker(db, &Checkout::identify(root)?, Coverage::Broad)?
+                    .is_some())
+        })
+        .map_err(core)?;
     if blocked {
         return Err(refuse("checkout_busy", "A task or Code edit is still using this checkout. Stop it before asking Cortex to resolve the pull."));
     }
@@ -420,7 +510,10 @@ pub(super) async fn file_checkout(
     if let Some(task) = params["taskId"].as_str() {
         if let Some(binding) = owned_checkout(root, project, task)? {
             if binding.id != wanted || binding.path != checkout {
-                return Err(refuse("worktree_binding_invalid", "Select the task's original checkout for this file."));
+                return Err(refuse(
+                    "worktree_binding_invalid",
+                    "Select the task's original checkout for this file.",
+                ));
             }
         }
     }
@@ -435,33 +528,55 @@ pub(super) fn paste_checkout(
 ) -> Result<PathBuf> {
     use cortex_core::workspace::worktrees;
     let main = format!("{project}:main");
-    let invalid = || refuse("worktree_binding_invalid", "Select the task's current checkout before saving pasted text.");
+    let invalid = || {
+        refuse(
+            "worktree_binding_invalid",
+            "Select the task's current checkout before saving pasted text.",
+        )
+    };
     let Some(task) = task else {
-        return (wanted == main).then(|| root.to_path_buf()).ok_or_else(invalid);
+        return (wanted == main)
+            .then(|| root.to_path_buf())
+            .ok_or_else(invalid);
     };
     let store = open(root, OpenMode::LiveReadOnly)?.ok_or_else(invalid)?;
-    store.read(|db| {
-        let raw: Option<Option<String>> = db.query_row(
-            "SELECT o.options_json FROM workspace_tasks t
+    store
+        .read(|db| {
+            let raw: Option<Option<String>> = db
+                .query_row(
+                    "SELECT o.options_json FROM workspace_tasks t
              LEFT JOIN workspace_task_options o USING(task_id)
              WHERE t.project_id=? AND t.task_id=?",
-            (project, task), |row| row.get(0),
-        ).optional()?;
-        let raw = raw.ok_or(CoreError::Refused("unknown_task"))?;
-        if let Some(bound) = worktrees::desktop_checkout_on(db, store.key(), project, Some(task), None)? {
-            if let Some(worktree) = bound.worktree {
-                if worktree.id == wanted {
-                    return Ok(worktree.path);
+                    (project, task),
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let raw = raw.ok_or(CoreError::Refused("unknown_task"))?;
+            if let Some(bound) =
+                worktrees::desktop_checkout_on(db, store.key(), project, Some(task), None)?
+            {
+                if let Some(worktree) = bound.worktree {
+                    if worktree.id == wanted {
+                        return Ok(worktree.path);
+                    }
+                    return Err(CoreError::Refused("worktree_binding_invalid"));
                 }
-                return Err(CoreError::Refused("worktree_binding_invalid"));
             }
-        }
-        let options: Value = raw.as_deref().map(serde_json::from_str).transpose()?.unwrap_or(Value::Null);
-        if wanted == main && options["checkout"]["kind"].as_str().is_none_or(|kind| kind == "main") {
-            return Ok(root.to_path_buf());
-        }
-        Err(CoreError::Refused("worktree_binding_invalid"))
-    }).map_err(checkout_unavailable)
+            let options: Value = raw
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?
+                .unwrap_or(Value::Null);
+            if wanted == main
+                && options["checkout"]["kind"]
+                    .as_str()
+                    .is_none_or(|kind| kind == "main")
+            {
+                return Ok(root.to_path_buf());
+            }
+            Err(CoreError::Refused("worktree_binding_invalid"))
+        })
+        .map_err(checkout_unavailable)
 }
 /// A saved task's files as references: each body is stored privately here first.
 pub fn attachments(root: &Path, state: &Path, project: &str, task: &str) -> Result<Value> {
@@ -482,7 +597,9 @@ pub fn attachments(root: &Path, state: &Path, project: &str, task: &str) -> Resu
 /// Whether a task is a member of a sprint that shares one worktree (saved by the host
 /// at materialization; the product overlay need not carry it).
 pub(super) fn shared_member(root: &Path, project: &str, task: &str) -> Result<bool> {
-    let Some(store) = open(root, OpenMode::LiveReadOnly)? else { return Ok(false); };
+    let Some(store) = open(root, OpenMode::LiveReadOnly)? else {
+        return Ok(false);
+    };
     store
         .read(|db| {
             Ok(db

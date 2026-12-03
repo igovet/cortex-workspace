@@ -116,7 +116,7 @@ const FEEDS: Feed[] = [
   { name: "sprint planning task conversation", path: `/m/${M}/p/p/s/sp/planning`, feed: "section.task-panel .timeline", world: planningWorld, composer: true, answers: true },
   { name: "legacy sprint chat", path: `/m/${M}/p/p/s/sp/planning`, feed: ".sp-conv .timeline", world: legacyWorld, composer: true, answers: true },
   { name: "worker activity", path: `/m/${M}/t/t/workers/w`, feed: ".livepane .stream", world: taskWorld, composer: true },
-  { name: "coordinator feed", path: `/m/${M}/t/t/workers/cortex`, feed: ".livepane .stream", world: taskWorld,
+  { name: "coordinator feed", path: `/m/${M}/p/p/s/sp/workers/cortex`, feed: ".livepane .stream", world: planningWorld,
     prepare: p => { coordinatorRows = notes(1, 8); p.port.readWorkerActivity = async () => ({ activity: coordinatorRows, activityCursor: null, messages: [] }); } },
 ];
 const SENDERS = FEEDS.filter(f => f.composer), ANSWERERS = FEEDS.filter(f => f.answers);
@@ -267,6 +267,41 @@ it("reads Latest without missed items and \"N new\" with them", async () => {
     controls.querySelector("button")!.click(); await flush();
     expect(controls.textContent).toBe(""); expect(g.top).toBe(1600);
   } finally { unmount(); }
+});
+
+it("keeps the reading anchor when a prepended virtual row overlaps it until measurement", async () => {
+  const { box, row: window, g } = bareFeed();
+  window.setAttribute("data-follow-window", "");
+  const reading = document.createElement("div"), earlier = document.createElement("div");
+  let readingTop = 600;
+  const rect = (contentTop: number, height: number) => ({
+    top: contentTop - g.top, bottom: contentTop - g.top + height,
+  }) as DOMRect;
+  window.getBoundingClientRect = () => rect(0, g.height);
+  reading.getBoundingClientRect = () => rect(readingTop, 286);
+  earlier.getBoundingClientRect = () => rect(760, 286);
+  window.append(reading);
+  const follow = createRoot(d => { dispose = d; return createFollow(() => box, () => 1); });
+  await flush();
+  wheelUp(box);
+  g.top = 700;
+  follow.onScroll();
+  expect(reading.getBoundingClientRect().top).toBe(-100);
+
+  // The earlier page first adds estimated positions. The last inserted row crosses the viewport
+  // because its content is taller than its estimate, even though its start is above the reading row.
+  g.height += 300;
+  readingTop += 300;
+  window.prepend(earlier);
+  follow.sync();
+  expect(reading.getBoundingClientRect().top).toBe(-100);
+  expect(earlier.getBoundingClientRect().bottom).toBeGreaterThan(0);
+
+  // ResizeObserver resolves the earlier row's true height and moves the reading row down in content.
+  g.height += 190;
+  readingTop += 190;
+  follow.sync();
+  expect(reading.getBoundingClientRect().top).toBe(-100);
 });
 
 it("pins streaming growth, preserves the reading anchor, and never writes during a scrollbar drag", async () => {

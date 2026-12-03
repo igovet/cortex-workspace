@@ -2,7 +2,7 @@
 //! Ordinary host commands are never eligible: their ambient inputs are unbounded.
 use crate::native_effects;
 use cortex_core::{CoreError, CoreResult};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -10,8 +10,8 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock, Weak,
     },
     time::Duration,
 };
@@ -60,18 +60,27 @@ pub(super) fn selection(argv: &[String]) -> CoreResult<Option<Spec>> {
         argv: command.to_vec(),
     }))
 }
-struct Scratch(PathBuf);
+struct Scratch {
+    path: PathBuf,
+    removable: bool,
+}
 impl Scratch {
     fn new() -> CoreResult<Self> {
         let path =
             std::env::temp_dir().join(format!("cortex-shared-{}", native_effects::identity()?));
         std::fs::DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self(path))
+        Ok(Self {
+            path,
+            removable: true,
+        })
     }
 }
 use std::os::unix::fs::DirBuilderExt;
 impl Drop for Scratch {
     fn drop(&mut self) {
+        if !self.removable {
+            return;
+        }
         // Snapshot directories are read-only while used by Docker.
         fn writable(path: &Path) {
             if let Ok(entries) = std::fs::read_dir(path) {
@@ -83,8 +92,8 @@ impl Drop for Scratch {
             }
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
         }
-        writable(&self.0);
-        let _ = std::fs::remove_dir_all(&self.0);
+        writable(&self.path);
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 fn docker(config: &Path) -> CoreResult<tokio::process::Command> {
@@ -127,7 +136,7 @@ async fn image_available(spec: &Spec, config: &Path) -> CoreResult<()> {
 }
 pub(super) async fn preflight(spec: &Spec) -> CoreResult<()> {
     let scratch = Scratch::new()?;
-    image_available(spec, &scratch.0).await
+    image_available(spec, &scratch.path).await
 }
 
 struct Inputs {
@@ -146,10 +155,12 @@ async fn inputs(root: PathBuf, spec: &Spec) -> CoreResult<Inputs> {
     let argv = spec.argv.clone();
     let prepared = tokio::task::spawn_blocking(move || {
         let scratch = Scratch::new()?;
-        let snapshot = scratch.0.join("source");
+        let snapshot = scratch.path.join("source");
         std::fs::create_dir(&snapshot)?;
         if snapshot.to_str().is_none_or(|p| p.contains([',', '\n', '\r'])) { return Err(refused()); }
         let protected = crate::native_sandbox::indexed_project_secrets(&root2)?;
+        let root = std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&root2)?;
         let mut bytes = 0u64;
         let mut files = BTreeMap::new();
         for path in manifest.keys() {
@@ -158,25 +169,17 @@ async fn inputs(root: PathBuf, spec: &Spec) -> CoreResult<Inputs> {
                 || relative.components().any(|c| matches!(c, Component::Normal(s) if s == ".git" || s == ".cortex" || s == ".cortex-dev"))
                 || protected.iter().any(|p| root2.join(relative).starts_with(p))
             { return Err(refused()); }
-            let source = root2.join(relative);
-            // Every component must be a real directory/file. Submodules and
-            // symlinks have no raw regular-file witness and are refused.
-            let mut cursor = root2.clone();
-            for component in relative.components() {
-                cursor.push(component);
-                if std::fs::symlink_metadata(&cursor)?.file_type().is_symlink() { return Err(refused()); }
-            }
             let destination = snapshot.join(relative);
-            let metadata = std::fs::symlink_metadata(&source)?;
+            let mut input = native_effects::open_snapshot_path(&root, path)?;
+            let metadata = input.metadata()?;
             if path.ends_with('/') && metadata.is_dir() {
                 std::fs::create_dir_all(&destination)?;
                 continue;
             }
             let expected = raw.get(path).ok_or_else(refused)?;
-            if !metadata.is_file() || metadata.len() > LIMIT || bytes.saturating_add(metadata.len()) > LIMIT { return Err(refused()); }
-            let mut input = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&source)?;
+            if !metadata.is_file() || bytes.saturating_add(metadata.len()) > LIMIT { return Err(refused()); }
             let mut content = Vec::new();
-            (&mut input).take(LIMIT + 1).read_to_end(&mut content)?;
+            (&mut input).take(metadata.len() + 1).read_to_end(&mut content)?;
             let actual = format!("{:x}", Sha256::digest(&content));
             let mut identity = Sha256::new();
             identity.update([1u8]);
@@ -184,7 +187,7 @@ async fn inputs(root: PathBuf, spec: &Spec) -> CoreResult<Inputs> {
             identity.update(&content);
             if manifest.get(path) != Some(&format!("{:x}", identity.finalize())) { return Err(refused()); }
             let after = input.metadata()?;
-            if &actual != expected || after.mode() != metadata.mode() || after.ino() != metadata.ino() || after.dev() != metadata.dev() { return Err(refused()); }
+            if content.len() as u64 != metadata.len() || &actual != expected || after.mode() != metadata.mode() || after.ino() != metadata.ino() || after.dev() != metadata.dev() { return Err(refused()); }
             bytes += content.len() as u64;
             if let Some(parent) = destination.parent() { std::fs::create_dir_all(parent)?; }
             std::fs::write(&destination, content)?;
@@ -197,7 +200,7 @@ async fn inputs(root: PathBuf, spec: &Spec) -> CoreResult<Inputs> {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555))
         }
         seal(&snapshot)?;
-        let key = format!("{:x}", Sha256::digest(serde_json::to_vec(&json!({"version":1,"image":image,"argv":argv,"source":source2,"files":files,"directories":manifest.keys().filter(|p| p.ends_with('/')).collect::<Vec<_>>(),"profile":"offline-private-v1"}))?));
+        let key = format!("{:x}", Sha256::digest(serde_json::to_vec(&json!({"version":2,"image":image,"argv":argv,"source":source2,"files":files,"directories":manifest.keys().filter(|p| p.ends_with('/')).collect::<Vec<_>>(),"profile":"offline-private-v2"}))?));
         Ok::<_, CoreError>(Inputs { scratch, snapshot, key, source_digest:source2 })
     }).await.map_err(|_| refused())??;
     if native_effects::observe_digest(root).await? != source_digest {
@@ -253,17 +256,17 @@ fn subscribe(key: &str) -> CoreResult<(Consumer, bool)> {
     map.insert(key.to_owned(), Arc::downgrade(&flight));
     Ok((Consumer(flight), true))
 }
-async fn execute(input: Inputs, spec: Spec, flight: Arc<Flight>) -> CoreResult<Value> {
+async fn execute(mut input: Inputs, spec: Spec, flight: Arc<Flight>) -> CoreResult<Value> {
     let _permit = crate::native_resources::shared_command(flight.cancel.subscribe()).await?;
-    image_available(&spec, &input.scratch.0).await?;
+    image_available(&spec, &input.scratch.path).await?;
     if *flight.cancel.borrow() {
         return Err(CoreError::Refused("owner_stopped"));
     }
     // The durable daemon name prevents a second physical run after a restart.
     // A name collision is a refusal, never permission to remove another run.
     let name = format!("cortex-shared-{}", input.key);
-    let cidfile = input.scratch.0.join("container-id");
-    let mut command = docker(&input.scratch.0)?;
+    let cidfile = input.scratch.path.join("container-id");
+    let mut command = docker(&input.scratch.path)?;
     command
         .args([
             "run",
@@ -296,7 +299,7 @@ async fn execute(input: Inputs, spec: Spec, flight: Arc<Flight>) -> CoreResult<V
             input.snapshot.display()
         ))
         .args([
-            "--workdir=/work",
+            "--workdir=/source",
             "--entrypoint=/usr/bin/env",
             &spec.image,
             "-i",
@@ -312,19 +315,39 @@ async fn execute(input: Inputs, spec: Spec, flight: Arc<Flight>) -> CoreResult<V
             "1200",
             "/bin/sh",
             "-c",
-            "mkdir -p /tmp/home /tmp/cargo /work/check || exit; for p in registry git config config.toml; do if [ -e /opt/cargo/$p ]; then ln -s /opt/cargo/$p /tmp/cargo/$p || exit; fi; done; cp -R /source/. /work/check/ && chmod -R u+w /work/check && cd /work/check && exec \"$@\"",
+            "mkdir -p /tmp/home /tmp/cargo || exit; for p in registry git config config.toml; do if [ -e /opt/cargo/$p ]; then ln -s /opt/cargo/$p /tmp/cargo/$p || exit; fi; done; exec \"$@\"",
             "cortex-check",
         ])
         .args(&spec.argv);
+    // Keep the private source if the daemon may still have a live mount.
+    input.scratch.removable = false;
     let result = native_effects::run_verifier(
         command,
-        PathBuf::from("/work/check"),
+        PathBuf::from("/source"),
         &spec.argv,
         flight.cancel.subscribe(),
         Duration::from_secs(1210),
     )
     .await;
-    let container = std::fs::read_to_string(&cidfile).map_err(|_| refused())?;
+    let container = match std::fs::read_to_string(&cidfile) {
+        Ok(id) => id,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A failed launch can have no CID file. Observe absence by name
+            // before removing the snapshot, and never remove a container by name.
+            let launch_failed = result.as_ref().is_ok_and(|r| {
+                r["observation"]["complete"] == true
+                    && r["observation"]["output_truncated"] == false
+                    && r["observation"]["exit_code"] == 125
+            });
+            if launch_failed {
+                if let Ok((absent, _)) = container_absent(&input.scratch.path, &name).await {
+                    input.scratch.removable = absent;
+                }
+            }
+            return Err(refused());
+        }
+        Err(error) => return Err(error.into()),
+    };
     let container = container.trim();
     if container.len() != 64
         || !container
@@ -334,35 +357,44 @@ async fn execute(input: Inputs, spec: Spec, flight: Arc<Flight>) -> CoreResult<V
         return Err(refused());
     }
     // Killing the client alone does not stop a daemon-owned container.
-    let mut remove = docker(&input.scratch.0)?;
+    let mut remove = docker(&input.scratch.path)?;
     remove.args(["rm", "--force", container]);
     let (_, cancel) = watch::channel(false);
     let cleanup =
         native_effects::capture_limited(remove, Duration::from_secs(20), cancel, 4096, false)
             .await?;
     // A normal --rm run already removed it; verify absence independently.
-    let mut inspect = docker(&input.scratch.0)?;
-    inspect.args(["container", "inspect", container]);
-    let (_, cancel) = watch::channel(false);
-    let absent =
-        native_effects::capture_limited(inspect, Duration::from_secs(10), cancel, 4096, false)
-            .await?;
-    let missing = format!("Error response from daemon: No such container: {container}");
+    let (absent, missing) = container_absent(&input.scratch.path, container).await?;
     if !cleanup.complete
         || cleanup.truncated
-        || !absent.complete
-        || absent.truncated
-        || absent.code != Some(1)
-        || String::from_utf8_lossy(&absent.stderr).trim() != missing
+        || !absent
         || (cleanup.code != Some(0) && String::from_utf8_lossy(&cleanup.stderr).trim() != missing)
     {
         return Err(refused());
     }
+    input.scratch.removable = true;
     let mut result = result?;
-    result["profile"] = json!("offline-private-container-v1");
+    result["profile"] = json!("offline-private-container-v2");
     result["shared_verification"] = json!({"run_id":flight.id,"identity":input.key,"image":spec.image,"source_digest":input.source_digest,"cleanup_confirmed":true});
+    result["source_evidence"] =
+        json!({"kind":"immutable_snapshot","source_digest":input.source_digest});
     Ok(result)
 }
+async fn container_absent(config: &Path, identity: &str) -> CoreResult<(bool, String)> {
+    let mut inspect = docker(config)?;
+    inspect.args(["container", "inspect", identity]);
+    let (_, cancel) = watch::channel(false);
+    let observed =
+        native_effects::capture_limited(inspect, Duration::from_secs(10), cancel, 4096, false)
+            .await?;
+    let missing = format!("Error response from daemon: No such container: {identity}");
+    let absent = observed.complete
+        && !observed.truncated
+        && observed.code == Some(1)
+        && String::from_utf8_lossy(&observed.stderr).trim() == missing;
+    Ok((absent, missing))
+}
+
 pub(super) async fn verify(
     root: PathBuf,
     spec: Spec,
@@ -436,11 +468,9 @@ mod tests {
         let mut arbitrary = argv;
         arbitrary[3] = "/bin/sh".into();
         assert!(selection(&arbitrary).is_err());
-        assert!(
-            selection(&["docker".into(), "run".into()])
-                .unwrap()
-                .is_none()
-        );
+        assert!(selection(&["docker".into(), "run".into()])
+            .unwrap()
+            .is_none());
     }
     #[test]
     fn sharing_is_inflight_only_and_cancellation_counts_consumers() {
@@ -486,21 +516,66 @@ mod tests {
     #[tokio::test]
     async fn private_snapshot_rejects_symlinks_and_binds_exact_bytes() {
         let project = Scratch::new().unwrap();
-        std::fs::write(project.0.join("source"), "reviewed bytes").unwrap();
+        std::fs::write(project.path.join("source"), "reviewed bytes").unwrap();
         let spec = Spec {
             image: format!("sha256:{}", "a".repeat(64)),
             argv: vec!["cargo".into(), "test".into()],
         };
-        let first = inputs(project.0.clone(), &spec).await.unwrap();
+        let first = inputs(project.path.clone(), &spec).await.unwrap();
         assert_eq!(
             std::fs::read(first.snapshot.join("source")).unwrap(),
             b"reviewed bytes"
         );
-        std::fs::write(project.0.join("source"), "different bytes").unwrap();
-        let second = inputs(project.0.clone(), &spec).await.unwrap();
+        std::fs::write(project.path.join("source"), "different bytes").unwrap();
+        let second = inputs(project.path.clone(), &spec).await.unwrap();
         assert_ne!(first.key, second.key);
-        std::os::unix::fs::symlink("source", project.0.join("link")).unwrap();
-        assert!(inputs(project.0.clone(), &spec).await.is_err());
+        std::os::unix::fs::symlink("source", project.path.join("link")).unwrap();
+        assert!(inputs(project.path.clone(), &spec).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn private_snapshot_keeps_tracked_dependencies_outside_review() {
+        let project = Scratch::new().unwrap();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("/usr/bin/git")
+                .current_dir(&project.path)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        let dependency = project.path.join("dependency.rs");
+        std::fs::write(project.path.join("consumer.rs"), "mod dependency;").unwrap();
+        std::fs::write(&dependency, "const INPUT: u8 = 1;").unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "--", "consumer.rs", "dependency.rs"]);
+        let spec = Spec {
+            image: format!("sha256:{}", "a".repeat(64)),
+            argv: vec!["cargo".into(), "test".into()],
+        };
+        for restore in [true, false] {
+            let input = inputs(project.path.clone(), &spec).await.unwrap();
+            let private_dependency = input.snapshot.join("dependency.rs");
+            std::fs::write(&dependency, "const INPUT: u8 = 2;").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&private_dependency).unwrap(),
+                "const INPUT: u8 = 1;"
+            );
+            if restore {
+                std::fs::write(&dependency, "const INPUT: u8 = 1;").unwrap();
+            }
+            assert_eq!(
+                std::fs::read_to_string(&private_dependency).unwrap(),
+                "const INPUT: u8 = 1;"
+            );
+            let live_digest = native_effects::observe_digest(project.path.clone())
+                .await
+                .unwrap();
+            assert_eq!(live_digest == input.source_digest, restore);
+            let scratch = input.scratch.path.clone();
+            drop(input);
+            assert!(!scratch.exists());
+        }
     }
 
     /// Explicit local Docker qualification, never silently skipped or treated as
@@ -524,16 +599,21 @@ mod tests {
         ];
         let spec = selection(&argv).unwrap().unwrap();
         let project = Scratch::new().unwrap();
-        std::fs::write(project.0.join("Cargo.toml"), "[package]\nname=\"shared-fixture\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[lib]\npath=\"lib.rs\"\n").unwrap();
+        std::fs::write(project.path.join("Cargo.toml"), "[package]\nname=\"shared-fixture\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[lib]\npath=\"lib.rs\"\n").unwrap();
         std::fs::write(
-            project.0.join("Cargo.lock"),
+            project.path.join("Cargo.lock"),
             "version = 4\n\n[[package]]\nname = \"shared-fixture\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
         let host_only = Scratch::new().unwrap();
-        let sentinel = host_only.0.join("unmounted-host-file");
+        let sentinel = host_only.path.join("unmounted-host-file");
         std::fs::write(&sentinel, "private host sentinel").unwrap();
-        std::fs::write(project.0.join("lib.rs"), format!("#[test] fn shared() {{ std::thread::sleep(std::time::Duration::from_secs(2)); assert!(!std::path::Path::new(\"/var/run/docker.sock\").exists()); assert!(!std::path::Path::new({:?}).exists()); assert_eq!(std::env::var(\"HOME\").unwrap(), \"/tmp/home\"); }}\n", sentinel.to_str().unwrap())).unwrap();
+        std::fs::write(
+            project.path.join("dependency.rs"),
+            "pub const INPUT: u8 = 1;",
+        )
+        .unwrap();
+        std::fs::write(project.path.join("lib.rs"), format!("mod dependency; #[test] fn shared() {{ assert_eq!(dependency::INPUT, 1); assert!(std::fs::write(\"/source/dependency.rs\", b\"unexpected mutation\").is_err()); std::thread::sleep(std::time::Duration::from_secs(2)); assert!(!std::path::Path::new(\"/var/run/docker.sock\").exists()); assert!(!std::path::Path::new({:?}).exists()); assert_eq!(std::env::var(\"HOME\").unwrap(), \"/tmp/home\"); }}\n", sentinel.to_str().unwrap())).unwrap();
         let (_one, a) = watch::channel(false);
         let (_two, b) = watch::channel(false);
         let (stop, c) = watch::channel(false);
@@ -542,14 +622,15 @@ mod tests {
             stop.send_replace(true);
         };
         let (one, two, three, ()) = tokio::join!(
-            verify(project.0.clone(), spec.clone(), a),
-            verify(project.0.clone(), spec.clone(), b),
-            verify(project.0.clone(), spec, c),
+            verify(project.path.clone(), spec.clone(), a),
+            verify(project.path.clone(), spec.clone(), b),
+            verify(project.path.clone(), spec, c),
             cancel
         );
         let one = one.unwrap();
         let two = two.unwrap();
         assert_eq!(one["observation"]["exit_code"], 0, "{one}");
+        assert_eq!(one["source_evidence"]["kind"], "immutable_snapshot");
         assert_eq!(
             one["shared_verification"]["run_id"],
             two["shared_verification"]["run_id"]
@@ -559,7 +640,8 @@ mod tests {
 
         // Exercise the real task driver as well: its project-wide scheduling
         // mutex must not serialize independent tasks before they can subscribe.
-        let key = cortex_core::ProjectKey::new(&project.0, cortex_core::StoreChannel::Dev).unwrap();
+        let key =
+            cortex_core::ProjectKey::new(&project.path, cortex_core::StoreChannel::Dev).unwrap();
         let host =
             tokio::task::spawn_blocking(move || crate::native_sessions::NativeHost::open(key))
                 .await
@@ -573,7 +655,7 @@ mod tests {
             .create("shared-two".into(), "Check fixture".into(), "owner".into())
             .await
             .unwrap();
-        let snapshot = native_effects::observe(project.0.clone()).await.unwrap();
+        let snapshot = native_effects::observe(project.path.clone()).await.unwrap();
         let digest = snapshot.project_digest.unwrap();
         let plan = json!({"tasks":[],"verification":[argv]});
         host.executor

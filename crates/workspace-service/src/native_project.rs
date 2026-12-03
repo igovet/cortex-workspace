@@ -197,14 +197,17 @@ impl WorkerLeaseFence {
 
     pub(super) fn check(&self, db: &rusqlite::Transaction<'_>) -> CoreResult<()> {
         match &self.0 {
-            Some((checkout, paths)) => cortex_core::store::owner_file_leases::validate_worker_paths_tx(db, checkout, paths),
+            Some((checkout, paths)) => {
+                cortex_core::store::owner_file_leases::validate_worker_paths_tx(db, checkout, paths)
+            }
             None => Ok(()),
         }
     }
 }
 
 pub(super) fn lease_denial(binding: Option<&Value>) -> Value {
-    let mut receipt = json!({"complete":true, "reply":crate::native_tool_errors::reply("owner_file_lease_held")});
+    let mut receipt =
+        json!({"complete":true, "reply":crate::native_tool_errors::reply("owner_file_lease_held")});
     if let Some(binding) = binding {
         receipt["checkout"] = binding.clone();
     }
@@ -215,32 +218,62 @@ pub(super) fn lease_denial(binding: Option<&Value>) -> Value {
 /// authenticated before this lookup; its epoch must still own the task.
 pub(super) fn checkout_binding(store: &Store, i: &Identity) -> CoreResult<Option<Value>> {
     store.read(|db| {
-        let owner = db.query_row(
-            "SELECT owner_ref FROM task_owners WHERE task_id=? AND epoch=?",
-            (&i.task, i.epoch),
-            |row| row.get(0),
-        ).optional()?.ok_or(CoreError::Refused("stale_owner"))?;
+        let owner = db
+            .query_row(
+                "SELECT owner_ref FROM task_owners WHERE task_id=? AND epoch=?",
+                (&i.task, i.epoch),
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(CoreError::Refused("stale_owner"))?;
         checkout_binding_for(store, db, &i.task, owner, i.epoch, i.assignment.as_deref())
     })
 }
 
-fn checkout_binding_for(store: &Store, db: &rusqlite::Connection, task: &str, owner: String, epoch: i64, assignment: Option<&str>) -> CoreResult<Option<Value>> {
-    let binding = cortex_core::workspace::worktrees::resolve_for_assignment_on(db, store.key(), task,
-        &cortex_core::ownership::OwnerEpoch { owner, epoch }, assignment)?;
-    Ok(binding.worktree.map(|w| json!({
-        "id":w.id, "root":w.path, "logical":binding.logical.checkout_root(), "owner_epoch":epoch
-    })))
+fn checkout_binding_for(
+    store: &Store,
+    db: &rusqlite::Connection,
+    task: &str,
+    owner: String,
+    epoch: i64,
+    assignment: Option<&str>,
+) -> CoreResult<Option<Value>> {
+    let binding = cortex_core::workspace::worktrees::resolve_for_assignment_on(
+        db,
+        store.key(),
+        task,
+        &cortex_core::ownership::OwnerEpoch { owner, epoch },
+        assignment,
+    )?;
+    Ok(binding.worktree.map(|w| {
+        json!({
+            "id":w.id, "root":w.path, "logical":binding.logical.checkout_root(), "owner_epoch":epoch
+        })
+    }))
 }
 
-pub(super) fn retained_checkout_matches(store: &Store, task: &str, binding: &Value) -> CoreResult<bool> {
+pub(super) fn retained_checkout_matches(
+    store: &Store,
+    task: &str,
+    binding: &Value,
+) -> CoreResult<bool> {
     store.read(|db| {
-        let Some(epoch) = binding["owner_epoch"].as_i64() else { return Ok(false); };
-        let owner: Option<String> = db.query_row(
-            "SELECT owner_ref FROM task_owners WHERE task_id=? AND epoch=?",
-            (task, epoch), |row| row.get(0),
-        ).optional()?;
-        let Some(owner) = owner else { return Ok(false); };
-        let assignment = cortex_core::workspace::worktrees::assignments::assignment_for_receipt(db, task, binding)?;
+        let Some(epoch) = binding["owner_epoch"].as_i64() else {
+            return Ok(false);
+        };
+        let owner: Option<String> = db
+            .query_row(
+                "SELECT owner_ref FROM task_owners WHERE task_id=? AND epoch=?",
+                (task, epoch),
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(owner) = owner else {
+            return Ok(false);
+        };
+        let assignment = cortex_core::workspace::worktrees::assignments::assignment_for_receipt(
+            db, task, binding,
+        )?;
         match checkout_binding_for(store, db, task, owner, epoch, assignment.as_deref()) {
             Ok(current) => Ok(current.as_ref() == Some(binding)),
             Err(CoreError::Refused(_)) => Ok(false),
@@ -260,9 +293,14 @@ pub(super) fn task_root(db: &rusqlite::Connection, task: &str) -> CoreResult<std
     Ok(path.into())
 }
 
-pub(super) fn identity_root(db: &rusqlite::Connection, identity: &Identity) -> CoreResult<std::path::PathBuf> {
+pub(super) fn identity_root(
+    db: &rusqlite::Connection,
+    identity: &Identity,
+) -> CoreResult<std::path::PathBuf> {
     if let Some(assignment) = identity.assignment.as_deref() {
-        if let Some(root) = cortex_core::workspace::worktrees::assignments::root_on(db, &identity.task, assignment)? {
+        if let Some(root) =
+            cortex_core::workspace::worktrees::assignments::root_on(db, &identity.task, assignment)?
+        {
             return Ok(root);
         }
     }
@@ -537,7 +575,9 @@ fn read_project_entry(
         let start = file_identity(&m);
         let end = file_identity(&openat(folder, name, libc::O_PATH)?.metadata()?);
         if start != end || start != file_identity(&file.metadata()?) || m.len() != b.len() as u64 {
-            return Err(CoreError::Refused("project_unobservable_changed_while_reading"));
+            return Err(CoreError::Refused(
+                "project_unobservable_changed_while_reading",
+            ));
         }
         Some(start)
     } else {
@@ -568,13 +608,24 @@ pub(super) fn review_file_version(root: &Path, path: &str, budget: &mut u64) -> 
         }
         openat(&live, path, libc::O_PATH)
     };
-    let absent = |e: &CoreError| matches!(e, CoreError::Io(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let absent =
+        |e: &CoreError| matches!(e, CoreError::Io(e) if e.kind() == std::io::ErrorKind::NotFound);
     let pinned = match openat(&folder, path, libc::O_PATH) {
         Ok(file) => file,
-        Err(e) if absent(&e) && current().is_err_and(|e| absent(&e)) => return Some("absent".into()),
+        Err(e) if absent(&e) && current().is_err_and(|e| absent(&e)) => {
+            return Some("absent".into())
+        }
         Err(_) => return None,
     };
     let before = pinned.metadata().ok()?;
+    if before.is_dir()
+        && current()
+            .ok()
+            .and_then(|current| current.metadata().ok())
+            .is_some_and(|metadata| file_identity(&metadata) == file_identity(&before))
+    {
+        return Some("directory".into());
+    }
     if !before.is_file() || before.nlink() != 1 || before.len() > *budget {
         return None;
     }
@@ -582,7 +633,8 @@ pub(super) fn review_file_version(root: &Path, path: &str, budget: &mut u64) -> 
     // permit a concurrently substituted device, FIFO or hard link.
     let file = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd())).ok()?;
     let stable = |file: &File| {
-        file.metadata().is_ok_and(|m| m.nlink() == 1 && file_identity(&m) == file_identity(&before))
+        file.metadata()
+            .is_ok_and(|m| m.nlink() == 1 && file_identity(&m) == file_identity(&before))
     };
     if !stable(&file) || !stable(&current().ok()?) {
         return None;
@@ -600,22 +652,35 @@ pub(super) fn review_file_version(root: &Path, path: &str, budget: &mut u64) -> 
 #[cfg(test)]
 #[test]
 fn review_version_observes_only_regular_unaliased_files() {
-    let root = std::env::temp_dir().join(format!("review-coverage-{}", crate::native_effects::identity().unwrap()));
+    let root = std::env::temp_dir().join(format!(
+        "review-coverage-{}",
+        crate::native_effects::identity().unwrap()
+    ));
     fs::create_dir(&root).unwrap();
     let root = root.canonicalize().unwrap();
     fs::create_dir(root.join("nested")).unwrap();
     fs::write(root.join("nested/ordinary"), b"test").unwrap();
     let mut budget = 8;
-    assert_eq!(review_file_version(&root, "nested/ordinary", &mut budget), Some(digest(b"test")));
+    assert_eq!(
+        review_file_version(&root, "nested/ordinary", &mut budget),
+        Some(digest(b"test"))
+    );
     assert_eq!(budget, 4);
     fs::hard_link(root.join("nested/ordinary"), root.join("alias")).unwrap();
     assert_eq!(review_file_version(&root, "alias", &mut budget), None);
     std::os::unix::fs::symlink("ordinary", root.join("nested/symlink")).unwrap();
-    assert_eq!(review_file_version(&root, "nested/symlink", &mut budget), None);
-    let fifo = std::ffi::CString::new(root.join("nested/fifo").as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(
+        review_file_version(&root, "nested/symlink", &mut budget),
+        None
+    );
+    let fifo =
+        std::ffi::CString::new(root.join("nested/fifo").as_os_str().as_encoded_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
     assert_eq!(review_file_version(&root, "nested/fifo", &mut budget), None);
-    assert_eq!(review_file_version(&root, "nested/gone", &mut budget), Some("absent".into()));
+    assert_eq!(
+        review_file_version(&root, "nested/gone", &mut budget),
+        Some("absent".into())
+    );
     assert_eq!(budget, 4);
     fs::remove_dir_all(&root).unwrap();
 }
@@ -623,7 +688,9 @@ fn review_version_observes_only_regular_unaliased_files() {
 pub(super) fn memory_source_path(path: &str) -> bool {
     cortex_core::store::fact_memory::source_path(path)
         && !crate::native_engine_policy::project_private(Path::new(path))
-        && !path.split('/').any(crate::native_engine_policy::credential_file)
+        && !path
+            .split('/')
+            .any(crate::native_engine_policy::credential_file)
 }
 
 pub(super) fn memory_sha256(root: &Path, path: &str) -> Option<String> {
@@ -638,7 +705,10 @@ pub(super) fn memory_sha256(root: &Path, path: &str) -> Option<String> {
         return None;
     }
     let mut content = Vec::new();
-    (&mut file).take(FILE_BYTES + 1).read_to_end(&mut content).ok()?;
+    (&mut file)
+        .take(FILE_BYTES + 1)
+        .read_to_end(&mut content)
+        .ok()?;
     let after = openat(&folder, &name, libc::O_PATH).ok()?.metadata().ok()?;
     (content.len() as u64 == before.len()
         && before.dev() == after.dev()
@@ -648,7 +718,7 @@ pub(super) fn memory_sha256(root: &Path, path: &str) -> Option<String> {
         && before.mtime_nsec() == after.mtime_nsec()
         && before.ctime() == after.ctime()
         && before.ctime_nsec() == after.ctime_nsec())
-        .then(|| digest(&content))
+    .then(|| digest(&content))
 }
 fn coverage_key(path: &str) -> String {
     format!("file-read:{}", digest(path.as_bytes()))
@@ -680,8 +750,12 @@ pub(super) fn changed_plan_inputs(
                       (r.actor=?2) DESC,c.issued_at DESC,r.rowid DESC",
         )?;
     let receipts = query.query_map((task, actor), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-        })?;
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
     let mut seen = std::collections::HashSet::new();
     let mut changed = Vec::new();
     let mut remaining_bytes = REHASH_BYTES;
@@ -696,7 +770,13 @@ pub(super) fn changed_plan_inputs(
             continue;
         };
         if coverage_key(path) == key
-            && !plan_input_matches(root, path, &hash, &receipt["file_identity"], &mut remaining_bytes)
+            && !plan_input_matches(
+                root,
+                path,
+                &hash,
+                &receipt["file_identity"],
+                &mut remaining_bytes,
+            )
         {
             changed.push(path.to_owned());
         }
@@ -747,7 +827,9 @@ fn plan_input_matches(
     };
     match read() {
         Ok(matches) => matches,
-        Err(CoreError::Io(error)) => hash == "absent" && error.kind() == std::io::ErrorKind::NotFound,
+        Err(CoreError::Io(error)) => {
+            hash == "absent" && error.kind() == std::io::ErrorKind::NotFound
+        }
         Err(_) => false,
     }
 }
@@ -857,14 +939,17 @@ fn save_verified_coverage(
         v["planning_observation"] = json!(true);
         v["observed_at"] = json!(cortex_core::now());
     }
-    if let Some(binding) = binding { v["checkout"] = binding.clone(); }
+    if let Some(binding) = binding {
+        v["checkout"] = binding.clone();
+    }
     v["observed"] = json!(true);
     store.write(|db|{let current=channels::authenticate(db,&c.channel_id,c.secret(),true)?;if &current!=i{return Err(CoreError::Refused("channel_identity_changed"));}verify()?;db.execute("INSERT INTO runtime_requests VALUES (?,?,?,'native_file_read',?,?) ON CONFLICT(task_id,actor,request_key) DO UPDATE SET digest=excluded.digest,result_json=excluded.result_json WHERE operation='native_file_read'",
         (&i.task,coverage_key(path),&c.channel_id,v["sha256"].as_str().unwrap_or("absent"),v.to_string()))?;Ok(())})
 }
 fn planning_observation(i: &Identity) -> bool {
     i.role == "coordinator"
-        || (i.role == "worker" && i.stage.as_deref() == Some("execution")
+        || (i.role == "worker"
+            && i.stage.as_deref() == Some("execution")
             && crate::native_engine_policy::read_only(i))
 }
 fn mime(b: &[u8]) -> Option<&'static str> {
@@ -909,7 +994,15 @@ impl ProjectRead {
             return Err(CoreError::Refused("project_context_conflict"));
         }
         Ok(self.file.and_then(|file| {
-            file.deliver(store, i, c, args, batched, &self.root, self.binding.as_ref())
+            file.deliver(
+                store,
+                i,
+                c,
+                args,
+                batched,
+                &self.root,
+                self.binding.as_ref(),
+            )
         }))
     }
 }
@@ -943,7 +1036,9 @@ impl PreparedRead {
         let mut bytes = Vec::new();
         (&file).take(m.len() + 1).read_to_end(&mut bytes)?;
         if m.len() != bytes.len() as u64 || identity != file_identity(&file.metadata()?) {
-            return Err(CoreError::Refused("project_unobservable_changed_while_reading"));
+            return Err(CoreError::Refused(
+                "project_unobservable_changed_while_reading",
+            ));
         }
         let hash = digest(&bytes);
         let prepared = Self {
@@ -991,8 +1086,18 @@ impl PreparedRead {
         let path = text(args, "path")?;
         let verify = || self.validate(root, path);
         verify()?;
-        render_file_read(store, i, c, args, batched, binding, &self.bytes, &self.hash,
-            planning_observation(i).then_some(self.identity), verify)
+        render_file_read(
+            store,
+            i,
+            c,
+            args,
+            batched,
+            binding,
+            &self.bytes,
+            &self.hash,
+            planning_observation(i).then_some(self.identity),
+            verify,
+        )
     }
 }
 
@@ -1003,7 +1108,15 @@ fn read(
     args: &Value,
     batched: bool,
 ) -> CoreResult<Value> {
-    read_at(store, i, c, args, batched, store.key().checkout_root(), None)
+    read_at(
+        store,
+        i,
+        c,
+        args,
+        batched,
+        store.key().checkout_root(),
+        None,
+    )
 }
 
 fn read_at(
@@ -1017,6 +1130,125 @@ fn read_at(
 ) -> CoreResult<Value> {
     let path = text(args, "path")?;
     safe(path)?;
+    if i.stage.as_deref() == Some("review")
+        && crate::native_engine_policy::credential_file(path)
+        && args["metadata_only"] != true
+    {
+        return Err(CoreError::Refused("credential_review_metadata_required"));
+    }
+    // Credential files can participate in review without exposing their bytes.
+    // The caller may request a property-only observation; the receipt is still
+    // bound to the exact file hash, but contains names and boolean state only.
+    if args["metadata_only"] == true {
+        if !crate::native_engine_policy::credential_file(path) {
+            return Err(CoreError::Refused("metadata_only_requires_credential_file"));
+        }
+        let folder = open_project_root(root)?;
+        let prepared = PreparedRead::capture(root, &folder, path)?
+            .ok_or(CoreError::Refused("file_missing_or_too_large"))?;
+        prepared.validate(root, path)?;
+        let identity = planning_observation(i).then_some(prepared.identity);
+        let bytes = &prepared.bytes;
+        let requested = args["property_names"].as_array();
+        let mut selected = Vec::new();
+        if let Some(items) = requested {
+            if items.is_empty() || items.len() > 256 {
+                return Err(CoreError::Refused("invalid_arguments"));
+            }
+            for item in items {
+                let Some(name) = item.as_str() else {
+                    return Err(CoreError::Refused("invalid_arguments"));
+                };
+                if name.is_empty()
+                    || name.len() > 256
+                    || !name.bytes().enumerate().all(|(index, b)| {
+                        b == b'_'
+                            || b.is_ascii_alphanumeric() && (index > 0 || b.is_ascii_alphabetic())
+                    })
+                {
+                    return Err(CoreError::Refused("invalid_arguments"));
+                }
+                if !selected.iter().any(|known: &String| known == name) {
+                    selected.push(name.to_owned());
+                }
+            }
+        }
+        let has_properties = !selected.is_empty();
+        let mut names = std::collections::BTreeSet::new();
+        let mut multiline_quote: Option<u8> = None;
+        let text = if !has_properties {
+            None
+        } else {
+            Some(
+                std::str::from_utf8(bytes)
+                    .map_err(|_| CoreError::Refused("credential_properties_not_text"))?,
+            )
+        };
+        for line in text.into_iter().flat_map(str::lines) {
+            let line = line.trim();
+            if let Some(quote) = multiline_quote {
+                if line.as_bytes().last() == Some(&quote)
+                    && !(line.as_bytes().get(line.len().saturating_sub(2)) == Some(&b'\\'))
+                {
+                    multiline_quote = None;
+                }
+                continue;
+            }
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            let Some((name, _)) = line.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            if !name.is_empty()
+                && name.bytes().enumerate().all(|(index, b)| {
+                    b == b'_' || b.is_ascii_alphanumeric() && (index > 0 || b.is_ascii_alphabetic())
+                })
+            {
+                names.insert(name.to_owned());
+            }
+            let value = line
+                .split_once('=')
+                .map(|(_, value)| value.trim())
+                .unwrap_or_default();
+            if let Some(quote) = value
+                .as_bytes()
+                .first()
+                .copied()
+                .filter(|q| *q == b'"' || *q == b'\'')
+            {
+                let unescaped = value
+                    .as_bytes()
+                    .windows(2)
+                    .filter(|pair| pair[1] == quote && pair[0] != b'\\')
+                    .count();
+                if unescaped == 0 {
+                    multiline_quote = Some(quote);
+                }
+            }
+        }
+        let properties: Vec<Value> = selected
+            .into_iter()
+            .map(|name| json!({"name":name,"present":names.contains(&name)}))
+            .collect();
+        let hash = digest(&bytes);
+        let receipt = json!({"path":path,"sha256":hash,"size_bytes":bytes.len(),
+            "complete":true,"content":"sensitive_properties","sensitive_properties":true,
+            "metadata_only":true,"file_kind":if !has_properties && std::str::from_utf8(bytes).is_err() { "binary" } else { "text" },
+            "values_exposed":false,"property_check_complete":!properties.is_empty(),
+            "limitations":["multiline_values_not_verified"],"properties":properties,"file_identity":identity});
+        save_verified_coverage(store, i, c, path, &receipt, binding, || {
+            // Revalidate the pinned inode immediately before recording the
+            // coverage receipt. A replacement cannot turn into a valid read.
+            prepared.validate(root, path)
+        })?;
+        return Ok(crate::native_sources::reply(
+            json!({"path":path,"sha256":hash,
+            "size_bytes":bytes.len(),"sensitive_properties":true,"values_exposed":false,
+            "file_kind":receipt["file_kind"],
+            "property_check_complete":receipt["property_check_complete"],
+            "limitations":receipt["limitations"],"properties":receipt["properties"]}),
+        ));
+    }
     let at = root.join(path);
     // Descriptor traversal is used for files; never read through a directory alias.
     let mut current = root.to_path_buf();
@@ -1072,21 +1304,42 @@ fn read_at(
         }
         let result = json!({"path":path,"entries":selected,"total_entries":total,
             "next_offset":if start-1+selected.len()<total{json!(start+selected.len())}else{Value::Null}});
-        if let Some(identity) = identity.filter(|_| !batched
-            || serde_json::to_vec(&result).is_ok_and(|b| b.len() <= crate::native_batch::ITEM_BYTES))
-        {
+        if let Some(identity) = identity.filter(|_| {
+            !batched
+                || serde_json::to_vec(&result)
+                    .is_ok_and(|b| b.len() <= crate::native_batch::ITEM_BYTES)
+        }) {
             if identity != file_identity(&plan_entry_metadata(root, path)?) {
-                return Err(CoreError::Refused("project_unobservable_changed_while_reading"));
+                return Err(CoreError::Refused(
+                    "project_unobservable_changed_while_reading",
+                ));
             }
-            save_coverage(store, i, c, path,
-                &json!({"sha256":"directory","file_identity":identity}), binding)?;
+            save_coverage(
+                store,
+                i,
+                c,
+                path,
+                &json!({"sha256":"directory","file_identity":identity}),
+                binding,
+            )?;
         }
         return Ok(crate::native_sources::reply(result));
     }
     let (folder, name) = parent(root, path)?;
     let (b, _, identity) = read_project_entry(&folder, &name, planning_observation(i))?
         .ok_or(CoreError::Refused("file_missing"))?;
-    render_file_read(store, i, c, args, batched, binding, &b, &digest(&b), identity, || Ok(()))
+    render_file_read(
+        store,
+        i,
+        c,
+        args,
+        batched,
+        binding,
+        &b,
+        &digest(&b),
+        identity,
+        || Ok(()),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1339,7 +1592,8 @@ fn reconcile_file(
     let workspace = intent["workspace"].as_str().map(Path::new);
     if let Some(binding) = intent.get("checkout") {
         if binding["root"].as_str().map(Path::new) != workspace
-            || !retained_checkout_matches(store, task, binding)? {
+            || !retained_checkout_matches(store, task, binding)?
+        {
             return Ok(None);
         }
     } else if store.read(|db| Ok(task_root(db, task)? != store.key().checkout_root()))? {
@@ -1352,7 +1606,10 @@ fn reconcile_file(
             return Ok(None);
         }
     }
-    let observed = match parent(workspace.unwrap_or_else(|| store.key().checkout_root()), path) {
+    let observed = match parent(
+        workspace.unwrap_or_else(|| store.key().checkout_root()),
+        path,
+    ) {
         Ok((folder, name)) => match bytes(&folder, &name) {
             Ok(b) => b.map(|(b, _)| digest(&b)).unwrap_or("absent".into()),
             Err(_) => return Ok(None),
@@ -1462,7 +1719,10 @@ mod effective_scope_tests {
         // private name before reaching the final effect check.
         {
             let _admission = Admitted::enter(".cortex-dev/cortex.sqlite3");
-            assert_eq!(check(".cortex-dev/cortex.sqlite3"), Some("cortex_live_store"));
+            assert_eq!(
+                check(".cortex-dev/cortex.sqlite3"),
+                Some("cortex_live_store")
+            );
         }
         assert_ne!(check("AGENTS.md"), Some("rule_file_protected"));
         store.write(|db| {
@@ -1579,6 +1839,144 @@ mod long_line_tests {
     fn page(store: &Store, i: &Identity, c: &Credential, args: Value) -> Value {
         read(store, i, c, &args, false).unwrap()["structuredContent"].take()
     }
+
+    #[test]
+    fn metadata_only_credential_read_is_redacted_and_size_bound() {
+        let (f, store, i, c) = reviewer();
+        fs::write(
+            f.0.join(".env"),
+            "API_KEY=super-secret\nSAFE_FLAG=1\n# ignored\nBAD-NAME=hidden\n",
+        )
+        .unwrap();
+        let result = read(
+            &store,
+            &i,
+            &c,
+            &json!({"path":".env","metadata_only":true,
+                "property_names":["API_KEY","SAFE_FLAG","missing"]}),
+            false,
+        )
+        .unwrap()["structuredContent"]
+            .clone();
+        let rendered = result.to_string();
+        assert!(!rendered.contains("super-secret"));
+        assert!(!rendered.contains("hidden"));
+        assert_eq!(result["values_exposed"], false);
+        assert_eq!(result["properties"][0]["name"], "API_KEY");
+        assert_eq!(result["properties"][0]["present"], true);
+        assert_eq!(result["properties"][2]["present"], false);
+        assert_eq!(result["property_check_complete"], true);
+        let receipt = read_state(&store, &i, &c, ".env", None).unwrap().unwrap();
+        assert_eq!(receipt["content"], "sensitive_properties");
+        assert_eq!(receipt["values_exposed"], false);
+        assert!(!receipt.to_string().contains("super-secret"));
+        for batched in [false, true] {
+            assert_eq!(
+                read(&store, &i, &c, &json!({"path":".env"}), batched)
+                    .unwrap_err()
+                    .code(),
+                "credential_review_metadata_required"
+            );
+        }
+        let empty = read(
+            &store,
+            &i,
+            &c,
+            &json!({"path":".env","metadata_only":true}),
+            false,
+        )
+        .unwrap()["structuredContent"]
+            .clone();
+        assert_eq!(empty["properties"].as_array().unwrap().len(), 0);
+        assert_eq!(empty["property_check_complete"], false);
+        fs::write(f.0.join(".env.binary"), [0xff, 0x00, 0xfe]).unwrap();
+        let binary = read(
+            &store,
+            &i,
+            &c,
+            &json!({"path":".env.binary","metadata_only":true}),
+            false,
+        )
+        .unwrap()["structuredContent"]
+            .clone();
+        assert_eq!(binary["file_kind"], "binary");
+        assert_eq!(binary["property_check_complete"], false);
+        assert!(!binary.to_string().contains("255"));
+        assert!(
+            read(
+                &store,
+                &i,
+                &c,
+                &json!({"path":".env","metadata_only":true,"property_names":["BAD-NAME"]}),
+                false,
+            )
+            .unwrap_err()
+            .code()
+                == "invalid_arguments"
+        );
+
+        fs::write(
+            f.0.join(".env.multiline"),
+            "BLOB=\"first line\nAPI_KEY=interior-secret\nlast line\"\n",
+        )
+        .unwrap();
+        let multiline = read(
+            &store,
+            &i,
+            &c,
+            &json!({"path":".env.multiline","metadata_only":true,
+                "property_names":["BLOB","API_KEY"]}),
+            false,
+        )
+        .unwrap()["structuredContent"]
+            .clone();
+        assert_eq!(multiline["properties"][0]["present"], true);
+        assert_eq!(multiline["properties"][1]["present"], false);
+        assert!(multiline["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "multiline_values_not_verified"));
+
+        fs::write(f.0.join(".env.large"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+        assert_eq!(
+            read(
+                &store,
+                &i,
+                &c,
+                &json!({"path":".env.large","metadata_only":true}),
+                false
+            )
+            .unwrap_err()
+            .code(),
+            "file_missing_or_too_large"
+        );
+        std::os::unix::fs::symlink(".env", f.0.join(".env.link")).unwrap();
+        assert_eq!(
+            read(
+                &store,
+                &i,
+                &c,
+                &json!({"path":".env.link","metadata_only":true}),
+                false
+            )
+            .unwrap_err()
+            .code(),
+            "symlink_refused"
+        );
+        assert_eq!(
+            read(
+                &store,
+                &i,
+                &c,
+                &json!({"path":"README.md","metadata_only":true}),
+                false
+            )
+            .unwrap_err()
+            .code(),
+            "metadata_only_requires_credential_file"
+        );
+    }
     #[test]
     fn staged_project_reads_bind_receipts_to_delivered_files_and_refuse_drift() {
         let (f, store, i, c) = reviewer();
@@ -1591,7 +1989,8 @@ mod long_line_tests {
             ["a.txt", "b.txt", "c.txt"]
                 .map(|path| {
                     let folder = folder.try_clone().unwrap();
-                    scope.spawn(move || PreparedRead::capture(root, &folder, path).unwrap().unwrap())
+                    scope
+                        .spawn(move || PreparedRead::capture(root, &folder, path).unwrap().unwrap())
                 })
                 .map(|io| io.join().unwrap())
         });
@@ -1601,7 +2000,9 @@ mod long_line_tests {
         for (path, file) in [("a.txt", a), ("b.txt", b)] {
             assert!(read_state(&store, &i, &c, path, None).unwrap().is_none());
             let args = json!({"path":path,"line_numbers":false});
-            let reply = file.deliver(&store, &i, &c, &args, true, &f.0, None).unwrap();
+            let reply = file
+                .deliver(&store, &i, &c, &args, true, &f.0, None)
+                .unwrap();
             let body = &reply["structuredContent"];
             let receipt = read_state(&store, &i, &c, path, None).unwrap().unwrap();
             assert_eq!(body["content"], format!("{path}\n"));
@@ -1609,8 +2010,10 @@ mod long_line_tests {
             assert_eq!(receipt["complete"], true);
         }
         assert_eq!(
-            changed.deliver(&store, &i, &c, &json!({"path":"c.txt"}), true, &f.0, None)
-                .unwrap_err().code(),
+            changed
+                .deliver(&store, &i, &c, &json!({"path":"c.txt"}), true, &f.0, None)
+                .unwrap_err()
+                .code(),
             "project_unobservable_changed_while_reading"
         );
         assert!(read_state(&store, &i, &c, "c.txt", None).unwrap().is_none());
@@ -1623,22 +2026,34 @@ mod long_line_tests {
         fs::write(f.0.join(path), "reviewable text\n").unwrap();
         let folder = open_project_root(&f.0).unwrap();
         let file = PreparedRead::capture(&f.0, &folder, path).unwrap().unwrap();
-        store.write(|db| channels::revoke_tx(db, &c.channel_id)).unwrap();
-        assert!(file.deliver(&store, &i, &c, &json!({"path":path}), false, &f.0, None).is_err());
+        store
+            .write(|db| channels::revoke_tx(db, &c.channel_id))
+            .unwrap();
+        assert!(file
+            .deliver(&store, &i, &c, &json!({"path":path}), false, &f.0, None)
+            .is_err());
         assert!(read_state(&store, &i, &c, path, None).unwrap().is_none());
     }
 
     #[test]
     fn plan_inputs_recheck_prior_coordinator_reads_in_the_same_checkout() {
         let (f, store, _, _) = reviewer();
-        store.write(|db| {
-            db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
-            Ok(())
-        }).unwrap();
+        store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         let coordinator = || {
             store
                 .write(|db| {
-                    let owner = cortex_core::ownership::OwnerEpoch { owner: "owner".into(), epoch: 1 };
+                    let owner = cortex_core::ownership::OwnerEpoch {
+                        owner: "owner".into(),
+                        epoch: 1,
+                    };
                     let c = channels::issue_tx(db, "t", &owner, channels::Principal::Coordinator)?;
                     channels::bind_session_tx(db, &c, "planner")?;
                     Ok(c)
@@ -1647,13 +2062,17 @@ mod long_line_tests {
         };
         let old = coordinator();
         let identify = |c: &Credential| {
-            store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true)).unwrap()
+            store
+                .read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))
+                .unwrap()
         };
         let old_identity = identify(&old);
         fs::write(f.0.join("input.txt"), "before").unwrap();
         page(&store, &old_identity, &old, json!({"path":"input.txt"}));
         page(&store, &old_identity, &old, json!({"path":"missing.txt"}));
-        store.write(|db| channels::revoke_tx(db, &old.channel_id)).unwrap();
+        store
+            .write(|db| channels::revoke_tx(db, &old.channel_id))
+            .unwrap();
         let new = coordinator();
         let changed = || {
             store
@@ -1683,30 +2102,64 @@ mod long_line_tests {
         fs::write(&path, "original").unwrap();
         let hash = digest(b"original");
         let identity = json!(file_identity(&path.metadata().unwrap()));
-        assert!(plan_input_matches(&fixture.0, "input", &hash, &identity, &mut 0));
-        assert!(!plan_input_matches(&fixture.0, "input", &hash, &Value::Null, &mut 4));
-        assert!(plan_input_matches(&fixture.0, "input", &hash, &Value::Null, &mut 16));
+        assert!(plan_input_matches(
+            &fixture.0, "input", &hash, &identity, &mut 0
+        ));
+        assert!(!plan_input_matches(
+            &fixture.0,
+            "input",
+            &hash,
+            &Value::Null,
+            &mut 4
+        ));
+        assert!(plan_input_matches(
+            &fixture.0,
+            "input",
+            &hash,
+            &Value::Null,
+            &mut 16
+        ));
 
         fs::remove_file(&path).unwrap();
         let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        assert!(!plan_input_matches(&fixture.0, "input", &hash, &identity, &mut 16));
+        assert!(!plan_input_matches(
+            &fixture.0, "input", &hash, &identity, &mut 16
+        ));
     }
     #[test]
     fn plan_inputs_include_inline_batched_reads_of_completed_read_only_specialists() {
         let (fixture, store, _, _) = reviewer();
-        let worker = store.write(|db| {
-            db.execute("UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'", [])?;
-            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'study','worker-explorer','Read','[]',
-                '[\"src\"]','execution','running','study-assignment',NULL)", [])?;
-            let owner = cortex_core::ownership::OwnerEpoch { owner: "owner".into(), epoch: 1 };
-            let c = channels::issue_tx(db, "t", &owner, channels::Principal::Worker {
-                assignment: "study-assignment",
-            })?;
-            channels::bind_session_tx(db, &c, "study-session")?;
-            Ok(c)
-        }).unwrap();
-        let identity = store.read(|db| channels::authenticate(db, &worker.channel_id, worker.secret(), true)).unwrap();
+        let worker = store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO runtime_nodes VALUES ('t',1,'study','worker-explorer','Read','[]',
+                '[\"src\"]','execution','running','study-assignment',NULL)",
+                    [],
+                )?;
+                let owner = cortex_core::ownership::OwnerEpoch {
+                    owner: "owner".into(),
+                    epoch: 1,
+                };
+                let c = channels::issue_tx(
+                    db,
+                    "t",
+                    &owner,
+                    channels::Principal::Worker {
+                        assignment: "study-assignment",
+                    },
+                )?;
+                channels::bind_session_tx(db, &c, "study-session")?;
+                Ok(c)
+            })
+            .unwrap();
+        let identity = store
+            .read(|db| channels::authenticate(db, &worker.channel_id, worker.secret(), true))
+            .unwrap();
         fs::create_dir(fixture.0.join("src")).unwrap();
         fs::write(fixture.0.join("src/input"), "before").unwrap();
         for path in ["src/input", "src"] {
@@ -1715,24 +2168,44 @@ mod long_line_tests {
         }
         fs::write(fixture.0.join("src/input"), "after").unwrap();
         fs::write(fixture.0.join("src/added"), "new entry").unwrap();
-        let read_inputs = || store.read(|db| changed_plan_inputs(db, &fixture.0, "t", "planner", None)).unwrap();
+        let read_inputs = || {
+            store
+                .read(|db| changed_plan_inputs(db, &fixture.0, "t", "planner", None))
+                .unwrap()
+        };
         assert!(read_inputs().is_empty());
-        store.write(|db| {
-            db.execute("UPDATE runtime_nodes SET status='completed', result_json='{}'
-                WHERE assignment_ref='study-assignment'", [])?;
-            Ok(())
-        }).unwrap();
+        store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_nodes SET status='completed', result_json='{}'
+                WHERE assignment_ref='study-assignment'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(read_inputs(), ["src", "src/input"]);
 
-        let coordinator = store.write(|db| {
-            db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
-            let owner = cortex_core::ownership::OwnerEpoch { owner: "owner".into(), epoch: 1 };
-            let c = channels::issue_tx(db, "t", &owner, channels::Principal::Coordinator)?;
-            channels::bind_session_tx(db, &c, "planner")?;
-            Ok(c)
-        }).unwrap();
-        let identity = store.read(|db| channels::authenticate(db, &coordinator.channel_id,
-            coordinator.secret(), true)).unwrap();
+        let coordinator = store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
+                    [],
+                )?;
+                let owner = cortex_core::ownership::OwnerEpoch {
+                    owner: "owner".into(),
+                    epoch: 1,
+                };
+                let c = channels::issue_tx(db, "t", &owner, channels::Principal::Coordinator)?;
+                channels::bind_session_tx(db, &c, "planner")?;
+                Ok(c)
+            })
+            .unwrap();
+        let identity = store
+            .read(|db| {
+                channels::authenticate(db, &coordinator.channel_id, coordinator.secret(), true)
+            })
+            .unwrap();
         page(&store, &identity, &coordinator, json!({"path":"src/input"}));
         assert_eq!(read_inputs(), ["src"]);
         page(&store, &identity, &coordinator, json!({"path":"src"}));
@@ -1860,12 +2333,19 @@ mod long_line_tests {
     #[test]
     fn following_only_next_offset_advances_through_a_long_line() {
         let (f, store, i, c) = reviewer();
-        let line = (0..9000).map(|n| char::from(b'a' + (n % 26) as u8)).collect::<String>();
+        let line = (0..9000)
+            .map(|n| char::from(b'a' + (n % 26) as u8))
+            .collect::<String>();
         fs::write(f.0.join("min.json"), format!("{line}\nend\n")).unwrap();
         let mut offset = json!(1);
         let (mut text, mut pages) = (String::new(), 0);
         while !offset.is_null() {
-            let v = page(&store, &i, &c, json!({"path":"min.json","offset":offset,"line_numbers":false}));
+            let v = page(
+                &store,
+                &i,
+                &c,
+                json!({"path":"min.json","offset":offset,"line_numbers":false}),
+            );
             text.push_str(v["content"].as_str().unwrap());
             offset = v["next_offset"].clone();
             pages += 1;
@@ -1961,7 +2441,10 @@ mod long_line_tests {
         assert!(serde_json::to_vec(v).unwrap().len() <= crate::native_batch::ITEM_BYTES);
         assert!(v["coverage_recorded"].is_null());
         assert!(v["next_offset"].is_number());
-        assert!(!state("code.rs").unwrap()["lines"].as_array().unwrap().is_empty());
+        assert!(!state("code.rs").unwrap()["lines"]
+            .as_array()
+            .unwrap()
+            .is_empty());
         // Following next_offset page by page completes the coverage.
         let mut offset = json!(1);
         loop {
@@ -2230,11 +2713,20 @@ pub(super) fn recover_files(store: &Store) -> CoreResult<()> {
 /// Cortex live store files stay sealed.
 fn host_read(args: &Value) -> CoreResult<Value> {
     let path = Path::new(text(args, "path")?);
-    if path.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)) {
+    if path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
         return Err(CoreError::Refused("private_or_invalid_path"));
     }
-    let real = path.canonicalize().map_err(|_| CoreError::Refused("file_missing"))?;
-    if crate::native_engine_policy::live_store_file(&real) || crate::native_engine_policy::live_store_file(path) {
+    let real = path
+        .canonicalize()
+        .map_err(|_| CoreError::Refused("file_missing"))?;
+    if crate::native_engine_policy::live_store_file(&real)
+        || crate::native_engine_policy::live_store_file(path)
+    {
         return Err(CoreError::Refused("cortex_live_store"));
     }
     let start = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
@@ -2248,15 +2740,28 @@ fn host_read(args: &Value) -> CoreResult<Value> {
         let mut selected = Vec::new();
         for entry in entries.into_iter().skip(start - 1).take(limit) {
             selected.push(entry);
-            if serde_json::to_vec(&selected)?.len() > 8000 { selected.pop(); break; }
+            if serde_json::to_vec(&selected)?.len() > 8000 {
+                selected.pop();
+                break;
+            }
         }
-        let next = if start - 1 + selected.len() < total { json!(start + selected.len()) } else { Value::Null };
-        return Ok(crate::native_sources::reply(json!({"path":path,"host":true,"entries":selected,"total_entries":total,"next_offset":next})));
+        let next = if start - 1 + selected.len() < total {
+            json!(start + selected.len())
+        } else {
+            Value::Null
+        };
+        return Ok(crate::native_sources::reply(
+            json!({"path":path,"host":true,"entries":selected,"total_entries":total,"next_offset":next}),
+        ));
     }
     let mut data = Vec::new();
-    File::open(&real)?.take(64 * 1024 * 1024).read_to_end(&mut data)?;
+    File::open(&real)?
+        .take(64 * 1024 * 1024)
+        .read_to_end(&mut data)?;
     let Ok(text_data) = String::from_utf8(data.clone()) else {
-        return Ok(crate::native_sources::reply(json!({"path":path,"host":true,"binary":true,"size_bytes":data.len(),"sha256":digest(&data)})));
+        return Ok(crate::native_sources::reply(
+            json!({"path":path,"host":true,"binary":true,"size_bytes":data.len(),"sha256":digest(&data)}),
+        ));
     };
     let numbered = args["line_numbers"].as_bool().unwrap_or(true);
     let lines: Vec<&str> = text_data.lines().collect();
@@ -2265,14 +2770,26 @@ fn host_read(args: &Value) -> CoreResult<Value> {
     let mut shown = 0;
     for (n, line) in lines.iter().enumerate().skip(start - 1).take(limit) {
         let line: String = line.chars().take(2000).collect();
-        let row = if numbered { format!("{}\t{}\n", n + 1, line) } else { format!("{line}\n") };
-        if out.len() + row.len() > 20000 { break; }
+        let row = if numbered {
+            format!("{}\t{}\n", n + 1, line)
+        } else {
+            format!("{line}\n")
+        };
+        if out.len() + row.len() > 20000 {
+            break;
+        }
         out.push_str(&row);
         shown += 1;
     }
-    let next = if start - 1 + shown < total { json!(start + shown) } else { Value::Null };
-    Ok(crate::native_sources::reply(json!({"path":path,"host":true,"content":out,"total_lines":total,
-        "complete":next.is_null() && start == 1,"next_offset":next})))
+    let next = if start - 1 + shown < total {
+        json!(start + shown)
+    } else {
+        Value::Null
+    };
+    Ok(crate::native_sources::reply(
+        json!({"path":path,"host":true,"content":out,"total_lines":total,
+        "complete":next.is_null() && start == 1,"next_offset":next}),
+    ))
 }
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute(
@@ -2286,12 +2803,15 @@ pub(super) fn execute(
     scoped: bool,
 ) -> CoreResult<Value> {
     let binding = if scoped && root != store.key().checkout_root() {
-        let value = checkout_binding(store, i)?.ok_or(CoreError::Refused("worktree_binding_invalid"))?;
+        let value =
+            checkout_binding(store, i)?.ok_or(CoreError::Refused("worktree_binding_invalid"))?;
         if value["root"].as_str().map(Path::new) != Some(root) {
             return Err(CoreError::Refused("worktree_binding_invalid"));
         }
         Some(value)
-    } else { None };
+    } else {
+        None
+    };
     if name == "project_read" {
         if args["path"].as_str().is_some_and(|p| p.starts_with('/')) {
             return host_read(args);
@@ -2305,15 +2825,41 @@ pub(super) fn execute(
         return crate::native_commands::read_output(store, i, c, args, batched);
     }
     let mut failed_field: Option<String> = None;
-    let result = execute_inner(store, i, c, name, args, &mut failed_field, root, scoped, binding.as_ref());
+    let result = execute_inner(
+        store,
+        i,
+        c,
+        name,
+        args,
+        &mut failed_field,
+        root,
+        scoped,
+        binding.as_ref(),
+    );
     // A failed match returns the current page and sha inline; delivering it is a
     // read of the current bytes, so the next edit needs no separate project_read.
     let page = match (&result, name, args["path"].as_str()) {
         (Err(e), "project_edit", Some(path))
-            if matches!(e.code(), "gateway_edit_not_found" | "gateway_edit_not_unique") =>
+            if matches!(
+                e.code(),
+                "gateway_edit_not_found" | "gateway_edit_not_unique"
+            ) =>
         {
-            let page_root = if scoped { root } else { store.key().checkout_root() };
-            read_at(store, i, c, &json!({"path":path,"line_numbers":false}), false, page_root, binding.as_ref()).ok()
+            let page_root = if scoped {
+                root
+            } else {
+                store.key().checkout_root()
+            };
+            read_at(
+                store,
+                i,
+                c,
+                &json!({"path":path,"line_numbers":false}),
+                false,
+                page_root,
+                binding.as_ref(),
+            )
+            .ok()
         }
         _ => None,
     };
@@ -2326,7 +2872,9 @@ pub(super) fn execute(
             if let Some(detail) = reply.get_mut("structuredContent").filter(|d| d.is_object()) {
                 detail["current_read"] = page["structuredContent"].clone();
             }
-            if let (Some(items), Some(extra)) = (reply["content"].as_array_mut(), page["content"].as_array()) {
+            if let (Some(items), Some(extra)) =
+                (reply["content"].as_array_mut(), page["content"].as_array())
+            {
                 items.extend(extra.iter().cloned());
             }
         }
@@ -2338,17 +2886,12 @@ pub(super) fn execute(
             let reply = error_reply(e.code());
             store.write(|db| {
                 let mut receipt = json!({"complete":true,"reply":reply});
-                if let Some(binding) = &binding { receipt["checkout"] = binding.clone(); }
+                if let Some(binding) = &binding {
+                    receipt["checkout"] = binding.clone();
+                }
                 db.execute(
                     "INSERT OR IGNORE INTO runtime_requests VALUES (?,?,?,?,?,?)",
-                    (
-                        &i.task,
-                        key,
-                        &c.channel_id,
-                        name,
-                        hash,
-                        receipt.to_string(),
-                    ),
+                    (&i.task, key, &c.channel_id, name, hash, receipt.to_string()),
                 )?;
                 Ok(())
             })?;
@@ -2416,7 +2959,11 @@ fn execute_inner(
     }
     let path = text(args, "path")?;
     safe(path)?;
-    let root_path = if scoped { root } else { store.key().checkout_root() };
+    let root_path = if scoped {
+        root
+    } else {
+        store.key().checkout_root()
+    };
     store.write(|db| {
         authorize(db, i, c, None)?;
         writable_target(db, i, root_path, path, scoped)
@@ -2451,8 +2998,17 @@ fn execute_inner(
             Ok(()) => Ok(None),
             Err(CoreError::OwnerFileLeaseHeld { .. }) => {
                 let denial = lease_denial(binding);
-                db.execute("INSERT INTO runtime_requests VALUES (?,?,?,?,?,?)",
-                    (&i.task, &key, &c.channel_id, name, &hash, denial.to_string()))?;
+                db.execute(
+                    "INSERT INTO runtime_requests VALUES (?,?,?,?,?,?)",
+                    (
+                        &i.task,
+                        &key,
+                        &c.channel_id,
+                        name,
+                        &hash,
+                        denial.to_string(),
+                    ),
+                )?;
                 Ok(Some(denial["reply"].clone()))
             }
             Err(error) => Err(error),
@@ -2481,7 +3037,11 @@ fn execute_inner(
             return Err(CoreError::Refused("gateway_write_conflict"));
         }
         if old.is_some() {
-            require_read(read_state(store, i, c, path, binding)?.as_ref(), &old_hash, true)?;
+            require_read(
+                read_state(store, i, c, path, binding)?.as_ref(),
+                &old_hash,
+                true,
+            )?;
         }
     } else {
         if old.is_none() {
@@ -2492,7 +3052,9 @@ fn execute_inner(
         // caller returns the current page as a read.
     }
     let encoding = args["encoding"].as_str().unwrap_or("utf8");
-    if !matches!(encoding, "utf8" | "base64") || (name != "project_write" && args.get("encoding").is_some_and(|v| !v.is_null())) {
+    if !matches!(encoding, "utf8" | "base64")
+        || (name != "project_write" && args.get("encoding").is_some_and(|v| !v.is_null()))
+    {
         *failed_field = Some("encoding".to_owned());
         return Err(CoreError::Refused("invalid_arguments"));
     }
@@ -2595,7 +3157,9 @@ fn execute_inner(
     } else if path == ".gitignore" {
         next_bytes = next.as_bytes().to_vec();
     }
-    if name == "project_edit" && next_bytes == old.as_ref().map(|(b, _)| b.as_slice()).unwrap_or_default() {
+    if name == "project_edit"
+        && next_bytes == old.as_ref().map(|(b, _)| b.as_slice()).unwrap_or_default()
+    {
         // Every edit was already applied: nothing to write, nothing to re-read.
         return Ok(crate::native_sources::reply(
             json!({"path":path,"outcome":"unchanged","sha256":old_hash,"size_bytes":previous_len,"byte_count":previous_len,"edits_applied":0,"read_coverage_complete":covered["complete"] == true}),
@@ -2616,6 +3180,18 @@ fn execute_inner(
         next.lines().map(|l| format!("+{l}\n")).collect::<String>()
     );
     let bounded = diff.chars().take(4000).collect::<String>();
+    // Retain a bounded historical patch outside the model reply when the inline receipt cannot hold the change.
+    let owner_patch = if !binary_write
+        && (old.is_none() || previous_text.is_some())
+        && bounded.len() < diff.len()
+        && !(name == "project_edit"
+            && path != ".gitignore"
+            && crate::owner_edit_diff::retained_edit_input(store, i, &key, &hash))
+    {
+        crate::owner_edit_diff::save_patch(path, &previous, &next)
+    } else {
+        None
+    };
     let v = crate::native_sources::reply(
         json!({"diff":bounded,"diff_truncated":bounded.len()<diff.len(),"path":path,"outcome":"written","encoding":encoding,"sha256":new_hash,"full_content_sha256":if complete{json!(new_hash)}else{Value::Null},
         "previous_size_bytes":previous_len,"size_bytes":next_bytes.len(),"byte_count":next_bytes.len(),"edits_applied":if name=="project_edit"{args["edits"].as_array().map(Vec::len)}else{None},"previous_lines":previous.lines().count(),"new_lines":next.lines().count(),
@@ -2624,7 +3200,12 @@ fn execute_inner(
     // Bind both hashes and the acknowledgement before replacement. Recovery
     // observes bytes only; it never re-executes the edit or grants read coverage.
     let mut intent = json!({"complete":false,"path":path,"workspace":scoped.then_some(root_path),"before_sha256":old_hash,"after_sha256":new_hash,"reply":v});
-    if let Some(binding) = binding { intent["checkout"] = binding.clone(); }
+    if let Some(patch) = &owner_patch {
+        intent["ownerPatch"] = json!(patch);
+    }
+    if let Some(binding) = binding {
+        intent["checkout"] = binding.clone();
+    }
     store.write(|db| {
         authorize(db, i, c, None)?;
         writable_target(db, i, root_path, path, scoped)?;
@@ -2738,6 +3319,9 @@ fn execute_inner(
         binding,
     )?;
     let mut settled = json!({"complete":true,"reply":v});
+    if let Some(patch) = owner_patch {
+        settled["ownerPatch"] = json!(patch);
+    }
     let mut event = json!({"channel_id":c.channel_id,"path":path,"sha256":new_hash,"encoding":encoding,"add":added,"del":removed,"request_key":key});
     if let Some(binding) = binding {
         settled["checkout"] = binding.clone();
@@ -2925,15 +3509,40 @@ fn required_bytes(bytes: &[u8], ranges: &[[u64; 2]]) -> usize {
 /// read it completely (an image directly, so that it was shown). Text whose required
 /// bytes (the `review_lines` ranges, or the whole file) exceed `BULK_BYTES` is
 /// marked `bulk` the same way.
-pub(crate) fn add_review_lines(root: &Path, base: Option<&str>, packet: &mut Value) -> Option<usize> {
+pub(crate) fn add_review_lines(
+    root: &Path,
+    base: Option<&str>,
+    packet: &mut Value,
+) -> Option<usize> {
+    review_lines(root, base, packet, false).ok().flatten()
+}
+
+/// Prepare line ranges only when every advertised content hash still matches.
+pub(super) fn prepare_review_lines(
+    root: &Path,
+    base: Option<&str>,
+    packet: &mut Value,
+) -> Result<Option<usize>, ()> {
+    review_lines(root, base, packet, true)
+}
+
+fn review_lines(
+    root: &Path,
+    base: Option<&str>,
+    packet: &mut Value,
+    require_current: bool,
+) -> Result<Option<usize>, ()> {
     let mut observed = Some(0usize);
     if packet["changed_files"]["required"].as_u64().unwrap_or(0) == 0
-        || packet["changed_files"]["more"]["required"].as_u64().unwrap_or(0) > 0
+        || packet["changed_files"]["more"]["required"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
     {
         observed = None;
     }
     let Some(files) = packet["changed_files"]["files"].as_array_mut() else {
-        return None;
+        return Ok(None);
     };
     let mut any = false;
     let mut bulk = false;
@@ -2944,23 +3553,42 @@ pub(crate) fn add_review_lines(root: &Path, base: Option<&str>, packet: &mut Val
             entry.remove("review_content");
         }
         let Some(hash) = file["current_sha256"].as_str().map(str::to_owned) else {
-            if task_file { observed = None; }
+            if task_file {
+                observed = None;
+            }
             continue;
         };
         let Some(path) = file["path"].as_str().map(str::to_owned) else {
             continue;
         };
+        // Never ask a reviewer to read credential bytes. A `.env` (or other
+        // credential file recognized by the gateway policy) is covered only by
+        // the explicit `project_read(metadata_only: true)` receipt.
+        if crate::native_engine_policy::credential_file(&path) {
+            if task_file {
+                observed = None;
+            }
+            file["review_content"] = json!("sensitive_properties");
+            continue;
+        }
         let current = parent(root, &path)
             .ok()
             .and_then(|(folder, name)| bytes(&folder, &name).ok().flatten())
             .map(|(b, _)| b)
             .filter(|b| digest(b) == hash);
         let Some(current) = current else {
-            if task_file { observed = None; }
+            if require_current {
+                return Err(());
+            }
+            if task_file {
+                observed = None;
+            }
             continue;
         };
         if let Some(kind) = review_text(&current) {
-            if task_file { observed = None; }
+            if task_file {
+                observed = None;
+            }
             file["review_content"] = json!(kind);
             continue;
         }
@@ -2988,13 +3616,21 @@ pub(crate) fn add_review_lines(root: &Path, base: Option<&str>, packet: &mut Val
     if any {
         packet["changed_files"]["review_lines_guidance"] = json!("A file with review_lines needs only those line ranges of its current bytes read completely with project_read (offset and limit), not the whole file: they are every line that differs from the commit the task started on, with context. Read more of it when you need context. A file without review_lines must be read completely.");
     }
+    let has_sensitive = packet["changed_files"]["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|file| file["review_content"] == "sensitive_properties");
     if let Some(changed) = packet["changed_files"].as_object_mut() {
         changed.remove("review_content_guidance");
+        if has_sensitive {
+            changed.insert("review_content_guidance".into(), json!("Credential files such as .env are not sent to reviewers. Use project_read with metadata_only: true (and optional property_names) to record a hash-bound property-only receipt; it returns property names and presence only, never values. If the required properties cannot be checked, keep the limitation unverified."));
+        }
         if bulk {
             changed.insert("review_content_guidance".into(), json!("A file with review_content bulk is generated data or longer than about eight project_read pages: it is not required reading. Read what you need of it; unless you read it completely, an approval discloses it as not reviewed in full."));
         }
     }
-    observed
+    Ok(observed)
 }
 /// The commit checked out when the task's execution started: the `head` of the
 /// execution baseline a review packet's change boundary names.

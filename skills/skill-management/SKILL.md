@@ -28,7 +28,8 @@ without observation.
 
 When retained reports show the same procedure repeated in separate cases, you may propose one reusable project skill. Do not create it automatically, and never propose one merely because skill files or directories exist in the project. Propose only while planning or reconciling, at a point where the question does not interrupt running workers (for example after verified work, instead of synthesis), and at most once per task.
 
-1. In your message, explain the repeated cases, what the skill would do, and its benefit, in the language selected by the runtime's per-turn directive.
+1. Explain the repeated cases, what the skill would do, and its benefit as part
+   of the proposal the owner reads before deciding.
 2. Use the advertised proposal/question operation with retained case evidence.
    Follow its live schema and approval semantics; do not invent approval labels.
 3. The runtime validates the evidence and current skill state, presents its

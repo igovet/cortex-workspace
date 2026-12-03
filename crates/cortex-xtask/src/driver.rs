@@ -3,7 +3,7 @@
 
 use crate::debian::build_stamp;
 use crate::fsutil::{read_text, write_text};
-use crate::json::{Format, Res, Value, dumps, parse};
+use crate::json::{dumps, parse, Format, Res, Value};
 use crate::package::payload_files;
 use crate::proc::{output, run};
 use sha2::{Digest, Sha256};
@@ -749,10 +749,19 @@ pub fn build_deb(root: &Path, o: &Options) -> Res<()> {
     // Key reusable caches by the actual platform filesystem and runtime configuration.
     let cache_digest = if engine == "docker" && !o.release && !o.ci_dev {
         let mut inspect = Command::new(engine);
-        inspect.args(["image", "inspect", "--format", "{{json .RootFS.Layers}} {{json .Config}} {{.Os}} {{.Architecture}}", &image]);
+        inspect.args([
+            "image",
+            "inspect",
+            "--format",
+            "{{json .RootFS.Layers}} {{json .Config}} {{.Os}} {{.Architecture}}",
+            &image,
+        ]);
         with_env(&mut inspect);
-        output(&mut inspect).ok()
-            .filter(|platform| platform.starts_with("[\"sha256:") && platform.split_whitespace().count() >= 4)
+        output(&mut inspect)
+            .ok()
+            .filter(|platform| {
+                platform.starts_with("[\"sha256:") && platform.split_whitespace().count() >= 4
+            })
             .map(|platform| crate::contract::hex(&Sha256::digest(platform.as_bytes())))
             .unwrap_or_else(|| image_digest.to_owned())
     } else {
@@ -979,26 +988,22 @@ mod tests {
         assert!(a(&["--resume", "build-ab_12345"]).is_ok());
         assert!(a(&["--resume", "build-AB"]).is_err());
         assert!(a(&["--verified-source-inputs", "files.json"]).is_err());
-        assert!(
-            a(&[
-                "--local-release",
-                "--output-root",
-                "/outside",
-                "--verified-source-inputs",
-                "/private/files.json"
-            ])
-            .is_ok()
-        );
-        assert!(
-            a(&[
-                "--release",
-                "--output-root",
-                "/outside",
-                "--verified-source-inputs",
-                "/private/files.json"
-            ])
-            .is_err()
-        );
+        assert!(a(&[
+            "--local-release",
+            "--output-root",
+            "/outside",
+            "--verified-source-inputs",
+            "/private/files.json"
+        ])
+        .is_ok());
+        assert!(a(&[
+            "--release",
+            "--output-root",
+            "/outside",
+            "--verified-source-inputs",
+            "/private/files.json"
+        ])
+        .is_err());
     }
 
     #[test]

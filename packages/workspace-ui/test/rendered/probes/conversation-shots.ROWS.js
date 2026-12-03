@@ -1,4 +1,4 @@
-const rows = {'title band': '.tb-actions', 'composer tools': '.dock .mc .c-bar', 'answer tools': '.dc .mc .c-bar', 'queued row': '.queue .qrow', 'task bar': '.taskbar'};
+const rows = {'title band': '.tb-actions', 'composer tools': '.dock .mc .c-bar', 'answer tools': '.dc .mc .c-bar', 'queued row': '.queue .qrow', 'work panel header': '.work-dock:not([hidden]) .work-dock-head'};
 const out = {};
 for (const [name, sel] of Object.entries(rows)) { const row = document.querySelector(sel); if (!row) continue;
   const hs = [...row.querySelectorAll('.btn, .ib, .sel, .seg, .chip')].filter(e => e.getClientRects().length && !e.closest('.seg > *') && getComputedStyle(e).visibility !== 'hidden').map(e => Math.round(e.getBoundingClientRect().height * 10) / 10);

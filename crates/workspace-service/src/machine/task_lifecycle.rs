@@ -6,10 +6,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 pub fn supported(action: &str) -> bool {
-    matches!(
-        action,
-        "merged" | "close" | "resolution_started"
-    )
+    matches!(action, "merged" | "close" | "resolution_started")
 }
 pub(super) fn unsettled() -> Refused {
     refuse(
@@ -260,7 +257,10 @@ pub(super) fn close_precondition(record: &Value, p: &Value) -> Result<()> {
         ));
     }
     if record["status"] == "done" && record["closedAs"] == "external" {
-        return Err(refuse("already_closed", "This task was already closed outside Cortex."));
+        return Err(refuse(
+            "already_closed",
+            "This task was already closed outside Cortex.",
+        ));
     }
     if external(p) {
         if record["status"] == "done" {
@@ -301,33 +301,58 @@ pub(super) async fn close_with_cleanup(
 ) -> Result<Value> {
     use cortex_core::workspace::worktrees::{finish_cleanup, queue_close_tx, Cleanup};
     if p["confirmed"] != true {
-        return Err(refuse("confirmation_required", "Confirm closing and deleting the task worktree."));
+        return Err(refuse(
+            "confirmation_required",
+            "Confirm closing and deleting the task worktree.",
+        ));
     }
-    let store = context::open(root, OpenMode::RuntimeValidate)?
-        .ok_or_else(|| refuse("worktree_not_owned", "Cortex did not create a worktree for this task."))?;
+    let store = context::open(root, OpenMode::RuntimeValidate)?.ok_or_else(|| {
+        refuse(
+            "worktree_not_owned",
+            "Cortex did not create a worktree for this task.",
+        )
+    })?;
     let record = &mut product["tasks"][task];
     if truth(&record["archive"]) || truth(&record["purged"]) || truth(&record["merge"]) {
-        return Err(refuse("close_worktree_unavailable", "The task is archived, removed, or has a merge in progress."));
+        return Err(refuse(
+            "close_worktree_unavailable",
+            "The task is archived, removed, or has a merge in progress.",
+        ));
     }
     if record["status"] != "done" {
         // Reuse the close-as-is presentation, without its optional acknowledgement
         // of an unknown effect or any mutation of the runtime's state machine.
-        apply(root, project, task, record, &json!({"action":"close","choice":"as_is","confirmed":true}), git).await?;
+        apply(
+            root,
+            project,
+            task,
+            record,
+            &json!({"action":"close","choice":"as_is","confirmed":true}),
+            git,
+        )
+        .await?;
     }
-    store.write(|db| {
-        queue_close_tx(db, project, task)?;
-        super::settings::write_json(
-            &product_path(state, project).map_err(|e| CoreError::Refused(e.code))?,
-            product,
-        ).map_err(|e| CoreError::Refused(e.code))?;
-        Ok(())
-    }).map_err(|e| match e.code() {
-        "active_execution" => unsettled(),
-        "worktree_not_owned" => refuse(e.code(), "Cortex did not create a worktree for this task."),
-        _ => settle_error(e),
-    })?;
+    store
+        .write(|db| {
+            queue_close_tx(db, project, task)?;
+            super::settings::write_json(
+                &product_path(state, project).map_err(|e| CoreError::Refused(e.code))?,
+                product,
+            )
+            .map_err(|e| CoreError::Refused(e.code))?;
+            Ok(())
+        })
+        .map_err(|e| match e.code() {
+            "active_execution" => unsettled(),
+            "worktree_not_owned" => {
+                refuse(e.code(), "Cortex did not create a worktree for this task.")
+            }
+            _ => settle_error(e),
+        })?;
     let cleanup = finish_cleanup(&store, project, task, Cleanup::Close)
-        .ok().flatten().unwrap_or_else(|| json!({"status":"pending","reason":"worktree_cleanup_unconfirmed"}));
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| json!({"status":"pending","reason":"worktree_cleanup_unconfirmed"}));
     Ok(json!({"done":true,"worktreeCleanup":cleanup}))
 }
 
@@ -410,9 +435,15 @@ pub async fn apply(
             // Keep the old action an explicit refusal, not a second write path.
             retention::task_path(root, record, git).await?;
             if !truth(&record["merge"]) {
-                return Err(refuse("no_conflict", "There is no retained merge conflict for this task."));
+                return Err(refuse(
+                    "no_conflict",
+                    "There is no retained merge conflict for this task.",
+                ));
             }
-            return Err(refuse("handoff_required", "Use the owning execution's handoff_merge action."));
+            return Err(refuse(
+                "handoff_required",
+                "Use the owning execution's handoff_merge action.",
+            ));
         }
         _ => {
             return Err(refuse(

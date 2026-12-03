@@ -180,7 +180,8 @@ pub(crate) fn probe_version(binary: &Path, path: Option<&OsString>) -> Option<St
         let (root, scratch) = (directory.join("root"), directory.join("scratch"));
         private_dir(&root).ok()?;
         private_dir(&scratch).ok()?;
-        let mut command = verification(&root, &scratch, &[binary.as_os_str(), "--version".as_ref()])?;
+        let mut command =
+            verification(&root, &scratch, &[binary.as_os_str(), "--version".as_ref()])?;
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -774,7 +775,10 @@ pub(crate) fn launch(
     // OpenCode reads Cortex's imported configuration, never the owner's own files.
     let config_home = jail_tmp.join("xdg-config");
     private_dir(&config_home)?;
-    env.insert("XDG_CONFIG_HOME".into(), config_home.to_string_lossy().into_owned());
+    env.insert(
+        "XDG_CONFIG_HOME".into(),
+        config_home.to_string_lossy().into_owned(),
+    );
     if !data.exists() {
         fs::DirBuilder::new()
             .mode(0o700)
@@ -803,7 +807,10 @@ pub(crate) fn launch(
             return Err(std::io::Error::other("engine_data_file_outside_scratch"));
         }
         if let Some(parent) = destination.parent() {
-            fs::DirBuilder::new().mode(0o700).recursive(true).create(parent)?;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(parent)?;
         }
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -821,10 +828,18 @@ pub(crate) fn launch(
     let mut writes = vec![jail_tmp.to_path_buf(), real.clone()];
     writes.extend(tool_state_dirs(home));
     writes.extend(crate::native_sandbox::devices());
-    let mut hidden = crate::native_sandbox::secrets(Some(home), &environ.iter().map(|(k, v)| (k.into(), v.into())).collect());
+    let mut hidden = crate::native_sandbox::secrets(
+        Some(home),
+        &environ.iter().map(|(k, v)| (k.into(), v.into())).collect(),
+    );
     hidden.retain(|p| !p.starts_with(&real) && !p.starts_with(data));
     let rules = std::sync::Arc::new(crate::native_sandbox::Sandbox::host(
-        &crate::native_sandbox::HostPolicy { writes, read_only: vec![bin], hidden, ..Default::default() },
+        &crate::native_sandbox::HostPolicy {
+            writes,
+            read_only: vec![bin],
+            hidden,
+            ..Default::default()
+        },
     )?);
     #[cfg(test)]
     let prefix = crate::native_account_fixture::prefix("catalogue", home)?;

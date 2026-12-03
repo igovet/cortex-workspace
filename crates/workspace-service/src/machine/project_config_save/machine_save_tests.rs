@@ -82,13 +82,17 @@ fn auxiliary_model_settings_save_each_job_and_reject_stale_or_unavailable_choice
     assert_eq!(view["tokens"]["auxiliary_models"], "absent");
     assert_eq!(view["config"]["auxiliaryModels"]["automatic"], Value::Null);
     let choice = json!({"engine":"codex-acp","model":"gpt-6-luna","effort":"low"});
-    let save = |value: Value, revision: Value| json!({
-        "surface":"auxiliary_models", "value":value, "tokens":{"auxiliary_models":revision}
-    });
+    let save = |value: Value, revision: Value| {
+        json!({
+            "surface":"auxiliary_models", "value":value, "tokens":{"auxiliary_models":revision}
+        })
+    };
     let initial = save(json!({"commit": choice, "push": choice}), json!("absent"));
     // The real gateway cannot save an unobserved catalogue choice.
     assert_eq!(
-        super::super::config_save::save(&f.config, &initial).unwrap_err().code,
+        super::super::config_save::save(&f.config, &initial)
+            .unwrap_err()
+            .code,
         "auxiliary_route_unavailable"
     );
     assert!(!path.exists());
@@ -97,17 +101,25 @@ fn auxiliary_model_settings_save_each_job_and_reject_stale_or_unavailable_choice
     assert_eq!(saved["changed"], true);
     assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     auxiliary_models::project(&f.environment, &mut view);
-    assert_eq!(view["config"]["surfaces"]["auxiliary_models"], initial["value"]);
+    assert_eq!(
+        view["config"]["surfaces"]["auxiliary_models"],
+        initial["value"]
+    );
     assert_eq!(view["tokens"]["auxiliary_models"], saved["revision"]);
 
     let clear = save(json!({"push":choice}), saved["revision"].clone());
     assert_eq!(
-        super::super::config_save::save(&f.config, &initial).unwrap_err().code,
+        super::super::config_save::save(&f.config, &initial)
+            .unwrap_err()
+            .code,
         "revision_conflict"
     );
     let updated = super::super::config_save::save(&f.config, &clear).unwrap();
     assert_eq!(updated["changed"], true); // clear Commit, keep unavailable Push
-    assert_eq!(serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(), clear["value"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+        clear["value"]
+    );
 
     for malformed in [
         json!({"unknown":choice}),
@@ -115,7 +127,9 @@ fn auxiliary_model_settings_save_each_job_and_reject_stale_or_unavailable_choice
     ] {
         let input = save(malformed, updated["revision"].clone());
         assert_eq!(
-            super::super::config_save::save(&f.config, &input).unwrap_err().code,
+            super::super::config_save::save(&f.config, &input)
+                .unwrap_err()
+                .code,
             "invalid_auxiliary_models"
         );
     }
@@ -355,7 +369,10 @@ fn project_mcp_registry_is_private_per_project_and_leaves_the_machine_file_alone
     fs::create_dir(&b).unwrap();
     // Nothing yet: absent token, no servers, no file created by reading.
     let (view, token) = reader::project_mcp(&a, &f.config);
-    assert_eq!((token.as_str(), &view["servers"], &view["overrides"]), ("absent", &json!([]), &json!({})));
+    assert_eq!(
+        (token.as_str(), &view["servers"], &view["overrides"]),
+        ("absent", &json!([]), &json!({}))
+    );
     assert!(!user_mcp::project_path(&a, &f.config).unwrap().exists());
     // Another name and a secret; the value is never read back.
     let server = json!({"name":"mine","command":"/never/launch","enabled":true,"allowedTools":["read"],
@@ -363,7 +380,11 @@ fn project_mcp_registry_is_private_per_project_and_leaves_the_machine_file_alone
     let reply = user_mcp::save_project(
         &a,
         &f.config,
-        &project_params(json!([server]), json!({"kling":false,"extra":true}), "absent"),
+        &project_params(
+            json!([server]),
+            json!({"kling":false,"extra":true}),
+            "absent",
+        ),
     )
     .unwrap();
     assert_eq!(reply["changed"], true);
@@ -377,44 +398,67 @@ fn project_mcp_registry_is_private_per_project_and_leaves_the_machine_file_alone
     assert_eq!(saved["overrides"], json!({"extra":true,"kling":false}));
     assert_eq!(saved["servers"]["mine"]["env"]["API_KEY"], "s3cret");
     // The machine registry and another project are untouched.
-    assert_eq!(fs::read(f.folder().join("mcp-servers.json")).unwrap(), machine);
+    assert_eq!(
+        fs::read(f.folder().join("mcp-servers.json")).unwrap(),
+        machine
+    );
     assert!(!user_mcp::project_path(&b, &f.config).unwrap().exists());
     // The editor sees presence only, and keeps a stored value with `keep`.
     let (view, token) = reader::project_mcp(&a, &f.config);
     assert_eq!(view["overrides"], json!({"extra":true,"kling":false}));
-    assert_eq!(view["servers"][0]["env"], json!([{"name":"API_KEY","stored":true,"action":"keep","value":""}]));
+    assert_eq!(
+        view["servers"][0]["env"],
+        json!([{"name":"API_KEY","stored":true,"action":"keep","value":""}])
+    );
     assert!(!view.to_string().contains("s3cret"));
     let mut kept = server.clone();
     kept["env"] = json!([{"name":"API_KEY","stored":true,"action":"keep","value":""}]);
     kept["args"] = json!(["--x"]);
-    let reply = user_mcp::save_project(&a, &f.config, &project_params(json!([kept]), json!({"kling":false}), &token)).unwrap();
+    let reply = user_mcp::save_project(
+        &a,
+        &f.config,
+        &project_params(json!([kept]), json!({"kling":false}), &token),
+    )
+    .unwrap();
     assert_eq!(reply["changed"], true);
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved["servers"]["mine"]["env"]["API_KEY"], "s3cret");
     assert_eq!(saved["servers"]["mine"]["args"], json!(["--x"]));
     // A stale revision is refused and nothing changes.
     let before = fs::read(&path).unwrap();
-    let stale = user_mcp::save_project(&a, &f.config, &project_params(json!([]), json!({}), &token)).err().unwrap();
+    let stale =
+        user_mcp::save_project(&a, &f.config, &project_params(json!([]), json!({}), &token))
+            .err()
+            .unwrap();
     assert_eq!(stale.code, "revision_conflict");
     assert_eq!(fs::read(&path).unwrap(), before);
     // The same validation as the machine editor: tools are required, 'cortex' is reserved,
     // an override cannot also be a project entry, and bad names are refused.
     let (_, token) = reader::project_mcp(&a, &f.config);
     for (servers, overrides) in [
-        (json!([{"name":"x","command":"/never/launch","enabled":true}]), json!({})),
-        (json!([{"name":"cortex","command":"/never/launch","enabled":true,"allowedTools":["r"]}]), json!({})),
+        (
+            json!([{"name":"x","command":"/never/launch","enabled":true}]),
+            json!({}),
+        ),
+        (
+            json!([{"name":"cortex","command":"/never/launch","enabled":true,"allowedTools":["r"]}]),
+            json!({}),
+        ),
         (json!([server.clone()]), json!({"mine":false})),
         (json!([server.clone()]), json!({"cortex":false})),
         (json!([server.clone()]), json!({"x":7})),
         (json!([server.clone()]), json!(["x"])),
     ] {
         assert!(
-            user_mcp::save_project(&a, &f.config, &project_params(servers, overrides, &token)).is_err()
+            user_mcp::save_project(&a, &f.config, &project_params(servers, overrides, &token))
+                .is_err()
         );
         assert_eq!(fs::read(&path).unwrap(), before);
     }
     // Removing everything leaves a valid, empty project registry.
-    let reply = user_mcp::save_project(&a, &f.config, &project_params(json!([]), json!({}), &token)).unwrap();
+    let reply =
+        user_mcp::save_project(&a, &f.config, &project_params(json!([]), json!({}), &token))
+            .unwrap();
     assert_eq!(reply["changed"], true);
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved["servers"], json!({}));
@@ -424,5 +468,10 @@ fn project_mcp_registry_is_private_per_project_and_leaves_the_machine_file_alone
     fs::write(&path, b"{not json").unwrap();
     let (view, _) = reader::project_mcp(&a, &f.config);
     assert!(view["problem"].is_string());
-    assert!(user_mcp::save_project(&a, &f.config, &project_params(json!([]), json!({}), "absent")).is_err());
+    assert!(user_mcp::save_project(
+        &a,
+        &f.config,
+        &project_params(json!([]), json!({}), "absent")
+    )
+    .is_err());
 }

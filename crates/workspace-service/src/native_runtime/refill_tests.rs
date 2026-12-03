@@ -1,7 +1,7 @@
 //! Refill fixtures run in parallel. Each multi-threaded Tokio runtime uses two
 //! workers rather than creating a CPU-sized pool per test.
-use super::*;
 use super::external_probe::probe_external_with_tcp;
+use super::*;
 use crate::native_route_hold::{Attempt as RouteAttempt, RouteKey};
 use serde_json::json;
 use std::sync::Arc;
@@ -26,9 +26,10 @@ async fn fixture() -> (
 }
 
 async fn open_refill_runtime(root: PathBuf, routes: Arc<dyn NativeRoutes>) -> Arc<Runtime> {
-    let runtime = tokio::task::spawn_blocking(move || Runtime::open(&root, "project", routes).unwrap())
-        .await
-        .unwrap();
+    let runtime =
+        tokio::task::spawn_blocking(move || Runtime::open(&root, "project", routes).unwrap())
+            .await
+            .unwrap();
     Arc::new(runtime)
 }
 
@@ -70,7 +71,11 @@ async fn native_obstacle_card_resolution_dispatches_only_the_blocked_node() {
         db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'dependent','worker-backend-dev','Wait','[\"next\"]','[]','execution','pending',NULL,NULL)", [])?;
         Ok(())
     }).unwrap().await.unwrap().unwrap();
-    let wait = runtime.host.advance(task.clone(), owner.clone()).await.unwrap();
+    let wait = runtime
+        .host
+        .advance(task.clone(), owner.clone())
+        .await
+        .unwrap();
     assert_eq!(wait["obstacleWait"], true);
     assert_eq!(wait["state"], "EXECUTING");
     let place = owner_cards(&runtime);
@@ -78,7 +83,10 @@ async fn native_obstacle_card_resolution_dispatches_only_the_blocked_node() {
     let card = &cards["actions"][0];
     assert_eq!(card["service"], "registry.npmjs.org");
     let id = card["actionId"].as_str().unwrap();
-    assert_eq!(act(&place, id, Act::Dismiss).await.unwrap()["outcome"], "resolved");
+    assert_eq!(
+        act(&place, id, Act::Dismiss).await.unwrap()["outcome"],
+        "resolved"
+    );
     assert!(act(&place, id, Act::Dismiss).await.is_err());
     let retry = runtime.host.advance(task.clone(), owner).await.unwrap();
     let assignments = retry["assignments"].as_array().unwrap();
@@ -96,7 +104,9 @@ async fn owner_decision_fallback_after_idle_failure_and_live_timeout() {
     use cortex_core::lifecycle::{event_tx, obstacles};
     use std::time::Duration;
     for (language, failure, live) in [
-        ("en", "turn_failed", false), ("ru", "timeout", true), ("en", "no_decision", false),
+        ("en", "turn_failed", false),
+        ("ru", "timeout", true),
+        ("en", "no_decision", false),
     ] {
         let (mut runtime, owner, task, root) = fixture_with_routes(Arc::new(CapacityPeer)).await;
         runtime.host.executor.write(move |db| {
@@ -172,24 +182,49 @@ async fn owner_decision_fallback_after_idle_failure_and_live_timeout() {
         assert_eq!(starts, 1);
         assert_eq!(siblings, i64::from(live));
         if language == "ru" {
-            assert!(question["question"].as_str().unwrap().starts_with("Как продолжить эту работу?"));
-            assert!(question["question"].as_str().unwrap().contains("«Retain the old API?»"));
-            assert_eq!(question["options"][0], "Продолжить только уже разрешённую работу");
+            assert!(question["question"]
+                .as_str()
+                .unwrap()
+                .starts_with("Как продолжить эту работу?"));
+            assert!(question["question"]
+                .as_str()
+                .unwrap()
+                .contains("«Retain the old API?»"));
+            assert_eq!(
+                question["options"][0],
+                "Продолжить только уже разрешённую работу"
+            );
         } else {
-            assert!(question["question"].as_str().unwrap().starts_with("How should this work continue?"));
-            assert!(question["question"].as_str().unwrap().contains("“Retain the old API?”"));
-            assert_eq!(question["options"][0], "Continue only with work already authorized");
+            assert!(question["question"]
+                .as_str()
+                .unwrap()
+                .starts_with("How should this work continue?"));
+            assert!(question["question"]
+                .as_str()
+                .unwrap()
+                .contains("“Retain the old API?”"));
+            assert_eq!(
+                question["options"][0],
+                "Continue only with work already authorized"
+            );
         }
         assert_eq!(question["options"][1]["recommended"], true);
         if failure == "no_decision" {
             // Another node's failure must not move the task to reconciliation
             // while this exact question still awaits an owner.
-            let step = runtime.host.advance(task.clone(), owner.clone()).await.unwrap();
+            let step = runtime
+                .host
+                .advance(task.clone(), owner.clone())
+                .await
+                .unwrap();
             assert_eq!(step["obstacleWait"], true, "{step}");
             assert_eq!(step["state"], "EXECUTING", "{step}");
         }
         cancel.send_replace(true);
-        let _ = tokio::time::timeout(Duration::from_secs(10), pump).await.unwrap().unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(10), pump)
+            .await
+            .unwrap()
+            .unwrap();
         runtime.shutdown().await;
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
@@ -229,10 +264,24 @@ async fn native_sprint_plan_review_dispatches_with_an_active_writer() {
     assert_eq!(step["assignments"].as_array().unwrap().len(), 1);
     assert_eq!(step["assignments"][0]["node"], "_plan_review_1");
     assert_eq!(step["assignments"][0]["stage"], "review");
-    runtime.host.executor.read(|db| {
-        assert_eq!(db.query_row("SELECT status FROM runtime_nodes WHERE task_id='peer' AND node_id='write'", [], |r| r.get::<_, String>(0))?, "running");
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    runtime
+        .host
+        .executor
+        .read(|db| {
+            assert_eq!(
+                db.query_row(
+                    "SELECT status FROM runtime_nodes WHERE task_id='peer' AND node_id='write'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )?,
+                "running"
+            );
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     runtime.shutdown().await;
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();
@@ -259,16 +308,159 @@ async fn native_sprint_revision_review_does_not_bind_checkout_bytes() {
     let item = &step["assignments"][0];
     assert_eq!(item["node"], "_sprint_revision_review_1");
     let assignment = item["assignment_ref"].as_str().unwrap().to_owned();
-    runtime.host.executor.write(move |db| {
-        assert_eq!(lifecycle::completion::review_bound_files(db, "t", &assignment)?, Some(vec![]));
-        assert!(lifecycle::completion::review_change_set_limits_tx(db, "t", &assignment)?.is_empty());
-        let unrelated_checkout = EvidenceSnapshot {
-            project_digest: Some("f".repeat(64)),
-            ..Default::default()
-        };
-        assert!(lifecycle::review::preflight_result_tx(
-            db, "t", &assignment, "review-result", &unrelated_checkout,
-        )?.is_none());
+    runtime
+        .host
+        .executor
+        .write(move |db| {
+            assert_eq!(
+                lifecycle::completion::review_bound_files(db, "t", &assignment)?,
+                Some(vec![])
+            );
+            assert!(
+                lifecycle::completion::review_change_set_limits_tx(db, "t", &assignment)?
+                    .is_empty()
+            );
+            let unrelated_checkout = EvidenceSnapshot {
+                project_digest: Some("f".repeat(64)),
+                ..Default::default()
+            };
+            assert!(lifecycle::review::preflight_result_tx(
+                db,
+                "t",
+                &assignment,
+                "review-result",
+                &unrelated_checkout,
+            )?
+            .is_none());
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_packet_preparation_allows_peer_writes_and_rebuilds_stale_bytes() {
+    use std::time::Duration;
+
+    let (runtime, owner, task, root) = fixture().await;
+    let path = root.join("large.txt");
+    let base: Vec<_> = (0..4096)
+        .map(|i| format!("This is baseline line {i}\n"))
+        .collect();
+    std::fs::write(&path, base.concat()).unwrap();
+    let git = |args: &[&str]| {
+        assert!(std::process::Command::new("/usr/bin/git")
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid"
+            ])
+            .args(args)
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+    };
+    git(&["init", "-q"]);
+    git(&["add", "large.txt"]);
+    git(&["commit", "-qm", "Baseline"]);
+
+    let (baseline, manifest) = crate::native_effects::observe_manifest(root.clone())
+        .await
+        .unwrap();
+    let manifest = manifest.unwrap();
+    runtime.host.executor.publication(move |store| {
+        cortex_core::lifecycle::TaskMachine::new(store).create("peer", "Independent work", "peer-owner")?;
+        store.write(|db| {
+            use cortex_core::lifecycle::{completion, reconciliation};
+            db.execute("UPDATE runtime_tasks SET state='PLAN_READY' WHERE task_id='t'", [])?;
+            completion::execution_baseline_tx(db, "t", &baseline)?;
+            reconciliation::record_baseline_manifest_tx(db, "t", baseline.project_digest.as_deref().unwrap(), &manifest)?;
+            db.execute("UPDATE runtime_tasks SET state='REVIEWING',review_cycle=1 WHERE task_id='t'", [])?;
+            db.execute("UPDATE runtime_nodes SET status='completed',assignment_ref='old-work',result_json='{}' WHERE node_id='next'", [])?;
+            cortex_core::lifecycle::event_tx(db, "t", "NATIVE_PROJECT_WRITTEN", json!({"path":"large.txt"}))?;
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'_review_1','worker-code-reviewer','Review','[\"next\"]','[\"**\"]','review','pending',NULL,NULL)", [])?;
+            Ok(())
+        })
+    }).unwrap().await.unwrap().unwrap();
+
+    let mut previous = base.clone();
+    previous[50] = "Previous edit\n".into();
+    std::fs::write(&path, previous.concat()).unwrap();
+    let mut current = base;
+    current[100] = "Current revision\n".into();
+    let current = current.concat();
+    let expected_hash = crate::native_project::digest(current.as_bytes());
+    let (prepared, at_barrier) = tokio::sync::oneshot::channel();
+    let (proceed, release_barrier) = tokio::sync::oneshot::channel();
+    *runtime.host.review_packet_barrier.lock().unwrap() = Some((prepared, release_barrier));
+    let advancing = {
+        let runtime = runtime.clone();
+        tokio::spawn(async move { runtime.host.advance(task, owner).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), at_barrier)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Wait for the durable peer receipt while the review still owns the
+    // checkout reservation and has unfinished physical preparation.
+    tokio::time::timeout(Duration::from_secs(3), runtime.host.executor.write(|db| {
+        cortex_core::lifecycle::event_tx(db, "peer", "PEER_PREPARATION_TEST", json!({}))?;
+        let published: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id='t' AND type='REVIEW_PACKET')",
+            [], |row| row.get(0),
+        )?;
+        assert!(!published);
+        Ok(())
+    }).unwrap()).await.unwrap().unwrap().unwrap();
+    let peer_store = super::key(&root).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || {
+            let store = cortex_core::Store::open(
+                peer_store,
+                cortex_core::store::OpenMode::RuntimeValidate,
+            )?;
+            store.write(|db| {
+                cortex_core::lifecycle::event_tx(
+                    db,
+                    "peer",
+                    "PEER_PREPARATION_TEST",
+                    json!({"independent_connection":true}),
+                )?;
+                Ok(())
+            })
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    std::fs::write(&path, current.as_bytes()).unwrap();
+    proceed.send(()).unwrap();
+
+    let dispatch = tokio::time::timeout(Duration::from_secs(10), advancing)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let file = &dispatch["assignments"][0]["review_packet"]["changed_files"]["files"][0];
+    assert_eq!(file["path"], "large.txt");
+    assert_eq!(file["current_sha256"], expected_hash);
+    assert_eq!(file["review_lines"], json!([[98, 104]]));
+    runtime.host.executor.read(move |db| {
+        let packets = db.prepare("SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='REVIEW_PACKET'")?
+            .query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(packets.len(), 1);
+        let packet: Value = serde_json::from_str(&packets[0])?;
+        assert_eq!(packet["packet"]["changed_files"]["files"][0]["current_sha256"], expected_hash);
         Ok(())
     }).unwrap().await.unwrap().unwrap();
     runtime.shutdown().await;
@@ -280,8 +472,12 @@ async fn native_sprint_revision_review_does_not_bind_checkout_bytes() {
 async fn native_obstacle_review_retry_gets_a_fresh_binding_on_the_same_node() {
     use crate::native_owner_actions::{act, list, Act};
     let (runtime, owner, task, root) = fixture().await;
-    assert!(std::process::Command::new("/usr/bin/git").args(["init", "-q"])
-        .current_dir(&root).status().unwrap().success());
+    assert!(std::process::Command::new("/usr/bin/git")
+        .args(["init", "-q"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
     runtime.host.executor.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='REVIEWING',review_cycle=1 WHERE task_id='t'", [])?;
         db.execute("UPDATE runtime_nodes SET status='completed',assignment_ref='old-work',result_json='{}' WHERE node_id='next'", [])?;
@@ -293,7 +489,11 @@ async fn native_obstacle_review_retry_gets_a_fresh_binding_on_the_same_node() {
             [result.to_string()])?;
         Ok(())
     }).unwrap().await.unwrap().unwrap();
-    let waiting = runtime.host.advance(task.clone(), owner.clone()).await.unwrap();
+    let waiting = runtime
+        .host
+        .advance(task.clone(), owner.clone())
+        .await
+        .unwrap();
     assert_eq!(waiting["obstacleWait"], true);
     assert_eq!(waiting["state"], "REVIEWING");
     runtime.host.executor.publication(|store| {
@@ -312,13 +512,30 @@ async fn native_obstacle_review_retry_gets_a_fresh_binding_on_the_same_node() {
     let cards = list(std::slice::from_ref(&place)).await;
     let card = cards["actions"][0]["actionId"].as_str().unwrap();
     act(&place, card, Act::Dismiss).await.unwrap();
-    let blocked = runtime.host.advance(task.clone(), owner.clone()).await.unwrap();
-    assert_eq!(blocked["writeConflict"], true, "owner resolution does not bypass the writer");
+    let blocked = runtime
+        .host
+        .advance(task.clone(), owner.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        blocked["writeConflict"], true,
+        "owner resolution does not bypass the writer"
+    );
     assert_eq!(blocked["assignments"], json!([]));
-    runtime.host.executor.write(|db| {
-        db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='peer'", [])?;
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_nodes SET status='completed' WHERE task_id='peer'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     let retry = runtime.host.advance(task, owner).await.unwrap();
     assert_eq!(retry["state"], "REVIEWING");
     assert_eq!(retry["revision"], 1);
@@ -329,14 +546,30 @@ async fn native_obstacle_review_retry_gets_a_fresh_binding_on_the_same_node() {
     assert_ne!(item["assignment_ref"], "old-review");
     assert!(item["review_packet"].is_object());
     let fresh = item["assignment_ref"].as_str().unwrap().to_owned();
-    runtime.host.executor.read(move |db| {
-        let events: Vec<(String, String)> = db.prepare(
-            "SELECT type,json_extract(payload_json,'$.assignment_ref') FROM runtime_events
+    runtime
+        .host
+        .executor
+        .read(move |db| {
+            let events: Vec<(String, String)> = db
+                .prepare(
+                    "SELECT type,json_extract(payload_json,'$.assignment_ref') FROM runtime_events
              WHERE task_id='t' AND type IN ('REVIEW_STARTED','REVIEW_PACKET') ORDER BY id",
-        )?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_,_>>()?;
-        assert_eq!(events, [("REVIEW_PACKET".into(), fresh.clone()), ("REVIEW_STARTED".into(), fresh)]);
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            assert_eq!(
+                events,
+                [
+                    ("REVIEW_PACKET".into(), fresh.clone()),
+                    ("REVIEW_STARTED".into(), fresh)
+                ]
+            );
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     drop(place);
     runtime.shutdown().await;
     drop(runtime);
@@ -350,51 +583,99 @@ async fn native_obstacle_recheck_observes_a_real_loopback_listener_down_then_up(
     let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = reserved.local_addr().unwrap();
     drop(reserved);
-    let due = runtime.host.executor.write(|db| {
-        let found = obstacles::classify(&obstacles::Signals {
-            blocker_kind: Some("tool_unavailable".into()),
-            blocker_detail: Some("Failed to connect to api.github.com port 443: Connection refused".into()),
-            ..Default::default()
-        });
-        assert_eq!(found.class, obstacles::EXTERNAL_OUTAGE);
-        obstacles::open_obstacle_tx(db, "t", &found, Some("next"), 1)?;
-        Ok(obstacles::open_waits(db, "t")?[0]["next_check_at"].as_i64().unwrap())
-    }).unwrap().await.unwrap().unwrap();
+    let due = runtime
+        .host
+        .executor
+        .write(|db| {
+            let found = obstacles::classify(&obstacles::Signals {
+                blocker_kind: Some("tool_unavailable".into()),
+                blocker_detail: Some(
+                    "Failed to connect to api.github.com port 443: Connection refused".into(),
+                ),
+                ..Default::default()
+            });
+            assert_eq!(found.class, obstacles::EXTERNAL_OUTAGE);
+            obstacles::open_obstacle_tx(db, "t", &found, Some("next"), 1)?;
+            Ok(obstacles::open_waits(db, "t")?[0]["next_check_at"]
+                .as_i64()
+                .unwrap())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     let probe = |wait: Value| async move {
-        probe_external_with_tcp(&wait, |host| {
-            assert_eq!(host, "api.github.com");
-            std::future::ready(Ok(["1.1.1.1:443".parse::<std::net::SocketAddr>().unwrap()]))
-        }, |pinned| async move {
-            assert_eq!(pinned, "1.1.1.1:443".parse::<std::net::SocketAddr>().unwrap());
-            // Replace only the fixture's socket dial. Runtime address validation
-            // still runs; production never permits a loopback destination.
-            tokio::net::TcpStream::connect(address).await.map(drop)
-        }).await
+        probe_external_with_tcp(
+            &wait,
+            |host| {
+                assert_eq!(host, "api.github.com");
+                std::future::ready(Ok(["1.1.1.1:443".parse::<std::net::SocketAddr>().unwrap()]))
+            },
+            |pinned| async move {
+                assert_eq!(
+                    pinned,
+                    "1.1.1.1:443".parse::<std::net::SocketAddr>().unwrap()
+                );
+                // Replace only the fixture's socket dial. Runtime address validation
+                // still runs; production never permits a loopback destination.
+                tokio::net::TcpStream::connect(address).await.map(drop)
+            },
+        )
+        .await
     };
-    runtime.recheck_obstacles_at(&task, due, probe).await.unwrap();
-    runtime.host.executor.read(move |db| {
-        let waits = obstacles::open_waits(db, "t")?;
-        assert_eq!(waits.len(), 1);
-        assert_eq!(waits[0]["attempt"], 1);
-        assert_eq!(waits[0]["next_check_at"], due + 120);
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    runtime
+        .recheck_obstacles_at(&task, due, probe)
+        .await
+        .unwrap();
+    runtime
+        .host
+        .executor
+        .read(move |db| {
+            let waits = obstacles::open_waits(db, "t")?;
+            assert_eq!(waits.len(), 1);
+            assert_eq!(waits[0]["attempt"], 1);
+            assert_eq!(waits[0]["next_check_at"], due + 120);
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     let listener = tokio::net::TcpListener::bind(address).await.unwrap();
-    runtime.recheck_obstacles_at(&task, due + 119, |_| async {
-        panic!("the probe is not due yet");
-    }).await.unwrap();
-    runtime.recheck_obstacles_at(&task, due + 120, probe).await.unwrap();
+    runtime
+        .recheck_obstacles_at(&task, due + 119, |_| async {
+            panic!("the probe is not due yet");
+        })
+        .await
+        .unwrap();
+    runtime
+        .recheck_obstacles_at(&task, due + 120, probe)
+        .await
+        .unwrap();
     let (_, peer) = tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
-        .await.unwrap().unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     assert!(peer.ip().is_loopback());
-    runtime.host.executor.read(|db| {
-        assert!(obstacles::open_waits(db, "t")?.is_empty());
-        let events = db.prepare("SELECT json_extract(payload_json,'$.ok') FROM runtime_events
-            WHERE task_id='t' AND type='EXTERNAL_WAIT_RECHECKED' ORDER BY id")?
-            .query_map([], |r| r.get::<_, bool>(0))?.collect::<Result<Vec<_>,_>>()?;
-        assert_eq!(events, [false, true]);
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    runtime
+        .host
+        .executor
+        .read(|db| {
+            assert!(obstacles::open_waits(db, "t")?.is_empty());
+            let events = db
+                .prepare(
+                    "SELECT json_extract(payload_json,'$.ok') FROM runtime_events
+            WHERE task_id='t' AND type='EXTERNAL_WAIT_RECHECKED' ORDER BY id",
+                )?
+                .query_map([], |r| r.get::<_, bool>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(events, [false, true]);
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     drop(listener);
     runtime.shutdown().await;
     drop(runtime);
@@ -424,6 +705,9 @@ printf '%s\n' "$1" >> "$0/starts"
 model=${2:-fixture-model}
 mode=${3:-workspace-write}
 if [ -f "$0/observe-owner-language" ] || { [ "$1" = orchestrator ] && [ -f "$0/owner-decision-fixture" ]; }; then mode=read-only; fi
+if [ -f "$0/isolated-refill" ]; then
+    case "$1" in next|other) mode=read-only ;; esac
+fi
 config=$(printf '[{"id":"model","type":"select","currentValue":"%s","options":[{"value":"%s","name":"Fixture"}]},{"id":"mode","type":"select","currentValue":"%s","options":[{"value":"%s","name":"Fixture Mode"}]}]' "$model" "$model" "$mode" "$mode")
 while IFS= read -r line; do
 id=${line#*\"id\":}
@@ -493,6 +777,12 @@ case "$line" in
             esac
             printf '%s %s %s %s\n' "$kind" "$$" "$directive" "$reminder" >> "$0/owner-language"
         fi
+        if [ -f "$0/isolated-refill" ]; then
+            case "$1" in
+                next) printf 'from A\n' > source.txt || exit 23 ;;
+                second) /usr/bin/cat source.txt > "$0/seen-by-C" || exit 24 ;;
+            esac
+        fi
         : > "$0/entered-$1"
         if [ -f "$0/defer-refusal-$1" ]; then
             while [ ! -f "$0/release-$1" ]; do /usr/bin/sleep .02; done
@@ -540,7 +830,11 @@ done
             } else {
                 ".cortex"
             }),
-            connection: match label { "other" | "after-busy" => label, _ => "limited" }.into(),
+            connection: match label {
+                "other" | "after-busy" => label,
+                _ => "limited",
+            }
+            .into(),
             connection_limit: 1,
             model: "fixture-model".into(),
             parameters: Default::default(),
@@ -665,9 +959,16 @@ fn starts(root: &Path) -> Vec<String> {
 }
 
 fn provider_error(root: &Path, file: &str, code: i64, data: Value) {
-    std::fs::write(root.join(file), format!("{}\n", json!({
-        "code":code,"message":"untrusted provider prose","data":data,
-    }))).unwrap();
+    std::fs::write(
+        root.join(file),
+        format!(
+            "{}\n",
+            json!({
+                "code":code,"message":"untrusted provider prose","data":data,
+            })
+        ),
+    )
+    .unwrap();
 }
 
 fn provider_turn(
@@ -679,7 +980,9 @@ fn provider_turn(
 ) -> tokio::task::JoinHandle<CoreResult<()>> {
     let assignment: String = claim["assignment_ref"].as_str().unwrap().into();
     let label = claim["node"].as_str().unwrap();
-    let ticket = batch.order.push(assignment.clone(), runtime.host.capacity_changed.clone());
+    let ticket = batch
+        .order
+        .push(assignment.clone(), runtime.host.capacity_changed.clone());
     let mut route = CapacityPeer.route(&runtime.host.root, label).unwrap();
     if alternate_model {
         route.connection = "limited".into();
@@ -691,8 +994,17 @@ fn provider_turn(
     let cancelled = batch.batch.subscribe();
     let prompt = claim.to_string();
     tokio::spawn(async move {
-        runtime.turn_once("t", &owner, SessionRole::Worker { assignment }, route,
-            &prompt, cancelled, Some(ticket)).await
+        runtime
+            .turn_once(
+                "t",
+                &owner,
+                SessionRole::Worker { assignment },
+                route,
+                &prompt,
+                cancelled,
+                Some(ticket),
+            )
+            .await
     })
 }
 
@@ -713,7 +1025,9 @@ async fn observe_provider_wait(runtime: &Runtime, count: i64, reason: &'static s
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 async fn entered(root: &Path, label: &str) {
@@ -721,12 +1035,16 @@ async fn entered(root: &Path, label: &str) {
         while !root.join(format!("entered-{label}")).exists() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap_or_else(|_| panic!("worker {label} did not reach its prompt"));
 }
 
 async fn end_provider_turn(job: tokio::task::JoinHandle<CoreResult<()>>) -> CoreResult<()> {
     tokio::time::timeout(std::time::Duration::from_secs(8), job)
-        .await.unwrap().unwrap()
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 // A stored task route that is no longer allowed never stops the task: it runs
@@ -752,8 +1070,12 @@ async fn stored_route_with_removed_model_falls_back_to_default_coordinator() {
             "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='NATIVE_ROUTE_FALLBACK'", [], |r| r.get(0))?))
         .unwrap().await.unwrap().unwrap();
     assert_eq!(fallbacks, 1);
-    let (route, _) = start_coordinator(&CapacityPeer, &root,
-        Some(&json!({"model":"xr_removed","effort":"high"}))).unwrap();
+    let (route, _) = start_coordinator(
+        &CapacityPeer,
+        &root,
+        Some(&json!({"model":"xr_removed","effort":"high"})),
+    )
+    .unwrap();
     assert_eq!(route.model, "fixture-model");
 }
 
@@ -768,8 +1090,16 @@ async fn coordinator_owner_language_survives_answer_reconciliation_and_steering(
     let executor = &runtime.host.executor;
     executor
         .write(|db| {
-            db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
-            event_tx(db, "t", "NATIVE_TASK_SETTINGS", json!({"settings":{"language":"ru"}}))?;
+            db.execute(
+                "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
+                [],
+            )?;
+            event_tx(
+                db,
+                "t",
+                "NATIVE_TASK_SETTINGS",
+                json!({"settings":{"language":"ru"}}),
+            )?;
             Ok(())
         })
         .unwrap()
@@ -780,8 +1110,12 @@ async fn coordinator_owner_language_survives_answer_reconciliation_and_steering(
 
     let (_cancel, cancelled) = watch::channel(false);
     let initial = {
-        let (runtime, task, owner, cancelled) =
-            (runtime.clone(), task.clone(), owner.clone(), cancelled.clone());
+        let (runtime, task, owner, cancelled) = (
+            runtime.clone(),
+            task.clone(),
+            owner.clone(),
+            cancelled.clone(),
+        );
         let route = runtime.coordinator_route(&task, None).await.unwrap();
         tokio::spawn(async move {
             runtime
@@ -825,7 +1159,10 @@ async fn coordinator_owner_language_survives_answer_reconciliation_and_steering(
 
     executor
         .write(|db| {
-            db.execute("UPDATE runtime_tasks SET state='RECONCILING' WHERE task_id='t'", [])?;
+            db.execute(
+                "UPDATE runtime_tasks SET state='RECONCILING' WHERE task_id='t'",
+                [],
+            )?;
             Ok(())
         })
         .unwrap()
@@ -854,22 +1191,41 @@ async fn coordinator_owner_language_survives_answer_reconciliation_and_steering(
                 "UPDATE runtime_tasks SET state='EXECUTING',plan_json=? WHERE task_id='t'",
                 [plan.to_string()],
             )?;
-            event_tx(db, "t", "NATIVE_TASK_SETTINGS", json!({"settings":{"language":"ru"}}))?;
-            event_tx(db, "t", "USER_STEERING",
-                json!({"request":"steer","text":"steering fixture","delivery":"boundary"}))?;
+            event_tx(
+                db,
+                "t",
+                "NATIVE_TASK_SETTINGS",
+                json!({"settings":{"language":"ru"}}),
+            )?;
+            event_tx(
+                db,
+                "t",
+                "USER_STEERING",
+                json!({"request":"steer","text":"steering fixture","delivery":"boundary"}),
+            )?;
             Ok(())
         })
         .unwrap()
         .await
         .unwrap()
         .unwrap();
-    let through = runtime.active_steering_watermark(&task, 1, 0).await.unwrap().unwrap();
+    let through = runtime
+        .active_steering_watermark(&task, 1, 0)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(matches!(
-        runtime.steer_running(&task, &owner, cancelled, 0, through).await.unwrap(),
+        runtime
+            .steer_running(&task, &owner, cancelled, 0, through)
+            .await
+            .unwrap(),
         TurnOutcome::SteeringUnconfirmed
     ));
 
-    assert_eq!(starts(&root), ["orchestrator", "orchestrator", "orchestrator"]);
+    assert_eq!(
+        starts(&root),
+        ["orchestrator", "orchestrator", "orchestrator"]
+    );
     let observations = std::fs::read_to_string(root.join("owner-language")).unwrap();
     let rows: Vec<Vec<_>> = observations
         .lines()
@@ -877,18 +1233,27 @@ async fn coordinator_owner_language_survives_answer_reconciliation_and_steering(
         .collect();
     assert_eq!(rows.len(), 4, "{observations}");
     for (row, (kind, language)) in rows.iter().zip([
-        ("initial", "ru"), ("answer", "en"), ("reconciliation", "en"), ("steering", "ru"),
+        ("initial", "ru"),
+        ("answer", "en"),
+        ("reconciliation", "en"),
+        ("steering", "ru"),
     ]) {
         let [observed_kind, _, observed_language, "yes"] = row.as_slice() else {
             panic!("missing language directive or reminder: {observations}");
         };
-        assert_eq!((*observed_kind, *observed_language), (kind, language), "{observations}");
+        assert_eq!(
+            (*observed_kind, *observed_language),
+            (kind, language),
+            "{observations}"
+        );
     }
     assert_eq!(
         rows[0][1], rows[1][1],
         "answer must reuse the healthy coordinator process"
     );
-    tokio::task::spawn_blocking(move || drop(runtime)).await.unwrap();
+    tokio::task::spawn_blocking(move || drop(runtime))
+        .await
+        .unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -927,17 +1292,33 @@ async fn guidance_reader_backpressure(question: bool) {
     let (_cancel, cancelled) = watch::channel(false);
     let mut job = {
         let (runtime, task, owner, assignment) = (
-            runtime.clone(), task.clone(), owner.clone(), assignment.clone(),
+            runtime.clone(),
+            task.clone(),
+            owner.clone(),
+            assignment.clone(),
         );
         let route = CapacityPeer.route(&root, "next").unwrap();
         tokio::spawn(async move {
-            runtime.turn_once(&task, &owner, SessionRole::Worker { assignment }, route,
-                "Hold target prompt", cancelled, None).await
+            runtime
+                .turn_once(
+                    &task,
+                    &owner,
+                    SessionRole::Worker { assignment },
+                    route,
+                    "Hold target prompt",
+                    cancelled,
+                    None,
+                )
+                .await
         })
     };
     entered(&root, "next").await;
-    tokio::time::timeout(Duration::from_secs(5), runtime.host.guidance_read_idle.notified())
-        .await.expect("target's live prompt did not park its guidance observer");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.host.guidance_read_idle.notified(),
+    )
+    .await
+    .expect("target's live prompt did not park its guidance observer");
     let target = executor.write(move |db| {
         let (channel, attempt): (String, String) = db.query_row(
             "SELECT channel_id,attempt_id FROM delegation_provisioning WHERE task_id='t' AND idempotency_key=?",
@@ -945,7 +1326,7 @@ async fn guidance_reader_backpressure(question: bool) {
         )?;
         let question_id = if question {
             let form = waits::QuestionForm {
-                question: "Which output?".into(), options: vec![json!("Short"), json!("Long")],
+                question: "Which output?".into(), description: None, options: vec![json!("Short"), json!("Long")],
             };
             waits::request_tx_bound(db, "t", &channel, "guidance-load-question", &[form])?
                 ["question_id"].as_str().map(str::to_owned)
@@ -957,10 +1338,18 @@ async fn guidance_reader_backpressure(question: bool) {
     if question {
         assert!(target.1.is_some());
         std::fs::write(root.join("release-next"), "").unwrap();
-        tokio::time::timeout(Duration::from_secs(5), runtime.host.guidance_question_wait.notified())
-            .await.expect("target did not reach its assignment-local question wait");
-        tokio::time::timeout(Duration::from_secs(5), runtime.host.guidance_read_idle.notified())
-            .await.expect("target's open question did not park its guidance observer");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime.host.guidance_question_wait.notified(),
+        )
+        .await
+        .expect("target did not reach its assignment-local question wait");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime.host.guidance_read_idle.notified(),
+        )
+        .await
+        .expect("target's open question did not park its guidance observer");
     }
 
     // Pin all four actual reader lanes, then fill each queue. Blocking
@@ -971,15 +1360,22 @@ async fn guidance_reader_backpressure(question: bool) {
     // single rotation of submissions need not occupy four different lanes.
     for _ in 0..8 {
         let (gate, entered) = (gate.clone(), entered.clone());
-        executor.read(move |_| {
-            let _ = entered.send(());
-            let (lock, wake) = &*gate;
-            let _guard = wake.wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(8), |open| !*open).unwrap();
-            Ok(())
-        }).unwrap();
+        executor
+            .read(move |_| {
+                let _ = entered.send(());
+                let (lock, wake) = &*gate;
+                let _guard = wake
+                    .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(8), |open| !*open)
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
     }
     for _ in 0..4 {
-        tokio::time::timeout(Duration::from_secs(5), observed.recv()).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), observed.recv())
+            .await
+            .unwrap()
+            .unwrap();
     }
     for _ in 0..528 {
         if let Err(error) = executor.read(|_| Ok(())) {
@@ -995,8 +1391,12 @@ async fn guidance_reader_backpressure(question: bool) {
             json!({"attempt":attempt,"text":"Use the short output","source_request":"steer-load"}))
     }).unwrap().await.unwrap().unwrap();
     runtime.host.guidance_changed.notify_waiters();
-    tokio::time::timeout(Duration::from_secs(5), runtime.host.guidance_read_busy.notified())
-        .await.expect("guidance observer did not hit the saturated reader queue");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.host.guidance_read_busy.notified(),
+    )
+    .await
+    .expect("guidance observer did not hit the saturated reader queue");
     assert!(!job.is_finished());
     assert!(!sibling_job.is_finished());
     assert!(!root.join("guided-next").exists());
@@ -1016,21 +1416,34 @@ async fn guidance_reader_backpressure(question: bool) {
         },
     }
     if let Some(id) = question_id {
-        executor.write(move |db| {
-            let status: String = db.query_row(
-                "SELECT status FROM pending_questions WHERE id=?", [&id], |row| row.get(0),
-            )?;
-            assert_eq!(status, "open");
-            waits::answer_tx(db, "t", &id, "Short", "text", None)?;
-            Ok(())
-        }).unwrap().await.unwrap().unwrap();
+        executor
+            .write(move |db| {
+                let status: String = db.query_row(
+                    "SELECT status FROM pending_questions WHERE id=?",
+                    [&id],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(status, "open");
+                waits::answer_tx(db, "t", &id, "Short", "text", None)?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
         runtime.wake.notify_waiters();
     }
     end_provider_turn(job).await.unwrap();
     assert_eq!(root.join("answered-next").exists(), question);
     assert!(!sibling_job.is_finished());
     std::fs::write(root.join("release-other"), "").unwrap();
-    assert_eq!(tokio::time::timeout(Duration::from_secs(5), sibling_job).await.unwrap().unwrap(), "end_turn");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), sibling_job)
+            .await
+            .unwrap()
+            .unwrap(),
+        "end_turn"
+    );
     assert_eq!(starts(&root), ["other", "next"]);
     executor.read(move |db| {
         let counts: (i64, i64, i64) = db.query_row(
@@ -1048,7 +1461,9 @@ async fn guidance_reader_backpressure(question: bool) {
         assert_eq!(resumed, i64::from(question));
         Ok(())
     }).unwrap().await.unwrap().unwrap();
-    tokio::task::spawn_blocking(move || drop(runtime)).await.unwrap();
+    tokio::task::spawn_blocking(move || drop(runtime))
+        .await
+        .unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1060,16 +1475,29 @@ async fn a_native_auth_refusal_excludes_only_the_failed_connection_before_redisp
             CapacityPeer.route(root, label)
         }
 
-        fn worker_route(&self, root: &Path, _: &str, _: &Value, evidence: &cortex_core::routing::Evidence,
-            _: bool, _: Option<&str>) -> CoreResult<SessionRoute> {
-            if evidence.unavailable.iter().any(|r| r["connection_id"] == "claude-account"
-                && r["reason"] == "engine_authentication_required" && r["model"].is_null()) {
+        fn worker_route(
+            &self,
+            root: &Path,
+            _: &str,
+            _: &Value,
+            evidence: &cortex_core::routing::Evidence,
+            _: bool,
+            _: Option<&str>,
+        ) -> CoreResult<SessionRoute> {
+            if evidence.unavailable.iter().any(|r| {
+                r["connection_id"] == "claude-account"
+                    && r["reason"] == "engine_authentication_required"
+                    && r["model"].is_null()
+            }) {
                 return CapacityPeer.route(root, "other");
             }
             let mut route = CapacityPeer.route(root, "next")?;
             route.connection = "claude-account".into();
             route.launch.engine = cortex_engine::environment::EngineKind::Claude;
-            route.launch.args.extend([route.model.clone(), "default".into()]);
+            route
+                .launch
+                .args
+                .extend([route.model.clone(), "default".into()]);
             Ok(route)
         }
     }
@@ -1079,13 +1507,22 @@ async fn a_native_auth_refusal_excludes_only_the_failed_connection_before_redisp
         std::fs::write(root.join("release-other"), "").unwrap();
         let batch = CapacityBatch::new();
         for label in ["next", "other"] {
-            let step = runtime.host.advance(task.clone(), owner.clone()).await.unwrap();
+            let step = runtime
+                .host
+                .advance(task.clone(), owner.clone())
+                .await
+                .unwrap();
             let result = step["assignments"].as_array().unwrap();
             assert_eq!(result.len(), 1, "{label}: {step}");
             let claim = &result[0];
-            let ticket = batch.order.push(claim["assignment_ref"].as_str().unwrap().into(),
-                runtime.host.capacity_changed.clone());
-            runtime.run_assignment(&task, &owner, claim, batch.batch.subscribe(), ticket).await.unwrap();
+            let ticket = batch.order.push(
+                claim["assignment_ref"].as_str().unwrap().into(),
+                runtime.host.capacity_changed.clone(),
+            );
+            runtime
+                .run_assignment(&task, &owner, claim, batch.batch.subscribe(), ticket)
+                .await
+                .unwrap();
         }
         assert_eq!(starts(&root), ["next", "other"]);
         runtime.shutdown().await;
@@ -1099,7 +1536,9 @@ const QUOTA_WAIT: &str = "Waiting for the provider's usage quota to reset";
 
 fn expire_provider_route(runtime: &Runtime) {
     runtime.host.route_holds.expire_for_test(&RouteKey(
-        "codex-acp", "limited".into(), "fixture-model".into(),
+        "codex-acp",
+        "limited".into(),
+        "fixture-model".into(),
     ));
 }
 
@@ -1108,8 +1547,12 @@ async fn provider_hold_retries_handshake_and_first_prompt_on_same_route_without_
     let (runtime, owner, task, root) = fixture().await;
     let claims = capacity_claims(&runtime, &owner, &task).await;
     let batch = CapacityBatch::new();
-    provider_error(&root, "handshake-next", -32603,
-        json!({"codexErrorInfo":"rateLimitExceeded","retryAfterSeconds":1800}));
+    provider_error(
+        &root,
+        "handshake-next",
+        -32603,
+        json!({"codexErrorInfo":"rateLimitExceeded","retryAfterSeconds":1800}),
+    );
     let next = provider_turn(&runtime, &owner, &claims[0], &batch, false);
     observe_provider_wait(&runtime, 1, RATE_WAIT).await;
     assert_eq!(starts(&root), ["next"]);
@@ -1122,9 +1565,13 @@ async fn provider_hold_retries_handshake_and_first_prompt_on_same_route_without_
 
     // The first probe reaches prompt and is temporarily refused again.
     std::fs::remove_file(root.join("handshake-next")).unwrap();
-    provider_error(&root, "refuse-next", -32603,
+    provider_error(
+        &root,
+        "refuse-next",
+        -32603,
         json!({"codexErrorInfo":"usageLimitExceeded","retryAfterSeconds":1800,
-            "message":"untrusted provider prose"}));
+            "message":"untrusted provider prose"}),
+    );
     std::fs::write(root.join("notice-next"), "").unwrap();
     expire_provider_route(&runtime);
     observe_provider_wait(&runtime, 2, QUOTA_WAIT).await;
@@ -1148,7 +1595,9 @@ async fn provider_hold_retries_handshake_and_first_prompt_on_same_route_without_
         [], |row| row.get::<_, i64>(0),
     )?)).unwrap().await.unwrap().unwrap();
     assert_eq!(retries, 2);
-    tokio::task::spawn_blocking(move || drop(runtime)).await.unwrap();
+    tokio::task::spawn_blocking(move || drop(runtime))
+        .await
+        .unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1158,20 +1607,29 @@ async fn provider_hold_extension_blocks_probe_waiting_for_local_slot() {
     let claims = capacity_claims(&runtime, &owner, &task).await;
     let batch = CapacityBatch::new();
     std::fs::write(root.join("defer-refusal-next"), "").unwrap();
-    provider_error(&root, "refuse-next", -32603,
-        json!({"codexErrorInfo":"usageLimitExceeded","retryAfterSeconds":1800}));
+    provider_error(
+        &root,
+        "refuse-next",
+        -32603,
+        json!({"codexErrorInfo":"usageLimitExceeded","retryAfterSeconds":1800}),
+    );
     let running = provider_turn(&runtime, &owner, &claims[0], &batch, false);
     entered(&root, "next").await;
 
     // Seed an earlier refusal, then expire it without sleeping. The probe
     // takes ownership but cannot reserve the only slot on this connection.
-    let mut earlier = RouteAttempt::new(runtime.host.route_holds.clone(),
-        RouteKey("codex-acp", "limited".into(), "fixture-model".into()));
-    earlier.limited(cortex_engine::ProviderLimit {
-        kind: cortex_engine::LimitKind::Rate,
-        retry_after_seconds: Some(1800),
-        resets_at_unix_seconds: None,
-    }, "earlier-refusal".into());
+    let mut earlier = RouteAttempt::new(
+        runtime.host.route_holds.clone(),
+        RouteKey("codex-acp", "limited".into(), "fixture-model".into()),
+    );
+    earlier.limited(
+        cortex_engine::ProviderLimit {
+            kind: cortex_engine::LimitKind::Rate,
+            retry_after_seconds: Some(1800),
+            resets_at_unix_seconds: None,
+        },
+        "earlier-refusal".into(),
+    );
     expire_provider_route(&runtime);
     let probe = provider_turn(&runtime, &owner, &claims[1], &batch, false);
     observe_waits(&runtime, 1).await;
@@ -1196,18 +1654,28 @@ async fn provider_hold_extension_blocks_probe_waiting_for_local_slot() {
     assert_eq!(starts(&root), ["next", "other", "second", "next"]);
     assert_eq!(provider_wait_facts(&runtime).await, (2, None));
     let assignment = claims[1]["assignment_ref"].as_str().unwrap().to_owned();
-    let admitted = runtime.host.executor.read(move |db| {
-        Ok(db.query_row(
-            "SELECT count(*) FROM runtime_events WHERE task_id='t'
+    let admitted = runtime
+        .host
+        .executor
+        .read(move |db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id='t'
              AND type='NATIVE_WORKER_CAPACITY_WAIT_ENDED'
              AND json_extract(payload_json,'$.assignment_ref')=?
              AND json_extract(payload_json,'$.outcome')='admitted'",
-            [assignment], |row| row.get::<_, i64>(0),
-        )?)
-    }).unwrap().await.unwrap().unwrap();
+                [assignment],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(admitted, 1);
     assert!(!capacity_wait_count(&runtime).await.1);
-    tokio::task::spawn_blocking(move || drop(runtime)).await.unwrap();
+    tokio::task::spawn_blocking(move || drop(runtime))
+        .await
+        .unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1217,15 +1685,29 @@ async fn provider_hold_cancellation_and_durable_pause_prevent_retry_after_expiry
         let (runtime, owner, task, root) = fixture().await;
         let claims = capacity_claims(&runtime, &owner, &task).await;
         let batch = CapacityBatch::new();
-        provider_error(&root, "refuse-next", -32603,
-            json!({"codexErrorInfo":"rateLimitExceeded","retryAfterSeconds":1800}));
+        provider_error(
+            &root,
+            "refuse-next",
+            -32603,
+            json!({"codexErrorInfo":"rateLimitExceeded","retryAfterSeconds":1800}),
+        );
         let next = provider_turn(&runtime, &owner, &claims[0], &batch, false);
         observe_provider_wait(&runtime, 1, RATE_WAIT).await;
         if pause {
-            runtime.host.executor.write(|db| {
-                db.execute("UPDATE runtime_tasks SET state='PAUSED' WHERE task_id='t'", [])?;
-                Ok(())
-            }).unwrap().await.unwrap().unwrap();
+            runtime
+                .host
+                .executor
+                .write(|db| {
+                    db.execute(
+                        "UPDATE runtime_tasks SET state='PAUSED' WHERE task_id='t'",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
         } else {
             batch.batch.send_replace(true);
         }
@@ -1233,7 +1715,9 @@ async fn provider_hold_cancellation_and_durable_pause_prevent_retry_after_expiry
         end_provider_turn(next).await.unwrap();
         assert_eq!(provider_wait_facts(&runtime).await, (1, None));
         assert_eq!(starts(&root), ["next"]);
-        tokio::task::spawn_blocking(move || drop(runtime)).await.unwrap();
+        tokio::task::spawn_blocking(move || drop(runtime))
+            .await
+            .unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -1253,25 +1737,53 @@ async fn coordinator_auth_refusal_dispatches_one_healthy_account_before_work() {
             route.launch.args.extend([route.model.clone(), mode.into()]);
             Ok(route)
         }
-        fn alternate_coordinator_pin(&self, _: &Path, _: &SessionRoute) -> CoreResult<Option<Value>> {
+        fn alternate_coordinator_pin(
+            &self,
+            _: &Path,
+            _: &SessionRoute,
+        ) -> CoreResult<Option<Value>> {
             Ok(Some(json!({"route_id":"other"})))
         }
-        fn pinned_route(&self, root: &Path, pin: &Value, _: Option<&str>) -> CoreResult<SessionRoute> {
+        fn pinned_route(
+            &self,
+            root: &Path,
+            pin: &Value,
+            _: Option<&str>,
+        ) -> CoreResult<SessionRoute> {
             self.route(root, pin["route_id"].as_str().unwrap())
         }
     }
     for phase in ["handshake-coordinator", "refuse-coordinator"] {
         let (runtime, owner, task, root) = fixture_with_routes(Arc::new(CoordinatorAccounts)).await;
-        runtime.host.executor.write(|db| {
-            db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
-            Ok(())
-        }).unwrap().await.unwrap().unwrap();
+        runtime
+            .host
+            .executor
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
         provider_error(&root, phase, -32000, Value::Null);
         std::fs::write(root.join("release-other"), "").unwrap();
         let (_cancel, cancelled) = watch::channel(false);
         let route = CoordinatorAccounts.route(&root, "coordinator").unwrap();
-        let result = runtime.turn_once(&task, &owner, SessionRole::Coordinator, route,
-            "Plan the work", cancelled, None).await;
+        let result = runtime
+            .turn_once(
+                &task,
+                &owner,
+                SessionRole::Coordinator,
+                route,
+                "Plan the work",
+                cancelled,
+                None,
+            )
+            .await;
         assert!(result.is_ok(), "{phase}: {result:?}");
         assert_eq!(starts(&root), ["coordinator", "other"], "{phase}");
         assert!(root.join("entered-other").exists(), "{phase}");
@@ -1290,19 +1802,45 @@ async fn coordinator_auth_refusal_dispatches_one_healthy_account_before_work() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_hold_resumes_a_coordinator_on_its_original_route() {
     let (runtime, owner, task, root) = fixture().await;
-    runtime.host.executor.write(|db| {
-        db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     let mut route = CapacityPeer.route(&root, "coordinator").unwrap();
-    route.launch.args.extend(["fixture-model".into(), "read-only".into()]);
-    provider_error(&root, "refuse-coordinator", -32603,
-        json!({"codexErrorInfo":"usageLimitExceeded","retryAfterSeconds":1800}));
+    route
+        .launch
+        .args
+        .extend(["fixture-model".into(), "read-only".into()]);
+    provider_error(
+        &root,
+        "refuse-coordinator",
+        -32603,
+        json!({"codexErrorInfo":"usageLimitExceeded","retryAfterSeconds":1800}),
+    );
     let (_cancel, cancelled) = watch::channel(false);
     let worker = runtime.clone();
     let job = tokio::spawn(async move {
-        worker.turn_once(&task, &owner, SessionRole::Coordinator, route,
-            "plan the work", cancelled, None).await
+        worker
+            .turn_once(
+                &task,
+                &owner,
+                SessionRole::Coordinator,
+                route,
+                "plan the work",
+                cancelled,
+                None,
+            )
+            .await
     });
     observe_provider_wait(&runtime, 1, QUOTA_WAIT).await;
     assert_eq!(starts(&root), ["coordinator"]);
@@ -1312,7 +1850,9 @@ async fn provider_hold_resumes_a_coordinator_on_its_original_route() {
     end_provider_turn(job).await.unwrap();
     assert_eq!(provider_wait_facts(&runtime).await, (1, None));
     assert_eq!(starts(&root), ["coordinator", "coordinator"]);
-    tokio::task::spawn_blocking(move || drop(runtime)).await.unwrap();
+    tokio::task::spawn_blocking(move || drop(runtime))
+        .await
+        .unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1427,7 +1967,12 @@ async fn coordinator_transport_loss_stops_only_when_the_turn_did_not_commit_a_ch
             .unwrap();
         assert_eq!(
             (state.as_str(), revision, stops, syntheses),
-            (expected, expected_revision, expected_stop, expected_synthesis),
+            (
+                expected,
+                expected_revision,
+                expected_stop,
+                expected_synthesis
+            ),
             "initial state: {initial}"
         );
         assert_eq!(starts(&root), ["coordinator"]);
@@ -1441,11 +1986,36 @@ async fn coordinator_transport_loss_stops_only_when_the_turn_did_not_commit_a_ch
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_hold_does_not_replay_partial_or_hard_and_untyped_refusals() {
     for (file, code, data, partial) in [
-        ("handshake-next", -32000, json!({"codexErrorInfo":"rateLimitExceeded"}), false),
-        ("refuse-next", -32603, json!({"codexErrorInfo":"modelNotFound"}), false),
-        ("refuse-next", -32603, json!({"errorKind":"billing_error"}), false),
-        ("refuse-next", -32603, json!({"status":429,"retryAfterSeconds":1800}), false),
-        ("refuse-next", -32603, json!({"codexErrorInfo":"rateLimitExceeded"}), true),
+        (
+            "handshake-next",
+            -32000,
+            json!({"codexErrorInfo":"rateLimitExceeded"}),
+            false,
+        ),
+        (
+            "refuse-next",
+            -32603,
+            json!({"codexErrorInfo":"modelNotFound"}),
+            false,
+        ),
+        (
+            "refuse-next",
+            -32603,
+            json!({"errorKind":"billing_error"}),
+            false,
+        ),
+        (
+            "refuse-next",
+            -32603,
+            json!({"status":429,"retryAfterSeconds":1800}),
+            false,
+        ),
+        (
+            "refuse-next",
+            -32603,
+            json!({"codexErrorInfo":"rateLimitExceeded"}),
+            true,
+        ),
     ] {
         let (runtime, owner, task, root) = fixture().await;
         let claims = capacity_claims(&runtime, &owner, &task).await;
@@ -1463,9 +2033,14 @@ async fn provider_hold_does_not_replay_partial_or_hard_and_untyped_refusals() {
         if handshake {
             assert!(!root.join("entered-next").exists());
         } else {
-            assert_eq!(std::fs::read_to_string(root.join("refused-prompts-next")).unwrap(), "received\n");
+            assert_eq!(
+                std::fs::read_to_string(root.join("refused-prompts-next")).unwrap(),
+                "received\n"
+            );
         }
-        tokio::task::spawn_blocking(move || drop(runtime)).await.unwrap();
+        tokio::task::spawn_blocking(move || drop(runtime))
+            .await
+            .unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -1479,7 +2054,16 @@ async fn local_capacity_queue_starts_once_in_claim_order_and_leaves_other_connec
     let first = launched(batch.launch(&runtime, &owner, &claims[0])).await;
     let assignment = claims[0]["assignment_ref"].as_str().unwrap().to_owned();
     let route = CapacityPeer.route(&root, "next").unwrap();
-    match runtime.host.dispatch(task.clone(), owner.clone(), SessionRole::Worker { assignment }, route).await {
+    match runtime
+        .host
+        .dispatch(
+            task.clone(),
+            owner.clone(),
+            SessionRole::Worker { assignment },
+            route,
+        )
+        .await
+    {
         Err(error) => assert_eq!(error.code(), "session_already_provisioned"),
         Ok(duplicate) => {
             duplicate.shutdown().await.unwrap();
@@ -1488,13 +2072,26 @@ async fn local_capacity_queue_starts_once_in_claim_order_and_leaves_other_connec
     }
     // Establish an inconclusive observation before any contender is polled.
     // Both wait notices must therefore be produced while it owns the slot.
-    runtime.host.executor.write(|db| {
-        let id: String = db.query_row(
-            "SELECT reservation_id FROM capacity_reservations WHERE connection_id='limited'", [], |row| row.get(0)
-        )?;
-        assert!(cortex_core::scheduler::settle_tx(db, &id, cortex_core::ports::ProcessObservation::Unknown)?);
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            let id: String = db.query_row(
+                "SELECT reservation_id FROM capacity_reservations WHERE connection_id='limited'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(cortex_core::scheduler::settle_tx(
+                db,
+                &id,
+                cortex_core::ports::ProcessObservation::Unknown
+            )?);
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     let second = batch.launch(&runtime, &owner, &claims[1]);
     let third = batch.launch(&runtime, &owner, &claims[2]);
     let other = launched(batch.launch(&runtime, &owner, &claims[3])).await;
@@ -1535,9 +2132,19 @@ async fn native_launch_admission_keeps_core_chain_order_without_history() {
         db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'C','worker-devops-engineer','C','[\"B\"]','[\"C\"]','execution','pending',NULL,NULL)", [])?;
         Ok(())
     }).unwrap().await.unwrap().unwrap();
-    let step = runtime.host.advance_step(task.clone(), owner.clone(), false).await.unwrap();
+    let step = runtime
+        .host
+        .advance_step(task.clone(), owner.clone(), false)
+        .await
+        .unwrap();
     let claims = step["assignments"].as_array().unwrap().clone();
-    assert_eq!(claims.iter().map(|claim| claim["node"].as_str().unwrap()).collect::<Vec<_>>(), ["B", "A"]);
+    assert_eq!(
+        claims
+            .iter()
+            .map(|claim| claim["node"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["B", "A"]
+    );
 
     let batch = CapacityBatch::new();
     let b_job = batch.launch(&runtime, &owner, &claims[0]);
@@ -1548,20 +2155,49 @@ async fn native_launch_admission_keeps_core_chain_order_without_history() {
     b.shutdown().await.unwrap();
     let a = launched(a_job).await;
     assert_eq!(starts(&root), ["B", "A"]);
-    runtime.host.executor.write(|db| {
-        db.execute("UPDATE runtime_nodes SET status='completed' WHERE node_id='B'", [])?;
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_nodes SET status='completed' WHERE node_id='B'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
 
     a.shutdown().await.unwrap();
-    runtime.host.executor.write(|db| {
-        db.execute("UPDATE runtime_nodes SET status='completed' WHERE node_id='A'", [])?;
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_nodes SET status='completed' WHERE node_id='A'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
 
-    let step = runtime.host.advance_step(task.clone(), owner.clone(), false).await.unwrap();
+    let step = runtime
+        .host
+        .advance_step(task.clone(), owner.clone(), false)
+        .await
+        .unwrap();
     let next = step["assignments"].as_array().unwrap().clone();
-    assert_eq!(next.iter().map(|claim| claim["node"].as_str().unwrap()).collect::<Vec<_>>(), ["C"]);
+    assert_eq!(
+        next.iter()
+            .map(|claim| claim["node"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["C"]
+    );
     let c = launched(batch.launch(&runtime, &owner, &next[0])).await;
     c.shutdown().await.unwrap();
     assert_eq!(starts(&root), ["B", "A", "C"]);
@@ -1667,34 +2303,55 @@ async fn local_capacity_queue_keeps_the_live_scheduler_batch_running() {
             // peer has finished them. Keep that phase outside the prompt check.
             tokio::time::timeout(CAPACITY_PEER_DEADLINE * 4, async {
                 loop {
-                    assert!(!run.is_finished(), "the scheduler stopped during peer startup");
-                    let count: i64 = runtime.host.executor.read(|db| {
-                        Ok(db.query_row(
-                            "SELECT count(*) FROM runtime_events
+                    assert!(
+                        !run.is_finished(),
+                        "the scheduler stopped during peer startup"
+                    );
+                    let count: i64 = runtime
+                        .host
+                        .executor
+                        .read(|db| {
+                            Ok(db.query_row(
+                                "SELECT count(*) FROM runtime_events
                              WHERE task_id='t' AND type='NATIVE_SESSION_CONFIGURED'",
-                            [], |row| row.get(0),
-                        )?)
-                    }).unwrap().await.unwrap().unwrap();
+                                [],
+                                |row| row.get(0),
+                            )?)
+                        })
+                        .unwrap()
+                        .await
+                        .unwrap()
+                        .unwrap();
                     assert!(count <= expected, "a queued peer started early");
                     if count == expected {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-            }).await.unwrap_or_else(|_| panic!("did not configure {expected} peers"));
+            })
+            .await
+            .unwrap_or_else(|_| panic!("did not configure {expected} peers"));
         }
     };
     configured(2).await;
     let prompt_entered = |node: &str| root.join(format!("entered-{node}")).is_file();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while !(prompt_entered("next") && prompt_entered("other")) {
-            assert!(!run.is_finished(), "the scheduler stopped before both initial prompts");
+            assert!(
+                !run.is_finished(),
+                "the scheduler stopped before both initial prompts"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("initial prompts received: next={}, other={}",
-        prompt_entered("next"), prompt_entered("other")));
+    .unwrap_or_else(|_| {
+        panic!(
+            "initial prompts received: next={}, other={}",
+            prompt_entered("next"),
+            prompt_entered("other")
+        )
+    });
 
     // Finish the first fake prompt without releasing the unrelated sibling.
     std::fs::write(root.join("release-next"), "").unwrap();
@@ -1763,7 +2420,10 @@ async fn local_capacity_queue_keeps_the_live_scheduler_batch_running() {
     const WAIT: &str = "NATIVE_WORKER_CAPACITY_WAITING";
     const END: &str = "NATIVE_WORKER_CAPACITY_WAIT_ENDED";
     assert_eq!(
-        waits.iter().map(|(node, event, outcome)| (node.as_str(), event.as_str(), outcome.as_str())).collect::<Vec<_>>(),
+        waits
+            .iter()
+            .map(|(node, event, outcome)| (node.as_str(), event.as_str(), outcome.as_str()))
+            .collect::<Vec<_>>(),
         [
             ("next", WAIT, ""),
             ("next", END, "native_task_interrupted"),
@@ -1801,10 +2461,17 @@ async fn refill_busy_keeps_live_workers_and_claims_one_replacement() {
         }).unwrap().await.unwrap().unwrap();
         runtime.wake.notify_waiters();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while runtime.host.refill_busy_faults.load(std::sync::atomic::Ordering::SeqCst) == usize::MAX {
+            while runtime
+                .host
+                .refill_busy_faults
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == usize::MAX
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-        }).await.expect("the live scheduler did not attempt a refill");
+        })
+        .await
+        .expect("the live scheduler did not attempt a refill");
         let live: i64 = runtime.host.executor.read(|db| Ok(db.query_row(
             "SELECT count(*) FROM capacity_reservations WHERE state='reserved' AND connection_id IN ('limited','other')",
             [], |r| r.get(0),
@@ -1817,11 +2484,21 @@ async fn refill_busy_keeps_live_workers_and_claims_one_replacement() {
         }
         stop.send_replace(true);
         let end = tokio::time::timeout(std::time::Duration::from_secs(8), run)
-            .await.unwrap().unwrap().unwrap_err();
-        assert!(matches!(end.code(), "native_task_interrupted" | "native_service_stopped"));
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            end.code(),
+            "native_task_interrupted" | "native_service_stopped"
+        ));
         let mut observed = starts(&root);
         observed.sort();
-        let expected = if cancel_during_retry { vec!["next", "other"] } else { vec!["after-busy", "next", "other"] };
+        let expected = if cancel_during_retry {
+            vec!["next", "other"]
+        } else {
+            vec!["after-busy", "next", "other"]
+        };
         assert_eq!(observed, expected);
         runtime.shutdown().await;
         drop(runtime);
@@ -1830,9 +2507,193 @@ async fn refill_busy_keeps_live_workers_and_claims_one_replacement() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refill_integrates_isolated_predecessor_while_sibling_runs() {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let temp = Scratch(
+        std::env::temp_dir().join(format!("isolated-refill-{}", crate::identity().unwrap())),
+    );
+    crate::local::private_tree(&temp.0).unwrap();
+    let root = temp.0.join("project");
+    let state = temp.0.join("state");
+    let trees = temp.0.join("trees");
+    std::fs::create_dir(&root).unwrap();
+    crate::local::private_tree(&state).unwrap();
+    crate::local::private_tree(&trees).unwrap();
+    crate::machine::settings::write_json(
+        &state.join("machine.json"),
+        &json!({"worktreeRoot": trees}),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("/usr/bin/git")
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    std::fs::write(
+        root.join(".gitignore"),
+        "/starts\n/entered-*\n/release-*\n/isolated-refill\n/seen-by-C\n/.cortex/\n/.cortex-dev/\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("source.txt"), "base\n").unwrap();
+    git(&["add", ".gitignore", "source.txt"]);
+    git(&["commit", "-qm", "Fixture base"]);
+    std::fs::write(root.join("isolated-refill"), "").unwrap();
+    let runtime = {
+        let root = root.clone();
+        Arc::new(
+            tokio::task::spawn_blocking(move || {
+                Runtime::open_with(
+                    &root,
+                    key(&root).unwrap(),
+                    "project",
+                    Arc::new(CapacityPeer),
+                    false,
+                    Some(state),
+                )
+                .unwrap()
+                .0
+            })
+            .await
+            .unwrap(),
+        )
+    };
+    let owner = runtime.host.executor.publication(|store| {
+        let owner = cortex_core::lifecycle::TaskMachine::new(store).create("t", "Integrate A", "owner")?;
+        store.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'next','worker-devops-engineer','A','[]','[\"source.txt\"]','execution','running','a',NULL)", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'other','worker-architect','B','[]','[]','execution','pending',NULL,NULL)", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'second','worker-devops-engineer','C','[\"next\"]','[\"source.txt\"]','execution','pending',NULL,NULL)", [])?;
+            // Seed A's existing runtime claim and selection. The progress loop
+            // provisions its checkout and supervises all three actual processes.
+            cortex_core::lifecycle::event_tx(db, "t", "ASSIGNMENT_WORKTREE_SELECTED",
+                json!({"revision":1,"node":"next","assignment_ref":"a"}))?;
+            Ok(())
+        })?;
+        Ok(owner)
+    }).unwrap().await.unwrap().unwrap();
+    let (stop, cancelled) = watch::channel(false);
+    let run = {
+        let runtime = runtime.clone();
+        tokio::spawn(async move { runtime.progress("t", &owner, cancelled).await })
+    };
+    entered(&root, "next").await;
+    entered(&root, "other").await;
+    assert_eq!(
+        std::fs::read_to_string(root.join("source.txt")).unwrap(),
+        "base\n"
+    );
+    assert!(!root.join("entered-second").exists());
+    // The fixture supplies the accepted worker result. Process exit and capacity
+    // release must still be observed by production code before A can integrate.
+    runtime.host.executor.write(|db| {
+        db.execute("UPDATE runtime_nodes SET status='completed',result_json='{}' WHERE assignment_ref='a'", [])?;
+        cortex_core::lifecycle::event_tx(db, "t", "FIXTURE_PREDECESSOR_RESULT_READY",
+            json!({"revision":1,"node":"next","assignment_ref":"a"}))?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    std::fs::write(root.join("release-next"), "").unwrap();
+    // B stays held until the ordering assertions finish. Allow checkout
+    // integration and real process startup to run under a loaded test host.
+    let c_received = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !root.join("entered-second").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let c_observed_a = c_received
+        && std::fs::read_to_string(root.join("seen-by-C")).is_ok_and(|value| value == "from A\n");
+    let observation = runtime.host.executor.read(move |db| {
+        let mut query = db.prepare(
+            "SELECT id,type,created_at,json_extract(payload_json,'$.assignment_ref')
+             FROM runtime_events WHERE task_id='t' AND (
+               type='FIXTURE_PREDECESSOR_RESULT_READY' OR
+               (type='ASSIGNMENT_WORKTREE_INTEGRATED' AND json_extract(payload_json,'$.assignment_ref')='a') OR
+               (type='ASSIGNMENT_CREATED' AND json_extract(payload_json,'$.node')='second'))
+             ORDER BY id",
+        )?;
+        let evidence = query.query_map([], |r| Ok(json!({
+            "id":r.get::<_, i64>(0)?,
+            "type":r.get::<_, String>(1)?,
+            "at":r.get::<_, String>(2)?,
+            "assignment":r.get::<_, String>(3)?,
+        })))?.collect::<Result<Vec<_>, _>>()?;
+        let b: String = db.query_row("SELECT state FROM capacity_reservations
+           WHERE task_id='t' AND connection_id='other'", [], |r| r.get(0))?;
+        Ok(json!({"event_boundaries":evidence,"b_capacity":b,
+            "c_received":c_received,"c_observed_integrated_a":c_observed_a}))
+    }).unwrap().await.unwrap().unwrap();
+    println!(
+        "orchestration_slice {}",
+        json!({
+            "scenario":"F2-isolated-checkout",
+            "run_id":temp.0.file_name().unwrap().to_string_lossy(),
+            "runtime_task":"t",
+            "input":"seeded predecessor result with real isolated checkout",
+            "evidence":observation
+        })
+    );
+    if !c_received {
+        stop.send_replace(true);
+        let _ = end_provider_turn(run).await;
+        runtime.shutdown().await;
+        panic!("C did not receive A's integrated bytes while B ran");
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("seen-by-C")).unwrap(),
+        "from A\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("source.txt")).unwrap(),
+        "from A\n"
+    );
+    runtime.host.executor.read(|db| {
+        let state: String = db.query_row("SELECT state FROM assignment_worktrees WHERE task_id='t' AND assignment_ref='a'", [], |r| r.get(0))?;
+        let b: String = db.query_row("SELECT state FROM capacity_reservations WHERE task_id='t' AND connection_id='other'", [], |r| r.get(0))?;
+        assert_eq!(state, "integrated");
+        assert_eq!(b, "reserved");
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    stop.send_replace(true);
+    let error = end_provider_turn(run).await.unwrap_err();
+    assert!(matches!(
+        error.code(),
+        "native_task_interrupted" | "native_service_stopped"
+    ));
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_capacity_queue_does_not_queue_the_top_level_start_cap() {
-    let root =
-        std::env::temp_dir().join(format!("capacity-cap-{}", crate::identity().unwrap()));
+    let root = std::env::temp_dir().join(format!("capacity-cap-{}", crate::identity().unwrap()));
     std::fs::create_dir(&root).unwrap();
     let path = root.clone();
     let runtime = Arc::new(
@@ -1921,41 +2782,48 @@ async fn strict_kind_route_refusal_is_audited_and_waits_without_launching() {
         automatic::NO_MODEL_LISTED_FOR_WORK_KIND
     );
 
-    runtime.host.executor.write(move |db| {
-        assert_eq!(
-            domain::stop_tx(db, &task, automatic::NO_MODEL_LISTED_FOR_WORK_KIND)?,
-            cortex_core::TaskState::Recovering
-        );
-        let owed = automatic::owed(db, &task)?.expect("durable route wait");
-        assert!(owed.external);
-        assert_eq!(owed.evidence["strategy"], "retry_unblocked");
-        let probe = &owed.evidence["worker_route"];
-        // The owner sees the recorded code (a review block reads as its own code).
-        assert_eq!(
-            automatic::projection(db, &task)?.unwrap()["pause"]["reason"],
-            automatic::NO_MODEL_LISTED_FOR_WORK_KIND
-        );
-        assert_eq!(probe["escalated"], false);
-        assert_eq!(probe["work_kind_block"]["work_kind"], "operations");
-        assert_eq!(probe["work_kind_block"]["target_tier"], "standard");
-        assert_eq!(
-            crate::notifier::progress::reasons(
-                &[crate::notifier::progress::Event {
-                    kind: "NATIVE_WORKER_ROUTE_BLOCKED".into(),
-                    payload: probe.clone(),
-                    at: 0,
-                }],
-                None,
-            ),
-            ["no usable model listed for operations work (target tier: standard)"]
-        );
-        let selections: i64 = db.query_row(
+    runtime
+        .host
+        .executor
+        .write(move |db| {
+            assert_eq!(
+                domain::stop_tx(db, &task, automatic::NO_MODEL_LISTED_FOR_WORK_KIND)?,
+                cortex_core::TaskState::Recovering
+            );
+            let owed = automatic::owed(db, &task)?.expect("durable route wait");
+            assert!(owed.external);
+            assert_eq!(owed.evidence["strategy"], "retry_unblocked");
+            let probe = &owed.evidence["worker_route"];
+            // The owner sees the recorded code (a review block reads as its own code).
+            assert_eq!(
+                automatic::projection(db, &task)?.unwrap()["pause"]["reason"],
+                automatic::NO_MODEL_LISTED_FOR_WORK_KIND
+            );
+            assert_eq!(probe["escalated"], false);
+            assert_eq!(probe["work_kind_block"]["work_kind"], "operations");
+            assert_eq!(probe["work_kind_block"]["target_tier"], "standard");
+            assert_eq!(
+                crate::notifier::progress::reasons(
+                    &[crate::notifier::progress::Event {
+                        kind: "NATIVE_WORKER_ROUTE_BLOCKED".into(),
+                        payload: probe.clone(),
+                        at: 0,
+                    }],
+                    None,
+                ),
+                ["no usable model listed for operations work (target tier: standard)"]
+            );
+            let selections: i64 = db.query_row(
             "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='NATIVE_ROUTE_SELECTED'",
             [&task], |row| row.get(0),
         )?;
-        assert_eq!(selections, 0);
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+            assert_eq!(selections, 0);
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
 
     runtime.shutdown().await;
     drop(runtime);

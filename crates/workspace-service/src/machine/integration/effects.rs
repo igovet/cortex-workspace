@@ -169,7 +169,9 @@ pub(super) async fn apply(plan: &Plan<'_>, product: &mut Value, git: &mut Git) -
     let path = plan.path;
     if let Some(expected) = plan.external_commit {
         let record = &product["tasks"][plan.task];
-        if !git.prove_external_accepted_commit(path, record, plan.target).await
+        if !git
+            .prove_external_accepted_commit(path, record, plan.target)
+            .await
             .is_some_and(|actual| actual.head == expected.head && actual.digest == expected.digest)
         {
             return Err(refuse(
@@ -199,8 +201,15 @@ pub(super) async fn apply(plan: &Plan<'_>, product: &mut Value, git: &mut Git) -
         }
         if plan.verified_no_effect
             && !super::accepted_without_pending_effects(
-                plan.root, path, plan.project, plan.task, plan.target, &product["tasks"][plan.task], git,
-            ).await?
+                plan.root,
+                path,
+                plan.project,
+                plan.task,
+                plan.target,
+                &product["tasks"][plan.task],
+                git,
+            )
+            .await?
         {
             return Err(refuse(
                 "workspace_drift",
@@ -216,12 +225,20 @@ pub(super) async fn apply(plan: &Plan<'_>, product: &mut Value, git: &mut Git) -
         .await?
         .trim()
         .to_owned();
-    if plan.verified_no_effect && product["tasks"][plan.task]["acceptance"]["commitSource"]["head"] != source_head {
-        return Err(refuse("workspace_drift", "The accepted Git tree changed before automatic finish."));
+    if plan.verified_no_effect
+        && product["tasks"][plan.task]["acceptance"]["commitSource"]["head"] != source_head
+    {
+        return Err(refuse(
+            "workspace_drift",
+            "The accepted Git tree changed before automatic finish.",
+        ));
     }
     if let Some(expected) = plan.external_commit {
         if expected.head != source_head {
-            return Err(refuse("workspace_drift", "The accepted external commit changed before automatic finish."));
+            return Err(refuse(
+                "workspace_drift",
+                "The accepted external commit changed before automatic finish.",
+            ));
         }
         product["tasks"][plan.task]["acceptance"]["committedDigest"] = json!(expected.digest);
     }
@@ -244,7 +261,10 @@ pub(super) async fn apply(plan: &Plan<'_>, product: &mut Value, git: &mut Git) -
             .await?
     {
         if plan.owned_worktree && plan.method == "squash" {
-            return Err(refuse("review_required", "The target changed. Update the task and rerun review before squash."));
+            return Err(refuse(
+                "review_required",
+                "The target changed. Update the task and rerun review before squash.",
+            ));
         }
         return update_from_target(plan, product, &source_head, git).await;
     }
@@ -286,7 +306,17 @@ async fn update_from_target(
             ));
         }
         let record = &product["tasks"][plan.task];
-        let merge = conflicts::retain(path, plan.source, plan.target, record, source_head, &target_revision, before, git).await?;
+        let merge = conflicts::retain(
+            path,
+            plan.source,
+            plan.target,
+            record,
+            source_head,
+            &target_revision,
+            before,
+            git,
+        )
+        .await?;
         let record = &mut product["tasks"][plan.task];
         record["requiresFreshResult"] = fresh(plan);
         record["conflict"] = json!("conflict");
@@ -735,10 +765,26 @@ async fn squash(
     };
     if plan.owned_worktree {
         let branch = git.out(&tree, &["branch", "--show-current"]).await?;
-        let source_common = git.out(plan.root, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await?;
-        let target_common = git.out(&tree, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await?;
-        if branch.trim() != plan.target || source_common.trim() != target_common.trim() || !git.clean(&tree).await? {
-            return Err(refuse("unsafe_target", "The chosen target checkout changed. No squash was attempted."));
+        let source_common = git
+            .out(
+                plan.root,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )
+            .await?;
+        let target_common = git
+            .out(
+                &tree,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )
+            .await?;
+        if branch.trim() != plan.target
+            || source_common.trim() != target_common.trim()
+            || !git.clean(&tree).await?
+        {
+            return Err(refuse(
+                "unsafe_target",
+                "The chosen target checkout changed. No squash was attempted.",
+            ));
         }
     }
     let snapshot = IndexSnapshot::capture(&tree, git).await?;
@@ -767,7 +813,8 @@ async fn squash(
         let _ = save(plan, product);
         return Ok(json!({"done":true,"worktreeCleanup":cleanup}));
     }
-    if !plan.owned_worktree && plan.params["deleteWorktree"] == true
+    if !plan.owned_worktree
+        && plan.params["deleteWorktree"] == true
         && product["tasks"][plan.task]["checkout"]["kind"] == "worktree"
     {
         let mut cleanup = "retained";
@@ -789,19 +836,25 @@ async fn squash(
     Ok(json!({"done":true}))
 }
 fn finish_owned_cleanup(plan: &Plan<'_>) -> Value {
-    use cortex_core::{OpenMode, CoreError, workspace::worktrees::{self, Cleanup}};
+    use cortex_core::{
+        workspace::worktrees::{self, Cleanup},
+        CoreError, OpenMode,
+    };
     let settled = (|| {
         let store = super::context::open(plan.root, OpenMode::RuntimeValidate)?
             .ok_or_else(|| super::context::core(CoreError::Refused("worktree_not_owned")))?;
-        store.write(|db| worktrees::queue_merge_cleanup_tx(db, plan.project, plan.task))
+        store
+            .write(|db| worktrees::queue_merge_cleanup_tx(db, plan.project, plan.task))
             .map_err(super::context::core)?;
         worktrees::finish_cleanup(&store, plan.project, plan.task, Cleanup::Close)
             .map_err(super::context::core)?
             .ok_or_else(|| super::context::core(CoreError::Refused("worktree_cleanup_unconfirmed")))
     })();
-    settled.unwrap_or_else(|error| json!({
-        "status":"retained","path":plan.path,"reason":error.code
-    }))
+    settled.unwrap_or_else(|error| {
+        json!({
+            "status":"retained","path":plan.path,"reason":error.code
+        })
+    })
 }
 
 async fn remove_temp(plan: &Plan<'_>, temporary: &Option<PathBuf>, git: &mut Git) {

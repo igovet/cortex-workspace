@@ -24,8 +24,8 @@ pub(crate) use readers::management_view as connection_management_view;
 pub use readers::SettingsRead;
 use serde_json::{json, Value};
 pub use settings::settings_view;
-pub use setup::SetupEnvironment;
 pub(crate) use setup::automatic as engine_setup_observation;
+pub use setup::SetupEnvironment;
 use std::{os::unix::fs::MetadataExt, path::Path};
 
 /// Management profiles validate tokens more strictly than the project editor.

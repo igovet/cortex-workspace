@@ -1,3 +1,4 @@
+import { TaskBranch } from "./task-branch";
 import { batch, createEffect, createMemo, createSignal, createUniqueId, For, Match, on, onCleanup, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
 import { automaticQueueOf, COMPLEXITY_LABELS, dependencyProblem, isOpen, openPlanningQuestion, queueDrivenMode, runBlocker, sprintCloseBlockers, SPRINT_RUN_MODES, type AttachmentInput, type PlanItem, type Sprint, type SprintGraphEdit, type WorkspaceState } from "@cortex/workspace-domain";
 import { attachmentName } from "./attachments";
@@ -13,7 +14,8 @@ import { ActionBar, Page, revealCutIn, revealWhenCut, SectionHead, StatusLane, T
 import { Hint } from "./settings-kit";
 import { Answered, QuestionForm, type AskAnswer } from "./questions";
 import type { Route } from "./router";
-import { activePlanningWarning, clock, decisionRoute, humanStatus, classifiedPlanningFailure, planningChangeRequired, planningFailureDetails, planningRequestInvalid, savedPlanningText, stoppedPlanningText, planningTaskOf, sprintModeDescription, sprintModeLabel, sprintTitle, sprintView, stopReason, type ProjectSummary } from "./selectors";
+import { activePlanningWarning, clock, decisionRoute, humanStatus, classifiedPlanningFailure, planningChangeRequired, planningFailureDetails, planningRequestInvalid, savedPlanningText, stoppedPlanningText, planningTaskOf, describeSprintMode, sprintModeLabel, sprintTitle, sprintView, stopReason, type ProjectSummary } from "./selectors";
+import { ReportReader } from "./report-dialog";
 import { Conversation as TaskConversation, firstWorker, TaskWorkers, useSessionClock } from "./session";
 import { sessionModel, type SessionModel } from "./session-model";
 import { PlanningPlace } from "./task-place";
@@ -34,6 +36,17 @@ const useSprint = (id: () => string) => { const ws = useWs(); return createMemo(
 /** The task a Manual sprint's Start control offers: the first suggestion that can start now, never the queue's Next. */
 const firstReady = (index: ReturnType<ReturnType<typeof useWs>["store"]["index"]>, sprint: Sprint) => sprintView(index, sprint).suggested;
 
+function useSprintGit(sprint: () => Sprint) {
+  const ws = useWs();
+  return () => {
+    const current = sprint(), state = ws.store?.state?.();
+    // Some lightweight owner-control surfaces render before the full store
+    // snapshot exists. Treat an absent project fact as Git-capable, preserving
+    // the historical default without dereferencing an incomplete test/store.
+    return !!current && (state?.projects.find(project => project.id === current.projectId)?.hasGit !== false);
+  };
+}
+
 const targetOf = (sprint: Sprint, summary: ProjectSummary) => sprint.targetBranch ?? summary.project.defaultBranch;
 /** The branches a sprint can merge to, as menu rows. */
 export function TargetChoices(props: { sprint: Sprint; summary: ProjectSummary }) {
@@ -48,12 +61,12 @@ export function TargetChoices(props: { sprint: Sprint; summary: ProjectSummary }
 
 /** Where the sprint's tasks merge. Each task can still pick its own target in Ready to merge. */
 export function SprintTarget(props: { sprint: Sprint; summary: ProjectSummary; class?: string }) {
-  return <>
+  return <Show when={props.summary.project.hasGit !== false}>
     <button class={`chip${props.class ? ` ${props.class}` : ""}`} popovertarget="m-target" aria-label={`Target branch ${targetOf(props.sprint, props.summary)}`}><span class="faint l-compact-hide">Target branch</span><span class="mono l-branch">{targetOf(props.sprint, props.summary)}</span><I n="chevron-down" s={12} /></button>
     <Pop id="m-target" class="pop-right" align="right" label="Target branch" style={{ width: "280px" }}>
       <TargetChoices sprint={props.sprint} summary={props.summary} />
     </Pop>
-  </>;
+  </Show>;
 }
 
 function SprintCheckout(props: { sprint: Sprint }) {
@@ -64,12 +77,13 @@ export function RunMode(props: { sprint: Sprint; describedBy?: string }) {
   const ws = useWs();
   const set = (runMode: Sprint["runMode"]) => { if (props.sprint.runMode !== runMode) ws.run({ type: "set_run_mode", sprintId: props.sprint.id, runMode }); };
   const described = () => ws.gate("set_run_mode") ? props.describedBy : undefined;
-  const blocked = (mode: Sprint["runMode"]) => mode === "hybrid" && separateWorktrees(props.sprint) ? ws.t("separateWorktreesManualOnly") : undefined;
+  const hasGit = useSprintGit(() => props.sprint);
+  const blocked = (mode: Sprint["runMode"]) => mode === "hybrid" && hasGit() && separateWorktrees(props.sprint) ? ws.t("separateWorktreesManualOnly") : undefined;
   const id = createUniqueId();
   return <div class="seg" role="group" aria-label="Sprint run mode">
     <For each={SPRINT_RUN_MODES}>{mode => <>
       <button aria-current={props.sprint.runMode === mode ? "true" : "false"} aria-describedby={[`${id}-${mode}`, described()].filter(Boolean).join(" ")} {...ws.needs("set_run_mode")} aria-disabled={blocked(mode) ? "true" : undefined} data-why={blocked(mode)} onClick={() => { if (!blocked(mode)) set(mode); }}>{sprintModeLabel[mode]}</button>
-      <span hidden id={`${id}-${mode}`}>{sprintModeDescription[mode]}</span>
+      <span hidden id={`${id}-${mode}`}>{describeSprintMode(mode, hasGit())}</span>
     </>}</For>
   </div>;
 }
@@ -144,9 +158,10 @@ export function createQueueStrip(sprint: Accessor<Sprint | null | undefined>, do
 }
 
 /** What automatic running means, kept out of the way of the work and one press from it. */
-const queueHelp = (sprint: Sprint) => `${sprintModeDescription[sprint.runMode]}${sprint.runMode === "automatic" ? separateWorktrees(sprint) ? " Each task stays on its own branch; review and merge each branch yourself." : " Finishing on a different target branch still needs confirmation." : ""}${sprint.queueState === "running" ? " Pause queue stops new starts; the task already running keeps going." : ""}`;
+const queueHelp = (sprint: Sprint, hasGit: boolean) => `${describeSprintMode(sprint.runMode, hasGit)}${hasGit && sprint.runMode === "automatic" ? separateWorktrees(sprint) ? " Each task stays on its own branch; review and merge each branch yourself." : " Finishing on a different target branch still needs confirmation." : ""}${sprint.queueState === "running" ? " Pause queue stops new starts; the task already running keeps going." : ""}`;
 export function QueueHelp(props: { sprint: Sprint }) {
-  return <Show when={queueDrivenMode(props.sprint.runMode)}><Hint text={queueHelp(props.sprint)} label="the automatic queue" /></Show>;
+  const hasGit = useSprintGit(() => props.sprint);
+  return <Show when={queueDrivenMode(props.sprint.runMode)}><Hint text={queueHelp(props.sprint, hasGit())} label="the automatic queue" /></Show>;
 }
 
 /** Some of the sprint's tasks could not be read: say how many, keep the membership, and read again on request. One strip for the life of the page. */
@@ -166,6 +181,7 @@ export function SprintCrumb(props: { sprint: Sprint }) {
 
 function sprintLifecycle(sprint: () => Sprint) {
   const ws = useWs();
+  const hasGit = useSprintGit(sprint);
   const targetName = () => [ws.store.state().projects.find(p => p.id === sprint().projectId)?.name, sprintTitle(sprint())].filter(Boolean).join(" / ");
   const closeWhy = createMemo(() => {
     const blocked = sprintCloseBlockers(ws.store.state(), sprint());
@@ -174,14 +190,14 @@ function sprintLifecycle(sprint: () => Sprint) {
   const close = () => {
     if (closeWhy()) return;
     const { id: sprintId, projectId } = sprint();
-    ws.open({kind:"confirm",title:"Close this sprint?",action:"Close sprint",note:`${targetName()}. ${SPRINT_CLOSE_NOTE}`,
+    ws.open({kind:"confirm",title:"Close this sprint?",action:"Close sprint",note:`${targetName()}. ${SPRINT_CLOSE_NOTE}${hasGit() ? " Worktrees, branches and unmerged work are kept." : ""}`,
       go:async () => { const r = await ws.run({type:"close_sprint",projectId,sprintId,confirmed:true}); if (r.ok) ws.go({name:"archive",machine:ws.machine().id}); return r.ok; }});
   };
   const remove = () => {
     if (ws.gate("delete_sprint")) return;
     const id = sprint().id, projectId = sprint().projectId;
     const count = new Set([...sprint().taskIds,...ws.store.state().tasks.filter(t => t.projectId === projectId && t.sprintId === id).map(t => t.id)]).size;
-    const note = `${targetName()}. Permanently delete this sprint and all ${count} tasks? The queue and running work will be stopped. Only clean app-created worktrees are removed; other worktrees are kept and their paths shown. The project folder and Git branches are never deleted. This cannot be undone.`;
+    const note = `${targetName()}. Permanently delete this sprint and all ${count} tasks? The queue and running work will be stopped. ${hasGit() ? "Only clean app-created worktrees are removed; other worktrees are kept and their paths shown. The project folder and Git branches are never deleted." : "The project folder is kept."} This cannot be undone.`;
     // A refusal is shown once, on the run's own error line (with any kept worktree paths), not repeated in the body.
     // A deletion that started but still waits for a task's stop has happened in part: the dialog closes, the receipt
     // says what is left, and the sprint's own Deleting strip and Retry delete… carry it on.
@@ -209,7 +225,8 @@ export function SprintActions(props: { sprint: Sprint; tab: SprintRoute["tab"] }
   const planning = () => props.sprint.planning !== "created";
   const { closeWhy, close, remove } = sprintLifecycle(() => props.sprint);
   // A shared-worktree sprint is merged into its target once, after every member finished onto its branch.
-  const mergeable = () => props.sprint.checkout?.kind === "worktree" && props.sprint.checkout.shared === true && !props.sprint.merge && !props.sprint.archivedAt
+  const hasGit = useSprintGit(() => props.sprint);
+  const mergeable = () => hasGit() && props.sprint.checkout?.kind === "worktree" && props.sprint.checkout.shared === true && !props.sprint.merge && !props.sprint.archivedAt
     && props.sprint.planning === "created" && (() => { const members = ws.store.state().tasks.filter(t => t.sprintId === props.sprint.id && !t.archive); return members.length > 0 && members.every(t => t.status === "done"); })();
   const mergeSprint = () => {
     const target = props.sprint.targetBranch ?? "the target branch";
@@ -223,7 +240,7 @@ export function SprintActions(props: { sprint: Sprint; tab: SprintRoute["tab"] }
     <Show when={props.tab === "summary"}><QueueButton sprint={props.sprint} line /></Show>
     <Show when={props.sprint.planning === "created"}><button class="btn btn-line tb-fold" onClick={() => ws.newItem("task", props.sprint.projectId, props.sprint.id)}><I n="plus" s={14} />New task</button></Show>
     <Show when={mergeable()}><button class="btn btn-primary tb-fold" {...ws.needs("merge_sprint")} onClick={mergeSprint}>Merge sprint branch…</button></Show>
-    <Show when={props.sprint.merge}><span class="cap muted">Merged into {props.sprint.merge!.target}</span></Show>
+    <Show when={hasGit() && props.sprint.merge}><span class="cap muted">Merged into {props.sprint.merge!.target}</span></Show>
     <button class="btn btn-line tb-fold" aria-disabled={closeWhy() ? "true" : undefined} data-why={closeWhy()} onClick={close}>Close sprint…</button>
     <button data-tooltip="" class="ib" popovertarget="m-sprint-menu" aria-label="Sprint actions"><I n="more" /></button>
     <Pop id="m-sprint-menu" class="pop-right" align="right" label="Sprint actions">
@@ -333,7 +350,7 @@ function SprintConversation(props: {
     const tail = <>
         <Keyed each={thread()} by={e => e.key}>{e => <Switch>
           <Match when={e().kind === "note"}><div class="ai"><ResultText breaks text={e().text} /><AttachChips files={e().attachments} open /></div><MessageTools text={e().text} /></Match>
-          <Match when={e().kind === "qa"}><Answered question={e().question ?? ""} answer={e().text} at={e().at} files={e().attachments} /></Match>
+          <Match when={e().kind === "qa"}><Answered question={e().question ?? ""} description={e().description} options={e().options} answer={e().text} at={e().at} files={e().attachments} /></Match>
           <Match when={e().kind === "message"}><div class="mine"><ResultText breaks text={e().text} /><AttachChips files={e().attachments} open /></div><div class="mine-meta"><I n="check" s={12} />Sent to the planner<Show when={e().at !== null}><span>{clock(e().at)}</span></Show><CopySource text={e().text} /></div></Match>
           <Match when={e().kind === "event"}><div class="answered"><I n="check" s={14} /><span>{e().text}</span><Show when={e().at !== null}><span class="faint">{clock(e().at)}</span></Show></div></Match>
         </Switch>}</Keyed>
@@ -658,6 +675,7 @@ function Plan(props: PlanProps) {
 
 /** Conversation is always available; Workers appears when the linked planner row is loaded. */
 function Tabs(props: { route: SprintRoute; sprint: Sprint }) {
+  const hasGit = useSprintGit(() => props.sprint);
   const ws = useWs();
   const at = (tab: SprintRoute["tab"]): Route => ({ ...props.route, tab, worker: undefined });
   const board = (): Route => ({ name: "project", machine: props.route.machine, project: props.route.project, view: "board", scope: { kind: "sprint", id: props.sprint.id } });
@@ -668,7 +686,7 @@ function Tabs(props: { route: SprintRoute; sprint: Sprint }) {
     <A class="tab" role="tab" to={at("plan")} aria-selected={props.route.tab === "plan" ? "true" : "false"}>Plan</A>
     <A class="tab" role="tab" to={board()} aria-selected="false">Board</A>
     <A class="tab" role="tab" to={at("summary")} aria-selected={props.route.tab === "summary" ? "true" : "false"}>Summary</A>
-  </div>} /><Show when={props.sprint.checkout}><Toolbar small mid={<SprintCheckout sprint={props.sprint} />} /></Show></>;
+  </div>} /><Show when={hasGit() && props.sprint.checkout}><Toolbar small mid={<SprintCheckout sprint={props.sprint} />} /></Show></>;
 }
 
 function CreatedLine(props: { sprint: Sprint }) {
@@ -677,8 +695,8 @@ function CreatedLine(props: { sprint: Sprint }) {
   const then = () => view().views.filter(v => v.task.status === "draft" && v.id !== view().next?.id && view().next && v.task.dependencies.includes(view().next!.id)).map(v => v.task.title);
   const blocked = () => view().blocked - then().length;
   return <Show when={props.sprint.runMode === "manual"} fallback={<span>
-    <Show when={view().now}>{v => <><span class="faint">Now running</span> {v().task.title}</>}</Show>
-    <Show when={view().next}>{v => <><span class="faint ws-gap">Next</span> {v().task.title}</>}</Show>
+    <Show when={view().now}>{v => <><span class="faint">Now running</span> {v().task.title} <TaskBranch view={v()} /></>}</Show>
+    <Show when={view().next}>{v => <><span class="faint ws-gap">Next</span> {v().task.title} <TaskBranch view={v()} /></>}</Show>
     <Show when={then().length > 0}><span class="faint ws-gap">Then</span> {then().join(", ")}</Show>
     <Show when={blocked() > 0}><span class="faint ws-gap">Blocked</span> {blocked()} task{blocked() === 1 ? "" : "s"}</Show>
   </span>}>
@@ -938,7 +956,8 @@ function SummaryTab(props: { route: SprintRoute; sprint: Sprint }) {
     if (props.sprint.archivedAt || props.sprint.deletion || !tasks.some(t => t.status === "draft" && !t.executionId)) return [];
     return tasks.filter(t => t.status === "working" && t.process === "live" && t.executionId && !t.archive);
   });
-  const cols = "18px minmax(0,2fr) 150px minmax(0,1.4fr) minmax(0,1fr)";
+  const hasGit = useSprintGit(() => props.sprint);
+  const cols = () => `18px minmax(0,2fr) 150px minmax(0,1.4fr)${hasGit() ? " minmax(0,1fr)" : ""}`;
   const planning = (): Route => ({ ...props.route, tab: "planning" });
   const gapStrip = createGapStrip(() => props.sprint);
   const queueStrip = createQueueStrip(() => props.sprint);
@@ -955,22 +974,22 @@ function SummaryTab(props: { route: SprintRoute; sprint: Sprint }) {
         <div><div class="v">{data().needs}</div><div class="l">Needs you</div></div>
         <div><div class="v">{data().next}</div><div class="l">Next</div></div>
         <div><div class="v">{data().blocked}</div><div class="l">Blocked or queued</div></div>
-        <div><div class="v">{data().merged}</div><div class="l">Merged</div></div>
+        <Show when={hasGit()} fallback={<div><div class="v">{data().closed}</div><div class="l">Closed</div></div>}><div><div class="v">{data().merged}</div><div class="l">Merged</div></div></Show>
       </div>
       <Show when={data().rows.length > 0} fallback={<div class="note-panel" role="status"><span class="w500">{gap()?.title ?? "No tasks to show"}</span><span>{gap()?.text ?? ""}</span>
         <Show when={gap()?.retry}><button class="btn btn-line btn-sm" onClick={() => void ws.store.reload()}>Retry</button></Show>
         <Show when={props.sprint.planning !== "created"}><A class="btn btn-line btn-sm" to={planning()}>Open planning</A></Show>
         <Show when={!props.sprint.archivedAt && props.sprint.planning === "created" && !props.sprint.taskIds.length}><button class="btn btn-line btn-sm" onClick={() => ws.newItem("task", props.sprint.projectId, props.sprint.id)}><I n="plus" s={14} />New task</button></Show>
       </div>}>
-        <div class="surface"><div class="gt">
-          <div class="gr th" style={{ "--cols": cols }}><span></span><span>Task</span><span>State</span><span>Checks</span><span>Branch</span></div>
-          <Keyed each={data().rows} by={r => r.view.id}>{r => <A class="gr" style={{ "--cols": cols }} to={{ name: "task", machine: r().view.machine.id, task: r().view.id }}>
+        <div class="surface"><div class="gt sprint-summary-list">
+          <div class="gr th" style={{ "--cols": cols() }}><span></span><span>Task</span><span>State</span><span>Checks</span><Show when={hasGit()}><span>Branch</span></Show></div>
+          <Keyed each={data().rows} by={r => r.view.id}>{r => <A class="gr" style={{ "--cols": cols() }} to={{ name: "task", machine: r().view.machine.id, task: r().view.id }}>
             <I n={r().word.icon} s={14} class={`${r().word.spin ? "spin " : ""}${r().word.tone}`} /><span class="w500 trunc">{r().view.task.title}</span>
-            <span class={`st ${r().word.tone}`}>{r().word.text}</span><span class="cap muted trunc">{r().checks}</span><span class="cap faint mono trunc">{r().branch}</span>
+            <span class={`st ${r().word.tone}`}>{r().word.text}</span><span class="cap muted trunc summary-checks"><span class="summary-checks-label">Checks · </span>{r().checks}</span><Show when={hasGit()}><span class="trunc summary-branch"><TaskBranch view={r().view} /></span></Show>
           </A>}</Keyed>
         </div></div>
       </Show>
-      <Show when={data().closed > 0}><div class="cap muted">{data().closed} closed without a merge.</div></Show>
+      <Show when={hasGit() && data().closed > 0}><div class="cap muted">{data().closed} closed without a merge.</div></Show>
       <Show when={revisionSources().length > 0}><details class="surface ws-revision-request">
         <summary>{ws.t("requestSprintRevision")}</summary>
         <p>{ws.t("requestSprintRevisionHelp")}</p>
@@ -990,7 +1009,9 @@ export function SprintPage(props: { route: SprintRoute; summary: ProjectSummary 
   const loading = () => ws.store.sprintPending(props.route.sprint, props.route.project);
   return <Show when={sprint()} fallback={<Show when={!loading()} fallback={<div class="ws-skel-pane" aria-busy="true"><Skeleton kind="conversation" label="Loading the sprint…" /></div>}><div class="note-panel"><span class="w500">Sprint not found</span></div></Show>}>{s =>
     <ResultScope.Provider value={() => ({ projectId: s().projectId, taskId: planningTaskOf(ws.store.state(), s()) ?? undefined, projectCode: true })}>
+      <ReportReader projectId={s().projectId} taskId={planningTaskOf(ws.store.state(), s()) ?? undefined}>
       <Show when={!s().archivedAt} fallback={<SummaryTab route={props.route} sprint={s()} />}><Show when={props.route.tab !== "summary"} fallback={<SummaryTab route={props.route} sprint={s()} />}><PlanningTab route={props.route} sprint={s()} summary={props.summary} /></Show></Show>
+      </ReportReader>
     </ResultScope.Provider>
   }</Show>;
 }

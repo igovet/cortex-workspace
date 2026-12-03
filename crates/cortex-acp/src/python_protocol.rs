@@ -162,8 +162,10 @@ fn repr(s: &str) -> String {
 }
 fn storage_error(id: &Value, code: i64, error: &io::Error) -> Option<Value> {
     let diagnostic = workspace_service::incoming::storage_diagnostic(error)?;
-    Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":diagnostic.message,
-        "data":{"reason":diagnostic.reason,"retryable":diagnostic.retryable}}}))
+    Some(
+        json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":diagnostic.message,
+        "data":{"reason":diagnostic.reason,"retryable":diagnostic.retryable}}}),
+    )
 }
 
 pub(crate) fn request_error(id: Value, method: &str, error: &io::Error) -> Value {

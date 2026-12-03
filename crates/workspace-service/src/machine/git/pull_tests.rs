@@ -113,7 +113,9 @@ impl Repo {
         if mode == "merge" {
             let refused = self.pull(mode).await.unwrap_err();
             assert_eq!(refused.code, "pull_conflict");
-            assert!(refused.message.contains("The merge stopped at 1 conflicting file"));
+            assert!(refused
+                .message
+                .contains("The merge stopped at 1 conflicting file"));
         } else {
             // A rebase started by the owner in a shell remains recoverable even
             // though Workspace no longer starts a history rewrite.
@@ -139,13 +141,24 @@ async fn background_fetch_updates_tracking_without_moving_head_and_shares_the_re
     let head = r.head();
     let before = run(&r.local, &["rev-parse", "origin/main"]);
     let snapshot = || async {
-        Git::new().snapshot(&r.local, "p", &r.state, Some(&json!({"tasks":{}})))
-            .await.unwrap()
+        Git::new()
+            .snapshot(&r.local, "p", &r.state, Some(&json!({"tasks":{}})))
+            .await
+            .unwrap()
     };
     assert_eq!(snapshot().await["checkouts"][0]["behind"], 0);
     let fetch = || r.act(json!({"action":"fetch_background"}));
-    let lock = Lock::long(&r.state, &repo_lock(&r.local), "git_in_progress", "Fixture fetch in progress.").unwrap();
-    assert_eq!(fetch().await.unwrap(), json!({"fetched":false,"reason":"busy"}));
+    let lock = Lock::long(
+        &r.state,
+        &repo_lock(&r.local),
+        "git_in_progress",
+        "Fixture fetch in progress.",
+    )
+    .unwrap();
+    assert_eq!(
+        fetch().await.unwrap(),
+        json!({"fetched":false,"reason":"busy"})
+    );
     assert_eq!(run(&r.local, &["rev-parse", "origin/main"]), before);
     drop(lock);
     let git_path = r.local.join(".git");
@@ -160,11 +173,25 @@ async fn background_fetch_updates_tracking_without_moving_head_and_shares_the_re
 
     r.remote("later.txt", "not fetched\n");
     run(&r.local, &["config", "credential.helper", "!false"]);
-    assert_eq!(fetch().await.unwrap(), json!({"fetched":false,"reason":"repository_credential_helper"}));
+    assert_eq!(
+        fetch().await.unwrap(),
+        json!({"fetched":false,"reason":"repository_credential_helper"})
+    );
     run(&r.local, &["config", "--unset", "credential.helper"]);
 
-    run(&r.local, &["config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/another"]);
-    assert_eq!(fetch().await.unwrap(), json!({"fetched":false,"reason":"unsafe_tracking_refspec"}));
+    run(
+        &r.local,
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "+refs/heads/main:refs/heads/another",
+        ],
+    );
+    assert_eq!(
+        fetch().await.unwrap(),
+        json!({"fetched":false,"reason":"unsafe_tracking_refspec"})
+    );
     assert_eq!(snapshot().await["checkouts"][0]["behind"], 1);
 }
 
@@ -222,13 +249,19 @@ async fn pull_never_rebases_even_with_rebase_configured() {
     r.remote("b.txt", "remote\n");
     Repo::commit(&r.local, "c.txt", "local\n", "Local");
     let local = r.head();
-    assert_eq!(r.pull("rebase").await.unwrap_err().code, "unsupported_action");
+    assert_eq!(
+        r.pull("rebase").await.unwrap_err().code,
+        "unsupported_action"
+    );
     assert_eq!(r.head(), local);
     run(&r.local, &["config", "pull.rebase", "true"]);
     run(&r.local, &["config", "pull.ff", "only"]);
     r.pull("merge").await.unwrap();
     let remote = run(&r.local, &["rev-parse", "origin/main"]);
-    assert_eq!(run(&r.local, &["show", "-s", "--format=%P", "HEAD"]), format!("{local} {remote}"));
+    assert_eq!(
+        run(&r.local, &["show", "-s", "--format=%P", "HEAD"]),
+        format!("{local} {remote}")
+    );
     assert_eq!(run(&r.local, &["branch", "--show-current"]), "main");
     assert_eq!(r.status(), "");
     assert!(r.operation().await.is_null());
@@ -446,7 +479,13 @@ async fn snapshot_survives_task_base_revision_missing_from_the_repository() {
         refused.message
     );
     // Remote addresses and credentials in Git's text never reach the message.
-    let message = refused_message("log", "fatal: unable to access 'https://user:tok@host/x.git/': nope\n");
-    assert!(!message.contains("tok@") && !message.contains("host"), "{message}");
+    let message = refused_message(
+        "log",
+        "fatal: unable to access 'https://user:tok@host/x.git/': nope\n",
+    );
+    assert!(
+        !message.contains("tok@") && !message.contains("host"),
+        "{message}"
+    );
     assert_eq!(refused_message("commit", "fatal: hook said hi\n"), REFUSED);
 }

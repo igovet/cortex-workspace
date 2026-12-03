@@ -4,7 +4,10 @@
 use super::{defaults::latest_snapshot, ConfigurationReader, SettingsRead, ENGINES};
 use cortex_core::{CoreError, CoreResult};
 use serde_json::{json, Value};
-use std::{collections::{BTreeMap, BTreeSet}, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 fn rows(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
@@ -207,9 +210,9 @@ impl ConfigurationReader {
         let mut retained = BTreeMap::new();
         for (_, r) in &pairs {
             let id = r["id"].as_str().unwrap().to_owned();
-            retained
-                .entry(id.clone())
-                .or_insert_with(|| crate::native_routes::retained_route_ids(&self.environment.state, &id));
+            retained.entry(id.clone()).or_insert_with(|| {
+                crate::native_routes::retained_route_ids(&self.environment.state, &id)
+            });
         }
         // A current route is never an earlier id of another current route of the same model.
         let current: BTreeSet<String> = pairs

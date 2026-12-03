@@ -50,7 +50,7 @@ try{
    if(req.url==="/rpc"){
     let body="";for await(const chunk of req)body+=chunk;const {operation,message}=JSON.parse(body);let result;
     if(operation==="capabilities.get"){const p=await rpc("projects.status",{projectId:info.projectId});result=capabilities("fixture","0",p.capabilities.operations);}
-    else result=await rpc(["service.capabilities","projects.list","projects.status","machine.call","native.board","native.query"].includes(operation)?operation:"workspace",message);
+    else result=await rpc(["service.capabilities","projects.list","projects.status","machine.call","native.board","native.board.snapshot","native.query"].includes(operation)?operation:"workspace",message);
     res.setHeader("Content-Type","application/json");res.end(JSON.stringify({result}));return;
    }
    const path=new URL(req.url,"http://localhost").pathname;if(path.includes(".."))throw Error("Invalid path");

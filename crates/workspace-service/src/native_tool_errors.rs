@@ -48,6 +48,7 @@ fn field(code: &str) -> Option<&'static str> {
             "request_key"
         }
         "invalid_cursor" | "discovery_cursor_stale" => "cursor",
+        "invalid_review_coverage_cursor" => "coverage_cursor",
         "runtime_owned_operation" | "invalid_template" => "template",
         "draft_not_found" | "draft_not_owned" | "draft_published" | "draft_conflict" => "draft_id",
         "draft_marker_missing"
@@ -83,7 +84,9 @@ fn field(code: &str) -> Option<&'static str> {
         | "rule_file_protected"
         | "cortex_live_store"
         | "protected_path_not_confirmed" => "path",
-        "invalid_cwd" | "outside_cwd_unavailable" | "scoped_command_cwd_refused"
+        "invalid_cwd"
+        | "outside_cwd_unavailable"
+        | "scoped_command_cwd_refused"
         | "worktree_command_cwd_refused" => "cwd",
         "skill_link_name_invalid" | "skill_source_missing" => "name",
         "skill_link_occupied" | "skill_link_conflict" => "replace_symlink_target",
@@ -99,9 +102,15 @@ fn field(code: &str) -> Option<&'static str> {
         | "plan_outcome_uncovered"
         | "plan_outcome_deferral_conflict"
         | "plan_outcome_deferral_reason_required"
+        | "plan_outcome_verification_order"
+        | "plan_outcome_verification_pending"
         | "plan_outcome_dropped"
         | "plan_outcome_statement_required" => "plan.outcomes",
         "plan_outcome_unknown" => "plan.tasks.delivers",
+        "invalid_verification_outcomes" | "verification_outcomes_required" => {
+            "plan.verification_requires_outcomes"
+        }
+        "active_plan_verification_outcomes_locked" => "plan.verification_requires_outcomes",
         "verification_goal_commands_missing" => "plan.verification",
         "final_outcomes_required"
         | "final_outcome_unknown"
@@ -113,6 +122,8 @@ fn field(code: &str) -> Option<&'static str> {
             "not_verified"
         }
         "invalid_question_batch" | "invalid_question_form" => "questions",
+        "invalid_question_headline" => "question",
+        "invalid_question_description" => "description",
         "question_recommendation_invalid" => "recommended",
         "unknown_model_hint" => "model",
         "unknown_command_ref" => "tool_call_ref",
@@ -140,6 +151,7 @@ fn hint(code: &str) -> &'static str {
         "request_key_conflict" | "payload_conflict" => "This request_key already identifies a different action on this channel. Use a fresh request_key for a different payload, or repeat the identical call to read its retained result.",
         "invalid_request_key" | "invalid_request" => "Supply a request_key of 1 to 128 characters.",
         "invalid_cursor" => "Pass the exact next_cursor returned by the preceding page of this same document, or omit the cursor to start again.",
+        "invalid_review_coverage_cursor" => "Use review_coverage=true and the exact next_cursor from this review packet on this channel. Omit coverage_cursor to start again.",
         "discovery_cursor_stale" => "The tool catalogue changed; start discovery again without a cursor.",
         "runtime_owned_operation" => "The pipeline is runtime-owned. Create an ordinary report with another template.",
         "draft_not_found" | "draft_not_owned" => "Use the exact draft_id of a draft this channel created; list_reports lists own_drafts.",
@@ -161,6 +173,9 @@ fn hint(code: &str) -> &'static str {
         "owner_decision_prior_answer_incomplete" => "Use read_source directly to page <owner_question_id>:question and <owner_question_id>:answer from offset zero through the last page before citing this answer.",
         "use_read_source" => "This document is a captured source, not a report; read it with read_source.",
         "pipeline_missing" => "This task has no pipeline document yet. list_reports lists the task's published reports; read one with its report_id.",
+        "peer_target_ended" => "This execution has ended. The coordinator cannot receive another message. Read its context or published result.",
+        "peer_target_outside_project" | "peer_task_unbound" => "Choose a current execution returned by peer_coordination discovery for this project.",
+        "peer_message_not_found" => "Reply with a message ID from this task's own inbox.",
         "sprint_membership_required" => "Sprint reads need a current Workspace sprint member. Continue from the current task context.",
         "sprint_membership_changed" => "The sprint membership changed during this read. Read the current graph again.",
         "tool_not_available" => "That tool is not offered to this channel; tools_discover without a name lists the offered tools.",
@@ -174,6 +189,7 @@ fn hint(code: &str) -> &'static str {
         "replan_limit_requires_user_input" => "The automatic replan limit for this task is reached. Ask the owner through the question route, or report the blocker.",
         "invalid_replan_operation" => "Use replan_request, scope_request or escalation_request with their advertised fields.",
         "direct_answer_not_allowed" | "answer_not_expected" => "A direct answer is accepted only while planning a request that needs no workers. Submit a plan instead, or wait for the runtime.",
+        "owner_close_decision_already_recorded" => "The owner already decided whether to close this task. Use the recorded decision and continue the allowed completion flow.",
         "synthesis_not_expected" => "No synthesis is expected in the current task state; end the turn and wait for the runtime.",
         "synthesis_text_required" => "Supply non-empty text.",
         "synthesis_gaps_undisclosed" => "List each current unresolved check in not_verified using its exact name and a concrete blocker, then submit again.",
@@ -184,6 +200,10 @@ fn hint(code: &str) -> &'static str {
         "plan_outcome_uncovered" => "Every outcome needs a task that lists its id in delivers, or deferred with the reason a later plan delivers it.",
         "plan_outcome_deferral_conflict" => "An outcome a task delivers is not deferred; remove deferred, or remove the id from delivers.",
         "plan_outcome_deferral_reason_required" => "A deferred outcome needs a concrete reason.",
+        "plan_outcome_verification_order" => "Check preparation before running work that depends on its verification. Move checks that require a deferred result to the phase that produces it.",
+        "invalid_verification_outcomes" | "verification_outcomes_required" => "List each distinct outcome ID required as input to this phase's verification. Use an empty list for checks that need none of the outcomes.",
+        "active_plan_verification_outcomes_locked" => "Keep the accepted verification prerequisites when amending pending work on this revision.",
+        "plan_outcome_verification_pending" => "Keep this outcome deferred with after_verification=true until the current preparation phase passes independent review and verification.",
         "plan_outcome_unknown" => "A task's delivers names an id that plan.outcomes does not define; use only ids from plan.outcomes.",
         "plan_outcome_dropped" => "Keep every outcome of the plan in force with its exact id and statement (plan_summary.outcomes in task_get_context lists them verbatim), or send only its id and the runtime fills the recorded statement; add new outcomes instead of dropping or rewording one.",
         "plan_outcome_statement_required" => "An outcome without a statement must name an outcome of the plan in force by its id (plan_summary.outcomes in task_get_context); give a new outcome its statement.",
@@ -205,6 +225,8 @@ fn hint(code: &str) -> &'static str {
         "command_wait_already_requested" => "This command already has a retained wait. A new request cannot resume it again.",
         "worker_waiting_for_answer" => "A question from this assignment is still open. End the turn; the runtime resumes it with the answer.",
         "invalid_question_batch" | "invalid_question_form" => "Ask 1 to 8 self-contained questions, each with 2 to 8 distinct options.",
+        "invalid_question_headline" => "Use one line of at most 240 characters for a question with a description.",
+        "invalid_question_description" => "Supply a nonblank description. The headline, blank line and description together must fit in 4000 UTF-16 code units.",
         "question_recommendation_invalid" => "Set recommended to the 1-based position of one of this question's options.",
         "file_missing" => "The path does not exist. Read the parent directory with project_read and use an existing path.",
         "symlink_refused" => "A path component is a symbolic link; Cortex file tools never follow links.",
@@ -340,7 +362,10 @@ mod tests {
         for code in ["plan_outcome_dropped", "plan_outcome_statement_required"] {
             let r = reply(code);
             assert_eq!(r["structuredContent"]["field"], "plan.outcomes");
-            assert!(r["structuredContent"]["hint"].as_str().unwrap().contains("plan_summary.outcomes"));
+            assert!(r["structuredContent"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("plan_summary.outcomes"));
         }
     }
     #[test]
@@ -373,9 +398,8 @@ mod tests {
         );
         let hint = reply["structuredContent"]["hint"].as_str().unwrap();
         assert!(hint.contains("read-only verification environment"));
-        assert!(
-            hint.contains("(.venv/bin, venv/bin, node_modules/.bin), then the owner's validated PATH")
-        );
+        assert!(hint
+            .contains("(.venv/bin, venv/bin, node_modules/.bin), then the owner's validated PATH"));
     }
 
     #[test]
@@ -387,5 +411,4 @@ mod tests {
         assert!(hint.contains("original receipt confirms it never launched"));
         assert!(!hint.contains("Correct the call"));
     }
-
 }

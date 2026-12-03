@@ -34,6 +34,7 @@ const METHODS: &[&str] = &[
     "directories.cancel",
     "native.query",
     "native.board",
+    "native.board.snapshot",
     "workspace",
     "executions.cancel",
     "executions.prompt",
@@ -76,6 +77,7 @@ const MACHINE_OPERATIONS: &[&str] = &[
     "repo.skills",
     // Tasks, sprints, results, history and the owner's actions on them.
     "workers",
+    "edit.diff",
     "product.read",
     "product.board",
     "product.facts",
@@ -93,7 +95,11 @@ pub fn allowed(method: &str, params: &Value) -> bool {
     if method == "machine.call" {
         return machine_call_allowed(params);
     }
-    if method == "workspace" && params["payload"].get("projectReleaseQualification").is_some() {
+    if method == "workspace"
+        && params["payload"]
+            .get("projectReleaseQualification")
+            .is_some()
+    {
         return false;
     }
     if matches!(method, "sidebar.read" | "sidebar.markSeen") {
@@ -179,15 +185,18 @@ pub fn machine_operation_allowed(op: &str, params: &Value) -> bool {
             Some("short_text_poll") => params["taskId"].is_string(),
             // The owner's side chat about one task is read-only and never reaches the task, so
             // the phone may ask and read it like the task drafts above; always for one named task.
-            Some("side_question" | "side_chat_poll" | "side_chat_history" | "side_chat_clear"
-                | "result_question" | "result_qa_poll" | "result_qa_history") => {
-                params["taskId"].is_string()
-            }
+            Some(
+                "side_question" | "side_chat_poll" | "side_chat_history" | "side_chat_clear"
+                | "result_question" | "result_qa_poll" | "result_qa_history",
+            ) => params["taskId"].is_string(),
             _ => true,
         },
         "product.sprint" if crate::machine::sprint_live::handles(params) => false,
-        "machine.update" => !params["patch"].as_object().is_some_and(|patch|
-            ["rustAnalyzerPath", "typescriptLanguageServerPath"].iter().any(|key| patch.contains_key(*key))),
+        "machine.update" => !params["patch"].as_object().is_some_and(|patch| {
+            ["rustAnalyzerPath", "typescriptLanguageServerPath"]
+                .iter()
+                .any(|key| patch.contains_key(*key))
+        }),
         // Refused on purpose: `repo.lsp.*`, `repo.file.save` and all `repo.file.lease.*`
         // operations, `git` and `git_init` (every Git write: commit, stage, revert,
         // push, pull, fetch, branch, drafts, worktree deletion), `repo.locate` and
@@ -210,7 +219,10 @@ mod tests {
 
     #[test]
     fn owner_only_and_machine_bound_methods_are_refused() {
-        assert!(!machine("command.output", json!({"taskId":"t","attemptId":"a","toolCallRef":"native-command:a"})));
+        assert!(!machine(
+            "command.output",
+            json!({"taskId":"t","attemptId":"a","toolCallRef":"native-command:a"})
+        ));
         for method in [
             "remote.status",
             "remote.enable",
@@ -283,26 +295,58 @@ mod tests {
     #[test]
     fn sprint_live_graph_and_mutations_are_desktop_only() {
         for action in ["live_graph", "set_dependency", "move_priority"] {
-            assert!(!machine("product.sprint", json!({"action":action,"sprintId":"sp"})));
+            assert!(!machine(
+                "product.sprint",
+                json!({"action":action,"sprintId":"sp"})
+            ));
         }
-        assert!(machine("product.sprint", json!({"action":"patch","sprintId":"sp"})));
+        assert!(machine(
+            "product.sprint",
+            json!({"action":"patch","sprintId":"sp"})
+        ));
     }
 
     #[test]
     fn checkout_drafts_and_their_polls_are_desktop_only() {
-        for action in ["draft_checkout_commit", "draft_push_summary", "short_text_poll"] {
-            assert!(!machine("product.task", json!({"action":action,"checkoutId":"p:main"})));
+        for action in [
+            "draft_checkout_commit",
+            "draft_push_summary",
+            "short_text_poll",
+        ] {
+            assert!(!machine(
+                "product.task",
+                json!({"action":action,"checkoutId":"p:main"})
+            ));
         }
-        assert!(machine("product.task", json!({"action":"draft_integration_text","taskId":"task"})));
-        assert!(machine("product.task", json!({"action":"short_text_poll","taskId":"task"})));
+        assert!(machine(
+            "product.task",
+            json!({"action":"draft_integration_text","taskId":"task"})
+        ));
+        assert!(machine(
+            "product.task",
+            json!({"action":"short_text_poll","taskId":"task"})
+        ));
     }
 
     #[test]
     fn the_side_chat_is_offered_to_the_phone_for_a_named_task_only() {
-        for action in ["side_question", "side_chat_poll", "side_chat_history", "side_chat_clear",
-            "result_question", "result_qa_poll", "result_qa_history"] {
-            assert!(machine("product.task", json!({"action":action,"taskId":"task"})), "{action}");
-            assert!(!machine("product.task", json!({"action":action})), "{action}");
+        for action in [
+            "side_question",
+            "side_chat_poll",
+            "side_chat_history",
+            "side_chat_clear",
+            "result_question",
+            "result_qa_poll",
+            "result_qa_history",
+        ] {
+            assert!(
+                machine("product.task", json!({"action":action,"taskId":"task"})),
+                "{action}"
+            );
+            assert!(
+                !machine("product.task", json!({"action":action})),
+                "{action}"
+            );
         }
     }
 
@@ -410,10 +454,16 @@ mod tests {
     #[test]
     fn paired_phone_sidebar_requests_are_allowed_only_in_their_closed_shape() {
         assert!(allowed("sidebar.read", &json!({"projectId":"p"})));
-        assert!(allowed("sidebar.markSeen", &json!({"projectId":"p",
-            "marks":[{"row":"t:task","code":"0123456789abcdef"}]})));
-        assert!(!allowed("sidebar.markSeen", &json!({"projectId":"p",
-            "marks":[{"row":"t:task","code":"result contents"}]})));
+        assert!(allowed(
+            "sidebar.markSeen",
+            &json!({"projectId":"p",
+            "marks":[{"row":"t:task","code":"0123456789abcdef"}]})
+        ));
+        assert!(!allowed(
+            "sidebar.markSeen",
+            &json!({"projectId":"p",
+            "marks":[{"row":"t:task","code":"result contents"}]})
+        ));
         assert!(!allowed("sidebar.delete", &json!({"projectId":"p"})));
     }
 
@@ -447,6 +497,7 @@ mod tests {
             "projects.register",
             "directories.search",
             "native.query",
+            "native.board.snapshot",
             "workspace",
             "executions.prompt",
             "executions.control",
@@ -483,10 +534,28 @@ mod tests {
 #[test]
 fn project_release_owner_authority_cannot_cross_the_phone_tunnel() {
     use serde_json::json;
-    assert!(!allowed("projectRelease.propose", &json!({"projectId":"p"})));
-    assert!(!allowed("projectRelease.approve", &json!({"projectId":"p","expectedRevision":"c".repeat(64)})));
-    assert!(!allowed("releaseQualification.log", &json!({"projectId":"p","taskId":"t","logId":"a".repeat(64)})));
-    assert!(!allowed("projectRelease.run", &json!({"projectId":"p","taskId":"t"})));
-    assert!(!allowed("workspace", &json!({"operation":"tasks.create","payload":{"projectReleaseQualification":{"policyId":"p","policyVersion":"v"}}})));
-    assert!(allowed("workspace", &json!({"operation":"tasks.create","payload":{"description":"ordinary"}})));
+    assert!(!allowed(
+        "projectRelease.propose",
+        &json!({"projectId":"p"})
+    ));
+    assert!(!allowed(
+        "projectRelease.approve",
+        &json!({"projectId":"p","expectedRevision":"c".repeat(64)})
+    ));
+    assert!(!allowed(
+        "releaseQualification.log",
+        &json!({"projectId":"p","taskId":"t","logId":"a".repeat(64)})
+    ));
+    assert!(!allowed(
+        "projectRelease.run",
+        &json!({"projectId":"p","taskId":"t"})
+    ));
+    assert!(!allowed(
+        "workspace",
+        &json!({"operation":"tasks.create","payload":{"projectReleaseQualification":{"policyId":"p","policyVersion":"v"}}})
+    ));
+    assert!(allowed(
+        "workspace",
+        &json!({"operation":"tasks.create","payload":{"description":"ordinary"}})
+    ));
 }

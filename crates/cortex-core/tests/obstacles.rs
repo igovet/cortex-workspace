@@ -30,21 +30,34 @@ fn signals(kind: Option<&str>, detail: &str, argv: &[&str], output: &str) -> obs
 /// (owner store 2026-11-23). A quoted login error or a real refusal still counts.
 #[test]
 fn an_untried_access_claim_is_technical_but_a_real_refusal_is_access() {
-    let claim = "No authorized execution-and-writeback route to the GPU host is available to this worker";
+    let claim =
+        "No authorized execution-and-writeback route to the GPU host is available to this worker";
     let mut s = signals(Some("missing_access"), claim, &[], "");
     s.attempted = Some(false);
     let found = obstacles::classify(&s);
-    assert_eq!((found.class, found.rule), ("technical", "blocker_missing_access_unattempted"), "{found:?}");
+    assert_eq!(
+        (found.class, found.rule),
+        ("technical", "blocker_missing_access_unattempted"),
+        "{found:?}"
+    );
     assert!(found.detail.contains("nothing was tried"), "{found:?}");
     // Without a named service, host or credential even a tried claim is not an owner
     // access card ("Нужен доступ: unknown"); it stays in the task's own flow.
     s.attempted = Some(true);
-    assert_eq!((obstacles::classify(&s).class, obstacles::classify(&s).rule), ("technical", "blocker_missing_access_unnamed"));
+    assert_eq!(
+        (obstacles::classify(&s).class, obstacles::classify(&s).rule),
+        ("technical", "blocker_missing_access_unnamed")
+    );
     s.attempted = None;
     assert_eq!(obstacles::classify(&s).class, "technical");
     let data = signals(Some("missing_access"), "The owner-authorized active-tab read did not identify the production workspace; no sanitized original-run data was supplied", &[], "");
     assert_eq!(obstacles::classify(&data).class, "technical");
-    let mut quoted = signals(Some("missing_access"), "gh says: not logged into any GitHub hosts", &[], "");
+    let mut quoted = signals(
+        Some("missing_access"),
+        "gh says: not logged into any GitHub hosts",
+        &[],
+        "",
+    );
     quoted.attempted = Some(false);
     assert_eq!(obstacles::classify(&quoted).class, "access");
 }
@@ -268,7 +281,11 @@ fn access_parks_its_node_once_unrelated_work_continues_and_resolution_retries_it
 #[test]
 fn a_worker_owner_decision_returns_to_the_coordinator_without_a_runtime_question() {
     let (_project, s, task) = started();
-    plan(&s, &task, json!({"kind":"owner_decision","detail":"Keep the v1 endpoint or remove it?"}));
+    plan(
+        &s,
+        &task,
+        json!({"kind":"owner_decision","detail":"Keep the v1 endpoint or remove it?"}),
+    );
     s.write(|db| {
         db.execute("UPDATE runtime_nodes SET status='running',assignment_ref='asg-b' WHERE task_id=? AND node_id='b'", [&task])?;
         obstacles::classify_failed_tx(db, &task)?;
@@ -294,12 +311,22 @@ fn a_worker_owner_decision_returns_to_the_coordinator_without_a_runtime_question
 fn decision_questions_survive_reopen_and_accept_only_the_current_assignment() {
     for language in ["ru", "en"] {
         let (project, s, task) = started();
-        plan(&s, &task, json!({"kind":"owner_decision","detail":"Retain the old API?"}));
+        plan(
+            &s,
+            &task,
+            json!({"kind":"owner_decision","detail":"Retain the old API?"}),
+        );
         s.write(|db| {
-            lifecycle::event_tx(db, &task, "NATIVE_TASK_SETTINGS", json!({"settings":{"language":language}}))?;
+            lifecycle::event_tx(
+                db,
+                &task,
+                "NATIVE_TASK_SETTINGS",
+                json!({"settings":{"language":language}}),
+            )?;
             obstacles::classify_failed_tx(db, &task)?;
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         drop(s);
         let s = project.open();
         let (question, obstacle) = s.write(|db| {
@@ -351,8 +378,14 @@ fn decision_questions_survive_reopen_and_accept_only_the_current_assignment() {
             Ok(())
         }).unwrap();
         assert_eq!(count(&s, &task, "USER_QUESTION_REQUESTED"), 1);
-        assert_eq!(count(&s, &task, "OWNER_DECISION_ANSWERED"), i64::from(language == "ru"));
-        assert_eq!(count(&s, &task, "ASSIGNMENT_RETRIED"), i64::from(language == "ru"));
+        assert_eq!(
+            count(&s, &task, "OWNER_DECISION_ANSWERED"),
+            i64::from(language == "ru")
+        );
+        assert_eq!(
+            count(&s, &task, "ASSIGNMENT_RETRIED"),
+            i64::from(language == "ru")
+        );
     }
 }
 
@@ -363,7 +396,11 @@ fn decision_questions_survive_reopen_and_accept_only_the_current_assignment() {
 #[test]
 fn owner_question_reopen_retries_one_node_and_preserves_independent_work() {
     let (project, s, task) = started();
-    plan(&s, &task, json!({"kind":"owner_decision","detail":"Keep the old API?"}));
+    plan(
+        &s,
+        &task,
+        json!({"kind":"owner_decision","detail":"Keep the old API?"}),
+    );
 
     let question = s.write(|db| {
         obstacles::classify_failed_tx(db, &task)?;
@@ -405,14 +442,18 @@ fn owner_question_reopen_retries_one_node_and_preserves_independent_work() {
     assert_eq!(count(&s, &task, "USER_QUESTION_REQUESTED"), 1);
     assert_eq!(count(&s, &task, "ASSIGNMENT_RETRIED"), 1);
     s.read(|db| {
-        let statuses: Vec<(String, String)> = db.prepare(
-            "SELECT node_id,status FROM runtime_nodes WHERE task_id=? ORDER BY node_id",
-        )?.query_map([&task], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
-        assert_eq!(statuses, vec![
-            ("a".into(), "pending".into()),
-            ("b".into(), "pending".into()),
-            ("c".into(), "pending".into()),
-        ]);
+        let statuses: Vec<(String, String)> = db
+            .prepare("SELECT node_id,status FROM runtime_nodes WHERE task_id=? ORDER BY node_id")?
+            .query_map([&task], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            statuses,
+            vec![
+                ("a".into(), "pending".into()),
+                ("b".into(), "pending".into()),
+                ("c".into(), "pending".into()),
+            ]
+        );
         let answer: String = db.query_row(
             "SELECT answer_text FROM pending_questions WHERE id=? AND status='answered'",
             [&question],
@@ -420,7 +461,8 @@ fn owner_question_reopen_retries_one_node_and_preserves_independent_work() {
         )?;
         assert_eq!(answer, "Keep it");
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 #[test]
@@ -467,7 +509,11 @@ fn fallback_decision_persists_all_question_and_option_text_in_the_task_language(
 /// identical repeat after a retry of the same node and revision is technical.
 #[test]
 fn long_decisions_sharing_an_opening_stay_distinct_and_identical_repeats_do_not() {
-    let opening = format!("The release brief requires stopping on any failing command. {}", "The predecessor report records an initial exit 1 and an identical passing rerun. ".repeat(4));
+    let opening = format!(
+        "The release brief requires stopping on any failing command. {}",
+        "The predecessor report records an initial exit 1 and an identical passing rerun. "
+            .repeat(4)
+    );
     assert!(opening.chars().count() > 300);
     let first = format!("{opening}Should the old endpoint be kept until the migration finishes?");
     let second = format!("{opening}Should the migration be published to production now?");
@@ -492,22 +538,35 @@ fn long_decisions_sharing_an_opening_stay_distinct_and_identical_repeats_do_not(
         // The coordinator turn and fallback get the whole decision, not the summary.
         assert_eq!(trigger.detail, first);
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let required = latest(&s, &task, "OWNER_DECISION_REQUIRED");
     assert!(required["detail"].as_str().unwrap().chars().count() <= 300);
     assert_eq!(required["full_detail"], first.as_str());
     // A different decision behind the same 300-character opening is new.
     fail_again("asg-a2", &second);
-    assert_eq!(latest(&s, &task, "FAILURE_CLASSIFIED")["rule"], "blocker_owner_decision");
+    assert_eq!(
+        latest(&s, &task, "FAILURE_CLASSIFIED")["rule"],
+        "blocker_owner_decision"
+    );
     assert_eq!(count(&s, &task, "OWNER_DECISION_COORDINATOR_REQUIRED"), 2);
     s.read(|db| {
-        assert_eq!(obstacles::decision_trigger(db, &task, None)?.unwrap().detail, second);
+        assert_eq!(
+            obstacles::decision_trigger(db, &task, None)?
+                .unwrap()
+                .detail,
+            second
+        );
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     // The same decision again (whitespace aside) after its retry is technical.
     fail_again("asg-a3", &format!("  {}", second.replace(". ", ".  ")));
     let repeated = latest(&s, &task, "FAILURE_CLASSIFIED");
-    assert_eq!((repeated["class"].as_str(), repeated["rule"].as_str()), (Some("technical"), Some("owner_decision_repeated")));
+    assert_eq!(
+        (repeated["class"].as_str(), repeated["rule"].as_str()),
+        (Some("technical"), Some("owner_decision_repeated"))
+    );
     assert_eq!(count(&s, &task, "OWNER_DECISION_COORDINATOR_REQUIRED"), 2);
     assert_eq!(count(&s, &task, "OWNER_DECISION_REQUIRED"), 2);
 }
@@ -515,37 +574,56 @@ fn long_decisions_sharing_an_opening_stay_distinct_and_identical_repeats_do_not(
 #[test]
 fn environment_deadline_survives_store_reopen_and_terminal_cancel_closes_card() {
     let (project, s, task) = started();
-    plan(&s, &task, json!({"kind":"missing_access","detail":"gh says: not logged into any GitHub hosts"}));
-    let id = s.write(|db| {
-        obstacles::classify_failed_tx(db, &task)?;
-        let ids = obstacles::claim_environment_rechecks_tx(db, &task, 100)?;
-        assert_eq!(ids.len(), 1);
-        assert!(obstacles::claim_environment_rechecks_tx(db, &task, 100)?.is_empty());
-        Ok(ids[0].clone())
-    }).unwrap();
+    plan(
+        &s,
+        &task,
+        json!({"kind":"missing_access","detail":"gh says: not logged into any GitHub hosts"}),
+    );
+    let id = s
+        .write(|db| {
+            obstacles::classify_failed_tx(db, &task)?;
+            let ids = obstacles::claim_environment_rechecks_tx(db, &task, 100)?;
+            assert_eq!(ids.len(), 1);
+            assert!(obstacles::claim_environment_rechecks_tx(db, &task, 100)?.is_empty());
+            Ok(ids[0].clone())
+        })
+        .unwrap();
     drop(s);
     let s = project.open();
     s.write(|db| {
         assert!(obstacles::claim_environment_rechecks_tx(db, &task, 159)?.is_empty());
-        assert_eq!(obstacles::claim_environment_rechecks_tx(db, &task, 160)?, vec![id.clone()]);
+        assert_eq!(
+            obstacles::claim_environment_rechecks_tx(db, &task, 160)?,
+            vec![id.clone()]
+        );
         assert!(obstacles::claim_environment_rechecks_tx(db, &task, 279)?.is_empty());
         domain::cancel_task_tx(db, &task, "owner_cancelled")?;
         assert!(obstacles::open_actions(db, &task)?.is_empty());
         assert!(obstacles::claim_environment_rechecks_tx(db, &task, 280)?.is_empty());
-        assert!(obstacles::resolve_environment_actions_tx(db, &task,
-            &json!({"gh_auth":{"status":"logged_in"}}), Some(&[id.clone()]))?.is_empty());
+        assert!(obstacles::resolve_environment_actions_tx(
+            db,
+            &task,
+            &json!({"gh_auth":{"status":"logged_in"}}),
+            Some(&[id.clone()])
+        )?
+        .is_empty());
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(count(&s, &task, "OWNER_ACTION_RESOLVED"), 1);
-    assert_eq!(latest(&s, &task, "OWNER_ACTION_RESOLVED")["by"], "task_terminal");
+    assert_eq!(
+        latest(&s, &task, "OWNER_ACTION_RESOLVED")["by"],
+        "task_terminal"
+    );
 }
-
 
 #[test]
 fn genuine_completion_closes_remaining_owner_action_without_granting_access() {
     let p = Project::new();
     let s = p.open();
-    lifecycle::TaskMachine::new(&s).create("answer", "One answer", "owner").unwrap();
+    lifecycle::TaskMachine::new(&s)
+        .create("answer", "One answer", "owner")
+        .unwrap();
     s.write(|db| {
         let found = obstacles::classify(&signals(Some("missing_access"), "GitHub is not logged in", &[], ""));
         let id = obstacles::open_obstacle_tx(db, "answer", &found, None, 0)?.unwrap();
@@ -558,7 +636,10 @@ fn genuine_completion_closes_remaining_owner_action_without_granting_access() {
         Ok(())
     }).unwrap();
     assert_eq!(count(&s, "answer", "OWNER_ACTION_RESOLVED"), 1);
-    assert_eq!(latest(&s, "answer", "OWNER_ACTION_RESOLVED")["state"], "COMPLETED");
+    assert_eq!(
+        latest(&s, "answer", "OWNER_ACTION_RESOLVED")["state"],
+        "COMPLETED"
+    );
 }
 
 #[test]
@@ -758,10 +839,15 @@ fn other_role_work_is_a_local_handoff_while_independent_nodes_remain_claimable()
 #[test]
 fn scoped_handoff_preserves_independent_nodes_and_replays_without_duplicate_assignment() {
     let (_p, s, task) = started();
-    plan(&s, &task, json!({"kind":"other_role_work","detail":"the explorer must collect the schema evidence"}));
+    plan(
+        &s,
+        &task,
+        json!({"kind":"other_role_work","detail":"the explorer must collect the schema evidence"}),
+    );
     s.write(|db| {
         obstacles::classify_failed_tx(db, &task)?;
         db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id=?", (json!({"tasks":[{"id":"a","role":"worker-backend-dev","objective":"A","dependencies":[],"scope":["src"]}],"verification":[]}).to_string(), &task))?;
+        lifecycle::event_tx(db, &task, "PLAN_ACCEPTED", json!({"revision":1,"outcome_order_contract":1}))?;
         assert!(obstacles::return_handoff_to_coordinator_tx(db, &task)?);
         let trigger = obstacles::handoff_trigger(db, &task)?.unwrap();
         assert_eq!((trigger.node.as_str(), trigger.assignment.as_str()), ("a", "asg-a"));
@@ -772,17 +858,54 @@ fn scoped_handoff_preserves_independent_nodes_and_replays_without_duplicate_assi
         assert_eq!(statuses, vec![("a".into(), "failed".into()), ("b".into(), "pending".into()), ("c".into(), "pending".into())]);
         Ok(())
     }).unwrap();
-    let credential = s.write(|db| {
-        let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&task],
-            |r| Ok(cortex_core::ownership::OwnerEpoch { owner:r.get(0)?, epoch:r.get(1)? }))?;
-        cortex_core::channels::issue_tx(db, &task, &owner, cortex_core::channels::Principal::Handoff { node:"a" })
-    }).unwrap();
+    let credential = s
+        .write(|db| {
+            let owner = db.query_row(
+                "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",
+                [&task],
+                |r| {
+                    Ok(cortex_core::ownership::OwnerEpoch {
+                        owner: r.get(0)?,
+                        epoch: r.get(1)?,
+                    })
+                },
+            )?;
+            cortex_core::channels::issue_tx(
+                db,
+                &task,
+                &owner,
+                cortex_core::channels::Principal::Handoff { node: "a" },
+            )
+        })
+        .unwrap();
     let args = json!({"node":"a","previous_assignment":"asg-a","role":"general","objective":"Collect the schema evidence in the assigned scope.","scope":["src"]});
-    let foreign = s.write(|db| obstacles::coordinator_handoff_retry_tx(db, &task, "foreign-channel", "foreign", &args));
+    let foreign = s.write(|db| {
+        obstacles::coordinator_handoff_retry_tx(db, &task, "foreign-channel", "foreign", &args)
+    });
     assert!(foreign.is_err());
-    let first = s.write(|db| obstacles::coordinator_handoff_retry_tx(db, &task, &credential.channel_id, "handoff-1", &args)).unwrap();
+    let first = s
+        .write(|db| {
+            obstacles::coordinator_handoff_retry_tx(
+                db,
+                &task,
+                &credential.channel_id,
+                "handoff-1",
+                &args,
+            )
+        })
+        .unwrap();
     assert_eq!(first["handoff"], true);
-    let replay = s.write(|db| obstacles::coordinator_handoff_retry_tx(db, &task, &credential.channel_id, "handoff-1", &args)).unwrap();
+    let replay = s
+        .write(|db| {
+            obstacles::coordinator_handoff_retry_tx(
+                db,
+                &task,
+                &credential.channel_id,
+                "handoff-1",
+                &args,
+            )
+        })
+        .unwrap();
     assert_eq!(replay, first);
     let unknown = s.write(|db| obstacles::coordinator_handoff_retry_tx(db, &task, &credential.channel_id, "unknown-receipt", &json!({"node":"a","previous_assignment":"missing","role":"general","objective":"x","scope":["src"]})));
     assert!(unknown.is_err());
@@ -791,14 +914,202 @@ fn scoped_handoff_preserves_independent_nodes_and_replays_without_duplicate_assi
             "SELECT t.state,n.status,n.role,(SELECT count(*) FROM runtime_events WHERE task_id=? AND type='ASSIGNMENT_RETRIED') FROM runtime_tasks t JOIN runtime_nodes n ON n.task_id=t.task_id AND n.node_id='a' WHERE t.task_id=?",
             (&task,&task), |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
         let previous_report: Option<String> = db.query_row("SELECT json_extract(payload_json,'$.previous_report') FROM runtime_events WHERE task_id=? AND type='ASSIGNMENT_RETRIED'", [&task], |r| r.get(0))?;
+        let contract: Option<i64> = db.query_row("SELECT json_extract(payload_json,'$.outcome_order_contract') FROM runtime_events WHERE task_id=? AND type='PLAN_AMENDED'", [&task], |r| r.get(0))?;
+        assert_eq!(contract, Some(1));
         assert_eq!((state,status,role,retries,previous_report), ("EXECUTING".into(),"pending".into(),"worker-general".into(),1,Some("r_aaaaaaaaaaaa".into())));
         Ok(())
     }).unwrap();
     s.write(|db| {
-        lifecycle::event_tx(db, &task, "HANDOFF_COORDINATOR_FALLBACK", json!({"revision":1,"node":"a","assignment_ref":"asg-a"}))?;
+        lifecycle::event_tx(
+            db,
+            &task,
+            "HANDOFF_COORDINATOR_FALLBACK",
+            json!({"revision":1,"node":"a","assignment_ref":"asg-a"}),
+        )?;
         assert!(obstacles::handoff_trigger(db, &task)?.is_none());
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
+}
+
+#[test]
+fn review_fix_handoff_retries_only_the_recorded_node_at_the_same_revision() {
+    let (_p, store, task) = started();
+    let node = "_fix_1_recheck_live";
+    let accepted = json!({"tasks":[{"id":"recheck_live","role":"worker-general","scope":["evidence"]}],
+        "verification":[],"routing":{(node):{"work_kind":"testing","competencies":["testing"]}}});
+    let credential = failed_review_fix(&store, &task, node, "worker-general", &accepted);
+    let retry = |key: &str, scope: Value| {
+        store.write(|db| {
+            obstacles::coordinator_handoff_retry_tx(
+                db,
+                &task,
+                &credential.channel_id,
+                key,
+                &json!({"node":node,"previous_assignment":"asg-a","role":"general",
+                "objective":"Recheck the live result and record evidence.","scope":scope}),
+            )
+        })
+    };
+    assert_eq!(
+        retry("prefix-alone", json!(["evidence"]))
+            .unwrap_err()
+            .code(),
+        "handoff_plan_node_missing"
+    );
+    store
+        .write(|db| {
+            lifecycle::event_tx(
+                db,
+                &task,
+                "REVIEW_CHANGES_REQUESTED",
+                json!({"revision":1,"review":"_review_1","fixes":[node]}),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        retry("outside", json!(["src/form.rs"])).unwrap_err().code(),
+        "handoff_scope_outside_assignment"
+    );
+    let receipt = retry("retry", json!(["evidence/browser"])).unwrap();
+    assert_eq!(
+        retry("retry", json!(["evidence/browser"])).unwrap(),
+        receipt
+    );
+    assert_eq!(receipt["revision"], 1);
+    assert_eq!(receipt["status"], "pending");
+    assert_eq!(count(&store, &task, "ASSIGNMENT_RETRIED"), 1);
+    assert_eq!(count(&store, &task, "PLAN_AMENDED"), 0);
+    assert_eq!(count(&store, &task, "HANDOFF_COORDINATOR_FALLBACK"), 0);
+    store
+        .read(|db| {
+            let (state, plan): (String, String) = db.query_row(
+                "SELECT state,plan_json FROM runtime_tasks WHERE task_id=?",
+                [&task],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(state, "EXECUTING");
+            assert_eq!(serde_json::from_str::<Value>(&plan)?, accepted);
+            let rows: Vec<(String, String)> = db
+                .prepare(
+                    "SELECT node_id,status FROM runtime_nodes WHERE task_id=? ORDER BY node_id",
+                )?
+                .query_map([&task], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            assert_eq!(
+                rows,
+                vec![
+                    (node.into(), "pending".into()),
+                    ("b".into(), "completed".into()),
+                    ("c".into(), "pending".into())
+                ]
+            );
+            let (scope, dependencies): (String, String) = db.query_row(
+            "SELECT scope_json,dependencies_json FROM runtime_nodes WHERE task_id=? AND node_id=?",
+            (&task, node), |r| Ok((r.get(0)?,r.get(1)?)),
+        )?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&scope)?,
+                json!(["evidence/browser"])
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(&dependencies)?,
+                json!(["_review_1"])
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn evidence_only_review_fix_handoff_records_the_out_of_scope_defect_for_recovery() {
+    let (_p, store, task) = started();
+    let node = "_fix_1_recheck_live";
+    let accepted = json!({"tasks":[],"verification":[]});
+    let credential = failed_review_fix(&store, &task, node, "worker-explorer", &accepted);
+    store
+        .write(|db| {
+            lifecycle::event_tx(
+                db,
+                &task,
+                "REVIEW_CHANGES_REQUESTED",
+                json!({"revision":1,"review":"_review_1","fixes":[node]}),
+            )
+        })
+        .unwrap();
+    let retry = json!({"node":node,"previous_assignment":"asg-a","role":"general",
+        "objective":"Repair browser back navigation.","scope":["evidence"]});
+    let call = |key: &str, args: &Value| {
+        store.write(|db| {
+            obstacles::coordinator_handoff_retry_tx(db, &task, &credential.channel_id, key, args)
+        })
+    };
+    assert_eq!(
+        call("elevate", &retry).unwrap_err().code(),
+        "handoff_read_only"
+    );
+    let recovery = json!({"node":node,"previous_assignment":"asg-a",
+        "objective":"Repair browser back navigation and repeat the live check.",
+        "scope":["src/form.rs"],"replan_reason":"Back navigation clears the saved status. The source change is outside the evidence scope."});
+    let receipt = call("scope-recovery", &recovery).unwrap();
+    assert_eq!(receipt["status"], "coordinator_recovery");
+    assert_eq!(call("scope-recovery", &recovery).unwrap(), receipt);
+    assert_eq!(count(&store, &task, "HANDOFF_COORDINATOR_FALLBACK"), 1);
+    assert_eq!(count(&store, &task, "ASSIGNMENT_RETRIED"), 0);
+    let event = latest(&store, &task, "HANDOFF_COORDINATOR_FALLBACK");
+    assert_eq!(event["node"], node);
+    assert_eq!(event["assignment_ref"], "asg-a");
+    assert_eq!(event["needed_scope"], json!(["src/form.rs"]));
+    assert_eq!(event["detail"], recovery["replan_reason"]);
+    assert_eq!(event["read_only"], true);
+    store
+        .read(|db| {
+            assert!(obstacles::handoff_trigger(db, &task)?.is_none());
+            assert!(!obstacles::has_local_handoff_failure(db, &task)?);
+            assert!(obstacles::unparked_failure(db, &task)?);
+            let row: (String, String, String) = db.query_row(
+                "SELECT status,role,scope_json FROM runtime_nodes WHERE task_id=? AND node_id=?",
+                (&task, node),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(
+                row,
+                (
+                    "failed".into(),
+                    "worker-explorer".into(),
+                    "[\"evidence\"]".into()
+                )
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn failed_review_fix(
+    store: &Store,
+    task: &str,
+    node: &str,
+    role: &str,
+    accepted: &Value,
+) -> cortex_core::channels::Credential {
+    plan(
+        store,
+        task,
+        json!({"kind":"other_role_work","detail":"The live check identified a defect while navigating back."}),
+    );
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id=?", (accepted.to_string(), task))?;
+        db.execute("UPDATE runtime_nodes SET node_id=?,role=?,scope_json='[\"evidence\"]',dependencies_json='[\"_review_1\"]'
+            WHERE task_id=? AND node_id='a'", (node, role, task))?;
+        db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id=? AND node_id='b'", [task])?;
+        db.execute("UPDATE runtime_nodes SET dependencies_json=? WHERE task_id=? AND node_id='c'",
+            (json!([node]).to_string(), task))?;
+        obstacles::classify_failed_tx(db, task)?;
+        assert!(obstacles::return_handoff_to_coordinator_tx(db, task)?);
+        let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [task],
+            |r| Ok(cortex_core::ownership::OwnerEpoch { owner:r.get(0)?, epoch:r.get(1)? }))?;
+        cortex_core::channels::issue_tx(db, task, &owner, cortex_core::channels::Principal::Handoff { node })
+    }).unwrap()
 }
 
 #[test]
@@ -806,7 +1117,16 @@ fn a_passing_rerun_does_not_decide_an_owner_stop_condition() {
     let s = signals(Some("owner_decision"),
         "The brief requires stopping on any failing command. It records an initial exit 1 and a passing identical rerun.", &[], "");
     let found = obstacles::classify(&s);
-    assert_eq!((found.class, found.rule), ("owner_decision", "blocker_owner_decision"), "{found:?}");
-    let real = signals(Some("owner_decision"), "Keep the v1 endpoint or remove it?", &[], "");
+    assert_eq!(
+        (found.class, found.rule),
+        ("owner_decision", "blocker_owner_decision"),
+        "{found:?}"
+    );
+    let real = signals(
+        Some("owner_decision"),
+        "Keep the v1 endpoint or remove it?",
+        &[],
+        "",
+    );
     assert_eq!(obstacles::classify(&real).class, "owner_decision");
 }

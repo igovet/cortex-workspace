@@ -1,4 +1,4 @@
-import { acceptedVersionSuffix, automaticQueueOf, boardPhase, deliverableWaitText, dependencyReady, descriptionLabel, isOpen, orderReasonText, plainModel, targetBranch } from "@cortex/workspace-domain";
+import { acceptedVersionSuffix, automaticQueueOf, boardPhaseForTask, deliverableWaitText, dependencyReady, descriptionLabel, isOpen, orderReasonText, plainModel } from "@cortex/workspace-domain";
 import type { Decision as TaskDecision, Check, CheckOutcome, EngineWeeklyUsage, HoldActor, LiveSprintGraph, Machine, OwnerHoldAction, Project, PlanningFailure, Sprint, SprintOrder, SprintOrderPending, SprintRunMode, Task, TaskStatus, Worker, WorkspaceState } from "@cortex/workspace-domain";
 import type { Scope } from "./router";
 import { share } from "./stable";
@@ -11,6 +11,12 @@ export const sprintModeDescription: Record<SprintRunMode, string> = {
   hybrid: "The queue runs one task at a time in dependency order. You confirm each merge.",
   automatic: "Tasks go to Done on their own in the current branch. You answer work questions and permission requests, and review blocked results.",
 };
+
+export function describeSprintMode(mode: SprintRunMode, hasGit?: boolean): string {
+  if (hasGit === false && mode === "hybrid") return "The queue runs one task at a time in dependency order. You confirm each task’s result.";
+  if (hasGit === false && mode === "automatic") return "Tasks finish automatically in the project folder. You answer work questions and permission requests, and review blocked results.";
+  return sprintModeDescription[mode];
+}
 
 export const staleResult = (task: Task) => !!task.result &&
   // A check receipt is not the final result's workspace identity.
@@ -49,11 +55,12 @@ export type OwnerHold = {
   holdId?: string;
 };
 export function ownerHold(view: ReviewHoldView): OwnerHold | null {
-  if (view.unknown || view.task.status === "done" || view.task.status === "closed_unverified" || view.task.archive) return null;
+  if (view.unknown || view.task.status === "closed_unverified" || view.task.archive) return null;
   const sprint = view.sprint, hold = automaticQueueOf(sprint);
   if (sprint && hold?.nextActor && hold.taskId === view.id && sprint.queueState === "paused")
     return { source: "queue", mode: sprint.runMode, sprintId: sprint.id, code: hold.code, nextActor: hold.nextActor, reason: hold.reason,
       asks: hold.asks ?? [], actions: hold.ownerActions ?? [], allowed: typeof hold.allowedAt === "number", ...(hold.holdId ? { holdId: hold.holdId } : {}) };
+  if (view.task.status === "done") return null;
   // A queue that runs decides itself first: a failed member goes back to its agent before anyone is asked.
   if (sprint && sprint.runMode !== "manual" && sprint.queueState === "running") return null;
   const facts = view.task.reviewActions;
@@ -227,13 +234,13 @@ export type TaskView = {
   target: string; workers: Worker[]; running: number;
   resourceFact?: Fact;
   waitFact?: Fact;
-  filesWait?: { text: string; link?: { taskId: string; title: string; before: string; after: string } };
+  filesWait?: { text: string; paths?: string[]; holderTitle?: string; link?: { taskId: string; title: string; before: string; after: string } };
   automaticFact?: Fact; liveDecision?: TaskDecision; ownerDecision?: TaskDecision; ownerIntegration?: NonNullable<Sprint["automaticQueue"]>;
 };
 export type ProjectSummary = {
   project: Project; machine: Machine; offline: boolean; views: TaskView[];
   counts: Record<ColumnId, number>; archived: number; conflicts: number; worktrees: number;
-  sprints: Sprint[]; at: number | null; signal: { text: string; tone: string } | null;
+  sprints: Sprint[]; at: number | null; signal: { text: string; tone: string; badge?: { name: string; count: number; icon: string } } | null;
 };
 /** `views` are the tasks the lists show; `planning` the tasks that plan a sprint, read only inside that sprint. `byId` holds both. */
 export type WorkspaceIndex = {
@@ -455,12 +462,26 @@ export function deletionState(index: WorkspaceIndex, sprint: Sprint) {
 export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyMap<string, SprintOrder> = NO_ORDERS, held: ReadonlySet<string> = NONE_HELD): WorkspaceIndex {
   const projects = new Map(state.projects.map(p => [p.id, p]));
   const machines = new Map(state.machines.map(m => [m.id, m]));
-  const sprints = new Map(state.sprints.filter(onView).map(s => [s.id, s]));
+  const sprintRows = state.sprints.filter(onView);
+  const sprintById = new Map(state.sprints.map(s => [s.id, s]));
+  const sprints = new Map(sprintRows.map(s => [s.id, s]));
+  const sprintByProject = new Map<string, Sprint[]>();
+  const memberSprints = new Map<string, Map<string, Sprint>>();
+  for (const sprint of sprintRows) {
+    const own = sprintByProject.get(sprint.projectId);
+    if (own) own.push(sprint); else sprintByProject.set(sprint.projectId, [sprint]);
+    let members = memberSprints.get(sprint.projectId);
+    if (!members) memberSprints.set(sprint.projectId, members = new Map());
+    for (const taskId of sprint.taskIds) if (!members.has(taskId)) members.set(taskId, sprint);
+  }
   const tasks = new Map(state.tasks.map(t => [t.id, t]));
   const last = new Map<string, string>();
   for (const event of state.events) if (event.occurredAt) last.set(event.taskId, event.occurredAt);
   const workers = new Map<string, Worker[]>();
-  for (const worker of state.workers) workers.set(worker.taskId, [...(workers.get(worker.taskId) ?? []), worker]);
+  for (const worker of state.workers) {
+    const own = workers.get(worker.taskId);
+    if (own) own.push(worker); else workers.set(worker.taskId, [worker]);
+  }
   const ready = (id: string, mode?: SprintRunMode) => { const t = tasks.get(id); return !!t && dependencyReady(t, mode); };
   const sessions = new Map(state.sessions.map(session => [session.taskId, session]));
   const title = (id: string) => tasks.get(id)?.title ?? "another task";
@@ -477,12 +498,12 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
   const views = state.tasks.map((task): TaskView => {
     const project = projects.get(task.projectId)!, machine = machines.get(project.machineId)!;
     // The sprint editor's ordered membership is authoritative, including older task projections without a reverse link.
-    const sprint = state.sprints.find(s => onView(s) && s.projectId === task.projectId && s.taskIds.includes(task.id))
+    const sprint = memberSprints.get(task.projectId)?.get(task.id)
       ?? (task.sprintId ? sprints.get(task.sprintId) ?? null : null);
     // The task's own state and its workers come from separate reads. When the workers' read could not be refreshed, a worker
     // last seen running under a task that has since ended is not confirmed: it never shows as working or counts as running.
     const ended = ["review", "ready_to_merge", "done", "closed_unverified", "failed", "cancelled", "paused"].includes(task.status);
-    const phase = boardPhase(state, task.id);
+    const phase = boardPhaseForTask(task, machine.connection);
     const own = (workers.get(task.id) ?? []).map((worker): Worker => {
       const w: Worker = ended && (worker.status === "working" || worker.status === "waiting_you")
         ? { ...worker, status: "unknown", now: null, runningSince: null, stale: true } : worker;
@@ -507,7 +528,8 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
       return w;
     }).reverse();
     // The machine lists workers oldest first; every screen shows the newest one on top, so the order is turned once, here.
-    const running = own.filter(w => w.status === "working" && !w.resourceWait && !w.waitLabel).length, target = targetBranch(state, task);
+    const running = own.filter(w => w.status === "working" && !w.resourceWait && !w.waitLabel).length;
+    const target = task.targetBranch ?? (task.sprintId ? sprintById.get(task.sprintId)?.targetBranch : null) ?? project.defaultBranch;
     const unknown = phase === "unknown";
     const resourceLabel = !unknown && phase !== "archive" && task.process === "live" && task.status === "working"
       ? task.warnings?.map(resourceWaitLabel).find(Boolean) : undefined;
@@ -519,10 +541,10 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
       const holder = context && tasks.get(context.holderTaskId);
       if (context && holder && holder.id !== task.id && holder.projectId === task.projectId) {
         const before = "Waiting for the task “", after = `” to release ${context.releaseTarget}`;
-        filesWait = { text: before + holder.title + after,
+        filesWait = { text: before + holder.title + after, paths: context.paths, holderTitle: holder.title,
           ...(!holder.planningSprintId ? { link: { taskId: holder.id, title: holder.title, before, after } } : {}) };
       } else {
-        filesWait = { text: humanStatus(task.filesWait ? task.filesWait.message : task.issue, "Waiting for another task to release files") };
+        filesWait = { text: humanStatus(task.filesWait ? task.filesWait.message : task.issue, "Waiting for another task to release files"), paths: context?.paths };
       }
     }
     const capacityWarning = task.warnings?.find(w => w === "waiting_for_provider_capacity" || w === "waiting_for_engine_capacity");
@@ -531,7 +553,11 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
     const externalWait = task.orchestrationWaits?.find(w => w.reason === "external_outage");
     const externalFact: Fact | undefined = !unknown && task.process === "live" && running === 0 && externalWait
       ? { text: "Waiting for service", tone: "st-warn", icon: "hourglass" } : undefined;
-    const waitFact: Fact | undefined = resourceFact ?? capacityFact ?? (filesWait ? { text: filesWait.text, tone: "st-warn", icon: "hourglass" } : externalFact);
+    const waitingFact: Fact | undefined = resourceFact ?? capacityFact ?? (filesWait ? { text: filesWait.text, tone: "st-warn", icon: "hourglass" } : externalFact);
+    // A wait can belong to one assignment while another is still progressing.
+    const waitFact: Fact | undefined = waitingFact && running > 0 && task.status === "working"
+      ? { ...waitingFact, text: `Work continues; ${waitingFact.text.charAt(0).toLowerCase()}${waitingFact.text.slice(1)}` }
+      : waitingFact;
     const queue = automaticQueueOf(sprint);
     const ownerIntegration = !unknown && phase !== "archive" && task.status === "ready_to_merge" && queue?.kind === "owner_integration" && queue.taskId === task.id ? queue : undefined;
     // Only a real pending question or permission is actionable, not a recovery's text or coarse native "waiting" phase.
@@ -540,7 +566,9 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
     const ownerDecision = sprint?.runMode === "automatic" ? liveDecision : undefined;
     const automaticFact = !unknown && !ownerIntegration && !ownerDecision ? automaticStatusFact(task, sprint) : undefined;
     const acceptanceHold = automaticAcceptanceHold({ id: task.id, sprint, task, unknown });
-    const column = phase === "archive" || phase === "closed_unverified" ? phase : ownerIntegration ? "merge" : ownerDecision || acceptanceHold ? "needs"
+    const unknownEffectHold = !unknown && task.status !== "done" && sprint?.queueState === "paused" && queue?.taskId === task.id
+      && queue.kind === "settlement_blocked" && queue.code === "task_effects_unsettled" && queue.nextActor === "owner" && queue.needsOwner;
+    const column = phase === "archive" || phase === "closed_unverified" ? phase : ownerIntegration ? "merge" : ownerDecision || acceptanceHold || unknownEffectHold ? "needs"
       : automaticFact || (unknown && sprint?.runMode === "automatic" && task.status !== "done" && task.status !== "draft") ? "work"
       : STATUS_COLUMN[phase === "unknown" ? task.status : phase];
     const fact: Fact = !unknown ? ownerDecision ? { text: ownerDecision.text, tone: "st-warn", icon: ownerDecision.kind === "permission" ? "shield" : "question" }
@@ -557,22 +585,28 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
   // A sprint's planning task reads only on its sprint: no list, count, badge or search below sees it.
   const hidden = planningTaskIds(state);
   const listed = hidden.size ? views.filter(v => !hidden.has(v.id)) : views, planning = hidden.size ? views.filter(v => hidden.has(v.id)) : [];
+  const projectViews = new Map<string, TaskView[]>();
+  for (const view of listed) {
+    const own = projectViews.get(view.project.id);
+    if (own) own.push(view); else projectViews.set(view.project.id, [view]);
+  }
   const summaries = new Map<string, ProjectSummary>(state.projects.map(project => {
     const machine = machines.get(project.machineId)!, offline = machine.connection !== "connected";
-    const own = listed.filter(v => v.project.id === project.id), active = own.filter(v => v.column !== "archive");
+    const own = projectViews.get(project.id) ?? [], active = own.filter(v => v.column !== "archive");
     const counts = Object.fromEntries(COLUMNS.map(c => [c.id, active.filter(v => v.column === c.id).length])) as Record<ColumnId, number>;
     const conflicts = active.filter(v => v.task.conflict !== "none").length;
     const needsOwner = active.filter(needsOwnerInSidebar).length;
+    const counted = (name: string, count: number, icon: string, tone: string) => ({ text: `${name} ${count}`, tone, badge: { name, count, icon } });
     const signal = offline ? { text: "Offline", tone: "muted" }
-      : conflicts ? { text: conflicts === 1 ? "Conflict" : `Conflicts ${conflicts}`, tone: "st-bad" }
-      : needsOwner ? { text: `Needs you ${needsOwner}`, tone: "st-warn" }
-      : counts.review ? { text: `In review ${counts.review}`, tone: "st-warn" }
-      : counts.merge ? { text: `Ready to finish ${counts.merge}`, tone: "st-warn" } : null;
+      : conflicts ? counted(conflicts === 1 ? "Conflict" : "Conflicts", conflicts, "alert", "st-bad")
+      : needsOwner ? counted("Needs you", needsOwner, "question", "st-warn")
+      : counts.review ? counted("In review", counts.review, "eye", "st-warn")
+      : counts.merge ? counted("Ready to finish", counts.merge, "merge", "st-warn") : null;
     const worktrees = active.filter(v => v.task.checkout.kind === "worktree" && ["needs", "work", "review", "merge"].includes(v.column)).length;
     const at = own.reduce<number | null>((max, v) => v.at !== null && (max === null || v.at > max) ? v.at : max, null);
     return [project.id, {
       project, machine, offline, views: active, counts, archived: own.length - active.length, conflicts, worktrees,
-      sprints: state.sprints.filter(s => onView(s) && s.projectId === project.id), at, signal,
+      sprints: sprintByProject.get(project.id) ?? [], at, signal,
     }];
   }));
   return { now, state, views: listed, planning, byId: new Map(views.map(v => [v.id, v])), summaries, archive: listed.filter(v => v.column === "archive"), orders };
@@ -619,7 +653,7 @@ export const awaitsOwner = (view: TaskView) => !view.unknown && (view.column ===
  *  one waits in Needs you and says it is paused. */
 export function sideWord(view: TaskView): string {
   if (automaticQueueOf(view.sprint)?.taskId === view.id && view.sprint?.automaticQueue?.needsOwner) return "Needs you";
-  if (view.column === "work" && view.waitFact) return view.resourceFact?.text ?? "Waiting";
+  if (view.column === "work" && view.waitFact) return view.running > 0 ? "Working" : view.resourceFact?.text ?? "Waiting";
   if (view.automaticFact) {
     if (view.task.status === "review") return "Checking";
     if (view.task.status === "ready_to_merge") return "Finishing";
@@ -645,6 +679,9 @@ export function decisionOf(view: TaskView): Decision {
   const base = { key: `task:${view.id}`, where: placed(view.machine, `${view.project.name} / ${task.title}`), view, project: view.project, sprintId: null, at: view.at };
   if (view.ownerDecision) return { ...base, kind: view.ownerDecision.kind === "permission" ? "Permission" : "Question",
     icon: view.fact.icon ?? "question", tone: "st-warn", ask: view.ownerDecision.text };
+  const hold = ownerHold(view);
+  if (hold?.code === "task_effects_unsettled" && hold.nextActor === "owner")
+    return { ...base, kind: "Decision", icon: "alert", tone: "st-warn", ask: humanStatus(hold.reason) };
   if (automaticAcceptanceHold(view)) return { ...base, kind: "Verification", icon: "alert", tone: "st-warn", ask: view.fact.text };
   if (task.conflict !== "none") return { ...base, kind: "Conflict", icon: "alert", tone: "st-bad", ask: `Merge conflict with ${view.target}` };
   // The domain keeps the waiting reason as text, so the row label follows it rather than a separate kind.

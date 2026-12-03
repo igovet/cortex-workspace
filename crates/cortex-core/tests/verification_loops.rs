@@ -171,10 +171,34 @@ fn a_worker_pass_of_the_same_command_on_the_same_bytes_is_found() {
     .unwrap();
     s.read(|db| {
         let argv = ["bash".to_owned(), "scripts/test-integration.sh".to_owned()];
-        assert!(worker_passed_tx(db, "t", &argv, &[digest], &serde_json::Value::Null)?);
-        assert!(worker_passed_tx(db, "t", &argv, &["", digest], &serde_json::Value::Null)?);
-        assert!(!worker_passed_tx(db, "t", &argv, &[&"b".repeat(64)], &serde_json::Value::Null)?);
-        assert!(!worker_passed_tx(db, "t", &["bash".to_owned()], &[digest], &serde_json::Value::Null)?);
+        assert!(worker_passed_tx(
+            db,
+            "t",
+            &argv,
+            &[digest],
+            &serde_json::Value::Null
+        )?);
+        assert!(worker_passed_tx(
+            db,
+            "t",
+            &argv,
+            &["", digest],
+            &serde_json::Value::Null
+        )?);
+        assert!(!worker_passed_tx(
+            db,
+            "t",
+            &argv,
+            &[&"b".repeat(64)],
+            &serde_json::Value::Null
+        )?);
+        assert!(!worker_passed_tx(
+            db,
+            "t",
+            &["bash".to_owned()],
+            &[digest],
+            &serde_json::Value::Null
+        )?);
         assert!(worker_passed_tx(
             db,
             "t",
@@ -234,7 +258,9 @@ fn an_interrupted_verification_is_settled_unknown_and_rerun_by_the_runtime() {
 /// question (no model call) naming the command and the reason in plain words.
 fn exhaust_environment_waits(s: &Store) -> String {
     let argv = json!(["scripts/cortex-xtask.sh", "test-fast", "--only", "cargo"]);
-    let ru = s.read(|db| Ok(lifecycle::domain::task_language_tx(db, "t")? == "ru")).unwrap();
+    let ru = s
+        .read(|db| Ok(lifecycle::domain::task_language_tx(db, "t")? == "ru"))
+        .unwrap();
     s.write(|db| {
         db.execute(
             "UPDATE runtime_tasks SET state='VERIFYING' WHERE task_id='t'",
@@ -292,14 +318,20 @@ fn exhaust_environment_waits(s: &Store) -> String {
     );
     if ru {
         assert!(text.contains("итоговая проверка"), "{text}");
-        assert!(text.contains("Среда выполнения автоматически повторила проверку через 1, 2, 5 и 10 минут"), "{text}");
+        assert!(
+            text.contains(
+                "Среда выполнения автоматически повторила проверку через 1, 2, 5 и 10 минут"
+            ),
+            "{text}"
+        );
     } else {
         assert!(text.contains("its output never reached its end"), "{text}");
-        assert!(text.contains("The runtime itself ran it again after 1, 2, 5 and 10 minutes"), "{text}");
+        assert!(
+            text.contains("The runtime itself ran it again after 1, 2, 5 and 10 minutes"),
+            "{text}"
+        );
     }
-    assert_eq!(
-        serde_json::from_str::<Value>(&options).unwrap(),
-        {
+    assert_eq!(serde_json::from_str::<Value>(&options).unwrap(), {
         let labels = if ru {
             json!([
                 "Повторить сейчас: начать новый круг всех стратегий",
@@ -315,11 +347,15 @@ fn exhaust_environment_waits(s: &Store) -> String {
                 "Retry later: try again automatically in 30 minutes",
             ])
         };
-        let mut expected = labels.as_array().unwrap().iter().map(|l| json!({"label":l})).collect::<Vec<_>>();
+        let mut expected = labels
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| json!({"label":l}))
+            .collect::<Vec<_>>();
         expected[3]["recommended"] = json!(true);
         json!(expected)
-    },
-    );
+    },);
     let requested = events(s, "USER_QUESTION_REQUESTED");
     assert_eq!(requested.len(), 1);
     assert_eq!(
@@ -339,17 +375,35 @@ fn exhaust_environment_waits(s: &Store) -> String {
 fn russian_verification_environment_question_and_disclosure_use_effective_language() {
     let (_p, s, _, _) = setup();
     s.write(|db| {
-        lifecycle::event_tx(db, "t", "NATIVE_START_ADMITTED", json!({"goal":"Исправить проверку"}))?;
-        lifecycle::event_tx(db, "t", "NATIVE_TASK_SETTINGS", json!({"settings":{"language":"auto"}}))?;
+        lifecycle::event_tx(
+            db,
+            "t",
+            "NATIVE_START_ADMITTED",
+            json!({"goal":"Исправить проверку"}),
+        )?;
+        lifecycle::event_tx(
+            db,
+            "t",
+            "NATIVE_TASK_SETTINGS",
+            json!({"settings":{"language":"auto"}}),
+        )?;
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let question = exhaust_environment_waits(&s);
-    let owed = answer(&s, &question, "Принять без проверки: отметить как непроверенное и завершить задачу");
+    let owed = answer(
+        &s,
+        &question,
+        "Принять без проверки: отметить как непроверенное и завершить задачу",
+    );
     assert_eq!(owed.evidence["owner_choice"], "accept_unverified");
     let broken = events(&s, "LOOP_BROKEN");
     let limit = &broken.last().unwrap()["limits"][0];
     assert_eq!(limit["outcome"], "unverified");
-    assert!(limit["blocker"].as_str().unwrap().contains(&format!("(вопрос {question})")));
+    assert!(limit["blocker"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("(вопрос {question})")));
     assert!(events(&s, "VERIFICATION_PASSED").is_empty());
 }
 
@@ -442,9 +496,13 @@ fn an_accepted_environment_failure_is_a_disclosed_limit_never_a_pass() {
         .next()
         .unwrap();
     assert_eq!(
-        s.write(|db| submit_synthesis_tx(db, "t", &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done"})))
-            .unwrap_err()
-            .code(),
+        s.write(|db| submit_synthesis_tx(
+            db,
+            "t",
+            &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done"})
+        ))
+        .unwrap_err()
+        .code(),
         "synthesis_gaps_undisclosed"
     );
     s.write(|db| {
@@ -751,8 +809,14 @@ fn a_former_runtime_message_a_coordinator_already_carried_no_longer_holds_comple
     })
     .unwrap();
     verify(&s, &o, &e, "pass", 0);
-    s.write(|db| submit_synthesis_tx(db, "t", &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done"})))
-        .unwrap();
+    s.write(|db| {
+        submit_synthesis_tx(
+            db,
+            "t",
+            &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done"}),
+        )
+    })
+    .unwrap();
     // The synthesis was a coordinator turn after the message: delivered.
     s.write(|db| complete_tx(db, "t", &e)).unwrap();
     assert_eq!(state(&s), "COMPLETED");
@@ -780,8 +844,14 @@ fn a_former_runtime_message_newer_than_every_coordinator_turn_is_named() {
     })
     .unwrap();
     verify(&s, &o, &e, "pass", 0);
-    s.write(|db| submit_synthesis_tx(db, "t", &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done"})))
-        .unwrap();
+    s.write(|db| {
+        submit_synthesis_tx(
+            db,
+            "t",
+            &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done"}),
+        )
+    })
+    .unwrap();
     s.write(|db| {
         db.execute("INSERT INTO task_events(task_id,event_type,dedup_key,payload_json,origin,created_at,consumed_by,superseded)
             VALUES ('t','user_message','late',?,'user','2999-01-01T00:00:00.000000+00:00',NULL,0)",
@@ -840,9 +910,13 @@ fn a_loop_broken_limit_must_be_disclosed_by_the_final_result() {
     );
     verify(&s, &o, &e, "pass", 0);
     assert_eq!(
-        s.write(|db| submit_synthesis_tx(db, "t", &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done"})))
-            .unwrap_err()
-            .code(),
+        s.write(|db| submit_synthesis_tx(
+            db,
+            "t",
+            &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done"})
+        ))
+        .unwrap_err()
+        .code(),
         "synthesis_gaps_undisclosed"
     );
     s.write(|db| submit_synthesis_tx(db, "t", &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done","not_verified":[

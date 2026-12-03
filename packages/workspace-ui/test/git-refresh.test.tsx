@@ -242,3 +242,19 @@ it("shows a safe timeout reason, backs off, retries on demand and shows no repos
   await settled();
   expect(app.show()).toContain("This project has no Git repository");
 });
+
+it("drops a cached Git branch when the project board reopens after external Git removal", async () => {
+  const app = await openUnknownGit();
+  await vi.advanceTimersByTimeAsync(60);
+  app.finish("p", app.loaded("p", "master"));
+  await settled();
+  expect(app.show()).toContain("master");
+
+  app.navigate(`${HOME}/p/p/board`);
+  await settled();
+  expect(document.querySelector('[aria-label="Current branch: master"]')).toBeTruthy();
+  const previous = app.loaded("p", "master").result;
+  app.finish("p", { ok: true, result: { ...previous, hasGit: false, openBranch: "", defaultBranch: "", checkouts: [] } });
+  await settled();
+  expect(document.querySelector('[aria-label="Current branch: master"]')).toBeNull();
+});

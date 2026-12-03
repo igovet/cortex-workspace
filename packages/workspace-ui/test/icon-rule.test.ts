@@ -33,13 +33,16 @@ describe("shared icon rule", () => {
 });
 
 describe("icon masks", () => {
-  // `contain` fills the box exactly only for a square tile; every icon artwork stays inside the half-pixel margin of the fill
-  // (checked by rendering the whole set at 16, 14 and 12 px with and without the inset: identical pixels).
+  // Both source grids must stay square so that `contain` scales each mask uniformly.
+  // The shared rule above independently protects the half-pixel inset at each rendered size.
   const masks = [...(mockup + "\n" + workspace).matchAll(/^\.i-([a-z0-9-]+)\{--m:url\("data:image\/svg\+xml,([^"]*)"\)\}/gm)];
   it("finds the icon set", () => {
     expect(masks.length).toBeGreaterThan(80);
   });
-  it.each(masks.map(m => [m[1], m[2]]))("%s is a 24 x 24 tile", (_name, svg) => {
-    expect(svg).toMatch(/viewBox='0 0 24 24'/);
+  it.each(masks.map(m => [m[1], m[2]]))("%s uses a square 16 or 24 unit viewBox", (_name, svg) => {
+    const root = new DOMParser().parseFromString(decodeURIComponent(svg), "image/svg+xml").documentElement;
+    expect(root.localName).toBe("svg");
+    expect(root.namespaceURI).toBe("http://www.w3.org/2000/svg");
+    expect(["0 0 16 16", "0 0 24 24"]).toContain(root.getAttribute("viewBox"));
   });
 });

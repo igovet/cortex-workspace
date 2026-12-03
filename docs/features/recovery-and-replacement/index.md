@@ -116,7 +116,10 @@ cancelling it; step 3 then records its interrupted workers as
 `recovery_worker_lost`, and a restarted runtime never re-dispatches the old
 delegation request. Such a worker is retried with the failure class `worker_lost`. The retry
 falls under the transient-failure retry window, not the ordinary retry limit,
-and it never raises the model tier. See
+and it never raises the model tier. If only delayed work can proceed, the
+driver waits for the earliest eligible retry, an owner or scheduling change,
+or cancellation. The scheduler checks readiness before the driver collects
+the execution manifest needed to enter review. See
 [failures and disconnects](../failures-and-cancellation/index.md#4-disconnect).
 
 ## Cross-process liveness
@@ -240,8 +243,15 @@ included, so a closed task can be deleted):
   output cannot be verified), an earlier boot, a lost supervisor whose payload
   process group (recorded in its status after launch) has no member, or, for an unsupervised
   outside command, neither its exact process nor any member of its process
-  group. An outside command receipt changes only once its channel can no
-  longer act. Commands the service still runs or observes are never touched.
+  group. A waiting worker can also recover a finished receipt after the live
+  command monitor ends. The live scheduler leaves commands with active
+  observers alone until the supervisor's finished status has been waiting for
+  import for at least two minutes.
+  For a legacy outside command without a process identity, the runtime can
+  use another process observation from the same retired native channel
+  when it identifies a single earlier boot in the local machine's journal.
+  This clears the process wait. The exit and effects stay unknown, and any
+  accepted result still needs evidence from its own revision.
   Such a receipt is `settled: true`, `complete: false` with `outcome:
   "unknown"` and its `settlement_evidence`: it never counts as a passed check,
   the request is never run again, and close-as-is, repair and resume no longer
@@ -286,6 +296,14 @@ held for the same reason, or a worker wait already marked lost, records
 nothing again on the next restart. Startup restores an existing owner wait
 without recording a resume for the unchanged wait.
 
+For an Automatic or Hybrid sprint paused at result acceptance, the queue
+rechecks the saved result and current verification evidence. When those
+requirements pass and the task's effects are known, the queue can accept the
+existing execution and clear the pause without restarting the task or
+recording an owner acknowledgement. If checks still block acceptance, the
+queue refreshes the owner's decision from those checks. Reopening work from
+a saved acceptance hold requires the recorded repair approval.
+
 A finished desktop task the retired host ran is adopted too (`NATIVE_TASK_ADOPTED`
 with `finished: true`, nothing replayed): a new owner epoch fences the old host
 and its execution follows, so Request changes, messages and Close work on it.
@@ -302,6 +320,17 @@ computer lets the next recovery settle it.
 Once settled, the runtime continues the task by itself (an owner message waits
 for that boundary), an answered stop question an earlier version stored
 relaunches it, and a closed task can be deleted.
+
+## Worker answer deliveries during restart recovery
+
+A claimed worker-answer delivery is never replayed after restart. An
+unconfirmed delivery blocks recovery only when it belongs to the task's current
+plan revision and execution or review phase, and its exact assignment and
+provisioning attempt still match a running node with no result. For a paused
+task, recovery uses its saved phase. A delivery from an older revision or phase,
+a superseded attempt, or a finished node remains in wait history as orphaned
+evidence; it neither blocks the current step nor authorizes another send. A
+matching current delivery remains an unknown outcome and keeps recovery held.
 
 ## Crash boundaries
 

@@ -64,6 +64,8 @@ pub struct DraftBinding {
 pub struct FilesWait {
     pub holder_task_id: String,
     pub release_target: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,7 +87,35 @@ pub struct HistoryRow {
     pub recorded_at: String,
     pub availability: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_turn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_closed: Option<bool>,
+    /// Exact decision opening position when this message is bracketed by its question and turn settlement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question_context_sequence: Option<Version>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_dispatch: Option<WorkerDispatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_start: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkerDispatch {
+    pub worker_id: String,
+    pub attempt_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<WorkerDispatchRoute>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkerDispatchRoute {
+    pub engine: String,
+    pub model: String,
+    pub effort: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_label: Option<String>,
 }
 /// Body-free history metadata for one confirmed task in a native delta.
 /// Its position is the source high watermark of a history page, not the
@@ -127,7 +157,9 @@ impl HistoryFollowRequest {
             return Err("invalid_page_limit");
         }
         if self.cursor.as_ref().is_some_and(|cursor| {
-            self.generation.is_none() || cursor.len() > 256 || !cursor.starts_with("nt1.")
+            self.generation.is_none()
+                || cursor.len() > 256
+                || !cursor.starts_with("nt1.")
                 || cursor.chars().any(char::is_whitespace)
         }) {
             return Err("invalid_cursor");
@@ -217,7 +249,9 @@ impl ReadReply {
             QueryReply::Task(t) | QueryReply::State(t) => check(t)?,
             QueryReply::TaskDescription(detail) => {
                 crate::core::identity(&detail.task_id)?;
-                if detail.version.get() == 0 || detail.description.chars().count() > crate::TEXT_CHARACTERS {
+                if detail.version.get() == 0
+                    || detail.description.chars().count() > crate::TEXT_CHARACTERS
+                {
                     return Err("invalid_task_description");
                 }
             }
@@ -265,7 +299,34 @@ pub fn owner_read_op(op: &str, params: &serde_json::Value) -> bool {
             | "product.board"
             | "workers"
             | "command.output"
+            | "edit.diff"
     ) || (op == "product.sprint" && params["action"] == "live_graph")
+}
+
+/// The additive board method pairs the existing typed projection with the
+/// saved board presentation read at its watermark.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BoardSnapshotReply {
+    pub projection: ReadReply,
+    pub board_product: serde_json::Value,
+}
+
+impl BoardSnapshotReply {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.projection.validate()?;
+        let QueryReply::Board(board) = &self.projection.data else {
+            return Err("invalid_board_snapshot");
+        };
+        if board.high_watermark != self.projection.high_watermark
+            || board.next_cursor.is_some()
+            || !self.board_product["tasks"].is_object()
+            || !self.board_product["sprints"].is_array()
+        {
+            return Err("invalid_board_snapshot");
+        }
+        Ok(())
+    }
 }
 
 /// Whether a service request is a read a client waits for without a deadline: the board
@@ -273,8 +334,15 @@ pub fn owner_read_op(op: &str, params: &serde_json::Value) -> bool {
 /// owner-prompt lists, and every `machine.call` owner read ([`owner_read_op`]).
 pub fn read_request(method: &str, params: &serde_json::Value) -> bool {
     match method {
-        "native.query" | "native.board" | "projects.list" | "projects.status"
-        | "service.capabilities" | "askpass.list" | "owner_actions.list" | "remote.status" => true,
+        "native.query"
+        | "native.board"
+        | "native.board.snapshot"
+        | "projects.list"
+        | "projects.status"
+        | "service.capabilities"
+        | "askpass.list"
+        | "owner_actions.list"
+        | "remote.status" => true,
         "workspace" => params.get("payload").is_none(),
         "machine.call" => params["op"]
             .as_str()
@@ -291,7 +359,9 @@ pub fn owner_accept_op(op: &str, params: &serde_json::Value) -> bool {
 
 pub fn owner_accept_request(method: &str, params: &serde_json::Value) -> bool {
     method == "machine.call"
-        && params["op"].as_str().is_some_and(|op| owner_accept_op(op, &params["params"]))
+        && params["op"]
+            .as_str()
+            .is_some_and(|op| owner_accept_op(op, &params["params"]))
 }
 
 #[cfg(test)]
@@ -300,15 +370,40 @@ mod read_request_tests {
     use serde_json::json;
     #[test]
     fn reads_are_classified_and_actions_are_not() {
-        assert!(read_request("machine.call", &json!({"op":"product.facts","projectId":"p","params":{}})));
-        assert!(read_request("machine.call", &json!({"op":"workers","params":{"workerId":"coordinator:x"}})));
-        assert!(read_request("machine.call", &json!({"op":"product.sprint","params":{"action":"live_graph"}})));
-        assert!(read_request("workspace", &json!({"operation":"history.page"})));
+        assert!(read_request(
+            "machine.call",
+            &json!({"op":"product.facts","projectId":"p","params":{}})
+        ));
+        assert!(read_request(
+            "machine.call",
+            &json!({"op":"workers","params":{"workerId":"coordinator:x"}})
+        ));
+        assert!(read_request(
+            "machine.call",
+            &json!({"op":"product.sprint","params":{"action":"live_graph"}})
+        ));
+        assert!(read_request(
+            "workspace",
+            &json!({"operation":"history.page"})
+        ));
         assert!(read_request("native.board", &json!({})));
-        assert!(!read_request("machine.call", &json!({"op":"product.sprint","params":{"action":"delete"}})));
-        assert!(!read_request("machine.call", &json!({"op":"product.task","params":{"action":"close"}})));
-        assert!(!read_request("machine.call", &json!({"op":"git","params":{}})));
-        assert!(!read_request("workspace", &json!({"operation":"tasks.start","payload":{}})));
+        assert!(read_request("native.board.snapshot", &json!({})));
+        assert!(!read_request(
+            "machine.call",
+            &json!({"op":"product.sprint","params":{"action":"delete"}})
+        ));
+        assert!(!read_request(
+            "machine.call",
+            &json!({"op":"product.task","params":{"action":"close"}})
+        ));
+        assert!(!read_request(
+            "machine.call",
+            &json!({"op":"git","params":{}})
+        ));
+        assert!(!read_request(
+            "workspace",
+            &json!({"operation":"tasks.start","payload":{}})
+        ));
         assert!(!read_request("executions.prompt", &json!({})));
         assert!(!read_request("service.status", &json!({})));
     }

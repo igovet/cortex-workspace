@@ -43,27 +43,31 @@ async function mount(decisions: Decision[]) {
 // question names (the review report, the blocking task, the denied path) can be opened from the card.
 it("shows each answer's consequence and the recommendation, and opens the review findings and the blocking task", async () => {
   const stop = wire({ targets: [{ kind: "report", reportId: "r_2413b9f526b9", role: "code-reviewer" }, { kind: "task", taskId: "t2", title: "Format all tests", runtimeTaskId: "x" },
-    { kind: "rule", path: "docs/**" }, { kind: "task", title: "no id" }] });
-  expect(stop.targets).toHaveLength(3);
+    { kind: "task", taskId: "t", title: "Current task" }, { kind: "rule", path: "docs/**" }, { kind: "task", title: "no id" }] });
+  expect(stop.targets).toHaveLength(4);
   await mount([stop]);
   const card = document.querySelector(".task-panel .timeline .dc-panel")!;
   expect(card.textContent).toContain("What happened: The reviewer did not accept the result.");
   const options = [...card.querySelectorAll(".opt")];
-  expect(options[0].textContent).toContain("Recommended");
+  expect(options[0].textContent).toContain("suggested");
   expect(options[0].querySelector(".sub")?.textContent).toBe("address the findings: the coordinator plans the fixes");
-  expect(options[1].textContent).not.toContain("Recommended");
+  expect(options[1].textContent).not.toContain("suggested");
   expect(options[1].querySelector(".sub")?.textContent).toBe("the review findings stay unaddressed");
   expect(card.textContent).toContain("Writing denied by your rule: docs/**");
   const links = [...card.querySelectorAll<HTMLAnchorElement>(".ws-dc-targets a")];
   expect(links.map(a => a.textContent)).toEqual(["Open review findings", "Open task “Format all tests”"]);
   links[0].click(); await settle();
-  expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/t/workers/w-review`);
-  history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/t`); window.dispatchEvent(new PopStateEvent("popstate")); await settle();
+  expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/t`);
+  const report = document.querySelector<HTMLDialogElement>('dialog[data-dialog="Worker report"]')!;
+  expect(report.open).toBe(true);
+  report.querySelector<HTMLButtonElement>('[aria-label="Close report"]')!.click();
+  await settle();
+  expect(document.activeElement).toBe(links[0]);
   document.querySelector<HTMLAnchorElement>(".task-panel .ws-dc-targets a:nth-of-type(2)")!.click(); await settle();
   expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/t2`);
 });
 
-it.each([["en", "ru-RU", "Recommended", ""], ["ru", "en-US", "Recommended", "fullstack-dev"], [undefined, "ru-RU", "Recommended", ""]])(
+it.each([["en", "ru-RU", "suggested", ""], ["ru", "en-US", "suggested", "fullstack-dev"], [undefined, "ru-RU", "suggested", ""]])(
   "marks but does not select the recommendation for language %s in a %s browser",
   async (language, locale, badge, askedBy) => {
     vi.spyOn(navigator, "language", "get").mockReturnValue(locale);

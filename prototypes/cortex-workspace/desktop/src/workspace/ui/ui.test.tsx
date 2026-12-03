@@ -472,12 +472,21 @@ describe("hard interface rules", () => {
     expect(await source("../../../../../../packages/workspace-ui/src/workspace.css")).toContain(":not(:has(:focus-visible))");
   });
 
-  // The design tokens are the approved mockup's, unchanged. The rest of the app's sheet is its own, so it may shrink as
-  // screens move to the layout primitives; the static mockup stays as the visual reference.
-  const tokens = (css: string) => [...css.matchAll(/^(?::root|:root, \[data-theme="dark"\]|\[data-theme="light"\]) \{[^}]*\}/gm)].map(m => m[0]);
-  it("keeps the design tokens identical to the approved mockups", async () => {
-    const app = tokens(await source("../../../../../../packages/workspace-ui/src/mockup-styles.css"));
-    expect(app.length).toBe(3);
-    expect(app).toEqual(tokens(await source("../../../../mockups/styles.css")));
+  it("keeps the Concept E surfaces and Conversation reading measure", async () => {
+    const app = rules(await allCss());
+    for (const [theme, canvas, sidebar, raised, text, accent] of [
+      ["dark", "#1b1a18", "#211f1d", "#252321", "#ece9e2", "#e0915f"],
+      ["light", "#f8f7f3", "#efede6", "#ffffff", "#1e1d1a", "#a3461f"],
+    ]) {
+      const palette = app.find(r => r.selector.endsWith(`[data-theme="${theme}"]`) && r.body.includes("--bg-canvas:"))!.body;
+      for (const [token, value] of [["bg-canvas", canvas], ["bg-sidebar", sidebar], ["bg-raised", raised], ["fg", text], ["accent", accent]]) {
+        expect(palette).toMatch(new RegExp(`--${token}:\\s*${value};`, "i"));
+      }
+    }
+    const conversation = rules(await source("../../../../../../packages/workspace-ui/src/conversation.css"));
+    expect(conversation.find(rule => rule.selector === ".task-conversation")?.body).toMatch(/--conversation-column:\s*44rem;/);
+    expect(conversation.find(rule => rule.selector === ".task-conversation .tl-in")?.body).toContain("max-width: var(--conversation-column)");
+    expect(conversation.find(rule => rule.selector === ".task-conversation :is(.ai, .rcard-b)")?.body)
+      .toContain("font: 17px/1.62 var(--conversation-serif)");
   });
 });

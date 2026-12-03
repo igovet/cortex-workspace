@@ -38,7 +38,7 @@ export function orchestrationSection(route: Route, projectScope: string | null):
 export const SPRINT_TABS = ["planning", "workers", "plan", "summary"] as const;
 export type SprintTab = typeof SPRINT_TABS[number];
 export type Scope = { kind: "all" } | { kind: "standalone" } | { kind: "sprint"; id: string };
-export const TASK_TABS = ["workers", "changes", "code", "terminal"] as const;
+export const TASK_TABS = ["workers", "changes", "code", "terminal", "chat"] as const;
 export type TaskTab = typeof TASK_TABS[number];
 /** A place in the code: a file, and the line to land on. */
 export type CodeSpot = { file?: string; line?: number };

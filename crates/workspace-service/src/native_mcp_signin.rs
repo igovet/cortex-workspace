@@ -43,19 +43,28 @@ struct State {
     discovered: BTreeSet<String>,
 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-static PROBES: tokio::sync::Mutex<BTreeMap<String, SignInProbe>> = tokio::sync::Mutex::const_new(BTreeMap::new());
+static PROBES: tokio::sync::Mutex<BTreeMap<String, SignInProbe>> =
+    tokio::sync::Mutex::const_new(BTreeMap::new());
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     f(guard.get_or_insert_with(State::default))
 }
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 fn card_id(fingerprint: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(fingerprint.as_bytes());
-    format!("mcp_{}", digest[..12].iter().map(|b| format!("{b:02x}")).collect::<String>())
+    format!(
+        "mcp_{}",
+        digest[..12]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    )
 }
 
 /// A session saw `server` start without answering or exit: look at it again soon.
@@ -102,11 +111,21 @@ pub(crate) fn is_open(id: &str) -> bool {
 }
 /// The sign-in address of card `id`, for the desktop's browser opener only.
 pub(crate) fn url_of(id: &str) -> Option<String> {
-    state(|s| s.open.iter().find(|(fp, _)| card_id(fp) == id).and_then(|(_, i)| i.url.clone()))
+    state(|s| {
+        s.open
+            .iter()
+            .find(|(fp, _)| card_id(fp) == id)
+            .and_then(|(_, i)| i.url.clone())
+    })
 }
 /// The open cards for notifications: (id, server, opened-at).
 pub(crate) fn notices() -> Vec<(String, String, u64)> {
-    state(|s| s.open.iter().map(|(fp, i)| (card_id(fp), i.name.clone(), i.since_ms)).collect())
+    state(|s| {
+        s.open
+            .iter()
+            .map(|(fp, i)| (card_id(fp), i.name.clone(), i.since_ms))
+            .collect()
+    })
 }
 /// Asks the background pass to run now (the owner pressed check again).
 pub(crate) fn wake() {
@@ -149,21 +168,34 @@ async fn watch(probe: &SignInProbe, wait: Duration) -> Seen {
 
 /// One pass over `targets` (the enabled servers now). Returns whether the set of open cards
 /// or an address changed. Only one pass runs at a time.
-pub(crate) async fn pass(targets: &mut Vec<ProbeTarget>, discover_wait: Duration, reprobe_wait: Duration) -> bool {
+pub(crate) async fn pass(
+    targets: &mut Vec<ProbeTarget>,
+    discover_wait: Duration,
+    reprobe_wait: Duration,
+) -> bool {
     let mut probes = PROBES.lock().await;
     let mut changed = false;
     let present: BTreeSet<String> = targets.iter().map(|t| t.fingerprint.clone()).collect();
     // A server switched off (or removed) closes its card.
     let gone: Vec<String> = state(|s| {
         s.discovered.retain(|f| present.contains(f));
-        let gone: Vec<String> = s.open.keys().filter(|f| !present.contains(*f)).cloned().collect();
+        let gone: Vec<String> = s
+            .open
+            .keys()
+            .filter(|f| !present.contains(*f))
+            .cloned()
+            .collect();
         for f in &gone {
             s.open.remove(f);
         }
         gone
     });
     changed |= !gone.is_empty();
-    let stale: Vec<String> = probes.keys().filter(|f| !present.contains(*f)).cloned().collect();
+    let stale: Vec<String> = probes
+        .keys()
+        .filter(|f| !present.contains(*f))
+        .cloned()
+        .collect();
     for f in stale {
         if let Some(p) = probes.remove(&f) {
             p.shutdown().await;
@@ -181,20 +213,38 @@ pub(crate) async fn pass(targets: &mut Vec<ProbeTarget>, discover_wait: Duration
                     p.shutdown().await;
                 }
             } else if let Some(url) = p.sign_in().and_then(|n| n.url) {
-                changed |= state(|s| s.open.get_mut(&fp).is_some_and(|i| i.url.replace(url.clone()).as_deref() != Some(&url)));
+                changed |= state(|s| {
+                    s.open
+                        .get_mut(&fp)
+                        .is_some_and(|i| i.url.replace(url.clone()).as_deref() != Some(&url))
+                });
             }
         }
         if !resolved && !probes.contains_key(&fp) {
             if let Some(index) = targets.iter().position(|t| t.fingerprint == fp) {
                 let target = targets.remove(index);
-                if let Ok(probe) = SignInProbe::launch(target.launch, target.sandbox.map(|s| Arc::new(s) as Arc<dyn cortex_engine::external::Containment>)).await {
+                if let Ok(probe) = SignInProbe::launch(
+                    target.launch,
+                    target
+                        .sandbox
+                        .map(|s| Arc::new(s) as Arc<dyn cortex_engine::external::Containment>),
+                )
+                .await
+                {
                     match watch(&probe, reprobe_wait).await {
                         Seen::Ready => {
                             resolved = true;
                             probe.shutdown().await;
                         }
                         Seen::Needs(url) => {
-                            changed |= state(|s| s.open.get_mut(&fp).is_some_and(|i| url.is_some() && i.url != url && { i.url = url.clone(); true }));
+                            changed |= state(|s| {
+                                s.open.get_mut(&fp).is_some_and(|i| {
+                                    url.is_some() && i.url != url && {
+                                        i.url = url.clone();
+                                        true
+                                    }
+                                })
+                            });
                             probes.insert(fp.clone(), probe);
                         }
                         Seen::Quiet => {
@@ -218,8 +268,14 @@ pub(crate) async fn pass(targets: &mut Vec<ProbeTarget>, discover_wait: Duration
         let mut keep = Vec::new();
         let mut fresh = Vec::new();
         for t in targets.drain(..) {
-            let skip = state(|s| s.open.contains_key(&t.fingerprint) || s.discovered.contains(&t.fingerprint));
-            if skip { keep.push(t) } else { fresh.push(t) }
+            let skip = state(|s| {
+                s.open.contains_key(&t.fingerprint) || s.discovered.contains(&t.fingerprint)
+            });
+            if skip {
+                keep.push(t)
+            } else {
+                fresh.push(t)
+            }
         }
         *targets = keep;
         fresh
@@ -227,13 +283,27 @@ pub(crate) async fn pass(targets: &mut Vec<ProbeTarget>, discover_wait: Duration
     for target in fresh {
         let (fp, name) = (target.fingerprint.clone(), target.name.clone());
         state(|s| s.discovered.insert(fp.clone()));
-        let Ok(probe) = SignInProbe::launch(target.launch, target.sandbox.map(|s| Arc::new(s) as Arc<dyn cortex_engine::external::Containment>)).await else {
+        let Ok(probe) = SignInProbe::launch(
+            target.launch,
+            target
+                .sandbox
+                .map(|s| Arc::new(s) as Arc<dyn cortex_engine::external::Containment>),
+        )
+        .await
+        else {
             continue;
         };
         match watch(&probe, discover_wait).await {
             Seen::Needs(url) => {
                 state(|s| {
-                    s.open.insert(fp.clone(), Info { name, since_ms: now_ms(), url });
+                    s.open.insert(
+                        fp.clone(),
+                        Info {
+                            name,
+                            since_ms: now_ms(),
+                            url,
+                        },
+                    );
                 });
                 probes.insert(fp, probe);
                 changed = true;
@@ -258,10 +328,16 @@ impl crate::Service {
     /// The enabled servers of every activated project (open or not: a paused task's project
     /// still needs its sign-in before it resumes), one per distinct entry.
     async fn mcp_targets(&self) -> Vec<ProbeTarget> {
-        let Some(routes) = self.config.launch.native_routes.clone() else { return Vec::new() };
+        let Some(routes) = self.config.launch.native_routes.clone() else {
+            return Vec::new();
+        };
         let roots: Vec<std::path::PathBuf> = {
             let state = self.state.lock().await;
-            state.projects.iter().map(|p| p.canonical_root.clone()).collect()
+            state
+                .projects
+                .iter()
+                .map(|p| p.canonical_root.clone())
+                .collect()
         };
         let scratch = self.config.state_dir.join("mcp-signin");
         let mut seen = BTreeSet::new();
@@ -271,8 +347,14 @@ impl crate::Service {
             let scratch = scratch.clone();
             let found = tokio::task::spawn_blocking(move || {
                 use std::os::unix::fs::DirBuilderExt;
-                let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&scratch);
-                routes.mcp_registry_for(&root).map(|r| r.probe_targets(&root, &scratch)).unwrap_or_default()
+                let _ = std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&scratch);
+                routes
+                    .mcp_registry_for(&root)
+                    .map(|r| r.probe_targets(&root, &scratch))
+                    .unwrap_or_default()
             })
             .await
             .unwrap_or_default();
@@ -328,11 +410,24 @@ mod tests {
     fn target(dir: &std::path::Path, name: &str) -> ProbeTarget {
         let script = dir.join(format!("{name}.sh"));
         std::fs::write(&script, "#!/bin/sh\necho 'Please authorize this client by visiting: https://example.test/oauth/authorize?state=fixture' >&2\nwhile [ ! -f \"$GATE\" ]; do sleep 0.1; done\nread line\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}}'\nsleep 5\n").unwrap();
-        let env = BTreeMap::from([("GATE".to_owned(), dir.join(format!("{name}.gate")).to_string_lossy().into_owned()), ("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+        let env = BTreeMap::from([
+            (
+                "GATE".to_owned(),
+                dir.join(format!("{name}.gate"))
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+        ]);
         ProbeTarget {
             name: name.into(),
             fingerprint: format!("{name}:fixture"),
-            launch: ExternalLaunch { executable: PathBuf::from("/bin/sh"), args: vec![script.to_string_lossy().into_owned()], cwd: dir.to_path_buf(), environment: env },
+            launch: ExternalLaunch {
+                executable: PathBuf::from("/bin/sh"),
+                args: vec![script.to_string_lossy().into_owned()],
+                cwd: dir.to_path_buf(),
+                environment: env,
+            },
             sandbox: None,
         }
     }
@@ -356,9 +451,15 @@ mod tests {
         assert_eq!(card["service"], "kling");
         assert_eq!(card["kind"], "mcp_signin");
         assert_eq!(card["signIn"]["available"], true);
-        assert!(!card.to_string().contains("example.test"), "the address never leaves in a list");
+        assert!(
+            !card.to_string().contains("example.test"),
+            "the address never leaves in a list"
+        );
         let id = card["actionId"].as_str().unwrap().to_owned();
-        assert_eq!(url_of(&id).as_deref(), Some("https://example.test/oauth/authorize?state=fixture"));
+        assert_eq!(
+            url_of(&id).as_deref(),
+            Some("https://example.test/oauth/authorize?state=fixture")
+        );
         // Another pass finds the same server: still one card.
         changed = pass(&mut vec![target(&d, "kling")], SHORT, SHORT).await;
         assert!(!changed);

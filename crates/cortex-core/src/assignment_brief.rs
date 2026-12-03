@@ -586,7 +586,10 @@ pub fn review_reports(db: &Connection, task: &str, review: &str) -> CoreResult<V
     };
     chosen.extend(previous);
     for node in &nodes {
-        if node.stage == "execution" && node.typed_output && !chosen.iter().any(|n| n.row == node.row) {
+        if node.stage == "execution"
+            && node.typed_output
+            && !chosen.iter().any(|n| n.row == node.row)
+        {
             chosen.push(node);
         }
     }
@@ -812,13 +815,17 @@ pub fn extras(
             v["required_reports_guidance"] = json!("Use read_report on this assignment to read each required report or its specified section completely before submitting your result. Other predecessor reports are available when needed.");
         }
         if node != "_consultation" {
-            let revision: Option<i64> = db.query_row(
-                "SELECT revision FROM runtime_tasks WHERE task_id=?",
-                [task],
-                |r| r.get(0),
-            ).optional()?;
+            let revision: Option<i64> = db
+                .query_row(
+                    "SELECT revision FROM runtime_tasks WHERE task_id=?",
+                    [task],
+                    |r| r.get(0),
+                )
+                .optional()?;
             if let Some(revision) = revision {
-                if let Some(advice) = crate::lifecycle::plan::previous_consultation(db, task, revision)? {
+                if let Some(advice) =
+                    crate::lifecycle::plan::previous_consultation(db, task, revision)?
+                {
                     v["previous_consultation"] = advice;
                 }
             }
@@ -827,11 +834,15 @@ pub fn extras(
     if node == "_consultation" {
         let plan: Option<String> = db.query_row(
             "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
-            [task], |row| row.get(0),
+            [task],
+            |row| row.get(0),
         )?;
         if let Some(plan) = plan {
             let plan: Value = serde_json::from_str(&plan)?;
-            let proposed = plan["tasks"].as_array().into_iter().flatten()
+            let proposed = plan["tasks"]
+                .as_array()
+                .into_iter()
+                .flatten()
                 .filter(|item| item["id"] != "_consultation");
             let total = proposed.clone().count();
             let nodes = proposed.take(12).map(|item| json!({

@@ -340,14 +340,10 @@ impl Channel {
         Ok(Self { dir, state, accept })
     }
     /// The environment that routes `sudo` in the command through this channel.
-    pub(crate) fn env(&self) -> Vec<(&'static str, OsString)> {
+    pub(crate) fn env(&self, tool_path: &std::ffi::OsStr) -> Vec<(&'static str, OsString)> {
         let mut path = OsString::from(self.dir.as_os_str());
-        if let Some(rest) = std::env::var_os("PATH").filter(|p| !p.is_empty()) {
-            path.push(":");
-            path.push(rest);
-        } else {
-            path.push(":/usr/local/bin:/usr/bin:/bin");
-        }
+        path.push(":");
+        path.push(tool_path);
         vec![
             ("PATH", path),
             ("SUDO_ASKPASS", self.dir.join("askpass").into_os_string()),
@@ -784,7 +780,7 @@ mod tests {
         Channel::open_in(meta(), ttl, trusted, &base).unwrap()
     }
     fn route(channel: &Channel) -> (PathBuf, String) {
-        let env = channel.env();
+        let env = channel.env(std::ffi::OsStr::new("/usr/bin:/bin"));
         let get = |k: &str| env.iter().find(|(n, _)| *n == k).unwrap().1.clone();
         (
             PathBuf::from(get(SOCKET_ENV)),

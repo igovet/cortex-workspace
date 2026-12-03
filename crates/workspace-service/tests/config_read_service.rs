@@ -244,7 +244,11 @@ async fn full_socket_reply_matches_the_frozen_oracle_and_delivers_diagnostics() 
     for case in corpus["cases"].as_array().unwrap() {
         let mut f = Fixture::new();
         f.prepare(case);
-        f.write(&f.workspace().join("machine.json"), br#"{"name":"Local"}"#, 0o600);
+        f.write(
+            &f.workspace().join("machine.json"),
+            br#"{"name":"Local"}"#,
+            0o600,
+        );
         f.start().await;
         let before = snapshot(&f.config());
         let home = snapshot(&f.root.join("home"));

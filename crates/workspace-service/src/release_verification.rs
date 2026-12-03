@@ -574,7 +574,8 @@ pub(crate) async fn run(
     let failure_log = if state_root.starts_with(&root) {
         None
     } else {
-        gate_diagnostics.get_mut("no_paid_suite")
+        gate_diagnostics
+            .get_mut("no_paid_suite")
             .and_then(|diagnostic| crate::release_failure_log::retain(&state_root, diagnostic).ok())
     };
     Ok(ObservedRelease {
@@ -761,12 +762,10 @@ JSON
         fs::write(root.join("source.txt"), "different source").unwrap();
         let stale = run(root, state, request).await.unwrap();
         assert!(stale.archive_path.is_none());
-        assert!(
-            stale
-                .gates
-                .values()
-                .all(|gate| *gate == GateOutcome::NotRun)
-        );
+        assert!(stale
+            .gates
+            .values()
+            .all(|gate| *gate == GateOutcome::NotRun));
     }
 
     #[test]

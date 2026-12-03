@@ -79,7 +79,7 @@ export class Host {
   send(name, ...args) {
     const id = String(++this.number);
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(Object.assign(Error("WebKit callback timeout"), {timeout: true})); }, this.timeout * 1000);
+      const timer = setTimeout(() => { this.pending.delete(id); reject(Object.assign(Error(`WebKit callback timeout during ${name} (request ${id})`), {timeout: true})); }, this.timeout * 1000);
       this.pending.set(id, {resolve: value => { clearTimeout(timer); resolve(value); }, reject: error => { clearTimeout(timer); reject(error); }});
       this.child.stdin.write([id, name, ...args.map(a => Buffer.from(String(a)).toString("base64"))].join(" ") + "\n");
     });

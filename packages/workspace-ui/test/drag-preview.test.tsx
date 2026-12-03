@@ -117,12 +117,31 @@ describe.each([1.25, 1.5, 2, 4])("Linux desktop drag preview at DPR %s", ratio =
 it("removes the desktop overlay on drop without changing queued-message reorder", async () => {
   platform(WEBKIT, 2, true);
   const { root, p } = await mount(TASK);
+  const upload = p.port.uploadAttachments = vi.fn(async () => []);
+  const nativeDrop = p.port.takeDroppedFiles = vi.fn(async () => []);
   const transfer = start(root.querySelector<HTMLElement>('[data-q="first"]')!);
   const second = root.querySelector('[data-q="second"]')!;
   const drop = drag(second, "drop", transfer, 80, 100);
   expect(drop.defaultPrevented).toBe(true);
   expect(by(".ws-drag-overlay")).toBeNull();
   expect(p.commands.at(-1)?.payload).toMatchObject({ type: "move_queued", messageId: "first", before: "second" });
+  const composer = root.querySelector(".dock .composer")!;
+  expect(drag(composer, "drop", transfer, 80, 110).defaultPrevented).toBe(false);
+  await settle();
+  expect(upload).not.toHaveBeenCalled();
+  expect(nativeDrop).not.toHaveBeenCalled();
+});
+
+it("attaches an external file dropped over the queue without reordering messages", async () => {
+  const { root, p } = await mount(TASK);
+  const upload = p.port.uploadAttachments = vi.fn(async () => []);
+  const transfer = Object.assign(transferFixture(), { files: [new File(["words"], "note.txt", { type: "text/plain" })] });
+  transfer.setData("Files", "");
+  const drop = drag(root.querySelector('[data-q="second"]')!, "drop", transfer, 80, 100);
+  expect(drop.defaultPrevented).toBe(true);
+  await settle();
+  expect(upload).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ name: "note.txt" })]);
+  expect(p.commands.some(c => c.payload.type === "move_queued")).toBe(false);
 });
 
 it.each([

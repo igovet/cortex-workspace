@@ -133,7 +133,8 @@ fn quoted(text: &str, ru: bool) -> String {
             "Текст исходного запроса не сохранён."
         } else {
             "The user's original request text is not recorded for this task."
-        }.into();
+        }
+        .into();
     }
     let text: String = text.chars().take(GOAL_CHARACTERS).collect();
     format!("> {}", text.replace('\n', "\n> "))
@@ -220,7 +221,11 @@ fn projection(f: &Facts) -> String {
         words("# Runtime pipeline", "# Ход работы").to_owned(),
         String::new(),
         format!("{}: {}", words("State", "Состояние"), f.state),
-        format!("{}: {}", words("Plan revision", "Редакция плана"), f.revision),
+        format!(
+            "{}: {}",
+            words("Plan revision", "Редакция плана"),
+            f.revision
+        ),
         String::new(),
         words("## Original objective", "## Исходная цель").into(),
         String::new(),
@@ -230,7 +235,13 @@ fn projection(f: &Facts) -> String {
         String::new(),
     ];
     if f.nodes.is_empty() {
-        rows.push(words("No assignment in this plan revision.", "В этой редакции плана нет поручений.").into());
+        rows.push(
+            words(
+                "No assignment in this plan revision.",
+                "В этой редакции плана нет поручений.",
+            )
+            .into(),
+        );
     }
     for (id, role, status, deps, result) in &f.nodes {
         let deps = deps
@@ -243,7 +254,9 @@ fn projection(f: &Facts) -> String {
             })
             .filter(|d| !d.is_empty())
             .unwrap_or_else(|| words("none", "нет").into());
-        let report = result["report_ref"].as_str().unwrap_or(words("not published", "не опубликован"));
+        let report = result["report_ref"]
+            .as_str()
+            .unwrap_or(words("not published", "не опубликован"));
         let dependencies = words("dependencies", "зависимости");
         let report_label = words("report", "отчёт");
         rows.push(format!(
@@ -251,7 +264,11 @@ fn projection(f: &Facts) -> String {
         ));
     }
     if !f.open_questions.is_empty() {
-        rows.extend([String::new(), words("## Open questions", "## Открытые вопросы").into(), String::new()]);
+        rows.extend([
+            String::new(),
+            words("## Open questions", "## Открытые вопросы").into(),
+            String::new(),
+        ]);
         let count = f.open_questions.len();
         rows.push(if ru {
             format!("Ожидают ответа владельца: {count}.")
@@ -260,8 +277,14 @@ fn projection(f: &Facts) -> String {
         });
     }
     if let Some(waiver) = &f.review_waiver {
-        rows.extend([String::new(), words("## Independent review", "## Независимое ревью").into(), String::new()]);
-        let reason = waiver["reason"].as_str().unwrap_or(words("no project change", "нет изменений"));
+        rows.extend([
+            String::new(),
+            words("## Independent review", "## Независимое ревью").into(),
+            String::new(),
+        ]);
+        let reason = waiver["reason"]
+            .as_str()
+            .unwrap_or(words("no project change", "нет изменений"));
         rows.push(if ru {
             format!("Не требовалось ({reason}): служба не обнаружила изменений в файлах проекта.")
         } else {
@@ -384,20 +407,41 @@ mod tests {
     }
     #[test]
     fn pipeline_body_uses_owner_language_and_keeps_catalogue_keys_and_exact_evidence() {
-        let root = Root(std::env::temp_dir().join(format!("cortex-pipeline-{}", uuid::Uuid::new_v4())));
-        std::fs::DirBuilder::new().mode(0o700).create(&root.0).unwrap();
+        let root =
+            Root(std::env::temp_dir().join(format!("cortex-pipeline-{}", uuid::Uuid::new_v4())));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root.0)
+            .unwrap();
         let s = Store::open(
             ProjectKey::new(&root.0, StoreChannel::Dev).unwrap(),
             OpenMode::Initialize,
-        ).unwrap();
-        TaskMachine::new(&s).create("t", "Исправить проверку", "owner").unwrap();
+        )
+        .unwrap();
+        TaskMachine::new(&s)
+            .create("t", "Исправить проверку", "owner")
+            .unwrap();
         s.write(|db| {
-            crate::lifecycle::event_tx(db, "t", "NATIVE_START_ADMITTED", serde_json::json!({"goal":"Исправить проверку"}))?;
-            crate::lifecycle::event_tx(db, "t", "NATIVE_TASK_SETTINGS", serde_json::json!({"settings":{"language":"auto"}}))?;
+            crate::lifecycle::event_tx(
+                db,
+                "t",
+                "NATIVE_START_ADMITTED",
+                serde_json::json!({"goal":"Исправить проверку"}),
+            )?;
+            crate::lifecycle::event_tx(
+                db,
+                "t",
+                "NATIVE_TASK_SETTINGS",
+                serde_json::json!({"settings":{"language":"auto"}}),
+            )?;
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         let id = sync(&s, "t", None).unwrap().unwrap();
-        let initial = Publisher::new(&s).read_report("t", &id, None, 4000).unwrap().markdown;
+        let initial = Publisher::new(&s)
+            .read_report("t", &id, None, 4000)
+            .unwrap()
+            .markdown;
         assert!(initial.contains("# Основания для решений"));
         assert!(initial.contains("> Исправить проверку"));
         assert!(initial.contains("## Требования и ограничения"));
@@ -407,13 +451,20 @@ mod tests {
         }).unwrap();
         assert_eq!(sync(&s, "t", None).unwrap().as_deref(), Some(id.as_str()));
         assert_eq!(sync(&s, "t", None).unwrap(), None);
-        let page = Publisher::new(&s).read_report("t", &id, None, 4000).unwrap();
+        let page = Publisher::new(&s)
+            .read_report("t", &id, None, 4000)
+            .unwrap();
         assert!(page.markdown.contains("Состояние: COMPLETED"));
         assert!(page.markdown.contains("## Итог\n\nEXACT QUOTE"));
         assert_eq!(
             editions(&s),
-            [(INITIAL_TITLE.into(), INITIAL_SUMMARY.into()),
-             ("Runtime COMPLETED".into(), "Plan revision 0; stage COMPLETED.".into())]
+            [
+                (INITIAL_TITLE.into(), INITIAL_SUMMARY.into()),
+                (
+                    "Runtime COMPLETED".into(),
+                    "Plan revision 0; stage COMPLETED.".into()
+                )
+            ]
         );
     }
 

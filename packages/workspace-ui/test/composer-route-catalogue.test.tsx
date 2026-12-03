@@ -47,13 +47,17 @@ async function open(machine: (call: number) => MachineFacts[]) {
   for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(0);
   return { root, reads: () => calls };
 }
-/** The two switches under the message field, and the inspector's coordinator row of the same draft. */
+async function openWorkDetails(root: HTMLElement) {
+  root.querySelector<HTMLButtonElement>('.titlebar button[aria-label="Work panel"]')!.click();
+  for (let i = 0; i < 4; i++) await vi.advanceTimersByTimeAsync(0);
+}
+/** The visible model and effort in the composer and the inspector for the same draft. */
 const shown = (root: HTMLElement) => ({
-  model: root.querySelector('[aria-label^="Coordinator model:"]')?.getAttribute("aria-label") ?? null,
-  effort: root.querySelector('[aria-label^="Reasoning effort:"]')?.getAttribute("aria-label") ?? null,
-  inspector: [...root.querySelectorAll(".ins-sec")].find(e => e.querySelector(".ins-h")?.textContent === "Route and access")?.textContent ?? null,
+  model: root.querySelector("[data-route-model]")?.textContent ?? null,
+  effort: root.querySelector("[data-route-effort]")?.textContent ?? null,
+  inspector: [...root.querySelectorAll(".work-dock-overview .ins-sec")].find(e => e.querySelector(".ins-h")?.textContent === "Route and access")?.textContent ?? null,
 });
-const settled = (value: ReturnType<typeof shown>) => { expect(value.model).toBe("Coordinator model: 6 Luna"); expect(value.effort).toBe("Reasoning effort: High"); expect(value.inspector).toContain("6 Luna, High"); };
+const settled = (value: ReturnType<typeof shown>) => { expect(value.model).toBe("6 Luna"); expect(value.effort).toBe("High"); expect(value.inspector).toContain("6 Luna, High"); };
 
 describe("composer switches and inspector of a task draft on a clean first launch", () => {
   it("waits while the engine's first-run setup runs, then shows 6 Luna and High in both switches and the inspector", async () => {
@@ -66,6 +70,7 @@ describe("composer switches and inspector of a task draft on a clean first launc
     await vi.advanceTimersByTimeAsync(MODELS_POLL_MS * 2);
     for (let i = 0; i < 4; i++) await vi.advanceTimersByTimeAsync(0);
     expect(root.querySelector(".l-startup")).toBeNull();
+    await openWorkDetails(root);
     settled(shown(root));
   });
 
@@ -77,8 +82,9 @@ describe("composer switches and inspector of a task draft on a clean first launc
     for (let i = 0; i < 4; i++) await vi.advanceTimersByTimeAsync(0);
     // The wait is over and the interface is open: the draft shows what is known, and says so in words instead of guessing.
     expect(root.querySelector(".titlebar")).toBeTruthy();
+    await openWorkDetails(root);
     const before = shown(root);
-    expect(before.model).not.toBe("Coordinator model: 6 Luna");
+    expect(before.model).not.toBe("6 Luna");
     expect(before.inspector).toContain("gpt-6-luna, High");
     ready = true;
     await vi.advanceTimersByTimeAsync(3100 + 10);
@@ -91,7 +97,8 @@ describe("composer switches and inspector of a task draft on a clean first launc
     let ready = false;
     // No refresh and no setup phase on the first read (the connection is made a moment later): not an answer to keep for good.
     const { root, reads } = await open(() => ready ? read(true, undefined, { running: false, failed: [] }) : read(false, undefined, { running: false, failed: [] }));
-    expect(shown(root).model).toBe("Coordinator model: Unavailable");
+    await openWorkDetails(root);
+    expect(shown(root).model).toBe("Unavailable");
     expect(shown(root).inspector).toContain("gpt-6-luna, High");
     ready = true;
     await vi.advanceTimersByTimeAsync(3100 + 10);
@@ -105,9 +112,10 @@ describe("composer switches and inspector of a task draft on a clean first launc
     const { root, reads } = await open(() => read(false, undefined, { running: false, failed: [] }));
     await vi.advanceTimersByTimeAsync(CATALOGUE_RETRY_MAX_MS * 3);
     for (let i = 0; i < 4; i++) await vi.advanceTimersByTimeAsync(0);
+    await openWorkDetails(root);
     const now = shown(root);
-    expect(now.model).toBe("Coordinator model: Unavailable");
-    expect(now.effort).toBe("Reasoning effort: Unavailable");
+    expect(now.model).toBe("Unavailable");
+    expect(now.effort).toBe("Unavailable");
     expect(now.inspector).toContain("gpt-6-luna, High");
     // 3s, 6s, ... doubling up to the bound: a handful of reads in fifteen minutes, never a tight loop.
     expect(reads()).toBeLessThan(15);

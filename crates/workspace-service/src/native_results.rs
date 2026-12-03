@@ -26,14 +26,23 @@ pub(super) fn add_failed_result_fields(result: &mut Value, recorded: &Value) {
     result["outcome"] = json!("failed");
     if recorded["objective_status"] == "partial" {
         result["objectiveStatus"] = json!("partial");
-        let remaining: Vec<_> = recorded["remaining"].as_array().into_iter().flatten()
-            .filter_map(Value::as_str).filter(|text| !text.trim().is_empty())
-            .take(16).map(|text| text.chars().take(500).collect::<String>()).collect();
+        let remaining: Vec<_> = recorded["remaining"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .take(16)
+            .map(|text| text.chars().take(500).collect::<String>())
+            .collect();
         if !remaining.is_empty() {
             result["remaining"] = json!(remaining);
         }
     }
-    if let Some(detail) = recorded["blocker"]["detail"].as_str().filter(|text| !text.trim().is_empty()) {
+    if let Some(detail) = recorded["blocker"]["detail"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+    {
         result["blockerDetail"] = json!(detail.chars().take(1000).collect::<String>());
     }
 }
@@ -102,27 +111,46 @@ fn validate_result_with(
     // assignment. Cross-cutting findings are allowed to span node scopes, but
     // still require a valid plan node and safe relative paths.
     if i.stage.as_deref() == Some("review")
-        && !relief.allow_review_findings_scope
         && args["verdict"].as_str().is_some_and(|verdict| {
             ["REQUEST_CHANGES", "BLOCK", "INCOMPLETE"]
                 .iter()
                 .any(|allowed| verdict.eq_ignore_ascii_case(allowed))
         })
     {
-        if let Some(findings) = args["findings"].as_array() {
-            let assignment = i.assignment.as_deref().ok_or(CoreError::Refused("worker_required"))?;
-            let errors = store.read(|db| {
-                cortex_core::lifecycle::review::finding_scope_errors(
-                    db,
-                    &i.task,
-                    assignment,
-                    findings,
-                )
-            })?;
-            if !errors.is_empty() {
-                refusal_details(&c.channel_id, "review_findings_scope", errors);
-                return Err(CoreError::Refused("review_findings_scope"));
-            }
+        let assignment = i
+            .assignment
+            .as_deref()
+            .ok_or(CoreError::Refused("worker_required"))?;
+        let findings = args["findings"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let request_changes = args["verdict"]
+            .as_str()
+            .is_some_and(|v| v.eq_ignore_ascii_case("REQUEST_CHANGES"));
+        let errors = store.read(|db| {
+            cortex_core::lifecycle::review::finding_scope_errors(
+                db,
+                &i.task,
+                assignment,
+                findings,
+                request_changes,
+            )
+        })?;
+        if errors.sprint_findings_required {
+            return Err(CoreError::Refused("sprint_review_findings_required"));
+        }
+        if !errors.references.is_empty() {
+            refusal_details(
+                &c.channel_id,
+                "review_findings_reference",
+                errors.references,
+            );
+            return Err(CoreError::Refused("review_findings_reference"));
+        }
+        if !relief.allow_review_findings_scope && !errors.files.is_empty() {
+            refusal_details(&c.channel_id, "review_findings_scope", errors.files);
+            return Err(CoreError::Refused("review_findings_scope"));
         }
     }
     use cortex_core::lifecycle::worker_checks;
@@ -136,34 +164,59 @@ fn validate_result_with(
             .ok_or(CoreError::Refused("worktree_binding_invalid"))?;
         runs.retain(|run| {
             run.receipt.get("checkout") == Some(&checkout)
-                && run.receipt["cwd"].as_str().map(std::path::Path::new).is_some_and(|cwd| {
-                    checkout["root"].as_str().is_some_and(|root| cwd.starts_with(root))
-                        && !cwd.components().any(|part| part == std::path::Component::ParentDir)
-                })
+                && run.receipt["cwd"]
+                    .as_str()
+                    .map(std::path::Path::new)
+                    .is_some_and(|cwd| {
+                        checkout["root"]
+                            .as_str()
+                            .is_some_and(|root| cwd.starts_with(root))
+                            && !cwd
+                                .components()
+                                .any(|part| part == std::path::Component::ParentDir)
+                    })
         });
     }
     // A failed run that an earlier submission of this attempt cited and this one omits is
     // carried over by the runtime as a failed check (closed by an exact passing rerun when
     // one exists); it never refuses the submission.
-    let presented: Vec<(String, Option<String>)> = store.read(|db| Ok(db.prepare(
-        "SELECT json_extract(payload_json,'$.ref'),json_extract(payload_json,'$.name')
+    let presented: Vec<(String, Option<String>)> = store.read(|db| {
+        Ok(db
+            .prepare(
+                "SELECT json_extract(payload_json,'$.ref'),json_extract(payload_json,'$.name')
          FROM runtime_events WHERE task_id=? AND type='CHECK_FAILURE_PRESENTED'
-         AND json_extract(payload_json,'$.attempt')=? ORDER BY id"
-    )?.query_map((&i.task, &i.attempt), |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<Vec<_>, _>>()?))?;
+         AND json_extract(payload_json,'$.attempt')=? ORDER BY id",
+            )?
+            .query_map((&i.task, &i.attempt), |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?)
+    })?;
     let mut all: Vec<Value> = submitted.to_vec();
     let first_carried = all.len();
     for (r, name) in &presented {
         let cited = submitted.iter().any(|c| {
             matches!(c["outcome"].as_str(), Some("passed" | "failed")) && c["tool_call_ref"] == *r
         });
-        let Some(run) = runs.iter().find(|run| run.receipt["tool_call_ref"] == *r) else { continue };
-        if cited || all[first_carried..].iter().any(|c| c["tool_call_ref"] == *r) {
+        let Some(run) = runs.iter().find(|run| run.receipt["tool_call_ref"] == *r) else {
+            continue;
+        };
+        if cited
+            || all[first_carried..]
+                .iter()
+                .any(|c| c["tool_call_ref"] == *r)
+        {
             continue;
         }
         let program = run.receipt["argv"][0].as_str().unwrap_or("command");
-        let program: String = program.rsplit('/').next().unwrap_or(program).chars().take(40).collect();
-        let name = name.clone().unwrap_or_else(|| format!("{program} (carried from an earlier submission)"));
+        let program: String = program
+            .rsplit('/')
+            .next()
+            .unwrap_or(program)
+            .chars()
+            .take(40)
+            .collect();
+        let name = name
+            .clone()
+            .unwrap_or_else(|| format!("{program} (carried from an earlier submission)"));
         all.push(json!({"name": name,
             "outcome": "failed", "tool_call_ref": r}));
     }
@@ -176,13 +229,7 @@ fn validate_result_with(
             continue;
         }
         if let Some(id) = run.receipt["large_output_id"].as_str() {
-            let output = crate::native_commands::read_output(
-                store,
-                i,
-                c,
-                &json!({"large_output_id":id,"limit":1}),
-                false,
-            );
+            let output = crate::native_commands::verify_output(store, i, c, id);
             if let Ok(output) = output {
                 let v = &output["structuredContent"];
                 run.output_verified = v["integrity_verified"] == true
@@ -197,7 +244,11 @@ fn validate_result_with(
     // work set: compare it with the stable observations retained across the run.
     let inline_reruns = worker_checks::inline_rerun_references(&all, &runs);
     let partial_checkout = evidence.incomplete || evidence.cap_reached || evidence.metadata_only;
-    let checkout_digest = if partial_checkout { None } else { evidence.project_digest.as_deref() };
+    let checkout_digest = if partial_checkout {
+        None
+    } else {
+        evidence.project_digest.as_deref()
+    };
     let mut digests = std::collections::BTreeMap::new();
     for run in &mut runs {
         let reference = run.receipt["tool_call_ref"].as_str().unwrap_or("");
@@ -207,7 +258,11 @@ fn validate_result_with(
         let exact = run.receipt["revision_digest"]
             .as_str()
             .is_some_and(|d| d.len() == 64 && Some(d) == checkout_digest);
-        if !(cited || inline_reruns.contains(reference)) || exact || reference.is_empty() || run.operation != "command_run" {
+        if !(cited || inline_reruns.contains(reference))
+            || exact
+            || reference.is_empty()
+            || run.operation != "command_run"
+        {
             continue;
         }
         if let Some(assignment) = i.assignment.as_deref() {
@@ -217,8 +272,11 @@ fn validate_result_with(
                 assignment,
                 reference,
                 &mut digests,
-            )?.filter(|binding| binding.get("checkout") == run.receipt.get("checkout")
-                && (binding.get("checkout").is_none() || binding["cwd"] == run.receipt["cwd"]));
+            )?
+            .filter(|binding| {
+                binding.get("checkout") == run.receipt.get("checkout")
+                    && (binding.get("checkout").is_none() || binding["cwd"] == run.receipt["cwd"])
+            });
         }
     }
     // Retain only this attempt's observed failures/pending receipts, including
@@ -226,7 +284,12 @@ fn validate_result_with(
     let presented_now: Vec<_> = submitted
         .iter()
         .filter(|c| matches!(c["outcome"].as_str(), Some("passed" | "failed")))
-        .filter_map(|c| Some((c["tool_call_ref"].as_str()?, c["name"].as_str().unwrap_or("check"))))
+        .filter_map(|c| {
+            Some((
+                c["tool_call_ref"].as_str()?,
+                c["name"].as_str().unwrap_or("check"),
+            ))
+        })
         .filter(|(reference, _)| {
             let matched: Vec<_> = runs
                 .iter()
@@ -253,7 +316,11 @@ fn validate_result_with(
         .filter(|run| run.diagnostic_result())
         .filter_map(|run| run.receipt["tool_call_ref"].as_str())
         .filter(|reference| {
-            runs.iter().filter(|run| run.receipt["tool_call_ref"] == *reference).take(2).count() == 1
+            runs.iter()
+                .filter(|run| run.receipt["tool_call_ref"] == *reference)
+                .take(2)
+                .count()
+                == 1
         })
         .collect();
     let mut index = 0;
@@ -272,10 +339,17 @@ fn validate_result_with(
     });
     let checked_failure = args["assignment_outcome"] == "failed"
         && lifecycle::review::valid_blocker(&args["blocker"]["kind"])
-        && args["blocker"]["detail"].as_str().is_some_and(|detail| !detail.trim().is_empty());
+        && args["blocker"]["detail"]
+            .as_str()
+            .is_some_and(|detail| !detail.trim().is_empty());
     let mut checks = match worker_checks::evaluate(&all, &runs, checkout_digest) {
         Ok(checks) => checks,
-        Err(error) if matches!(error.code(), "invalid_check_retraction" | "invalid_check_supersession") => {
+        Err(error)
+            if matches!(
+                error.code(),
+                "invalid_check_retraction" | "invalid_check_supersession"
+            ) =>
+        {
             // Assess the original observations without the requested correction.
             // A failure report can retain these facts without granting that correction.
             for check in &mut all {
@@ -286,7 +360,11 @@ fn validate_result_with(
             }
             let checks = worker_checks::evaluate(&all, &runs, checkout_digest)?;
             if !checked_failure {
-                refusal_details(&c.channel_id, error.code(), unresolved_check_items(&checks, &runs));
+                refusal_details(
+                    &c.channel_id,
+                    error.code(),
+                    unresolved_check_items(&checks, &runs),
+                );
                 return Err(error);
             }
             checks
@@ -296,17 +374,31 @@ fn validate_result_with(
     // Partial or failed whole-checkout observation cannot certify any check.
     // Each claimed pass must instead have independently verified scope evidence.
     if partial_checkout && !checked_failure {
-        let claimed = submitted.iter().filter(|check| check["outcome"] == "passed").count();
-        let verified = checks.iter().filter(|check| check["outcome"] == "passed"
-            && check["evidence_strength"] == "verified"
-            && check["revision_binding"]["kind"] == "work_set").count();
+        let claimed = submitted
+            .iter()
+            .filter(|check| check["outcome"] == "passed")
+            .count();
+        let verified = checks
+            .iter()
+            .filter(|check| {
+                check["outcome"] == "passed"
+                    && check["evidence_strength"] == "verified"
+                    && check["revision_binding"]["kind"] == "work_set"
+            })
+            .count();
         if claimed != verified {
-            refusal_details(&c.channel_id, "project_revision_unavailable", unresolved_check_items(&checks, &runs));
+            refusal_details(
+                &c.channel_id,
+                "project_revision_unavailable",
+                unresolved_check_items(&checks, &runs),
+            );
             return Err(CoreError::Refused("project_revision_unavailable"));
         }
     }
     if let Some(assignment) = i.assignment.as_deref() {
-        store.read(|db| worker_checks::attribute_foreign(db, &i.task, assignment, &mut checks, &runs))?;
+        store.read(|db| {
+            worker_checks::attribute_foreign(db, &i.task, assignment, &mut checks, &runs)
+        })?;
     }
     // A reviewer that does not approve (REQUEST_CHANGES, BLOCK or INCOMPLETE) may cite
     // an open failed check as evidence for its verdict; only APPROVE cannot.
@@ -334,7 +426,11 @@ fn validate_result_with(
                 .as_str()
                 .is_none_or(|s| s.trim().is_empty())
         {
-            refusal_details(&c.channel_id, "check_blocker_required", unresolved_check_items(&checks, &runs));
+            refusal_details(
+                &c.channel_id,
+                "check_blocker_required",
+                unresolved_check_items(&checks, &runs),
+            );
             return Err(CoreError::Refused("check_blocker_required"));
         }
     }
@@ -343,7 +439,10 @@ fn validate_result_with(
     // channel stays open and the same session continues.
     if let Some((code, missing)) = outstanding(store, c, i, args)? {
         if !(code == "review_predecessor_reports_required" && relief.disclose_unread_reports) {
-            if matches!(code, "assignment_blocker_required" | "objective_partial_blocker_required") {
+            if matches!(
+                code,
+                "assignment_blocker_required" | "objective_partial_blocker_required"
+            ) {
                 let mut details = unresolved_check_items(&checks, &runs);
                 details.extend(missing);
                 refusal_details(&c.channel_id, code, details);
@@ -471,30 +570,44 @@ pub(super) fn outstanding(
 }
 
 fn required_reports_unread(
-    store: &Store, db: &rusqlite::Connection, c: &Credential, i: &Identity,
+    store: &Store,
+    db: &rusqlite::Connection,
+    c: &Credential,
+    i: &Identity,
 ) -> CoreResult<Vec<String>> {
-    let Some(assignment) = i.assignment.as_deref() else { return Ok(Vec::new()) };
+    let Some(assignment) = i.assignment.as_deref() else {
+        return Ok(Vec::new());
+    };
     let required = cortex_core::required_reports::for_assignment(db, &i.task, assignment)?;
-    let unread = cortex_core::required_reports::unread(db, &i.task, assignment, &c.channel_id, &i.attempt)?;
+    let unread =
+        cortex_core::required_reports::unread(db, &i.task, assignment, &c.channel_id, &i.attempt)?;
     let publisher = Publisher::new(store);
     let mut missing = Vec::new();
     for report in required {
         let (id, sha) = (report["report_id"].as_str(), report["sha256"].as_str());
         let error = match (id, sha) {
-            (Some(id), Some(sha)) if report["available"] == true => {
-                publisher.verify_immutable_report_on(db, &i.task, id, sha).err()
-            }
+            (Some(id), Some(sha)) if report["available"] == true => publisher
+                .verify_immutable_report_on(db, &i.task, id, sha)
+                .err(),
             _ => Some(CoreError::Refused("required_report_unavailable")),
         };
         if error.is_some() || unread.contains(&report) {
-            let name = id.or_else(|| report["from_node"].as_str()).unwrap_or("report");
-            let detail = error.map_or_else(|| {
-                if let (Some(start), Some(end)) = (report["section"]["start"].as_u64(), report["section"]["end"].as_u64()) {
-                    format!("characters {start}..{end}")
-                } else {
-                    "whole report".to_owned()
-                }
-            }, |e| e.code().to_owned());
+            let name = id
+                .or_else(|| report["from_node"].as_str())
+                .unwrap_or("report");
+            let detail = error.map_or_else(
+                || {
+                    if let (Some(start), Some(end)) = (
+                        report["section"]["start"].as_u64(),
+                        report["section"]["end"].as_u64(),
+                    ) {
+                        format!("characters {start}..{end}")
+                    } else {
+                        "whole report".to_owned()
+                    }
+                },
+                |e| e.code().to_owned(),
+            );
             missing.push(format!("{name} ({detail})"));
         }
     }
@@ -520,7 +633,10 @@ fn bounded_check_items(mut items: Vec<String>) -> Vec<String> {
         items.truncate(REFUSAL_ITEM_LIMIT - 1);
         items.push(format!("Omitted {omitted} additional unresolved items."));
     }
-    items.into_iter().map(|item| check_text(&item, 640)).collect()
+    items
+        .into_iter()
+        .map(|item| check_text(&item, 640))
+        .collect()
 }
 fn unresolved_check_items(checks: &[Value], runs: &[lifecycle::worker_checks::Run]) -> Vec<String> {
     let mut items = lifecycle::worker_checks::open_items(checks, runs);
@@ -532,11 +648,24 @@ fn unresolved_check_items(checks: &[Value], runs: &[lifecycle::worker_checks::Ru
         let reference = check_text(check["tool_call_ref"].as_str().unwrap_or("no receipt"), 160);
         let reason = match (check["outcome"].as_str(), check["evidence_gap"].as_str()) {
             (Some("not_run"), _) => "the check was not run",
-            (_, Some("revision_mismatch")) => "the receipt does not bind to the current checkout or work set",
-            (_, Some("call_incomplete" | "later_run_unresolved")) => "this or a later matching command has no complete result; inspect its status",
-            (_, Some("trivial_command")) => "the cited command cannot establish a verification pass",
-            (_, Some("tool_call_ref_missing" | "tool_call_ref_unknown" | "ambiguous_ref" | "ref_already_cited")) =>
-                "the cited receipt is missing, ambiguous, duplicated or outside this attempt",
+            (_, Some("revision_mismatch")) => {
+                "the receipt does not bind to the current checkout or work set"
+            }
+            (_, Some("call_incomplete" | "later_run_unresolved")) => {
+                "this or a later matching command has no complete result; inspect its status"
+            }
+            (_, Some("trivial_command")) => {
+                "the cited command cannot establish a verification pass"
+            }
+            (
+                _,
+                Some(
+                    "tool_call_ref_missing"
+                    | "tool_call_ref_unknown"
+                    | "ambiguous_ref"
+                    | "ref_already_cited",
+                ),
+            ) => "the cited receipt is missing, ambiguous, duplicated or outside this attempt",
             _ => "the retained evidence does not verify the check",
         };
         items.push(format!("{label} [{reference}]: {reason}"));
@@ -545,21 +674,43 @@ fn unresolved_check_items(checks: &[Value], runs: &[lifecycle::worker_checks::Ru
 }
 fn names_check_items(code: &str) -> bool {
     FAILED_CHECK_CODES.contains(&code)
-        || matches!(code, "project_revision_unavailable" | "check_blocker_required"
-            | "assignment_blocker_required" | "objective_partial_blocker_required" | "command_not_settled"
-            | "review_findings_scope")
+        || matches!(
+            code,
+            "project_revision_unavailable"
+                | "check_blocker_required"
+                | "assignment_blocker_required"
+                | "objective_partial_blocker_required"
+                | "command_not_settled"
+                | "review_findings_scope"
+                | "review_findings_reference"
+        )
 }
 fn pending_commands(
-    db: &rusqlite::Connection, task: &str, channel: &str,
+    db: &rusqlite::Connection,
+    task: &str,
+    channel: &str,
+    superseded_commands: &[String],
 ) -> CoreResult<Vec<Option<String>>> {
     let mut statement = db.prepare(
         "SELECT CASE WHEN json_type(result_json,'$.handle.reference')='text'
              THEN json_extract(result_json,'$.handle.reference') END FROM runtime_requests
          WHERE task_id=? AND actor=? AND operation='command_run'
          AND json_type(result_json,'$.handle')='object'
-         AND json_extract(result_json,'$.settled') IS NOT 1 ORDER BY request_key LIMIT ?",
+         AND json_extract(result_json,'$.settled') IS NOT 1
+         AND (json_type(result_json,'$.handle.reference') IS NOT 'text'
+            OR json_extract(result_json,'$.handle.reference') IS NOT json_extract(result_json,'$.tool_call_ref')
+            OR json_extract(result_json,'$.handle.reference') NOT IN (SELECT value FROM json_each(?)))
+         ORDER BY request_key LIMIT ?",
     )?;
-    let rows = statement.query_map((task, channel, (REFUSAL_ITEM_LIMIT + 1) as i64), |row| row.get(0))?;
+    let rows = statement.query_map(
+        (
+            task,
+            channel,
+            serde_json::to_string(superseded_commands)?,
+            (REFUSAL_ITEM_LIMIT + 1) as i64,
+        ),
+        |row| row.get(0),
+    )?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 fn refusal_details(channel: &str, code: &'static str, items: Vec<String>) {
@@ -583,27 +734,40 @@ pub(super) fn refusal_missing(
         .lock()
         .ok()
         .and_then(|mut d| d.remove(&c.channel_id));
-    if let Some((_, items)) = detail.filter(|(refused, items)| *refused == code && !items.is_empty()) {
+    if let Some((_, items)) =
+        detail.filter(|(refused, items)| *refused == code && !items.is_empty())
+    {
         return Some(items);
     }
     if code == "review_project_revision_changed" {
         let assignment = i.assignment.as_deref()?;
-        return store.read(|db| {
-            let rebinds: i64 = db.query_row(
-                "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='REVIEW_STARTED'
+        return store
+            .read(|db| {
+                let rebinds: i64 = db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='REVIEW_STARTED'
                  AND json_extract(payload_json,'$.assignment_ref')=?
                  AND json_extract(payload_json,'$.rebind') IS NOT NULL",
-                (&i.task, assignment), |r| r.get(0),
-            )?;
-            if rebinds != 1 {
-                return Ok(None);
-            }
-            let items: Vec<_> = completion::review_coverage_missing_tx(db, &i.task, assignment, args)?
-                .into_iter()
-                .filter_map(|m| Some(format!("{} ({})", m["path"].as_str()?, m["reason"].as_str()?)))
-                .collect();
-            Ok((!items.is_empty()).then_some(items))
-        }).ok().flatten();
+                    (&i.task, assignment),
+                    |r| r.get(0),
+                )?;
+                if rebinds != 1 {
+                    return Ok(None);
+                }
+                let items: Vec<_> =
+                    completion::review_coverage_missing_tx(db, &i.task, assignment, args)?
+                        .into_iter()
+                        .filter_map(|m| {
+                            Some(format!(
+                                "{} ({})",
+                                m["path"].as_str()?,
+                                m["reason"].as_str()?
+                            ))
+                        })
+                        .collect();
+                Ok((!items.is_empty()).then_some(items))
+            })
+            .ok()
+            .flatten();
     }
     match outstanding(store, c, i, args) {
         Ok(Some((found, items))) if found == code && !items.is_empty() => Some(items),
@@ -663,7 +827,7 @@ mod evidence_tests {
             session: None,
         };
         for code in ["open_failed_check", "omitted_failed_check"] {
-            record_refusal(&store, &c, &i, code, None).unwrap();
+            record_refusal(&store, &c, &i, code, None, &[]).unwrap();
         }
         let rows: Vec<String> = store
             .read(|db| {
@@ -689,6 +853,10 @@ mod evidence_tests {
             .as_str()
             .unwrap()
             .contains("The listed checks are open"));
+        assert!(reply["structuredContent"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("unknown external effects"));
         // A structural refusal names exactly the missing headings and is correctable.
         let reply = refusal_reply_with("report_sections_missing", Some(vec!["## Changes".into()]));
         assert_eq!(reply["structuredContent"]["missing"], json!(["## Changes"]));
@@ -917,20 +1085,28 @@ mod evidence_tests {
             OpenMode::Initialize,
         )
         .unwrap();
-        let owner = TaskMachine::new(&store).create("t", "checks", "owner").unwrap();
+        let owner = TaskMachine::new(&store)
+            .create("t", "checks", "owner")
+            .unwrap();
         let c = store.write(|db| {
             db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
             db.execute("INSERT INTO runtime_nodes (task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status,assignment_ref)
                 VALUES ('t',1,'test','worker-backend-dev','test','[]','[]','execution','running','a')", [])?;
             channels::issue_tx(db, "t", &owner, channels::Principal::Worker { assignment: "a" })
         }).unwrap();
-        store.write(|db| channels::bind_session_tx(db, &c, "fixture-session")).unwrap();
-        let i = store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true)).unwrap();
+        store
+            .write(|db| channels::bind_session_tx(db, &c, "fixture-session"))
+            .unwrap();
+        let i = store
+            .read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))
+            .unwrap();
 
         let dir = store.key().directory().join("t").join(".native-output");
         cortex_core::store::locks::private_directory(dir.parent().unwrap(), true).unwrap();
         cortex_core::store::locks::private_directory(&dir, true).unwrap();
-        let mut output = cortex_core::store::locks::open_private(&dir.join("lo_failed.bin"), true, false).unwrap();
+        let mut output =
+            cortex_core::store::locks::open_private(&dir.join("lo_failed.bin"), true, false)
+                .unwrap();
         use std::io::Write;
         output.write_all(b"private output").unwrap();
         output.sync_all().unwrap();
@@ -949,31 +1125,43 @@ mod evidence_tests {
         let mut report = String::from("# Checks\n");
         let skeleton = cortex_core::assignment_brief::skeleton("worker-backend-dev", "execution");
         for section in skeleton["sections"].as_array().unwrap() {
-            report.push_str(&format!("\n{}\n\nRecorded fixture check.\n", section["heading"].as_str().unwrap()));
+            report.push_str(&format!(
+                "\n{}\n\nRecorded fixture check.\n",
+                section["heading"].as_str().unwrap()
+            ));
         }
         let mut args = json!({"request_key":"submit","report":report,"summary":"One check is open.",
             "checks":[{"name":"tests","outcome":"failed","tool_call_ref":reference}]});
-        let error = submit(&store, &c, &i, &args, EvidenceSnapshot::default()).unwrap_err();
+        let error = submit(&store, &c, &i, &args, EvidenceSnapshot::default(), &[]).unwrap_err();
         assert_eq!(error.code(), "open_failed_check");
         let items = refusal_missing(&store, &c, &i, &args, error.code()).unwrap();
-        record_refusal(&store, &c, &i, error.code(), Some(&items)).unwrap();
+        record_refusal(&store, &c, &i, error.code(), Some(&items), &[]).unwrap();
         let first = refusal_reply_with(error.code(), Some(items));
         let rendered = first.to_string();
-        assert!(rendered.contains(reference) && rendered.contains("no_passing_rerun"), "{first}");
+        assert!(
+            rendered.contains(reference) && rendered.contains("no_passing_rerun"),
+            "{first}"
+        );
         assert!(!rendered.contains("private-arg") && !rendered.contains("private output"));
 
         args["assignment_outcome"] = json!("failed");
         args["objective_status"] = json!("partial");
         args["remaining"] = json!(["Verify the write exactly once"]);
-        args["blocker"] = json!({"kind":"owner_decision","detail":"A rerun may repeat an external write."});
+        args["blocker"] =
+            json!({"kind":"owner_decision","detail":"A rerun may repeat an external write."});
         args["checks"] = json!([]);
-        let receipt = submit(&store, &c, &i, &args, EvidenceSnapshot::default()).unwrap();
+        let receipt = submit(&store, &c, &i, &args, EvidenceSnapshot::default(), &[]).unwrap();
         assert_eq!(receipt["outcome"], "recorded");
         assert_eq!(receipt["certified"], false);
-        let (status, result) = store.read(|db| {
-            Ok(db.query_row("SELECT status,result_json FROM runtime_nodes WHERE assignment_ref='a'", [], |r|
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?)
-        }).unwrap();
+        let (status, result) = store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT status,result_json FROM runtime_nodes WHERE assignment_ref='a'",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )?)
+            })
+            .unwrap();
         assert_eq!(status, "failed");
         let result: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(result["report_ref"], receipt["report_ref"]);
@@ -1053,6 +1241,39 @@ mod evidence_tests {
         let checks = validate_result(&store, &c, &i, &args, &evidence).unwrap();
         assert_eq!(checks[0]["evidence_strength"], "verified");
         assert_eq!(checks[0]["revision_digest"], digest);
+        let indexed_id = "lo_indexed";
+        let indexed_path = dir.join("lo_indexed.bin");
+        let mut indexed =
+            cortex_core::store::locks::open_private(&indexed_path, true, false).unwrap();
+        indexed.write_all(&vec![b'a'; 65537]).unwrap();
+        let fingerprints = crate::native_output_index::fingerprint(&mut indexed).unwrap();
+        store
+            .write(|db| {
+                db.execute(
+                    "INSERT INTO large_outputs VALUES ('lo_indexed','t',?,'terminal',?,
+                'lo_indexed.bin',65537,0,0,NULL,NULL,'fixture')",
+                    (&c.channel_id, &fingerprints.sha256),
+                )?;
+                fingerprints.persist(db, indexed_id)?;
+                Ok(())
+            })
+            .unwrap();
+        use std::io::{Seek, SeekFrom};
+        indexed.seek(SeekFrom::Start(65536)).unwrap();
+        indexed.write_all(b"x").unwrap();
+        let page = crate::native_commands::read_output(
+            &store,
+            &i,
+            &c,
+            &json!({"large_output_id": indexed_id, "offset": 0, "limit": 1}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(page["structuredContent"]["chunk"], "a");
+        assert_eq!(page["structuredContent"]["integrity_verified"], true);
+        let corrupted =
+            crate::native_commands::verify_output(&store, &i, &c, indexed_id).unwrap_err();
+        assert_eq!(corrupted.code(), "output_integrity_mismatch");
         let stale = EvidenceSnapshot {
             project_digest: Some("b".repeat(64)),
             ..Default::default()
@@ -1106,14 +1327,18 @@ mod evidence_tests {
             Ok(())
         }).unwrap();
         let mut diagnostic_args = args.clone();
-        diagnostic_args["checks"] =
-            json!([{"name":"inspect diff","outcome":"failed","tool_call_ref":"native-command:diagnostic"}]);
-        assert!(validate_result(&store, &c, &i, &diagnostic_args, &evidence).unwrap().is_empty());
-        assert!(!store.read(|db| Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='CHECK_FAILURE_PRESENTED'
+        diagnostic_args["checks"] = json!([{"name":"inspect diff","outcome":"failed","tool_call_ref":"native-command:diagnostic"}]);
+        assert!(validate_result(&store, &c, &i, &diagnostic_args, &evidence)
+            .unwrap()
+            .is_empty());
+        assert!(!store
+            .read(|db| Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='CHECK_FAILURE_PRESENTED'
              AND json_extract(payload_json,'$.ref')='native-command:diagnostic')",
-            [], |r| r.get::<_, bool>(0),
-        )?)).unwrap());
+                [],
+                |r| r.get::<_, bool>(0),
+            )?))
+            .unwrap());
 
         // Persist a nonzero receipt, refuse it, reopen, then require its history.
         let mut failed_receipt = receipt.clone();
@@ -1282,8 +1507,12 @@ mod evidence_tests {
                 VALUES ('t',1,'test','worker-frontend-dev','test','[]','[]','execution','running','a')", [])?;
             channels::issue_tx(db, "t", &owner, channels::Principal::Worker { assignment: "a" })
         }).unwrap();
-        store.write(|db| channels::bind_session_tx(db, &c, "fixture-session")).unwrap();
-        let i = store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true)).unwrap();
+        store
+            .write(|db| channels::bind_session_tx(db, &c, "fixture-session"))
+            .unwrap();
+        let i = store
+            .read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))
+            .unwrap();
         let dir = store.key().directory().join("t").join(".native-output");
         cortex_core::store::locks::private_directory(dir.parent().unwrap(), true).unwrap();
         cortex_core::store::locks::private_directory(&dir, true).unwrap();
@@ -1314,7 +1543,10 @@ mod evidence_tests {
         // Another writer's file changes: the work set is unchanged even if a
         // full checkout observation cannot bind a revision.
         std::fs::write(root.join("core/x.rs"), "changed by another task").unwrap();
-        let unavailable = EvidenceSnapshot { incomplete: true, ..Default::default() };
+        let unavailable = EvidenceSnapshot {
+            incomplete: true,
+            ..Default::default()
+        };
         let scoped = validate_result(&store, &c, &i, &args, &unavailable).unwrap();
         assert_eq!(scoped[0]["outcome"], "passed");
         assert_eq!(scoped[0]["revision_binding"]["kind"], "work_set");
@@ -1322,15 +1554,23 @@ mod evidence_tests {
         forged["checks"][0]["tool_call_ref"] = json!("native-command:missing");
         for has_real_pass in [false, true] {
             if has_real_pass {
-                forged["checks"].as_array_mut().unwrap().push(args["checks"][0].clone());
+                forged["checks"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(args["checks"][0].clone());
             }
             assert_eq!(
-                validate_result(&store, &c, &i, &forged, &unavailable).unwrap_err().code(),
+                validate_result(&store, &c, &i, &forged, &unavailable)
+                    .unwrap_err()
+                    .code(),
                 "project_revision_unavailable"
             );
         }
-        let items = refusal_missing(&store, &c, &i, &forged, "project_revision_unavailable").unwrap();
-        assert!(items.iter().any(|item| item.contains("native-command:missing")));
+        let items =
+            refusal_missing(&store, &c, &i, &forged, "project_revision_unavailable").unwrap();
+        assert!(items
+            .iter()
+            .any(|item| item.contains("native-command:missing")));
         forged["assignment_outcome"] = json!("failed");
         forged["objective_status"] = json!("partial");
         forged["remaining"] = json!(["Verify the unbound check"]);
@@ -1372,8 +1612,14 @@ mod evidence_tests {
         // new observation gate and the scoped route with separately stored receipts.
         let argv = vec!["bash".into(), "-lc".into(), "npm test > check.log".into()];
         assert!(completion::trivial_command(&argv));
-        assert!(crate::native_commands::check_digest(root.clone(), &argv).await.is_some());
-        assert!(crate::native_commands::check_digest(root.clone(), &["ls".into()]).await.is_none());
+        assert!(crate::native_commands::check_digest(root.clone(), &argv)
+            .await
+            .is_some());
+        assert!(
+            crate::native_commands::check_digest(root.clone(), &["ls".into()])
+                .await
+                .is_none()
+        );
         let mut failed = receipt.clone();
         failed["tool_call_ref"] = json!("native-command:inline-failed");
         failed["argv"] = json!(argv);
@@ -1397,33 +1643,52 @@ mod evidence_tests {
         cited["checks"].as_array_mut().unwrap().push(
             json!({"name":"tests","outcome":"passed","tool_call_ref":"native-command:inline-rerun"})
         );
-        assert_eq!(validate_result(&store, &c, &i, &cited, &evidence).unwrap_err().code(), "open_failed_check");
+        assert_eq!(
+            validate_result(&store, &c, &i, &cited, &evidence)
+                .unwrap_err()
+                .code(),
+            "open_failed_check"
+        );
         let items = refusal_missing(&store, &c, &i, &cited, "open_failed_check").unwrap();
-        assert!(items.iter().any(|item| item.contains("submit only the failed check")));
+        assert!(items
+            .iter()
+            .any(|item| item.contains("submit only the failed check")));
         let history = validate_result(&store, &c, &i, &closure, &unavailable).unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0]["outcome"], "failed");
         assert_eq!(history[0]["closed_by"], "native-command:inline-rerun");
         assert_eq!(history[0]["rerun_binding"], checks[0]["revision_binding"]);
         assert!(history[0]["revision_binding"].is_null());
-        store.read(|db| {
-            let mut runs = lifecycle::worker_checks::load_runs(db, "t", &c.channel_id)?;
-            for run in &mut runs {
-                // Both observations above already checked the retained output.
-                run.output_verified = true;
-            }
-            lifecycle::worker_checks::accept_recorded_bindings(db, "t", &history, &mut runs)?;
-            let reevaluated = lifecycle::worker_checks::evaluate(&history, &runs, None)?;
-            assert_eq!(reevaluated, history);
-            Ok(())
-        }).unwrap();
+        store
+            .read(|db| {
+                let mut runs = lifecycle::worker_checks::load_runs(db, "t", &c.channel_id)?;
+                for run in &mut runs {
+                    // Both observations above already checked the retained output.
+                    run.output_verified = true;
+                }
+                lifecycle::worker_checks::accept_recorded_bindings(db, "t", &history, &mut runs)?;
+                let reevaluated = lifecycle::worker_checks::evaluate(&history, &runs, None)?;
+                assert_eq!(reevaluated, history);
+                Ok(())
+            })
+            .unwrap();
 
         // A change inside the work set after the run unbinds it.
         std::fs::write(root.join("ui/a.ts"), "edited after the run").unwrap();
-        assert_eq!(validate_result(&store, &c, &i, &closure, &evidence).unwrap_err().code(), "open_failed_check");
+        assert_eq!(
+            validate_result(&store, &c, &i, &closure, &evidence)
+                .unwrap_err()
+                .code(),
+            "open_failed_check"
+        );
         // Omitting the presented failure and citing an unrelated direct test
         // does not hide the now-unbound inline failure either.
-        assert_eq!(validate_result(&store, &c, &i, &args, &evidence).unwrap_err().code(), "open_failed_check");
+        assert_eq!(
+            validate_result(&store, &c, &i, &args, &evidence)
+                .unwrap_err()
+                .code(),
+            "open_failed_check"
+        );
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1465,8 +1730,12 @@ pub(super) fn correctable(code: &str) -> bool {
             | "review_file_coverage_required"
             | "review_block_findings_required"
             | "review_findings_scope"
+            | "review_findings_reference"
+            | "sprint_review_findings_required"
             | "review_not_covered_required"
+            | "review_private_handoff_check_invalid"
             | "assignment_blocker_required"
+            | "tool_blocker_evidence_required"
             | "objective_partial_blocker_required"
             | "review_goal_coverage_required"
     )
@@ -1564,19 +1833,23 @@ pub(super) fn refusal_reply_with(code: &str, missing: Option<Vec<String>>) -> Va
         "review_coverage_unfinished" => "The not_covered parts listed in missing name no dead end, so you can still cover them. Review each one now in this session, then submit again; keep in not_covered only parts you cannot reach yourself, each with its blocker.",
         "review_file_coverage_required" => "The refusal's inline_reads holds the current pages of the changed files listed in missing that the runtime read for you on this channel; they count as read, so submit the same review again. For a file still listed in missing and not fully delivered (its entry has next_offset), or not delivered at all, read it yourself: the changed files listed in missing were not read completely in their current state. Read them with project_read in this session, up to 8 files per read_batch call as inline project_read items, and submit again (for a file with review_lines in the review packet, reading those line ranges of its current bytes is enough); a part you genuinely cannot reach goes in not_covered with its blocker under verdict INCOMPLETE. After repeated refusals the result is recorded with every file still unread disclosed as unverified.",
         "review_block_findings_required" => "A BLOCK must name each confirmed problem in findings. Name them, or finish the review and choose the verdict your evidence supports.",
-        "review_findings_scope" => "One or more findings names an unknown plan node, an unsafe path, an empty files list, or a file outside that node's scope. Correct the listed finding references and submit again in this review session. A cross-cutting finding may name files across nodes, but every path must be relative and safe.",
+        "review_findings_reference" => "Correct the listed finding details and submit again in this review session. Use an exact execution node, recorded repair, or key or member id from the sprint proposal being reviewed. Use safe project-relative file paths for any paths listed.",
+        "sprint_review_findings_required" => "A sprint proposal review requesting changes needs at least one finding. Name the affected plan key or revision member id and describe the concrete fix. Use an empty files list for a finding about the proposal alone. If you found no problem requiring changes, use the verdict your evidence supports.",
+        "review_findings_scope" => "Use safe project-relative file paths. A finding about executed work needs at least one path within the named node's scope, unless it is cross-cutting. A finding about a sprint proposal may leave the list empty.",
         "review_not_covered_required" => "not_covered goes with verdict INCOMPLETE only, and INCOMPLETE needs at least one not_covered part with its blocker.",
+        "review_private_handoff_check_invalid" => "Use check_id only once, for the matching private_handoff_review ID in the review packet. Use its ID as item and tool_unavailable as blocker. Report every unread file separately.",
         "assignment_blocker_required" => "A failed assignment needs blocker: the dead end (kind and concrete detail) you cannot clear within your role and permissions. If you can still finish the work, finish it and submit the completed result instead.",
+        "tool_blocker_evidence_required" => "For tool_unavailable, name the exact tool, operation or host capability in blocker.capability. In blocker.detail, describe how you observed its absence or the refusal it returned, and why you cannot proceed with the tools you have. If the remaining work is still possible, continue in this session.",
         "objective_partial_blocker_required" => "objective_status partial (with the undone parts in remaining) is accepted only at a dead end, as assignment_outcome failed with its blocker. Finish the remaining parts listed in missing in this session and submit objective_status complete; only a part you genuinely cannot do goes back as a failed assignment.",
         "review_goal_coverage_required" => "An approval answers, in goal_coverage, every outcome of the review packet goal (listed in missing) exactly once: delivered true only when the reviewed work delivers it as the goal states it. Approving a stage that leaves an outcome undelivered is fine: report it as delivered false.",
-        "open_failed_check" => "The listed checks are open. Inspect their receipts first. If authorized and safe, fix the cause and rerun the exact command under the same accepted scope. Follow each listed item's citation guidance: for an unproved inline shell, cite the original failure, not the exit-0 rerun as a pass. If a repeat risks side effects, needs owner action or is unavailable, retain the failed check and submit assignment_outcome failed with blocker.kind and a concrete blocker.detail. For partial work, set objective_status partial and name the unfinished parts in remaining.",
-        "failed_check_repair_required" => "A project check failed. Repair the cause in your scope, rerun the exact same command, and submit the result again. Only a genuine dead end, submitted as a failure with its blocker, goes to the coordinator.",
+        "open_failed_check" => "The listed checks are open. Inspect their receipts first. If the receipt proves a safe local repair, you may rerun the exact command under the same accepted scope. Do not blindly repeat opaque shells or commands with unknown external effects (including an HTTP conflict): retain the original failed receipt and submit assignment_outcome failed with blocker.kind and a concrete blocker.detail when safe repair is not established. A replacement must have its own receipt and must never be reported as a pass for the original check. For partial work, set objective_status partial and name the unfinished parts in remaining.",
+        "failed_check_repair_required" => "A project check failed. Repair the cause in your scope and rerun only when the receipt establishes that the exact command is safe and has no unknown external effect. Otherwise retain the current failed receipt and submit assignment_outcome failed with a concrete blocker. Never turn an opaque or externally-conflicted command into passed evidence.",
         "omitted_failed_check" => "A failed check run that an earlier submission cited is missing (each is named in missing by its tool_call_ref). Cite each again as a failed check; a verified exact passing rerun cited as passed under the same name closes it. At a genuine dead end, submit assignment_outcome \"failed\" with its blocker.",
         "check_blocker_required" => "Give each listed not_run or unverified check a concrete blocker. At a dead end, submit assignment_outcome failed with a blocker describing why this attempt cannot proceed safely.",
         "native_inline_report_required" => "The report must be the complete Markdown report, or the exact report_id of a report published by this attempt.",
         "native_summary_required" => "The summary must not be empty.",
         "invalid_publication" => "The report title must be 1 to 200 characters.",
-        "invalid_check_retraction" | "invalid_check_supersession" => "The cited correction is not eligible. It applies only to a failed check whose run is a mistaken invocation of your own (a standalone python/python3 -c probe for invocation_error, or a mistyped command line for command_correction), when corrected_by is the tool_call_ref of a passed check with exactly the same name, cited by no other correction, whose run is the same operation, cwd and profile, came later in this attempt and whose argv is a recognised correction of the failed one, with no other later unresolved or failed run of the failed command. A genuine nonzero observation (for example a git check-ignore that reports a path as not ignored) is a real failed check: cite it as failed without a correction, rerun the identical command to close it, or at a genuine dead end submit assignment_outcome \"failed\" with its blocker.",
+        "invalid_check_retraction" | "invalid_check_supersession" => "The cited correction is not eligible. It applies only to a failed check whose run is a mistaken invocation of your own (a standalone python/python3 -c probe for invocation_error, or a mistyped command line for command_correction), when corrected_by is the tool_call_ref of a passed check with exactly the same name, cited by no other correction, whose run is the same operation, cwd and profile, came later in this attempt and whose argv is a recognised correction of the failed one, with no other later unresolved or failed run of the failed command. A genuine nonzero observation is a real failed check: retain its receipt. Repeat it only when its effects are known and safe; otherwise submit assignment_outcome \"failed\" with a concrete blocker. A separate replacement never passes the original check.",
         "result_report_not_owned" => "The report_id must name a report this attempt published.",
         "request_key_reused" => "Use a new request_key.",
         "invalid_arguments" => "The arguments do not match the advertised result_submit schema.",
@@ -1593,10 +1866,15 @@ pub(super) fn refusal_reply_with(code: &str, missing: Option<Vec<String>>) -> Va
         | "review_project_revision_unstable"
         | "review_resubmit_required"
         | "request_key_reused" => Some("request_key"),
-        "review_coverage_unfinished" | "review_not_covered_required" => Some("not_covered"),
+        "review_coverage_unfinished"
+        | "review_not_covered_required"
+        | "review_private_handoff_check_invalid" => Some("not_covered"),
         "review_block_findings_required" => Some("findings"),
-        "review_findings_scope" => Some("findings"),
+        "review_findings_scope"
+        | "review_findings_reference"
+        | "sprint_review_findings_required" => Some("findings"),
         "assignment_blocker_required" => Some("blocker"),
+        "tool_blocker_evidence_required" => Some("blocker.capability"),
         "objective_partial_blocker_required" => Some("objective_status"),
         "review_goal_coverage_required" => Some("goal_coverage"),
         "native_summary_required" => Some("summary"),
@@ -1628,6 +1906,7 @@ pub(super) fn record_refusal(
     i: &Identity,
     code: &str,
     missing: Option<&[String]>,
+    superseded_commands: &[String],
 ) -> CoreResult<()> {
     store.write(|db| {
         let mut detail=json!({"channel_id":c.channel_id,"attempt":i.attempt,"assignment_ref":i.assignment,"code":code});
@@ -1635,7 +1914,7 @@ pub(super) fn record_refusal(
             detail["missing"] = json!(missing.iter().take(32).collect::<Vec<_>>());
         }
         if code == "command_not_settled" {
-            let pending = pending_commands(db, &i.task, &c.channel_id)?;
+            let pending = pending_commands(db, &i.task, &c.channel_id, superseded_commands)?;
             detail["command_refs"] = json!(pending.iter().take(REFUSAL_ITEM_LIMIT)
                 .filter_map(|reference| reference.as_deref()).collect::<Vec<_>>());
             if pending.len() > REFUSAL_ITEM_LIMIT {
@@ -1733,7 +2012,8 @@ fn refresh_rebound_review_packet_tx(
         }
     }
     let base = crate::native_project::review_base(db, task, &event["packet"])?;
-    let bytes = crate::native_project::add_review_lines(root, base.as_deref(), &mut event["packet"]);
+    let bytes =
+        crate::native_project::add_review_lines(root, base.as_deref(), &mut event["packet"]);
     if event["packet"]["review_strategy"].is_object() {
         let risk = cortex_core::strategy::review_strategy(db, task, &mut event["packet"], bytes)?;
         lifecycle::review::escalate_for_observed_risk_tx(db, task, risk)?;
@@ -1743,6 +2023,28 @@ fn refresh_rebound_review_packet_tx(
     lifecycle::event_tx(db, task, "REVIEW_PACKET", event)?;
     Ok(())
 }
+fn review_revision_refusal(
+    db: &rusqlite::Transaction<'_>,
+    root: &std::path::Path,
+    task: &str,
+    assignment: &str,
+    key: &str,
+    evidence: &mut EvidenceSnapshot,
+) -> CoreResult<Option<CoreError>> {
+    if let Some(paths) = completion::review_bound_files(db, task, assignment)? {
+        evidence.task_files = crate::native_change_set::identify(root, paths.into_iter().collect());
+    }
+    let refusal = lifecycle::review::preflight_result_tx(db, task, assignment, key, evidence)?;
+    refresh_rebound_review_packet_tx(db, root, task, assignment)?;
+    Ok(refusal.map(|r| {
+        CoreError::Refused(match r["error"].as_str() {
+            Some("review_project_revision_changed") => "review_project_revision_changed",
+            Some("review_project_revision_unstable") => "review_project_revision_unstable",
+            _ => "review_resubmit_required",
+        })
+    }))
+}
+
 /// The same correctable refusal (same code, same named items) at most this many
 /// times in one attempt. At the limit a disclosable refusal is recorded with its
 /// items as `unverified` runtime limits, and a failed-check refusal as a failed
@@ -1779,6 +2081,7 @@ fn copy_evidence(e: &EvidenceSnapshot) -> EvidenceSnapshot {
         artifacts: e.artifacts.clone(),
         workers: e.workers.clone(),
         task_files: e.task_files.clone(),
+        verification_files: e.verification_files.clone(),
     }
 }
 /// Only called after schema validation, on the serial writer lane. A correctable
@@ -1791,6 +2094,7 @@ pub(super) fn submit(
     expected: &Identity,
     args: &Value,
     evidence: EvidenceSnapshot,
+    superseded_commands: &[String],
 ) -> CoreResult<Value> {
     let spare = copy_evidence(&evidence);
     let first = submit_once(
@@ -1800,6 +2104,7 @@ pub(super) fn submit(
         args,
         evidence,
         &Relief::default(),
+        superseded_commands,
     );
     let code = match &first {
         Err(error) if correctable(error.code()) => error.code(),
@@ -1810,7 +2115,15 @@ pub(super) fn submit(
     else {
         return first;
     };
-    let outcome = submit_once(store, credential, expected, &relieved, spare, &relief);
+    let outcome = submit_once(
+        store,
+        credential,
+        expected,
+        &relieved,
+        spare,
+        &relief,
+        superseded_commands,
+    );
     if outcome.is_ok() {
         let attempt = expected.attempt.clone();
         let _ = store.write(|db| {
@@ -1863,6 +2176,9 @@ fn relieve(
             | "review_project_revision_unstable"
             | "review_resubmit_required"
             | "command_not_settled"
+            | "review_findings_reference"
+            | "sprint_review_findings_required"
+            | "tool_blocker_evidence_required"
     ) {
         return Ok(None);
     }
@@ -2004,7 +2320,9 @@ fn relieve(
             "failed_assignment"
         }
         "review_goal_coverage_required" if review => {
-            let outcomes = store.read(|db| lifecycle::plan::task_outcomes(db, &i.task))?.unwrap_or_default();
+            let outcomes = store
+                .read(|db| lifecycle::plan::task_outcomes(db, &i.task))?
+                .unwrap_or_default();
             let mut coverage: Vec<Value> = relieved["goal_coverage"]
                 .as_array()
                 .cloned()
@@ -2117,6 +2435,7 @@ fn submit_once(
     args: &Value,
     mut evidence: EvidenceSnapshot,
     relief: &Relief,
+    superseded_commands: &[String],
 ) -> CoreResult<Value> {
     let i = store
         .read(|db| channels::authenticate(db, &credential.channel_id, credential.secret(), true))?;
@@ -2130,11 +2449,18 @@ fn submit_once(
     }
     let mut checks = validate_result_with(store, credential, &i, args, &evidence, relief)?;
     if args["assignment_outcome"] != "failed" {
-        let pending = store.read(|db| pending_commands(db, &i.task, &credential.channel_id))?;
+        // An uncited live command is superseded after the result commits. A
+        // cited command must settle before its receipt can substantiate a check.
+        let pending = store.read(|db| {
+            pending_commands(db, &i.task, &credential.channel_id, superseded_commands)
+        })?;
         if !pending.is_empty() {
             let mut items = unresolved_check_items(&checks, &[]);
             items.extend(pending.into_iter().map(|reference| match reference {
-                Some(reference) => format!("Command [{}]: no settled receipt; inspect its current status", check_text(&reference, 160)),
+                Some(reference) => format!(
+                    "Command [{}]: no settled receipt; inspect its current status",
+                    check_text(&reference, 160)
+                ),
                 None => "An owned command has no settled receipt or retained reference.".to_owned(),
             }));
             refusal_details(&credential.channel_id, "command_not_settled", items);
@@ -2151,37 +2477,31 @@ fn submit_once(
     // of the task's own files (`native_change_set`), or the whole checkout.
     let review_root = if i.stage.as_deref() == Some("review") {
         let binding = crate::native_project::checkout_binding(store, &i)?;
-        let root = binding.as_ref().and_then(|b| b["root"].as_str())
-            .map(std::path::PathBuf::from).unwrap_or_else(|| store.key().checkout_root().to_path_buf());
-        store.read(|db| {
-            crate::native_change_set::bind_task_files_tx(db, &root, &i.task, &mut evidence)
-        })?;
+        let root = binding
+            .as_ref()
+            .and_then(|b| b["root"].as_str())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| store.key().checkout_root().to_path_buf());
         Some(root)
-    } else { None };
+    } else {
+        None
+    };
     let key = text(args, "request_key")?;
     let intent_actor = format!("native-publication:{}", credential.channel_id);
     // Conflict-check the complete payload before any file effect. This committed
     // intent makes a crash/retry deterministic, not a new report or changed claim.
-    if let Some(refusal) = store.write(|db| {
-        let current =
-            channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
-        if current != i {
-            return Err(CoreError::Refused("channel_identity_changed"));
+    if let Some(root) = &review_root {
+        if let Some(refusal) = store.write(|db| {
+            let current =
+                channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
+            if current != i {
+                return Err(CoreError::Refused("channel_identity_changed"));
+            }
+            review_revision_refusal(db, root, &i.task, assignment, key, &mut evidence)
+        })? {
+            // Commit the re-binding before asking the reviewer to recheck.
+            return Err(refusal);
         }
-        let refusal =
-            lifecycle::review::preflight_result_tx(db, &i.task, assignment, key, &evidence)?;
-        if let Some(root) = &review_root {
-            refresh_rebound_review_packet_tx(db, root, &i.task, assignment)?;
-        }
-        Ok(refusal)
-    })? {
-        // The re-binding is committed; the worker gets a structured, correctable error
-        // (re-check the changed project, submit with a fresh request_key).
-        return Err(CoreError::Refused(match refusal["error"].as_str() {
-            Some("review_project_revision_changed") => "review_project_revision_changed",
-            Some("review_project_revision_unstable") => "review_project_revision_unstable",
-            _ => "review_resubmit_required",
-        }));
     }
     // The required report sections are checked once the assignment may record a result
     // (an open question still refuses first) and before the payload binds the key, so a
@@ -2217,13 +2537,21 @@ fn submit_once(
                 )
                 .map_err(|_| CoreError::Refused("result_report_not_owned"))?)
         })?)
-    } else { None };
+    } else {
+        None
+    };
     if i.stage.as_deref() == Some("execution") {
         store.read(|db| {
             if let Some(owned) = crate::native_documents::worker_outputs(db, &i)? {
                 let empty = json!([]);
-                let artifacts = prior_report.as_ref().map_or(&empty, |report| &report.artifacts);
-                cortex_core::deliverables::check_output_set(&owned, artifacts, args["assignment_outcome"] != "failed")?;
+                let artifacts = prior_report
+                    .as_ref()
+                    .map_or(&empty, |report| &report.artifacts);
+                cortex_core::deliverables::check_output_set(
+                    &owned,
+                    artifacts,
+                    args["assignment_outcome"] != "failed",
+                )?;
             }
             Ok(())
         })?;
@@ -2289,7 +2617,10 @@ fn submit_once(
         store.read(|db| {
             channels::authenticate(db, &credential.channel_id, credential.secret(), true)
         })?;
-        let profile = i.profile.as_deref().ok_or(CoreError::Refused("worker_required"))?;
+        let profile = i
+            .profile
+            .as_deref()
+            .ok_or(CoreError::Refused("worker_required"))?;
         let modules = if workspace_protocol::worker_labels::is_adaptive(profile) {
             store.read(|db| {
                 use rusqlite::OptionalExtension;
@@ -2306,7 +2637,8 @@ fn submit_once(
             Vec::new()
         };
         let author = workspace_protocol::worker_labels::display_label(
-            profile, modules.iter().map(String::as_str),
+            profile,
+            modules.iter().map(String::as_str),
         );
         let report = publisher.publish(
             &i.task,
@@ -2365,6 +2697,13 @@ fn submit_once(
         if current != i {
             return Err(CoreError::Refused("channel_identity_changed"));
         }
+        // Publication can take time. Re-observe the leased review inputs in
+        // the transaction that records the verdict, even after preflight passed.
+        if let Some(root) = &review_root {
+            if let Some(refusal) = review_revision_refusal(db, root, &i.task, assignment, key, &mut evidence)? {
+                return Ok(Err(refusal));
+            }
+        }
         lifecycle::request_tx(db, &i.task, &credential.channel_id, key, "result_submit", args, || {
             if !required_reports_unread(store, db, credential, &i)?.is_empty() {
                 return Err(CoreError::Refused("required_reports_unread"));
@@ -2384,8 +2723,8 @@ fn submit_once(
                 receipt["report_structure"] = structure.clone();
             }
             Ok(receipt)
-        })
-    })
+        }).map(Ok)
+    })?
 }
 
 #[cfg(test)]
@@ -2555,6 +2894,79 @@ mod refusal_limit_tests {
         };
         (root, store, c, i)
     }
+
+    #[test]
+    fn verdict_recheck_uses_fresh_bytes_of_the_leased_review_files() {
+        let (root, store, _, _) = fixture("review");
+        std::fs::write(root.join("shared.md"), "reviewed").unwrap();
+        let mut evidence = EvidenceSnapshot::default();
+        store.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='REVIEWING' WHERE task_id='t'", [])?;
+            db.execute(
+                "INSERT INTO runtime_nodes
+                 SELECT task_id,revision,'_review_1','worker-code-reviewer','Review','[]','[]','review','running','a',NULL
+                 FROM runtime_tasks WHERE task_id='t'",
+                [],
+            )?;
+            lifecycle::event_tx(db, "t", "REVIEW_PACKET", json!({
+                "assignment_ref":"a",
+                "binding":{"kind":"task_files","paths":["shared.md"]}
+            }))?;
+            evidence.task_files = crate::native_change_set::identify(
+                &root, ["shared.md".to_owned()].into_iter().collect(),
+            );
+            completion::start_review_tx(db, "t", "a", &evidence)
+        }).unwrap();
+        std::fs::write(root.join("other.md"), "written by a different task").unwrap();
+        let mut check = |key| {
+            store
+                .write(|db| review_revision_refusal(db, &root, "t", "a", key, &mut evidence))
+                .unwrap()
+                .map(|error| error.code())
+        };
+        assert_eq!(check("verdict"), None);
+        std::fs::write(root.join("shared.md"), "changed after preflight").unwrap();
+        assert_eq!(check("verdict"), Some("review_project_revision_changed"));
+        assert_eq!(check("verdict"), Some("review_resubmit_required"));
+        assert_eq!(check("new verdict"), None);
+        drop(store);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sprint_change_requests_refuse_empty_findings_and_never_relax_unsafe_paths() {
+        let (root, store, c, i) = fixture("review");
+        store.write(|db| {
+            db.execute(
+                "INSERT INTO runtime_nodes
+                 SELECT task_id,revision,'_plan_review_1','worker-code-reviewer','Review','[]','[]','review','running','a',NULL
+                 FROM runtime_tasks WHERE task_id='t'",
+                [],
+            )?;
+            let plan = lifecycle::event_tx(db, "t", lifecycle::sprint_planning::SUBMITTED, json!({"tasks":[{"key":"work"}]}))?;
+            lifecycle::event_tx(db, "t", "SPRINT_PLAN_REVIEW_SCHEDULED", json!({"node":"_plan_review_1","plan_event":plan}))?;
+            Ok(())
+        }).unwrap();
+        let mut args = json!({"verdict":"REQUEST_CHANGES","report":"r","summary":"s","checks":[]});
+        let relief = Relief {
+            allow_review_findings_scope: true,
+            ..Relief::default()
+        };
+        let evidence = EvidenceSnapshot::default();
+        let refusal = |args: &Value| {
+            validate_result_with(&store, &c, &i, args, &evidence, &relief)
+                .unwrap_err()
+                .code()
+        };
+        assert_eq!(refusal(&args), "sprint_review_findings_required");
+        args["findings"] = json!([]);
+        assert_eq!(refusal(&args), "sprint_review_findings_required");
+        args["findings"] = json!([{"node":"work","files":["../outside"],"fix":"Name the verification criterion","cross_cutting":false}]);
+        assert_eq!(refusal(&args), "review_findings_reference");
+        drop(store);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// Owner stores (audit 2026-11-22): `review_coverage_unfinished`,
     /// `assignment_blocker_required`, `open_failed_check` and others were refused
     /// without bound inside one turn. The third identical refusal is relieved: a
@@ -2568,12 +2980,12 @@ mod refusal_limit_tests {
         let code = "review_coverage_unfinished";
         let items = vec!["channels/life-is-broken/README.md".to_string()];
         assert!(relieve(&store, &c, &i, &args, code).unwrap().is_none());
-        record_refusal(&store, &c, &i, code, Some(&items)).unwrap();
+        record_refusal(&store, &c, &i, code, Some(&items), &[]).unwrap();
         assert!(relieve(&store, &c, &i, &args, code).unwrap().is_none());
         // A different item set is a different loop.
-        record_refusal(&store, &c, &i, code, Some(&["other".to_string()])).unwrap();
+        record_refusal(&store, &c, &i, code, Some(&["other".to_string()]), &[]).unwrap();
         assert!(relieve(&store, &c, &i, &args, code).unwrap().is_none());
-        record_refusal(&store, &c, &i, code, Some(&items)).unwrap();
+        record_refusal(&store, &c, &i, code, Some(&items), &[]).unwrap();
         let (relieved, relief, action, missing) =
             relieve(&store, &c, &i, &args, code).unwrap().unwrap();
         assert_eq!(action, "disclosed");
@@ -2587,13 +2999,30 @@ mod refusal_limit_tests {
         // identical refusal keeps the original payload for conservative
         // lifecycle re-planning instead of inventing replacement findings.
         let malformed = json!({"verdict":"REQUEST_CHANGES","report":"r","summary":"s","checks":[],
-            "findings":[{"node":"missing","files":["src/lib.rs"],"fix":"repair"}]});
-        let finding_items = vec!["finding 1: unknown node missing".to_string()];
-        assert!(relieve(&store, &c, &i, &malformed, "review_findings_scope").unwrap().is_none());
-        refusal_details(&c.channel_id, "review_findings_scope", finding_items.clone());
-        record_refusal(&store, &c, &i, "review_findings_scope", Some(&finding_items)).unwrap();
+            "findings":[{"node":"work","files":["outside.txt"],"fix":"repair"}]});
+        let finding_items =
+            vec!["finding 1 (work): outside.txt is outside the effective scope [src]".to_string()];
+        assert!(relieve(&store, &c, &i, &malformed, "review_findings_scope")
+            .unwrap()
+            .is_none());
+        refusal_details(
+            &c.channel_id,
+            "review_findings_scope",
+            finding_items.clone(),
+        );
+        record_refusal(
+            &store,
+            &c,
+            &i,
+            "review_findings_scope",
+            Some(&finding_items),
+            &[],
+        )
+        .unwrap();
         let (preserved, finding_relief, action, _) =
-            relieve(&store, &c, &i, &malformed, "review_findings_scope").unwrap().unwrap();
+            relieve(&store, &c, &i, &malformed, "review_findings_scope")
+                .unwrap()
+                .unwrap();
         assert_eq!(action, "disclosed");
         assert_eq!(preserved["verdict"], "REQUEST_CHANGES");
         assert_eq!(preserved["findings"], malformed["findings"]);
@@ -2601,7 +3030,7 @@ mod refusal_limit_tests {
         // An APPROVE carrying an open failed check becomes INCOMPLETE, never a pass.
         let approve = json!({"verdict":"APPROVE","report":"r","summary":"s","checks":[]});
         for _ in 0..2 {
-            record_refusal(&store, &c, &i, "open_failed_check", None).unwrap();
+            record_refusal(&store, &c, &i, "open_failed_check", None, &[]).unwrap();
         }
         let (relieved, _, action, _) = relieve(&store, &c, &i, &approve, "open_failed_check")
             .unwrap()
@@ -2610,7 +3039,15 @@ mod refusal_limit_tests {
         assert_eq!(relieved["verdict"], "INCOMPLETE");
         // Checkout drift is never the reviewer's to correct and is never relieved.
         for _ in 0..3 {
-            record_refusal(&store, &c, &i, "review_project_revision_unstable", None).unwrap();
+            record_refusal(
+                &store,
+                &c,
+                &i,
+                "review_project_revision_unstable",
+                None,
+                &[],
+            )
+            .unwrap();
         }
         assert!(
             relieve(&store, &c, &i, &approve, "review_project_revision_unstable")
@@ -2621,11 +3058,44 @@ mod refusal_limit_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn an_unsubstantiated_tool_blocker_leaves_the_attempt_active() {
+        let (root, store, c, i) = fixture("execution");
+        let code = "tool_blocker_evidence_required";
+        let evidence = EvidenceSnapshot::default();
+        let mut args = json!({"report":"# Work\n\nThe source is read.","summary":"Work remains.",
+            "assignment_outcome":"failed","objective_status":"partial",
+            "remaining":["Implement and verify the change"],"checks":[],
+            "blocker":{"kind":"tool_unavailable","detail":"The source is read. Implementation and verification remain."}});
+        for _ in 0..SAME_REFUSAL_LIMIT {
+            let error = validate_result(&store, &c, &i, &args, &evidence).unwrap_err();
+            assert_eq!(error.code(), code);
+            assert!(correctable(code));
+            assert!(relieve(&store, &c, &i, &args, code).unwrap().is_none());
+            record_refusal(&store, &c, &i, code, None, &[]).unwrap();
+        }
+        let reply = refusal_reply_with(code, None);
+        assert_eq!(reply["structuredContent"]["recorded"], false);
+        assert_eq!(reply["structuredContent"]["field"], "blocker.capability");
+        args["blocker"]["capability"] = json!("  ");
+        assert_eq!(
+            validate_result(&store, &c, &i, &args, &evidence)
+                .unwrap_err()
+                .code(),
+            code
+        );
+        args["blocker"] = json!({"kind":"tool_unavailable","capability":"project test runner",
+            "detail":"The command returned executable not found. The scoped tools cannot install it."});
+        assert!(validate_result(&store, &c, &i, &args, &evidence).is_ok());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn an_execution_worker_with_an_open_failed_check_fails_with_that_check_as_blocker() {
         let (root, store, c, i) = fixture("execution");
         let args = json!({"report":"r","summary":"s","checks":[{"name":"tests","outcome":"failed","tool_call_ref":"f"}]});
         for _ in 0..2 {
-            record_refusal(&store, &c, &i, "open_failed_check", None).unwrap();
+            record_refusal(&store, &c, &i, "open_failed_check", None, &[]).unwrap();
         }
         let (relieved, _, action, _) = relieve(&store, &c, &i, &args, "open_failed_check")
             .unwrap()
@@ -2637,7 +3107,7 @@ mod refusal_limit_tests {
         // A failed outcome without a dead end is recorded with one.
         let failed = json!({"report":"r","summary":"s","checks":[],"assignment_outcome":"failed"});
         for _ in 0..2 {
-            record_refusal(&store, &c, &i, "assignment_blocker_required", None).unwrap();
+            record_refusal(&store, &c, &i, "assignment_blocker_required", None, &[]).unwrap();
         }
         let (relieved, _, _, _) = relieve(&store, &c, &i, &failed, "assignment_blocker_required")
             .unwrap()
@@ -2649,7 +3119,7 @@ mod refusal_limit_tests {
         let unblocked =
             json!({"report":"r","summary":"s","checks":[{"name":"live","outcome":"not_run"}]});
         for _ in 0..2 {
-            record_refusal(&store, &c, &i, "check_blocker_required", None).unwrap();
+            record_refusal(&store, &c, &i, "check_blocker_required", None, &[]).unwrap();
         }
         let (relieved, _, action, _) =
             relieve(&store, &c, &i, &unblocked, "check_blocker_required")

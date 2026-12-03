@@ -149,6 +149,90 @@ async fn native_board_task(service: &Service, project: &str, task: &str) -> Valu
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn combined_board_snapshot_confirms_saved_membership() {
+    let (scratch, service, runtime, project) = planning_fixture("combined-board").await;
+    let sprint_id = task_sprint(
+        &service,
+        &project,
+        json!({"action":"create","description":"Deliver a change"}),
+    )
+    .await;
+    let receipt = runtime.command(project.clone(), json!({
+        "protocol":{"major":1,"minor":17},"requestId":"board-draft","projectId":project,
+        "actorId":actor(),"operation":"tasks.create","target":project,"expectedVersion":"0",
+        "ownerEpoch":null,"payload":{"description":"A description distinct from the card title",
+            "draftTitle":"  Manual title 📝  ","checkout":{"kind":"main"}},
+    })).await.unwrap();
+    assert_eq!(receipt["outcome"], "recorded");
+    let draft = receipt["target"].as_str().unwrap();
+    call(
+        &service,
+        "product.sprint",
+        &project,
+        json!({"action":"patch","sprintId":sprint_id,
+        "patch":{"planning":"created","materializedVersion":1,"taskIds":[draft]}}),
+    )
+    .await;
+    let args = json!({"protocol":{"major":2,"mapping":2},"requestId":"combined-board",
+        "projectId":project,"operation":"tasks.board","payload":{"id":project}});
+    let value = service.native_board_snapshot(args.clone()).await.unwrap();
+    let reply: workspace_protocol::read::BoardSnapshotReply =
+        serde_json::from_value(value.clone()).unwrap();
+    reply.validate().unwrap();
+    assert_eq!(
+        value["projection"]["data"]["value"]["items"],
+        native_board(&service, &project).await
+    );
+    assert_eq!(
+        value["projection"]["data"]["value"]["items"][0]["taskId"],
+        draft
+    );
+    assert_eq!(
+        value["projection"]["data"]["value"]["items"][0]["description"],
+        "A description distinct from the card title"
+    );
+    assert_eq!(
+        value["boardProduct"]["tasks"][draft]["title"],
+        "Manual title 📝"
+    );
+    assert_eq!(value["boardProduct"]["tasks"][draft]["titleState"], "user");
+    assert_eq!(
+        value["boardProduct"]["sprints"][0]["taskIds"],
+        json!([draft])
+    );
+    assert_eq!(
+        value["boardProduct"],
+        call(&service, "product.board", &project, json!({})).await
+    );
+    let store = cortex_core::Store::open_waiting(
+        crate::native_runtime::key(&scratch.0.join("project")).unwrap(),
+        cortex_core::OpenMode::LiveReadOnly,
+    )
+    .unwrap();
+    let stale = cortex_core::projections::board_snapshot(
+        &store,
+        &project,
+        &actor(),
+        reply.projection.generation,
+        workspace_protocol::core::Version::new(0).unwrap(),
+        |_| -> cortex_core::CoreResult<()> { panic!("stale watermark exposed product") },
+    )
+    .unwrap_err();
+    assert_eq!(stale.code(), "snapshot_expired");
+    let mut cross_project = args;
+    cross_project["payload"]["id"] = json!("another-project");
+    assert_eq!(
+        service
+            .native_board_snapshot(cross_project)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "invalid_project"
+    );
+    service.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn sprint_planner_identity_is_public_with_the_draft_before_the_sprint_link() {
     let (_scratch, service, runtime, project) = planning_fixture("planner-identity").await;
     let sprint_id = task_sprint(
@@ -299,7 +383,8 @@ async fn a_sprint_plans_in_a_read_only_task_revises_on_request_and_approval_clos
     );
     let mut revised = two_parts();
     revised.as_array_mut().unwrap().push(
-        json!({"key":"t3","title":"Third","description":"Document both parts","dependsOn":["t2"]}));
+        json!({"key":"t3","title":"Third","description":"Document both parts","dependsOn":["t2"]}),
+    );
     complete(&runtime, &task, Some(revised)).await;
     service
         .sprint_pass(&project, &runtime, &mut jobs, false)
@@ -328,8 +413,13 @@ async fn a_sprint_plans_in_a_read_only_task_revises_on_request_and_approval_clos
     assert_eq!(kept["plan"], revised["plan"]);
 
     // Approval materializes the plan; the planning task closes as done.
-    call(&service, "product.sprint", &project,
-        json!({"action":"materialize","sprintId":id,"planVersion":2})).await;
+    call(
+        &service,
+        "product.sprint",
+        &project,
+        json!({"action":"materialize","sprintId":id,"planVersion":2}),
+    )
+    .await;
     service
         .sprint_pass(&project, &runtime, &mut jobs, false)
         .await
@@ -454,8 +544,7 @@ async fn a_missing_plan_is_asked_for_once_then_planning_is_cancelled_and_resumes
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sprint_planning_diagnostics_preserve_saved_work_and_owner_cancel_is_neutral() {
-    let (_scratch, service, runtime, project) =
-        planning_fixture("sprint-diagnostics").await;
+    let (_scratch, service, runtime, project) = planning_fixture("sprint-diagnostics").await;
     let mut jobs = Jobs::default();
     let id = task_sprint(
         &service,
@@ -464,8 +553,7 @@ async fn sprint_planning_diagnostics_preserve_saved_work_and_owner_cancel_is_neu
     )
     .await;
     let sprint_id = id.as_str().unwrap();
-    let plan =
-        json!({"version":1,"items":[{"key":"saved","description":"Previously proposed"}]});
+    let plan = json!({"version":1,"items":[{"key":"saved","description":"Previously proposed"}]});
     service
         .sprint_patch(&project, sprint_id, json!({"plan":plan,"history":[plan]}))
         .await
@@ -533,19 +621,58 @@ async fn sprint_planning_diagnostics_preserve_saved_work_and_owner_cancel_is_neu
 
 #[tokio::test]
 async fn late_or_duplicate_plan_publication_cannot_replace_owner_state() {
-    let (_scratch, service, _runtime, project) = planning_fixture("sprint-plan-publication-fence").await;
-    let id = task_sprint(&service, &project, json!({"action":"create","description":"Keep the full request"})).await;
+    let (_scratch, service, _runtime, project) =
+        planning_fixture("sprint-plan-publication-fence").await;
+    let id = task_sprint(
+        &service,
+        &project,
+        json!({"action":"create","description":"Keep the full request"}),
+    )
+    .await;
     let sprint_id = id.as_str().unwrap();
     let expected = sprint(&service, &project, &id).await;
     let items = two_parts().as_array().unwrap().clone();
     let run = json!({"runtimeTask":"fixture","handled":9,"outcome":"ready","planEvent":5});
-    service.publish_planning_state(&project, sprint_id, expected.clone(), "ready", Some(items.clone()), run.clone()).await.unwrap();
-    service.publish_planning_state(&project, sprint_id, expected, "ready", Some(items.clone()), run.clone()).await.unwrap();
+    service
+        .publish_planning_state(
+            &project,
+            sprint_id,
+            expected.clone(),
+            "ready",
+            Some(items.clone()),
+            run.clone(),
+        )
+        .await
+        .unwrap();
+    service
+        .publish_planning_state(
+            &project,
+            sprint_id,
+            expected,
+            "ready",
+            Some(items.clone()),
+            run.clone(),
+        )
+        .await
+        .unwrap();
     let ready = sprint(&service, &project, &id).await;
     assert_eq!(ready["plan"], json!({"version":1,"items":items}));
     assert_eq!(ready["history"], json!([ready["plan"]]));
-    service.sprint_patch(&project, sprint_id, json!({"planning":"cancelled"})).await.unwrap();
-    service.publish_planning_state(&project, sprint_id, ready.clone(), "ready", Some(items), run).await.unwrap();
+    service
+        .sprint_patch(&project, sprint_id, json!({"planning":"cancelled"}))
+        .await
+        .unwrap();
+    service
+        .publish_planning_state(
+            &project,
+            sprint_id,
+            ready.clone(),
+            "ready",
+            Some(items),
+            run,
+        )
+        .await
+        .unwrap();
     let stopped = sprint(&service, &project, &id).await;
     assert_eq!(stopped["planning"], "cancelled");
     assert_eq!(stopped["history"], ready["history"]);
@@ -555,9 +682,17 @@ async fn late_or_duplicate_plan_publication_cannot_replace_owner_state() {
 #[tokio::test]
 async fn a_stopped_planner_never_admits_a_stale_continuation_prompt() {
     let (_scratch, service, runtime, project) = planning_fixture("sprint-prompt-fence").await;
-    let id = task_sprint(&service, &project, json!({"action":"create","description":"Produce a plan"})).await;
+    let id = task_sprint(
+        &service,
+        &project,
+        json!({"action":"create","description":"Produce a plan"}),
+    )
+    .await;
     let mut jobs = Jobs::default();
-    service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
     let observed = sprint(&service, &project, &id).await;
     let draft = observed["planningTaskId"].as_str().unwrap().to_owned();
     let task = settled(&runtime, &draft).await;
@@ -565,16 +700,31 @@ async fn a_stopped_planner_never_admits_a_stale_continuation_prompt() {
     let fact = planning_fact(&runtime, &draft).await.unwrap();
     assert_eq!(fact.state.as_deref(), Some("COMPLETED"));
     let run = json!({"runtimeTask":task,"handled":fact.completion.unwrap()});
-    service.sprint_patch(&project, id.as_str().unwrap(), json!({"planning":"cancelled"})).await.unwrap();
+    service
+        .sprint_patch(
+            &project,
+            id.as_str().unwrap(),
+            json!({"planning":"cancelled"}),
+        )
+        .await
+        .unwrap();
     let request = json!({"projectId":project,"executionId":fact.execution.unwrap(),
         "requestId":"stale-sprint-prompt","action":"prompt","text":"Do not dispatch","attachments":[]});
-    let error = runtime.control_planning_prompt(
-        project.clone(), request, crate::machine::task_rework::SprintPlanningPrompt { observed, run },
-    ).await.unwrap_err();
+    let error = runtime
+        .control_planning_prompt(
+            project.clone(),
+            request,
+            crate::machine::task_rework::SprintPlanningPrompt { observed, run },
+        )
+        .await
+        .unwrap_err();
     assert_eq!(error.to_string(), "planning_observation_stale");
     let completed = planning_fact(&runtime, &draft).await.unwrap();
     assert_eq!(completed.state.as_deref(), Some("COMPLETED"));
-    assert_eq!(sprint(&service, &project, &id).await["planning"], "cancelled");
+    assert_eq!(
+        sprint(&service, &project, &id).await["planning"],
+        "cancelled"
+    );
     service.stop().await.unwrap();
 }
 
@@ -584,20 +734,26 @@ async fn linked_unstarted(
     project: &str,
     id: &Value,
 ) -> String {
-    let created = runtime.command(
-        project.to_owned(),
-        json!({"protocol":{"major":1,"minor":8},"requestId":"fixture-create",
+    let created = runtime
+        .command(
+            project.to_owned(),
+            json!({"protocol":{"major":1,"minor":8},"requestId":"fixture-create",
             "projectId":project,"actorId":actor(),"operation":"tasks.create","target":project,
             "expectedVersion":"0","ownerEpoch":null,"payload":{"description":"Old draft"}}),
-    ).await.unwrap();
+        )
+        .await
+        .unwrap();
     assert_eq!(created["outcome"], "recorded", "{created}");
     let draft = created["target"].as_str().unwrap().to_owned();
     let linked = draft.clone();
-    service.write_planning_state(project, id.as_str().unwrap(), move |sprint| {
-        sprint["planningTaskId"] = json!(linked);
-        sprint["planningRun"] = json!({"outcome":"fixture"});
-        Ok(true)
-    }).await.unwrap();
+    service
+        .write_planning_state(project, id.as_str().unwrap(), move |sprint| {
+            sprint["planningTaskId"] = json!(linked);
+            sprint["planningRun"] = json!({"outcome":"fixture"});
+            Ok(true)
+        })
+        .await
+        .unwrap();
     draft
 }
 
@@ -648,9 +804,11 @@ async fn assert_retired_planner(
         task.to_owned(),
         vec![json!({"status":"pending","decisionId":"pending-fixture"})],
     )]);
-    assert!(crate::notifier::items(project, &[native], &board, &decisions, &[])
-        .iter()
-        .all(|item| item.place.sprint || item.place.id != task));
+    assert!(
+        crate::notifier::items(project, &[native], &board, &decisions, &[])
+            .iter()
+            .all(|item| item.place.sprint || item.place.id != task)
+    );
 }
 
 async fn recover_sprint(service: &Service, project: &str, params: Value) -> Value {
@@ -661,12 +819,7 @@ async fn recover_sprint(service: &Service, project: &str, params: Value) -> Valu
     service.machine(request).await.unwrap()
 }
 
-async fn started_draft(
-    service: &Service,
-    runtime: &Runtime,
-    project: &str,
-    id: &Value,
-) -> String {
+async fn started_draft(service: &Service, runtime: &Runtime, project: &str, id: &Value) -> String {
     let saved = sprint(service, project, id).await;
     let task = saved["planningTaskId"].as_str().expect("linked draft");
     assert!(planning_fact(runtime, task)
@@ -754,8 +907,7 @@ async fn refused_planning_start_unlinks_the_draft_and_owner_retry_starts_a_new_o
     assert_ne!(new, old);
     let text = draft_text(&runtime, &new).await;
     assert!(
-        text.contains("Current owner description")
-            && text.contains("Owner answer: Use option A")
+        text.contains("Current owner description") && text.contains("Owner answer: Use option A")
     );
     assert!(sprint(&service, &project, &id).await["planningFailure"].is_null());
     service.stop().await.unwrap();
@@ -835,12 +987,30 @@ async fn planning_message_recovers_a_failed_sprint_and_passes_the_saved_note() {
         .unwrap();
     let old = started_draft(&service, &runtime, &project, &id).await;
     let runtime_task = settled(&runtime, &old).await;
-    runtime.host.executor.write(move |db| {
-        db.execute("UPDATE pending_questions SET status='cancelled' WHERE task_id=? AND status='open'", [&runtime_task])?;
-        db.execute("UPDATE runtime_tasks SET state='FAILED',blocker='fixture_failure' WHERE task_id=?", [&runtime_task])?;
-        cortex_core::lifecycle::event_tx(db, &runtime_task, "TASK_STATE_CHANGED", json!({"state":"FAILED","blocker":"fixture_failure"}))?;
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    runtime
+        .host
+        .executor
+        .write(move |db| {
+            db.execute(
+                "UPDATE pending_questions SET status='cancelled' WHERE task_id=? AND status='open'",
+                [&runtime_task],
+            )?;
+            db.execute(
+                "UPDATE runtime_tasks SET state='FAILED',blocker='fixture_failure' WHERE task_id=?",
+                [&runtime_task],
+            )?;
+            cortex_core::lifecycle::event_tx(
+                db,
+                &runtime_task,
+                "TASK_STATE_CHANGED",
+                json!({"state":"FAILED","blocker":"fixture_failure"}),
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     service
         .sprint_pass(&project, &runtime, &mut jobs, false)
         .await
@@ -930,12 +1100,17 @@ async fn recovery_message_refuses_to_replace_a_live_planner() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn replacing_an_overlong_request_preserves_saved_work_and_starts_planning() {
-    let (_scratch, service, runtime, project) =
-        planning_fixture("sprint-edit-request").await;
+    let (_scratch, service, runtime, project) = planning_fixture("sprint-edit-request").await;
     let mut jobs = Jobs::default();
-    let files = call(&service, "product.attachment", &project, json!({
-        "action":"upload","files":[{"name":"owner.txt","mimeType":"text/plain","data":"YQ=="}]
-    })).await;
+    let files = call(
+        &service,
+        "product.attachment",
+        &project,
+        json!({
+            "action":"upload","files":[{"name":"owner.txt","mimeType":"text/plain","data":"YQ=="}]
+        }),
+    )
+    .await;
     let id = task_sprint(
         &service,
         &project,
@@ -988,9 +1163,14 @@ async fn replacing_an_overlong_request_preserves_saved_work_and_starts_planning(
     assert_eq!(reply["code"], "invalid_sprint");
     assert_eq!(sprint(&service, &project, &id).await, failed);
 
-    let reply = recover_sprint(&service, &project, json!({
-        "action":"replace_planning_request","sprintId":id,"description":"Short new request"
-    })).await;
+    let reply = recover_sprint(
+        &service,
+        &project,
+        json!({
+            "action":"replace_planning_request","sprintId":id,"description":"Short new request"
+        }),
+    )
+    .await;
     assert_eq!(reply["result"], json!({"done":true}), "{reply}");
     let edited = sprint(&service, &project, &id).await;
     assert_eq!(edited["description"], "Short new request");
@@ -1006,10 +1186,7 @@ async fn replacing_an_overlong_request_preserves_saved_work_and_starts_planning(
         .unwrap();
     let task = started_draft(&service, &runtime, &project, &id).await;
     let text = draft_text(&runtime, &task).await;
-    assert!(
-        text.contains("Short new request")
-            && text.contains("Owner answer: Preserved answer")
-    );
+    assert!(text.contains("Short new request") && text.contains("Owner answer: Preserved answer"));
     assert!(!text.contains("old request"));
     assert_eq!(
         runtime.draft_attachments(project, task).await.unwrap()[0]["name"],
@@ -1131,8 +1308,7 @@ async fn sprint_planning_warning_is_once_per_streak_and_clears_on_success() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_planning_warning_write_is_retried_while_the_streak_continues() {
-    let (scratch, service, runtime, project) =
-        planning_fixture("sprint-warning-retry").await;
+    let (scratch, service, runtime, project) = planning_fixture("sprint-warning-retry").await;
     let mut jobs = Jobs::default();
     let id = task_sprint(
         &service,
@@ -1327,7 +1503,6 @@ async fn submit(runtime: &Runtime, task: &str, args: Value) -> Value {
         .clone()
 }
 
-
 #[test]
 fn sprint_plan_large_request_prompt_directs_ordered_parts_without_prose() {
     let request = planning_request(
@@ -1353,12 +1528,22 @@ fn sprint_plan_large_request_prompt_directs_ordered_parts_without_prose() {
     assert!(!request.contains("Retry strategy:"));
     let tools = cortex_engine::schema::catalogue("coordinator", None, None).unwrap();
     for (name, field) in [
-        ("sprint_plan_submit", "/tasks/items/properties/description/description"),
-        ("sprint_revision_submit", "/changes/items/properties/description/description"),
+        (
+            "sprint_plan_submit",
+            "/tasks/items/properties/description/description",
+        ),
+        (
+            "sprint_revision_submit",
+            "/changes/items/properties/description/description",
+        ),
         ("sprint_revision_submit", "/reason/description"),
     ] {
         let tool = tools.iter().find(|t| t["name"] == name).unwrap();
-        let guidance = tool["inputSchema"]["properties"].pointer(field).unwrap().as_str().unwrap();
+        let guidance = tool["inputSchema"]["properties"]
+            .pointer(field)
+            .unwrap()
+            .as_str()
+            .unwrap();
         assert!(guidance.contains("in English"), "{name}{field}: {guidance}");
     }
 }
@@ -1370,29 +1555,52 @@ async fn sprint_plan_set_state(
     blocker: Option<&'static str>,
 ) {
     let task = task.to_owned();
-    runtime.host.executor.write(move |db| {
-        let previous: String = db.query_row(
-            "SELECT state FROM runtime_tasks WHERE task_id=?", [&task], |r| r.get(0),
-        )?;
-        db.execute(
-            "UPDATE pending_questions SET status='cancelled' WHERE task_id=? AND status='open'",
-            [&task],
-        )?;
-        db.execute("UPDATE runtime_tasks SET state=?,blocker=? WHERE task_id=?",
-            (state, blocker, &task))?;
-        cortex_core::lifecycle::event_tx(db, &task, "TASK_STATE_CHANGED",
-            json!({"state":state,"previous":previous,"blocker":blocker}))?;
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    runtime
+        .host
+        .executor
+        .write(move |db| {
+            let previous: String = db.query_row(
+                "SELECT state FROM runtime_tasks WHERE task_id=?",
+                [&task],
+                |r| r.get(0),
+            )?;
+            db.execute(
+                "UPDATE pending_questions SET status='cancelled' WHERE task_id=? AND status='open'",
+                [&task],
+            )?;
+            db.execute(
+                "UPDATE runtime_tasks SET state=?,blocker=? WHERE task_id=?",
+                (state, blocker, &task),
+            )?;
+            cortex_core::lifecycle::event_tx(
+                db,
+                &task,
+                "TASK_STATE_CHANGED",
+                json!({"state":state,"previous":previous,"blocker":blocker}),
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 async fn sprint_plan_reject_large_part(runtime: &Runtime, task: &str) {
     sprint_plan_set_state(runtime, task, "PLANNING", None).await;
-    let tasks: Vec<_> = (0..32).map(|n| json!({
-        "key":format!("t{n}"),"title":format!("Item {n}"),"description":"x".repeat(4096),
-    })).collect();
-    let refusal = submit(runtime, task,
-        json!({"request_key":"oversize","part":1,"final":false,"tasks":tasks})).await;
+    let tasks: Vec<_> = (0..32)
+        .map(|n| {
+            json!({
+                "key":format!("t{n}"),"title":format!("Item {n}"),"description":"x".repeat(4096),
+            })
+        })
+        .collect();
+    let refusal = submit(
+        runtime,
+        task,
+        json!({"request_key":"oversize","part":1,"final":false,"tasks":tasks}),
+    )
+    .await;
     assert_eq!(refusal["code"], "plan_part_too_large");
 }
 
@@ -1400,27 +1608,56 @@ async fn sprint_plan_reject_large_part(runtime: &Runtime, task: &str) {
 async fn sprint_plan_unknown_failure_stays_unknown() {
     let (_scratch, service, runtime, project) = planning_fixture("sprint-unknown").await;
     let mut jobs = Jobs::default();
-    let id = task_sprint(&service, &project,
-        json!({"action":"create","description":"Plan a sprint"})).await;
-    service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+    let id = task_sprint(
+        &service,
+        &project,
+        json!({"action":"create","description":"Plan a sprint"}),
+    )
+    .await;
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
     let draft = started_draft(&service, &runtime, &project, &id).await;
     let task = settled(&runtime, &draft).await;
     // A later accepted part supersedes an earlier size refusal. A raw
     // blocker containing timeout-like text is never projected verbatim.
     sprint_plan_reject_large_part(&runtime, &task).await;
-    let accepted = submit(&runtime, &task,
-        json!({"request_key":"corrected","part":1,"final":false,"tasks":two_parts()})).await;
+    let accepted = submit(
+        &runtime,
+        &task,
+        json!({"request_key":"corrected","part":1,"final":false,"tasks":two_parts()}),
+    )
+    .await;
     assert_eq!(accepted["recorded"], true);
     sprint_plan_set_state(&runtime, &task, "FAILED", None).await;
-    assert_eq!(planning_fact(&runtime, &draft).await.unwrap().failure, PlanningFailure::Unknown);
-    sprint_plan_set_state(&runtime, &task, "FAILED", Some("timeout: raw engine detail")).await;
-    service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+    assert_eq!(
+        planning_fact(&runtime, &draft).await.unwrap().failure,
+        PlanningFailure::Unknown
+    );
+    sprint_plan_set_state(
+        &runtime,
+        &task,
+        "FAILED",
+        Some("timeout: raw engine detail"),
+    )
+    .await;
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
     let saved = sprint(&service, &project, &id).await;
     assert_eq!(saved["planningFailure"]["kind"], "unknown");
     assert_eq!(saved["planningFailure"]["recommendedAction"], "retry");
-    assert_eq!(saved["planningFailure"]["consecutiveLimitReplacementFailures"], 0);
+    assert_eq!(
+        saved["planningFailure"]["consecutiveLimitReplacementFailures"],
+        0
+    );
     let text = saved["planningFailure"]["text"].as_str().unwrap();
-    assert!(text.contains("without a known cause") && !text.contains("timeout"), "{text}");
+    assert!(
+        text.contains("without a known cause") && !text.contains("timeout"),
+        "{text}"
+    );
     service.stop().await.unwrap();
 }
 
@@ -1428,23 +1665,52 @@ async fn sprint_plan_unknown_failure_stays_unknown() {
 async fn sprint_plan_terminal_failure_reason_is_classified_from_exact_runtime_blockers() {
     let (_scratch, service, runtime, project) = planning_fixture("sprint-blockers").await;
     let mut jobs = Jobs::default();
-    let id = task_sprint(&service, &project,
-        json!({"action":"create","description":"Plan a sprint"})).await;
-    service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+    let id = task_sprint(
+        &service,
+        &project,
+        json!({"action":"create","description":"Plan a sprint"}),
+    )
+    .await;
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
     let draft = started_draft(&service, &runtime, &project, &id).await;
     let task = settled(&runtime, &draft).await;
-    sprint_plan_set_state(&runtime, &task, "FAILED", Some("scheduler_capacity_timeout")).await;
-    assert_eq!(planning_fact(&runtime, &draft).await.unwrap().failure, PlanningFailure::CapacityTimeout);
+    sprint_plan_set_state(
+        &runtime,
+        &task,
+        "FAILED",
+        Some("scheduler_capacity_timeout"),
+    )
+    .await;
+    assert_eq!(
+        planning_fact(&runtime, &draft).await.unwrap().failure,
+        PlanningFailure::CapacityTimeout
+    );
     sprint_plan_reject_large_part(&runtime, &task).await;
     // Explicit owner action outranks the plan refusal.
     let t = task.clone();
-    runtime.host.executor.write(move |db| {
-        cortex_core::lifecycle::domain::cancel_task_tx(db, &t, "user_force_finished")
-    }).unwrap().await.unwrap().unwrap();
-    service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+    runtime
+        .host
+        .executor
+        .write(move |db| {
+            cortex_core::lifecycle::domain::cancel_task_tx(db, &t, "user_force_finished")
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
     let saved = sprint(&service, &project, &id).await;
     assert_eq!(saved["planningFailure"]["kind"], "owner_stopped");
-    assert_eq!(saved["planningFailure"]["text"], "You stopped the planning task.");
+    assert_eq!(
+        saved["planningFailure"]["text"],
+        "You stopped the planning task."
+    );
     service.stop().await.unwrap();
 }
 
@@ -1452,25 +1718,47 @@ async fn sprint_plan_terminal_failure_reason_is_classified_from_exact_runtime_bl
 async fn sprint_plan_retry_changes_strategy_and_repeated_limit_recommends_change_request() {
     let (_scratch, service, runtime, project) = planning_fixture("sprint-limit-retry").await;
     let mut jobs = Jobs::default();
-    let id = task_sprint(&service, &project,
-        json!({"action":"create","description":"Keep the owner's large request"})).await;
-    service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+    let id = task_sprint(
+        &service,
+        &project,
+        json!({"action":"create","description":"Keep the owner's large request"}),
+    )
+    .await;
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
     let draft = started_draft(&service, &runtime, &project, &id).await;
     let task = settled(&runtime, &draft).await;
-    service.sprint_note(&project, id.as_str().unwrap(), "answer", "Keep option A").await.unwrap();
+    service
+        .sprint_note(&project, id.as_str().unwrap(), "answer", "Keep option A")
+        .await
+        .unwrap();
     sprint_plan_reject_large_part(&runtime, &task).await;
     sprint_plan_set_state(&runtime, &task, "FAILED", None).await;
-    service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
     let failed = sprint(&service, &project, &id).await;
     assert_eq!(failed["planning"], "cancelled");
     assert_eq!(failed["planningFailure"]["kind"], "limit");
     assert_eq!(failed["planningFailure"]["code"], "plan_part_too_large");
     assert_eq!(failed["planningFailure"]["recommendedAction"], "retry");
-    assert_eq!(failed["planningFailure"]["consecutiveLimitReplacementFailures"], 0);
+    assert_eq!(
+        failed["planningFailure"]["consecutiveLimitReplacementFailures"],
+        0
+    );
 
     let retry = json!({"action":"patch","sprintId":id,"patch":{"planning":"planning"}});
-    assert_eq!(recover_sprint(&service, &project, retry.clone()).await["ok"], true);
-    service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+    assert_eq!(
+        recover_sprint(&service, &project, retry.clone()).await["ok"],
+        true
+    );
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
     let replacement = started_draft(&service, &runtime, &project, &id).await;
     assert_ne!(draft, replacement);
     let new_text = draft_text(&runtime, &replacement).await;
@@ -1480,14 +1768,26 @@ async fn sprint_plan_retry_changes_strategy_and_repeated_limit_recommends_change
     let new_task = settled(&runtime, &replacement).await;
     sprint_plan_reject_large_part(&runtime, &new_task).await;
     sprint_plan_set_state(&runtime, &new_task, "FAILED", None).await;
-    service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
     let repeated = sprint(&service, &project, &id).await;
     assert_eq!(repeated["planning"], "cancelled");
-    assert_eq!(repeated["planningFailure"]["recommendedAction"], "change_request");
-    assert_eq!(repeated["planningFailure"]["consecutiveLimitReplacementFailures"], 1);
+    assert_eq!(
+        repeated["planningFailure"]["recommendedAction"],
+        "change_request"
+    );
+    assert_eq!(
+        repeated["planningFailure"]["consecutiveLimitReplacementFailures"],
+        1
+    );
     let refusal = recover_sprint(&service, &project, retry).await;
     assert_eq!(refusal["code"], "planning_change_request_required");
-    service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
     assert_eq!(sprint(&service, &project, &id).await, repeated);
 
     let unchanged = recover_sprint(&service, &project,
@@ -1496,7 +1796,10 @@ async fn sprint_plan_retry_changes_strategy_and_repeated_limit_recommends_change
     let change = recover_sprint(&service, &project,
         json!({"action":"replace_planning_request","sprintId":id,"description":"Plan only the first milestone"})).await;
     assert_eq!(change["ok"], true, "{change}");
-    service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
     let changed = started_draft(&service, &runtime, &project, &id).await;
     assert_ne!(changed, replacement);
     let text = draft_text(&runtime, &changed).await;
@@ -1522,11 +1825,24 @@ async fn a_120_task_plan_in_three_parts_is_assembled_validated_reviewed_and_appr
     let task = settled(&runtime, &draft).await;
     // The coordinator's turn: planning again, no worker running.
     let t = task.clone();
-    runtime.host.executor.write(move |db| {
-        db.execute("UPDATE pending_questions SET status='cancelled' WHERE task_id=? AND status='open'", [&t])?;
-        db.execute("UPDATE runtime_tasks SET state='PLANNING',blocker=NULL WHERE task_id=?", [&t])?;
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    runtime
+        .host
+        .executor
+        .write(move |db| {
+            db.execute(
+                "UPDATE pending_questions SET status='cancelled' WHERE task_id=? AND status='open'",
+                [&t],
+            )?;
+            db.execute(
+                "UPDATE runtime_tasks SET state='PLANNING',blocker=NULL WHERE task_id=?",
+                [&t],
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     // Items t1..t120; t10 depends on t90, which only the third part defines.
     let part = |range: std::ops::RangeInclusive<usize>, cycle: bool| -> Value {
         range.map(|n| {
@@ -1549,7 +1865,12 @@ async fn a_120_task_plan_in_three_parts_is_assembled_validated_reviewed_and_appr
         first,
         json!({"recorded":true,"part":1,"final":false,"tasks":40})
     );
-    let early = submit(&runtime, &task, json!({"request_key":"p3-early","part":3,"final":true,"tasks":part(81..=120, false)})).await;
+    let early = submit(
+        &runtime,
+        &task,
+        json!({"request_key":"p3-early","part":3,"final":true,"tasks":part(81..=120, false)}),
+    )
+    .await;
     assert_eq!(early["code"], "sprint_plan_part_out_of_order", "{early}");
     let second = submit(
         &runtime,
@@ -1571,7 +1892,12 @@ async fn a_120_task_plan_in_three_parts_is_assembled_validated_reviewed_and_appr
         (duplicate["code"].as_str(), duplicate["detail"].as_str()),
         (Some("invalid_task"), Some("task 81 (t5): duplicate key"))
     );
-    let cycle = submit(&runtime, &task, json!({"request_key":"p3-cycle","part":3,"final":true,"tasks":part(81..=120, true)})).await;
+    let cycle = submit(
+        &runtime,
+        &task,
+        json!({"request_key":"p3-cycle","part":3,"final":true,"tasks":part(81..=120, true)}),
+    )
+    .await;
     assert_eq!(cycle["code"], "invalid_dependencies", "{cycle}");
     assert_eq!(
         cycle["detail"],
@@ -1618,8 +1944,13 @@ async fn a_120_task_plan_in_three_parts_is_assembled_validated_reviewed_and_appr
     assert_eq!(items.len(), 120);
     assert_eq!(items[9]["dependsOn"], json!(["t90"]));
     assert_eq!(items[119]["key"], "t120");
-    call(&service, "product.sprint", &project,
-        json!({"action":"materialize","sprintId":id,"planVersion":1})).await;
+    call(
+        &service,
+        "product.sprint",
+        &project,
+        json!({"action":"materialize","sprintId":id,"planVersion":1}),
+    )
+    .await;
     service
         .sprint_pass(&project, &runtime, &mut jobs, false)
         .await
@@ -1639,7 +1970,8 @@ fn planning_steps_follow_the_planning_task() {
         completion: Some(completion),
         plan,
     };
-    let base = json!({"description":"Two parts","conversation":[],"planning":"planning","plan":null});
+    let base =
+        json!({"description":"Two parts","conversation":[],"planning":"planning","plan":null});
     // Still working: nothing to do.
     assert_eq!(
         planning_step(&base, &fact("EXECUTING", 0, None)),
@@ -1665,8 +1997,7 @@ fn planning_steps_follow_the_planning_task() {
     };
     assert_eq!(note, "The planning task submitted an invalid plan (invalid_dependencies): task 1 (a) is part of or blocked by a dependency cycle.");
     // Finished without a plan: one correction, then cancellation.
-    let PlanningStep::Correct { run, .. } =
-        planning_step(&base, &fact("COMPLETED", 9, None))
+    let PlanningStep::Correct { run, .. } = planning_step(&base, &fact("COMPLETED", 9, None))
     else {
         panic!()
     };
@@ -1676,8 +2007,7 @@ fn planning_steps_follow_the_planning_task() {
         planning_step(&corrected, &fact("COMPLETED", 9, None)),
         PlanningStep::Wait
     );
-    let PlanningStep::Cancel { run, .. } =
-        planning_step(&corrected, &fact("COMPLETED", 12, None))
+    let PlanningStep::Cancel { run, .. } = planning_step(&corrected, &fact("COMPLETED", 12, None))
     else {
         panic!()
     };
@@ -1696,7 +2026,8 @@ fn planning_steps_follow_the_planning_task() {
     // A consumed plan is not offered twice; a turn without a new plan keeps the proposal.
     let mut ready = base.clone();
     ready["plan"] = json!({"version":1,"items":two_parts()});
-    ready["planningRun"] = json!({"runtimeTask":"rt","handled":9,"outcome":"ready","corrections":0,"planEvent":5});
+    ready["planningRun"] =
+        json!({"runtimeTask":"rt","handled":9,"outcome":"ready","corrections":0,"planEvent":5});
     assert_eq!(
         planning_step(&ready, &fact("COMPLETED", 9, Some((5, two_parts())))),
         PlanningStep::Wait
@@ -1710,9 +2041,7 @@ fn planning_steps_follow_the_planning_task() {
         PlanningStep::Ready { .. }
     ));
     // A stopped task cancels planning once; Resume planning then starts a new task.
-    let PlanningStep::Terminal { run, .. } =
-        planning_step(&base, &fact("FAILED", 0, None))
-    else {
+    let PlanningStep::Terminal { run, .. } = planning_step(&base, &fact("FAILED", 0, None)) else {
         panic!()
     };
     let mut stopped = base.clone();
@@ -1749,7 +2078,8 @@ fn a_sole_planned_task_keeps_the_owner_requirements() {
     assert!(text.starts_with("Build it\n\nOriginal owner requirements"));
     assert!(text.contains("Ask me before choosing the database."));
     assert!(text.ends_with("Owner follow-up:\nUse SQLite"));
-    let long = json!({"description":"x".repeat(workspace_protocol::TEXT_CHARACTERS),"conversation":[]});
+    let long =
+        json!({"description":"x".repeat(workspace_protocol::TEXT_CHARACTERS),"conversation":[]});
     assert!(finalize_items(
         &long,
         vec![json!({"key":"t1","description":"D","dependsOn":[]})]
@@ -1761,8 +2091,7 @@ fn a_sole_planned_task_keeps_the_owner_requirements() {
 
 #[tokio::test]
 async fn an_automatic_queue_start_binds_the_runtime_policy() {
-    let root =
-        std::env::temp_dir().join(format!("auto-queue-{}", crate::identity().unwrap()));
+    let root = std::env::temp_dir().join(format!("auto-queue-{}", crate::identity().unwrap()));
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&root)
@@ -1788,9 +2117,14 @@ async fn an_automatic_queue_start_binds_the_runtime_policy() {
     let project = registered["projectId"].as_str().unwrap().to_owned();
     service.activate(&project).await.unwrap();
     let runtime = service.state.lock().await.native[&project].clone();
-    let id = call(&service, "product.sprint", &project,
-        json!({"action":"create","description":"An automatic sprint","runMode":"automatic"}))
-        .await["sprintId"].clone();
+    let id = call(
+        &service,
+        "product.sprint",
+        &project,
+        json!({"action":"create","description":"An automatic sprint","runMode":"automatic"}),
+    )
+    .await["sprintId"]
+        .clone();
     let draft = service
         .workspace(json!({"protocol":{"major":1,"minor":8},
         "requestId":"draft","projectId":project,"actorId":actor(),
@@ -1839,60 +2173,108 @@ async fn sprint_owner_writes_survive_sustained_contention() {
     let mut live = Vec::new();
     for index in 0..4 {
         let draft = service
-            .workspace(create(format!("load-live-{index}"), "Sprint owner load hold"))
+            .workspace(create(
+                format!("load-live-{index}"),
+                "Sprint owner load hold",
+            ))
             .await
             .unwrap();
         let task = draft["target"].as_str().unwrap().to_owned();
-        call(&service, "product.task", &project, json!({
-            "action":"sprint","taskId":task,"sprintId":sprint_id,"dependencies":[]
-        })).await;
-        assert_eq!(service.workspace(json!({"protocol":{"major":1,"minor":8},
+        call(
+            &service,
+            "product.task",
+            &project,
+            json!({
+                "action":"sprint","taskId":task,"sprintId":sprint_id,"dependencies":[]
+            }),
+        )
+        .await;
+        assert_eq!(
+            service
+                .workspace(json!({"protocol":{"major":1,"minor":8},
             "requestId":format!("load-start-{index}"),"projectId":project,"actorId":actor(),
             "operation":"tasks.start","target":task,"expectedVersion":draft["entityVersion"],
-            "ownerEpoch":null,"payload":{}})).await.unwrap()["outcome"], "recorded");
+            "ownerEpoch":null,"payload":{}}))
+                .await
+                .unwrap()["outcome"],
+            "recorded"
+        );
         let bound = task.clone();
         // An exact link retry after Start confirms the committed membership
         // without resetting the task or touching its active execution.
-        call(&service, "product.task", &project, json!({
-            "action":"sprint","taskId":task,"sprintId":sprint_id,"dependencies":[]
-        })).await;
-        live.push(runtime.host.executor.read(move |db| {
-            Ok(db.query_row("SELECT execution_id FROM workspace_tasks WHERE task_id=?",
-                [bound], |row| row.get::<_, String>(0))?)
-        }).unwrap().await.unwrap().unwrap());
+        call(
+            &service,
+            "product.task",
+            &project,
+            json!({
+                "action":"sprint","taskId":task,"sprintId":sprint_id,"dependencies":[]
+            }),
+        )
+        .await;
+        live.push(
+            runtime
+                .host
+                .executor
+                .read(move |db| {
+                    Ok(db.query_row(
+                        "SELECT execution_id FROM workspace_tasks WHERE task_id=?",
+                        [bound],
+                        |row| row.get::<_, String>(0),
+                    )?)
+                })
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap(),
+        );
     }
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if std::fs::read_to_string(folder.join("load-entered"))
-                .is_ok_and(|s| s.lines().count() == live.len()) {
+                .is_ok_and(|s| s.lines().count() == live.len())
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("four real sprint turns held");
+    })
+    .await
+    .expect("four real sprint turns held");
 
     // Offer a different model/effort for later turns while each live peer
     // is still on the original fixture route.
     std::fs::write(folder.join("load-route-enabled"), "").unwrap();
     let settings = json!({"model":"load-model","effort":"high","mode":"guarded","language":"auto"});
-    assert_eq!(runtime.routes.task_route(&folder, &settings).unwrap().model, "load-model");
+    assert_eq!(
+        runtime.routes.task_route(&folder, &settings).unwrap().model,
+        "load-model"
+    );
 
     // Hold the lane *before* a transaction starts. Fill its backlog with
     // read-only jobs so a refusal here cannot originate in SQLite locking.
     let writer = &runtime.host.executor;
     let controls = runtime.controls.lock().await;
-    let generic_actions = service.helper.actions.clone().try_acquire_many_owned(4).unwrap();
+    let generic_actions = service
+        .helper
+        .actions
+        .clone()
+        .try_acquire_many_owned(4)
+        .unwrap();
     let (entered, observed) = tokio::sync::oneshot::channel();
     let (release, gate) = std::sync::mpsc::channel();
-    let blocker = writer.publication(move |_| {
-        entered.send(()).unwrap();
-        gate.recv_timeout(Duration::from_secs(12)).unwrap();
-        Ok(())
-    }).unwrap();
+    let blocker = writer
+        .publication(move |_| {
+            entered.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(12)).unwrap();
+            Ok(())
+        })
+        .unwrap();
     observed.await.unwrap();
     let mut queued = Vec::new();
     for _ in 0..129 {
-        match writer.publication(|s| s.read(|db| Ok(db.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?))) {
+        match writer
+            .publication(|s| s.read(|db| Ok(db.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?)))
+        {
             Ok(job) => queued.push(job),
             Err(error) => {
                 assert_eq!(error.code(), "busy");
@@ -1907,7 +2289,9 @@ async fn sprint_owner_writes_survive_sustained_contention() {
         store.write(|_| Ok(())).unwrap();
     });
     tokio::time::timeout(Duration::from_millis(500), unlocked)
-        .await.expect("SQLite permits BEGIN IMMEDIATE while executor is full").unwrap();
+        .await
+        .expect("SQLite permits BEGIN IMMEDIATE while executor is full")
+        .unwrap();
 
     let start = tokio::time::Instant::now();
     let last_background_ticket = writer.submitted();
@@ -1917,7 +2301,10 @@ async fn sprint_owner_writes_survive_sustained_contention() {
             "requestId":format!("load-settings-{index}"),"action":"task_settings","settings":settings});
         // First change the model, then change only effort on this same active task.
         update["settings"]["effort"] = json!("");
-        let draft = create(format!("load-new-{index}"), "Created during the held sprint");
+        let draft = create(
+            format!("load-new-{index}"),
+            "Created during the held sprint",
+        );
         let svc = service.clone();
         let (project_id, sprint) = (project.clone(), sprint_id.clone());
         requests.spawn(async move {
@@ -1950,7 +2337,9 @@ async fn sprint_owner_writes_survive_sustained_contention() {
         while writer.submitted() < last_background_ticket + 5 {
             tokio::task::yield_now().await;
         }
-    }).await.expect("four draft jobs and the first settings lookup admitted while full");
+    })
+    .await
+    .expect("four draft jobs and the first settings lookup admitted while full");
     let admitted_in = start.elapsed();
     let ordinary = writer.publication_wait(|_| panic!("refusal must not execute"));
     let ordinary: cortex_core::CoreResult<()> = ordinary.await;
@@ -1979,45 +2368,85 @@ async fn sprint_owner_writes_survive_sustained_contention() {
             for reply in reply.unwrap() {
                 let lane = usize::from(reply.0);
                 counts[lane] += usize::from(reply.2.is_ok());
-                busy[lane] += usize::from(reply.2.as_ref().is_err_and(|e| e.to_string() == "owner_queue_busy"));
+                busy[lane] += usize::from(
+                    reply
+                        .2
+                        .as_ref()
+                        .is_err_and(|e| e.to_string() == "owner_queue_busy"),
+                );
                 max[lane] = max[lane].max(reply.3);
                 replies.push(reply);
             }
         }
-    }).await.expect("bounded owner acknowledgement after the writer was released");
+    })
+    .await
+    .expect("bounded owner acknowledgement after the writer was released");
     std::fs::write(folder.join("load-release"), "").unwrap();
     let peer_start = tokio::time::Instant::now();
     let peers = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let executions = live.clone();
-            let settled = writer.read(move |db| {
-                Ok(db.query_row("SELECT count(DISTINCT w.execution_id)
+            let settled = writer
+                .read(move |db| {
+                    Ok(db.query_row(
+                        "SELECT count(DISTINCT w.execution_id)
                     FROM workspace_executions w JOIN runtime_events e ON e.task_id=w.runtime_task_id
                     WHERE w.execution_id IN (?1, ?2, ?3, ?4) AND e.type='NATIVE_TURN_SETTLED'
                       AND json_extract(e.payload_json,'$.stop_reason')='end_turn'",
-                    rusqlite::params_from_iter(executions), |row| row.get::<_, i64>(0))?)
-            }).unwrap().await.unwrap().unwrap();
+                        rusqlite::params_from_iter(executions),
+                        |row| row.get::<_, i64>(0),
+                    )?)
+                })
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
             if settled == live.len() as i64 {
                 break settled;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("all live sibling turns settle durably with unrelated controls still held");
-    eprintln!("sprint owner load: {peers}/4 ACP peers settled in {:?}", peer_start.elapsed());
+    })
+    .await
+    .expect("all live sibling turns settle durably with unrelated controls still held");
+    eprintln!(
+        "sprint owner load: {peers}/4 ACP peers settled in {:?}",
+        peer_start.elapsed()
+    );
     drop(generic_actions);
     drop(controls);
-    assert!(max.iter().all(|elapsed| *elapsed < held_for + Duration::from_secs(2)));
-    eprintln!("sprint owner load: admitted={admitted_in:?}; saturated={held_for:?}; \
-        background=128+1; create/settings replies={counts:?}; busy={busy:?}; max latency={max:?}");
-    let stored = writer.read(|db| {
-        Ok((
-            db.query_row("SELECT count(*) FROM workspace_requests WHERE request_id LIKE 'load-new-%'", [], |r| r.get::<_, i64>(0))?,
-            db.query_row("SELECT count(*) FROM runtime_events WHERE type='NATIVE_TASK_SETTINGS'
-                AND json_extract(payload_json,'$.settings.model') = 'load-model'", [], |r| r.get::<_, i64>(0))?,
-        ))
-    }).unwrap().await.unwrap().unwrap();
+    assert!(max
+        .iter()
+        .all(|elapsed| *elapsed < held_for + Duration::from_secs(2)));
+    eprintln!(
+        "sprint owner load: admitted={admitted_in:?}; saturated={held_for:?}; \
+        background=128+1; create/settings replies={counts:?}; busy={busy:?}; max latency={max:?}"
+    );
+    let stored = writer
+        .read(|db| {
+            Ok((
+                db.query_row(
+                    "SELECT count(*) FROM workspace_requests WHERE request_id LIKE 'load-new-%'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?,
+                db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE type='NATIVE_TASK_SETTINGS'
+                AND json_extract(payload_json,'$.settings.model') = 'load-model'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?,
+            ))
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     eprintln!("sprint owner load: persisted new drafts and task-local settings={stored:?}");
-    let errors: Vec<_> = replies.iter().filter_map(|reply| reply.2.as_ref().err()).collect();
+    let errors: Vec<_> = replies
+        .iter()
+        .filter_map(|reply| reply.2.as_ref().err())
+        .collect();
     assert_eq!(counts, [4, 8], "{errors:?}");
     assert_eq!(stored, (4, 8));
 
@@ -2027,38 +2456,76 @@ async fn sprint_owner_writes_survive_sustained_contention() {
         let receipt = result.unwrap();
         assert_eq!(receipt["outcome"], "recorded", "{receipt}");
         if settings {
-            assert_eq!(service.control_execution(request.clone()).await.unwrap(), receipt);
+            assert_eq!(
+                service.control_execution(request.clone()).await.unwrap(),
+                receipt
+            );
             let execution = request["executionId"].as_str().unwrap().to_owned();
-            let persisted = writer.read(move |db| {
-                let mut q = db.prepare("SELECT e.payload_json FROM runtime_events e
+            let persisted = writer
+                .read(move |db| {
+                    let mut q = db.prepare(
+                        "SELECT e.payload_json FROM runtime_events e
                     JOIN workspace_executions w ON w.runtime_task_id=e.task_id
-                    WHERE w.execution_id=? AND e.type='NATIVE_TASK_SETTINGS' ORDER BY e.id")?;
-                let rows = q.query_map([execution], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows.into_iter().map(|s| serde_json::from_str::<Value>(&s)).collect::<Result<Vec<_>, _>>()?)
-            }).unwrap().await.unwrap().unwrap();
-            assert_eq!(persisted.len(), 2, "replay must not repeat a settings change");
+                    WHERE w.execution_id=? AND e.type='NATIVE_TASK_SETTINGS' ORDER BY e.id",
+                    )?;
+                    let rows = q
+                        .query_map([execution], |row| row.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(rows
+                        .into_iter()
+                        .map(|s| serde_json::from_str::<Value>(&s))
+                        .collect::<Result<Vec<_>, _>>()?)
+                })
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                persisted.len(),
+                2,
+                "replay must not repeat a settings change"
+            );
             assert_eq!(persisted[0]["settings"]["effort"], "");
             assert_eq!(persisted[1]["settings"]["effort"], "high");
             let index = usize::from(request["settings"]["effort"] == "high");
-            assert_eq!(persisted[index], json!({"settings":request["settings"],"activation":"next_use"}));
+            assert_eq!(
+                persisted[index],
+                json!({"settings":request["settings"],"activation":"next_use"})
+            );
             let mut conflicting = request;
             conflicting["settings"]["language"] = json!("en");
-            assert_eq!(service.control_execution(conflicting).await.unwrap_err().to_string(),
-                "payload_conflict");
+            assert_eq!(
+                service
+                    .control_execution(conflicting)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "payload_conflict"
+            );
         } else {
             assert_eq!(service.workspace(request.clone()).await.unwrap(), receipt);
             let request_id = request["requestId"].as_str().unwrap().to_owned();
-            let persisted = writer.read(move |db| {
-                Ok(db.query_row("SELECT r.receipt_json FROM workspace_requests r
+            let persisted = writer
+                .read(move |db| {
+                    Ok(db.query_row(
+                        "SELECT r.receipt_json FROM workspace_requests r
                     JOIN workspace_tasks t ON json_extract(r.receipt_json,'$.target')=t.task_id
-                    WHERE r.request_id=? AND r.project_id=t.project_id", [request_id],
-                    |row| row.get::<_, String>(0))?)
-            }).unwrap().await.unwrap().unwrap();
+                    WHERE r.request_id=? AND r.project_id=t.project_id",
+                        [request_id],
+                        |row| row.get::<_, String>(0),
+                    )?)
+                })
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(serde_json::from_str::<Value>(&persisted).unwrap(), receipt);
             let mut conflicting = request;
             conflicting["payload"]["description"] = json!("Not a replay");
-            assert_eq!(service.workspace(conflicting).await.unwrap()["outcome"], "payload_conflict");
+            assert_eq!(
+                service.workspace(conflicting).await.unwrap()["outcome"],
+                "payload_conflict"
+            );
             // The desktop links the replayed receipt again; membership is still unique.
             call(&service, "product.task", &project, json!({
                 "action":"sprint","taskId":receipt["target"],"sprintId":sprint_id,"dependencies":[]
@@ -2075,56 +2542,133 @@ async fn sprint_owner_writes_survive_sustained_contention() {
 
     // If the separately persisted membership is refused, replay the same
     // create identity and link exactly that task once. Never create again.
-    let request = create("load-partial-create".into(), "Retry the existing sprint draft");
+    let request = create(
+        "load-partial-create".into(),
+        "Retry the existing sprint draft",
+    );
     let draft = service.workspace(request.clone()).await.unwrap();
-    let link = json!({"action":"sprint","taskId":draft["target"],"sprintId":sprint_id,"dependencies":[]});
-    let full = service.helper.sprint_links.clone().try_acquire_many_owned(4).unwrap();
-    let refused = tokio::time::timeout(Duration::from_millis(500), service.machine(
-        serde_json::from_value(json!({"op":"product.task","projectId":project,"params":link})).unwrap()
-    )).await.unwrap().unwrap_err();
+    let link =
+        json!({"action":"sprint","taskId":draft["target"],"sprintId":sprint_id,"dependencies":[]});
+    let full = service
+        .helper
+        .sprint_links
+        .clone()
+        .try_acquire_many_owned(4)
+        .unwrap();
+    let refused = tokio::time::timeout(
+        Duration::from_millis(500),
+        service.machine(
+            serde_json::from_value(json!({"op":"product.task","projectId":project,"params":link}))
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
     assert_eq!(refused.to_string(), "machine_busy");
     drop(full);
-    assert!(!sprint(&service, &project, &sprint_id).await["taskIds"].as_array().unwrap().contains(&draft["target"]));
+    assert!(!sprint(&service, &project, &sprint_id).await["taskIds"]
+        .as_array()
+        .unwrap()
+        .contains(&draft["target"]));
     assert_eq!(service.workspace(request).await.unwrap(), draft);
     call(&service, "product.task", &project, link.clone()).await;
     call(&service, "product.task", &project, link).await;
     let linked = sprint(&service, &project, &sprint_id).await;
     assert_eq!(linked["taskIds"].as_array().unwrap().len(), 11);
-    assert_eq!(linked["taskIds"].as_array().unwrap().iter().filter(|id| **id == draft["target"]).count(), 1);
+    assert_eq!(
+        linked["taskIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|id| **id == draft["target"])
+            .count(),
+        1
+    );
 
     // A failure writing the settings must also roll back the admission record.
-    writer.write(|db| {
-        db.execute_batch("CREATE TEMP TRIGGER load_abort_setting BEFORE INSERT ON runtime_events
-            WHEN NEW.type='NATIVE_TASK_SETTINGS' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END")?;
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    writer
+        .write(|db| {
+            db.execute_batch(
+                "CREATE TEMP TRIGGER load_abort_setting BEFORE INSERT ON runtime_events
+            WHEN NEW.type='NATIVE_TASK_SETTINGS' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END",
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     let mut uncommitted = retry_target;
     uncommitted["requestId"] = json!("load-settings-unavailable");
     uncommitted["settings"]["model"] = json!("not-an-offered-model");
-    assert_eq!(service.control_execution(uncommitted.clone()).await.unwrap_err().to_string(),
-        "native_task_route_unavailable");
+    assert_eq!(
+        service
+            .control_execution(uncommitted.clone())
+            .await
+            .unwrap_err()
+            .to_string(),
+        "native_task_route_unavailable"
+    );
     uncommitted["settings"]["model"] = json!("load-model");
     uncommitted["requestId"] = json!("load-settings-rollback");
     uncommitted["settings"]["language"] = json!("en");
-    let full = runtime.settings_slots.clone().try_acquire_many_owned(8).unwrap();
-    assert_eq!(tokio::time::timeout(Duration::from_millis(500), service.control_execution(uncommitted.clone()))
-        .await.unwrap().unwrap_err().to_string(), "owner_queue_busy");
+    let full = runtime
+        .settings_slots
+        .clone()
+        .try_acquire_many_owned(8)
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            service.control_execution(uncommitted.clone())
+        )
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string(),
+        "owner_queue_busy"
+    );
     drop(full);
-    assert!(service.control_execution(uncommitted.clone()).await.is_err());
-    let rollback_count = writer.read(|db| {
-        Ok(db.query_row("SELECT count(*) FROM runtime_requests WHERE request_key='load-settings-rollback'",
-            [], |row| row.get::<_, i64>(0))?)
-    }).unwrap().await.unwrap().unwrap();
-    assert_eq!(rollback_count, 0, "failed local change must not leave partial admission");
-    writer.write(|db| {
-        db.execute_batch("DROP TRIGGER load_abort_setting")?;
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
-    let retry = service.control_execution(uncommitted.clone()).await.unwrap();
+    assert!(service
+        .control_execution(uncommitted.clone())
+        .await
+        .is_err());
+    let rollback_count = writer
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM runtime_requests WHERE request_key='load-settings-rollback'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rollback_count, 0,
+        "failed local change must not leave partial admission"
+    );
+    writer
+        .write(|db| {
+            db.execute_batch("DROP TRIGGER load_abort_setting")?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    let retry = service
+        .control_execution(uncommitted.clone())
+        .await
+        .unwrap();
     assert_eq!(retry["outcome"], "recorded");
     assert_eq!(service.control_execution(uncommitted).await.unwrap(), retry);
-    eprintln!("sprint owner load: one refused link reconciled without a duplicate; \
-        one settings rollback retried and replayed");
+    eprintln!(
+        "sprint owner load: one refused link reconciled without a duplicate; \
+        one settings rollback retried and replayed"
+    );
     service.stop().await.unwrap();
 }
 
@@ -2157,8 +2701,8 @@ async fn automatic_fixture(
     Value,
     Vec<String>,
 ) {
-    let root = std::env::temp_dir()
-        .join(format!("automatic-finish-{}", crate::identity().unwrap()));
+    let root =
+        std::env::temp_dir().join(format!("automatic-finish-{}", crate::identity().unwrap()));
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&root)
@@ -2213,11 +2757,14 @@ async fn automatic_fixture(
         .clone();
     let mut tasks = Vec::<String>::new();
     for index in 0..2 {
-        let created = service.workspace(json!({"protocol":{"major":1,"minor":8},
-            "requestId":format!("draft-{index}"),"projectId":project,"actorId":actor(),
-            "operation":"tasks.create","target":project,"expectedVersion":"0","ownerEpoch":null,
-            "payload":{"description":"Implement a part","checkout":{"kind":task_checkout}}
-        })).await.unwrap();
+        let created = service
+            .workspace(json!({"protocol":{"major":1,"minor":8},
+                "requestId":format!("draft-{index}"),"projectId":project,"actorId":actor(),
+                "operation":"tasks.create","target":project,"expectedVersion":"0","ownerEpoch":null,
+                "payload":{"description":"Implement a part","checkout":{"kind":task_checkout}}
+            }))
+            .await
+            .unwrap();
         let task = created["target"].as_str().unwrap().to_owned();
         call(
             &service,
@@ -2242,7 +2789,11 @@ async fn automatic_fixture(
 
 #[tokio::test]
 async fn sprint_live_priority_fences_stale_queue_claims_and_decisions() {
-    for (mode, checkout) in [("automatic", "main"), ("hybrid", "main"), ("hybrid", "worktree")] {
+    for (mode, checkout) in [
+        ("automatic", "main"),
+        ("hybrid", "main"),
+        ("hybrid", "worktree"),
+    ] {
         let (scratch, folder, service, runtime, project, sprint_id, ids) =
             automatic_fixture("dev", checkout, checkout).await;
         if checkout == "worktree" {
@@ -2252,35 +2803,79 @@ async fn sprint_live_priority_fences_stale_queue_claims_and_decisions() {
             assert_eq!(reply["ok"], true, "{reply}");
         }
         let sprint_id = sprint_id.as_str().unwrap().to_owned();
-        call(&service, "product.sprint", &project, json!({"action":"patch","sprintId":sprint_id,
-            "patch":{"runMode":mode,"materializedVersion":1}})).await;
-        call(&service, "product.sprint", &project, json!({"action":"patch","sprintId":sprint_id,
-            "patch":{"queueState":"running"}})).await;
-        let read = || call(&service, "product.sprint", &project,
-            json!({"action":"live_graph","sprintId":sprint_id}));
+        call(
+            &service,
+            "product.sprint",
+            &project,
+            json!({"action":"patch","sprintId":sprint_id,
+            "patch":{"runMode":mode,"materializedVersion":1}}),
+        )
+        .await;
+        call(
+            &service,
+            "product.sprint",
+            &project,
+            json!({"action":"patch","sprintId":sprint_id,
+            "patch":{"queueState":"running"}}),
+        )
+        .await;
+        let read = || {
+            call(
+                &service,
+                "product.sprint",
+                &project,
+                json!({"action":"live_graph","sprintId":sprint_id}),
+            )
+        };
         let initial = read().await;
         assert_eq!(initial["order"]["notStarted"][0]["taskId"], ids[0]);
         assert_eq!(initial["order"]["notStarted"][0]["next"], true);
-        let old = runtime.sprint_queue_snapshot(project.clone(), sprint_id.clone()).await.unwrap();
+        let old = runtime
+            .sprint_queue_snapshot(project.clone(), sprint_id.clone())
+            .await
+            .unwrap();
 
-        let moved = call(&service, "product.sprint", &project, json!({
-            "action":"move_priority","sprintId":sprint_id,"taskId":ids[1],
-            "direction":"up","expectedGraphRevision":initial["graphRevision"],
-        })).await;
+        let moved = call(
+            &service,
+            "product.sprint",
+            &project,
+            json!({
+                "action":"move_priority","sprintId":sprint_id,"taskId":ids[1],
+                "direction":"up","expectedGraphRevision":initial["graphRevision"],
+            }),
+        )
+        .await;
         assert_eq!(moved["changed"], true);
         let moved = read().await;
         assert_eq!(moved["priority"], json!([ids[1], ids[0]]));
         assert_eq!(moved["members"][0]["taskId"], ids[0]);
-        assert_eq!(moved["order"]["notStarted"][0]["taskId"], ids[0], "priority cannot bypass edges");
+        assert_eq!(
+            moved["order"]["notStarted"][0]["taskId"], ids[0],
+            "priority cannot bypass edges"
+        );
         let removed = call(&service, "product.sprint", &project, json!({
             "action":"set_dependency","sprintId":sprint_id,"dependentTaskId":ids[1],
             "predecessorTaskId":ids[0],"present":false,"expectedGraphRevision":moved["graphRevision"],
         })).await;
         assert_eq!(removed["changed"], true);
-        service.start_queue_task(&project, &runtime, &old, &ids[0], mode == "automatic").await.unwrap();
-        service.observed_pause(&project, &old, automatic_hold(
-            "settlement_blocked", Some(&ids[0]), "dependencies_blocked", "Old decision", &HoldFacts::default(),
-        )).await.unwrap();
+        service
+            .start_queue_task(&project, &runtime, &old, &ids[0], mode == "automatic")
+            .await
+            .unwrap();
+        service
+            .observed_pause(
+                &project,
+                &old,
+                automatic_hold(
+                    "settlement_blocked",
+                    Some(&ids[0]),
+                    "dependencies_blocked",
+                    "Old decision",
+                    &HoldFacts::default(),
+                ),
+            )
+            .await
+            .unwrap();
         service.complete_queue(&project, &old).await.unwrap();
         let fresh = read().await;
         assert_eq!(fresh["order"]["queueState"], "running");
@@ -2288,29 +2883,52 @@ async fn sprint_live_priority_fences_stale_queue_claims_and_decisions() {
         assert_eq!(fresh["order"]["notStarted"][0]["next"], true);
         assert!(service.native_tasks(&project).await.unwrap()[&ids[0]]["executionId"].is_null());
 
-        let newest = runtime.sprint_queue_snapshot(project.clone(), sprint_id.clone()).await.unwrap();
-        service.start_queue_task(&project, &runtime, &newest, &ids[1], mode == "automatic").await.unwrap();
+        let newest = runtime
+            .sprint_queue_snapshot(project.clone(), sprint_id.clone())
+            .await
+            .unwrap();
+        service
+            .start_queue_task(&project, &runtime, &newest, &ids[1], mode == "automatic")
+            .await
+            .unwrap();
         let fact = service.native_tasks(&project).await.unwrap();
         let execution = fact[&ids[1]]["executionId"].clone();
         assert!(execution.is_string(), "{fact:?}");
         if checkout == "worktree" {
             let trees = git_fixture(&folder, &["worktree", "list", "--porcelain"]);
-            assert!(trees.contains(scratch.0.join("trees").to_str().unwrap()), "{trees}");
+            assert!(
+                trees.contains(scratch.0.join("trees").to_str().unwrap()),
+                "{trees}"
+            );
         }
-        service.start_queue_task(&project, &runtime, &newest, &ids[1], mode == "automatic").await.unwrap();
+        service
+            .start_queue_task(&project, &runtime, &newest, &ids[1], mode == "automatic")
+            .await
+            .unwrap();
         let fact = service.native_tasks(&project).await.unwrap();
         assert_eq!(fact[&ids[1]]["executionId"], execution);
         assert!(fact[&ids[0]]["executionId"].is_null());
         let after = read().await;
         assert_eq!(after["order"]["queueState"], "running");
         assert_eq!(after["members"][1]["editable"], false);
-        assert!(after["order"]["notStarted"].as_array().unwrap().iter().all(|r| r["next"] == false));
-        for (revision, expected) in [(&fresh["graphRevision"], "stale_graph_revision"),
-            (&after["graphRevision"], "sprint_member_read_only")]
-        {
-            let reply = service.machine(serde_json::from_value(json!({"op":"product.sprint","projectId":project,
+        assert!(after["order"]["notStarted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["next"] == false));
+        for (revision, expected) in [
+            (&fresh["graphRevision"], "stale_graph_revision"),
+            (&after["graphRevision"], "sprint_member_read_only"),
+        ] {
+            let reply = service
+                .machine(
+                    serde_json::from_value(json!({"op":"product.sprint","projectId":project,
                 "params":{"action":"set_dependency","sprintId":sprint_id,"dependentTaskId":ids[1],
-                    "predecessorTaskId":ids[0],"present":true,"expectedGraphRevision":revision}})).unwrap()).await.unwrap();
+                    "predecessorTaskId":ids[0],"present":true,"expectedGraphRevision":revision}}))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
             assert_eq!(reply["code"], expected, "{reply}");
         }
         service.stop().await.unwrap();
@@ -2321,17 +2939,40 @@ async fn sprint_live_priority_fences_stale_queue_claims_and_decisions() {
 async fn sprint_live_projection_is_suggested_in_manual_and_never_starts_work() {
     let (_scratch, _folder, service, _runtime, project, id, ids) =
         automatic_fixture("dev", "main", "main").await;
-    let read = || call(&service, "product.sprint", &project,
-        json!({"action":"live_graph","sprintId":id}));
+    let read = || {
+        call(
+            &service,
+            "product.sprint",
+            &project,
+            json!({"action":"live_graph","sprintId":id}),
+        )
+    };
     assert_eq!(read().await["order"]["notStarted"][0]["next"], true);
     let runtime = service.state.lock().await.native.remove(&project).unwrap();
     let inactive = read().await;
     assert_eq!(inactive["order"]["notStarted"][0]["next"], false);
     assert_eq!(inactive["order"]["notStarted"][0]["conditional"], true);
-    service.state.lock().await.native.insert(project.clone(), runtime);
-    call(&service, "product.sprint", &project, json!({"action":"patch","sprintId":id,
-        "patch":{"runMode":"manual","materializedVersion":1}})).await;
-    let graph = call(&service, "product.sprint", &project, json!({"action":"live_graph","sprintId":id})).await;
+    service
+        .state
+        .lock()
+        .await
+        .native
+        .insert(project.clone(), runtime);
+    call(
+        &service,
+        "product.sprint",
+        &project,
+        json!({"action":"patch","sprintId":id,
+        "patch":{"runMode":"manual","materializedVersion":1}}),
+    )
+    .await;
+    let graph = call(
+        &service,
+        "product.sprint",
+        &project,
+        json!({"action":"live_graph","sprintId":id}),
+    )
+    .await;
     assert_eq!(graph["order"]["mode"], "manual");
     assert_eq!(graph["order"]["notStarted"][1]["taskId"], ids[1]);
     assert_eq!(graph["order"]["notStarted"][1]["rank"], 2);
@@ -2339,9 +2980,14 @@ async fn sprint_live_projection_is_suggested_in_manual_and_never_starts_work() {
     let facts = service.native_tasks(&project).await.unwrap();
     assert!(facts[&ids[0]]["executionId"].is_null() && facts[&ids[1]]["executionId"].is_null());
     // Explicit Manual Start is still task-local; the service does not require the suggested order.
-    let reply = service.workspace(json!({"protocol":{"major":1,"minor":8},"requestId":"manual-b",
+    let reply = service
+        .workspace(
+            json!({"protocol":{"major":1,"minor":8},"requestId":"manual-b",
         "projectId":project,"actorId":actor(),"operation":"tasks.start","target":ids[1],
-        "expectedVersion":facts[&ids[1]]["version"],"ownerEpoch":null,"payload":{}})).await.unwrap();
+        "expectedVersion":facts[&ids[1]]["version"],"ownerEpoch":null,"payload":{}}),
+        )
+        .await
+        .unwrap();
     assert_eq!(reply["outcome"], "recorded", "{reply}");
     assert!(service.native_tasks(&project).await.unwrap()[&ids[0]]["executionId"].is_null());
     service.stop().await.unwrap();
@@ -2384,6 +3030,16 @@ async fn verified_fixture_at(
     attributed: bool,
     checked_bytes: &[u8],
 ) {
+    verified_fixture_at_revision(runtime, task, attributed, checked_bytes, 0).await;
+}
+
+async fn verified_fixture_at_revision(
+    runtime: &Runtime,
+    task: String,
+    attributed: bool,
+    checked_bytes: &[u8],
+    revision: i64,
+) {
     use sha2::{Digest, Sha256};
     let root = &runtime.host.root;
     let bytes = b"reviewed changes\n";
@@ -2411,6 +3067,11 @@ async fn verified_fixture_at(
         std::fs::write(dir.join("work.md"), work)?;
         std::fs::write(dir.join("review.md"), review)?;
         store.write(|db| {
+            let fixture_id = |base: &str| if revision == 0 { base.to_owned() } else { format!("{base}-{task}") };
+            let work_report = fixture_id("finish_work");
+            let review_report = fixture_id("finish_review");
+            let execution = fixture_id("fixture-execution");
+            let review_assignment = fixture_id("fixture-review");
             // The helper publishes a synthetic terminal result. Retained fake-peer
             // questions belong to the superseded run and must be cancelled before
             // the runtime is marked Completed, matching the real terminal path.
@@ -2418,35 +3079,42 @@ async fn verified_fixture_at(
                 "UPDATE pending_questions SET status='cancelled' WHERE task_id=? AND status='open'",
                 [&task],
             )?;
-            for (id, filename) in [("finish_work", "work.md"), ("finish_review", "review.md")] {
+            for (id, filename) in [(&work_report, "work.md"), (&review_report, "review.md")] {
                 db.execute("INSERT INTO reports VALUES (?,?,'report',?,'now')", (id, &task, filename))?;
             }
-            db.execute("INSERT INTO runtime_nodes VALUES (?,0,'fixture-execution','worker-backend-dev','Work','[]','[\"work.txt\"]','execution','completed','fixture-execution',?)",
-                (&task, json!({"report_ref":"finish_work","report_digest":format!("{:x}", Sha256::digest(work)),"checks":[]}).to_string()))?;
-            db.execute("INSERT INTO runtime_nodes VALUES (?,0,'fixture-review','worker-code-reviewer','Review','[\"fixture-execution\"]','[]','review','completed','fixture-review',?)",
-                (&task, json!({"report_ref":"finish_review","report_digest":format!("{:x}", Sha256::digest(review)),"verdict":"APPROVE","checks":[]}).to_string()))?;
+            db.execute("INSERT INTO runtime_nodes VALUES (?,?,'fixture-execution','worker-backend-dev','Work','[]','[\"work.txt\"]','execution','completed',?,?)",
+                (&task, revision, &execution, json!({"report_ref":work_report,"report_digest":format!("{:x}", Sha256::digest(work)),"checks":[]}).to_string()))?;
+            db.execute("INSERT INTO runtime_nodes VALUES (?,?,'fixture-review','worker-code-reviewer','Review','[\"fixture-execution\"]','[]','review','completed',?,?)",
+                (&task, revision, &review_assignment, json!({"report_ref":review_report,"report_digest":format!("{:x}", Sha256::digest(review)),"verdict":"APPROVE","checks":[]}).to_string()))?;
             if attributed {
+                let writer = fixture_id("fixture-write");
                 db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,owner_epoch,issued_at)
-                    VALUES ('fixture-write','hash',?,'fixture-worker','worker',1,'now')", [&task])?;
-                db.execute("INSERT INTO runtime_requests VALUES (?,'fixture-key','fixture-write','project_edit','digest',?)",
-                    (&task, json!({"complete":true,
+                    VALUES (?,'hash',?,'fixture-worker','worker',1,'now')", (&writer, &task))?;
+                db.execute("INSERT INTO runtime_requests VALUES (?,'fixture-key',?,'project_edit','digest',?)",
+                    (&task, &writer, json!({"complete":true,
                         "reply":{"structuredContent":{"path":"work.txt","sha256":sha}}}).to_string()))?;
                 cortex_core::lifecycle::event_tx(db, &task, "NATIVE_PROJECT_WRITTEN",
-                    json!({"channel_id":"fixture-write","path":"work.txt","sha256":sha}))?;
+                    json!({"channel_id":writer,"path":"work.txt","sha256":sha}))?;
             }
             let argv = json!(["/usr/bin/test", "-s", "work.txt"]);
-            db.execute("UPDATE runtime_tasks SET state='COMPLETED', revision=0, blocker=NULL,
+            db.execute("UPDATE runtime_tasks SET state='COMPLETED', revision=?, blocker=NULL,
                 synthesis='Verified fixture result.', plan_json=? WHERE task_id=?",
-                (json!({"verification":[argv]}).to_string(), &task))?;
+                (revision, json!({"verification":[argv]}).to_string(), &task))?;
             cortex_core::lifecycle::event_tx(db, &task, "VERIFICATION_PASSED",
-                json!({"revision":0,"revision_digest":digest,"checks":[{"argv":argv,"complete":true,
+                json!({"revision":revision,"revision_digest":digest,"checks":[{"argv":argv,"complete":true,
                     "exit_code":0,"revision_digest":digest}]}))?;
             Ok(())
         })
     }).unwrap().await.unwrap().unwrap();
 }
 
-fn merge_request(project: &str, execution: &Value, conflict: &Value, action: &str, id: &str) -> Value {
+fn merge_request(
+    project: &str,
+    execution: &Value,
+    conflict: &Value,
+    action: &str,
+    id: &str,
+) -> Value {
     json!({"projectId":project,"executionId":execution,"conflictId":conflict,"action":action,"requestId":id})
 }
 
@@ -2455,20 +3123,39 @@ async fn delivered_fixture_prompt(path: &Path) -> String {
         loop {
             if let Ok(text) = std::fs::read_to_string(path) {
                 if text.ends_with('\n') {
-                    assert_eq!(text.lines().count(), 1, "request was dispatched more than once");
+                    assert_eq!(
+                        text.lines().count(),
+                        1,
+                        "request was dispatched more than once"
+                    );
                     let body: Value = serde_json::from_str(text.trim_end()).unwrap();
-                    break body["params"]["prompt"].as_array().unwrap()
-                        .iter().filter_map(|part| part["text"].as_str()).collect::<Vec<_>>().join("\n");
+                    break body["params"]["prompt"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|part| part["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
                 }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("the no-paid peer did not receive a coordinator prompt")
+    })
+    .await
+    .expect("the no-paid peer did not receive a coordinator prompt")
 }
 
 /// Drive the project Git endpoint with a real, local bare remote and the
 /// existing blocking, no-paid coordinator peer.
-async fn project_pull_fixture() -> (Scratch, std::path::PathBuf, Arc<Service>, Arc<Runtime>, String, String, String) {
+async fn project_pull_fixture() -> (
+    Scratch,
+    std::path::PathBuf,
+    Arc<Service>,
+    Arc<Runtime>,
+    String,
+    String,
+    String,
+) {
     let (scratch, service, runtime, project) = planning_fixture("project-pull").await;
     let folder = scratch.0.join("project");
     let bare = scratch.0.join("origin.git");
@@ -2500,8 +3187,13 @@ async fn project_git(service: &Service, project: &str, action: &str, fields: Val
     let mut params = fields;
     params["action"] = json!(action);
     params["checkoutId"] = json!(format!("{project}:main"));
-    service.machine(serde_json::from_value(json!({"op":"git","projectId":project,"params":params})).unwrap())
-        .await.unwrap()
+    service
+        .machine(
+            serde_json::from_value(json!({"op":"git","projectId":project,"params":params}))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
 }
 
 async fn pull_phase(service: &Service, project: &str, expected: &str) -> Value {
@@ -2509,10 +3201,14 @@ async fn pull_phase(service: &Service, project: &str, expected: &str) -> Value {
         loop {
             let facts = call(service, "repo.snapshot", project, json!({})).await;
             let phase = &facts["checkouts"][0]["pullResolution"];
-            if phase["state"] == expected { break phase.clone(); }
+            if phase["state"] == expected {
+                break phase.clone();
+            }
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
-    }).await.unwrap_or_else(|_| panic!("the project pull did not reach {expected}"))
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the project pull did not reach {expected}"))
 }
 
 #[tokio::test]
@@ -2524,25 +3220,63 @@ async fn project_pull_handoff_launches_once_then_stops_on_external_abort() {
     let draft = first["result"]["taskId"].as_str().unwrap().to_owned();
     let id = first["result"]["conflictId"].clone();
     assert_eq!(project_git(&service, &project, "pull", params).await, first);
-    let same = project_git(&service, &project, "pull_resolve", json!({
-        "confirmed":true,"conflictId":id,"requestId":"another-consent"
-    })).await;
+    let same = project_git(
+        &service,
+        &project,
+        "pull_resolve",
+        json!({
+            "confirmed":true,"conflictId":id,"requestId":"another-consent"
+        }),
+    )
+    .await;
     assert_eq!(same, first);
     let prompt = delivered_fixture_prompt(&folder.join(".git/merge-handoff-prompts")).await;
-    let manifest: Value = serde_json::from_str(prompt.lines()
-        .find_map(|line| line.strip_prefix("Merge manifest: ")).unwrap()).unwrap();
-    assert_eq!(manifest, json!({
-        "sourceRevision":local,"targetRevision":remote,"paths":["work.txt"],"complete":true,"truncated":false
-    }));
-    assert_eq!(project_git(&service, &project, "pull_abort", json!({"confirmed":true})).await["code"], "pull_resolution_active");
-    let count = runtime.host.executor.read(move |db| {
-        let n: i64 = db.query_row("SELECT count(*) FROM runtime_events WHERE type='WORKSPACE_PULL_RESOLVER'", [], |row| row.get(0))?;
-        let bound: String = db.query_row("SELECT project_root FROM workspace_tasks
-            JOIN workspace_projects USING(project_id) WHERE task_id=?", [&draft], |row| row.get(0))?;
-        Ok((n, bound))
-    }).unwrap().await.unwrap().unwrap();
+    let manifest: Value = serde_json::from_str(
+        prompt
+            .lines()
+            .find_map(|line| line.strip_prefix("Merge manifest: "))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        manifest,
+        json!({
+            "sourceRevision":local,"targetRevision":remote,"paths":["work.txt"],"complete":true,"truncated":false
+        })
+    );
+    assert_eq!(
+        project_git(&service, &project, "pull_abort", json!({"confirmed":true})).await["code"],
+        "pull_resolution_active"
+    );
+    let count = runtime
+        .host
+        .executor
+        .read(move |db| {
+            let n: i64 = db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE type='WORKSPACE_PULL_RESOLVER'",
+                [],
+                |row| row.get(0),
+            )?;
+            let bound: String = db.query_row(
+                "SELECT project_root FROM workspace_tasks
+            JOIN workspace_projects USING(project_id) WHERE task_id=?",
+                [&draft],
+                |row| row.get(0),
+            )?;
+            Ok((n, bound))
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(count, (1, folder.display().to_string()));
-    assert_eq!(std::fs::read_to_string(folder.join(".git/merge-handoff-prompts")).unwrap().lines().count(), 1);
+    assert_eq!(
+        std::fs::read_to_string(folder.join(".git/merge-handoff-prompts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
     git_fixture(&folder, &["merge", "--abort"]);
     let stopped = pull_phase(&service, &project, "cancelled").await;
     assert_eq!(stopped["conflictId"], id);
@@ -2554,9 +3288,15 @@ async fn project_pull_handoff_launches_once_then_stops_on_external_abort() {
 #[tokio::test]
 async fn project_pull_handoff_opt_out_blocks_a_writer_and_refuses_a_stale_merge() {
     let (_scratch, folder, service, runtime, project, _, _) = project_pull_fixture().await;
-    let pulled = project_git(&service, &project, "pull", json!({
-        "mode":"merge","confirmed":true,"resolveConflicts":false,"requestId":"pull-no-agent"
-    })).await;
+    let pulled = project_git(
+        &service,
+        &project,
+        "pull",
+        json!({
+            "mode":"merge","confirmed":true,"resolveConflicts":false,"requestId":"pull-no-agent"
+        }),
+    )
+    .await;
     assert_eq!(pulled["code"], "pull_conflict", "{pulled}");
     let available = pull_phase(&service, &project, "available").await;
     assert!(available["taskId"].is_null());
@@ -2578,10 +3318,24 @@ async fn project_pull_handoff_opt_out_blocks_a_writer_and_refuses_a_stale_merge(
     let refused = project_git(&service, &project, "pull_resolve", start_button.clone()).await;
     assert_eq!(refused["code"], "checkout_busy", "{refused}");
     assert!(!folder.join(".git/merge-handoff-prompts").exists());
-    service.cancel_execution(&project, &execution).await.unwrap();
-    let released = runtime.host.executor.read(move |db| Ok(db.query_row(
-        "SELECT state FROM runtime_tasks WHERE task_id=?", [&task], |row| row.get::<_, String>(0))?))
-        .unwrap().await.unwrap().unwrap();
+    service
+        .cancel_execution(&project, &execution)
+        .await
+        .unwrap();
+    let released = runtime
+        .host
+        .executor
+        .read(move |db| {
+            Ok(db.query_row(
+                "SELECT state FROM runtime_tasks WHERE task_id=?",
+                [&task],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(released, "PAUSED");
 
     git_fixture(&folder, &["merge", "--abort"]);
@@ -2594,14 +3348,21 @@ async fn project_pull_handoff_opt_out_blocks_a_writer_and_refuses_a_stale_merge(
 #[tokio::test]
 async fn project_pull_handoff_finishes_only_the_bound_index() {
     for scoped in [true, false] {
-        let (_scratch, folder, service, runtime, project, local, remote) = project_pull_fixture().await;
+        let (_scratch, folder, service, runtime, project, local, remote) =
+            project_pull_fixture().await;
         assert_eq!(project_git(&service, &project, "pull", json!({
             "mode":"merge","confirmed":true,"resolveConflicts":false,"requestId":"pull-manual"
         })).await["code"], "pull_conflict");
         let available = pull_phase(&service, &project, "available").await;
-        let started = project_git(&service, &project, "pull_resolve", json!({
-            "confirmed":true,"conflictId":available["conflictId"]
-        })).await;
+        let started = project_git(
+            &service,
+            &project,
+            "pull_resolve",
+            json!({
+                "confirmed":true,"conflictId":available["conflictId"]
+            }),
+        )
+        .await;
         assert_eq!(started["result"]["state"], "resolving", "{started}");
         let draft = started["result"]["taskId"].as_str().unwrap().to_owned();
         delivered_fixture_prompt(&folder.join(".git/merge-handoff-prompts")).await;
@@ -2616,26 +3377,48 @@ async fn project_pull_handoff_finishes_only_the_bound_index() {
         let task = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let draft = draft.clone();
-                let delivered = runtime.host.executor.read(move |db| {
-                    use rusqlite::OptionalExtension;
-                    Ok(db.query_row("SELECT e.runtime_task_id FROM workspace_executions e
+                let delivered = runtime
+                    .host
+                    .executor
+                    .read(move |db| {
+                        use rusqlite::OptionalExtension;
+                        Ok(db
+                            .query_row(
+                                "SELECT e.runtime_task_id FROM workspace_executions e
                         JOIN runtime_events r ON r.task_id=e.runtime_task_id
                         WHERE e.task_id=? AND r.type='WORKSPACE_MERGE_HANDOFF_DELIVERED'",
-                        [&draft], |row| row.get::<_, String>(0)).optional()?)
-                }).unwrap().await.unwrap().unwrap();
-                if let Some(task) = delivered { break task; }
+                                [&draft],
+                                |row| row.get::<_, String>(0),
+                            )
+                            .optional()?)
+                    })
+                    .unwrap()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if let Some(task) = delivered {
+                    break task;
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }).await.expect("the fake peer did not settle the real handoff turn");
+        })
+        .await
+        .expect("the fake peer did not settle the real handoff turn");
         // Stand in for a completed plan/review cycle after real ACP delivery.
         // Git finalization, parent and index checks still belong to the service.
         complete(&runtime, &task, None).await;
         drop(driver);
         if scoped {
             pull_phase(&service, &project, "resolved").await;
-            assert_eq!(git_fixture(&folder, &["show", "-s", "--format=%P", "HEAD"]), format!("{local} {remote}"));
+            assert_eq!(
+                git_fixture(&folder, &["show", "-s", "--format=%P", "HEAD"]),
+                format!("{local} {remote}")
+            );
             assert!(!folder.join(".git/MERGE_HEAD").exists());
-            assert_eq!(git_fixture(&folder, &["show", "HEAD:work.txt"]), "Staged resolution");
+            assert_eq!(
+                git_fixture(&folder, &["show", "HEAD:work.txt"]),
+                "Staged resolution"
+            );
         } else {
             let failure = pull_phase(&service, &project, "failed").await;
             assert!(failure["message"].is_string());
@@ -2668,25 +3451,46 @@ async fn merge_handoff_fixture() -> MergeFixture {
         automatic_fixture("main", "main", "main").await;
     let draft = &drafts[0];
     let mut jobs = Jobs::default();
-    service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
     let task = settled_peer(&runtime, draft).await;
     let target = folder.with_file_name("target");
-    git_fixture(&folder, &["worktree", "add", target.to_str().unwrap(), "main"]);
+    git_fixture(
+        &folder,
+        &["worktree", "add", target.to_str().unwrap(), "main"],
+    );
     std::fs::write(target.join("work.txt"), "Target conflict\n").unwrap();
     git_fixture(&target, &["commit", "-qam", "Target changes work"]);
     let target_head = git_fixture(&target, &["rev-parse", "HEAD"]);
     verified_fixture(&runtime, task.clone(), true).await;
-    service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
     let board = call(&service, "product.board", &project, json!({})).await;
     let accepted = &board["tasks"][draft]["acceptance"];
     assert!(accepted["digest"].is_string(), "{accepted}");
-    let old_actions = call(&service, "product.read", &project, json!({"taskIds":[draft]})).await
-        ["tasks"][draft]["reviewActions"].clone();
-    let integrate = service.machine(serde_json::from_value(json!({
-        "op":"product.integrate","projectId":project,"params":{
-            "confirmed":true,"taskId":draft,"method":"squash","message":"Owner integrates",
-            "digest":accepted["digest"],"requestId":"integration-conflict"}
-        })).unwrap()).await.unwrap();
+    let old_actions = call(
+        &service,
+        "product.read",
+        &project,
+        json!({"taskIds":[draft]}),
+    )
+    .await["tasks"][draft]["reviewActions"]
+        .clone();
+    let integrate = service
+        .machine(
+            serde_json::from_value(json!({
+            "op":"product.integrate","projectId":project,"params":{
+                "confirmed":true,"taskId":draft,"method":"squash","message":"Owner integrates",
+                "digest":accepted["digest"],"requestId":"integration-conflict"}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(integrate["code"], "merge_conflict", "{integrate}");
     let record = call(&service, "product.board", &project, json!({})).await["tasks"][draft].clone();
     assert_eq!(record["conflict"], "conflict", "{record}");
@@ -2694,52 +3498,139 @@ async fn merge_handoff_fixture() -> MergeFixture {
     assert!(!folder.join(".git/merge-handoff-prompts").exists());
     let conflict = record["merge"]["conflictId"].clone();
     let execution = service.native_tasks(&project).await.unwrap()[draft]["executionId"].clone();
-    MergeFixture { _scratch, folder, target, target_head, service, runtime,
-        project, draft: draft.clone(), task, execution, conflict, sprint_id, jobs, old_actions }
+    MergeFixture {
+        _scratch,
+        folder,
+        target,
+        target_head,
+        service,
+        runtime,
+        project,
+        draft: draft.clone(),
+        task,
+        execution,
+        conflict,
+        sprint_id,
+        jobs,
+        old_actions,
+    }
 }
 
 #[tokio::test]
 async fn owner_merge_handoff_sends_git_manifest_stop_restores_manual_finish_and_checks_request() {
-    let MergeFixture { _scratch, folder, target, target_head, service, runtime, project,
-        draft, task, execution, conflict, sprint_id, mut jobs, old_actions } = merge_handoff_fixture().await;
+    let MergeFixture {
+        _scratch,
+        folder,
+        target,
+        target_head,
+        service,
+        runtime,
+        project,
+        draft,
+        task,
+        execution,
+        conflict,
+        sprint_id,
+        mut jobs,
+        old_actions,
+    } = merge_handoff_fixture().await;
     let (draft, conflict) = (&draft, &conflict);
     let head = git_fixture(&folder, &["rev-parse", "HEAD"]);
-    let handoff = merge_request(&project, &execution, conflict, "handoff_merge", "explicit-handoff");
+    let handoff = merge_request(
+        &project,
+        &execution,
+        conflict,
+        "handoff_merge",
+        "explicit-handoff",
+    );
     let started = service.control_execution(handoff.clone()).await.unwrap();
     assert_eq!(started["conflict"], "resolving", "{started}");
     let prompt = delivered_fixture_prompt(&folder.join(".git/merge-handoff-prompts")).await;
-    let manifest: Value = serde_json::from_str(prompt.lines()
-        .find_map(|line| line.strip_prefix("Merge manifest: ")).expect("manifest on the wire")).unwrap();
-    assert_eq!(manifest, json!({
-        "sourceRevision":head,"targetRevision":target_head,
-        "paths":["work.txt"],"complete":true,"truncated":false
-    }));
+    let manifest: Value = serde_json::from_str(
+        prompt
+            .lines()
+            .find_map(|line| line.strip_prefix("Merge manifest: "))
+            .expect("manifest on the wire"),
+    )
+    .unwrap();
+    assert_eq!(
+        manifest,
+        json!({
+            "sourceRevision":head,"targetRevision":target_head,
+            "paths":["work.txt"],"complete":true,"truncated":false
+        })
+    );
     assert!(!prompt.contains("Target conflict\n"));
     let replay = service.control_execution(handoff.clone()).await.unwrap();
     assert_eq!(replay["merge"]["handoff"]["requestId"], "explicit-handoff");
     let mut changed = handoff;
     changed["text"] = json!("Different guidance with the same request ID");
-    assert_eq!(service.control_execution(changed).await.unwrap_err().to_string(), "payload_conflict");
-    let duplicate = merge_request(&project, &execution, conflict, "handoff_merge", "another-handoff");
-    assert_eq!(service.control_execution(duplicate).await.unwrap_err().to_string(), "stop_required");
+    assert_eq!(
+        service
+            .control_execution(changed)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "payload_conflict"
+    );
+    let duplicate = merge_request(
+        &project,
+        &execution,
+        conflict,
+        "handoff_merge",
+        "another-handoff",
+    );
+    assert_eq!(
+        service
+            .control_execution(duplicate)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "stop_required"
+    );
 
-    service.cancel_execution(&project, execution.as_str().unwrap()).await.unwrap();
+    service
+        .cancel_execution(&project, execution.as_str().unwrap())
+        .await
+        .unwrap();
     let board = call(&service, "product.board", &project, json!({})).await;
     assert_eq!(board["tasks"][draft]["conflict"], "conflict", "{board}");
-    assert_eq!(board["tasks"][draft]["merge"]["handoff"]["state"], "stopped");
+    assert_eq!(
+        board["tasks"][draft]["merge"]["handoff"]["state"],
+        "stopped"
+    );
     assert_eq!(git_fixture(&folder, &["rev-parse", "HEAD"]), head);
-    assert_eq!(git_fixture(&folder, &["rev-parse", "MERGE_HEAD"]), target_head);
-    let unknown_prompt_count = std::fs::read_to_string(folder.join(".git/merge-handoff-prompts")).unwrap().lines().count();
-    let inspected = service.control_execution(merge_request(
-        &project, &execution, conflict, "inspect_merge", "inspect-stopped"
-    )).await.unwrap();
+    assert_eq!(
+        git_fixture(&folder, &["rev-parse", "MERGE_HEAD"]),
+        target_head
+    );
+    let unknown_prompt_count = std::fs::read_to_string(folder.join(".git/merge-handoff-prompts"))
+        .unwrap()
+        .lines()
+        .count();
+    let inspected = service
+        .control_execution(merge_request(
+            &project,
+            &execution,
+            conflict,
+            "inspect_merge",
+            "inspect-stopped",
+        ))
+        .await
+        .unwrap();
     assert_eq!(inspected["merge"]["gitState"], "stopped");
     assert_eq!(unknown_prompt_count, 1);
     std::fs::write(folder.join("work.txt"), "Manually resolved\n").unwrap();
     git_fixture(&folder, &["add", "work.txt"]);
-    call(&service, "product.task", &project, json!({
-        "taskId":draft,"action":"finish_merge","requestId":"manual-finish"
-    })).await;
+    call(
+        &service,
+        "product.task",
+        &project,
+        json!({
+            "taskId":draft,"action":"finish_merge","requestId":"manual-finish"
+        }),
+    )
+    .await;
     let resolved = git_fixture(&folder, &["rev-parse", "HEAD"]);
     let record = call(&service, "product.board", &project, json!({})).await["tasks"][draft].clone();
     assert_eq!(record["resolvedBy"], "you");
@@ -2748,25 +3639,50 @@ async fn owner_merge_handoff_sends_git_manifest_stop_restores_manual_finish_and_
     assert_eq!(record["acceptance"], Value::Null);
     assert_eq!(git_fixture(&target, &["rev-parse", "HEAD"]), target_head);
     // Nothing was sent on Finish or the queue pass while checks await the owner.
-    service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
-    assert_eq!(sprint(&service, &project, &sprint_id).await["automaticQueue"]["code"], "different_target");
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        sprint(&service, &project, &sprint_id).await["automaticQueue"]["code"],
+        "different_target"
+    );
     assert!(!folder.join(".git/merge-fresh-check-prompts").exists());
     let old = service.machine(serde_json::from_value(json!({"op":"product.task","projectId":project,
         "params":{"action":"accept","taskId":draft,"digest":old_actions["digest"],"version":old_actions["version"]}}))
         .unwrap()).await.unwrap();
     assert_eq!(old["ok"], false, "{old}");
-    let checks = merge_request(&project, &execution, conflict, "request_merge_checks", "explicit-checks");
+    let checks = merge_request(
+        &project,
+        &execution,
+        conflict,
+        "request_merge_checks",
+        "explicit-checks",
+    );
     let request = service.control_execution(checks.clone()).await.unwrap();
     assert_eq!(request["merge"]["freshChecks"]["state"], "requested");
     let fresh = delivered_fixture_prompt(&folder.join(".git/merge-fresh-check-prompts")).await;
     assert!(fresh.contains(&resolved));
     assert!(!fresh.contains("Merge manifest:"));
-    assert_eq!(service.control_execution(checks).await.unwrap()["merge"]["freshChecks"]["state"], "requested");
-    let count = runtime.host.executor.read(move |db| {
-        Ok(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id=? AND type='USER_STEERING'
-            AND json_extract(payload_json,'$.text') LIKE 'Run a fresh independent review%'", [&task],
-            |row| row.get::<_,i64>(0))?)
-    }).unwrap().await.unwrap().unwrap();
+    assert_eq!(
+        service.control_execution(checks).await.unwrap()["merge"]["freshChecks"]["state"],
+        "requested"
+    );
+    let count = runtime
+        .host
+        .executor
+        .read(move |db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='USER_STEERING'
+            AND json_extract(payload_json,'$.text') LIKE 'Run a fresh independent review%'",
+                [&task],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(count, 1);
     assert_eq!(git_fixture(&target, &["rev-parse", "HEAD"]), target_head);
     service.stop().await.unwrap();
@@ -2774,12 +3690,34 @@ async fn owner_merge_handoff_sends_git_manifest_stop_restores_manual_finish_and_
 
 #[tokio::test]
 async fn owner_merge_handoff_settled_completion_finishes_the_exact_staged_merge() {
-    let MergeFixture { _scratch, folder, target, target_head, service, runtime, project,
-        draft, task, execution, conflict, .. } = merge_handoff_fixture().await;
+    let MergeFixture {
+        _scratch,
+        folder,
+        target,
+        target_head,
+        service,
+        runtime,
+        project,
+        draft,
+        task,
+        execution,
+        conflict,
+        ..
+    } = merge_handoff_fixture().await;
     let source = git_fixture(&folder, &["rev-parse", "HEAD"]);
-    let started = service.control_execution(merge_request(&project, &execution, &conflict,
-        "handoff_merge", "complete-handoff")).await.unwrap();
-    let request = started["merge"]["handoff"]["runtimeRequestId"].as_str().unwrap();
+    let started = service
+        .control_execution(merge_request(
+            &project,
+            &execution,
+            &conflict,
+            "handoff_merge",
+            "complete-handoff",
+        ))
+        .await
+        .unwrap();
+    let request = started["merge"]["handoff"]["runtimeRequestId"]
+        .as_str()
+        .unwrap();
     delivered_fixture_prompt(&folder.join(".git/merge-handoff-prompts")).await;
     std::fs::write(folder.join("work.txt"), "Resolved and staged\n").unwrap();
     git_fixture(&folder, &["add", "work.txt"]);
@@ -2794,28 +3732,53 @@ async fn owner_merge_handoff_settled_completion_finishes_the_exact_staged_merge(
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let (task, request) = (task.clone(), request.to_owned());
-            let delivered: bool = runtime.host.executor.read(move |db| {
-                Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events
+            let delivered: bool = runtime
+                .host
+                .executor
+                .read(move |db| {
+                    Ok(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM runtime_events
                     WHERE task_id=? AND type='WORKSPACE_MERGE_HANDOFF_DELIVERED'
                     AND json_extract(payload_json,'$.request')=?)",
-                    (&task, &request), |row| row.get(0))?)
-            }).unwrap().await.unwrap().unwrap();
+                        (&task, &request),
+                        |row| row.get(0),
+                    )?)
+                })
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
             if delivered {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await.expect("the exact merge handoff reply was not recorded");
+    })
+    .await
+    .expect("the exact merge handoff reply was not recorded");
 
     // Only the completed task phase is injected; the service finishes Git.
     let fixture_task = task.clone();
-    runtime.host.executor.write(move |db| {
-        db.execute("UPDATE pending_questions SET status='cancelled'
-            WHERE task_id=? AND status='open'", [&fixture_task])?;
-        db.execute("UPDATE runtime_tasks SET state='COMPLETED', blocker=NULL,
-            synthesis='Staged the resolution.' WHERE task_id=?", [&fixture_task])?;
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    runtime
+        .host
+        .executor
+        .write(move |db| {
+            db.execute(
+                "UPDATE pending_questions SET status='cancelled'
+            WHERE task_id=? AND status='open'",
+                [&fixture_task],
+            )?;
+            db.execute(
+                "UPDATE runtime_tasks SET state='COMPLETED', blocker=NULL,
+            synthesis='Staged the resolution.' WHERE task_id=?",
+                [&fixture_task],
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     drop(driver);
     let observed = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -2827,39 +3790,67 @@ async fn owner_merge_handoff_settled_completion_finishes_the_exact_staged_merge(
             loop {
                 use tokio::sync::broadcast::error::RecvError;
                 match updates.recv().await {
-                    Ok(update) if update["type"] == "project_state"
-                        && update["projectId"] == project => break,
+                    Ok(update)
+                        if update["type"] == "project_state" && update["projectId"] == project =>
+                    {
+                        break
+                    }
                     Ok(_) => {}
                     Err(RecvError::Lagged(_)) => break,
-                    Err(RecvError::Closed) => panic!("workspace updates closed before merge settlement"),
+                    Err(RecvError::Closed) => {
+                        panic!("workspace updates closed before merge settlement")
+                    }
                 }
             }
         }
-    }).await;
+    })
+    .await;
     let record = match observed {
         Ok(record) => record,
         Err(_) => {
             let board = call(&service, "product.board", &project, json!({})).await;
             let record = &board["tasks"][&draft];
-            let trace = runtime.host.executor.read(move |db| {
-                let phase: String = db.query_row("SELECT state FROM runtime_tasks WHERE task_id=?",
-                    [&task], |row| row.get(0))?;
-                let mut stmt = db.prepare("SELECT type FROM runtime_events WHERE task_id=? ORDER BY id DESC LIMIT 20")?;
-                let events = stmt.query_map([&task], |row| row.get::<_,String>(0))?
-                    .collect::<Result<Vec<_>,_>>()?;
-                Ok((phase, events))
-            }).unwrap().await.unwrap().unwrap();
-            panic!("merge did not settle: phase/events={trace:?}, conflict={}, handoff={}, Git={}",
-                record["conflict"], record["merge"]["handoff"]["state"], record["merge"]["gitState"]);
+            let trace = runtime
+                .host
+                .executor
+                .read(move |db| {
+                    let phase: String = db.query_row(
+                        "SELECT state FROM runtime_tasks WHERE task_id=?",
+                        [&task],
+                        |row| row.get(0),
+                    )?;
+                    let mut stmt = db.prepare(
+                        "SELECT type FROM runtime_events WHERE task_id=? ORDER BY id DESC LIMIT 20",
+                    )?;
+                    let events = stmt
+                        .query_map([&task], |row| row.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok((phase, events))
+                })
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            panic!(
+                "merge did not settle: phase/events={trace:?}, conflict={}, handoff={}, Git={}",
+                record["conflict"],
+                record["merge"]["handoff"]["state"],
+                record["merge"]["gitState"]
+            );
         }
     };
     assert_eq!(record["resolvedBy"], "cortex");
     assert_eq!(record["merge"]["handoff"]["state"], "completed");
     assert_eq!(record["merge"]["freshChecks"]["state"], "not_requested");
     assert_eq!(record["acceptance"], Value::Null);
-    assert_eq!(git_fixture(&folder, &["show", "-s", "--format=%P", "HEAD"]),
-        format!("{source} {target_head}"));
-    assert_eq!(git_fixture(&folder, &["show", "-s", "--format=%T", "HEAD"]), staged_tree);
+    assert_eq!(
+        git_fixture(&folder, &["show", "-s", "--format=%P", "HEAD"]),
+        format!("{source} {target_head}")
+    );
+    assert_eq!(
+        git_fixture(&folder, &["show", "-s", "--format=%T", "HEAD"]),
+        staged_tree
+    );
     assert_eq!(git_fixture(&target, &["rev-parse", "HEAD"]), target_head);
     assert!(!folder.join(".git/merge-fresh-check-prompts").exists());
     service.stop().await.unwrap();
@@ -2867,21 +3858,52 @@ async fn owner_merge_handoff_settled_completion_finishes_the_exact_staged_merge(
 
 #[tokio::test]
 async fn owner_merge_handoff_refusal_leaves_the_exact_merge_available_to_abort() {
-    let MergeFixture { _scratch, folder, target, target_head, service, project,
-        draft, execution, conflict, .. } = merge_handoff_fixture().await;
+    let MergeFixture {
+        _scratch,
+        folder,
+        target,
+        target_head,
+        service,
+        project,
+        draft,
+        execution,
+        conflict,
+        ..
+    } = merge_handoff_fixture().await;
     let head = git_fixture(&folder, &["rev-parse", "HEAD"]);
     let mut invalid = merge_request(&project, &execution, &conflict, "handoff_merge", "rule");
     invalid["text"] = json!("deny-write: work.txt");
-    assert_eq!(service.control_execution(invalid).await.unwrap_err().to_string(), "merge_guidance_write_rule");
+    assert_eq!(
+        service
+            .control_execution(invalid)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "merge_guidance_write_rule"
+    );
     std::fs::write(folder.join(".git/refuse-merge-route"), "").unwrap();
-    let refused = merge_request(&project, &execution, &conflict, "handoff_merge", "refused-handoff");
+    let refused = merge_request(
+        &project,
+        &execution,
+        &conflict,
+        "handoff_merge",
+        "refused-handoff",
+    );
     assert!(service.control_execution(refused).await.is_err());
     let board = call(&service, "product.board", &project, json!({})).await;
     assert_eq!(board["tasks"][&draft]["conflict"], "conflict");
-    assert_eq!(board["tasks"][&draft]["merge"]["handoff"]["state"], "refused");
+    assert_eq!(
+        board["tasks"][&draft]["merge"]["handoff"]["state"],
+        "refused"
+    );
     assert!(!folder.join(".git/merge-handoff-prompts").exists());
-    call(&service, "product.task", &project,
-        json!({"action":"abort_merge","taskId":draft,"requestId":"abort-refused"})).await;
+    call(
+        &service,
+        "product.task",
+        &project,
+        json!({"action":"abort_merge","taskId":draft,"requestId":"abort-refused"}),
+    )
+    .await;
     assert_eq!(git_fixture(&folder, &["rev-parse", "HEAD"]), head);
     assert_eq!(git_fixture(&target, &["rev-parse", "HEAD"]), target_head);
     service.stop().await.unwrap();
@@ -2889,19 +3911,45 @@ async fn owner_merge_handoff_refusal_leaves_the_exact_merge_available_to_abort()
 
 #[tokio::test]
 async fn owner_merge_handoff_inspection_of_a_replaced_operation_never_dispatches() {
-    let MergeFixture { _scratch, folder, target, target_head, service, project,
-        draft, execution, conflict, .. } = merge_handoff_fixture().await;
+    let MergeFixture {
+        _scratch,
+        folder,
+        target,
+        target_head,
+        service,
+        project,
+        draft,
+        execution,
+        conflict,
+        ..
+    } = merge_handoff_fixture().await;
     git_fixture(&folder, &["merge", "--abort"]);
-    git_fixture(&folder, &["commit", "--allow-empty", "-qm", "Unrelated commit"]);
+    git_fixture(
+        &folder,
+        &["commit", "--allow-empty", "-qm", "Unrelated commit"],
+    );
     let head = git_fixture(&folder, &["rev-parse", "HEAD"]);
-    let inspected = service.control_execution(merge_request(&project, &execution, &conflict,
-        "inspect_merge", "inspect-replaced")).await.unwrap();
+    let inspected = service
+        .control_execution(merge_request(
+            &project,
+            &execution,
+            &conflict,
+            "inspect_merge",
+            "inspect-replaced",
+        ))
+        .await
+        .unwrap();
     assert_eq!(inspected["merge"]["gitState"], "unknown");
     assert_eq!(inspected["conflict"], "failed");
     assert!(!folder.join(".git/merge-handoff-prompts").exists());
-    let reply = service.machine(serde_json::from_value(json!({"op":"product.task","projectId":project,
+    let reply = service
+        .machine(
+            serde_json::from_value(json!({"op":"product.task","projectId":project,
         "params":{"action":"abort_merge","taskId":draft,"requestId":"abort-replaced"}}))
-        .unwrap()).await.unwrap();
+            .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(reply["ok"], false, "{reply}");
     assert_eq!(git_fixture(&folder, &["rev-parse", "HEAD"]), head);
     assert_eq!(git_fixture(&target, &["rev-parse", "HEAD"]), target_head);
@@ -2923,20 +3971,34 @@ async fn legacy_merge_external_abort_cannot_restore_the_old_result() {
         old_actions,
         ..
     } = merge_handoff_fixture().await;
-    let clear = |request| json!({
-        "op":"product.task", "projectId":project,
-        "params":{"action":"abort_merge","taskId":draft,"requestId":request,"discardLegacy":true}
-    });
-    let bound = service.machine(serde_json::from_value(clear("bound-merge")).unwrap())
-        .await.unwrap();
+    let clear = |request| {
+        json!({
+            "op":"product.task", "projectId":project,
+            "params":{"action":"abort_merge","taskId":draft,"requestId":request,"discardLegacy":true}
+        })
+    };
+    let bound = service
+        .machine(serde_json::from_value(clear("bound-merge")).unwrap())
+        .await
+        .unwrap();
     assert_eq!(bound["code"], "stale_conflict", "{bound}");
 
     // Pair the original branch-only overlay shape with a real owning execution.
-    let product_path = _scratch.0.join("state/product").join(format!("{project}.json"));
-    let mut product: Value = serde_json::from_slice(&std::fs::read(&product_path).unwrap()).unwrap();
+    let product_path = _scratch
+        .0
+        .join("state/product")
+        .join(format!("{project}.json"));
+    let mut product: Value =
+        serde_json::from_slice(&std::fs::read(&product_path).unwrap()).unwrap();
     let record = &mut product["tasks"][&draft];
     let merge = record["merge"].as_object_mut().unwrap();
-    for key in ["conflictId", "kind", "sourceRevision", "targetRevision", "gitState"] {
+    for key in [
+        "conflictId",
+        "kind",
+        "sourceRevision",
+        "targetRevision",
+        "gitState",
+    ] {
         assert!(merge.remove(key).is_some());
     }
     let before = merge.get_mut("before").unwrap().as_object_mut().unwrap();
@@ -2950,39 +4012,69 @@ async fn legacy_merge_external_abort_cannot_restore_the_old_result() {
     git_fixture(&folder, &["merge", "--abort"]);
     let phase = |phase: &'static str| {
         let task = task.clone();
-        runtime.host.executor.write(move |db| {
-            db.execute("UPDATE runtime_tasks SET state=? WHERE task_id=?", (phase, task))?;
-            Ok(())
-        }).unwrap()
+        runtime
+            .host
+            .executor
+            .write(move |db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state=? WHERE task_id=?",
+                    (phase, task),
+                )?;
+                Ok(())
+            })
+            .unwrap()
     };
     phase("REVIEWING").await.unwrap().unwrap();
-    let refused = service.machine(serde_json::from_value(clear("review-in-progress")).unwrap())
-        .await.unwrap();
+    let refused = service
+        .machine(serde_json::from_value(clear("review-in-progress")).unwrap())
+        .await
+        .unwrap();
     assert_eq!(refused["code"], "stop_required", "{refused}");
-    assert_eq!(std::fs::read(&product_path).unwrap(), product.to_string().as_bytes());
+    assert_eq!(
+        std::fs::read(&product_path).unwrap(),
+        product.to_string().as_bytes()
+    );
     phase("COMPLETED").await.unwrap().unwrap();
 
     let request = clear("externally-aborted-legacy");
-    let reply = service.machine(serde_json::from_value(request.clone()).unwrap()).await.unwrap();
+    let reply = service
+        .machine(serde_json::from_value(request.clone()).unwrap())
+        .await
+        .unwrap();
     assert_eq!(reply["ok"], true, "{reply}");
-    assert_eq!(service.machine(serde_json::from_value(request).unwrap()).await.unwrap(), reply);
+    assert_eq!(
+        service
+            .machine(serde_json::from_value(request).unwrap())
+            .await
+            .unwrap(),
+        reply
+    );
     let product: Value = serde_json::from_slice(&std::fs::read(product_path).unwrap()).unwrap();
     let record = &product["tasks"][&draft];
     assert_eq!(record["conflict"], "none");
     assert_eq!(record["merge"], Value::Null);
     assert_eq!(record["acceptance"], Value::Null);
-    assert_eq!(record["requiresFreshResult"]["after"], json!({"task":task,"revision":0}));
+    assert_eq!(
+        record["requiresFreshResult"]["after"],
+        json!({"task":task,"revision":0})
+    );
     assert_eq!(git_fixture(&folder, &["rev-parse", "HEAD"]), head);
     assert_eq!(git_fixture(&target, &["rev-parse", "HEAD"]), target_head);
     assert!(!folder.join(".git/merge-handoff-prompts").exists());
     assert!(!folder.join(".git/merge-fresh-check-prompts").exists());
 
-    let old = service.machine(serde_json::from_value(json!({
-        "op":"product.task","projectId":project,"params":{
-            "action":"accept","taskId":draft,"digest":old_actions["digest"],
-            "version":old_actions["version"]
-        }
-    })).unwrap()).await.unwrap();
+    let old = service
+        .machine(
+            serde_json::from_value(json!({
+                "op":"product.task","projectId":project,"params":{
+                    "action":"accept","taskId":draft,"digest":old_actions["digest"],
+                    "version":old_actions["version"]
+                }
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(old["code"], "review_required", "{old}");
     service.stop().await.unwrap();
 }
@@ -3057,7 +4149,10 @@ async fn automatic_sprint_repairs_changed_accepted_result_from_saved_hold() {
 async fn archive_slow_driver_records_an_unknown_pause() {
     let (_scratch, _folder, service, runtime, project, _id, tasks) =
         automatic_fixture("dev", "main", "main").await;
-    service.sprint_pass(&project, &runtime, &mut Jobs::default(), false).await.unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut Jobs::default(), false)
+        .await
+        .unwrap();
     let draft = &tasks[0];
     let task = settled_peer(&runtime, draft).await;
     let (cancel, cancelled) = tokio::sync::watch::channel(false);
@@ -3065,10 +4160,21 @@ async fn archive_slow_driver_records_an_unknown_pause() {
     runtime.install_pump(task.clone(), cancel, finished).await;
 
     // Keep the driver alive through the entire stop budget.
-    tokio::time::timeout(Duration::from_secs(9), call(
-        &service, "product.task", &project, json!({"action":"archive","taskId":draft}),
-    )).await.expect("archive waits only a bounded time for the driver");
-    assert!(*cancelled.borrow(), "the admitted Pause asked the driver to stop");
+    tokio::time::timeout(
+        Duration::from_secs(9),
+        call(
+            &service,
+            "product.task",
+            &project,
+            json!({"action":"archive","taskId":draft}),
+        ),
+    )
+    .await
+    .expect("archive waits only a bounded time for the driver");
+    assert!(
+        *cancelled.borrow(),
+        "the admitted Pause asked the driver to stop"
+    );
     assert!(!*done.borrow());
     let board = call(&service, "product.board", &project, json!({})).await;
     assert_eq!(board["tasks"][draft]["archive"]["stopUnconfirmed"], true);
@@ -3092,36 +4198,76 @@ async fn archive_slow_driver_records_an_unknown_pause() {
 
 #[tokio::test]
 async fn archived_then_restored_result_refuses_stale_repair_dispatch() {
-    use crate::machine::task_auto_repair::{Dispatch, RepairPlan, dispatch};
+    use crate::machine::task_auto_repair::{dispatch, Dispatch, RepairPlan};
     let (_scratch, _folder, service, runtime, project, id, tasks) =
         automatic_fixture("dev", "main", "main").await;
-    service.sprint_pass(&project, &runtime, &mut Jobs::default(), false).await.unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut Jobs::default(), false)
+        .await
+        .unwrap();
     let draft = &tasks[0];
     let task = settled_peer(&runtime, draft).await;
     verified_fixture(&runtime, task.clone(), true).await;
-    let accepted = call(&service, "product.task", &project,
-        json!({"action":"auto_ready","taskId":draft})).await;
+    let accepted = call(
+        &service,
+        "product.task",
+        &project,
+        json!({"action":"auto_ready","taskId":draft}),
+    )
+    .await;
     assert_eq!(accepted["accepted"], true, "{accepted}");
-    let selected = call(&service, "product.read", &project, json!({"taskIds":[draft]})).await;
-    let version = selected["tasks"][draft]["result"]["sourceVersion"].as_str().unwrap();
+    let selected = call(
+        &service,
+        "product.read",
+        &project,
+        json!({"taskIds":[draft]}),
+    )
+    .await;
+    let version = selected["tasks"][draft]["result"]["sourceVersion"]
+        .as_str()
+        .unwrap();
     let execution = service.native_tasks(&project).await.unwrap()[draft]["executionId"].clone();
     let expected = sprint(&service, &project, &id).await;
     for action in ["archive", "restore"] {
-        call(&service, "product.task", &project, json!({"action":action,"taskId":draft})).await;
+        call(
+            &service,
+            "product.task",
+            &project,
+            json!({"action":action,"taskId":draft}),
+        )
+        .await;
     }
     let state = &service.config.state_dir;
     let before = crate::machine::native_product(state, &project).unwrap();
     assert_eq!(before["tasks"][draft]["archiveHold"], "stopped");
     assert_eq!(before["tasks"][draft]["acceptance"]["automatic"], true);
     assert_eq!(sprint(&service, &project, &id).await, expected);
-    let admission = dispatch(state, &runtime, &project, &expected, draft,
-        execution.as_str().unwrap(), Some(version),
-        RepairPlan { prompt: "stale repair".into(), fingerprint: "stale-archive-fixture".into() },
-        false).await.unwrap();
+    let admission = dispatch(
+        state,
+        &runtime,
+        &project,
+        &expected,
+        draft,
+        execution.as_str().unwrap(),
+        Some(version),
+        RepairPlan {
+            prompt: "stale repair".into(),
+            fingerprint: "stale-archive-fixture".into(),
+        },
+        false,
+    )
+    .await
+    .unwrap();
     assert!(matches!(admission, Dispatch::Refused(None)));
-    assert_eq!(crate::machine::native_product(state, &project).unwrap(), before);
+    assert_eq!(
+        crate::machine::native_product(state, &project).unwrap(),
+        before
+    );
     assert_eq!(repairs_of(&runtime, &task).await, 0);
-    assert_eq!(service.native_tasks(&project).await.unwrap()[draft]["phase"], "result");
+    assert_eq!(
+        service.native_tasks(&project).await.unwrap()[draft]["phase"],
+        "result"
+    );
     service.stop().await.unwrap();
 }
 
@@ -3129,21 +4275,43 @@ async fn archived_then_restored_result_refuses_stale_repair_dispatch() {
 async fn archived_and_restored_hybrid_members_leave_a_paused_sprint_idle() {
     let (_scratch, _folder, service, runtime, project, id, tasks) =
         automatic_fixture("dev", "main", "main").await;
-    call(&service, "product.sprint", &project, json!({"action":"patch","sprintId":id,
-        "patch":{"runMode":"hybrid","queueState":"paused"}})).await;
+    call(
+        &service,
+        "product.sprint",
+        &project,
+        json!({"action":"patch","sprintId":id,
+        "patch":{"runMode":"hybrid","queueState":"paused"}}),
+    )
+    .await;
     let mut jobs = Jobs::default();
     // The fixture has poll candidates before they are shelved.
-    assert!(service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap());
+    assert!(service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap());
     for draft in &tasks {
-        call(&service, "product.task", &project,
-            json!({"action":"archive","taskId":draft})).await;
+        call(
+            &service,
+            "product.task",
+            &project,
+            json!({"action":"archive","taskId":draft}),
+        )
+        .await;
     }
-    call(&service, "product.task", &project,
-        json!({"action":"restore","taskId":tasks[1]})).await;
+    call(
+        &service,
+        "product.task",
+        &project,
+        json!({"action":"restore","taskId":tasks[1]}),
+    )
+    .await;
     let current = sprint(&service, &project, &id).await;
     assert_eq!(current["queueState"], "paused");
     assert_eq!(current["runMode"], "hybrid");
-    assert!(!service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap());
+    assert!(!service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap());
     service.stop().await.unwrap();
 }
 
@@ -3156,13 +4324,31 @@ async fn repairs_of(runtime: &Runtime, task: &str) -> i64 {
 
 async fn fail_run(runtime: &Runtime, task: &str, blocker: &str) {
     let (t, b) = (task.to_owned(), blocker.to_owned());
-    runtime.host.executor.write(move |db| {
-        db.execute("UPDATE runtime_tasks SET state='FAILED',blocker=? WHERE task_id=?", (&b, &t))?;
-        // A failed run has no open question (the fake peer's Hybrid turn leaves one).
-        db.execute("UPDATE pending_questions SET status='cancelled' WHERE task_id=? AND status='open'", [&t])?;
-        cortex_core::lifecycle::event_tx(db, &t, "TASK_STATE_CHANGED", json!({"state":"FAILED","blocker":b}))?;
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    runtime
+        .host
+        .executor
+        .write(move |db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='FAILED',blocker=? WHERE task_id=?",
+                (&b, &t),
+            )?;
+            // A failed run has no open question (the fake peer's Hybrid turn leaves one).
+            db.execute(
+                "UPDATE pending_questions SET status='cancelled' WHERE task_id=? AND status='open'",
+                [&t],
+            )?;
+            cortex_core::lifecycle::event_tx(
+                db,
+                &t,
+                "TASK_STATE_CHANGED",
+                json!({"state":"FAILED","blocker":b}),
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 /// A run that failed with every effect known (here: an answer the runtime could
@@ -3195,7 +4381,10 @@ async fn automatic_sprint_sends_a_failed_run_back_to_the_agent_then_asks_the_own
     // The scheduler retries a live queue when repair admission or settlement is busy.
     let held = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
-            let live = service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+            let live = service
+                .sprint_pass(&project, &runtime, &mut jobs, false)
+                .await
+                .unwrap();
             let held = sprint(&service, &project, &id).await;
             if !held["automaticQueue"].is_null() {
                 break held;
@@ -3204,7 +4393,9 @@ async fn automatic_sprint_sends_a_failed_run_back_to_the_agent_then_asks_the_own
             assert_eq!(repairs_of(&runtime, &task).await, 1, "{held}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await.expect("the repeat failure never reached an owner decision");
+    })
+    .await
+    .expect("the repeat failure never reached an owner decision");
     let hold = &held["automaticQueue"];
     assert_eq!(hold["code"], "task_failed", "{held}");
     assert_eq!(hold["nextActor"], "owner");
@@ -3320,8 +4511,7 @@ async fn hybrid_sprint_repairs_a_failed_run_and_names_a_blocked_dependent() {
 }
 
 #[tokio::test]
-async fn automatic_sprint_repairs_content_unknown_without_pausing_or_touching_unrelated_work(
-) {
+async fn automatic_sprint_repairs_content_unknown_without_pausing_or_touching_unrelated_work() {
     let (_scratch, folder, service, runtime, project, id, tasks) =
         automatic_fixture("dev", "main", "main").await;
     let mut jobs = Jobs::default();
@@ -3410,10 +4600,15 @@ async fn automatic_sprint_repairs_content_unknown_without_pausing_or_touching_un
 async fn automatic_sprint_keeps_typed_output_hold_on_an_unstarted_consumer() {
     let (_scratch, _folder, service, runtime, project, _, _) =
         automatic_fixture("dev", "main", "main").await;
-    let card = task_sprint(&service, &project, json!({
-        "action":"create","description":"Typed prerequisite","runMode":"automatic",
-        "targetBranch":"dev","checkout":{"kind":"main"}
-    })).await;
+    let card = task_sprint(
+        &service,
+        &project,
+        json!({
+            "action":"create","description":"Typed prerequisite","runMode":"automatic",
+            "targetBranch":"dev","checkout":{"kind":"main"}
+        }),
+    )
+    .await;
     let plan = json!({"version":1,"items":[
         {"key":"producer","title":"Produce","description":"Publish a verified artifact.","dependsOn":[],
          "produces":[{"name":"decision","version":"1","kind":"markdown"}]},
@@ -3423,28 +4618,53 @@ async fn automatic_sprint_keeps_typed_output_hold_on_an_unstarted_consumer() {
     call(&service, "product.sprint", &project, json!({
         "action":"patch","sprintId":card,"patch":{"planning":"ready","plan":plan,"history":[plan]}
     })).await;
-    let members = call(&service, "product.sprint", &project, json!({
-        "action":"materialize","sprintId":card,"planVersion":1
-    })).await["taskIds"].clone();
+    let members = call(
+        &service,
+        "product.sprint",
+        &project,
+        json!({
+            "action":"materialize","sprintId":card,"planVersion":1
+        }),
+    )
+    .await["taskIds"]
+        .clone();
     let (producer, consumer) = (members[0].as_str().unwrap(), members[1].as_str().unwrap());
-    call(&service, "product.sprint", &project, json!({
-        "action":"patch","sprintId":card,"patch":{"queueState":"running"}
-    })).await;
+    call(
+        &service,
+        "product.sprint",
+        &project,
+        json!({
+            "action":"patch","sprintId":card,"patch":{"queueState":"running"}
+        }),
+    )
+    .await;
 
     let initial = sprint(&service, &project, &card).await;
-    service.queue_pass(&project, &runtime, &initial).await.unwrap();
+    service
+        .queue_pass(&project, &runtime, &initial)
+        .await
+        .unwrap();
     let producer_runtime = settled(&runtime, producer).await;
     complete(&runtime, &producer_runtime, None).await;
-    let closed = call(&service, "product.task", &project, json!({
-        "action":"close","choice":"as_is","confirmed":true,"taskId":producer
-    })).await;
+    let closed = call(
+        &service,
+        "product.task",
+        &project,
+        json!({
+            "action":"close","choice":"as_is","confirmed":true,"taskId":producer
+        }),
+    )
+    .await;
     assert_eq!(closed["done"], true, "{closed}");
     let board = call(&service, "product.board", &project, json!({})).await;
     assert_eq!(board["tasks"][producer]["status"], "done");
     assert_eq!(board["tasks"][producer]["notVerifiedByCortex"], true);
 
     let running = sprint(&service, &project, &card).await;
-    service.queue_pass(&project, &runtime, &running).await.unwrap();
+    service
+        .queue_pass(&project, &runtime, &running)
+        .await
+        .unwrap();
     let held = sprint(&service, &project, &card).await;
     assert_eq!(held["queueState"], "paused", "{held}");
     assert_eq!(held["automaticQueue"]["kind"], "settlement_blocked");
@@ -3455,15 +4675,188 @@ async fn automatic_sprint_keeps_typed_output_hold_on_an_unstarted_consumer() {
         service.queue_pass(&project, &runtime, &held).await.unwrap();
         assert_eq!(sprint(&service, &project, &card).await, held);
     }
-    let graph = call(&service, "product.sprint", &project, json!({
-        "action":"live_graph","sprintId":card
-    })).await;
+    let graph = call(
+        &service,
+        "product.sprint",
+        &project,
+        json!({
+            "action":"live_graph","sprintId":card
+        }),
+    )
+    .await;
     assert_eq!(graph["order"]["queueState"], "paused");
     assert_eq!(graph["order"]["working"], json!([]));
-    assert_eq!(graph["order"]["notStarted"], json!([{
-        "taskId":consumer,"rank":null,"reason":"deliverable_unverified","next":false,"conditional":false
-    }]));
+    assert_eq!(
+        graph["order"]["notStarted"],
+        json!([{
+            "taskId":consumer,"rank":null,"reason":"deliverable_unverified","next":false,"conditional":false
+        }])
+    );
     assert!(service.native_tasks(&project).await.unwrap()[consumer]["executionId"].is_null());
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn automatic_rechecks_old_content_hold_with_exact_reviewed_outside_command() {
+    let (_scratch, folder, service, runtime, project, id, tasks) =
+        automatic_fixture("dev", "main", "main").await;
+    let mut jobs = Jobs::default();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
+    let task = settled_peer(&runtime, &tasks[0]).await;
+    std::fs::write(folder.join("unrelated.txt"), "preserve staged owner work\n").unwrap();
+    git_fixture(&folder, &["add", "unrelated.txt"]);
+    verified_fixture(&runtime, task.clone(), false).await;
+
+    let t = task.clone();
+    let cwd = folder.clone();
+    runtime.host.executor.write(move |db| {
+        use sha2::{Digest, Sha256};
+        let epoch: i64 = db.query_row("SELECT epoch FROM task_owners WHERE task_id=?", [&t], |row| row.get(0))?;
+        let sha = format!("{:x}", Sha256::digest(b"reviewed changes\n"));
+        let argv = json!(["/bin/bash", "write.sh"]);
+        let reference = "native-command:outside-writer";
+        let actor = "exact-outside-writer";
+        let paths = json!(["work.txt"]);
+        let event = |name, payload| cortex_core::lifecycle::event_tx(db, &t, name, payload);
+        db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at,revoked_at)
+            VALUES (?,'hash',?,'thread','worker','fixture-execution','outside-attempt',?,'old','ended')",
+            (actor, &t, epoch))?;
+        db.execute("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,owner_epoch,created_at,updated_at)
+            VALUES ('fixture-execution',?,'outside-attempt','worker-backend-dev','ready','terminated',?,?,'old','ended')",
+            (&t, actor, epoch))?;
+        let retained = json!({"argv":argv,"cwd":cwd,"tool_call_ref":reference,"profile":"outside_confirmed",
+            "large_output_id":"lo_outside","complete":true,"settled":true,"launched":true,"exit_code":0});
+        db.execute("INSERT INTO runtime_requests VALUES (?,'outside-write',?,'outside_command','fixture',?)",
+            (&t, actor, retained.to_string()))?;
+        event("NATIVE_WRITER_TURN_STARTED", json!({"channel_id":actor,"turn":"turn"}))?;
+        event("NATIVE_COMMAND_STARTED", json!({"channel_id":actor,"ref":reference,"argv":argv}))?;
+        event("NATIVE_COMMAND_PROCESS", json!({"ref":reference,"supervised":true}))?;
+        let mut observation = retained;
+        observation["before_observation"] = json!("overlapped");
+        observation["changed_paths"] = paths.clone();
+        observation["changed_paths_complete"] = json!(true);
+        observation["changed_paths_source"] = json!("listing");
+        event("NATIVE_COMMAND_FINISHED", json!({"receipt":{"tool_call_ref":reference,"observation":observation}}))?;
+        event("NATIVE_OUTSIDE_SETTLED", json!({"channel_id":actor,"request_key":"outside-write",
+            "operation":"outside_command","allowed":true,"rule":"outside_command","decider":"owner"}))?;
+        let check_ref = "native-command:outside-verify";
+        db.execute("INSERT INTO runtime_requests VALUES (?,'outside-verify',?,'command_run','fixture',?)",
+            (&t, actor, json!({"tool_call_ref":check_ref,"cwd":cwd,"complete":true,"settled":true,"exit_code":0}).to_string()))?;
+        let started = event("NATIVE_COMMAND_STARTED", json!({"channel_id":actor,"ref":check_ref}))?;
+        event("NATIVE_COMMAND_FINISHED", json!({"receipt":{"tool_call_ref":check_ref,"observation":{
+            "cwd":cwd,"complete":true,"settled":true,"exit_code":0,
+            "changed_paths":[],"changed_paths_complete":true}}}))?;
+        event("NATIVE_CHECK_WORK_SET", json!({"ref":check_ref,"started_event":started,"assignment_ref":"fixture-execution",
+            "stable":true,"work_set":paths,"start_digest":"mismatch","end_digest":"mismatch"}))?;
+        db.execute("UPDATE runtime_nodes SET result_json=json_set(result_json,'$.checks',json(?))
+            WHERE task_id=? AND assignment_ref='fixture-execution'",
+            (json!([{"name":"Verify result","outcome":"passed","evidence_strength":"verified","tool_call_ref":check_ref}]).to_string(), &t))?;
+        event("NATIVE_WRITER_TURN_CHANGES", json!({"channel_id":actor,"turn":"turn",
+            "changed_paths":paths,"changed_paths_complete":true}))?;
+        event("NATIVE_TURN_SETTLED", json!({"channel_id":actor,"stop_reason":"end_turn","writer":true}))?;
+        let verification: String = db.query_row("SELECT payload_json FROM runtime_events
+            WHERE task_id=? AND type='VERIFICATION_PASSED' ORDER BY id DESC LIMIT 1", [&t], |row| row.get(0))?;
+        let mut verification: Value = serde_json::from_str(&verification)?;
+        let digest = &verification["revision_digest"];
+        db.execute("UPDATE runtime_nodes SET result_json=json_set(result_json,'$.review_digest',?,'$.review_binding','task_files')
+            WHERE task_id=? AND assignment_ref='fixture-review'", (digest.as_str(), &t))?;
+        event("REVIEW_PACKET", json!({"assignment_ref":"fixture-review","packet":{"changed_files":{
+            "attribution_complete":true,"files":[{"path":"work.txt","current_sha256":sha,
+                "by":["fixture-execution"],"required":true}]}}}))?;
+        let review = event("WORKER_COMPLETED", json!({"assignment_ref":"fixture-review",
+            "result":{"review_digest":digest}}))?;
+        verification["review_event"] = json!(review);
+        verification["reviewed_task_files"] = json!({"work.txt":format!("file:644:{sha}")});
+        event("VERIFICATION_PASSED", verification)?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
+    let held = sprint(&service, &project, &id).await;
+    assert_eq!(held["queueState"], "paused", "{held}");
+    assert_eq!(
+        held["automaticQueue"]["code"], "task_content_unknown",
+        "{held}"
+    );
+    let before = git_fixture(&folder, &["rev-parse", "HEAD"]);
+    let t = task.clone();
+    runtime.host.executor.write(move |db| {
+        db.execute("UPDATE runtime_events SET payload_json=json_set(payload_json,
+            '$.receipt.observation.before_observation','before_release')
+            WHERE task_id=? AND type='NATIVE_COMMAND_FINISHED'
+            AND json_extract(payload_json,'$.receipt.tool_call_ref')='native-command:outside-writer'", [&t])?;
+        // A path outside the exact literal scope still cannot be promoted.
+        db.execute("UPDATE runtime_nodes SET scope_json='[\"missing.txt\"]'
+            WHERE task_id=? AND assignment_ref='fixture-execution'", [&t])?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        sprint(&service, &project, &id).await["automaticQueue"]["code"],
+        "task_content_unknown"
+    );
+    assert_eq!(git_fixture(&folder, &["rev-parse", "HEAD"]), before);
+    let t = task.clone();
+    runtime
+        .host
+        .executor
+        .write(move |db| {
+            db.execute(
+                "UPDATE runtime_nodes SET scope_json='[\"work.txt\"]'
+            WHERE task_id=? AND assignment_ref='fixture-execution'",
+                [&t],
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        sprint(&service, &project, &id).await["automaticQueue"]["code"],
+        "task_content_unknown"
+    );
+    assert_eq!(git_fixture(&folder, &["rev-parse", "HEAD"]), before);
+    runtime.host.executor.write(move |db| {
+        use sha2::{Digest, Sha256};
+        let sha = format!("{:x}", Sha256::digest(b"reviewed changes\n"));
+        let digest = crate::native_work_set::digest_states(
+            &["work.txt".to_owned()],
+            &std::collections::BTreeMap::from([("work.txt".to_owned(),format!("file:644:{sha}"))]));
+        db.execute("UPDATE runtime_events SET payload_json=json_set(payload_json,'$.start_digest',?,'$.end_digest',?)
+            WHERE task_id=? AND type='NATIVE_CHECK_WORK_SET'", (&digest,&digest,&task))?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
+    let board = call(&service, "product.board", &project, json!({})).await;
+    let result = &board["tasks"][&tasks[0]];
+    assert_eq!(result["status"], "done", "{result}");
+    assert_eq!(result["acceptance"]["automatic"], true);
+    assert_eq!(result["integration"]["automatic"], true);
+    assert_eq!(
+        git_fixture(&folder, &["show", "--format=", "--name-only", "HEAD"]),
+        "work.txt"
+    );
+    assert_eq!(
+        git_fixture(&folder, &["diff", "--cached", "--name-only"]),
+        "unrelated.txt"
+    );
+    assert!(sprint(&service, &project, &id).await["automaticQueue"].is_null());
     service.stop().await.unwrap();
 }
 
@@ -3486,7 +4879,8 @@ async fn automatic_sprint_finishes_exact_task_paths_then_starts_the_dependent() 
     let head = git_fixture(&folder, &["rev-parse", "HEAD"]);
     let wire: crate::machine::MachineCall = serde_json::from_value(json!({
         "op":"automatic.finish","projectId":project,"params":{"sprintId":id,"taskId":tasks[0]}
-    })).unwrap();
+    }))
+    .unwrap();
     assert!(
         service.machine(wire).await.is_err(),
         "wire clients cannot invoke scheduler effects"
@@ -3568,11 +4962,14 @@ async fn automatic_sprint_skips_cancelled_and_archived_members_but_not_dependenc
 
         // A third, independent task must run even while the original
         // second member cannot use the cancelled member as a prerequisite.
-        let created = service.workspace(json!({"protocol":{"major":1,"minor":8},
-            "requestId":"independent-draft","projectId":project,"actorId":actor(),
-            "operation":"tasks.create","target":project,"expectedVersion":"0","ownerEpoch":null,
-            "payload":{"description":"Independent work","checkout":{"kind":"main"}}
-        })).await.unwrap();
+        let created = service
+            .workspace(json!({"protocol":{"major":1,"minor":8},
+                "requestId":"independent-draft","projectId":project,"actorId":actor(),
+                "operation":"tasks.create","target":project,"expectedVersion":"0","ownerEpoch":null,
+                "payload":{"description":"Independent work","checkout":{"kind":"main"}}
+            }))
+            .await
+            .unwrap();
         let independent = created["target"].as_str().unwrap();
         call(
             &service,
@@ -3643,10 +5040,7 @@ async fn automatic_sprint_skips_cancelled_and_archived_members_but_not_dependenc
             sprint(&service, &project, &id).await["queueState"],
             "complete"
         );
-        assert!(
-            service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"]
-                .is_null()
-        );
+        assert!(service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_null());
         assert_eq!(git_fixture(&folder, &["rev-list", "--count", "HEAD"]), "2");
         service.stop().await.unwrap();
     }
@@ -3675,9 +5069,7 @@ async fn automatic_sprint_waits_for_confirmed_cross_branch_integration() {
     assert_eq!(projected["automaticQueue"]["taskId"], tasks[0]);
     assert_eq!(git_fixture(&folder, &["rev-parse", "HEAD"]), head);
     assert_eq!(git_fixture(&folder, &["rev-parse", "main"]), head);
-    assert!(
-        service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_null()
-    );
+    assert!(service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_null());
     let board = call(&service, "product.board", &project, json!({})).await;
     let first = &board["tasks"][&tasks[0]];
     assert_eq!(first["status"], "ready_to_merge", "{first}");
@@ -3704,9 +5096,7 @@ async fn automatic_sprint_waits_for_confirmed_cross_branch_integration() {
         .sprint_pass(&project, &runtime, &mut jobs, false)
         .await
         .unwrap();
-    assert!(
-        service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_string()
-    );
+    assert!(service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_string());
     service.stop().await.unwrap();
 }
 
@@ -3718,7 +5108,8 @@ async fn automatic_sprint_refuses_both_sprint_and_native_draft_worktrees() {
         let (scratch, root, service, runtime, project, id, tasks) =
             automatic_fixture("dev", "main", task_checkout).await;
         if legacy_sprint {
-            let path = crate::machine::native::product_path(&scratch.0.join("state"), &project).unwrap();
+            let path =
+                crate::machine::native::product_path(&scratch.0.join("state"), &project).unwrap();
             let mut saved = crate::machine::settings::read_json(&path, json!({})).unwrap();
             saved["sprints"][0]["checkout"] = json!({"kind":"worktree"});
             crate::machine::settings::write_json(&path, &saved).unwrap();
@@ -3746,10 +5137,7 @@ async fn automatic_sprint_refuses_both_sprint_and_native_draft_worktrees() {
                 .count(),
             1
         );
-        assert!(
-            service.native_tasks(&project).await.unwrap()[&tasks[0]]["executionId"]
-                .is_null()
-        );
+        assert!(service.native_tasks(&project).await.unwrap()[&tasks[0]]["executionId"].is_null());
         service.stop().await.unwrap();
     }
 }
@@ -3758,8 +5146,10 @@ async fn automatic_sprint_refuses_both_sprint_and_native_draft_worktrees() {
 async fn isolated_automatic_sprint_admits_independent_drafts_with_capacity() {
     let (_scratch, _root, service, runtime, project, id, tasks) =
         automatic_fixture("dev", "worktree", "worktree").await;
-    let mut snapshot = runtime.sprint_queue_snapshot(project, id.as_str().unwrap().to_owned())
-        .await.unwrap();
+    let mut snapshot = runtime
+        .sprint_queue_snapshot(project, id.as_str().unwrap().to_owned())
+        .await
+        .unwrap();
     snapshot.sprint["checkout"]["shared"] = json!(false);
     assert!(snapshot.isolated_checkout(&tasks[0]));
     assert!(snapshot.isolated_checkout(&tasks[1]));
@@ -3782,7 +5172,11 @@ async fn isolated_automatic_sprint_admits_independent_drafts_with_capacity() {
     snapshot.records[&tasks[0]]["acceptance"] = json!({"automatic": true});
     assert_eq!(decision(&snapshot, 1), Some(tasks[1].clone()));
     snapshot.sprint["checkout"]["shared"] = json!(true);
-    assert_eq!(decision(&snapshot, 4), None, "shared checkout remains sequential");
+    assert_eq!(
+        decision(&snapshot, 4),
+        None,
+        "shared checkout remains sequential"
+    );
     service.stop().await.unwrap();
 }
 
@@ -3793,12 +5187,21 @@ async fn isolated_automatic_sprint_admits_independent_drafts_with_capacity() {
 async fn automatic_runs_a_shared_sprint_worktree_and_starts_its_first_member_there() {
     let (scratch, root, service, runtime, project, id, tasks) =
         automatic_fixture("dev", "worktree", "worktree").await;
-    let reply = service.machine(serde_json::from_value(json!({
-        "op":"machine.update","params":{"patch":{"worktreeRoot":scratch.0.join("trees")}}
-    })).unwrap()).await.unwrap();
+    let reply = service
+        .machine(
+            serde_json::from_value(json!({
+                "op":"machine.update","params":{"patch":{"worktreeRoot":scratch.0.join("trees")}}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(reply["ok"], true, "{reply}");
     let sprint_id = id.as_str().unwrap().to_owned();
-    assert_eq!(sprint(&service, &project, &id).await["checkout"], json!({"kind":"worktree","shared":true}));
+    assert_eq!(
+        sprint(&service, &project, &id).await["checkout"],
+        json!({"kind":"worktree","shared":true})
+    );
     // Materialization saves this marker on every member of a shared sprint.
     for task in tasks.clone() {
         let sprint_id = sprint_id.clone();
@@ -3810,7 +5213,10 @@ async fn automatic_runs_a_shared_sprint_worktree_and_starts_its_first_member_the
             Ok(())
         }).unwrap().await.unwrap().unwrap();
     }
-    service.sprint_pass(&project, &runtime, &mut Jobs::default(), false).await.unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut Jobs::default(), false)
+        .await
+        .unwrap();
     let projected = sprint(&service, &project, &id).await;
     assert_eq!(projected["queueState"], "running", "{projected}");
     assert!(projected["automaticQueue"].is_null(), "{projected}");
@@ -3818,7 +5224,11 @@ async fn automatic_runs_a_shared_sprint_worktree_and_starts_its_first_member_the
     assert!(facts[&tasks[0]]["executionId"].is_string(), "{facts:?}");
     assert!(facts[&tasks[1]]["executionId"].is_null());
     let trees = git_fixture(&root, &["worktree", "list", "--porcelain"]);
-    assert_eq!(trees.lines().filter(|l| l.starts_with("worktree ")).count(), 2, "{trees}");
+    assert_eq!(
+        trees.lines().filter(|l| l.starts_with("worktree ")).count(),
+        2,
+        "{trees}"
+    );
     assert!(trees.contains("branch refs/heads/cw/shared-"), "{trees}");
     service.stop().await.unwrap();
 }
@@ -3847,10 +5257,20 @@ async fn a_retired_core_pause_is_resumed_by_the_runtime_not_held_for_the_owner()
         .await
         .unwrap();
     // No-stop policy: the runtime resumes it with a changed strategy by itself.
-    let resumed = runtime.host.executor.read(move |db| {
-        Ok(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id=? AND type='AUTOMATIC_RESUMED'",
-            [&task], |row| row.get::<_, i64>(0))?)
-    }).unwrap().await.unwrap().unwrap();
+    let resumed = runtime
+        .host
+        .executor
+        .read(move |db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='AUTOMATIC_RESUMED'",
+                [&task],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     assert!(resumed >= 1, "{resumed}");
     let sprint = sprint(&service, &project, &id).await;
     assert_ne!(sprint["automaticQueue"]["needsOwner"], true, "{sprint}");
@@ -3895,20 +5315,130 @@ async fn automatic_sprint_rechecks_acceptance_when_verification_becomes_availabl
         "{held}"
     );
     assert_eq!(held["automaticQueue"]["needsOwner"], true);
-    assert!(
-        service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_null()
-    );
+    assert!(service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_null());
     assert_eq!(git_fixture(&folder, &["rev-list", "--count", "HEAD"]), "1");
 
-    verified_fixture(&runtime, task, true).await;
+    let task_fact = service.native_tasks(&project).await.unwrap()[&tasks[0]].clone();
+    verified_fixture(&runtime, task.clone(), true).await;
+    let t = task.clone();
+    runtime
+        .host
+        .executor
+        .write(move |db| {
+            let checks = json!([{"name":"Required build check","outcome":"failed"}]);
+            cortex_core::lifecycle::event_tx(
+                db,
+                &t,
+                "NATIVE_TASK_SETTINGS",
+                json!({"settings":{"language":"ru"}}),
+            )?;
+            db.execute(
+                "UPDATE runtime_nodes SET result_json=json_set(result_json,'$.checks',json(?))
+             WHERE task_id=? AND stage='review'",
+                (checks.to_string(), &t),
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    service.queue_pass(&project, &runtime, &held).await.unwrap();
+    let held = sprint(&service, &project, &id).await;
+    assert_eq!(held["queueState"], "paused");
+    let decision = &held["automaticQueue"];
+    assert_eq!(decision["code"], "automatic_acceptance_blocked");
+    assert!(
+        decision["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Required build check"),
+        "{decision}"
+    );
+    assert!(
+        decision["reason"]
+            .as_str()
+            .unwrap()
+            .contains("завершилась неудачно"),
+        "{decision}"
+    );
+    assert!(
+        decision["asks"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("Разрешите агенту"),
+        "{decision}"
+    );
+    assert_eq!(
+        decision["ownerActions"],
+        json!(["allow_repair", "close_as_is"]),
+        "{decision}"
+    );
+    assert!(decision["allowedAt"].is_null());
+    assert_eq!(repairs_of(&runtime, &task).await, 0);
+
+    // Publish a second reviewed result so the evidence changes in the same
+    // transaction as a new verification event, as the real verifier does.
+    // Even this result cannot be accepted while a separate effect is unknown.
+    verified_fixture_at_revision(&runtime, task.clone(), true, b"reviewed changes\n", 1).await;
+    let t = task.clone();
+    runtime
+        .host
+        .executor
+        .write(move |db| {
+            db.execute(
+            "INSERT INTO runtime_requests VALUES (?, 'acceptance-pending-edit', 'fixture-write',
+             'project_edit', 'digest', '{\"complete\":false}')",
+            [&t],
+        )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    service.queue_pass(&project, &runtime, &held).await.unwrap();
+    let waiting = sprint(&service, &project, &id).await;
+    assert_eq!(waiting["queueState"], "paused");
+    assert_eq!(waiting["automaticQueue"]["settling"]["owner"], true);
+    let board = call(&service, "product.board", &project, json!({})).await;
+    assert!(board["tasks"][&tasks[0]]["acceptance"].is_null());
+    assert_eq!(repairs_of(&runtime, &task).await, 0);
+    let t = task.clone();
+    runtime
+        .host
+        .executor
+        .write(move |db| {
+            db.execute(
+            "UPDATE runtime_requests SET result_json=json_set(result_json,'$.complete',json('true'))
+             WHERE task_id=? AND request_key='acceptance-pending-edit'",
+            [&t],
+        )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    // Reconcile the saved unknown-effect hold and then read the result again.
     service
         .sprint_pass(&project, &runtime, &mut jobs, false)
         .await
         .unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
+    let resumed = sprint(&service, &project, &id).await;
+    assert_eq!(resumed["queueState"], "running", "{resumed}");
+    let board = call(&service, "product.board", &project, json!({})).await;
+    assert_eq!(board["tasks"][&tasks[0]]["acceptance"]["automatic"], true);
+    assert!(board["tasks"][&tasks[0]]["acceptance"]["finishConsent"].is_null());
     assert_eq!(
-        sprint(&service, &project, &id).await["queueState"],
-        "running"
+        service.native_tasks(&project).await.unwrap()[&tasks[0]]["executionId"],
+        task_fact["executionId"]
     );
+    assert_eq!(repairs_of(&runtime, &task).await, 0);
     service
         .sprint_pass(&project, &runtime, &mut jobs, false)
         .await
@@ -3948,9 +5478,14 @@ async fn automatic_sprint_requires_owner_finish_after_explicit_acceptance() {
     );
     assert_eq!(held["automaticQueue"]["code"], "owner_accepted");
     assert_eq!(git_fixture(&folder, &["rev-list", "--count", "HEAD"]), "1");
-    call(&service, "product.integrate", &project,
+    call(
+        &service,
+        "product.integrate",
+        &project,
         json!({"confirmed":true,"method":"commit","taskId":tasks[0],"digest":review["digest"],
-            "message":"Finish explicitly accepted work","requestId":"owner-commit"})).await;
+            "message":"Finish explicitly accepted work","requestId":"owner-commit"}),
+    )
+    .await;
     service
         .sprint_pass(&project, &runtime, &mut jobs, false)
         .await
@@ -4015,12 +5550,21 @@ async fn owner_finish_consent_finishes_and_advances(target: &str) {
         // The repo default is main; neither the default nor an empty branch can authorize dev.
         let base = json!({"action":"accept","taskId":tasks[0],"version":review["version"],
             "digest":review["digest"],"acknowledgeOpenChecks":true});
-        for (branch, code) in [("", "invalid_request"), ("main", "automatic_finish_unavailable")] {
+        for (branch, code) in [
+            ("", "invalid_request"),
+            ("main", "automatic_finish_unavailable"),
+        ] {
             let mut params = base.clone();
             params["automaticFinish"] = json!({"sprintId":id,"targetBranch":branch});
-            let reply = service.machine(serde_json::from_value(json!({
-                "op":"product.task","projectId":project,"params":params
-            })).unwrap()).await.unwrap();
+            let reply = service
+                .machine(
+                    serde_json::from_value(json!({
+                        "op":"product.task","projectId":project,"params":params
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
             assert_eq!(reply["code"], code, "{reply}");
         }
     }
@@ -4033,8 +5577,10 @@ async fn owner_finish_consent_finishes_and_advances(target: &str) {
     )
     .await;
     let board = call(&service, "product.board", &project, json!({})).await;
-    assert_eq!(board["tasks"][&tasks[0]]["acceptance"]["finishConsent"],
-        json!({"sprintId":id,"targetBranch":"dev"}));
+    assert_eq!(
+        board["tasks"][&tasks[0]]["acceptance"]["finishConsent"],
+        json!({"sprintId":id,"targetBranch":"dev"})
+    );
     service
         .sprint_pass(&project, &runtime, &mut jobs, false)
         .await
@@ -4054,9 +5600,7 @@ async fn owner_finish_consent_finishes_and_advances(target: &str) {
         .sprint_pass(&project, &runtime, &mut jobs, false)
         .await
         .unwrap();
-    assert!(
-        service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_string()
-    );
+    assert!(service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_string());
     service.stop().await.unwrap();
 }
 
@@ -4102,14 +5646,23 @@ async fn automatic_sprint_owner_finish_consent_completes_manual_owner_acceptance
         (json!("1"), acceptance["digest"].clone()),
         (acceptance["version"].clone(), json!("wrong-digest")),
     ] {
-        let reply = service.machine(serde_json::from_value(json!({
-            "op":"product.task","projectId":project,
-            "params":{"action":"accept","taskId":tasks[0],"version":version,"digest":digest,
-                "automaticFinish":{"sprintId":id,"targetBranch":"dev"}}
-        })).unwrap()).await.unwrap();
+        let reply = service
+            .machine(
+                serde_json::from_value(json!({
+                    "op":"product.task","projectId":project,
+                    "params":{"action":"accept","taskId":tasks[0],"version":version,"digest":digest,
+                        "automaticFinish":{"sprintId":id,"targetBranch":"dev"}}
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(reply["ok"], false);
         assert_eq!(reply["code"], "stale_result");
-        assert_eq!(sprint(&service, &project, &id).await["automaticQueue"]["code"], "owner_accepted");
+        assert_eq!(
+            sprint(&service, &project, &id).await["automaticQueue"]["code"],
+            "owner_accepted"
+        );
     }
     call(
         &service,
@@ -4353,8 +5906,7 @@ async fn automatic_sprint_owner_close_as_is_releases_acceptance_hold() {
     assert!(resumed["automaticQueue"].is_null(), "{resumed}");
     assert_eq!(resumed["pauseReason"], Value::Null);
     assert_eq!(
-        call(&service, "product.board", &project, json!({})).await["tasks"][&tasks[0]]
-            ["closedAs"],
+        call(&service, "product.board", &project, json!({})).await["tasks"][&tasks[0]]["closedAs"],
         "as_is"
     );
     assert!(!before.is_empty());
@@ -4408,9 +5960,7 @@ async fn automatic_sprint_rechecks_finish_preconditions_without_dispatching_a_co
         "{next}"
     );
     assert_eq!(git_fixture(&folder, &["rev-parse", "HEAD"]), head);
-    assert!(
-        service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_null()
-    );
+    assert!(service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_null());
     service.stop().await.unwrap();
 }
 
@@ -4448,9 +5998,7 @@ async fn automatic_sprint_finishes_in_a_folder_without_git_by_itself() {
         .sprint_pass(&project, &runtime, &mut jobs, false)
         .await
         .unwrap();
-    assert!(
-        !service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_null()
-    );
+    assert!(!service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_null());
     service.stop().await.unwrap();
 }
 
@@ -4498,7 +6046,10 @@ async fn automatic_sprint_recognizes_only_exact_external_commit_after_acceptance
         let (_scratch, folder, service, runtime, project, id, tasks) =
             automatic_fixture("dev", "main", "main").await;
         let mut jobs = Jobs::default();
-        service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+        service
+            .sprint_pass(&project, &runtime, &mut jobs, false)
+            .await
+            .unwrap();
         let task = settled_peer(&runtime, &tasks[0]).await;
         let original_head = git_fixture(&folder, &["rev-parse", "HEAD"]);
 
@@ -4506,11 +6057,19 @@ async fn automatic_sprint_recognizes_only_exact_external_commit_after_acceptance
         assert_eq!(git_fixture(&folder, &["diff", "--name-only"]), "work.txt");
         assert!(git_fixture(&folder, &["diff", "--cached", "--name-only"]).is_empty());
         verified_fixture(&runtime, task, false).await;
-        let accepted = call(&service, "product.task", &project,
-            json!({"action":"auto_ready","taskId":tasks[0]})).await;
+        let accepted = call(
+            &service,
+            "product.task",
+            &project,
+            json!({"action":"auto_ready","taskId":tasks[0]}),
+        )
+        .await;
         assert_eq!(accepted["accepted"], true, "{accepted}");
         let before = call(&service, "product.board", &project, json!({})).await;
-        assert_eq!(before["tasks"][&tasks[0]]["acceptance"]["commitSource"]["head"], original_head);
+        assert_eq!(
+            before["tasks"][&tasks[0]]["acceptance"]["commitSource"]["head"],
+            original_head
+        );
         assert!(before["tasks"][&tasks[0]]["acceptance"]["committedDigest"].is_null());
 
         if !matches_accepted {
@@ -4520,8 +6079,14 @@ async fn automatic_sprint_recognizes_only_exact_external_commit_after_acceptance
         git_fixture(&folder, &["commit", "-qm", "External owner commit"]);
         let external_head = git_fixture(&folder, &["rev-parse", "HEAD"]);
         assert_eq!(git_fixture(&folder, &["rev-parse", "HEAD^"]), original_head);
-        let finish = service.automatic_sprint_action(&project, "automatic.finish",
-            json!({"sprintId":id,"taskId":tasks[0]})).await.unwrap();
+        let finish = service
+            .automatic_sprint_action(
+                &project,
+                "automatic.finish",
+                json!({"sprintId":id,"taskId":tasks[0]}),
+            )
+            .await
+            .unwrap();
         let board = call(&service, "product.board", &project, json!({})).await;
         let first = &board["tasks"][&tasks[0]];
         if matches_accepted {
@@ -4530,13 +6095,20 @@ async fn automatic_sprint_recognizes_only_exact_external_commit_after_acceptance
             assert_eq!(first["integration"]["sourceHead"], external_head);
             assert_eq!(first["integration"]["committed"], false);
             assert!(first["acceptance"]["committedDigest"].is_string());
-            service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
-            assert!(service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_string());
+            service
+                .sprint_pass(&project, &runtime, &mut jobs, false)
+                .await
+                .unwrap();
+            assert!(
+                service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_string()
+            );
         } else {
             assert_eq!(finish["code"], "stale_result", "{finish}");
             assert_eq!(first["status"], "ready_to_merge", "{first}");
             assert!(first["acceptance"]["committedDigest"].is_null());
-            assert!(service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_null());
+            assert!(
+                service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_null()
+            );
         }
         assert_eq!(git_fixture(&folder, &["rev-parse", "HEAD"]), external_head);
         assert!(git_fixture(&folder, &["status", "--porcelain"]).is_empty());
@@ -4549,7 +6121,10 @@ async fn automatic_sprint_closes_verified_clean_git_tree_without_write_attributi
     let (_scratch, folder, service, runtime, project, id, tasks) =
         automatic_fixture("dev", "main", "main").await;
     let mut jobs = Jobs::default();
-    service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
     let task = settled_peer(&runtime, &tasks[0]).await;
     std::fs::write(folder.join("work.txt"), "reviewed changes\n").unwrap();
     git_fixture(&folder, &["add", "--", "work.txt"]);
@@ -4557,7 +6132,10 @@ async fn automatic_sprint_closes_verified_clean_git_tree_without_write_attributi
     verified_fixture(&runtime, task, false).await;
     let head = git_fixture(&folder, &["rev-parse", "HEAD"]);
 
-    service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
 
     let board = call(&service, "product.board", &project, json!({})).await;
     let first = &board["tasks"][&tasks[0]];
@@ -4566,7 +6144,10 @@ async fn automatic_sprint_closes_verified_clean_git_tree_without_write_attributi
     assert_eq!(first["acceptance"]["automatic"], true);
     assert_eq!(git_fixture(&folder, &["rev-parse", "HEAD"]), head);
     assert!(git_fixture(&folder, &["status", "--porcelain"]).is_empty());
-    assert_eq!(sprint(&service, &project, &id).await["queueState"], "running");
+    assert_eq!(
+        sprint(&service, &project, &id).await["queueState"],
+        "running"
+    );
     service.stop().await.unwrap();
 }
 
@@ -4577,14 +6158,19 @@ async fn automatic_sprint_retains_existing_git_changes_only_with_the_first_basel
         let (_scratch, folder, service, runtime, project, id, tasks) =
             automatic_fixture("dev", "main", "main").await;
         let mut jobs = Jobs::default();
-        service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+        service
+            .sprint_pass(&project, &runtime, &mut jobs, false)
+            .await
+            .unwrap();
         let task = settled_peer(&runtime, &tasks[0]).await;
         std::fs::write(folder.join("staged.txt"), "owner staging\n").unwrap();
         git_fixture(&folder, &["add", "--", "staged.txt"]);
         std::fs::write(folder.join("untracked.txt"), "owner scratch\n").unwrap();
         std::fs::write(folder.join("work.txt"), "reviewed changes\n").unwrap();
         let head = git_fixture(&folder, &["rev-parse", "HEAD"]);
-        let observed = crate::native_effects::observe_commit(folder.clone()).await.unwrap();
+        let observed = crate::native_effects::observe_commit(folder.clone())
+            .await
+            .unwrap();
         let digest = observed.digest;
         verified_fixture(&runtime, task.clone(), false).await;
         runtime.host.executor.write({
@@ -4604,7 +6190,7 @@ async fn automatic_sprint_retains_existing_git_changes_only_with_the_first_basel
                 let review: Value = serde_json::from_str(&report)?;
                 db.execute("UPDATE runtime_nodes SET result_json=? WHERE task_id=? AND node_id='fixture-review'",
                     (report, &task))?;
-                let e = event_tx(db, &task, "WORKER_COMPLETED", json!({"result":review}))?;
+                let e = event_tx(db, &task, "WORKER_COMPLETED", json!({"assignment_ref":"fixture-review","result":review}))?;
                 let epoch: i64 = db.query_row("SELECT epoch FROM task_owners WHERE task_id=?", [&task], |r| r.get(0))?;
                 let check = json!({"receipt_ref":"retained-verifier","argv":["/usr/bin/test","-s","work.txt"],
                     "complete":true,"exit_code":0,"owner_epoch":epoch,"revision":0,
@@ -4618,22 +6204,42 @@ async fn automatic_sprint_retains_existing_git_changes_only_with_the_first_basel
             }
         }).unwrap().await.unwrap().unwrap();
 
-        service.sprint_pass(&project, &runtime, &mut jobs, false).await.unwrap();
+        service
+            .sprint_pass(&project, &runtime, &mut jobs, false)
+            .await
+            .unwrap();
 
         let board = call(&service, "product.board", &project, json!({})).await;
         let first = &board["tasks"][&tasks[0]];
-        assert_eq!(first["acceptance"]["automatic"], true, "{first}; {}", sprint(&service, &project, &id).await);
+        assert_eq!(
+            first["acceptance"]["automatic"],
+            true,
+            "{first}; {}",
+            sprint(&service, &project, &id).await
+        );
         if baseline_matches {
             assert_eq!(first["status"], "done", "{first}");
             assert_eq!(first["integration"]["committed"], false);
         } else {
             assert_eq!(first["status"], "ready_to_merge", "{first}");
-            assert_eq!(sprint(&service, &project, &id).await["automaticQueue"]["code"], "task_content_unknown");
+            assert_eq!(
+                sprint(&service, &project, &id).await["automaticQueue"]["code"],
+                "task_content_unknown"
+            );
         }
         assert_eq!(git_fixture(&folder, &["rev-parse", "HEAD"]), head);
-        assert_eq!(git_fixture(&folder, &["diff", "--cached", "--name-only"]), "staged.txt");
-        assert_eq!(git_fixture(&folder, &["ls-files", "--others", "--exclude-standard"]), "untracked.txt");
-        assert_eq!(std::fs::read(folder.join("work.txt")).unwrap(), b"reviewed changes\n");
+        assert_eq!(
+            git_fixture(&folder, &["diff", "--cached", "--name-only"]),
+            "staged.txt"
+        );
+        assert_eq!(
+            git_fixture(&folder, &["ls-files", "--others", "--exclude-standard"]),
+            "untracked.txt"
+        );
+        assert_eq!(
+            std::fs::read(folder.join("work.txt")).unwrap(),
+            b"reviewed changes\n"
+        );
         service.stop().await.unwrap();
     }
 }
@@ -4671,14 +6277,18 @@ async fn automatic_sprint_never_commits_unattributed_changes() {
     assert_eq!(held["automaticQueue"]["code"], "task_content_unknown");
     assert_eq!(held["automaticQueue"]["needsOwner"], true);
     let reason = held["pauseReason"].as_str().unwrap();
-    assert!(reason.contains("earlier writing turn") && reason.contains("untracked files"), "{held}");
+    assert!(
+        reason.contains("earlier writing turn") && reason.contains("untracked files"),
+        "{held}"
+    );
     let board = call(&service, "product.board", &project, json!({})).await;
     assert_eq!(board["tasks"][&tasks[0]]["acceptance"]["automatic"], true);
-    assert!(
-        service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_null()
-    );
+    assert!(service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_null());
     assert_eq!(git_fixture(&folder, &["rev-list", "--count", "HEAD"]), "1");
-    assert_eq!(git_fixture(&folder, &["diff", "--cached", "--name-only"]), "staged.txt");
+    assert_eq!(
+        git_fixture(&folder, &["diff", "--cached", "--name-only"]),
+        "staged.txt"
+    );
     assert_eq!(
         std::fs::read(folder.join("work.txt")).unwrap(),
         b"reviewed changes\n"
@@ -4738,9 +6348,7 @@ async fn automatic_sprint_does_not_repeat_a_dispatched_failed_commit() {
         git_fixture(&folder, &["diff", "--cached", "--name-only"]),
         "unrelated.txt"
     );
-    assert!(
-        service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_null()
-    );
+    assert!(service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_null());
     service.stop().await.unwrap();
 }
 
@@ -4917,6 +6525,319 @@ async fn a_failed_run_with_an_unknown_effect_is_never_offered_to_the_agent() {
     service.stop().await.unwrap();
 }
 
+#[tokio::test]
+async fn automatic_sprint_releases_a_previous_boot_command_hold_and_accepts_revision_11() {
+    // Keep the hold observable until this test supplies the journal proof.
+    const FIXTURE_BOOT: &str = "77b33f69c4a24e0aa915e3a9c8039696";
+    let (_scratch, folder, service, runtime, project, id, mut tasks) =
+        automatic_fixture("dev", "main", "main").await;
+    std::fs::remove_dir_all(folder.join(".git")).unwrap();
+    let independent = service
+        .workspace(json!({"protocol":{"major":1,"minor":8},
+            "requestId":"independent-draft","projectId":project,"actorId":actor(),
+            "operation":"tasks.create","target":project,"expectedVersion":"0","ownerEpoch":null,
+            "payload":{"description":"Independent work","checkout":{"kind":"main"}}
+        }))
+        .await
+        .unwrap()["target"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    call(
+        &service,
+        "product.task",
+        &project,
+        json!({"action":"sprint","taskId":independent,
+        "sprintId":id,"dependencies":[]}),
+    )
+    .await;
+    tasks.push(independent);
+    call(
+        &service,
+        "product.sprint",
+        &project,
+        json!({"action":"patch","sprintId":id,
+        "patch":{"taskIds":tasks}}),
+    )
+    .await;
+    let mut jobs = Jobs::default();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
+    let task = settled_peer(&runtime, &tasks[0]).await;
+    verified_fixture_at_revision(&runtime, task.clone(), true, b"reviewed changes\n", 11).await;
+    let t = task.clone();
+    runtime.host.executor.write(move |db| {
+        let epoch: i64 = db.query_row("SELECT epoch FROM task_owners WHERE task_id=?", [&t], |row| row.get(0))?;
+        db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,attempt_id,owner_epoch,issued_at,revoked_at)
+            VALUES ('old-bridge','hash',?,'old-thread','worker','old-attempt',?,'old','ended')", (&t, epoch))?;
+        db.execute("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,owner_epoch,created_at,updated_at)
+            VALUES ('old-assignment',?,'old-attempt','worker-general','ready','terminated','old-bridge',?,'old','ended')", (&t, epoch))?;
+        db.execute("INSERT INTO runtime_requests VALUES (?,'raster','old-bridge','outside_command','fixture',?)",
+            (&t, json!({"complete":false,"tool_call_ref":"native-command:lost","wait_supported":false,"argv":["node"]}).to_string()))?;
+        for (kind, payload) in [
+            ("NATIVE_COMMAND_STARTED", json!({"channel_id":"old-bridge","ref":"native-command:earlier"})),
+            ("NATIVE_COMMAND_PROCESS", json!({"ref":"native-command:earlier","process_identity":{"boot_id":FIXTURE_BOOT}})),
+            ("NATIVE_COMMAND_STARTED", json!({"channel_id":"old-bridge","ref":"native-command:lost","argv":["node"]})),
+            ("NATIVE_COMMAND_RECOVERED", json!({"channel_id":"old-bridge","request_key":"raster","ref":"native-command:lost",
+                "handle_state":"unknown","outcome":"unknown","replayed":false,
+                "leader_observation":"identity_unavailable","process_identity":null})),
+        ] {
+            cortex_core::lifecycle::event_tx(db, &t, kind, payload)?;
+        }
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    let current = sprint(&service, &project, &id).await;
+    service
+        .automatic_pause(
+            &project,
+            &current,
+            automatic_hold(
+                "settlement_blocked",
+                Some(&tasks[0]),
+                "task_paused",
+                "You paused this task.",
+                &HoldFacts::default(),
+            ),
+        )
+        .await
+        .unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
+    let held = sprint(&service, &project, &id).await;
+    assert_eq!(held["queueState"], "paused");
+    assert_eq!(held["automaticQueue"]["code"], TASK_EFFECTS_UNSETTLED);
+    assert_eq!(
+        held["automaticQueue"]["reason"],
+        UNOBSERVABLE_COMMAND_REASON
+    );
+    let pending = service.native_tasks(&project).await.unwrap();
+    assert!(pending[&tasks[1]]["executionId"].is_null());
+    assert!(pending[&tasks[2]]["executionId"].is_null());
+
+    // Supply the local journal observation at its adapter boundary. The
+    // command receipt, Automatic hold and acceptance use the production paths.
+    let t = task.clone();
+    let settled = runtime
+        .host
+        .executor
+        .publication(move |store| {
+            crate::native_command_handles::resettle_row_with_boot(
+                store,
+                &t,
+                "old-bridge",
+                "raster",
+                true,
+                |boot| boot == FIXTURE_BOOT,
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled, crate::native_command_handles::Resettled::Settled);
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
+    assert!(sprint(&service, &project, &id).await["automaticQueue"].is_null());
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
+    let board = call(&service, "product.board", &project, json!({})).await;
+    let result = &board["tasks"][&tasks[0]];
+    assert_eq!(result["status"], "done", "{result}");
+    assert_eq!(result["acceptance"]["automatic"], true);
+    assert_eq!(result["notVerifiedByCortex"], false);
+    let exact = runtime.host.executor.read(move |db| {
+        let revision: i64 = db.query_row("SELECT revision FROM runtime_tasks WHERE task_id=?", [&task], |row| row.get(0))?;
+        let raw: String = db.query_row("SELECT result_json FROM runtime_requests WHERE task_id=? AND request_key='raster'",
+            [&task], |row| row.get(0))?;
+        let acknowledgements: i64 = db.query_row("SELECT count(*) FROM runtime_events WHERE task_id=?
+            AND type IN ('OWNER_ACKNOWLEDGED_UNKNOWN_EFFECTS','OWNER_TASK_RESOLVED','USER_ANSWER_RECEIVED')",
+            [&task], |row| row.get(0))?;
+        Ok((revision, serde_json::from_str::<Value>(&raw)?, acknowledgements))
+    }).unwrap().await.unwrap().unwrap();
+    assert_eq!(exact.0, 11);
+    assert_eq!(exact.1["outcome"], "unknown");
+    assert!(exact.1["exit_code"].is_null());
+    assert_eq!(exact.2, 0);
+
+    for (offset, next) in tasks[1..].iter().enumerate() {
+        service
+            .sprint_pass(&project, &runtime, &mut jobs, false)
+            .await
+            .unwrap();
+        let next_run = settled_peer(&runtime, next).await;
+        verified_fixture_at_revision(
+            &runtime,
+            next_run,
+            true,
+            b"reviewed changes\n",
+            12 + offset as i64,
+        )
+        .await;
+        service
+            .sprint_pass(&project, &runtime, &mut jobs, false)
+            .await
+            .unwrap();
+    }
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
+    let board = call(&service, "product.board", &project, json!({})).await;
+    assert!(tasks
+        .iter()
+        .all(|task| board["tasks"][task]["status"] == "done"));
+    let sprint = sprint(&service, &project, &id).await;
+    assert!(sprint["automaticQueue"].is_null(), "{sprint}");
+    assert_eq!(sprint["queueState"], "complete", "{sprint}");
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn completed_task_replaces_stale_pause_but_keeps_unknown_command_hold() {
+    let (_scratch, _folder, service, runtime, project, id, tasks) =
+        automatic_fixture("dev", "main", "main").await;
+    let mut jobs = Jobs::default();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
+    let task = settled_peer(&runtime, &tasks[0]).await;
+    let t = task.clone();
+    runtime.host.executor.write(move |db| {
+        db.execute("UPDATE runtime_tasks SET state='COMPLETED',blocker=NULL WHERE task_id=?", [&t])?;
+        db.execute("INSERT INTO runtime_requests VALUES (?,'unknown-command','fixture','outside_command','fixture',?)",
+            (&t, json!({"complete":false,"tool_call_ref":"unknown"}).to_string()))?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    let old = sprint(&service, &project, &id).await;
+    service
+        .automatic_pause(
+            &project,
+            &old,
+            automatic_hold(
+                "settlement_blocked",
+                Some(&tasks[0]),
+                "task_paused",
+                "You paused this task.",
+                &HoldFacts::default(),
+            ),
+        )
+        .await
+        .unwrap();
+    let stale = sprint(&service, &project, &id).await;
+    assert_eq!(stale["automaticQueue"]["code"], "task_paused");
+    assert_eq!(stale["automaticQueue"]["nextActor"], BY_RUNTIME);
+    let t = task.clone();
+    runtime.host.executor.write(move |db| {
+        cortex_core::lifecycle::event_tx(db, &t, "NATIVE_COMMAND_RECOVERED", json!({
+            "ref":"unknown", "handle_state":"unknown", "leader_observation":"identity_unavailable",
+            "process_identity":null, "request_key":"unknown-command", "channel_id":"fixture",
+        }))?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    for _ in 0..2 {
+        service
+            .sprint_pass(&project, &runtime, &mut jobs, false)
+            .await
+            .unwrap();
+        let held = sprint(&service, &project, &id).await;
+        let hold = &held["automaticQueue"];
+        assert_eq!(held["queueState"], "paused", "{held}");
+        assert_eq!(hold["code"], TASK_EFFECTS_UNSETTLED, "{hold}");
+        assert_eq!(hold["nextActor"], BY_OWNER);
+        assert_eq!(hold["reason"], UNOBSERVABLE_COMMAND_REASON);
+        assert_eq!(hold["ownerActions"], json!(["close_as_is"]));
+        assert_eq!(
+            hold["settling"]["since"],
+            stale["automaticQueue"]["settling"]["since"]
+        );
+    }
+    let close = |preflight: bool| {
+        json!({"op":"product.task","projectId":project,
+        "params":{"action":"close","choice":"as_is","confirmed":true,"taskId":tasks[0],"preflight":preflight}})
+    };
+    let mut child = live_command(&runtime, &task, "new-live-command").await;
+    let refused = service
+        .machine(serde_json::from_value(close(true)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        refused["code"], "native_outside_outcome_unknown",
+        "{refused}"
+    );
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
+    let waiting = sprint(&service, &project, &id).await;
+    assert_eq!(waiting["automaticQueue"]["nextActor"], BY_RUNTIME);
+    assert_eq!(waiting["automaticQueue"]["ownerActions"], json!([]));
+    let refused = service
+        .machine(serde_json::from_value(close(false)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        refused["code"], "native_outside_outcome_unknown",
+        "{refused}"
+    );
+    child.kill().await.unwrap();
+    let t = task.clone();
+    runtime.host.executor.write(move |db| {
+        db.execute("UPDATE runtime_requests SET result_json=json_set(result_json,'$.settled',json('true'))
+            WHERE task_id=? AND request_key='new-live-command'", [&t])?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
+    let preflight = service
+        .machine(serde_json::from_value(close(true)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(preflight["result"]["preflight"], true, "{preflight}");
+    let projection = service.native_tasks(&project).await.unwrap();
+    let entry = &projection[&tasks[0]];
+    let resolution = runtime.control(project.clone(), json!({
+        "projectId":project, "executionId":entry["executionId"], "expectedVersion":entry["version"],
+        "requestId":"resolve-unobservable-command","action":"close_task","confirmed":true,
+    })).await.unwrap();
+    assert_eq!(resolution["outcome"], "recorded");
+    let closed = service
+        .machine(serde_json::from_value(close(false)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(closed["ok"], true, "{closed}");
+    let outcome = runtime.host.executor.read(move |db| {
+        let receipt: String = db.query_row(
+            "SELECT result_json FROM runtime_requests WHERE task_id=? AND request_key='unknown-command'",
+            [&task], |row| row.get(0))?;
+        let certified: bool = db.query_row(
+            "SELECT json_extract(payload_json,'$.certified') FROM runtime_events
+             WHERE task_id=? AND type='OWNER_TASK_RESOLVED' ORDER BY id DESC LIMIT 1",
+            [&task], |row| row.get(0))?;
+        Ok((serde_json::from_str::<Value>(&receipt)?, certified))
+    }).unwrap().await.unwrap().unwrap();
+    assert_eq!(outcome.0["settled_by"], "owner_close_as_is");
+    assert_eq!(outcome.0["outcome_unknown"], 1);
+    assert_eq!(outcome.0["complete"], false);
+    assert!(!outcome.1);
+    service
+        .sprint_pass(&project, &runtime, &mut jobs, false)
+        .await
+        .unwrap();
+    assert!(sprint(&service, &project, &id).await["automaticQueue"].is_null());
+    service.stop().await.unwrap();
+}
+
 /// The owner's incident: a stale automatic acceptance whose task has an unknown
 /// effect. While the runtime can settle it nothing is offered; once it cannot,
 /// Close as is is offered and accepted (preflight and close), recording the
@@ -5059,9 +6980,7 @@ async fn hybrid_keeps_a_refused_start_until_the_owner_tries_again() {
             .unwrap();
         assert_eq!(sprint(&service, &project, &id).await, held);
     }
-    assert!(
-        service.native_tasks(&project).await.unwrap()[&tasks[0]]["executionId"].is_null()
-    );
+    assert!(service.native_tasks(&project).await.unwrap()[&tasks[0]]["executionId"].is_null());
     // Try again is Continue queue: the queue starts the task.
     call(
         &service,
@@ -5074,9 +6993,7 @@ async fn hybrid_keeps_a_refused_start_until_the_owner_tries_again() {
         .sprint_pass(&project, &runtime, &mut jobs, false)
         .await
         .unwrap();
-    assert!(
-        service.native_tasks(&project).await.unwrap()[&tasks[0]]["executionId"].is_string()
-    );
+    assert!(service.native_tasks(&project).await.unwrap()[&tasks[0]]["executionId"].is_string());
     service.stop().await.unwrap();
 }
 
@@ -5116,10 +7033,8 @@ async fn a_repair_that_does_not_start_leaves_the_acceptance_as_it_was() {
         .await
         .unwrap();
     let held = sprint(&service, &project, &id).await;
-    let before =
-        call(&service, "product.board", &project, json!({})).await["tasks"][draft].clone();
-    let execution =
-        service.native_tasks(&project).await.unwrap()[draft]["executionId"].clone();
+    let before = call(&service, "product.board", &project, json!({})).await["tasks"][draft].clone();
+    let execution = service.native_tasks(&project).await.unwrap()[draft]["executionId"].clone();
     {
         let _busy = runtime.controls.lock().await;
         let repair = service
@@ -5138,8 +7053,7 @@ async fn a_repair_that_does_not_start_leaves_the_acceptance_as_it_was() {
             .unwrap();
         assert!(matches!(repair, Repair::Later));
     }
-    let after =
-        call(&service, "product.board", &project, json!({})).await["tasks"][draft].clone();
+    let after = call(&service, "product.board", &project, json!({})).await["tasks"][draft].clone();
     assert_eq!(after["acceptance"], before["acceptance"]);
     assert_eq!(after["status"], before["status"]);
     assert_eq!(sprint(&service, &project, &id).await, held);
@@ -5201,9 +7115,7 @@ async fn a_failed_commit_offers_the_agent_repair_it_describes() {
 /// (released here, where nothing blocks) by the next pass.
 #[tokio::test]
 async fn every_hold_action_reaches_its_handler_and_every_runtime_hold_is_rechecked() {
-    use crate::native_driver::sprint_tests::automatic_repair_tests::{
-        HOLDS, OWNER_ACTIONS,
-    };
+    use crate::native_driver::sprint_tests::automatic_repair_tests::{HOLDS, OWNER_ACTIONS};
     let (_scratch, _folder, service, runtime, project, id, tasks) =
         automatic_fixture("dev", "main", "main").await;
     let mut jobs = Jobs::default();
@@ -5271,9 +7183,7 @@ async fn every_hold_action_reaches_its_handler_and_every_runtime_hold_is_recheck
                         "patch":{"queueState":"running","pauseReason":null}}),
                     )
                     .await;
-                    assert!(
-                        sprint(&service, &project, &id).await["automaticQueue"].is_null()
-                    );
+                    assert!(sprint(&service, &project, &id).await["automaticQueue"].is_null());
                 } else if task.is_some() || kind != "continuation" {
                     // A continuation hold always names its task.
                     service
@@ -5301,9 +7211,7 @@ async fn every_hold_action_reaches_its_handler_and_every_runtime_hold_is_recheck
     }
     // No hold the scheduler persists names the agent: while an agent repair runs
     // the queue runs and no hold is saved (see `BY_AGENT`).
-    assert!(
-        service.native_tasks(&project).await.unwrap()[&tasks[0]]["executionId"].is_null()
-    );
+    assert!(service.native_tasks(&project).await.unwrap()[&tasks[0]]["executionId"].is_null());
     service.stop().await.unwrap();
 
     // With an unknown effect present, every hold of a started task is decided
@@ -5332,8 +7240,7 @@ async fn every_hold_action_reaches_its_handler_and_every_runtime_hold_is_recheck
         }
         for &(kind, code) in HOLDS {
             for facts in &facts {
-                let hold =
-                    automatic_hold(kind, Some(&tasks[0]), code, "A plain reason.", facts);
+                let hold = automatic_hold(kind, Some(&tasks[0]), code, "A plain reason.", facts);
                 let expected = sprint(&service, &project, &id).await;
                 service
                     .automatic_pause(&project, &expected, hold.clone())
@@ -5358,8 +7265,7 @@ async fn every_hold_action_reaches_its_handler_and_every_runtime_hold_is_recheck
                         .sprint_pass(&project, &runtime, &mut jobs, false)
                         .await
                         .unwrap();
-                    let kept =
-                        sprint(&service, &project, &id).await["automaticQueue"].clone();
+                    let kept = sprint(&service, &project, &id).await["automaticQueue"].clone();
                     assert_eq!(kept["nextActor"], BY_RUNTIME, "{kind}/{code}: {kept}");
                     assert_eq!(kept["settling"]["hold"]["code"], code);
                 } else if saved["settling"].is_null() {
@@ -5372,10 +7278,7 @@ async fn every_hold_action_reaches_its_handler_and_every_runtime_hold_is_recheck
                             WHERE task_id=? AND request_key='invariant-unknown'", [&t], |r| r.get(0))?)
                     }).unwrap().await.unwrap().unwrap();
                     assert_eq!(settled_by, "runtime_reverify", "{kind}/{code}: {saved}");
-                    assert_eq!(
-                        saved["reason"], "A plain reason.",
-                        "{kind}/{code}: {saved}"
-                    );
+                    assert_eq!(saved["reason"], "A plain reason.", "{kind}/{code}: {saved}");
                 } else {
                     assert_eq!(saved["nextActor"], BY_OWNER, "{kind}/{code}: {saved}");
                     assert_eq!(saved["reason"], UNSETTLED_REASON, "{kind}/{code}: {saved}");
@@ -5423,14 +7326,31 @@ async fn live_command(runtime: &Runtime, task: &str, key: &str) -> tokio::proces
         .unwrap();
     let pid = child.id().unwrap();
     let (t, k) = (task.to_owned(), key.to_owned());
-    runtime.host.executor.write(move |db| {
-        let reference = format!("native-command:{k}");
-        db.execute("INSERT INTO runtime_requests VALUES (?,?,'fixture-live','command_run','digest',?)",
-            (&t, &k, json!({"complete":false,"tool_call_ref":reference}).to_string()))?;
-        cortex_core::lifecycle::event_tx(db, &t, "NATIVE_COMMAND_PROCESS",
-            json!({"ref":reference,"process_identity":{"pid":pid,"start_ticks":1}}))?;
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    runtime
+        .host
+        .executor
+        .write(move |db| {
+            let reference = format!("native-command:{k}");
+            db.execute(
+                "INSERT INTO runtime_requests VALUES (?,?,'fixture-live','command_run','digest',?)",
+                (
+                    &t,
+                    &k,
+                    json!({"complete":false,"tool_call_ref":reference}).to_string(),
+                ),
+            )?;
+            cortex_core::lifecycle::event_tx(
+                db,
+                &t,
+                "NATIVE_COMMAND_PROCESS",
+                json!({"ref":reference,"process_identity":{"pid":pid,"start_ticks":1}}),
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     child
 }
 

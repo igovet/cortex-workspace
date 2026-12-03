@@ -3,7 +3,7 @@ import { refOf } from "./attachment-reference";
 import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, type Message, type ReviewComment, type Task, type Worker, type WorkspaceCommand } from "@cortex/workspace-domain";
+import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, type AttachmentInput, type Message, type ReviewComment, type Task, type Worker, type WorkspaceCommand } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
 import { Composer } from "../src/composer";
 import { MAX_ATTACHMENT_BYTES, MAX_TEXT_CHARACTERS, PASTE_ATTACH_CHARS } from "../src/attachments";
@@ -23,7 +23,7 @@ const png = { name: "clip.png", mimeType: "image/png", data: btoa("fixture png")
 const NEW_TASK = `/m/${LOCAL_MACHINE_ID}/new?project=p`, NEW_SPRINT = `${NEW_TASK}&kind=sprint`, TASK = `/m/${LOCAL_MACHINE_ID}/t/task-1`;
 
 type Sent = Record<string, unknown>;
-function machine(options: { attachments?: boolean; started?: boolean; product?: { sprints?: Sent[]; messages?: Partial<Message>[] }; history?: Sent[]; saved?: typeof png[]; nativeClipboard?: typeof png[]; decisions?: Sent[]; workers?: Sent[] } = {}) {
+function machine(options: { attachments?: boolean; started?: boolean; product?: { sprints?: Sent[]; messages?: Partial<Message>[] }; history?: Sent[]; saved?: AttachmentInput[]; nativeClipboard?: typeof png[]; decisions?: Sent[]; workers?: Sent[] } = {}) {
   const product = { tasks: {}, sprints: (options.product?.sprints ?? []) as Sent[], messages: (options.product?.messages ?? []) as Partial<Message>[] };
   const history = options.history ?? [];
   const config = structuredClone(emptyWorkspace().machines[0].config);
@@ -228,6 +228,10 @@ describe("pasting into a form", () => {
     const shown = $<HTMLElement>("dialog[open] .ws-attachment-text")!;
     expect(shown.textContent).toBe(second.slice(0, 20_000));
     expect($("dialog[open] .ws-attachment-note")?.textContent).toContain("first 20,000 characters");
+    button("Next part").click();
+    expect(shown.textContent).toBe(second.slice(20_000));
+    button("First part").click();
+    expect(shown.textContent).toBe(second.slice(0, 20_000));
     // Removing the chip removes the file; the field keeps its text.
     $<HTMLElement>("dialog[open] .ws-attachment-close")!.click();
     $<HTMLElement>('[aria-label="Remove pasted-text-1.txt"]')!.click();
@@ -405,6 +409,64 @@ describe("the new task and new sprint forms", () => {
 });
 
 describe("attachment overlay", () => {
+  it("renders a saved Markdown file and isolates a static HTML layout even with generic MIME types", async () => {
+    const markdown = { name: "Guide.md", mimeType: "application/octet-stream", data: btoa("# Heading\n\n**Emphasis**") };
+    const html = {
+      name: "Home Mock v2.html", mimeType: "application/octet-stream",
+      data: btoa('<style>.hero{color:green}</style><main class="hero" style="padding:12px"><h1>Home mock</h1><a href="/forbidden">Link</a><script>window.parent.close()</script></main>'),
+    };
+    const s = machine({ started: false, saved: [markdown, html].map(refOf) });
+    for (const file of [markdown, html]) s.bodies.set(refOf(file).sha256, file.data);
+    await open(s, TASK);
+    button("Open Guide.md").click();
+    await settled();
+    expect($(".ws-attachment-overlay h1")?.textContent).toBe("Heading");
+    expect($(".ws-attachment-reader strong")?.textContent).toBe("Emphasis");
+    button("Close attachment").click();
+
+    button("Open Home Mock v2.html").click();
+    await settled();
+    expect($(".ws-attachment-overlay h2")?.textContent).toBe("Home Mock v2.html");
+    const frame = $<HTMLIFrameElement>(".ws-attachment-html")!;
+    expect(frame.getAttribute("aria-label")).toBe("Home Mock v2.html");
+    expect(frame.getAttribute("sandbox")).toBe("");
+    const doc = new DOMParser().parseFromString(frame.srcdoc, "text/html");
+    expect(doc.querySelector("h1")?.textContent).toBe("Home mock");
+    expect(doc.querySelector<HTMLElement>("main.hero")?.style.padding).toBe("12px");
+    expect(doc.head.textContent).toContain(".hero{color:green}");
+    expect(doc.querySelector('meta[http-equiv="Content-Security-Policy"]')?.getAttribute("content")).toContain("default-src 'none'");
+    expect(doc.querySelector("script, a[href]")).toBeNull();
+    button("Save a copy").click();
+    await settled();
+    expect(calls(s, "native.save_attachment")[0].message).toEqual({ name: html.name, data: html.data });
+  });
+
+  it("ignores a saved read that finishes after the owner has closed its viewer and opened another file", async () => {
+    const first = { name: "late.txt", mimeType: "text/plain", data: btoa("Late response") };
+    const second = { name: "empty.txt", mimeType: "text/plain", data: "" };
+    const s = machine({ started: false, saved: [first, second].map(refOf) });
+    let respond!: (result: unknown) => void;
+    const reply = new Promise<unknown>(resolve => { respond = resolve; });
+    s.answers["product.attachment"] = () => undefined;
+    const machineCall = s.answers["machine.call"]!;
+    s.answers["machine.call"] = request => {
+      const { op, params } = request as { op: string; params?: { sha256?: string } };
+      if (op !== "product.attachment") return machineCall(request);
+      return params?.sha256 === refOf(first).sha256 ? reply : { ok: true, result: { data: "", size: 0 } };
+    };
+    await open(s, TASK);
+    button("Open late.txt").click();
+    expect($(".ws-attachment-overlay [role=status]")?.textContent).toBe("Opening attachment…");
+    button("Close attachment").click();
+    button("Open empty.txt").click();
+    await settled();
+    respond({ ok: true, result: { data: first.data, size: refOf(first).size } });
+    await settled();
+    expect($(".ws-attachment-overlay h2")?.textContent).toBe(second.name);
+    expect($(".ws-attachment-overlay")?.textContent).toContain("This file is empty.");
+    expect($(".ws-attachment-overlay")?.textContent).not.toContain("Late response");
+  });
+
   it("opens a draft chip, zooms with the wheel, bounds the drag, and closes with Escape or the corner button", async () => {
     const s = machine();
     await open(s, NEW_TASK);
@@ -562,6 +624,7 @@ describe("after sending", () => {
     const ref = refOf(saved);
     const s = machine({ product: { messages: [{ id: "q1", taskId: "task-1", workerId: null, text: "queued", mode: "queue", delivery: "queued", at: 1, deliveredAt: null, failure: null, attachments: [ref] }] } });
     await open(s, TASK);
+    button("Actions for queued message 1").click();
     button("Send now").click();
     await settled();
     const prompt = calls(s, "executions.prompt")[0]?.message;
@@ -584,6 +647,7 @@ describe("after sending", () => {
     expect(row.querySelector(".ws-att, .ws-atts")).toBeNull();
     expect(row.textContent).not.toContain("clipboard.png");
     expect(machineCalls(s, "product.message").find(c => c.action === "add")?.message).toMatchObject({ delivery: "queued", attachments: [{ name: "clipboard.png" }] });
+    button("Actions for queued message 1").click();
     button("Send now").click();
     await settled();
     expect(calls(s, "executions.prompt")[0].message).toMatchObject({ text: "Сообщение в очереди с картинкой", attachments: [refOf({ name: "clipboard.png", mimeType: "image/png", data: btoa("bytes") })] });
@@ -841,6 +905,9 @@ describe("every message form sends its files", () => {
     button("Move text to task message").click();
     await settled();
     expect($('[aria-label="Task composer"] .ws-att')?.textContent).toContain("pasted-text-1.txt");
+    expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/t/workers/w1`);
+    expect(button("Work panel").getAttribute("aria-pressed")).toBe("true");
+    expect(field("Message Builder").value).toBe("");
     expect(s.commands).toHaveLength(1);
     button("Send message now").click();
     await settled();
@@ -849,6 +916,10 @@ describe("every message form sends its files", () => {
     expect(sent.workerId).toBeUndefined();
     const [saved] = sent.attachments as typeof png[];
     expect(Buffer.from(saved.data, "base64").toString("utf8")).toBe(value);
+    button("Back to all workers").click();
+    await settled();
+    expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/t/workers`);
+    expect(button("Work panel").getAttribute("aria-pressed")).toBe("true");
   });
 
   it("a message to one worker carries its files", async () => {
@@ -1012,7 +1083,8 @@ describe("dialogs and comments", () => {
     expect($(".queue .qrow")?.textContent).toContain("Queued text");
     expect($(".queue .ws-att")).toBeNull();
     expect($(".queue")?.textContent).not.toContain("clip.png");
-    [...document.querySelectorAll<HTMLButtonElement>(".queue button")].find(b => b.textContent === "Edit")!.click();
+    $<HTMLButtonElement>(".queue .qrow-end > button")!.click();
+    [...document.querySelectorAll<HTMLButtonElement>(".queue [role=menuitem]")].find(b => b.textContent === "Edit")!.click();
     await settled();
     expect(commandOf(h.script, "remove_queued")).toBeTruthy();
     h.script.receipt();
@@ -1030,7 +1102,8 @@ describe("dialogs and comments", () => {
     const queued = { id: "q1", taskId: "t", workerId: null, text: "Queued text", mode: "queue", delivery: "queued", at: 1, deliveredAt: null, failure: null, attachments: [png, other] } as Message;
     const h = mount({ status: "working", composer: true, messages: [queued] });
     expect($(".queue .ws-att")).toBeNull();
-    [...document.querySelectorAll<HTMLButtonElement>(".queue button")].find(b => b.textContent === "Edit")!.click();
+    $<HTMLButtonElement>(".queue .qrow-end > button")!.click();
+    [...document.querySelectorAll<HTMLButtonElement>(".queue [role=menuitem]")].find(b => b.textContent === "Edit")!.click();
     await settled();
     h.script.receipt();
     await settled();

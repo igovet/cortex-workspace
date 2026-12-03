@@ -185,9 +185,11 @@ pub(crate) async fn recent_observation(
         if let Some(running) = held.inflight.clone() {
             // Another reader started a refresh while this one took its signal.
             Next::Running(running, held.last.as_ref().map(|seen| seen.digest.clone()))
-        } else if let Some(seen) = held.last.as_ref().filter(|seen| {
-            signal.as_ref() == Some(&seen.signal) && seen.at.elapsed() < RECENT
-        }) {
+        } else if let Some(seen) = held
+            .last
+            .as_ref()
+            .filter(|seen| signal.as_ref() == Some(&seen.signal) && seen.at.elapsed() < RECENT)
+        {
             Next::Reuse(seen.digest.clone())
         } else {
             held.inflight = Some(rx.clone());
@@ -529,7 +531,9 @@ fn record_actions(
             }
             Err(error) if error.code.starts_with("worktree_") => {
                 let mut actions = unavailable();
-                actions["reason"] = json!("The original task worktree is unavailable. Restore it or use task history.");
+                actions["reason"] = json!(
+                    "The original task worktree is unavailable. Restore it or use task history."
+                );
                 actions
             }
             Err(_) => match earlier_version_task(store, execution) {
@@ -537,9 +541,9 @@ fn record_actions(
                 None => unavailable(),
             },
         };
-        let pending_merge_checks = store.read(|db| {
-            super::task_merge::fresh_needed(db, project, execution, record)
-        }).unwrap_or(true);
+        let pending_merge_checks = store
+            .read(|db| super::task_merge::fresh_needed(db, project, execution, record))
+            .unwrap_or(true);
         if pending_merge_checks || (!work && record["merge"]["freshChecks"].is_object()) {
             actions["accept"] = json!(false);
             actions["reason"] = json!(super::task_merge::FRESH_CHECKS_REASON);
@@ -584,13 +588,17 @@ pub(crate) fn native_review(
 /// `legacy_source::memoized`) instead of walking it twice per result, and reuse a
 /// recent one of an unchanged folder (`legacy_source::memoized_recent`).
 pub(crate) async fn execution_observation(
-    root: &Path, project: &str, execution: &str, main: Option<&str>, recent: bool,
+    root: &Path,
+    project: &str,
+    execution: &str,
+    main: Option<&str>,
+    recent: bool,
 ) -> Option<String> {
     use cortex_core::workspace::worktrees;
     let store = context::open(root, OpenMode::LiveReadOnly).ok()??;
-    let checkout = store.read(|db| worktrees::desktop_checkout_on(
-        db, store.key(), project, None, Some(execution)
-    )).ok()?;
+    let checkout = store
+        .read(|db| worktrees::desktop_checkout_on(db, store.key(), project, None, Some(execution)))
+        .ok()?;
     match checkout.and_then(|c| c.worktree) {
         Some(w) if recent => presented_observation(&w.path).await,
         Some(w) => native_observation(&w.path).await,
@@ -609,24 +617,55 @@ pub(crate) fn native_reviews(
             .iter()
             .zip(observations)
             .map(|((execution, record), native)| {
-                native_review(root, project, execution, "COMPLETED", record, native.as_deref())
+                native_review(
+                    root,
+                    project,
+                    execution,
+                    "COMPLETED",
+                    record,
+                    native.as_deref(),
+                )
             })
             .collect()
     })
 }
 pub(super) fn release_drafts(store: &Store, project: &str, product: &mut Value) -> Result<()> {
+    store
+        .read(|db| release_drafts_on(db, project, product))
+        .map_err(context::core)
+}
+
+pub(super) fn release_drafts_on(
+    db: &rusqlite::Connection,
+    project: &str,
+    product: &mut Value,
+) -> cortex_core::CoreResult<()> {
+    release_drafts_scoped(db, project, product, None)
+}
+
+fn release_drafts_scoped(
+    db: &rusqlite::Connection,
+    project: &str,
+    product: &mut Value,
+    scope: Option<&str>,
+) -> cortex_core::CoreResult<()> {
     use cortex_core::lifecycle::release_qualification;
-    let versions = store.read(|db| {
-        let mut rows = db.prepare("SELECT t.task_id,json_extract(o.options_json,'$.releaseQualification')
-            FROM workspace_tasks t JOIN workspace_task_options o USING(task_id)
-            WHERE t.project_id=? AND t.execution_id IS NULL
-            AND json_type(o.options_json,'$.releaseQualification')='object'")?;
-        let values = rows.query_map([project], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(values)
-    }).map_err(context::core)?;
+    let filter = super::task_scope_sql(scope, 2);
+    let mut rows = db.prepare(&format!(
+        "SELECT t.task_id,json_extract(o.options_json,'$.releaseQualification')
+        FROM workspace_tasks t JOIN workspace_task_options o USING(task_id)
+        WHERE t.project_id=? AND t.execution_id IS NULL
+        AND json_type(o.options_json,'$.releaseQualification')='object' {filter}"
+    ))?;
+    let versions = rows
+        .query_map((project, scope), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     for (task, policy) in versions {
-        let Ok(policy) = serde_json::from_str::<release_qualification::Policy>(&policy) else { continue };
+        let Ok(policy) = serde_json::from_str::<release_qualification::Policy>(&policy) else {
+            continue;
+        };
         if let Some(record) = product["tasks"].get_mut(&task) {
             record["releaseQualification"] = release_qualification::draft_status(policy);
         }
@@ -634,22 +673,38 @@ pub(super) fn release_drafts(store: &Store, project: &str, product: &mut Value) 
     Ok(())
 }
 
-pub(super) async fn release_board(store: &Store, root: &Path, project: &str, product: &mut Value) -> Result<()> {
+pub(super) async fn release_board(
+    store: &Store,
+    root: &Path,
+    project: &str,
+    product: &mut Value,
+) -> Result<()> {
+    release_board_scoped(store, root, project, product, None).await
+}
+
+async fn release_board_scoped(
+    store: &Store,
+    root: &Path,
+    project: &str,
+    product: &mut Value,
+    scope: Option<&str>,
+) -> Result<()> {
     use cortex_core::lifecycle::release_qualification;
-    release_drafts(store, project, product)?;
-    let rows = store.read(|db| {
-        let mut rows = db.prepare("SELECT t.task_id,e.execution_id,e.runtime_task_id
-            FROM workspace_tasks t JOIN workspace_executions e ON t.execution_id=e.execution_id
-            WHERE t.project_id=? AND EXISTS(SELECT 1 FROM runtime_events r WHERE r.task_id=e.runtime_task_id
-                AND r.type='RELEASE_QUALIFICATION_REQUIRED')")?;
-        let values = rows.query_map([project], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(values)
-    }).map_err(context::core)?;
-    let main = if rows.is_empty() { None } else { presented_observation(root).await };
+    let rows = store
+        .read(|db| {
+            release_drafts_scoped(db, project, product, scope)?;
+            release_board_rows_scoped(db, project, scope)
+        })
+        .map_err(context::core)?;
+    let main = if rows.is_empty() {
+        None
+    } else {
+        presented_observation(root).await
+    };
     for (task, execution, runtime_task) in rows {
         let source = execution_observation(root, project, &execution, main.as_deref(), true).await;
-        let qualification = store.read(|db| release_qualification::status(db, &runtime_task, source.as_deref()))
+        let qualification = store
+            .read(|db| release_qualification::status(db, &runtime_task, source.as_deref()))
             .map_err(context::core)?;
         if let Some(record) = product["tasks"].get_mut(&task) {
             record["releaseQualification"] = json!(qualification);
@@ -658,11 +713,43 @@ pub(super) async fn release_board(store: &Store, root: &Path, project: &str, pro
     Ok(())
 }
 
+pub(super) fn release_board_rows(
+    db: &rusqlite::Connection,
+    project: &str,
+) -> cortex_core::CoreResult<Vec<(String, String, String)>> {
+    release_board_rows_scoped(db, project, None)
+}
+
+fn release_board_rows_scoped(
+    db: &rusqlite::Connection,
+    project: &str,
+    scope: Option<&str>,
+) -> cortex_core::CoreResult<Vec<(String, String, String)>> {
+    let filter = super::task_scope_sql(scope, 2);
+    let mut rows = db.prepare(&format!("SELECT t.task_id,e.execution_id,e.runtime_task_id
+        FROM workspace_tasks t JOIN workspace_executions e ON t.execution_id=e.execution_id AND e.task_id=t.task_id
+        WHERE t.project_id=? AND EXISTS(SELECT 1 FROM runtime_events r WHERE r.task_id=e.runtime_task_id
+            AND r.type='RELEASE_QUALIFICATION_REQUIRED') {filter} LIMIT 10001"))?;
+    let values = rows
+        .query_map((project, scope), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if values.len() > 10000 {
+        return Err(CoreError::Refused("machine_reply_too_large"));
+    }
+    Ok(values)
+}
+
 pub async fn read(root: &Path, state: &Path, project: &str, git: &mut Git) -> Result<Value> {
     materialized(root, project)?;
     let mut product = context::product(root, state, project, git).await?;
     if let Some(store) = context::open(root, OpenMode::LiveReadOnly)? {
         super::task_rework::project(&store, project, &mut product, true)?;
+        let branches = super::task_branches::observe(root, git).await;
+        store
+            .read(|db| {
+                super::task_branches::project_on(db, project, root, &mut product, &branches, None)
+            })
+            .map_err(context::core)?;
         release_drafts(&store, project, &mut product)?;
         let rows = store.read(|db| {
             let mut q = db.prepare("SELECT t.task_id,t.version,e.execution_id,r.state,e.runtime_task_id FROM workspace_tasks t
@@ -676,7 +763,10 @@ pub async fn read(root: &Path, state: &Path, project: &str, git: &mut Git) -> Re
                 Ok((task,version,execution,status,runtime_task,release))
             }).collect::<cortex_core::CoreResult<Vec<_>>>()
         }).map_err(context::core)?;
-        let native = if rows.iter().any(|r| r.3.as_deref() == Some("COMPLETED") || r.5) {
+        let native = if rows
+            .iter()
+            .any(|r| r.3.as_deref() == Some("COMPLETED") || r.5)
+        {
             presented_observation(root).await
         } else {
             None
@@ -688,11 +778,19 @@ pub async fn read(root: &Path, state: &Path, project: &str, git: &mut Git) -> Re
             }
             let native = if status.as_deref() == Some("COMPLETED") || release {
                 execution_observation(root, project, &execution, native.as_deref(), true).await
-            } else { None };
+            } else {
+                None
+            };
             if release {
-                let qualification = store.read(|db| cortex_core::lifecycle::release_qualification::status(
-                    db, &runtime_task, native.as_deref(),
-                )).map_err(context::core)?;
+                let qualification = store
+                    .read(|db| {
+                        cortex_core::lifecycle::release_qualification::status(
+                            db,
+                            &runtime_task,
+                            native.as_deref(),
+                        )
+                    })
+                    .map_err(context::core)?;
                 record["releaseQualification"] = json!(qualification);
             }
             let (mut actions, _) = record_actions(
@@ -772,12 +870,41 @@ pub(crate) async fn native_presented(
     project: &str,
     git: &mut Git,
     defer: bool,
+    scope: Option<&str>,
 ) -> Result<Value> {
     materialized(root, project)?;
-    let mut product = context::product(root, state, project, git).await?;
+    let mut product = context::product_scoped(root, state, project, git, scope).await?;
     if let Some(store) = context::open(root, OpenMode::LiveReadOnly)? {
-        super::task_rework::project(&store, project, &mut product, true)?;
-        release_board(&store, root, project, &mut product).await?;
+        super::task_rework::project_scoped(&store, project, &mut product, true, scope)?;
+        let branches = super::task_branches::observe(root, git).await;
+        store
+            .read(|db| {
+                super::task_branches::project_on(db, project, root, &mut product, &branches, scope)
+            })
+            .map_err(context::core)?;
+        release_board_scoped(&store, root, project, &mut product, scope).await?;
+    }
+    if let Some(scope) = scope {
+        let ids: std::collections::BTreeSet<String> = serde_json::from_str(scope)
+            .map_err(|_| refuse("invalid_task_scope", "Invalid task scope."))?;
+        for key in ["tasks", "comments", "answerFiles", "drafts"] {
+            if let Some(fields) = product[key].as_object_mut() {
+                let selected: serde_json::Map<String, Value> = ids
+                    .iter()
+                    .filter_map(|id| fields.remove(id).map(|row| (id.clone(), row)))
+                    .collect();
+                *fields = selected;
+            }
+        }
+        if let Some(messages) = product["messages"].as_array_mut() {
+            messages.retain(|row| row["taskId"].as_str().is_some_and(|id| ids.contains(id)));
+        }
+        product["sprints"] = json!([]);
+        // A scoped read can preserve references in the returned rows without
+        // traversing or migrating the project's other saved conversations.
+        for key in ["tasks", "comments", "answerFiles", "drafts", "messages"] {
+            super::attachment_files::externalize(state, &mut product[key])?;
+        }
     }
     super::task_facts_presented::apply(root, &mut product, git, defer).await?;
     Ok(product)
@@ -902,10 +1029,14 @@ pub(super) fn integration_result(
             "This result or its workspace changed. Rerun checks and review the new result.",
         ));
     }
-    if store.read(|db| super::task_merge::fresh_needed(db, project, execution, record))
+    if store
+        .read(|db| super::task_merge::fresh_needed(db, project, execution, record))
         .map_err(context::core)?
     {
-        return Err(refuse("review_required", super::task_merge::FRESH_CHECKS_REASON));
+        return Err(refuse(
+            "review_required",
+            super::task_merge::FRESH_CHECKS_REASON,
+        ));
     }
     if !work {
         return Err(refuse(
@@ -983,7 +1114,13 @@ pub(super) fn result_evidence_db(
             AND NOT EXISTS(SELECT 1 FROM workspace_starts WHERE execution_id=e.execution_id AND state='unknown')",
             (project,execution,root.to_string_lossy().as_ref()),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
     let (task, status, synthesis, version) = row.ok_or(CoreError::Refused("result_unavailable"))?;
-    cortex_core::workspace::worktrees::desktop_checkout_on(db, store.key(), project, None, Some(execution))?;
+    cortex_core::workspace::worktrees::desktop_checkout_on(
+        db,
+        store.key(),
+        project,
+        None,
+        Some(execution),
+    )?;
     if synthesis.as_deref().is_none_or(str::is_empty) {
         return Err(CoreError::Refused("result_unavailable"));
     }
@@ -1021,30 +1158,46 @@ pub(super) fn result_evidence_db(
         [&task],
         |r| r.get(0),
     )?;
+    let russian = cortex_core::lifecycle::domain::task_language_tx(db, &task)? == "ru";
+    let say = |english, russian_text| if russian { russian_text } else { english };
     // Which open checks keep Accept off, named, so the card says what blocks.
     let named_blockers = (!evidence.blocking.is_empty()).then(|| {
         let shown = evidence.blocking.iter().take(3).cloned().collect::<Vec<_>>().join(" ");
         let more = evidence.blocking.len().saturating_sub(3);
+        if russian {
+            let extra = if more > 0 { format!(" Ещё проверок: {more}.") } else { String::new() };
+            return format!("{shown}{extra} Повторите проверки или верните работу на доработку.");
+        }
         format!(
             "{shown}{} Rerun {} or request changes. Only a recorded technical blocker may be acknowledged.",
             if more > 0 { format!(" And {more} more.") } else { String::new() },
             if evidence.blocking.len() == 1 { "that check" } else { "those checks" },
         )
     });
-    let acknowledgement = (automatic && evidence.acknowledge).then(|| {
-        let items = evidence
-            .blocking
-            .iter()
-            .take(3)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(" ");
-        format!("{items} Open the task to review the recorded checks or close it as is.")
+    let acknowledgement =
+        (automatic && evidence.acknowledge).then(|| {
+            let items = evidence
+                .blocking
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("{items} {}", say(
+            "Open the task to review the recorded checks or close it as is.",
+            "Откройте задачу, чтобы посмотреть результаты проверок или закрыть её как есть.",
+        ))
             .trim()
             .to_owned()
-    });
+        });
     let (reason, unblock) = if status != "COMPLETED" {
-        (Some("Wait for Cortex to finish this result."), Some("wait"))
+        (
+            Some(say(
+                "Wait for Cortex to finish this result.",
+                "Дождитесь, пока Cortex завершит работу.",
+            )),
+            Some("wait"),
+        )
     } else if crate::native_owner_controls::receipts_partial(db, &task)? {
         // The receipt set is larger than one read presents; Accept is never decided from part of it.
         (
@@ -1052,10 +1205,14 @@ pub(super) fn result_evidence_db(
             Some("request_changes"),
         )
     } else if evidence.warnings {
-        (Some("Result evidence is unavailable or the files changed. Request changes and run fresh checks."),Some("request_changes"))
+        (Some(say("Result evidence is unavailable or the files changed. Request changes and run fresh checks.",
+            "Доказательства результата недоступны или файлы изменились. Верните работу на доработку и выполните проверки заново.")),Some("request_changes"))
     } else if evidence.work && !evidence.approved {
         (
-            Some("Independent review is not approved. Request changes to complete review."),
+            Some(say(
+                "Independent review is not approved. Request changes to complete review.",
+                "Независимое ревью ещё не одобрило результат. Верните работу на доработку.",
+            )),
             Some("request_changes"),
         )
     } else if evidence.work && (!evidence.verified || evidence.observed.is_none()) {
@@ -1066,7 +1223,10 @@ pub(super) fn result_evidence_db(
                 } else {
                     None
                 }
-                .unwrap_or("Run the current runtime verification checks before accepting work."),
+                .unwrap_or(say(
+                    "Run the current runtime verification checks before accepting work.",
+                    "Перед приёмкой выполните итоговые проверки Cortex для этой версии.",
+                )),
             ),
             Some("rerun_checks"),
         )
@@ -1076,7 +1236,10 @@ pub(super) fn result_evidence_db(
             Some("request_changes"),
         )
     } else if evidence.unexplained {
-        (Some(named_blockers.as_deref().unwrap_or("Run the unpassed checks first, or request changes. Only recorded technical blockers may be acknowledged.")),Some("rerun_checks"))
+        (Some(named_blockers.as_deref().unwrap_or(say(
+            "Run the unpassed checks first, or request changes. Only recorded technical blockers may be acknowledged.",
+            "Повторите незавершённые проверки или верните работу на доработку.",
+        ))),Some("rerun_checks"))
     } else if let Some(message) = acknowledgement.as_deref() {
         (Some(message), None)
     } else {
@@ -1257,18 +1420,31 @@ mod recent_tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    fn seeded(root: &std::path::Path, last: Option<&str>) -> tokio::sync::watch::Sender<Option<std::result::Result<String, &'static str>>> {
+    fn seeded(
+        root: &std::path::Path,
+        last: Option<&str>,
+    ) -> tokio::sync::watch::Sender<Option<std::result::Result<String, &'static str>>> {
         let (tx, rx) = tokio::sync::watch::channel(None);
-        let slot = OBSERVED.lock().unwrap().entry(root.to_owned()).or_default().clone();
+        let slot = OBSERVED
+            .lock()
+            .unwrap()
+            .entry(root.to_owned())
+            .or_default()
+            .clone();
         let mut held = slot.lock().unwrap();
         held.inflight = Some(rx);
-        held.last = last.map(|d| Recent { signal: "s".into(), digest: d.into(), at: std::time::Instant::now() });
+        held.last = last.map(|d| Recent {
+            signal: "s".into(),
+            digest: d.into(),
+            at: std::time::Instant::now(),
+        });
         tx
     }
     /// A reader during another read's slow observation gets the last observation at once.
     #[tokio::test]
     async fn a_reader_during_a_slow_observation_gets_the_last_one_at_once() {
-        let root = std::env::temp_dir().join(format!("cw-swr-{}", super::super::settings::unique()));
+        let root =
+            std::env::temp_dir().join(format!("cw-swr-{}", super::super::settings::unique()));
         let _running = seeded(&root, Some("last-digest"));
         let began = std::time::Instant::now();
         let seen = recent_observation(root.clone()).await.unwrap();
@@ -1279,7 +1455,8 @@ mod recent_tests {
     /// With no previous observation a reader shares the running one instead of hashing again.
     #[tokio::test]
     async fn a_reader_without_a_last_observation_shares_the_running_one() {
-        let root = std::env::temp_dir().join(format!("cw-swr2-{}", super::super::settings::unique()));
+        let root =
+            std::env::temp_dir().join(format!("cw-swr2-{}", super::super::settings::unique()));
         let running = seeded(&root, None);
         let reader = tokio::spawn(recent_observation(root.clone()));
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

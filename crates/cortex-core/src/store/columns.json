@@ -1,4 +1,5 @@
 {
+  "large_output_blocks": ["output_id", "block_index", "digest"],
   "fact_memory": ["sequence", "task_id", "report_id", "revision", "assignment_ref", "attempt_ref", "path", "sha256", "observation", "failure", "failed_check"],
   "code_editor_epoch": ["singleton", "record_version", "epoch"],
   "code_owner_file_leases": [
@@ -377,6 +378,34 @@
     "kind",
     "filename",
     "created_at"
+  ],
+  "peer_messages": [
+    "id",
+    "message_id",
+    "request_key",
+    "source_task_id",
+    "source_assignment_ref",
+    "source_attempt_id",
+    "source_channel_id",
+    "source_owner_epoch",
+    "target_task_id",
+    "target_assignment_ref",
+    "target_attempt_id",
+    "in_reply_to",
+    "kind",
+    "body",
+    "state",
+    "created_at",
+    "read_at",
+    "replied_at"
+  ],
+  "peer_task_waits": ["waiter_task", "target_task", "wait_id", "until_state"],
+  "peer_yields": [
+    "offer_id",
+    "holder_task",
+    "waiter_task",
+    "status",
+    "payload_json"
   ],
   "runtime_events": [
     "id",

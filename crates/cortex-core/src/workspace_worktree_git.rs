@@ -4,10 +4,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::Read,
+    io::{Read, Write},
+    os::fd::OwnedFd,
     os::unix::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, MetadataExt},
+        net::UnixStream,
         process::CommandExt,
     },
     path::{Component, Path, PathBuf},
@@ -28,6 +30,8 @@ pub struct Worktree {
     // A recreated checkout starts at the retained tip, not at its comparison base.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retained_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selected_common_identity: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +156,22 @@ fn line(root: &Path, args: &[&str]) -> CoreResult<String> {
     Ok(text.to_owned())
 }
 
+pub(crate) fn check_project_branch(root: &Path, branch: &str) -> CoreResult<()> {
+    if !root.join(".git").exists() {
+        return refuse("project_branch_changed");
+    }
+    let head = line(root, &["symbolic-ref", "--quiet", "HEAD"]);
+    if head
+        .as_deref()
+        .ok()
+        .and_then(|head| head.strip_prefix("refs/heads/"))
+        != Some(branch)
+    {
+        return refuse("project_branch_changed");
+    }
+    Ok(())
+}
+
 fn slug(text: &str) -> String {
     let mut result = String::new();
     let mut separator = false;
@@ -237,15 +257,94 @@ pub(crate) fn plan(
     plan_at(root, machine, project, draft, title, None)
 }
 
+pub(crate) fn plan_existing(
+    root: &Path,
+    machine: &Path,
+    project: &str,
+    draft: &str,
+    title: &str,
+    branch: &str,
+) -> CoreResult<Worktree> {
+    let head = exact_local_head(root, branch)?;
+    plan_checkout(
+        root,
+        machine,
+        project,
+        draft,
+        title,
+        Some(&head),
+        Some(branch),
+    )
+}
+
+fn exact_local_head(root: &Path, branch: &str) -> CoreResult<String> {
+    // Reject Git's checkout shorthand and option-like branch names before
+    // passing the short name to worktree add.
+    if branch.starts_with('-') || branch == "HEAD" || branch.contains("@{") {
+        return refuse("worktree_branch_unavailable");
+    }
+    let reference = format!("refs/heads/{branch}");
+    checked(git(root).args(["check-ref-format", &reference]))
+        .map_err(|_| CoreError::Refused("worktree_branch_unavailable"))?;
+    let symbolic = run(git(root).args(["symbolic-ref", "--quiet", &reference]))?;
+    if symbolic.status.code() != Some(1) {
+        return refuse("worktree_branch_unavailable");
+    }
+    let head = line(root, &["show-ref", "--verify", "--hash", &reference])
+        .map_err(|_| CoreError::Refused("worktree_branch_unavailable"))?;
+    if line(root, &["cat-file", "-t", &head]).as_deref().ok() != Some("commit") {
+        return refuse("worktree_branch_unavailable");
+    }
+    Ok(head)
+}
+
+fn worktree_registered_at(root: &Path, path: &Path) -> CoreResult<bool> {
+    let listing = checked(git(root).args(["worktree", "list", "--porcelain", "-z"]))?;
+    Ok(listing
+        .split(|byte| *byte == 0)
+        .any(|field| field.strip_prefix(b"worktree ") == Some(path.as_os_str().as_bytes())))
+}
+
+fn check_branch_occupancy(root: &Path, branch: &str, expected: Option<&Path>) -> CoreResult<()> {
+    let listing = checked(git(root).args(["worktree", "list", "--porcelain", "-z"]))?;
+    let reference = format!("branch refs/heads/{branch}");
+    let mut path = None;
+    let mut matched = false;
+    for field in listing.split(|b| *b == 0) {
+        if let Some(raw) = field.strip_prefix(b"worktree ") {
+            path = Some(Path::new(std::ffi::OsStr::from_bytes(raw)));
+        } else if field == reference.as_bytes() {
+            if matched || expected.is_none() || path != expected {
+                return refuse("worktree_branch_occupied");
+            }
+            matched = true;
+        } else if field.is_empty() {
+            path = None;
+        }
+    }
+    if expected.is_some() && !matched {
+        return refuse("worktree_uncertain");
+    }
+    Ok(())
+}
+
 pub(super) fn rework_base(root: &Path, target: Option<&str>, in_place: bool) -> CoreResult<String> {
     let Some(target) = target else {
         return line(root, &["rev-parse", "--verify", "HEAD^{commit}"]);
     };
     let reference = format!("refs/heads/{target}");
     checked(git(root).args(["check-ref-format", &reference]))?;
-    let head = line(root, &["rev-parse", "--verify", &format!("{reference}^{{commit}}")])
-        .map_err(|_| CoreError::Refused("rework_target_unavailable"))?;
-    if in_place && line(root, &["symbolic-ref", "--quiet", "HEAD"]).ok().as_deref() != Some(&reference) {
+    let head = line(
+        root,
+        &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
+    )
+    .map_err(|_| CoreError::Refused("rework_target_unavailable"))?;
+    if in_place
+        && line(root, &["symbolic-ref", "--quiet", "HEAD"])
+            .ok()
+            .as_deref()
+            != Some(&reference)
+    {
         return refuse("rework_target_not_checked_out");
     }
     Ok(head)
@@ -258,6 +357,18 @@ pub(super) fn plan_at(
     draft: &str,
     title: &str,
     base: Option<&str>,
+) -> CoreResult<Worktree> {
+    plan_checkout(root, machine, project, draft, title, base, None)
+}
+
+fn plan_checkout(
+    root: &Path,
+    machine: &Path,
+    project: &str,
+    draft: &str,
+    title: &str,
+    base: Option<&str>,
+    selected_branch: Option<&str>,
 ) -> CoreResult<Worktree> {
     if machine == Path::new("/") {
         return refuse("unsafe_worktree_root");
@@ -292,23 +403,28 @@ pub(super) fn plan_at(
     let repo = crate::digest(common.as_os_str().as_encoded_bytes());
     let suffix = crate::digest(draft.as_bytes());
     let leaf = format!("{}-{}", slug(title), &suffix[..12]);
-    let branch = format!("cw/{leaf}");
+    let branch = selected_branch.map_or_else(|| format!("cw/{leaf}"), str::to_owned);
     let parent = machine.join(&repo[..16]);
     safe_parent(&parent, root, false)?;
     let path = parent.join(&leaf);
-    checked(git(root).args(["check-ref-format", &format!("refs/heads/{branch}")]))?;
-    let out = run(git(root).args([
-        "show-ref",
-        "--verify",
-        "--quiet",
-        &format!("refs/heads/{branch}"),
-    ]))?;
-    if !absent(&path) || out.status.success() {
+    if !absent(&path) {
         return refuse("worktree_collision");
     }
-    if out.status.code() != Some(1) {
-        return refuse("worktree_git_failed");
-    }
+    let selected_common_identity = if selected_branch.is_some() {
+        check_branch_occupancy(root, &branch, None)?;
+        Some(identity(&common, true)?)
+    } else {
+        let reference = format!("refs/heads/{branch}");
+        checked(git(root).args(["check-ref-format", &reference]))?;
+        let out = run(git(root).args(["show-ref", "--verify", "--quiet", &reference]))?;
+        if out.status.success() {
+            return refuse("worktree_collision");
+        }
+        if out.status.code() != Some(1) {
+            return refuse("worktree_git_failed");
+        }
+        None
+    };
     let path_digest = crate::digest(path.as_os_str().as_encoded_bytes());
     // Match the machine Git checkout catalogue, without using it as authority.
     let id = format!("{project}:wt:{}", &path_digest[..16]);
@@ -316,9 +432,10 @@ pub(super) fn plan_at(
         id,
         path,
         branch,
+        retained_head: selected_branch.map(|_| base_sha.clone()),
         base_sha,
         common,
-        retained_head: None,
+        selected_common_identity,
     })
 }
 
@@ -327,6 +444,16 @@ fn git_path(root: &Path, option: &str) -> CoreResult<PathBuf> {
         root,
         &["rev-parse", "--path-format=absolute", option],
     )?))
+}
+
+fn directory_contains_only(path: &Path, names: &[&str]) -> CoreResult<bool> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if !names.iter().any(|name| entry.file_name() == *name) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn identity(path: &Path, directory: bool) -> CoreResult<(u64, u64)> {
@@ -349,7 +476,7 @@ impl Worktree {
                "baseSha":self.base_sha,"createdByWorkspace":true})
     }
 
-    fn observe(&self, logical: &Path) -> CoreResult<Witness> {
+    fn observe_registration(&self, logical: &Path) -> CoreResult<Witness> {
         let t = &self.path;
         let gitfile = t.join(".git");
         let tree = identity(t, true)?;
@@ -372,8 +499,14 @@ impl Worktree {
             return refuse("worktree_unavailable");
         }
         let common_identity = identity(&self.common, true)?;
+        if let Some(expected) = self.selected_common_identity {
+            if expected != common_identity {
+                return refuse("worktree_unavailable");
+            }
+            check_branch_occupancy(logical, &self.branch, Some(t))
+                .map_err(|_| CoreError::Refused("worktree_unavailable"))?;
+        }
         let admin_identity = identity(&admin, true)?;
-        checked(git(t).args(["merge-base", "--is-ancestor", &self.base_sha, "HEAD"]))?;
         Ok(Witness {
             admin,
             tree,
@@ -381,6 +514,12 @@ impl Worktree {
             common_identity,
             gitfile_identity,
         })
+    }
+
+    fn observe(&self, logical: &Path) -> CoreResult<Witness> {
+        let witness = self.observe_registration(logical)?;
+        checked(git(&self.path).args(["merge-base", "--is-ancestor", &self.base_sha, "HEAD"]))?;
+        Ok(witness)
     }
 
     pub(crate) fn verify(&self, logical: &Path, witness: &Witness) -> CoreResult<()> {
@@ -429,6 +568,7 @@ impl Worktree {
             return refuse("worktree_unavailable");
         }
         self.branch = old.branch.clone();
+        self.selected_common_identity = old.selected_common_identity;
         self.retained_head = Some(head.to_owned());
         Ok(self)
     }
@@ -442,6 +582,24 @@ impl Worktree {
     }
 
     pub(crate) fn provision(&self, logical: &Path) -> CoreResult<Witness> {
+        self.check_selected_branch(logical)?;
+        self.provision_prechecked(logical)
+    }
+
+    fn check_selected_branch(&self, logical: &Path) -> CoreResult<()> {
+        if let Some(expected) = self.selected_common_identity {
+            if git_path(logical, "--git-common-dir")? != self.common
+                || identity(&self.common, true)? != expected
+                || exact_local_head(logical, &self.branch)? != self.initial_head()
+            {
+                return refuse("worktree_branch_unavailable");
+            }
+            check_branch_occupancy(logical, &self.branch, None)?;
+        }
+        Ok(())
+    }
+
+    fn provision_prechecked(&self, logical: &Path) -> CoreResult<Witness> {
         safe_parent(
             self.path
                 .parent()
@@ -460,7 +618,9 @@ impl Worktree {
         if self.retained_head.is_some() {
             // No force or branch creation: Git refuses a branch checked out
             // elsewhere. Verify the exact checkout and tip below.
-            add.arg("--").arg(&self.path).arg(&self.branch);
+            add.args(["--no-guess-remote", "--"])
+                .arg(&self.path)
+                .arg(&self.branch);
         } else {
             add.args(["-b", &self.branch, "--"])
                 .arg(&self.path)
@@ -469,15 +629,37 @@ impl Worktree {
         if let Err(error) = checked(&mut add) {
             // Git can refuse an existing branch checked out elsewhere. Undo
             // only our still-empty reservation, never Git metadata or a branch.
-            if self.retained_head.is_some() && identity(&self.path, true).ok() == Some(created) {
-                let _ = fs::remove_dir(&self.path);
+            if self.retained_head.is_some()
+                && identity(&self.path, true).ok() == Some(created)
+                && fs::remove_dir(&self.path).is_ok()
+                && error.code() == "worktree_git_failed"
+                && self.selected_common_identity.is_some()
+                && check_branch_occupancy(logical, &self.branch, None)
+                    .is_err_and(|error| error.code() == "worktree_branch_occupied")
+                && !worktree_registered_at(logical, &self.path)?
+            {
+                return refuse("worktree_branch_occupied");
             }
             return Err(error);
         }
-        if self.observe(logical)?.tree != created {
+        let registration = self.observe_registration(logical)?;
+        if registration.tree != created {
             return refuse("worktree_uncertain");
         }
         no_submounts(&self.path)?;
+        let head = line(&self.path, &["rev-parse", "--verify", "HEAD"]);
+        if head.as_deref().ok() != Some(self.initial_head()) {
+            if self.retained_head.is_some()
+                && head
+                    .as_ref()
+                    .err()
+                    .is_none_or(|error| error.code() == "worktree_git_failed")
+            {
+                self.remove_empty_registration(logical, &registration)?;
+                return refuse("worktree_branch_unavailable");
+            }
+            return refuse("worktree_uncertain");
+        }
         let cmd = &mut git(&self.path);
         neutralize_filters(&self.path, cmd)?;
         checked(
@@ -535,6 +717,86 @@ fn neutralize_filters(path: &Path, cmd: &mut Command) -> CoreResult<()> {
 }
 
 impl Worktree {
+    fn remove_empty_registration(&self, logical: &Path, witness: &Witness) -> CoreResult<()> {
+        // Git's non-forced worktree removal treats absent tracked files as
+        // changes even after --no-checkout. Only compensate an exact witnessed
+        // registration with no index, working files or operations in flight.
+        let admin_files = ["HEAD", "commondir", "gitdir"];
+        no_submounts(&self.path)?;
+        no_submounts(&witness.admin)?;
+        if self.observe_registration(logical).as_ref().ok() != Some(witness)
+            || !directory_contains_only(&self.path, &[".git"])?
+            || !directory_contains_only(
+                &witness.admin,
+                &["HEAD", "commondir", "gitdir", "logs", "refs"],
+            )?
+        {
+            return refuse("worktree_uncertain");
+        }
+        for file in admin_files {
+            identity(&witness.admin.join(file), false)?;
+        }
+        // Git may create a HEAD reflog and an empty refs directory during add.
+        let refs = witness.admin.join("refs");
+        let logs = witness.admin.join("logs");
+        if !absent(&refs) {
+            identity(&refs, true)?;
+            if !directory_contains_only(&refs, &[])? {
+                return refuse("worktree_uncertain");
+            }
+        }
+        if !absent(&logs) {
+            identity(&logs, true)?;
+            if !directory_contains_only(&logs, &["HEAD"])? {
+                return refuse("worktree_uncertain");
+            }
+            if !absent(&logs.join("HEAD")) {
+                identity(&logs.join("HEAD"), false)?;
+            }
+        }
+        // Move only this linked worktree's HEAD to a verified unborn ref.
+        // Git then sees an empty, clean checkout and can remove it normally.
+        // The shared branch is neither advanced nor deleted.
+        let abandoned = format!(
+            "refs/heads/cw/abandoned-{}",
+            crate::digest(self.id.as_bytes())
+        );
+        let branch = format!("refs/heads/{}", self.branch);
+        let zero = "0".repeat(self.initial_head().len());
+        let transaction = format!(
+            "start\noption no-deref\nverify {abandoned} {zero}\noption no-deref\n\
+             symref-update HEAD {abandoned} ref {branch}\nprepare\ncommit\n"
+        );
+        let (input, mut writer) = UnixStream::pair()?;
+        writer.write_all(transaction.as_bytes())?;
+        drop(writer);
+        checked(
+            git(&self.path)
+                .args(["update-ref", "--stdin"])
+                .stdin(Stdio::from(OwnedFd::from(input))),
+        )?;
+        let mut remove = git(logical);
+        neutralize_filters(logical, &mut remove)?;
+        neutralize_filters(&self.path, &mut remove)?;
+        if identity(&self.path, true)? != witness.tree
+            || identity(&self.path.join(".git"), false)? != witness.gitfile_identity
+            || identity(&witness.admin, true)? != witness.admin_identity
+            || identity(&self.common, true)? != witness.common_identity
+            || line(&self.path, &["symbolic-ref", "--quiet", "HEAD"])? != abandoned
+        {
+            return refuse("worktree_uncertain");
+        }
+        no_submounts(&self.path)?;
+        checked(remove.args(["worktree", "remove", "--"]).arg(&self.path))?;
+        if !absent(&self.path)
+            || !absent(&witness.admin)
+            || worktree_registered_at(logical, &self.path)?
+        {
+            return refuse("worktree_uncertain");
+        }
+        Ok(())
+    }
+
     pub(super) fn check_remove(&self, logical: &Path, witness: &Witness) -> CoreResult<()> {
         if absent(&self.path) {
             return refuse("worktree_missing");
@@ -589,7 +851,10 @@ impl Worktree {
         self.remove(logical, witness)?;
         if self.retained_head.is_none() {
             checked(git(logical).args([
-                "update-ref", "-d", &format!("refs/heads/{}", self.branch), &self.base_sha,
+                "update-ref",
+                "-d",
+                &format!("refs/heads/{}", self.branch),
+                &self.base_sha,
             ]))?;
         }
         Ok(())
@@ -662,4 +927,108 @@ fn no_submounts(path: &Path) -> CoreResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn git_ok(root: &Path, args: &[&str]) {
+        checked(git(root).args(args)).unwrap();
+    }
+
+    #[test]
+    fn existing_worktree_start_reconciles_a_ref_advance_and_late_occupation() {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "cortex-existing-checkout-race-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&scratch.0)
+            .unwrap();
+        let root = scratch.0.join("repo");
+        let worktrees = scratch.0.join("worktrees");
+        fs::create_dir(&root).unwrap();
+        git_ok(&root, &["init", "-b", "main"]);
+        fs::write(root.join("file"), "first").unwrap();
+        git_ok(&root, &["add", "file"]);
+        git_ok(
+            &root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-m",
+                "first",
+            ],
+        );
+        git_ok(&root, &["branch", "dev"]);
+        fs::write(root.join("file"), "second").unwrap();
+        git_ok(
+            &root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-am",
+                "second",
+            ],
+        );
+        let advanced = line(&root, &["rev-parse", "HEAD"]).unwrap();
+
+        let plan = plan_existing(&root, &worktrees, "p", "draft", "Selected task", "dev").unwrap();
+        plan.check_selected_branch(&root).unwrap();
+        git_ok(
+            &root,
+            &["update-ref", "refs/heads/dev", &advanced, &plan.base_sha],
+        );
+        assert_eq!(
+            plan.provision_prechecked(&root).unwrap_err().code(),
+            "worktree_branch_unavailable"
+        );
+        assert!(!plan.path.exists());
+        assert!(!worktree_registered_at(&root, &plan.path).unwrap());
+        assert_eq!(exact_local_head(&root, "dev").unwrap(), advanced);
+        assert_eq!(
+            line(&root, &["symbolic-ref", "HEAD"]).unwrap(),
+            "refs/heads/main"
+        );
+
+        let plan = plan_existing(&root, &worktrees, "p", "draft", "Selected task", "dev").unwrap();
+        plan.check_selected_branch(&root).unwrap();
+        let occupied = scratch.0.join("occupied");
+        git_ok(
+            &root,
+            &["worktree", "add", "--", occupied.to_str().unwrap(), "dev"],
+        );
+        fs::write(occupied.join("file"), "owner change").unwrap();
+        assert_eq!(
+            plan.provision_prechecked(&root).unwrap_err().code(),
+            "worktree_branch_occupied"
+        );
+        assert!(!plan.path.exists());
+        assert!(!worktree_registered_at(&root, &plan.path).unwrap());
+        assert_eq!(exact_local_head(&root, "dev").unwrap(), advanced);
+        assert_eq!(
+            fs::read_to_string(occupied.join("file")).unwrap(),
+            "owner change"
+        );
+        assert_eq!(
+            line(&occupied, &["symbolic-ref", "HEAD"]).unwrap(),
+            "refs/heads/dev"
+        );
+    }
 }

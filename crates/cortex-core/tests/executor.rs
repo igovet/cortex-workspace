@@ -103,50 +103,75 @@ async fn full_writer_admission_timeout_never_runs_the_unaccepted_job() {
 
 #[tokio::test]
 async fn owner_reserve_is_bounded_and_keeps_ordinary_and_deferred_order() {
-    use std::{future::{poll_fn, Future}, task::Poll, time::Duration};
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+        time::Duration,
+    };
 
     let p = Project::new();
     let executor = StoreExecutor::open(p.key()).unwrap();
-    executor.write(|db| {
-        db.execute_batch("CREATE TABLE reserve_order(value INTEGER)")?;
-        Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    executor
+        .write(|db| {
+            db.execute_batch("CREATE TABLE reserve_order(value INTEGER)")?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     let (entered, observed) = tokio::sync::oneshot::channel();
     let (release, gate) = std::sync::mpsc::channel();
-    let blocker = executor.publication(move |_| {
-        entered.send(()).unwrap();
-        gate.recv_timeout(Duration::from_secs(6)).unwrap();
-        Ok(())
-    }).unwrap();
+    let blocker = executor
+        .publication(move |_| {
+            entered.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(6)).unwrap();
+            Ok(())
+        })
+        .unwrap();
     observed.await.unwrap();
-    let ordinary: Vec<_> = (0..128).map(|i| executor.write(move |db| {
-        db.execute("INSERT INTO reserve_order VALUES (?)", [i])?;
-        Ok(())
-    }).unwrap()).collect();
+    let ordinary: Vec<_> = (0..128)
+        .map(|i| {
+            executor
+                .write(move |db| {
+                    db.execute("INSERT INTO reserve_order VALUES (?)", [i])?;
+                    Ok(())
+                })
+                .unwrap()
+        })
+        .collect();
     assert_eq!(executor.publication(|_| Ok(())).unwrap_err().code(), "busy");
-    executor.write_deferred(|db| {
-        db.execute("INSERT INTO reserve_order VALUES (128)", [])?;
-        Ok(())
-    }).unwrap();
+    executor
+        .write_deferred(|db| {
+            db.execute("INSERT INTO reserve_order VALUES (128)", [])?;
+            Ok(())
+        })
+        .unwrap();
 
     let mut admitted = Vec::new();
     for i in 129..137 {
-        let mut request = Box::pin(executor.owner_publication(move |store| store.write(|db| {
-            db.execute("INSERT INTO reserve_order VALUES (?)", [i])?;
-            Ok(())
-        })));
+        let mut request = Box::pin(executor.owner_publication(move |store| {
+            store.write(|db| {
+                db.execute("INSERT INTO reserve_order VALUES (?)", [i])?;
+                Ok(())
+            })
+        }));
         poll_fn(|cx| {
             // The writer is blocked, so a pending result means the request was
             // enqueued; a full reserve would return immediately.
             assert!(request.as_mut().poll(cx).is_pending());
             Poll::Ready(())
-        }).await;
+        })
+        .await;
         admitted.push(request);
     }
     let ticket = executor.submitted();
-    let rejected = executor.owner_publication(|_| -> cortex_core::CoreResult<()> {
-        panic!("a refused owner request must never run")
-    }).await.unwrap_err();
+    let rejected = executor
+        .owner_publication(|_| -> cortex_core::CoreResult<()> {
+            panic!("a refused owner request must never run")
+        })
+        .await
+        .unwrap_err();
     assert_eq!(rejected.code(), "owner_queue_busy");
     assert_eq!(executor.submitted(), ticket);
 
@@ -158,16 +183,27 @@ async fn owner_reserve_is_bounded_and_keeps_ordinary_and_deferred_order() {
     for request in admitted {
         request.await.unwrap();
     }
-    executor.owner_publication(|store| store.write(|db| {
-        db.execute("INSERT INTO reserve_order VALUES (137)", [])?;
-        Ok(())
-    })).await.unwrap();
-    let order = executor.read(|db| {
-        let mut query = db.prepare("SELECT value FROM reserve_order ORDER BY rowid")?;
-        let rows = query.query_map([], |r| r.get::<_, i64>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    }).unwrap().await.unwrap().unwrap();
+    executor
+        .owner_publication(|store| {
+            store.write(|db| {
+                db.execute("INSERT INTO reserve_order VALUES (137)", [])?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    let order = executor
+        .read(|db| {
+            let mut query = db.prepare("SELECT value FROM reserve_order ORDER BY rowid")?;
+            let rows = query
+                .query_map([], |r| r.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(order, (0..138).collect::<Vec<_>>());
 }
 
@@ -252,11 +288,21 @@ fn store_lanes_run_at_the_session_disk_priority_under_a_lowered_service() {
         };
         for _ in 0..4 {
             let read = level(executor.read(|_| Ok(io_priority::current())).unwrap());
-            assert!(!io_priority::below_default(read.unwrap()), "reader lane at {read:?}");
+            assert!(
+                !io_priority::below_default(read.unwrap()),
+                "reader lane at {read:?}"
+            );
         }
         let written = level(executor.write(|_| Ok(io_priority::current())).unwrap());
-        assert!(!io_priority::below_default(written.unwrap()), "writer lane at {written:?}");
-        assert_eq!(io_priority::current(), Some(lowest), "the opening thread keeps its level");
+        assert!(
+            !io_priority::below_default(written.unwrap()),
+            "writer lane at {written:?}"
+        );
+        assert_eq!(
+            io_priority::current(),
+            Some(lowest),
+            "the opening thread keeps its level"
+        );
         drop(executor);
     })
     .join()
@@ -319,7 +365,10 @@ async fn owner_write_commits_within_a_bound_while_a_command_monitor_is_active() 
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
     assert!(!command.is_finished(), "the command was still running");
-    assert!(slowest < Duration::from_millis(100), "owner write waited {slowest:?}");
+    assert!(
+        slowest < Duration::from_millis(100),
+        "owner write waited {slowest:?}"
+    );
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     monitor.await.unwrap();
     command.await.unwrap();
@@ -391,7 +440,11 @@ async fn grouped_writes_fail_alone_reply_after_commit_and_never_block_reads() {
         .unwrap()
         .unwrap();
     assert_eq!(visible, 0);
-    assert!(started.elapsed() < Duration::from_millis(500), "read waited {:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "read waited {:?}",
+        started.elapsed()
+    );
     let read_store = executor
         .read_store(|store| {
             store.write(|db| {
@@ -405,11 +458,17 @@ async fn grouped_writes_fail_alone_reply_after_commit_and_never_block_reads() {
     assert_eq!(read_store.unwrap_err().code(), "storage_read_lane");
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(one.try_recv().is_err(), "a reply came before the commit");
-    assert!(failing.try_recv().is_err(), "a failure reply came before the commit");
+    assert!(
+        failing.try_recv().is_err(),
+        "a failure reply came before the commit"
+    );
     assert!(slow.try_recv().is_err());
     finish.send(()).unwrap();
     one.await.unwrap().unwrap();
-    assert_eq!(failing.await.unwrap().unwrap_err().code(), "fixture_failure");
+    assert_eq!(
+        failing.await.unwrap().unwrap_err().code(),
+        "fixture_failure"
+    );
     slow.await.unwrap().unwrap();
     after.await.unwrap().unwrap();
     let rows = executor
@@ -449,7 +508,10 @@ async fn deferred_rows_alone_commit_relaxed_and_everything_else_full() {
     let signal = p.key().commit_signal();
     executor
         .write_deferred(move |db| {
-            db.execute("INSERT INTO durability VALUES ('deferred alone', ?)", [level(db)?])?;
+            db.execute(
+                "INSERT INTO durability VALUES ('deferred alone', ?)",
+                [level(db)?],
+            )?;
             Ok(())
         })
         .unwrap();
@@ -461,14 +523,18 @@ async fn deferred_rows_alone_commit_relaxed_and_everything_else_full() {
     let blocker = executor
         .publication(move |_| {
             entered.send(()).unwrap();
-            gate.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            gate.recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
             Ok(())
         })
         .unwrap();
     observed.await.unwrap();
     executor
         .write_deferred(move |db| {
-            db.execute("INSERT INTO durability VALUES ('deferred before a write', ?)", [level(db)?])?;
+            db.execute(
+                "INSERT INTO durability VALUES ('deferred before a write', ?)",
+                [level(db)?],
+            )?;
             Ok(())
         })
         .unwrap();
@@ -484,7 +550,10 @@ async fn deferred_rows_alone_commit_relaxed_and_everything_else_full() {
     executor
         .publication(move |store| {
             store.write(|db| {
-                db.execute("INSERT INTO durability VALUES ('publication', ?)", [level(db)?])?;
+                db.execute(
+                    "INSERT INTO durability VALUES ('publication', ?)",
+                    [level(db)?],
+                )?;
                 Ok(())
             })
         })
@@ -546,8 +615,9 @@ async fn bench_writer_lane() {
     // activity rows arriving at once.
     let rows = 3000;
     let started = Instant::now();
-    let mut flight: std::collections::VecDeque<tokio::sync::oneshot::Receiver<cortex_core::CoreResult<()>>> =
-        std::collections::VecDeque::new();
+    let mut flight: std::collections::VecDeque<
+        tokio::sync::oneshot::Receiver<cortex_core::CoreResult<()>>,
+    > = std::collections::VecDeque::new();
     for n in 0..rows {
         if flight.len() >= 120 {
             let rx = flight.pop_front().unwrap();
@@ -577,7 +647,10 @@ async fn bench_writer_lane() {
         let payload = payload.clone();
         executor
             .write(move |db| {
-                db.execute("INSERT INTO bench_rows(task,payload) VALUES ('s',?)", [payload])?;
+                db.execute(
+                    "INSERT INTO bench_rows(task,payload) VALUES ('s',?)",
+                    [payload],
+                )?;
                 Ok(())
             })
             .unwrap()
@@ -592,7 +665,10 @@ async fn bench_writer_lane() {
         let payload = payload.clone();
         executor
             .write_deferred(move |db| {
-                db.execute("INSERT INTO bench_rows(task,payload) VALUES ('d',?)", [payload])?;
+                db.execute(
+                    "INSERT INTO bench_rows(task,payload) VALUES ('d',?)",
+                    [payload],
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -600,7 +676,13 @@ async fn bench_writer_lane() {
     let deferred_submit = started.elapsed();
     loop {
         let done: i64 = executor
-            .read(|db| Ok(db.query_row("SELECT count(*) FROM bench_rows WHERE task='d'", [], |r| r.get(0))?))
+            .read(|db| {
+                Ok(
+                    db.query_row("SELECT count(*) FROM bench_rows WHERE task='d'", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
             .unwrap()
             .await
             .unwrap()
@@ -618,7 +700,10 @@ async fn bench_writer_lane() {
                 let payload = payload.clone();
                 executor
                     .write(move |db| {
-                        db.execute("INSERT INTO bench_rows(task,payload) VALUES ('q',?)", [payload])?;
+                        db.execute(
+                            "INSERT INTO bench_rows(task,payload) VALUES ('q',?)",
+                            [payload],
+                        )?;
                         Ok(())
                     })
                     .unwrap()
@@ -628,7 +713,11 @@ async fn bench_writer_lane() {
     let pending = queue(100);
     let started = Instant::now();
     executor
-        .read(|db| Ok(db.query_row("SELECT count(*) FROM bench_rows", [], |r| r.get::<_, i64>(0))?))
+        .read(|db| {
+            Ok(db.query_row("SELECT count(*) FROM bench_rows", [], |r| {
+                r.get::<_, i64>(0)
+            })?)
+        })
         .unwrap()
         .await
         .unwrap()
@@ -640,7 +729,13 @@ async fn bench_writer_lane() {
     let pending = queue(100);
     let started = Instant::now();
     executor
-        .publication(|store| store.read(|db| Ok(db.query_row("SELECT count(*) FROM bench_rows", [], |r| r.get::<_, i64>(0))?)))
+        .publication(|store| {
+            store.read(|db| {
+                Ok(db.query_row("SELECT count(*) FROM bench_rows", [], |r| {
+                    r.get::<_, i64>(0)
+                })?)
+            })
+        })
         .unwrap()
         .await
         .unwrap()
@@ -656,7 +751,10 @@ async fn bench_writer_lane() {
                 let started = Instant::now();
                 for _ in 0..200 {
                     let body = |db: &rusqlite::Transaction<'_>| -> cortex_core::CoreResult<()> {
-                        db.execute("INSERT INTO bench_rows(task,payload) VALUES ('c',?)", [&payload])?;
+                        db.execute(
+                            "INSERT INTO bench_rows(task,payload) VALUES ('c',?)",
+                            [&payload],
+                        )?;
                         Ok(())
                     };
                     if relaxed {
@@ -694,8 +792,8 @@ async fn bench_writer_lane() {
         "bench sequential: {sequential_rows} rows in {sequential:?} = {:.1} us/row",
         per(sequential, sequential_rows)
     );
+    println!("bench deferred: submit {deferred_submit:?}, committed {rows} rows in {deferred:?}");
     println!(
-        "bench deferred: submit {deferred_submit:?}, committed {rows} rows in {deferred:?}"
+        "bench read behind 100 queued writes: reader {reader:?}, writer-queued {behind_writer:?}"
     );
-    println!("bench read behind 100 queued writes: reader {reader:?}, writer-queued {behind_writer:?}");
 }

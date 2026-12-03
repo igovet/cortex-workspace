@@ -137,7 +137,12 @@ mkdir -p "$CARGO_TARGET_DIR" && touch "$CARGO_TARGET_DIR/build-finished"
     // refuses to execute the fixture while one of those descriptors is open.
     // Write it in a child that has exited before making it executable.
     assert!(Command::new("/bin/sh")
-        .args(["-c", r#"printf '%s' "$1" > "$2""#, "write-test-cargo", fixture])
+        .args([
+            "-c",
+            r#"printf '%s' "$1" > "$2""#,
+            "write-test-cargo",
+            fixture
+        ])
         .arg(&cargo)
         .status()
         .unwrap()

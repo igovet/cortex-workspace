@@ -241,14 +241,28 @@ async fn owner_facts_timings_on_a_store_copy() {
 // PERF_SQL: per-statement SQLite profile (count, total ms) of every connection opened after this.
 mod sql_profile {
     use rusqlite::ffi;
-    use std::{collections::HashMap, ffi::CStr, os::raw::{c_int, c_uint, c_void, c_char}, sync::Mutex};
+    use std::{
+        collections::HashMap,
+        ffi::CStr,
+        os::raw::{c_char, c_int, c_uint, c_void},
+        sync::Mutex,
+    };
     pub static STATS: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(None);
-    unsafe extern "C" fn cb(kind: c_uint, _ctx: *mut c_void, p: *mut c_void, x: *mut c_void) -> c_int {
+    unsafe extern "C" fn cb(
+        kind: c_uint,
+        _ctx: *mut c_void,
+        p: *mut c_void,
+        x: *mut c_void,
+    ) -> c_int {
         if kind == ffi::SQLITE_TRACE_PROFILE as c_uint {
             let sql = ffi::sqlite3_sql(p as *mut ffi::sqlite3_stmt);
             let ns = *(x as *const i64) as u64;
             if !sql.is_null() {
-                let text = CStr::from_ptr(sql).to_string_lossy().split_whitespace().collect::<Vec<_>>().join(" ");
+                let text = CStr::from_ptr(sql)
+                    .to_string_lossy()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 let mut g = STATS.lock().unwrap();
                 let e = g.get_or_insert_with(HashMap::new).entry(text).or_default();
                 e.0 += 1;
@@ -257,13 +271,26 @@ mod sql_profile {
         }
         0
     }
-    unsafe extern "C" fn init(db: *mut ffi::sqlite3, _e: *mut *mut c_char, _api: *const ffi::sqlite3_api_routines) -> c_int {
-        ffi::sqlite3_trace_v2(db, ffi::SQLITE_TRACE_PROFILE as c_uint, Some(cb), std::ptr::null_mut());
+    unsafe extern "C" fn init(
+        db: *mut ffi::sqlite3,
+        _e: *mut *mut c_char,
+        _api: *const ffi::sqlite3_api_routines,
+    ) -> c_int {
+        ffi::sqlite3_trace_v2(
+            db,
+            ffi::SQLITE_TRACE_PROFILE as c_uint,
+            Some(cb),
+            std::ptr::null_mut(),
+        );
         0
     }
     pub fn install() {
         unsafe {
-            let f: unsafe extern "C" fn(*mut ffi::sqlite3, *mut *mut c_char, *const ffi::sqlite3_api_routines) -> c_int = init;
+            let f: unsafe extern "C" fn(
+                *mut ffi::sqlite3,
+                *mut *mut c_char,
+                *const ffi::sqlite3_api_routines,
+            ) -> c_int = init;
             ffi::sqlite3_auto_extension(Some(std::mem::transmute(f as *const ())));
         }
     }
@@ -272,7 +299,11 @@ mod sql_profile {
         let mut rows: Vec<_> = g.take().unwrap_or_default().into_iter().collect();
         rows.sort_by_key(|r| std::cmp::Reverse(r.1 .1));
         for (sql, (n, ns)) in rows.into_iter().take(25) {
-            eprintln!("sql[{label}] total_ms={} n={n} :: {}", ns / 1_000_000, sql.chars().take(400).collect::<String>());
+            eprintln!(
+                "sql[{label}] total_ms={} n={n} :: {}",
+                ns / 1_000_000,
+                sql.chars().take(400).collect::<String>()
+            );
         }
     }
 }

@@ -117,19 +117,29 @@ mod tests {
                      WHEN 1 THEN 'guarded' WHEN 2 THEN 'development' ELSE 'unknown' END),'t'
              FROM sample;
              ANALYZE;",
-        ).unwrap();
+        )
+        .unwrap();
         for n in 0..24 {
             let task = format!("t{n}");
             let old: Option<String> = db.query_row(
                 "SELECT json_extract(payload_json,'$.mode') FROM runtime_events WHERE task_id=?
                  AND type IN ('NATIVE_ACCESS_INITIALIZED','NATIVE_ACCESS_SWITCHED') ORDER BY id DESC LIMIT 1",
                 [&task], |row| row.get(0)).optional().unwrap();
-            assert_eq!(current(&db, &task).unwrap(), normalize(old.as_deref().unwrap_or("")));
+            assert_eq!(
+                current(&db, &task).unwrap(),
+                normalize(old.as_deref().unwrap_or(""))
+            );
         }
-        let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {CURRENT_SQL}")).unwrap();
-        let uses = plan.query_map(["t0"], |row| row.get::<_, String>(3)).unwrap()
+        let mut plan = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {CURRENT_SQL}"))
+            .unwrap();
+        let uses = plan
+            .query_map(["t0"], |row| row.get::<_, String>(3))
+            .unwrap()
             .map(Result::unwrap)
-            .filter(|detail| detail.contains("runtime_events_type") && detail.contains("type=? AND task_id=?"))
+            .filter(|detail| {
+                detail.contains("runtime_events_type") && detail.contains("type=? AND task_id=?")
+            })
             .count();
         assert_eq!(uses, 2);
     }

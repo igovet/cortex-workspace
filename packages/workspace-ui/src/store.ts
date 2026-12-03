@@ -1,13 +1,14 @@
 import { CODE_LANGUAGE, type LocalCodePort } from "./code-support";
 import { batch, createMemo, createSignal, onCleanup } from "solid-js";
-import { applyConversation, applyFacts, applyMachineFacts, applyProjection, applySprintDeletion, capabilityOf, compareVersions, emptyWorkspace, engineSetupUnderWay, FEATURES, hasCapability, noCapabilities, projectionKey } from "@cortex/workspace-domain";
+import { applyConversation, sessionInState, withoutConversation, applyFacts, applyTaskFacts, applyMachineFacts, applyProjection, applySprintDeletion, capabilityOf, compareVersions, emptyWorkspace, engineSetupUnderWay, FEATURES, hasCapability, noCapabilities, projectionKey } from "@cortex/workspace-domain";
+import { FactsReadOrder } from "./facts-order";
 import type { ConversationUpdate } from "@cortex/workspace-domain";
 import type { Attachment, AttachmentInput, AttachmentRef, CommandEnvelope, CommandReceipt, FileRead, GitInterest, FolderListing, FolderListRequest, IntegrationText, IntegrationTextRequest, LiveSprintGraph, MachineFacts, RemoteOperation, RemoteRequests, RemoteStatus, PortCapabilities, PortConnection, PortUpdate, ProjectFacts, RepositoryReadState, ProjectRepo, ProjectionUpdate, ProjectSkills, SprintGraphEdit, SprintGraphWrite, SprintOrder, WorkspaceCommand, WorkspacePort, WorkspaceState } from "@cortex/workspace-domain";
 import type { OwnerActionVerb } from "@cortex/workspace-domain";
 import { downloadAttachment } from "./attachments";
 import { COPY, REQUESTING } from "./copy";
 import { buildIndex, revisionHeld, stableIndex, type WorkspaceIndex } from "./selectors";
-import { share } from "./stable";
+import { same, share } from "./stable";
 import { createSends } from "./sends";
 import { slowRead } from "./first-view";
 import type { FirstViewPort, ScopedFacts } from "./port/real";
@@ -75,6 +76,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
   const now = options.now ?? Date.now();
   const opened = Date.now();
   const versions = new Map<string, string>();
+  const projectGenerations = new Map<string, string>();
   let registered: Set<string> | undefined;
   let latest: string | null = options.initial?.version ?? null;
   if (options.initial) versions.set("workspace", options.initial.version);
@@ -170,7 +172,19 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
   /** The drafts a sprint revision still holds back, from every sprint graph read (a failed reread keeps the last graph's). */
   const revisionHolds = createMemo<ReadonlySet<string>>(() => new Set([...graphs().values()].flatMap(g => revisionHeld(g.graph))),
     new Set(), { equals: (a, b) => a.size === b.size && [...a].every(id => b.has(id)) });
-  const index = createMemo<WorkspaceIndex>(prev => stableIndex(prev, buildIndex(state(), now, orders(), revisionHolds())));
+  // Timeline text changes do not affect a card, its decision, or its
+  // dependencies. Retain the board index while exposing the new session state.
+  const textOnlyBoardSource = new WeakMap<WorkspaceState, WorkspaceState>();
+  const indexInput = createMemo(() => {
+    const current = projected();
+    const board = textOnlyBoardSource.get(current) ?? current;
+    return port.mode === "real" ? withConnection(board, connection()) : board;
+  });
+  const boardIndex = createMemo<WorkspaceIndex>(prev => stableIndex(prev, buildIndex(indexInput(), now, orders(), revisionHolds())));
+  const index = createMemo<WorkspaceIndex>(() => {
+    const board = boardIndex();
+    return {...board, get state() { return state(); }};
+  });
   // Only an unstarted draft can replace its initial attachments. Keep references for
   // recently opened executions in this store. Legacy replies can contain whole files.
   const initialFiles = new Map<string, { executionId: string; projectId: string; files: AttachmentInput[] }>();
@@ -193,7 +207,11 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
   const install = (update: ProjectionUpdate, coherent = false) => {
     if (update.scope === "project" && registered && !registered.has(update.slice.project.id)) { setRejected(n => n + 1); return false; }
     const key = projectionKey(update), have = versions.get(key);
-    if (have !== undefined && (compareVersions(update.version, have) < 0 || (!coherent && compareVersions(update.version, have) === 0))) {
+    const generation = update.scope === "project" ? update.generation : undefined;
+    const previousGeneration = projectGenerations.get(key);
+    const replaced = generation !== undefined && previousGeneration !== undefined && generation !== previousGeneration;
+    if (replaced && update.scope === "project" && update.patchedTaskIds) { setRejected(n => n + 1); return false; }
+    if (!replaced && have !== undefined && (compareVersions(update.version, have) < 0 || (!coherent && compareVersions(update.version, have) === 0))) {
       // An equal-version read confirms the same record again, without replacing its contents.
       if (port.mode === "real" && update.scope === "project" && compareVersions(update.version, have) === 0) {
         const project = update.slice.project;
@@ -202,10 +220,18 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
       setRejected(n => n + 1); return false;
     }
     versions.set(key, update.version);
+    if (generation !== undefined) projectGenerations.set(key, generation);
     latest = update.version;
-    setProjected(current => {
-      const next = applyProjection(current, update), held = !coherent && update.scope === "project" ? facts.get(update.slice.project.id) : undefined;
-      return held ? applyFacts(next, held) : next;
+    if (update.scope === "project" && update.patchedTaskIds) {
+      const held = facts.get(update.slice.project.id);
+      if (update.patchedTaskIds.length) setHeld(current => {
+        if ([...deletions.values()].some(ids => update.patchedTaskIds!.some(id => ids.has(id)))) return current;
+        return applyProjection(current, update, held);
+      });
+    } else setProjected(current => {
+      const held = update.scope === "project" ? facts.get(update.slice.project.id) : undefined;
+      const next = applyProjection(current, update);
+      return held && !coherent ? applyFacts(next, held) : next;
     });
     confirmRead(update);
     // Even an empty replacement (for example, a deactivated project) stops showing the saved board.
@@ -232,9 +258,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     return decorated;
   };
   const withSources = (held: ProjectFacts): ProjectFacts => !held.repo ? held : { ...held, repo: withRepoSources(held.repo) };
-  // A port that numbers its facts reads (`readOrder`, in the order they began) lets a read that began earlier never replace
-  // facts from one that began later, however their replies cross.
-  const factsOrder = new Map<string, number>();
+  const factsOrder = new FactsReadOrder();
   /**
    * Per project, the tasks that were already on the board when its last facts read was installed: for those, a missing saved
    * record is an answer (the task has none). A task that appeared after it (just created) is not covered until the next one.
@@ -242,11 +266,12 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
    */
   const factsCovered = new Map<string, ReadonlySet<string>>();
   const [factsInstalls, setFactsInstalls] = createSignal(0);
-  const installFacts = (update: ProjectFacts) => {
-    if (registered && !registered.has(update.projectId)) return false;
-    const order = update.readOrder;
-    if (order !== undefined && order < (factsOrder.get(update.projectId) ?? -Infinity)) return false;
-    const scoped = update as ScopedFacts, scope = scoped.workerScope;
+  const installFacts = (reply: ScopedFacts) => {
+    if (registered && !registered.has(reply.projectId)) return false;
+    const accepted = factsOrder.accept(facts.get(reply.projectId), reply);
+    if (!accepted) return false;
+    const {update: scoped, aggregate} = accepted;
+    const update: ProjectFacts = scoped, scope = scoped.workerScope;
     let next: ProjectFacts = update;
     if (scope) {
       // A read scoped to the tasks on view carries no worker rows for the others. A task whose workers an earlier read
@@ -265,12 +290,21 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
       const confirmed = new Map<string, string | null>([...kept, ...scope.map(taskId => [taskId, scoped.workerExecutions?.[taskId] ?? executionOf(taskId)] as const)]);
       setFactsScoped(all => new Map(all).set(update.projectId, confirmed));
     }
-    const held = withSources(next); facts.set(update.projectId, held);
-    setProjected(current => {
+    const held = withSources(next);
+    const selected = scoped.taskScope;
+    const cached: ScopedFacts = selected ? {
+      ...held, readOrder: aggregate.readOrder, taskScope: aggregate.taskScope, workerScope: aggregate.workerScope,
+      workerExecutions: aggregate.workerExecutions,
+    } : held;
+    facts.set(update.projectId, cached);
+    if (selected) setHeld(current => {
+      const covered = factsCovered.get(update.projectId) ?? new Set<string>();
+      factsCovered.set(update.projectId, new Set([...covered, ...selected]));
+      return applyTaskFacts(current, held, new Set(selected));
+    }); else setProjected(current => {
       factsCovered.set(update.projectId, new Set(current.tasks.flatMap(t => t.projectId === update.projectId ? [t.id] : [])));
       return applyFacts(current, held);
     });
-    if (order !== undefined) factsOrder.set(update.projectId, order);
     setFactsInstalls(n => n + 1);
     return true;
   };
@@ -280,7 +314,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
   const installMachine = (update: MachineFacts) => setProjected(current => applyMachineFacts(current, update));
   let machineTimer: ReturnType<typeof setTimeout> | undefined, machineRetry: ReturnType<typeof setTimeout> | undefined;
   let modelsTimer: ReturnType<typeof setTimeout> | undefined, modelsPoll: ReturnType<typeof setTimeout> | undefined, modelsGaveUp = false;
-  let overviewWanted = false, overviewReading: Promise<void> | undefined, overviewAgain = false, overviewRetry: ReturnType<typeof setTimeout> | undefined, machineAsked = false;
+  let overviewReading: Promise<void> | undefined, overviewAgain = false, overviewRetry: ReturnType<typeof setTimeout> | undefined, machineAsked = false;
   let overviewShown = 0, overviewAt: number | null = null;
   const readOverview = () => {
     // A read already under way may predate the command that asked for this one: read once more after it.
@@ -304,17 +338,15 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
   };
   /**
    * A screen on view shows the machine's overview fields, until the returned function is called. The first call reads them,
-   * once the service has said what it offers; a later one rereads them only when the last read is older than
+   * once the service has said what it offers. An inspector opening asks for a fresh read; other screens share a snapshot up to
    * `OVERVIEW_STALE_MS`. While such a screen is on view the port's machine poll keeps them current; with none, nothing does.
    */
-  const wantOverview = () => {
+  const wantOverview = (fresh = false) => {
     overviewShown++;
     const release = port.watchOverview?.() ?? (() => {});
-    const first = !overviewWanted;
-    overviewWanted = true;
-    if (machineAsked && (first || (overviewAt !== null && Date.now() - overviewAt >= OVERVIEW_STALE_MS))) readOverview();
+    if (machineAsked && !overviewReading && (fresh || overviewAt === null || Date.now() - overviewAt >= OVERVIEW_STALE_MS)) readOverview();
     let released = false;
-    return () => { if (released) return; released = true; overviewShown--; if (!overviewShown) clearTimeout(overviewRetry); release(); };
+    return () => { if (released) return; released = true; overviewShown--; if (!overviewShown) { clearTimeout(overviewRetry); overviewAgain = false; } release(); };
   };
   const giveUpOnModels = () => {
     modelsGaveUp = true;
@@ -353,7 +385,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
   /** `overview`: this is a refresh after the service answered or a command, so an overview a screen asked for is read again too. */
   const readMachine = (overview = false) => {
     machineAsked = true;
-    if (overview && overviewWanted) readOverview();
+    if (overview && overviewShown > 0) readOverview();
     if (machineReading) return;
     machineReading = port.query("machine.facts", {}).then(updates => {
       if (!active) return;
@@ -377,24 +409,29 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
   let refreshing: Promise<void> | undefined, transientFailures = 0;
   const queuedReads = new Set<string | undefined>();
   const freshReviewProjects = new Set<string>();
-  const queuedDeltas = new Map<string, ProjectionUpdate>();
-  // What the port's own follow-up reads delivered while a coherent read ran: the details of a board just read, and numbered
-  // facts. They are applied after it, never answered with another read: such a reread would deliver them again during the
-  // next read, and a slow machine would never stop confirming.
-  const queuedEnrichments = new Map<string, ProjectionUpdate>();
-  const queuedFacts = new Map<string, ProjectFacts>();
+  // Sparse updates for different tasks can share one project watermark. Keep
+  // their delivery order while a coherent read is active.
+  const queuedPresentation: ({kind:"projection" | "enrichment"; update:ProjectionUpdate} | {kind:"facts"; facts:ProjectFacts})[] = [];
   const queuedConversations = new Map<string, ConversationUpdate>();
   const installConversation = (update: ConversationUpdate) => {
     if (registered && !registered.has(update.projectId)) return;
     if (versions.get(`project:${update.projectId}`) !== update.version) return;
-    setProjected(current => applyConversation(current, update, facts.get(update.projectId)));
+    setHeld(current => {
+      const next = applyConversation(current, update, facts.get(update.projectId));
+      if (next === current) return current;
+      const taskId = update.conversation.taskId;
+      if (same(sessionInState(current, taskId)?.decisions, sessionInState(next, taskId)?.decisions)) {
+        textOnlyBoardSource.set(next, textOnlyBoardSource.get(current) ?? current);
+      }
+      return next;
+    });
   };
   const installEnrichment = (update: ProjectionUpdate) => batch(() => {
     if (!install(update, true) || update.scope !== "project") return;
     const held = facts.get(update.slice.project.id);
-    if (held) installFacts(held);
+    if (held && !update.patchedTaskIds) installFacts(held);
   });
-  let actionEpoch = 0, fullReadQueued = false;
+  let actionEpoch = 0, streamEpoch = 0, fullReadQueued = false;
   /** A discarded read is read again with its own scope: one project's read never turns into a reread of every project. */
   const requeueRead = (projectId?: string) => {
     queuedReads.add(projectId);
@@ -443,14 +480,16 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     const freshReview = projectId !== undefined && freshReviewProjects.delete(projectId);
     refreshing = readCoherent(projectId, full, freshReview).finally(() => {
       refreshing = undefined;
-      for (const update of queuedDeltas.values()) guarded(() => install(update), false);
-      queuedDeltas.clear();
-      if (active) {
-        for (const update of queuedEnrichments.values()) guarded(() => installEnrichment(update), undefined);
-        for (const update of queuedFacts.values()) guarded(() => installFacts(update), undefined);
+      if (active) batch(() => {
+        for (const event of queuedPresentation) {
+          if (event.kind === "facts") guarded(() => installFacts(event.facts), undefined);
+          else if (event.kind === "enrichment") guarded(() => installEnrichment(event.update), undefined);
+          else guarded(() => install(event.update), false);
+        }
         for (const update of queuedConversations.values()) guarded(() => installConversation(update), undefined);
-      }
-      queuedEnrichments.clear(); queuedFacts.clear(); queuedConversations.clear();
+      });
+      queuedPresentation.length = 0;
+      queuedConversations.clear();
       if (queuedReads.size && active) {
         // Always read again after a command reply, even when an older poll is in flight. One project at a time, in the
         // order queued (an owner action's project at the head), and a read of every project last: a project read never
@@ -463,7 +502,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     return refreshing;
   };
   const readCoherent = async (projectId?: string, full = false, freshReview = false) => {
-    const epoch = actionEpoch;
+    const epoch = actionEpoch, source = streamEpoch;
     const began = awaitingSprints();
     let serviceAnswered = false;
     try {
@@ -480,7 +519,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
         port.query("project.facts", freshReview ? { ...parameters, fresh: true, git: false } : parameters),
       ]);
       const product = read ?? [];
-      if (!active) return;
+      if (!active || source !== streamEpoch) return;
       if (epoch !== actionEpoch) {
         if (freshReview && projectId) freshReviewProjects.add(projectId);
         requeueRead(projectId);
@@ -507,7 +546,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
         lastRead = Date.now();
       });
     } catch (error) {
-      if (!active) return;
+      if (!active || source !== streamEpoch) return;
       if (epoch !== actionEpoch) {
         if (freshReview && projectId) freshReviewProjects.add(projectId);
         requeueRead(projectId);
@@ -595,12 +634,18 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
       return;
     }
     if (update.kind === "enrichment") {
-      if (refreshing) {
-        const key = projectionKey(update.update), queued = queuedEnrichments.get(key);
-        if (!queued || compareVersions(update.update.version, queued.version) >= 0) queuedEnrichments.set(key, update.update);
-        return;
-      }
+      if (refreshing) { queuedPresentation.push(update); return; }
       installEnrichment(update.update);
+      return;
+    }
+    if (update.kind === "conversation_evicted") {
+      const { projectId, taskId, executionId } = update;
+      queuedConversations.delete(taskId);
+      setProjected(current => {
+        if (!current.tasks.some(task => task.projectId === projectId && task.id === taskId && task.executionId === executionId)
+          && !current.sprints.some(sprint => sprint.projectId === projectId && sprint.planningTaskId === taskId)) return current;
+        return { ...current, sessions: current.sessions.map(session => session.taskId === taskId ? withoutConversation(session) : session) };
+      });
       return;
     }
     if (update.kind === "conversation") {
@@ -617,8 +662,11 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
       if ([...readProjects()].some(id => !keep.has(id))) setReadProjects(held => new Set([...held].filter(id => keep.has(id))));
       for (const [taskId, cached] of initialFiles) if (!keep.has(cached.projectId)) initialFiles.delete(taskId);
       // Re-adding a detached project may legitimately return its unchanged projection.
-      for (const key of versions.keys()) if (key.startsWith("project:") && !keep.has(key.slice(8))) versions.delete(key);
-      for (const id of facts.keys()) if (!keep.has(id)) facts.delete(id);
+      for (const key of versions.keys()) if (key.startsWith("project:") && !keep.has(key.slice(8))) {
+        versions.delete(key);
+        projectGenerations.delete(key);
+      }
+      for (const id of facts.keys()) if (!keep.has(id)) { facts.delete(id); factsOrder.delete(id); }
       setProjected(current => {
         // A planning run's task never reaches the board, but its session holds the sprint's questions.
         const taskIds = new Set([...current.tasks.filter(t => keep.has(t.projectId)).map(t => t.id), ...current.sprints.flatMap(s => keep.has(s.projectId) && s.planningTaskId ? [s.planningTaskId] : [])]);
@@ -631,28 +679,43 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     }
     // Discard polls begun before this coherent read; they must not overwrite its newer facts.
     if (update.kind === "delta") {
-      if (refreshing) queuedDeltas.set(projectionKey(update.update), update.update);
+      if (refreshing) queuedPresentation.push({kind:"projection",update:update.update});
       else install(update.update);
       return;
     }
-    if (update.kind === "projection") { if (refreshing) queuedDeltas.set(projectionKey(update), update); else install(update); return; }
+    if (update.kind === "projection") { if (refreshing) queuedPresentation.push({kind:"projection",update}); else install(update); return; }
     if (update.kind === "facts") {
       // The port remembers this notification, so unchanged polls will not send it again.
       if (!refreshing) { installFacts(update.facts); return; }
       // Numbered facts are applied after the coherent read, and only when they began after the facts it installs.
-      const order = update.facts.readOrder, queued = queuedFacts.get(update.facts.projectId);
-      if (order !== undefined) { if (queued?.readOrder === undefined || order >= queued.readOrder) queuedFacts.set(update.facts.projectId, update.facts); return; }
+      if (update.facts.readOrder !== undefined) { queuedPresentation.push(update); return; }
       // Unnumbered facts cannot be ordered against it: reread rather than replay possibly older ones over it.
       requeueRead(update.facts.projectId);
       return;
     }
     // The port's own machine poll carries the same settings read: what it says about the model lists is followed too.
     if (update.kind === "machine") { batch(() => { installMachine(update.facts); if (update.facts.catalogue) followCatalogue([update.facts]); }); return; }
-    if (update.kind === "refresh") { pushRefresh(update.projectId); return; }
+    if (update.kind === "refresh") {
+      if (update.full) {
+        streamEpoch++;
+        queuedPresentation.length = 0;
+        queuedConversations.clear();
+        fullReadQueued = true;
+        setSyncing(true);
+        void refresh();
+      } else pushRefresh(update.projectId);
+      return;
+    }
     const back = update.connection.state === "connected" && connection().state !== "connected";
     setConnection(update.connection);
     // What happened while it was away arrives as a fresh snapshot, never as a guess.
-    if (back) void refresh();
+    if (back) {
+      fullReadQueued = true;
+      if (ready()) setSyncing(true);
+      // The subscription also emits a full refresh on reconnect. Let that
+      // authoritative event start the read when both arrive together.
+      queueMicrotask(() => { if (active && fullReadQueued) void refresh(); });
+    }
   };
   onCleanup(port.subscribe(update => guarded(() => onUpdate(update), undefined)));
   if (!options.initial) void reload();
@@ -720,13 +783,13 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     movingProjectHistory: (projectId: string) => movingHistory().has(projectId),
     /** Opening a project's screen, or its manual refresh, keeps the confirmed display and asks only for this project's moving
      *  facts; with `git`, its repository too, read afresh. */
-    refreshProjectFacts: async (projectId: string, git = true) => {
+    refreshProjectFacts: async (projectId: string, git = true, taskId?: string, onOpen = false) => {
       if (port.mode !== "real") return;
-      await refreshing;
+      if (!taskId) await refreshing;
       if (!active) return;
       const issue = "The project's latest facts could not be read. The last confirmed state is still shown; it will retry automatically.";
       try {
-        for (const update of await port.query("project.facts", { projectId, fresh: true, git })) if (active) installFacts(update);
+        for (const update of await port.query("project.facts", { projectId, fresh: true, git, ...(taskId && {taskId}), ...(onOpen && {onOpen}) })) if (active) installFacts(update);
         if (active) setReadIssue(current => current === issue ? null : current);
       } catch (error) {
         if (active && !slowRead(error)) setReadIssue(issue);
@@ -739,7 +802,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
      */
     interest: (projectId: string, kind: GitInterest, taskId?: string, conversation?: boolean) => {
       const release = port.interest?.(projectId, kind, taskId, conversation) ?? (() => {});
-      void self.refreshProjectFacts(projectId, kind !== "facts");
+      void self.refreshProjectFacts(projectId, kind !== "facts", kind !== "git" ? taskId : undefined, kind !== "git");
       return release;
     },
     /** When this app last heard from the machine, for a record with no stamp of its own. */
@@ -818,9 +881,13 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
       if (!port.readWorkerActivity) return Promise.reject(new Error("Older activity is not available on this machine."));
       return track(port.readWorkerActivity(taskId, workerId, cursor));
     },
+    readCheckoutFileDiff: port.readCheckoutFileDiff?.bind(port),
+    readEditDiff: port.readEditDiff?.bind(port),
     readCommandOutput: port.readCommandOutput?.bind(port),
     /** Reads a task's conversation again after a read that did not complete. */
     retryHistory: (taskId: string) => port.retryHistory?.(taskId),
+    rememberConversation: (projectId: string, taskId: string, executionId: string, rowId?: string) =>
+      port.rememberConversation?.(projectId, taskId, executionId, rowId),
     /**
      * Whether a facts read for this task's screen has arrived: its workers, result and messages are then what the machine
      * says, and an empty list means none. Null when this port does not say which tasks a facts read was for, so nothing waits.
@@ -835,13 +902,15 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
       return !!read?.has(taskId) && read.get(taskId) === (projected().tasks.find(t => t.id === taskId)?.executionId ?? null);
     },
     /** Reads again what a task's screen first waits for (its conversation, questions and facts), after that did not finish. */
-    retryFirstView: (projectId: string, taskId: string) => { firstViewPort.retryFirstView?.(taskId); void self.refreshProjectFacts(projectId, false); },
+    retryFirstView: (projectId: string, taskId: string) => { firstViewPort.retryFirstView?.(taskId); void self.refreshProjectFacts(projectId, false, taskId); },
     /** Reads the next older part of a conversation of which only the latest part is held. */
     loadEarlierHistory: (taskId: string, showAllTools?: () => boolean) => port.loadEarlierHistory?.(taskId, showAllTools),
+    loadLaterHistory: (taskId: string, latest?: boolean) => port.loadLaterHistory?.(taskId, latest),
     readReport: (taskId: string, reportId: string, cursor?: string) => {
       if (!port.readReport) return Promise.reject(new Error("Reports are not available on this machine."));
       return track(port.readReport(taskId, reportId, cursor));
     },
+    readReportTitle: (taskId: string, reportId: string) => port.readReport?.(taskId, reportId, undefined, 1),
     /** Reads one file of a checkout into its record, so the Code view and search can show it. */
     async loadSource(projectId: string, checkoutId: string, file: string) {
       const read = await port.readFile?.(checkoutId, file).catch(() => null);
@@ -861,6 +930,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     sideChat: port.sideChat,
     resultQa: port.resultQa,
     readReleaseLog: port.readReleaseLog,
+    readBranch: port.readBranch,
     projectRelease: port.projectRelease,
     /** The MCP catalog and its install wizard, or undefined where this port has none. Its drafts are never held here. */
     marketplace: (port as { marketplace?: MarketplacePort }).marketplace,

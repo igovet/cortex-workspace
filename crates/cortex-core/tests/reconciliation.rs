@@ -58,7 +58,11 @@ fn first_baseline_proves_no_net_checkout_change_only_with_current_verified_compl
         (false, false, false, false),
     ] {
         let initial = EvidenceSnapshot {
-            project_digest: Some(if matches_first { checkout.clone() } else { "b".repeat(64) }),
+            project_digest: Some(if matches_first {
+                checkout.clone()
+            } else {
+                "b".repeat(64)
+            }),
             incomplete,
             metadata_only,
             cap_reached,
@@ -67,24 +71,34 @@ fn first_baseline_proves_no_net_checkout_change_only_with_current_verified_compl
         // Exercise a current generation whose own baseline always matches, so
         // prior drift and incomplete initial coverage cannot be hidden by rework.
         let (_p, s, o, mut final_checkout) = setup_with_baseline(baseline(), Some(&initial));
-        let ready = |digest: &str| s.read(|db| {
-            first_baseline_matches_verified_checkout(db, "t", digest)
-        }).unwrap();
+        let ready = |digest: &str| {
+            s.read(|db| first_baseline_matches_verified_checkout(db, "t", digest))
+                .unwrap()
+        };
         assert!(!ready(&checkout));
         final_checkout.artifacts.insert("r".into(), "f".repeat(64));
         verify(&s, &o, &final_checkout, "pass", 0);
         assert!(!ready(&checkout));
         s.write(|db| {
-            submit_synthesis_tx(db, "t", &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done"}))?;
+            submit_synthesis_tx(
+                db,
+                "t",
+                &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done"}),
+            )?;
             complete_tx(db, "t", &final_checkout)?;
             Ok(())
-        }).unwrap();
-        assert_eq!(ready(&checkout), matches_first && !incomplete && !metadata_only && !cap_reached);
+        })
+        .unwrap();
+        assert_eq!(
+            ready(&checkout),
+            matches_first && !incomplete && !metadata_only && !cap_reached
+        );
         assert!(!ready(&"c".repeat(64)));
         s.write(|db| {
             lifecycle::event_tx(db, "t", "VERIFICATION_REVISED", json!({}))?;
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         assert!(!ready(&checkout));
     }
 }
@@ -125,18 +139,26 @@ fn synthesis_disclosures_conflicts_and_certified_completion() {
     let (_p, s, o, mut e) = setup();
     e.artifacts.insert("r".into(), "f".repeat(64));
     assert_eq!(
-        s.write(|db| submit_synthesis_tx(db, "t", &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Too soon"})))
-            .unwrap_err()
-            .code(),
+        s.write(|db| submit_synthesis_tx(
+            db,
+            "t",
+            &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Too soon"})
+        ))
+        .unwrap_err()
+        .code(),
         "synthesis_not_expected"
     );
     verify(&s, &o, &e, "pass", 0);
     s.write(|db|{db.execute("UPDATE runtime_nodes SET result_json=? WHERE task_id='t'",
         [json!({"report_ref":"r","report_digest":"f".repeat(64),"checks":[{"name":"Live check","outcome":"not_run","blocker":"No owner approval"}]}).to_string()])?;Ok(())}).unwrap();
     assert_eq!(
-        s.write(|db| submit_synthesis_tx(db, "t", &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done"})))
-            .unwrap_err()
-            .code(),
+        s.write(|db| submit_synthesis_tx(
+            db,
+            "t",
+            &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done"})
+        ))
+        .unwrap_err()
+        .code(),
         "synthesis_gaps_undisclosed"
     );
     let args = json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done","not_verified":[{"item":"Live check","description":"Live behavior","blocker":"Paid call not authorized"}]});
@@ -150,12 +172,16 @@ fn synthesis_disclosures_conflicts_and_certified_completion() {
         ] {
             let mut changed = args.clone();
             *changed.pointer_mut(path).unwrap() = json!(replacement);
-            assert_eq!(submit_synthesis_tx(db, "t", &changed).unwrap_err().code(), "synthesis_conflict");
+            assert_eq!(
+                submit_synthesis_tx(db, "t", &changed).unwrap_err().code(),
+                "synthesis_conflict"
+            );
         }
         let (count, evidence): (i64, String) = db.query_row(
             "SELECT count(*), json_extract(payload_json,'$.outcomes[0].evidence')
              FROM runtime_events WHERE task_id='t' AND type='SYNTHESIS_SUBMITTED'",
-            [], |row| Ok((row.get(0)?, row.get(1)?)),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         assert_eq!((count, evidence.as_str()), (1, "r"));
         Ok(())
@@ -198,20 +224,33 @@ fn synthesis_disclosures_conflicts_and_certified_completion() {
 fn legacy_synthesis_replay_cannot_introduce_new_evidence() {
     let project = Project::new();
     let store = project.open();
-    TaskMachine::new(&store).create("t", "goal", "owner").unwrap();
-    store.write(|db| {
-        db.execute("UPDATE runtime_tasks SET state='RECONCILING',synthesis='Done' WHERE task_id='t'", [])?;
-        let text = json!({"text":"Done","not_verified":[]});
-        let with_evidence = json!({"text":"Done","outcomes":[{"id":"goal","status":"done","evidence":"new"}]});
-        for has_event in [false, true] {
-            if has_event {
-                lifecycle::event_tx(db, "t", "SYNTHESIS_SUBMITTED", json!({"text":"Done"}))?;
+    TaskMachine::new(&store)
+        .create("t", "goal", "owner")
+        .unwrap();
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='RECONCILING',synthesis='Done' WHERE task_id='t'",
+                [],
+            )?;
+            let text = json!({"text":"Done","not_verified":[]});
+            let with_evidence =
+                json!({"text":"Done","outcomes":[{"id":"goal","status":"done","evidence":"new"}]});
+            for has_event in [false, true] {
+                if has_event {
+                    lifecycle::event_tx(db, "t", "SYNTHESIS_SUBMITTED", json!({"text":"Done"}))?;
+                }
+                assert_eq!(submit_synthesis_tx(db, "t", &text)?["recorded"], true);
+                assert_eq!(
+                    submit_synthesis_tx(db, "t", &with_evidence)
+                        .unwrap_err()
+                        .code(),
+                    "synthesis_conflict"
+                );
             }
-            assert_eq!(submit_synthesis_tx(db, "t", &text)?["recorded"], true);
-            assert_eq!(submit_synthesis_tx(db, "t", &with_evidence).unwrap_err().code(), "synthesis_conflict");
-        }
-        Ok(())
-    }).unwrap();
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -245,12 +284,44 @@ fn a_failed_verification_keeps_the_retained_cause_of_its_run() {
 #[test]
 fn runtime_exact_command_closes_gap_but_unrelated_or_failed_runs_do_not() {
     let (_p, s, o, e) = setup();
-    s.write(|db|{db.execute("UPDATE runtime_nodes SET result_json=? WHERE task_id='t'",
-        [json!({"checks":[{"name":"same","outcome":"unverified","command":["true"]},{"name":"other","outcome":"not_run","command":["false"]}]}).to_string()])?;Ok(())}).unwrap();
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_nodes SET result_json=? WHERE task_id='t' AND stage='execution'",
+            [json!({"project_digest":e.project_digest,"checks":[
+                {"name":"same","outcome":"not_run","command":["true"]},
+                {"name":"other","outcome":"not_run","command":["false"]},
+                {"name":"unknown","outcome":"unverified","command":["true"],"tool_call_ref":"unknown"},
+                {"name":"manual","outcome":"not_run"}
+            ]}).to_string()],
+        )?;
+        Ok(())
+    }).unwrap();
     verify(&s, &o, &e, "pass", 0);
     let open = s.read(|db| gaps(db, "t")).unwrap();
     assert!(!open.contains_key("same"));
     assert!(open.contains_key("other"));
+    assert!(open.contains_key("unknown"));
+    assert!(open.contains_key("manual"));
+    let disclosures = json!([
+        {"item":"other","blocker":"Unrelated command"},
+        {"item":"unknown","blocker":"Unknown execution"},
+        {"item":"manual","blocker":"Human observation"},
+        {"item":"same","blocker":"Waiting for the runtime"}
+    ]);
+    assert_eq!(
+        s.read(|db| disclosed(db, "t", "Result", &disclosures))
+            .unwrap_err()
+            .code(),
+        "not_verified_not_a_check"
+    );
+    s.write(|db| {
+        db.execute("UPDATE runtime_nodes SET result_json=json_set(result_json,'$.project_digest',?) WHERE task_id='t' AND stage='execution'",
+            ["b".repeat(64)])?;
+        assert!(gaps(db, "t")?.contains_key("same"));
+        db.execute("UPDATE runtime_nodes SET result_json=json_set(result_json,'$.project_digest',?) WHERE task_id='t' AND stage='execution'",
+            [e.project_digest.as_deref()])?;
+        Ok(())
+    }).unwrap();
     s.write(|db| {
         lifecycle::event_tx(
             db,
@@ -288,7 +359,9 @@ fn disclosure_labels_use_effective_language() {
         .unwrap();
         record_checks(&s, &["a"]);
         let gaps = json!([{"item":"a","description":"Exact label","blocker":"Exact reason"}]);
-        let body = s.read(|db| disclosed(db, "t", "Exact prose", &gaps)).unwrap();
+        let body = s
+            .read(|db| disclosed(db, "t", "Exact prose", &gaps))
+            .unwrap();
         assert_eq!(
             body,
             if expected {
@@ -407,7 +480,11 @@ fn reconciling_question_answer_returns_to_planning_and_cannot_skip_certification
         })
         .unwrap();
     assert!(s
-        .write(|db| submit_synthesis_tx(db, "t", &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Too soon"})))
+        .write(|db| submit_synthesis_tx(
+            db,
+            "t",
+            &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Too soon"})
+        ))
         .is_err());
     s.write(|db| {
         assert!(waits::answer_tx(
@@ -439,6 +516,671 @@ fn reconciling_question_answer_returns_to_planning_and_cannot_skip_certification
     e.artifacts.insert("r".into(), "f".repeat(64));
     s.write(|db| complete_tx(db, "t", &e)).unwrap();
 }
+fn approved_for_owner_close() -> (Project, Store, OwnerEpoch, EvidenceSnapshot) {
+    let (p, s, o, e) = approval_for_close();
+    verify(&s, &o, &e, "original-pass", 0);
+    (p, s, o, e)
+}
+
+fn approval_for_close() -> (Project, Store, OwnerEpoch, EvidenceSnapshot) {
+    let (p, s, o, mut e) = setup();
+    e.artifacts.extend([
+        ("r".into(), "f".repeat(64)),
+        ("review".into(), "e".repeat(64)),
+    ]);
+    s.write(|db| {
+        let approval = json!({"report_ref":"review","report_digest":"e".repeat(64),
+            "verdict":"APPROVE","review_digest":e.project_digest});
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES ('t',1,'_review_1','worker-code-reviewer','Review','[]','[]','review','completed','review-assignment',?)",
+            [approval.to_string()],
+        )?;
+        db.execute("INSERT INTO reports VALUES ('review','t','report','review.md','now')", [])?;
+        lifecycle::event_tx(db, "t", "WORKER_COMPLETED",
+            json!({"assignment_ref":"review-assignment","result":approval}))?;
+        Ok(())
+    }).unwrap();
+    (p, s, o, e)
+}
+
+#[test]
+fn owner_close_repeats_only_changed_comparison_inputs() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+    let file_identity = |path: &std::path::Path| {
+        let mode = path.metadata().unwrap().mode() & 0o777;
+        format!(
+            "file:{mode:o}:{:x}",
+            Sha256::digest(std::fs::read(path).unwrap())
+        )
+    };
+    for changed in [false, true] {
+        let (p, s, o, mut evidence) = approval_for_close();
+        let pairs = [["changed", "expected"], ["stable", "reference"]];
+        let commands = pairs.map(|[a, b]| {
+            vec![
+                "/usr/bin/cmp".into(),
+                "--".into(),
+                a.to_owned(),
+                b.to_owned(),
+            ]
+        });
+        for path in pairs.into_iter().flatten() {
+            std::fs::write(p.0.join(path), "old").unwrap();
+            evidence
+                .verification_files
+                .insert(path.to_owned(), "fixture-path-identity".into());
+            evidence
+                .task_files
+                .insert(path.to_owned(), file_identity(&p.0.join(path)));
+        }
+        let plan = json!({"verification":commands,"tasks":[]});
+        let retain_comparison = |db: &rusqlite::Transaction<'_>,
+                                 argv: &[String],
+                                 key: &str,
+                                 observed: &EvidenceSnapshot| {
+            let status = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .current_dir(&p.0)
+                .status()
+                .unwrap();
+            let observation = CommandObservation {
+                complete: true,
+                exit_code: status.code(),
+                receipt_ref: key.to_owned(),
+            };
+            let payload = json!({"tool_call_ref":key,"observed_checkout_digest":observed.project_digest,
+                "source_evidence":{"kind":"live_checkout","after_checkout_digest":observed.project_digest},
+                "observation":{"complete":true,"exit_code":status.code(),"output_truncated":false}});
+            lifecycle::request_tx(
+                db,
+                "t",
+                "native-verifier-output",
+                key,
+                "native_command_output",
+                &payload,
+                || Ok(payload.clone()),
+            )?;
+            retain_check_with_inputs_tx(
+                db,
+                "t",
+                &o,
+                key,
+                argv,
+                &observation,
+                observed,
+                Some(observed),
+            )
+        };
+        s.write(|db| {
+            db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id='t'", [plan.to_string()])?;
+            retain_comparison(db, &commands[0], "prior-affected", &evidence)?;
+            retain_comparison(db, &commands[1], "prior-stable", &evidence)?;
+            assert!(record_verification_tx(db, "t", &["prior-affected".into(), "prior-stable".into()], &evidence)?);
+            let q = skill_proposals::request(db, &p.0, "t", "coordinator", "q",
+                &json!({"question":"Close the task?","recommended":1,"options":["Close","Continue"],"request_key":"q"}))?;
+            assert!(waits::answer_tx(db, "t", q["question_id"].as_str().unwrap(), "Close", "text", Some("client"))?);
+            Ok(())
+        }).unwrap();
+        if changed {
+            for path in pairs[0] {
+                std::fs::write(p.0.join(path), "new").unwrap();
+                evidence
+                    .task_files
+                    .insert(path.to_owned(), file_identity(&p.0.join(path)));
+            }
+            evidence.project_digest = Some("b".repeat(64));
+        }
+        s.write(|db| {
+            let args = json!({"text":"Finished","outcomes":[{"id":"goal","status":"done","evidence":"r"}]});
+            let answer = lifecycle::reconciliation::submit_answer_tx(
+                db, "t", "coordinator", "close", &args, Some(&evidence),
+            )?;
+            assert_eq!(answer["state"], if changed { "VERIFYING" } else { "ANSWER_READY" });
+            if changed {
+                assert_eq!(verification_commands(db, "t", &plan)?, vec![commands[0].clone()]);
+                retain_comparison(db, &commands[0], "affected-rerun", &evidence)?;
+                assert!(record_verification_tx(db, "t", &["affected-rerun".into()], &evidence)?);
+            }
+            close_answer_tx(db, "t", &evidence)?;
+            assert_eq!(task_tx(db, "t")?.0, cortex_core::TaskState::Completed);
+            let observations: i64 = db.query_row("SELECT count(*) FROM runtime_requests WHERE actor='runtime-verifier' AND operation='verification_command'", [], |r| r.get(0))?;
+            assert_eq!(observations, if changed { 3 } else { 2 });
+            let payload: String = db.query_row("SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='ANSWER_SUBMITTED' ORDER BY id DESC LIMIT 1", [], |r| r.get(0))?;
+            let answer: Value = serde_json::from_str(&payload)?;
+            if changed {
+                assert_eq!(answer["owner_close"]["changed_paths"], json!(["changed","expected"]));
+                assert_eq!(answer["owner_close"]["invalidated_checks"][0]["receipt_ref"], "prior-affected");
+                assert_eq!(answer["owner_close"]["reused_checks"][0]["receipt_ref"], "prior-stable");
+                assert!(answer["text"].as_str().unwrap().contains("not independently reviewed"));
+            } else {
+                assert!(answer["owner_close"].is_null());
+            }
+            Ok(())
+        }).unwrap();
+    }
+}
+
+#[test]
+fn explicit_owner_close_reuses_or_rechecks_the_bound_bytes_without_a_reviewer() {
+    for (changed, code, final_drift) in [
+        (false, 0, false),
+        (true, 0, false),
+        (true, 1, false),
+        (false, 0, true),
+        (true, 0, true),
+    ] {
+        let variant = if changed { "drift" } else { "unchanged" };
+        if std::env::var("CORTEX_ORCH_F5")
+            .is_ok_and(|wanted| wanted != variant || code != 0 || final_drift)
+        {
+            continue;
+        }
+        let (p, s, o, mut e) = approved_for_owner_close();
+        let q = s.write(|db| skill_proposals::request(db, &p.0, "t", "coordinator", "q",
+            &json!({"question":"Close the task?","recommended":1,"options":["Close","Continue"],"request_key":"q"})
+        )).unwrap();
+        s.write(|db| {
+            assert!(waits::answer_tx(
+                db,
+                "t",
+                q["question_id"].as_str().unwrap(),
+                "Close",
+                "text",
+                Some("client")
+            )?);
+            Ok(())
+        })
+        .unwrap();
+        if changed {
+            e.project_digest = Some("b".repeat(64));
+        }
+        let args =
+            json!({"text":"Finished","outcomes":[{"id":"goal","status":"done","evidence":"r"}]});
+        let receipt = s.write(|db| {
+            lifecycle::reconciliation::submit_answer_tx(
+                db,
+                "t",
+                "coordinator",
+                "close",
+                &args,
+                Some(&e),
+            )
+        });
+        if let Err(error) = &receipt {
+            capture_owner_close(variant, &p, &s, Some(error.code()));
+        }
+        let receipt = receipt.unwrap();
+        assert_eq!(
+            receipt["state"],
+            if changed { "VERIFYING" } else { "ANSWER_READY" }
+        );
+        assert_eq!(
+            receipt,
+            s.write(|db| lifecycle::reconciliation::submit_answer_tx(
+                db,
+                "t",
+                "coordinator",
+                "close",
+                &args,
+                None
+            ))
+            .unwrap()
+        );
+        if changed {
+            s.write(|db| verification_preflight_tx(db, "t", &e))
+                .unwrap();
+            verify(&s, &o, &e, "fast-close-check", code);
+        }
+        if code == 0 {
+            if final_drift {
+                e.project_digest = Some("c".repeat(64));
+            }
+            s.write(|db| close_answer_tx(db, "t", &e)).unwrap();
+        }
+        let closed = code == 0 && !final_drift;
+        capture_owner_close(variant, &p, &s, None);
+        s.read(|db| {
+            let (state, _) = task_tx(db, "t")?;
+            assert_eq!(state, if closed { cortex_core::TaskState::Completed } else { cortex_core::TaskState::Planning });
+            let reviews: i64 = db.query_row("SELECT count(*) FROM runtime_nodes WHERE stage='review'", [], |r| r.get(0))?;
+            assert_eq!(reviews, 1);
+            let observations: i64 = db.query_row("SELECT count(*) FROM runtime_events WHERE type IN ('VERIFICATION_PASSED','VERIFICATION_FAILED')", [], |r| r.get(0))?;
+            assert_eq!(observations, if changed { 2 } else { 1 });
+            let synthesis: Option<String> = db.query_row("SELECT synthesis FROM runtime_tasks WHERE task_id='t'", [], |r| r.get(0))?;
+            assert_eq!(synthesis.as_deref().is_some_and(|s| s.contains("not independently reviewed")), changed && closed);
+            let (id, raw): (i64,String) = db.query_row("SELECT id,payload_json FROM runtime_events WHERE type IN ('VERIFICATION_PASSED','VERIFICATION_FAILED') ORDER BY id DESC LIMIT 1", [], |r| Ok((r.get(0)?,r.get(1)?)))?;
+            let payload: Value = serde_json::from_str(&raw)?;
+            assert_eq!(payload["owner_close_event"].is_number(), changed);
+            assert_eq!(retained_verification_pass(db, "t", id, &payload)?, !changed);
+            if code != 0 {
+                assert_eq!(payload["unresolved_commands"], json!([["true"]]));
+            }
+            Ok(())
+        }).unwrap();
+    }
+}
+
+fn capture_owner_close(variant: &str, project: &Project, store: &Store, refusal: Option<&str>) {
+    if std::env::var_os("CORTEX_ORCH_F5").is_none() {
+        return;
+    }
+    let evidence = store
+        .read(|db| {
+            let (state, _) = task_tx(db, "t")?;
+            let mut query = db.prepare(
+                "SELECT id,type,created_at,json_extract(payload_json,'$.question_id'),
+                    json_extract(payload_json,'$.state')
+             FROM runtime_events WHERE task_id='t' AND type IN (
+                 'USER_ANSWER_RECEIVED','VERIFICATION_PASSED','VERIFICATION_FAILED',
+                 'VERIFICATION_OWNER_CLOSE_RECORDED','TASK_STATE_CHANGED')
+             ORDER BY id",
+            )?;
+            let boundaries = query
+                .query_map([], |r| {
+                    Ok(json!({
+                        "id":r.get::<_, i64>(0)?,
+                        "type":r.get::<_, String>(1)?,
+                        "at":r.get::<_, String>(2)?,
+                        "question":r.get::<_, Option<String>>(3)?,
+                        "state":r.get::<_, Option<String>>(4)?,
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let answers: Vec<_> = boundaries
+                .iter()
+                .filter(|e| e["type"] == "USER_ANSWER_RECEIVED")
+                .collect();
+            assert_eq!(answers.len(), 1);
+            assert!(answers[0]["question"].is_string());
+            Ok(json!({
+                "state":state.as_str(),
+                "owner_intervention_count":answers.len(),
+                "owner_interventions":answers,
+                "event_boundaries":boundaries
+            }))
+        })
+        .unwrap();
+    println!(
+        "orchestration_slice {}",
+        json!({
+            "scenario":if variant == "drift" {"F5b-drift"} else {"F5a-unchanged"},
+            "runtime_task":"t",
+            "run_id":project.0.file_name().unwrap().to_string_lossy(),
+            "input":"seeded approval, checkout digests, and check receipts; real task-store transition",
+            "refusal":refusal,
+            "total_duration_ms":Value::Null,
+            "observed_orchestration_wait_ms":Value::Null,
+            "model_dispatch_count":Value::Null,
+            "evidence":evidence
+        })
+    );
+}
+
+#[test]
+fn owner_as_is_choice_survives_a_failed_recheck_without_inventing_a_handoff() {
+    let (p, s, o, mut evidence) = approved_for_owner_close();
+    let question = s
+        .write(|db| {
+            skill_proposals::request(
+                db,
+                &p.0,
+                "t",
+                "coordinator",
+                "q",
+                &json!({"question":"Как поступить со статьями?","recommended":1,
+            "options":["Не трогать статьи, закрыть задачу","Обновить статьи"],"request_key":"q"}),
+            )
+        })
+        .unwrap();
+    s.write(|db| {
+        assert!(waits::answer_tx(db, "t", question["question_id"].as_str().unwrap(),
+            "Не трогать статьи, закрыть задачу", "elicitation", Some("client"))?);
+        let repeated = skill_proposals::request(db, &p.0, "t", "coordinator", "q-repeated",
+            &json!({"question":"Что делать с результатом после новой проверки?",
+                "recommended":1,"options":["Закрыть задачу","Исправлять тесты"],"request_key":"q-repeated"}));
+        assert_eq!(repeated.unwrap_err().code(), "owner_close_decision_already_recorded");
+        Ok(())
+    }).unwrap();
+    evidence.project_digest = Some("b".repeat(64));
+    let args = json!({"text":"Finished","outcomes":[{"id":"goal","status":"done","evidence":"r"}]});
+    s.write(|db| {
+        let answer = lifecycle::reconciliation::submit_answer_tx(
+            db,
+            "t",
+            "coordinator",
+            "close",
+            &args,
+            Some(&evidence),
+        )?;
+        assert_eq!(answer["state"], "VERIFYING");
+        Ok(())
+    })
+    .unwrap();
+    verify(&s, &o, &evidence, "close-check", 1);
+    s.write(|db| {
+        assert_eq!(task_tx(db, "t")?.0, cortex_core::TaskState::AnswerReady);
+        close_answer_tx(db, "t", &evidence)?;
+        assert_eq!(task_tx(db, "t")?.0, cortex_core::TaskState::Completed);
+        let latest: String = db.query_row(
+            "SELECT type FROM runtime_events WHERE task_id='t'
+             AND type IN ('VERIFICATION_PASSED','VERIFICATION_FAILED') ORDER BY id DESC LIMIT 1",
+            [], |r| r.get(0),
+        )?;
+        assert_eq!(latest, "VERIFICATION_FAILED");
+        let handoff: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='VERIFICATION_HANDOFF_RECEIVED')",
+            [], |r| r.get(0),
+        )?;
+        assert!(!handoff);
+        let synthesis: String = db.query_row("SELECT synthesis FROM runtime_tasks WHERE task_id='t'", [], |r| r.get(0))?;
+        assert!(synthesis.contains("failed checks"));
+        assert!(synthesis.contains("true"));
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn changed_bytes_require_an_actual_finish_choice_and_preserve_unverified_checks() {
+    for (answer, expected) in [
+        (None, "direct_answer_not_allowed"),
+        (Some("Continue"), "answer_project_revision_changed"),
+        (Some("Close"), "synthesis_gaps_undisclosed"),
+    ] {
+        let (p, s, _, mut e) = approved_for_owner_close();
+        let q = s.write(|db| skill_proposals::request(db, &p.0, "t", "coordinator", "q",
+            &json!({"question":"Close the task?","recommended":1,"options":["Close","Continue"],"request_key":"q"})
+        )).unwrap();
+        s.write(|db| {
+            db.execute("UPDATE runtime_nodes SET result_json=json_set(result_json,'$.checks',json(?)) WHERE node_id='work'",
+                [json!([{"name":"Additional check","outcome":"unverified","command":["true"]}]).to_string()])?;
+            if let Some(answer) = answer {
+                assert!(waits::answer_tx(db,"t",q["question_id"].as_str().unwrap(),answer,"text",Some("client"))?);
+            }
+            Ok(())
+        }).unwrap();
+        e.project_digest = Some("b".repeat(64));
+        let args =
+            json!({"text":"Finished","outcomes":[{"id":"goal","status":"done","evidence":"r"}]});
+        assert_eq!(
+            s.write(|db| lifecycle::reconciliation::submit_answer_tx(
+                db,
+                "t",
+                "coordinator",
+                "close",
+                &args,
+                Some(&e)
+            ))
+            .unwrap_err()
+            .code(),
+            expected
+        );
+        if answer == Some("Close") {
+            s.read(|db| {
+                assert_eq!(
+                    answer_gaps(db, "t", Some(&e))?
+                        .into_values()
+                        .collect::<Vec<_>>(),
+                    ["Additional check"]
+                );
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn owner_answers_to_unrelated_or_mixed_questions_cannot_waive_review() {
+    for (question, options, answer) in [
+        ("Close the file?", json!(["Close", "Continue"]), "Close"),
+        (
+            "Close the file?",
+            json!(["Close", "Continue"]),
+            "Yes, close it",
+        ),
+        ("Close the task?", json!(["Yes", "No", "Continue"]), "Yes"),
+        (
+            "Я отвечаю «закрыть», но после последней проверки файлы менялись. Что делать?",
+            json!(["Прогнать только быструю проверку, без ревью", "Продолжить"]),
+            "Прогнать только быструю проверку, без ревью",
+        ),
+    ] {
+        let (p, s, _, mut e) = approved_for_owner_close();
+        let q = s.write(|db| skill_proposals::request(db, &p.0, "t", "coordinator", "q",
+            &json!({"question":question,"recommended":1,"options":options,"request_key":"q"})
+        )).unwrap();
+        s.write(|db| {
+            assert!(waits::answer_tx(
+                db,
+                "t",
+                q["question_id"].as_str().unwrap(),
+                answer,
+                "text",
+                Some("client")
+            )?);
+            assert_eq!(
+                answer_grounds(db, "t")?,
+                Some("answered_after_verification")
+            );
+            Ok(())
+        })
+        .unwrap();
+        e.project_digest = Some("b".repeat(64));
+        let args =
+            json!({"text":"Finished","outcomes":[{"id":"goal","status":"done","evidence":"r"}]});
+        assert_eq!(
+            s.write(|db| lifecycle::reconciliation::submit_answer_tx(
+                db,
+                "t",
+                "coordinator",
+                "close",
+                &args,
+                Some(&e)
+            ))
+            .unwrap_err()
+            .code(),
+            "answer_project_revision_changed"
+        );
+    }
+}
+
+#[test]
+fn owner_can_explicitly_choose_close_in_free_text() {
+    for (question, answer) in [
+        ("Закрыть задачу?", "да, закрыть"),
+        ("Закрыть задачу?", "да закрыть"),
+        ("Close the task?", "Yes, close it"),
+    ] {
+        let (p, s, _, mut e) = approved_for_owner_close();
+        let q = s
+            .write(|db| {
+                skill_proposals::request(
+                    db,
+                    &p.0,
+                    "t",
+                    "coordinator",
+                    "q",
+                    &json!({"question":question,"recommended":1,
+                "options":["Close","Continue"],"request_key":"q"}),
+                )
+            })
+            .unwrap();
+        e.project_digest = Some("b".repeat(64));
+        s.write(|db| {
+            assert!(waits::answer_tx(db, "t", q["question_id"].as_str().unwrap(),
+                answer, "text", Some("client"))?);
+            let args = json!({"text":"Finished","outcomes":[{"id":"goal","status":"done","evidence":"r"}]});
+            let receipt = lifecycle::reconciliation::submit_answer_tx(
+                db, "t", "coordinator", "close", &args, Some(&e)
+            )?;
+            assert_eq!(receipt["state"], "VERIFYING");
+            Ok(())
+        }).unwrap();
+    }
+}
+
+#[test]
+fn selected_close_as_is_option_is_typed_and_replay_safe() {
+    let (p, s, _, mut e) = approved_for_owner_close();
+    let q = s
+        .write(|db| {
+            skill_proposals::request(
+                db,
+                &p.0,
+                "t",
+                "coordinator",
+                "q-typed-close",
+                &json!({"question":"What should I do?",
+                    "options":["Close as is","Continue"],"recommended":1,"request_key":"q-typed-close"}),
+            )
+        })
+        .unwrap();
+    let qid = q["question_id"].as_str().unwrap().to_owned();
+    e.project_digest = Some("b".repeat(64));
+    s.write(|db| {
+        assert!(waits::answer_selected_tx(
+            db, "t", &qid, "Close as is", "text", Some("client"), Some(0)
+        )?);
+        let payload: String = db.query_row(
+            "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='USER_ANSWER_RECEIVED' ORDER BY id DESC LIMIT 1",
+            [], |r| r.get(0))?;
+        let payload: Value = serde_json::from_str(&payload)?;
+        assert_eq!(payload["selected_option_index"], json!(0));
+        let args = json!({"text":"Finished","outcomes":[{"id":"goal","status":"done","evidence":"r"}]});
+        let receipt = lifecycle::reconciliation::submit_answer_tx(
+            db, "t", "coordinator", "close-typed", &args, Some(&e)
+        )?;
+        assert_eq!(receipt["state"], "VERIFYING");
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn owner_close_requires_the_prior_verification_receipt() {
+    let (p, s, _, mut e) = approved_for_owner_close();
+    let q = s
+        .write(|db| {
+            skill_proposals::request(
+                db,
+                &p.0,
+                "t",
+                "coordinator",
+                "q",
+                &json!({"question":"Завершаем задачу?","recommended":1,
+            "options":["Закрыть задачу","Продолжить"],"request_key":"q"}),
+            )
+        })
+        .unwrap();
+    s.write(|db| {
+        assert!(waits::answer_tx(
+            db,
+            "t",
+            q["question_id"].as_str().unwrap(),
+            "Закрыть задачу",
+            "text",
+            Some("client")
+        )?);
+        assert_eq!(answer_grounds(db, "t")?, Some("owner_closed"));
+        db.execute(
+            "DELETE FROM runtime_requests WHERE task_id='t' AND operation='verification_command'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let args = json!({"text":"Finished","outcomes":[{"id":"goal","status":"done","evidence":"r"}]});
+    assert_eq!(
+        s.write(|db| lifecycle::reconciliation::submit_answer_tx(
+            db,
+            "t",
+            "coordinator",
+            "close",
+            &args,
+            Some(&e)
+        ))
+        .unwrap_err()
+        .code(),
+        "completion_verification_missing"
+    );
+    e.project_digest = Some("b".repeat(64));
+    assert_eq!(
+        s.write(|db| lifecycle::reconciliation::submit_answer_tx(
+            db,
+            "t",
+            "coordinator",
+            "close",
+            &args,
+            Some(&e)
+        ))
+        .unwrap_err()
+        .code(),
+        "answer_project_revision_changed"
+    );
+}
+
+#[test]
+fn owner_close_requires_the_exact_reviewer_assignment() {
+    for event_assignment in [None, Some("other-assignment")] {
+        let (p, s, _, mut e) = approved_for_owner_close();
+        let q = s
+            .write(|db| {
+                skill_proposals::request(
+                    db,
+                    &p.0,
+                    "t",
+                    "coordinator",
+                    "q",
+                    &json!({"question":"Close the task?","recommended":1,
+                "options":["Close","Continue"],"request_key":"q"}),
+                )
+            })
+            .unwrap();
+        s.write(|db| {
+            assert!(waits::answer_tx(
+                db,
+                "t",
+                q["question_id"].as_str().unwrap(),
+                "Close",
+                "text",
+                Some("client")
+            )?);
+            db.execute(
+                "UPDATE runtime_events SET payload_json=json_set(payload_json,'$.assignment_ref',?)
+                 WHERE task_id='t' AND type='WORKER_COMPLETED'",
+                [event_assignment],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        e.project_digest = Some("b".repeat(64));
+        let args =
+            json!({"text":"Finished","outcomes":[{"id":"goal","status":"done","evidence":"r"}]});
+        assert_eq!(
+            s.write(|db| lifecycle::reconciliation::submit_answer_tx(
+                db,
+                "t",
+                "coordinator",
+                "close",
+                &args,
+                Some(&e)
+            ))
+            .unwrap_err()
+            .code(),
+            "completion_review_missing"
+        );
+        s.read(|db| {
+            assert_eq!(task_tx(db, "t")?.0, cortex_core::TaskState::Planning);
+            let submitted: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id='t' AND type='ANSWER_SUBMITTED')",
+                [], |r| r.get(0),
+            )?;
+            assert!(!submitted);
+            Ok(())
+        }).unwrap();
+    }
+}
+
 #[test]
 fn released_answer_with_changed_project_fails_without_fabricated_certification() {
     let (p, s, o, e) = setup();
@@ -475,7 +1217,12 @@ fn released_answer_with_changed_project_fails_without_fabricated_certification()
     let args = json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Explained","request_key":"answer"});
     assert_eq!(
         s.write(|db| lifecycle::reconciliation::submit_answer_tx(
-            db, "t", "coordinator", "answer", &args, Some(&changed),
+            db,
+            "t",
+            "coordinator",
+            "answer",
+            &args,
+            Some(&changed),
         ))
         .unwrap_err()
         .code(),
@@ -630,8 +1377,16 @@ fn failed_verification_survives_multiple_plan_revisions_until_exact_pass() {
     .unwrap();
 
     // A repair plan that keeps the exact command is accepted.
-    s.write(|db| lifecycle::plan::accept_tx(db, "t", "coordinator", "repair-r1", &support::with_goal(&plan_with)))
-        .unwrap();
+    s.write(|db| {
+        lifecycle::plan::accept_tx(
+            db,
+            "t",
+            "coordinator",
+            "repair-r1",
+            &support::with_goal(&plan_with),
+        )
+    })
+    .unwrap();
 
     // Another replan before verification cannot make the previous revision's failure disappear.
     s.write(|db| {
@@ -643,12 +1398,31 @@ fn failed_verification_survives_multiple_plan_revisions_until_exact_pass() {
     })
     .unwrap();
     let accepted = s
-        .write(|db| lifecycle::plan::accept_tx(db, "t", "coordinator", "drop-r2", &support::with_goal(&plan_without)))
+        .write(|db| {
+            lifecycle::plan::accept_tx(
+                db,
+                "t",
+                "coordinator",
+                "drop-r2",
+                &support::with_goal(&plan_without),
+            )
+        })
         .unwrap();
     assert_eq!(accepted["verification_kept_by_runtime"][0]["argv"], argv);
-    let stored: String = s.read(|db| Ok(db.query_row("SELECT plan_json FROM runtime_tasks WHERE task_id='t'", [], |r| r.get(0))?)).unwrap();
+    let stored: String = s
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT plan_json FROM runtime_tasks WHERE task_id='t'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
     let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
-    assert_eq!(stored["verification"], json!([["cargo","test","-p","fixture-unit"], argv]));
+    assert_eq!(
+        stored["verification"],
+        json!([["cargo", "test", "-p", "fixture-unit"], argv])
+    );
 
     // The exact command later passes, allowing a subsequent plan to remove it.
     s.write(|db| {
@@ -671,7 +1445,13 @@ fn failed_verification_survives_multiple_plan_revisions_until_exact_pass() {
     })
     .unwrap();
     s.write(|db| {
-        lifecycle::plan::accept_tx(db, "t", "coordinator", "drop-after-pass", &support::with_goal(&plan_without))
+        lifecycle::plan::accept_tx(
+            db,
+            "t",
+            "coordinator",
+            "drop-after-pass",
+            &support::with_goal(&plan_without),
+        )
     })
     .unwrap();
 }
@@ -692,9 +1472,20 @@ fn a_legacy_failed_run_keeps_commands_without_receipts() {
     let mut shortened = plan.clone();
     shortened["verification"] = json!([["cargo", "check"]]);
     let kept = store
-        .write(|db| lifecycle::plan::accept_tx(db, "t", "coordinator", "drop", &support::with_goal(&shortened)))
+        .write(|db| {
+            lifecycle::plan::accept_tx(
+                db,
+                "t",
+                "coordinator",
+                "drop",
+                &support::with_goal(&shortened),
+            )
+        })
         .unwrap();
-    assert_eq!(kept["verification_kept_by_runtime"], json!([{"argv":["cargo","test"],"reason":"failed_check"}]));
+    assert_eq!(
+        kept["verification_kept_by_runtime"],
+        json!([{"argv":["cargo","test"],"reason":"failed_check"}])
+    );
 }
 
 #[test]
@@ -929,16 +1720,32 @@ fn consultation_requires_a_question_and_new_basis_but_replays_the_same_key() {
         json!({"reason":proposal["reason"]}),
         json!({"question":proposal["question"],"reason":"  "}),
     ] {
-        assert_eq!(request("invalid", &invalid).unwrap_err().code(), "consultation_question_and_reason_required");
+        assert_eq!(
+            request("invalid", &invalid).unwrap_err().code(),
+            "consultation_question_and_reason_required"
+        );
     }
     let first = request("first-escalation", &proposal).unwrap();
     assert_eq!(request("first-escalation", &proposal).unwrap(), first);
-    assert_eq!(request("same-under-new-key", &proposal).unwrap_err().code(), "consultation_request_already_recorded");
-    assert_eq!(request("whitespace", &json!({"question":" What  changes the decision?  ",
-        "reason":proposal["reason"],"report_ids":["report-not-in-this-task"]})).unwrap_err().code(),
-        "consultation_request_already_recorded");
+    assert_eq!(
+        request("same-under-new-key", &proposal).unwrap_err().code(),
+        "consultation_request_already_recorded"
+    );
+    assert_eq!(
+        request(
+            "whitespace",
+            &json!({"question":" What  changes the decision?  ",
+        "reason":proposal["reason"],"report_ids":["report-not-in-this-task"]})
+        )
+        .unwrap_err()
+        .code(),
+        "consultation_request_already_recorded"
+    );
     let changed = json!({"question":proposal["question"],"reason":"The result changed after the chosen procedure"});
-    assert_eq!(request("new-basis", &changed).unwrap_err().code(), "consultation_request_pending");
+    assert_eq!(
+        request("new-basis", &changed).unwrap_err().code(),
+        "consultation_request_pending"
+    );
     s.write(|db| {
         propose_replan_tx(db, "t", "coordinator", "scope", "scope_request", &json!({"scope":["src"]}))?;
         settle_recovery_tx(db, "t", cortex_core::TaskState::Planning)?;
@@ -951,7 +1758,10 @@ fn consultation_requires_a_question_and_new_basis_but_replays_the_same_key() {
         assert!(raw.contains("What changes the decision?"));
         Ok(())
     }).unwrap();
-    assert_eq!(request("new-basis", &changed).unwrap()["decision"], "senior_consultation");
+    assert_eq!(
+        request("new-basis", &changed).unwrap()["decision"],
+        "senior_consultation"
+    );
 }
 
 fn with_outcomes(s: &Store) {
@@ -981,34 +1791,48 @@ fn a_synthesis_with_an_unmet_goal_outcome_is_refused_and_a_met_goal_completes() 
     };
     assert_eq!(refused(json!({"text":"Done"})), "final_outcomes_required");
     assert_eq!(
-        refused(json!({"text":"Done","outcomes":[{"id":"prepare","status":"done","evidence":"r"}]})),
+        refused(
+            json!({"text":"Done","outcomes":[{"id":"prepare","status":"done","evidence":"r"}]})
+        ),
         "final_outcomes_required"
     );
     assert_eq!(
-        refused(json!({"text":"Done","outcomes":[{"id":"prepare","status":"done","evidence":"r"},
-            {"id":"push","status":"done","evidence":"r"},{"id":"other","status":"done","evidence":"r"}]})),
+        refused(
+            json!({"text":"Done","outcomes":[{"id":"prepare","status":"done","evidence":"r"},
+            {"id":"push","status":"done","evidence":"r"},{"id":"other","status":"done","evidence":"r"}]})
+        ),
         "final_outcome_unknown"
     );
     assert_eq!(
-        refused(json!({"text":"Push not done","outcomes":[{"id":"prepare","status":"done","evidence":"r"},
-            {"id":"push","status":"not_done"}]})),
+        refused(
+            json!({"text":"Push not done","outcomes":[{"id":"prepare","status":"done","evidence":"r"},
+            {"id":"push","status":"not_done"}]})
+        ),
         "completion_goal_not_met"
     );
     assert_eq!(
-        refused(json!({"text":"Done","outcomes":[{"id":"prepare","status":"done","evidence":"r"},
-            {"id":"push","status":"done"}]})),
+        refused(
+            json!({"text":"Done","outcomes":[{"id":"prepare","status":"done","evidence":"r"},
+            {"id":"push","status":"done"}]})
+        ),
         "final_outcome_evidence_required"
     );
     // Unfinished work is not a check gap.
     assert_eq!(
-        refused(json!({"text":"Done","not_verified":[{"item":"Push to GitHub","blocker":"Not done"}],
-            "outcomes":[{"id":"prepare","status":"done","evidence":"r"},{"id":"push","status":"done","evidence":"r"}]})),
+        refused(
+            json!({"text":"Done","not_verified":[{"item":"Push to GitHub","blocker":"Not done"}],
+            "outcomes":[{"id":"prepare","status":"done","evidence":"r"},{"id":"push","status":"done","evidence":"r"}]})
+        ),
         "not_verified_not_a_check"
     );
     // Nothing was recorded by the refusals; the met goal completes.
     assert_eq!(
-        s.read(|db| Ok(db.query_row("SELECT count(*) FROM runtime_events WHERE type='SYNTHESIS_SUBMITTED'", [], |r| r.get::<_, i64>(0))?))
-            .unwrap(),
+        s.read(|db| Ok(db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE type='SYNTHESIS_SUBMITTED'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?))
+        .unwrap(),
         0
     );
     s.write(|db| {
@@ -1017,7 +1841,10 @@ fn a_synthesis_with_an_unmet_goal_outcome_is_refused_and_a_met_goal_completes() 
     })
     .unwrap();
     s.write(|db| complete_tx(db, "t", &e)).unwrap();
-    assert_eq!(s.write(|db| Ok(task_tx(db, "t")?.0)).unwrap(), cortex_core::TaskState::Completed);
+    assert_eq!(
+        s.write(|db| Ok(task_tx(db, "t")?.0)).unwrap(),
+        cortex_core::TaskState::Completed
+    );
 }
 /// complete_tx reads the goal itself: a recorded final result whose outcome is not
 /// done (or that leaves a plan outcome out) never completes.
@@ -1033,8 +1860,16 @@ fn completion_refuses_a_recorded_result_that_leaves_the_goal_unmet() {
         json!([{"id":"prepare","status":"done","evidence":"r"},{"id":"push","status":"not_done"}]),
     ] {
         s.write(|db| {
-            db.execute("UPDATE runtime_tasks SET synthesis='Done' WHERE task_id='t'", [])?;
-            lifecycle::event_tx(db, "t", "SYNTHESIS_SUBMITTED", json!({"text":"Done","outcomes":outcomes}))?;
+            db.execute(
+                "UPDATE runtime_tasks SET synthesis='Done' WHERE task_id='t'",
+                [],
+            )?;
+            lifecycle::event_tx(
+                db,
+                "t",
+                "SYNTHESIS_SUBMITTED",
+                json!({"text":"Done","outcomes":outcomes}),
+            )?;
             Ok(())
         })
         .unwrap();
@@ -1060,7 +1895,14 @@ fn an_answer_after_planned_work_needs_outcomes_and_discloses_an_owner_closed_gap
         })
         .unwrap();
     s.write(|db| {
-        assert!(waits::answer_tx(db, "t", q["question_id"].as_str().unwrap(), "Close as is", "text", Some("client"))?);
+        assert!(waits::answer_tx(
+            db,
+            "t",
+            q["question_id"].as_str().unwrap(),
+            "Close as is",
+            "text",
+            Some("client")
+        )?);
         Ok(())
     })
     .unwrap();
@@ -1070,11 +1912,28 @@ fn an_answer_after_planned_work_needs_outcomes_and_discloses_an_owner_closed_gap
                 &json!({"text":"Prepared; the push was not done","request_key":key,"outcomes":outcomes}), Some(&e))
         })
     };
-    assert_eq!(answer("a1", Value::Null).unwrap_err().code(), "final_outcomes_required");
-    answer("a2", json!([{"id":"prepare","status":"done","evidence":"r"},{"id":"push","status":"not_done"}])).unwrap();
+    assert_eq!(
+        answer("a1", Value::Null).unwrap_err().code(),
+        "final_outcomes_required"
+    );
+    answer(
+        "a2",
+        json!([{"id":"prepare","status":"done","evidence":"r"},{"id":"push","status":"not_done"}]),
+    )
+    .unwrap();
     let text: String = s
-        .read(|db| Ok(db.query_row("SELECT synthesis FROM runtime_tasks WHERE task_id='t'", [], |r| r.get(0))?))
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT synthesis FROM runtime_tasks WHERE task_id='t'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
         .unwrap();
-    assert!(text.contains("## Goal not fully met (owner's decision)") && text.contains("pushed to GitHub"), "{text}");
+    assert!(
+        text.contains("## Goal not fully met (owner's decision)")
+            && text.contains("pushed to GitHub"),
+        "{text}"
+    );
     s.write(|db| complete_tx(db, "t", &e)).unwrap();
 }

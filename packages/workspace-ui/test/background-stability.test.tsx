@@ -86,13 +86,13 @@ const nodes = (root: Element) => [root, ...root.querySelectorAll("*")];
 const allConnected = (list: Element[]) => list.every(n => n.isConnected);
 
 describe("a background update keeps every screen as the owner left it", () => {
-  it("Conversation: the open workers menu, the scrolled / suggestions with their highlight, the typed text and its focus", async () => {
+  it("Conversation: the open Work details dock, the scrolled / suggestions with their highlight, the typed text and its focus", async () => {
     const p = await mount("/m/<M>/t/c-work");
     const all_ = $<HTMLButtonElement>(".ws-team-all")!;
     all_.click(); await settle();
-    const team = document.getElementById(all_.getAttribute("popovertarget")!)!;
-    const teamOpen = team.matches(":popover-open");
-    const teamRows = all(".wrow", team);
+    const team = document.getElementById(all_.getAttribute("aria-controls")!)!;
+    expect(team.hidden).toBe(false);
+    const teamRows = all(".work-dock-worker", team);
     expect(teamRows.length).toBeGreaterThan(0);
     const field = $<HTMLTextAreaElement>(".dock textarea")!;
     type(field, "/"); await settle();
@@ -111,7 +111,7 @@ describe("a background update keeps every screen as the owner left it", () => {
     await background(p, "c-work", () => {
       expect($(".ws-team-all")).toBe(all_);
       expect(team.isConnected).toBe(true);
-      expect(team.matches(":popover-open")).toBe(teamOpen);
+      expect(team.hidden).toBe(false);
       expect(allConnected(teamRows)).toBe(true);
       expect($('[role="listbox"]')).toBe(list);
       expect(allConnected(before)).toBe(true);
@@ -152,9 +152,9 @@ describe("a background update keeps every screen as the owner left it", () => {
     const goal = $<HTMLButtonElement>(".ws-goal-toggle")!;
     goal.click(); await settle();
     expect(goal.getAttribute("aria-expanded")).toBe("true");
-    const fold = $<HTMLButtonElement>("button.fold");
+    const fold = $<HTMLButtonElement>(".livepane button.fold");
     fold?.click(); await settle();
-    const step = all<HTMLButtonElement>("button.step-row")[0];
+    const step = all<HTMLButtonElement>(".livepane button.step-row")[0];
     step.click(); await settle();
     expect(step.getAttribute("aria-expanded")).toBe("true");
     const stream = $<HTMLElement>(".stream")!;
@@ -198,9 +198,9 @@ describe("a background update keeps every screen as the owner left it", () => {
     $(".flist")!.scrollTop = 90;
     $(".dview")!.scrollTop = 500;
 
-    $<HTMLAnchorElement>(".td-back")!.click(); await settle();
+    $<HTMLButtonElement>('.titlebar button[aria-label="Work panel"]')!.click(); await settle();
     expect($(".dview")).toBeNull();
-    $<HTMLAnchorElement>('a.td-link[href$="/changes"]')!.click(); await settle();
+    $<HTMLAnchorElement>('a.task-changes-toggle[href$="/changes"]')!.click(); await settle();
 
     expect([$(".flist")!.scrollTop, $(".dview")!.scrollTop]).toEqual([90, 500]);
   });
@@ -220,9 +220,9 @@ describe("a background update keeps every screen as the owner left it", () => {
     scrolledTo(body, 420);
     expect(body.scrollHeight).toBeGreaterThan(body.clientHeight);
 
-    $<HTMLAnchorElement>(".td-back")!.click(); await settle();
+    $<HTMLButtonElement>('.titlebar button[aria-label="Work panel"]')!.click(); await settle();
     expect(body.isConnected).toBe(false);
-    $<HTMLAnchorElement>('a.td-link[href$="/changes"]')!.click(); await settle();
+    $<HTMLAnchorElement>('a.task-changes-toggle[href$="/changes"]')!.click(); await settle();
 
     expect($(selector)!.scrollTop).toBe(420);
   });
@@ -237,12 +237,15 @@ describe("a background update keeps every screen as the owner left it", () => {
       // Latest stands in the worker's dock exactly while the feed does not follow.
       const latest = () => $<HTMLButtonElement>(".dock-w .new-pill");
       const pick = async (id: string) => {
-        $<HTMLButtonElement>(`.ws-worker-pop [data-worker="${id}"]`)!.click();
+        document.querySelector<HTMLButtonElement>(".dock-worker-back")!.click(); await settle();
+        $<HTMLAnchorElement>(`.dock-worker-directory [data-worker="${id}"]`)!.click();
         await settle();
       };
-      const other = [...document.querySelectorAll<HTMLElement>(".ws-worker-pop [data-worker]")]
+      document.querySelector<HTMLButtonElement>(".dock-worker-back")!.click(); await settle();
+      const other = [...document.querySelectorAll<HTMLElement>(".dock-worker-directory [data-worker]")]
         .map(option => option.dataset.worker!).find(id => !["w-be2", "verification", "cortex"].includes(id))!;
       expect(other).toBeDefined();
+      $<HTMLAnchorElement>('.dock-worker-directory [data-worker="w-be2"]')!.click(); await settle();
       expect(stream().scrollTop).toBe(3800);
       scrolledTo(stream(), 250);
       await pick(other);

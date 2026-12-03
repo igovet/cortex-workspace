@@ -208,7 +208,9 @@ impl Observer {
             .arg(st.socket())
             .arg(endpoint.join("service.sock"));
         if st.peer_timing {
-            command.arg(st.scratch.join("peer.trace")).arg(st.scratch.join("sqlite.trace"));
+            command
+                .arg(st.scratch.join("peer.trace"))
+                .arg(st.scratch.join("sqlite.trace"));
             if let Some(arm) = &st.history_delivery {
                 command.arg(arm);
             }

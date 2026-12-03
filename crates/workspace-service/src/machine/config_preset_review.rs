@@ -64,7 +64,13 @@ fn user_documents(bytes: &[Option<Vec<u8>>; 4]) -> Option<[Value; 2]> {
     Some([read(0)?, read(1)?])
 }
 
-fn walk(shipped: &Value, yours: Option<&Value>, file: usize, path: &mut Vec<String>, out: &mut Vec<Entry>) {
+fn walk(
+    shipped: &Value,
+    yours: Option<&Value>,
+    file: usize,
+    path: &mut Vec<String>,
+    out: &mut Vec<Entry>,
+) {
     if yours == Some(shipped) {
         return;
     }
@@ -89,7 +95,13 @@ fn walk(shipped: &Value, yours: Option<&Value>, file: usize, path: &mut Vec<Stri
 fn differences(shipped: &[Value; 2], yours: &[Value; 2]) -> Vec<Entry> {
     let mut out = vec![];
     for file in 0..2 {
-        walk(&shipped[file], Some(&yours[file]), file, &mut vec![], &mut out);
+        walk(
+            &shipped[file],
+            Some(&yours[file]),
+            file,
+            &mut vec![],
+            &mut out,
+        );
     }
     out
 }
@@ -127,7 +139,9 @@ fn review_with_payloads(config: &crate::Config, payloads: &[Vec<u8>; 2]) -> Resu
     let shipped = shipped_revision([&payloads[0], &payloads[1]]);
     let revisions = json!({"routing":write::token(bytes[0].as_deref()),"user_defaults":write::token(bytes[1].as_deref())});
     let Some(yours) = user_documents(&bytes) else {
-        return Ok(json!({"state":"none","shippedRevision":shipped,"revisions":revisions,"entries":[],"total":0}));
+        return Ok(
+            json!({"state":"none","shippedRevision":shipped,"revisions":revisions,"entries":[],"total":0}),
+        );
     };
     let shipped_docs = [parse(&payloads[0])?, parse(&payloads[1])?];
     let all = differences(&shipped_docs, &yours);
@@ -144,11 +158,15 @@ fn review_with_payloads(config: &crate::Config, payloads: &[Vec<u8>; 2]) -> Resu
         "comparison"
     };
     let Some(entries) = exact_entries(&all) else {
-        return Ok(json!({"state":"none","shippedRevision":shipped,"revisions":revisions,
+        return Ok(
+            json!({"state":"none","shippedRevision":shipped,"revisions":revisions,
             "entries":[],"total":all.len(),
-            "problem":"The exact preset differences are too large to display. Nothing was changed."}));
+            "problem":"The exact preset differences are too large to display. Nothing was changed."}),
+        );
     };
-    Ok(json!({"state":state,"shippedRevision":shipped,"revisions":revisions,"entries":entries,"total":all.len()}))
+    Ok(
+        json!({"state":state,"shippedRevision":shipped,"revisions":revisions,"entries":entries,"total":all.len()}),
+    )
 }
 
 fn get<'a>(node: &'a write::Ordered, path: &[String]) -> Option<&'a write::Ordered> {
@@ -187,7 +205,8 @@ fn record_body(shipped: &str, reviewed: bool) -> Vec<u8> {
     let mut body = serde_json::to_vec_pretty(&json!({
         "baseline": shipped,
         "reviewed": reviewed.then_some(shipped)
-    })).unwrap();
+    }))
+    .unwrap();
     body.push(b'\n');
     body
 }
@@ -208,13 +227,25 @@ pub(super) fn record_baseline(folder: &Path, payloads: [&[u8]; 2]) -> Result<()>
     ))
 }
 
-fn check_review(params: &Value, before: &[Option<Vec<u8>>; 4], payloads: &[Vec<u8>; 2]) -> Result<String> {
-    let expected = |value: &Value| value.as_str().map(str::to_owned).ok_or_else(|| refuse(
-        "invalid_expected_revision",
-        "Read the preset differences before taking or dismissing them.",
-    ));
+fn check_review(
+    params: &Value,
+    before: &[Option<Vec<u8>>; 4],
+    payloads: &[Vec<u8>; 2],
+) -> Result<String> {
+    let expected = |value: &Value| {
+        value.as_str().map(str::to_owned).ok_or_else(|| {
+            refuse(
+                "invalid_expected_revision",
+                "Read the preset differences before taking or dismissing them.",
+            )
+        })
+    };
     let shipped = shipped_revision([&payloads[0], &payloads[1]]);
-    write::check("shipped_preset", &expected(&params["shippedRevision"])?, &shipped)?;
+    write::check(
+        "shipped_preset",
+        &expected(&params["shippedRevision"])?,
+        &shipped,
+    )?;
     for (i, surface) in ["routing", "user_defaults"].into_iter().enumerate() {
         let revision = expected(&params["revisions"][surface])?;
         write::check(surface, &revision, &write::token(before[i].as_deref()))?;
@@ -265,10 +296,22 @@ fn apply_with(
     let payloads = preset::payloads()?;
     let shipped_revision = check_review(params, &before, &payloads)?;
     let all = comparable_entries(&before, &payloads)?;
-    persist_selection(&folder, before, payloads, all, &shipped_revision, &ids, stamp, persist)
+    persist_selection(
+        &folder,
+        before,
+        payloads,
+        all,
+        &shipped_revision,
+        &ids,
+        stamp,
+        persist,
+    )
 }
 
-fn comparable_entries(before: &[Option<Vec<u8>>; 4], payloads: &[Vec<u8>; 2]) -> Result<Vec<Entry>> {
+fn comparable_entries(
+    before: &[Option<Vec<u8>>; 4],
+    payloads: &[Vec<u8>; 2],
+) -> Result<Vec<Entry>> {
     let Some(yours) = user_documents(before) else {
         return Err(refuse(
             "preset_files_unavailable",
@@ -296,7 +339,10 @@ fn persist_selection(
     stamp: impl FnOnce() -> Result<String>,
     mut persist: impl FnMut(&Path, &[u8]) -> Result<()>,
 ) -> Result<Value> {
-    let chosen: Vec<&Entry> = all.iter().filter(|e| ids.contains(&e.id().as_str())).collect();
+    let chosen: Vec<&Entry> = all
+        .iter()
+        .filter(|e| ids.contains(&e.id().as_str()))
+        .collect();
     let skipped: Vec<&str> = ids
         .iter()
         .copied()
@@ -308,11 +354,14 @@ fn persist_selection(
         if mine.is_empty() {
             continue;
         }
-        let shipped: write::Ordered = serde_json::from_slice(&payloads[file]).map_err(|_| invalid_preset())?;
-        let mut document: write::Ordered =
-            serde_json::from_slice(before[file].as_deref().unwrap()).map_err(|_| invalid_preset())?;
+        let shipped: write::Ordered =
+            serde_json::from_slice(&payloads[file]).map_err(|_| invalid_preset())?;
+        let mut document: write::Ordered = serde_json::from_slice(before[file].as_deref().unwrap())
+            .map_err(|_| invalid_preset())?;
         for entry in mine {
-            let node = get(&shipped, &entry.path).ok_or_else(invalid_preset)?.clone();
+            let node = get(&shipped, &entry.path)
+                .ok_or_else(invalid_preset)?
+                .clone();
             put(&mut document, &entry.path, node)?;
         }
         let mut body = document.pretty();
@@ -321,7 +370,9 @@ fn persist_selection(
         // was no better before.
         let status = super::apply::existing_status;
         let after = status(file, &body);
-        if after.as_deref() != Some("current") && after != status(file, before[file].as_deref().unwrap()) {
+        if after.as_deref() != Some("current")
+            && after != status(file, before[file].as_deref().unwrap())
+        {
             return Err(refuse(
                 "preset_difference_invalid",
                 "Those differences would leave the settings invalid. Take related differences together. Nothing was changed.",
@@ -359,7 +410,12 @@ fn persist_selection(
                 return Err(error);
             }
             for done in written.iter().rev() {
-                if persist(&folder.join(preset::FILES[*done]), before[*done].as_deref().unwrap()).is_err() {
+                if persist(
+                    &folder.join(preset::FILES[*done]),
+                    before[*done].as_deref().unwrap(),
+                )
+                .is_err()
+                {
                     return Err(refuse(
                         "preset_rollback_failed",
                         "Taking the differences and rolling back both failed; restore the private backups.",

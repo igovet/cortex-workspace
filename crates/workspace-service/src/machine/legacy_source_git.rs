@@ -155,7 +155,10 @@ fn git_listing_scratch_stays_outside_worktree_and_git_metadata() {
     let scratch = Scratch::new_in(&base.0, &root, &git_dirs).unwrap();
     let path = scratch.0.clone();
     assert_eq!(path.parent().unwrap(), base.0.canonicalize().unwrap());
-    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
     drop(scratch);
     assert!(!path.exists());
 }
@@ -320,8 +323,12 @@ pub(super) fn listed(root: &Path) -> Result<(Option<Listed>, Option<&'static str
         return Ok((None, None));
     }
     let Ok(dirs) = metadata(root) else {
-        return Ok((None, fs::symlink_metadata(root.join(".git")).is_ok()
-            .then_some("git_metadata_unavailable")));
+        return Ok((
+            None,
+            fs::symlink_metadata(root.join(".git"))
+                .is_ok()
+                .then_some("git_metadata_unavailable"),
+        ));
     };
     let mut fallback = "git_listing_unavailable";
     let mut run = || -> io::Result<Option<Vec<u8>>> {
@@ -332,7 +339,11 @@ pub(super) fn listed(root: &Path) -> Result<(Option<Listed>, Option<&'static str
             .write(true)
             .create_new(true)
             .open(&output)?;
-        let hidden = mask(root, &mut 2_000_000, Instant::now() + Duration::from_secs(20))?;
+        let hidden = mask(
+            root,
+            &mut 2_000_000,
+            Instant::now() + Duration::from_secs(20),
+        )?;
         // The real host under Landlock: writes only to the private scratch and
         // devices; the excluded entries and the live Cortex stores are unreadable.
         let mut writes = crate::native_sandbox::devices();
@@ -341,7 +352,11 @@ pub(super) fn listed(root: &Path) -> Result<(Option<Listed>, Option<&'static str
         hidden.extend(crate::native_sandbox::live_stores(root));
         fallback = "git_listing_sandbox_unavailable";
         let rules = std::sync::Arc::new(crate::native_sandbox::Sandbox::host(
-            &crate::native_sandbox::HostPolicy { writes, hidden, ..Default::default() },
+            &crate::native_sandbox::HostPolicy {
+                writes,
+                hidden,
+                ..Default::default()
+            },
         )?);
         let mut command = Command::new("/usr/bin/git");
         command

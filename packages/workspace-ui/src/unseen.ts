@@ -167,7 +167,7 @@ const known = (project: Project, read: ReadonlySet<string>) => read.has(project.
  * codes only. A task or sprint gone from a project whose read confirmed it, even an empty one, takes its record along; an
  * unreadable or unread project keeps them.
  */
-type UnseenOptions = { index: Accessor<WorkspaceIndex>; ready: Accessor<boolean>; read: Accessor<ReadonlySet<string>>; route: Accessor<Route> };
+type UnseenOptions = { index: Accessor<WorkspaceIndex>; ready: Accessor<boolean>; read: Accessor<ReadonlySet<string>>; route: Accessor<Route>; visible?: Accessor<boolean> };
 
 export function createUnseen(opts: UnseenOptions & { shared?: SidebarPort; settled?: (project: Project) => boolean }): Unseen {
   if (!opts.shared) return createLocalUnseen(opts);
@@ -268,8 +268,9 @@ function createLocalUnseen(opts: UnseenOptions): Unseen {
     if (stored || moved) setVersion(n => n + 1);
   };
   createEffect(() => {
+    if (!opts.ready()) return;
     const index = opts.index(), route = opts.route(), onScreen = shown(), read = opts.read();
-    if (opts.ready()) untrack(() => reconcile(index, route, onScreen, read));
+    untrack(() => reconcile(index, route, onScreen, read));
   });
 
   /** New, without asking whether it is open: what keeps a finished row listed. */
@@ -308,6 +309,7 @@ function createSharedUnseen(opts: UnseenOptions, port: SidebarPort): Unseen {
   if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
   let legacy: ReturnType<typeof readSaved> | undefined;
   let active = true, inFlight = 0;
+  const sidebarVisible = () => opts.visible?.() ?? true;
   const migrationKey = (project: string) => `${SEEN_CHANGES_KEY}.imported.${project}`;
   const imported = (project: string) => { try { return storage()?.getItem(migrationKey(project)) === "1"; } catch { return false; } };
   const ackMigration = (h: Held) => {
@@ -316,7 +318,7 @@ function createSharedUnseen(opts: UnseenOptions, port: SidebarPort): Unseen {
     try { storage()?.setItem(migrationKey(h.project), "1"); } catch { /* imports are idempotent */ }
   };
   const install = (h: Held, snapshot: SidebarSnapshot) => {
-    if (!active) return;
+    if (!active || !opts.ready()) return;
     h.initialized = snapshot.initialized;
     h.saved = new Set(snapshot.marks.map(markId));
     publish(n => n + 1);
@@ -326,11 +328,15 @@ function createSharedUnseen(opts: UnseenOptions, port: SidebarPort): Unseen {
     if (!active || !opts.ready()) return;
     for (const h of states.values()) {
       if (inFlight >= 4) break;
-      if (!h.live || h.busy || h.retry || (!h.dirty && !h.baseline && !h.migration && !h.pending.size)) continue;
+      // A hidden sidebar must not keep refreshing its shared snapshot. A mark
+      // caused by opening a row may still flush while hidden; that is the
+      // owner's durable read, not background sidebar polling.
+      if (!h.live || h.busy || h.retry || (!h.dirty && !h.baseline && !h.migration && !h.pending.size)
+        || (!sidebarVisible() && !h.pending.size && (h.dirty || h.baseline))) continue;
       h.busy = true;
       inFlight++;
       void (async () => {
-        if (h.dirty) {
+        if (h.dirty && (sidebarVisible() || !h.pending.size)) {
           h.dirty = false;
           install(h, await port.read(h.project));
           return;
@@ -353,6 +359,7 @@ function createSharedUnseen(opts: UnseenOptions, port: SidebarPort): Unseen {
       })().catch(() => {
         if (!active) return;
         h.dirty = true; // a lost write reply is recovered with a confirmed read before retry
+        if (!opts.ready()) return;
         h.retry = setTimeout(() => { h.retry = undefined; pump(); }, 3000);
       }).finally(() => {
         h.busy = false;
@@ -361,13 +368,18 @@ function createSharedUnseen(opts: UnseenOptions, port: SidebarPort): Unseen {
       });
     }
   }
-  const stop = port.watch(project => {
-    for (const [id, h] of states) if (!project || id === project) h.dirty = true;
-    pump();
+  createEffect(() => {
+    if (!opts.ready() || !sidebarVisible()) return;
+    for (const h of states.values()) h.dirty = true;
+    untrack(pump);
+    onCleanup(port.watch(project => {
+      for (const [id, h] of states) if (!project || id === project) h.dirty = true;
+      pump();
+    }));
+    onCleanup(() => { for (const h of states.values()) { clearTimeout(h.retry); h.retry = undefined; } });
   });
   onCleanup(() => {
     active = false;
-    stop();
     if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
     for (const h of states.values()) clearTimeout(h.retry);
   });
@@ -442,9 +454,10 @@ function createSharedUnseen(opts: UnseenOptions, port: SidebarPort): Unseen {
     pump();
   }
   createEffect(() => {
+    if (!opts.ready()) return;
     const index = opts.index(), route = opts.route(), onScreen = shown(), read = opts.read();
     version();
-    if (opts.ready()) untrack(() => reconcile(index, route, onScreen, read));
+    untrack(() => reconcile(index, route, onScreen, read));
   });
   const changed = (project: string, row: string, code: string | null) => {
     version();

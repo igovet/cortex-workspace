@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 /// responder and the write tools: a non-worker channel, a read-only profile,
 /// a plan node declared read-only or a review-stage session.
 pub(crate) fn read_only(i: &Identity) -> bool {
-    i.read_only || i.role != "worker"
+    i.read_only
+        || i.role != "worker"
         || policy::read_only(
             i.profile.as_deref().unwrap_or(""),
             i.stage.as_deref().unwrap_or(""),
@@ -45,9 +46,7 @@ pub(crate) fn codex_native_confirmed(options: &Value, expected: &str) -> bool {
         return false;
     };
     let mut mode = options.iter().filter(|o| o["id"] == "mode");
-    mode.next()
-        .is_some_and(|o| o["currentValue"] == expected)
-        && mode.next().is_none()
+    mode.next().is_some_and(|o| o["currentValue"] == expected) && mode.next().is_none()
 }
 
 /// The Codex permission profile a writing Codex worker runs in when its App
@@ -283,7 +282,8 @@ pub(crate) fn live_store_file(path: &Path) -> bool {
         return false;
     };
     (parent == ".cortex" || parent == ".cortex-dev")
-        && (name.starts_with("cortex.sqlite3") || (name.starts_with('.') && name.ends_with(".lock")))
+        && (name.starts_with("cortex.sqlite3")
+            || (name.starts_with('.') && name.ends_with(".lock")))
 }
 
 /// A credential or key file by its name (any directory), for the gateway's write
@@ -296,9 +296,16 @@ pub(crate) fn credential_file(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
     let name = path.rsplit('/').next().unwrap_or(&path);
     name.starts_with(".env")
-        || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "service-account", "kubeconfig"]
-            .iter()
-            .any(|p| name.starts_with(p))
+        || [
+            "id_rsa",
+            "id_dsa",
+            "id_ecdsa",
+            "id_ed25519",
+            "service-account",
+            "kubeconfig",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
         || [
             ".netrc",
             ".npmrc",
@@ -310,7 +317,15 @@ pub(crate) fn credential_file(path: &str) -> bool {
         ]
         .contains(&name)
         || [
-            ".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".kdbx", ".tfvars", ".tfstate",
+            ".pem",
+            ".key",
+            ".p12",
+            ".pfx",
+            ".keystore",
+            ".jks",
+            ".kdbx",
+            ".tfvars",
+            ".tfstate",
             ".tfstate.backup",
         ]
         .iter()
@@ -425,9 +440,18 @@ mod tests {
         let profiled = json!([{"id":"mode","options":[
             {"group":"sandbox-modes","options":[{"value":"read-only"},{"value":"workspace-write"},{"value":"agent"}]},
             {"group":"permission-profiles","options":[{"value":CODEX_WORKER_PROFILE_MODE}]}]}]);
-        assert_eq!(native_mode(EngineKind::Codex, false, &profiled).unwrap(), CODEX_WORKER_PROFILE_MODE);
-        assert_eq!(native_mode(EngineKind::Codex, true, &profiled).unwrap(), "read-only");
-        assert_eq!(CODEX_WORKER_PROFILE_MODE, format!("permission-profile:{CODEX_WORKER_PROFILE}"));
+        assert_eq!(
+            native_mode(EngineKind::Codex, false, &profiled).unwrap(),
+            CODEX_WORKER_PROFILE_MODE
+        );
+        assert_eq!(
+            native_mode(EngineKind::Codex, true, &profiled).unwrap(),
+            "read-only"
+        );
+        assert_eq!(
+            CODEX_WORKER_PROFILE_MODE,
+            format!("permission-profile:{CODEX_WORKER_PROFILE}")
+        );
         // `agent` hands escalations to Codex's own reviewer; it is never a substitute.
         let agent_only = modes(&["agent", "read-only", "default"]);
         assert!(native_mode(EngineKind::Codex, false, &agent_only).is_err());
@@ -458,7 +482,10 @@ mod tests {
     fn read_only_confirmation_requires_one_exact_mode() {
         let read_only = json!({"id":"mode","currentValue":"read-only"});
         assert!(codex_native_confirmed(&json!([read_only]), "read-only"));
-        assert!(!codex_native_confirmed(&json!([read_only, read_only]), "read-only"));
+        assert!(!codex_native_confirmed(
+            &json!([read_only, read_only]),
+            "read-only"
+        ));
         assert!(!codex_native_confirmed(
             &json!([{"id":"mode","currentValue":"workspace-write"}]),
             "read-only"
@@ -518,9 +545,15 @@ mod tests {
             // allowed on request.
             assert_eq!(path_class(&current, &key.database()), PathClass::LiveStore);
             for live in ["cortex.sqlite3-wal", "cortex.sqlite3-shm", ".access.lock"] {
-                assert_eq!(path_class(&current, &key.directory().join(live)), PathClass::LiveStore);
+                assert_eq!(
+                    path_class(&current, &key.directory().join(live)),
+                    PathClass::LiveStore
+                );
             }
-            assert_eq!(path_class(&current, &key.directory().join("t_1/pipeline.md")), PathClass::Private);
+            assert_eq!(
+                path_class(&current, &key.directory().join("t_1/pipeline.md")),
+                PathClass::Private
+            );
             assert_eq!(
                 path_class(&current, &linked.join(channel.directory()).join("absent")),
                 PathClass::Private
@@ -562,9 +595,10 @@ mod tests {
         let root = fixture.join("project");
         let state = fixture.join("state");
         std::fs::create_dir_all(&root).unwrap();
-        let env = std::collections::BTreeMap::from([
-            ("XDG_STATE_HOME".into(), state.clone().into_os_string()),
-        ]);
+        let env = std::collections::BTreeMap::from([(
+            "XDG_STATE_HOME".into(),
+            state.clone().into_os_string(),
+        )]);
         let key = cortex_core::store::StoreRoot::new(&state, cortex_core::StoreChannel::Release)
             .unwrap()
             .project_key(&root)
@@ -576,7 +610,13 @@ mod tests {
             path_class_with_environment(&root, &anchor, &env),
             PathClass::Private,
         );
-        for file in ["cortex.sqlite3", "cortex.sqlite3-wal", "cortex.sqlite3-shm", "cortex.sqlite3-journal", ".access.lock"] {
+        for file in [
+            "cortex.sqlite3",
+            "cortex.sqlite3-wal",
+            "cortex.sqlite3-shm",
+            "cortex.sqlite3-journal",
+            ".access.lock",
+        ] {
             assert_eq!(
                 path_class_with_environment(&root, &store.key().directory().join(file), &env),
                 PathClass::LiveStore,
@@ -619,10 +659,21 @@ mod tests {
             PathClass::Credential
         );
         // The gateway's credential files: by name, never source that mentions a token.
-        for name in [".env", "app/.env.local", ".git-credentials", "certs/server.pem", ".kube/config"] {
+        for name in [
+            ".env",
+            "app/.env.local",
+            ".git-credentials",
+            "certs/server.pem",
+            ".kube/config",
+        ] {
             assert!(credential_file(name), "{name}");
         }
-        for name in ["src/token.rs", "README.md", "env.md", "src/password_reset.ts"] {
+        for name in [
+            "src/token.rs",
+            "README.md",
+            "env.md",
+            "src/password_reset.ts",
+        ] {
             assert!(!credential_file(name), "{name}");
         }
         if let Some(home) = std::env::var_os("HOME")
@@ -680,8 +731,15 @@ mod tests {
         // hard-denied to native reads.
         let rules = &o["settings"]["permissions"];
         assert!(rules.get("deny").is_none());
-        for rule in ["Read(./.cortex/**)", "Read(./.cortex-dev/**)", "Read(**/.env*)"] {
-            assert!(rules["ask"].as_array().unwrap().iter().any(|r| r == rule), "{rule}");
+        for rule in [
+            "Read(./.cortex/**)",
+            "Read(./.cortex-dev/**)",
+            "Read(**/.env*)",
+        ] {
+            assert!(
+                rules["ask"].as_array().unwrap().iter().any(|r| r == rule),
+                "{rule}"
+            );
         }
     }
 

@@ -189,21 +189,26 @@ fn result_submit_advertises_rejection_and_verbatim_receipts_for_each_variant() {
             .into_iter()
             .find(|tool| tool["name"] == "result_submit")
             .unwrap();
-        assert!(tool["description"]
-            .as_str()
-            .unwrap()
-            .contains("Unknown fields such as artifacts (which belongs to write_report) are rejected."));
+        assert!(tool["description"].as_str().unwrap().contains(
+            "Unknown fields such as artifacts (which belongs to write_report) are rejected."
+        ));
         let input = &tool["inputSchema"];
         assert_eq!(input["additionalProperties"], false);
         assert!(input["properties"].get("artifacts").is_none());
         let checks = &input["properties"]["checks"]["items"]["properties"];
         let inline_guidance = "cite the original failure as failed, not the exit-0 rerun as passed";
         assert_eq!(
-            tool["description"].as_str().unwrap().contains(inline_guidance),
+            tool["description"]
+                .as_str()
+                .unwrap()
+                .contains(inline_guidance),
             has_receipts
         );
         if has_receipts {
-            assert!(checks["outcome"]["description"].as_str().unwrap().contains(inline_guidance));
+            assert!(checks["outcome"]["description"]
+                .as_str()
+                .unwrap()
+                .contains(inline_guidance));
             let description = checks["tool_call_ref"]["description"].as_str().unwrap();
             assert!(description.contains("copy the exact tool_call_ref field"));
             assert!(description.contains("do not add, replace or guess a prefix"));

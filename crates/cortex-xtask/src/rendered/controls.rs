@@ -133,12 +133,22 @@ impl J {
         self.path()
     }
 
-    /// Opens the Workers page of a task and then the first worker card whose text contains `word`.
+    /// Opens Work details and expands its worker roster before following a worker link.
+    pub(super) fn worker_roster(&mut self, task_url: &str) -> Res<()> {
+        self.go(task_url)?;
+        self.wait_js("work_panel_toggle", 15, "return document.querySelector('.titlebar [aria-label=\"Work panel\"][aria-pressed=false]') ? 'yes' : '';")?;
+        self.click("Work panel")?;
+        self.wait_js("workers_loaded", 30, "return document.querySelector('.work-dock:not([hidden]) .work-dock-overview .work-dock-roster summary') ? 'yes' : '';")?;
+        self.js("const roster = document.querySelector('.work-dock-overview .work-dock-roster'); if (!roster.open) roster.querySelector('summary').click(); return 'yes';")?;
+        Ok(())
+    }
+
+    /// Opens the first worker card whose text contains `word`.
     pub fn open_worker(&mut self, task_url: &str, word: &str) -> Res<()> {
-        self.go(&format!("{task_url}/workers"))?;
+        self.worker_roster(task_url)?;
         let q = crate::json::quote(word, true);
-        self.wait_js("workers_loaded", 30, &format!("return [...document.querySelectorAll('a.wcard')].some(a => a.textContent.includes({q})) ? 'yes' : ''"))?;
-        let href = self.q(&format!("return JSON.stringify([...document.querySelectorAll('a.wcard')].filter(a => a.textContent.includes({q})).map(a => a.getAttribute('href'))[0] ?? '');"))?;
+        self.wait_js("worker_card_loaded", 30, &format!("return [...document.querySelectorAll('.work-dock-overview a.wcard')].some(a => a.getClientRects().length && a.textContent.includes({q})) ? 'yes' : ''"))?;
+        let href = self.q(&format!("return JSON.stringify([...document.querySelectorAll('.work-dock-overview a.wcard')].find(a => a.getClientRects().length && a.textContent.includes({q}))?.getAttribute('href') ?? '');"))?;
         let href = href.as_str().unwrap_or("").to_string();
         self.open_link(&href)?;
         sleep_ms(300);

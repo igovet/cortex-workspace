@@ -18,9 +18,12 @@ The product contains no Python. The Python runtime (`src/`), its tests, `.venv` 
 
 ## Native host
 
-Ordinary worker commands use host-visible, mode-specific mounts. The automatic
-verifier uses the same host-visible read-only profile as read-only workers,
-with the host network (shared with every command view). Neither is a general jail for native engine processes.
+Ordinary worker commands use host-visible, mode-specific mounts and share the
+host network with every command view. Automatic verification uses the
+host-visible read-only profile; its commands also run with the host network.
+The explicitly selected shared container verifier instead runs its pinned
+container with `--network=none` and a read-only source snapshot. Neither route
+is a general jail for native engine processes.
 A writing worker can request a host command directly. The runtime can also route an eligible
 privilege request before sandbox launch, or reroute once when the command
 supervisor proves the payload never started. Both routes use `outside_command`
@@ -29,8 +32,10 @@ Started runs and runs whose launch is uncertain are not replayed on the host.
 See [the command backend](native-incoming-acp.md#brokered-command-namespace-backend).
 
 Workspace sprint planning is a read-only Core task execution bound to the
-sprint planning policy; its plan arrives through the runtime-validated
-`sprint_plan_submit` tool and an independent review. See [Sprint planning limits](../cortex-workspace/local-task-execution.md#sprint-planning-limits).
+sprint planning policy. Its plan arrives through the runtime-validated
+`sprint_plan_submit` tool and an independent review. Retained events record
+draft growth and accepted plan versions for the coordinator continuation budget.
+See [Sprint planning limits](../cortex-workspace/local-task-execution.md#sprint-planning-limits).
 
 The desktop service selects the Rust Core for native-owned projects. It hosts one reusable, read-only Core projection provider per opened logical project/channel for desktop task pages, detail/state and filtered history. `native.query` reads those projections directly; a committed-outbox tail feeds the Core EventStream and the native desktop subscription. Small task upserts/removals update the UI without rereading the task list. The same service retains a reusable native draft writer and acquires a cooperative Core owner lease before starting a project controller. Plain `tasks.create` writes go directly to Core; attachment-bearing creates, legacy decisions, results, configuration and unsupported execution controls refuse or use their existing adapters.
 
@@ -41,11 +46,20 @@ The host's advance driver claims nodes, adds mandatory independent review on obs
 `cortex-core::strategy` selects orchestration depth, review policy and relevant
 memory from retained evidence. Core lifecycle transactions own plan and review
 events, custody and the gates. The host's `native_driver` advances runtime state.
+A task-local lease prevents duplicate verification. The scheduler protects the verifier's checkout from conflicting writes and can assign work in a separate checkout while the command runs. The verifier checks the current owner, plan revision, review or owner decision, checkout binding and observed inputs before applying a result.
+
 Its `verification` and `sprints` modules handle command verification and the sprint
 queue. The `native_runtime` controller composes admission, endpoint rechecks, route
 qualification and engine turns in its `admission`, `external_probe`, `routes` and
 `turns` modules. Those modules consume policy through the same runtime path for
 incoming ACP and Workspace.
+
+The engine reader keeps protocol notifications in order through a bounded FIFO.
+When its 256-event queue fills, the reader applies backpressure instead of
+dropped-event shutdown; it never coalesces distinct updates. Cancellation uses
+the independent writer path, and process-exit observation does not depend on
+free queue capacity. A reserved terminal slot lets transport closure be
+reported after queued events drain.
 
 Native-owned desktop controls enter the same host through the service handlers. A per-project control lane serializes receipt admission, task-local pump interruption, observed process settlement and fresh continuation. Stop is resumable Pause; Resume continues the retained task where it was paused (preserved questions and worker waits stay answerable; interrupted work resumes through lost-worker retry or coordinator recovery) and never replans. Explicit Retry, and a message to a task that waits for the owner, is held or was reopened, replan with a fresh coordinator after settlement; a message to a working task settles and interrupts nothing and reaches the coordinator at its next boundary (`cortex_core::lifecycle::steering`). An admitted control that never reaches its finish receipt is closed as an explicit unknown outcome (`native_control_outcome_unknown`, bound to the task revision) that Retry clears and that later restarts do not raise again. Question answers continue the bound waiting worker. Confirmed owner resolution closes without certifying unfinished work. Worker guidance uses an eight-entry assignment-local queue, a confirmed ACP cancel/reply boundary and the same worker session; worker stop revokes only its assignment. Verifier commands retain owned cancellation handles, start/finish events and exact references; owner reruns use stored argv, current result identity/digest and the same sandbox, and a separate command-stop lane stays responsive during a rerun. Service restart resumes settled checkpoints through the same driver; unsettled session/control/verification effects retain unknown-outcome blockers without replay, while paused state and questions/waits are preserved. Native executors share a process-lifetime scheduler fence with the incoming ACP host.
 
@@ -69,7 +83,8 @@ Fresh ACP sessions durably initialize Development in the project store. The
 host-side MCP broker gives a writing worker's brokered `command_run` in a Development or
 Auto task host-writable mounts, with retained cwd/profile/policy receipts. Read-only roles
 and automatic verification use the host-visible read-only profile in every
-mode. Verification disables networking. Only existing Git-ignored directories
+mode. Ordinary verification retains host networking; the isolated shared
+container verifier disables container networking. Only existing Git-ignored directories
 can retain writes inside the checkout; other checkout writes are discarded or
 refused. Neither route is a general jail for native engine processes. This is a
 trusted-local-development boundary, not adversarial containment from Docker or

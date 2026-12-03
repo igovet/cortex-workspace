@@ -40,7 +40,9 @@ pub(super) fn pin(argv: &Value) -> Option<(BTreeSet<String>, String)> {
         } else if token.len() > 3
             && !token.starts_with('-')
             && token.rsplit_once('.').is_some_and(|(stem, ext)| {
-                !stem.is_empty() && (1..=5).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphabetic())
+                !stem.is_empty()
+                    && (1..=5).contains(&ext.len())
+                    && ext.bytes().all(|b| b.is_ascii_alphabetic())
             })
             && token.contains('/')
         {
@@ -63,7 +65,9 @@ pub fn retire_superseded_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Vec<
         [task],
         |r| r.get(0),
     )?;
-    let Some(raw) = raw else { return Ok(Vec::new()) };
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
     let mut plan: Value = serde_json::from_str(&raw)?;
     let commands = plan["verification"].as_array().cloned().unwrap_or_default();
     let pins: Vec<Option<(BTreeSet<String>, String)>> = commands.iter().map(pin).collect();
@@ -81,14 +85,22 @@ pub fn retire_superseded_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Vec<
     )?;
     let rows = stmt
         .query_map([task], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     for (id, kind, raw) in rows {
         let v: Value = serde_json::from_str(&raw)?;
         match kind.as_str() {
             "PLAN_ACCEPTED" | "VERIFICATION_REVISED" => {
-                let list = if kind == "PLAN_ACCEPTED" { &v["plan"]["verification"] } else { &v["verification"] };
+                let list = if kind == "PLAN_ACCEPTED" {
+                    &v["plan"]["verification"]
+                } else {
+                    &v["verification"]
+                };
                 for argv in list.as_array().into_iter().flatten() {
                     first.entry(argv.to_string()).or_insert(id);
                 }
@@ -121,7 +133,9 @@ pub fn retire_superseded_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Vec<
         }
         let key = commands[i].to_string();
         if passed.contains(&key) && failed_last.contains(&key) {
-            retire.entry(i).or_insert("file_changed_by_accepted_work_since_pin");
+            retire
+                .entry(i)
+                .or_insert("file_changed_by_accepted_work_since_pin");
         }
     }
     if retire.is_empty() || retire.len() >= commands.len() {

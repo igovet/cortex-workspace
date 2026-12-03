@@ -97,11 +97,24 @@ impl Fixture {
         self.write(&folder.join("connections.json"), registry.as_bytes(), 0o600);
         self.write(&folder.join("connections.lock"), b"", 0o600);
         let peer = if peer_ok {
-            case["peer"].as_str().unwrap().replace("@ROOT@", root)
+            let peer = case["peer"].as_str().unwrap();
+            let held_reply = concat!(
+                "*session/new*) while [ -e \"@ROOT@/bin/hold-catalogue\" ]; do ",
+                "/usr/bin/sleep 0.02; done; printf"
+            );
+            assert!(peer.contains("*session/new*) printf"));
+            peer.replacen("*session/new*) printf", held_reply, 1)
+                .replace("@ROOT@", root)
         } else {
             "#!/bin/sh\nexit 1\n".to_owned()
         };
         self.write(&self.root.join("bin/peer"), peer.as_bytes(), 0o700);
+    }
+    fn hold_catalogue(&self) {
+        self.write(&self.root.join("bin/hold-catalogue"), b"", 0o600);
+    }
+    fn release_catalogue(&self) {
+        fs::remove_file(self.root.join("bin/hold-catalogue")).unwrap();
     }
     async fn start(&mut self) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_workspace-service"));
@@ -167,6 +180,7 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
+        let _ = fs::remove_file(self.root.join("bin/hold-catalogue"));
         self.stop();
         let _ = fs::remove_dir_all(&self.root);
     }
@@ -187,13 +201,15 @@ fn seen(f: &Fixture) -> usize {
 async fn a_connection_without_a_saved_list_is_observed_by_the_service_on_its_own() {
     let mut f = Fixture::new();
     f.engine(true);
+    f.hold_catalogue();
     f.start().await;
-    // The first read already says the models are being fetched, and offers none yet.
+    // Keep the peer's model reply pending until the first read is observed.
     let first = f.config_read().await;
     assert_eq!(first["config"]["setup"]["codex-acp"]["status"], "connected");
     assert_eq!(models(&first), 0);
     assert_eq!(first["catalogueRefresh"]["running"], true, "{first}");
     // Nobody pressed Refresh models: the list arrives by itself.
+    f.release_catalogue();
     let done = f.settled().await;
     assert_eq!(done["catalogueRefresh"]["failed"], json!([]));
     assert_eq!(models(&done), 2, "{done}");
@@ -236,6 +252,7 @@ async fn a_retained_list_is_served_at_once_even_when_old_and_refreshed_behind_it
         }
     }
     let before = seen(&f);
+    f.hold_catalogue();
     f.start().await;
     let first = f.config_read().await;
     assert_eq!(
@@ -244,6 +261,7 @@ async fn a_retained_list_is_served_at_once_even_when_old_and_refreshed_behind_it
         "an old list must still be shown: {first}"
     );
     assert_eq!(first["catalogueRefresh"]["running"], true);
+    f.release_catalogue();
     let done = f.settled().await;
     assert_eq!(models(&done), 2);
     assert!(seen(&f) > before, "the old list was never observed again");

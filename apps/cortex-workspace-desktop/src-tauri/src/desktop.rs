@@ -10,8 +10,8 @@ use tauri::{
 use tokio::sync::Mutex;
 
 // --bg-canvas of the accepted stylesheet, painted before the page exists so a launch never flashes another colour.
-const SURFACE_DARK: Color = Color(0x18, 0x1b, 0x1a, 0xff);
-const SURFACE_LIGHT: Color = Color(0xff, 0xff, 0xff, 0xff);
+const SURFACE_DARK: Color = Color(0x1b, 0x1a, 0x18, 0xff);
+const SURFACE_LIGHT: Color = Color(0xf8, 0xf7, 0xf3, 0xff);
 
 #[derive(Default)]
 struct Native {
@@ -359,7 +359,11 @@ async fn workspace_open_result_target(
 /// Run an editing command only against the bundled, focused WebKit view and
 /// only for a matching, recent native key press. No clipboard payload crosses IPC.
 #[tauri::command]
-fn workspace_edit_key(window: WebviewWindow, state: State<'_, Native>, code: &str) -> Result<(), String> {
+fn workspace_edit_key(
+    window: WebviewWindow,
+    state: State<'_, Native>,
+    code: &str,
+) -> Result<(), String> {
     history_origin(&window)?;
     let Some(edit) = crate::keyboard::Edit::from_code(code) else {
         return Err("edit_key_refused".into());
@@ -470,8 +474,8 @@ pub fn run() {
                     .decorations(false)
                     .visible(false)
                     .disable_drag_drop_handler()
-                    .devtools(false)
-                    .on_navigation(|url| policy::local_url(url.as_str()))
+                    .devtools(true)
+                    .on_navigation(|url| policy::desktop_navigation_url(url.as_str()))
                     .on_page_load(|window, page| {
                         if matches!(page.event(), tauri::webview::PageLoadEvent::Started) {
                             window.state::<Native>().history.clear();
@@ -487,14 +491,14 @@ pub fn run() {
                 let view = webview.inner();
                 crate::keyboard::install(&view, edit_keys);
                 view.connect_drag_data_received(move |_, _, _, _, selection, _, _| {
-                        let uris = selection.uris();
-                        if !uris.is_empty() {
-                            let files = crate::attachments::snapshot(&uris);
-                            if let Ok(mut slot) = dropped.lock() {
-                                *slot = Some((std::time::Instant::now(), files));
-                            }
+                    let uris = selection.uris();
+                    if !uris.is_empty() {
+                        let files = crate::attachments::snapshot(&uris);
+                        if let Ok(mut slot) = dropped.lock() {
+                            *slot = Some((std::time::Instant::now(), files));
                         }
-                    });
+                    }
+                });
             })?;
             window.set_background_color(Some(match window.theme() {
                 Ok(Theme::Dark) => SURFACE_DARK,

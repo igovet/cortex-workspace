@@ -90,7 +90,10 @@ bounded by construction and never stops a task for size:
   `size_chars`, `sha256` and `how_to_read` (`list_sources`, then `read_source`). Section budgets are strict (a row never exceeds
   its section). Older constraints omitted from the capsule are never unreadable: the
   `constraints` clipping notice lists their ids (`omitted_event_ids`, bounded, with
-  `index_complete`). To page the full text, append `:constraint` to the exact
+  `index_complete`). To enumerate all constraints, call `list_sources` with
+  `constraint_after: "0"` and continue with `next_constraint_after` until null.
+  Use the returned `source_ref` to read the full text. When starting from
+  a capsule entry, append `:constraint` to the exact
   ID and use `read_source` on this task's channel. Use the complete
   `steering:<n>:constraint` ref for an owner steering row. Bare numeric IDs
   name only eligible task events; refs from another task are refused.

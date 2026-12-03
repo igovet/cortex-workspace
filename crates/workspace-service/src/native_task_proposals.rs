@@ -297,8 +297,10 @@ fn select(
             workspace::edits::started_rename_version(id, epoch, marker)
         });
         let expected = proposal.args["expected_version"].as_str().ok_or(INVALID)?;
-        if (enforce_version || !started) && expected != version.to_string()
-            && (!started || Some(expected) != rename_version.as_deref()) {
+        if (enforce_version || !started)
+            && expected != version.to_string()
+            && (!started || Some(expected) != rename_version.as_deref())
+        {
             return Err(STALE);
         }
         for field in [
@@ -320,8 +322,12 @@ fn select(
             }
         }
         target_version = if started {
-            rename_version.clone().unwrap_or_else(|| version.to_string())
-        } else { version.to_string() };
+            rename_version
+                .clone()
+                .unwrap_or_else(|| version.to_string())
+        } else {
+            version.to_string()
+        };
         if started {
             binding = json!({"base": started_binding(record, execution.as_deref().ok_or(UNAVAILABLE)?, &options), "rename_version": rename_version});
         }
@@ -583,7 +589,11 @@ impl Request {
         }
         if rename_staged {
             sprint_materialize::finish_task_rename(
-                &store, &path, &approved.source.project, &mut product, result.is_ok(),
+                &store,
+                &path,
+                &approved.source.project,
+                &mut product,
+                result.is_ok(),
             )
             .map_err(machine_error)?;
         }
@@ -675,8 +685,14 @@ mod tests {
         let options = json!({"draftTitle":"Before"});
         let stable = started_binding(&record, "exec-1", &options);
         assert_eq!(stable, started_binding(&record, "exec-1", &options));
-        assert_ne!(stable, started_binding(&json!({"title":"After","titleState":"user","status":"open","planning":false,"archive":false,"purged":false}), "exec-1", &options));
+        assert_ne!(
+            stable,
+            started_binding(
+                &json!({"title":"After","titleState":"user","status":"open","planning":false,"archive":false,"purged":false}),
+                "exec-1",
+                &options
+            )
+        );
         assert_ne!(stable, started_binding(&record, "exec-2", &options));
     }
-
 }

@@ -228,13 +228,19 @@ impl Registry {
         };
         let result = (|| {
             let mut entry = slot.blocking_lock();
-            self.readers.lock().unwrap().check(&project, &registration)?;
+            self.readers
+                .lock()
+                .unwrap()
+                .check(&project, &registration)?;
             if let Some(current) = entry.as_ref() {
                 if current.project != project {
                     return Err(failure("project_context_conflict"));
                 }
                 let reply = consistent_read(|| read(&current.reader)).map_err(err)?;
-                self.readers.lock().unwrap().check(&project, &registration)?;
+                self.readers
+                    .lock()
+                    .unwrap()
+                    .check(&project, &registration)?;
                 return Ok(reply);
             }
 
@@ -262,7 +268,9 @@ impl Registry {
             // If the logical store at this path changed, retire the old poller before
             // installing the new generation. Stop never has to acquire a reader lock.
             readers.slots.retain(|old_key, old| {
-                if old_key != &slot_key && old.running.as_ref().is_some_and(|r| r.project == project) {
+                if old_key != &slot_key
+                    && old.running.as_ref().is_some_and(|r| r.project == project)
+                {
                     old.running.take().unwrap().stop();
                     false
                 } else {
@@ -275,16 +283,18 @@ impl Registry {
             if let Some(previous) = running.take() {
                 previous.stop();
             }
-            *running = Some(Poller {
-                root,
-                signal: key.commit_signal(),
-                key: key.clone(),
-                project: project.clone(),
-                entry: slot.clone(),
-                events,
-                wal_directory,
-            }
-            .start());
+            *running = Some(
+                Poller {
+                    root,
+                    signal: key.commit_signal(),
+                    key: key.clone(),
+                    project: project.clone(),
+                    entry: slot.clone(),
+                    events,
+                    wal_directory,
+                }
+                .start(),
+            );
             *entry = Some(Entry {
                 project,
                 reader,
@@ -468,8 +478,16 @@ fn poll(
         .into_iter()
         .map(|frame| match frame {
             StreamFrame::Delta(batch) => {
-                let heads = current.reader.history_heads(&batch.generation, batch.through_sequence);
+                let heads = current
+                    .reader
+                    .history_heads(&batch.generation, batch.through_sequence);
                 let mut event = json!({"type":"native_delta","projectId":project,"batch":batch});
+                let task_changes = current
+                    .reader
+                    .task_changes(&batch.generation, batch.through_sequence);
+                if !task_changes.is_empty() {
+                    event["taskChanges"] = json!(task_changes);
+                }
                 if !heads.is_empty() {
                     event["historyHeads"] = json!(heads);
                 }
@@ -484,17 +502,21 @@ fn poll(
 
 fn broadcast(events: &broadcast::Sender<Value>, event: Value) {
     #[cfg(feature = "test-observations")]
-    let trace = (event["type"] == "native_delta" && cortex_core::test_observations::observing(None))
-        .then(|| broadcast_identity(&event));
+    let trace = (event["type"] == "native_delta"
+        && cortex_core::test_observations::observing(None))
+    .then(|| broadcast_identity(&event));
     let _sent = events.send(event);
     #[cfg(feature = "test-observations")]
     if let Some(trace) = trace {
         use cortex_core::test_observations::{record, Observation};
         let sent = std::time::Instant::now();
         record(match (trace, _sent) {
-            (Some((batch, changes)), Ok(receivers)) => {
-                Observation::Broadcast { batch, changes, sent, receivers }
-            }
+            (Some((batch, changes)), Ok(receivers)) => Observation::Broadcast {
+                batch,
+                changes,
+                sent,
+                receivers,
+            },
             _ => Observation::Missing,
         });
     }
@@ -549,7 +571,25 @@ impl Service {
         if entry.activation.is_none() {
             return Err(failure("project_inactive"));
         }
-        Ok((entry.canonical_root.clone(), self.core.registration(project)?))
+        Ok((
+            entry.canonical_root.clone(),
+            self.core.registration(project)?,
+        ))
+    }
+
+    /// Keep a commit-driven reader alive even when no Workspace window has queried the project.
+    pub(crate) async fn prime_notification_stream(&self, project: &str) -> io::Result<()> {
+        let (root, registration) = self.projection_registration(project).await?;
+        let host = self.core.clone();
+        let events = self.events.clone();
+        let project = project.to_owned();
+        tokio::task::spawn_blocking(move || {
+            host.projected(root, project, registration, events, |reader| {
+                reader.stream_position().map(|_| ())
+            })
+        })
+        .await
+        .map_err(|_| failure("storage_unavailable"))?
     }
 
     pub(crate) async fn follow_history_read(
@@ -571,6 +611,115 @@ impl Service {
         .map_err(|_| failure("storage_unavailable"))?
     }
 
+    pub async fn native_board_snapshot(&self, params: Value) -> io::Result<Value> {
+        use crate::machine::native::board_snapshot::{observations, release_folders, SavedProduct};
+        use cortex_core::{projections::board_snapshot, CoreError};
+        let request = workspace_protocol::core::decode_native_query(
+            &serde_json::to_vec(&params).map_err(|_| failure("invalid_request"))?,
+        )
+        .map_err(failure)?;
+        let project = request
+            .project_id
+            .ok_or_else(|| failure("invalid_project"))?;
+        match request.body {
+            workspace_protocol::core::CoreQuery::TasksBoard(target) if target.id == project => (),
+            _ => return Err(failure("invalid_project")),
+        }
+        let (root, registration) = self.projection_registration(&project).await?;
+        // Bound board reads separately from live conversation delivery.
+        let _slot = crate::machine::project_read_slots(&project)
+            .acquire_owned()
+            .await
+            .map_err(|_| failure("service_stopping"))?;
+        let (store, folders) = {
+            let root = root.clone();
+            let project = project.clone();
+            tokio::task::spawn_blocking(move || {
+                let _disk = cortex_core::io_priority::raised();
+                project_guard::check(&root)?;
+                let store =
+                    Store::open_waiting(key(&root)?, OpenMode::LiveReadOnly).map_err(err)?;
+                let folders = release_folders(&store, &project).map_err(err)?;
+                Ok::<_, io::Error>((store, folders))
+            })
+            .await
+            .map_err(|_| failure("storage_unavailable"))??
+        };
+        let (sources, branches) = tokio::join!(
+            observations(folders),
+            crate::machine::task_branches::observe_for_service(&root, &self.config),
+        );
+        // Bind the authoritative repository fact to this board read. The
+        // product projection alone has no filesystem authority, and probing
+        // per task would make the board internally inconsistent.
+        let has_git = crate::machine::project_has_git(&root)
+            .await
+            .map_err(|e| failure(e.code))?;
+        let host = self.core.clone();
+        let events = self.events.clone();
+        let state_directory = self.config.state_dir.clone();
+        let read_project = project.clone();
+        let mut reply = tokio::task::spawn_blocking(move || {
+            let _disk = cortex_core::io_priority::raised();
+            let project = read_project;
+            for _ in 0..3 {
+                let saved = SavedProduct::read(&state_directory, &project).map_err(err)?;
+                let position = |poll: bool| {
+                    host.projected(
+                        root.clone(),
+                        project.clone(),
+                        registration.clone(),
+                        events.clone(),
+                        |reader| {
+                            if poll {
+                                reader.poll()?;
+                            }
+                            reader.stream_position()
+                        },
+                    )
+                };
+                let (generation, high) = position(true)?;
+                let (reply, product) = match board_snapshot(
+                    &store,
+                    &project,
+                    &actor(),
+                    generation.clone(),
+                    high,
+                    |db| saved.project(db, &store, &state_directory, &project, &sources, &branches),
+                ) {
+                    Err(error) if error.code() == "snapshot_expired" => continue,
+                    result => result.map_err(err)?,
+                };
+                let mut product = product;
+                product["hasGit"] = json!(has_git);
+                // Registration removal or a replaced generation while projecting
+                // invalidates the response even if its database read completed.
+                if position(false)?.0 != generation {
+                    continue;
+                }
+                return Ok(workspace_protocol::read::BoardSnapshotReply {
+                    projection: reply,
+                    board_product: product,
+                });
+            }
+            Err(err(CoreError::Refused("snapshot_expired")))
+        })
+        .await
+        .map_err(|_| failure("storage_unavailable"))??;
+        if !self.state.lock().await.native.contains_key(&project) {
+            crate::machine::disable_inactive_rework(&mut reply.board_product);
+        }
+        let reply = serde_json::to_value(reply).map_err(|_| failure("invalid_reply"))?;
+        if serde_json::to_vec(&reply)
+            .map_err(|_| failure("invalid_reply"))?
+            .len()
+            > crate::machine::native::FRAME_BUDGET
+        {
+            return Err(failure("page_too_large"));
+        }
+        Ok(reply)
+    }
+
     pub async fn native_query(&self, params: Value) -> io::Result<Value> {
         let request = workspace_protocol::core::decode_native_query(
             &serde_json::to_vec(&params).map_err(|_| failure("invalid_request"))?,
@@ -588,8 +737,8 @@ impl Service {
                 reader.query(request.body.clone())
             })
         })
-            .await
-            .map_err(|_| failure("storage_unavailable"))??;
+        .await
+        .map_err(|_| failure("storage_unavailable"))??;
         serde_json::to_value(reply).map_err(|_| failure("invalid_reply"))
     }
 }

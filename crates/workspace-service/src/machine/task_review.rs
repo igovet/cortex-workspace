@@ -1,6 +1,9 @@
 //! Owner acceptance is a private overlay, never a runtime completion or new check receipt.
 use super::{context, git::Git, native::*, settings, task_facts};
-use cortex_core::{lifecycle::{completion::EvidenceSnapshot, project_release}, OpenMode, Store};
+use cortex_core::{
+    lifecycle::{completion::EvidenceSnapshot, project_release},
+    OpenMode, Store,
+};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -70,7 +73,9 @@ pub async fn automatic(
     product: &mut Value,
     git: &mut Git,
 ) -> Result<Value> {
-    if !product["tasks"][task]["archive"].is_null() || !product["tasks"][task]["archiveHold"].is_null() {
+    if !product["tasks"][task]["archive"].is_null()
+        || !product["tasks"][task]["archiveHold"].is_null()
+    {
         return Ok(json!({"accepted":false}));
     }
     if product["tasks"][task]["acceptance"].is_object() {
@@ -139,7 +144,7 @@ async fn settle(
     let refusal = |reason: &str| json!({"accepted":false,"reason":reason});
     let store = context::open(root, OpenMode::RuntimeValidate)?.ok_or_else(unavailable)?;
     let record = product["tasks"][task].clone();
-    let finished: Option<(String, String, bool)> = store.read(|db| Ok(db.query_row(
+    let finished: Option<(String, String, bool, bool, bool)> = store.read(|db| Ok(db.query_row(
         "SELECT e.execution_id, json_array(e.execution_id, r.revision, r.state,
             (SELECT max(id) FROM runtime_events v WHERE v.task_id=r.task_id),
             (SELECT max(rowid) FROM runtime_nodes n WHERE n.task_id=r.task_id)),
@@ -161,13 +166,22 @@ async fn settle(
                 (&runtime, revision), |r| r.get(0),
             )?;
             let resolved = cortex_core::workspace::control::owner_resolution_current(db, &runtime)?;
-            Ok::<_, cortex_core::CoreError>((execution, evidence, passed && !resolved))
+            let effects_known = crate::native_driver::sprints::unsettled_task_effects(db, &runtime)?.is_none();
+            let russian = cortex_core::lifecycle::domain::task_language_tx(db, &runtime)? == "ru";
+            Ok::<_, cortex_core::CoreError>((execution, evidence, passed && !resolved, effects_known, russian))
         }).transpose()?)).map_err(context::core)?;
-    let Some((execution, evidence, verified)) = finished else {
+    let Some((execution, evidence, verified, effects_known, russian)) = finished else {
         return Ok(Some(refusal(
             "There is no completed execution for this result.",
         )));
     };
+    let say = |english, russian_text| if russian { russian_text } else { english };
+    if !effects_known {
+        return Ok(Some(refusal(say(
+            "An action of this task still has an unconfirmed outcome.",
+            "Результат одного из действий задачи ещё не подтверждён.",
+        ))));
+    }
     // An unchanged refusal is not repeated on every background pass.
     let checkout = context::owned_checkout(root, project, task)?;
     let source_root = checkout.as_ref().map_or(root, |w| w.path.as_path());
@@ -177,7 +191,7 @@ async fn settle(
         .ok()
         .flatten();
     *signalled = signal.is_some();
-    *inputs = Some(json!([evidence, record, signal]).to_string());
+    *inputs = Some(json!([evidence, record, signal, russian]).to_string());
     if let Some(outcome) = remembered(key, inputs.as_deref()) {
         return Ok(Some(outcome));
     }
@@ -187,7 +201,8 @@ async fn settle(
             key.clone(),
             inputs.clone(),
             *signalled,
-            refusal("This result has no eligible passing runtime verification. Review the result or request changes."),
+            refusal(say("This result has no eligible passing runtime verification. Review the result or request changes.",
+                "Успешная итоговая проверка этой версии не подтверждена. Проверьте результат или верните работу на доработку.")),
         )));
     }
     let native = crate::native_effects::observe_digest(source_root.to_owned()).await;
@@ -216,7 +231,7 @@ async fn settle(
                     .as_str()
                     .filter(|text| !text.trim().is_empty())
                     .map(str::to_owned)
-                    .unwrap_or_else(|| "The result is not ready to accept.".to_owned());
+                    .unwrap_or_else(|| say("The result is not ready to accept.", "Результат пока нельзя принять.").to_owned());
                 return Ok(Err(Some(reason)));
             }
             Ok(Ok(json!({"version":actions["version"],"digest":actions["digest"]})))
@@ -226,7 +241,10 @@ async fn settle(
         Ok(p) => p,
         Err(None) => {
             return Err(record_observation_refusal(
-                &store, project, task, "native_source_unavailable",
+                &store,
+                project,
+                task,
+                "native_source_unavailable",
                 native.as_ref().err().map(|error| error.code()),
             )?);
         }
@@ -243,6 +261,7 @@ async fn settle(
     // acknowledgement is manufactured for open checks.
     match accept_inner(root, project, task, state, product, &p, git, true).await {
         Ok(_) => Ok(None),
+        Err(e) if e.code == "task_effects_unsettled" => Ok(Some(refusal(&e.message))),
         Err(e)
             if matches!(
                 e.code,
@@ -271,26 +290,37 @@ fn record_observation_refusal(
     reason: &'static str,
     diagnostic: Option<&'static str>,
 ) -> Result<Refused> {
-    store.write(|db| {
-        let runtime: Option<String> = db.query_row(
-            "SELECT e.runtime_task_id FROM workspace_tasks t JOIN workspace_executions e
+    store
+        .write(|db| {
+            let runtime: Option<String> = db
+                .query_row(
+                    "SELECT e.runtime_task_id FROM workspace_tasks t JOIN workspace_executions e
              ON e.execution_id=t.execution_id JOIN runtime_tasks r ON r.task_id=e.runtime_task_id
              WHERE t.task_id=? AND t.project_id=? AND r.state='COMPLETED'",
-            (task, project), |r| r.get(0),
-        ).optional()?;
-        if let Some(runtime) = runtime {
-            let payload = json!({"reason":reason,"diagnostic":diagnostic});
-            let exists: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?
+                    (task, project),
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(runtime) = runtime {
+                let payload = json!({"reason":reason,"diagnostic":diagnostic});
+                let exists: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?
                  AND type='WORKSPACE_ACCEPTANCE_OBSERVATION_UNAVAILABLE' AND payload_json=json(?))",
-                (&runtime, payload.to_string()), |r| r.get(0),
-            )?;
-            if !exists {
-                cortex_core::lifecycle::event_tx(db, &runtime, "WORKSPACE_ACCEPTANCE_OBSERVATION_UNAVAILABLE", payload)?;
+                    (&runtime, payload.to_string()),
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    cortex_core::lifecycle::event_tx(
+                        db,
+                        &runtime,
+                        "WORKSPACE_ACCEPTANCE_OBSERVATION_UNAVAILABLE",
+                        payload,
+                    )?;
+                }
             }
-        }
-        Ok(())
-    }).map_err(context::core)?;
+            Ok(())
+        })
+        .map_err(context::core)?;
     if diagnostic == Some("native_verification_sandbox_unavailable") {
         return Ok(refuse(
             "workspace_unobservable",
@@ -337,7 +367,7 @@ fn validate(
     record: &Value,
     p: &Value,
     observation: Option<&EvidenceSnapshot>,
-) -> Result<(Value, [u64; 3])> {
+) -> Result<(Value, [u64; 3], String)> {
     let native = observation.and_then(|source| source.project_digest.as_deref());
     let execution = db.query_row(
         "SELECT e.execution_id FROM workspace_tasks t
@@ -352,9 +382,13 @@ fn validate(
         AND NOT EXISTS(SELECT 1 FROM workspace_starts WHERE execution_id=e.execution_id AND state='unknown')",
         (project, task, root.to_string_lossy().as_ref()), |r| r.get::<_, String>(0))
         .optional().map_err(|e| context::core(e.into()))?.ok_or_else(unavailable)?;
-    let runtime_task: String = db.query_row(
-        "SELECT runtime_task_id FROM workspace_executions WHERE execution_id=?", [&execution], |r| r.get(0),
-    ).map_err(|e| context::core(e.into()))?;
+    let runtime_task: String = db
+        .query_row(
+            "SELECT runtime_task_id FROM workspace_executions WHERE execution_id=?",
+            [&execution],
+            |r| r.get(0),
+        )
+        .map_err(|e| context::core(e.into()))?;
     cortex_core::lifecycle::release_qualification::require(db, &runtime_task, native).map_err(|error| {
         if error.code() == "release_qualification_required" {
             refuse("release_qualification_required", "Run the local release qualification from the current checkout before accepting this release.")
@@ -396,7 +430,10 @@ fn validate(
     if super::task_merge::fresh_needed(db, project, &execution, record).map_err(context::core)?
         || (!work && record["merge"]["freshChecks"].is_object())
     {
-        return Err(refuse("review_required", super::task_merge::FRESH_CHECKS_REASON));
+        return Err(refuse(
+            "review_required",
+            super::task_merge::FRESH_CHECKS_REASON,
+        ));
     }
     if actions["accept"] != true {
         return Err(refuse(
@@ -426,7 +463,7 @@ fn validate(
             "Explicitly acknowledge the recorded technical blockers before accepting.",
         ));
     }
-    Ok((actions, counts))
+    Ok((actions, counts, runtime_task))
 }
 pub async fn accept(
     root: &Path,
@@ -445,7 +482,10 @@ pub(super) fn finish_branch(value: &Value) -> Option<&str> {
 }
 
 pub(super) fn finish_sprint<'a>(product: &'a Value, id: &str) -> Option<&'a Value> {
-    product["sprints"].as_array()?.iter().find(|s| s["id"] == id)
+    product["sprints"]
+        .as_array()?
+        .iter()
+        .find(|s| s["id"] == id)
 }
 
 /// Validate the separate owner consent that lets an Automatic sprint finish this
@@ -514,18 +554,27 @@ fn automatic_finish_consent(product: &Value, task: &str, p: &Value) -> Result<Op
 }
 
 async fn observe_acceptance(
-    path: &Path, builtin_release: bool, ci_policy: Option<&project_release::PolicyDefinition>,
+    path: &Path,
+    builtin_release: bool,
+    ci_policy: Option<&project_release::PolicyDefinition>,
 ) -> cortex_core::CoreResult<EvidenceSnapshot> {
     if let Some(policy) = ci_policy {
         crate::project_release_owner::validate_source_policy(path, policy).await?;
-        return crate::project_release_owner::clean_snapshot(path, &policy.reference).await.map(|(_, snapshot)| snapshot);
+        return crate::project_release_owner::clean_snapshot(path, &policy.reference)
+            .await
+            .map(|(_, snapshot)| snapshot);
     }
     let digest = if builtin_release {
-        crate::native_effects::observe_result_checkout(path.to_owned()).await?.0
+        crate::native_effects::observe_result_checkout(path.to_owned())
+            .await?
+            .0
     } else {
         crate::native_effects::observe_digest(path.to_owned()).await?
     };
-    Ok(EvidenceSnapshot { project_digest: Some(digest), ..Default::default() })
+    Ok(EvidenceSnapshot {
+        project_digest: Some(digest),
+        ..Default::default()
+    })
 }
 
 async fn accept_inner(
@@ -546,7 +595,9 @@ async fn accept_inner(
     })?;
     let mut record = product["tasks"][task].clone();
     let checkout = context::owned_checkout(root, project, task)?;
-    if let Some(w) = &checkout { context::set_worktree(&mut record, w); }
+    if let Some(w) = &checkout {
+        context::set_worktree(&mut record, w);
+    }
     let source_root = checkout.as_ref().map_or(root, |w| w.path.as_path());
     let (release_task, ci_policy) = store.read(|db| {
         let runtime_task: Option<String> = db.query_row(
@@ -569,20 +620,34 @@ async fn accept_inner(
     let preflight = store
         .read(|db| {
             Ok(validate(
-                db, &store, root, project, task, &record, p, initial.as_ref().ok(),
+                db,
+                &store,
+                root,
+                project,
+                task,
+                &record,
+                p,
+                initial.as_ref().ok(),
             ))
         })
         .map_err(context::core)?;
     if let (Err(refusal), Err(error)) = (&preflight, &initial) {
         if refusal.code == "stale_result" {
             return Err(record_observation_refusal(
-                &store, project, task, "native_source_unavailable", Some(error.code()),
+                &store,
+                project,
+                task,
+                "native_source_unavailable",
+                Some(error.code()),
             )?);
         }
     }
     preflight?;
     checkout_shape(&record)?;
-    let path = match &checkout { Some(w) => w.path.clone(), None => super::retention::task_path(root, &record, git).await? };
+    let path = match &checkout {
+        Some(w) => w.path.clone(),
+        None => super::retention::task_path(root, &record, git).await?,
+    };
     let finish_consent = automatic_finish_consent(product, task, p)?;
     if let Some(consent) = finish_consent.as_ref() {
         let current_branch = git.out(&path, &["branch", "--show-current"]).await?;
@@ -600,47 +665,75 @@ async fn accept_inner(
         super::legacy_source::capture_for_acceptance(&probe)
     })
     .await
-    .unwrap_or(Err(("source_scan_unavailable", None))) {
+    .unwrap_or(Err(("source_scan_unavailable", None)))
+    {
         Ok(observed) => observed,
         Err((reason, diagnostic)) => {
-            return Err(record_observation_refusal(&store, project, task, reason, diagnostic)?);
+            return Err(record_observation_refusal(
+                &store, project, task, reason, diagnostic,
+            )?);
         }
     };
     // The legacy witness is for integration and retention. Validate the native
     // result again after acquiring it, so a scan retry cannot widen the time
     // between reading verification bytes and accepting the result.
-    let source = if checkout.is_some() || record["checkout"]["kind"].as_str().unwrap_or("main") == "main" {
-        crate::native_effects::observe_commit(path.clone()).await
-    } else {
-        None
-    };
+    let source =
+        if checkout.is_some() || record["checkout"]["kind"].as_str().unwrap_or("main") == "main" {
+            crate::native_effects::observe_commit(path.clone()).await
+        } else {
+            None
+        };
     let native = if release_task.is_some() || ci_policy.is_some() {
         observe_acceptance(&path, release_task.is_some(), ci_policy.as_ref()).await
     } else {
         match &source {
-            Some(source) => Ok(EvidenceSnapshot { project_digest: Some(source.digest.clone()), ..Default::default() }),
+            Some(source) => Ok(EvidenceSnapshot {
+                project_digest: Some(source.digest.clone()),
+                ..Default::default()
+            }),
             None => observe_acceptance(&path, false, None).await,
         }
     };
-    let source_digest = native.as_ref().ok().and_then(|source| source.project_digest.as_deref());
+    let source_digest = native
+        .as_ref()
+        .ok()
+        .and_then(|source| source.project_digest.as_deref());
     let release_archive = if let Some(runtime_task) = &release_task {
-        let archive = store.read(|db| cortex_core::lifecycle::release_qualification::archive(
-            db, runtime_task, source_digest,
-        )).map_err(context::core)?;
+        let archive = store
+            .read(|db| {
+                cortex_core::lifecycle::release_qualification::archive(
+                    db,
+                    runtime_task,
+                    source_digest,
+                )
+            })
+            .map_err(context::core)?;
         if let Some((archive, sha)) = &archive {
             let (state, path, sha) = (state.to_owned(), archive.clone(), sha.clone());
-            let observed = tokio::task::spawn_blocking(move ||
-                crate::native_runtime::release_qualification::hash_archive(&state, path, &sha)).await;
+            let observed = tokio::task::spawn_blocking(move || {
+                crate::native_runtime::release_qualification::hash_archive(&state, path, &sha)
+            })
+            .await;
             if !matches!(observed, Ok(Ok(_))) {
                 return Err(refuse("release_qualified_archive_unavailable",
                     "The retained release archive changed or cannot be verified. Run release qualification again."));
             }
         }
         archive
-    } else { None };
+    } else {
+        None
+    };
     let accepted: Result<Value> = store.write(|db| Ok((|| {
         // Start/owner replacement cannot race evidence validation and overlay replacement.
-        let (actions, counts) = validate(db, &store, root, project, task, &record, p, native.as_ref().ok())?;
+        let (actions, counts, runtime_task) = validate(db, &store, root, project, task, &record, p, native.as_ref().ok())?;
+        if automatic {
+            if crate::native_driver::sprints::unsettled_task_effects(db, &runtime_task)
+                .map_err(context::core)?.is_some()
+            {
+                return Err(refuse("task_effects_unsettled",
+                    "An action of this task still has an unconfirmed outcome."));
+            }
+        }
         if let Some(runtime_task) = &release_task {
             let current = cortex_core::lifecycle::release_qualification::archive(
                 db, runtime_task, source_digest,
@@ -673,7 +766,11 @@ async fn accept_inner(
     if let (Err(refusal), Err(error)) = (&accepted, &native) {
         if refusal.code == "stale_result" {
             return Err(record_observation_refusal(
-                &store, project, task, "native_source_unavailable", Some(error.code()),
+                &store,
+                project,
+                task,
+                "native_source_unavailable",
+                Some(error.code()),
             )?);
         }
     }
@@ -829,12 +926,10 @@ mod native_acceptance_tests {
                     "tool_call_ref":"native-command:v","observation":{"complete":true,"exit_code":0}}}))?;
                 lifecycle::event_tx(db, &task, "NATIVE_PROJECT_WRITTEN", json!({"channel_id":"ch-work","path":"work.txt","sha256":"s","add":3,"del":1}))?;
                 lifecycle::event_tx(db, &task, "NATIVE_PROJECT_WRITTEN", json!({"channel_id":"ch-work","path":"work.txt","sha256":"t","add":2,"del":0}))?;
-                // What those writes' requests recorded: an unfinished attempt, the first
-                // write's whole-text diff, and a clipped diff for the second.
+                // The first completed write has a whole-text diff, the second a clipped diff.
                 let reply = |sha: &str, diff: &str, truncated: bool| json!({"complete":true,"reply":{"content":[],"isError":false,
                     "structuredContent":{"path":"work.txt","sha256":sha,"diff":diff,"diff_truncated":truncated,"outcome":"written"}}}).to_string();
                 for (key, result) in [
-                    ("k0", json!({"complete":false,"path":"work.txt","reply":{"structuredContent":{"path":"work.txt","sha256":"s","diff":"--- work.txt\n+++ work.txt\n@@ -1,0 +1,1 @@\n+WRONG\n","diff_truncated":false}}}).to_string()),
                     ("k1", reply("s", "--- work.txt\n+++ work.txt\n@@ -1,2 +1,4 @@\n-a\n-b\n+a\n+B\n+c\n+d\n", false)),
                     ("k2", reply("t", "--- work.txt\n+++ work.txt\n@@ -1,4 +1,6 @@\n-a\n", true)),
                 ] {
@@ -914,12 +1009,33 @@ mod native_acceptance_tests {
         fs::create_dir(&main).unwrap();
         fs::create_dir(&unrelated).unwrap();
         git_fixture(&main, &["init", "-qb", "main"]);
-        git_fixture(&main, &["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
-            "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
-            "commit", "-qm", "Main", "--allow-empty"]);
-        git_fixture(&main, &["worktree", "add", "-qb", "linked", linked.to_str().unwrap()]);
+        git_fixture(
+            &main,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qm",
+                "Main",
+                "--allow-empty",
+            ],
+        );
+        git_fixture(
+            &main,
+            &["worktree", "add", "-qb", "linked", linked.to_str().unwrap()],
+        );
         fs::write(main.join("main-only"), "not in the selected checkout").unwrap();
-        fs::write(linked.join("linked-only"), "only in the registered checkout").unwrap();
+        fs::write(
+            linked.join("linked-only"),
+            "only in the registered checkout",
+        )
+        .unwrap();
 
         let state = base.join("state");
         let service = Service::bind_native(
@@ -933,71 +1049,156 @@ mod native_acceptance_tests {
                 event_capacity: 32,
             },
             Arc::new(OfflineRoute),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         let registration = service.register(&linked, "Linked project").await.unwrap();
         let project = registration["projectId"].as_str().unwrap();
-        let unrelated_registration = service.register(&unrelated, "Unrelated project").await.unwrap();
+        let unrelated_registration = service
+            .register(&unrelated, "Unrelated project")
+            .await
+            .unwrap();
         let foreign_id = unrelated_registration["projectId"].as_str().unwrap();
         service.activate(project).await.unwrap();
-        let runtime = service.state.lock().await.native.get(project).unwrap().clone();
-        runtime.followers.store(false, std::sync::atomic::Ordering::Relaxed);
-        let machine = |op, params| service.machine(
-            serde_json::from_value(json!({"op":op,"projectId":project,"params":params})).unwrap(),
-        );
-        let update = machine("machine.update", json!({"patch":{"worktreeRoot":base.join("trees")}}))
-            .await.unwrap();
+        let runtime = service
+            .state
+            .lock()
+            .await
+            .native
+            .get(project)
+            .unwrap()
+            .clone();
+        runtime
+            .followers
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let machine = |op, params| {
+            service.machine(
+                serde_json::from_value(json!({"op":op,"projectId":project,"params":params}))
+                    .unwrap(),
+            )
+        };
+        let update = machine(
+            "machine.update",
+            json!({"patch":{"worktreeRoot":base.join("trees")}}),
+        )
+        .await
+        .unwrap();
         assert_eq!(update["ok"], true, "{update}");
 
-        let command = |id: &str, key: &str, operation: &str, target: &str, version: &str, payload: Value| {
-            json!({"protocol":{"major":1,"minor":8},"requestId":key,"projectId":id,
+        let command =
+            |id: &str, key: &str, operation: &str, target: &str, version: &str, payload: Value| {
+                json!({"protocol":{"major":1,"minor":8},"requestId":key,"projectId":id,
                 "actorId":actor(),"operation":operation,"target":target,"expectedVersion":version,
                 "ownerEpoch":null,"payload":payload})
-        };
-        let linked_store = context::open(&linked, OpenMode::RuntimeValidate).unwrap().unwrap();
-        let main_store = context::open(&main, OpenMode::RuntimeValidate).unwrap().unwrap();
+            };
+        let linked_store = context::open(&linked, OpenMode::RuntimeValidate)
+            .unwrap()
+            .unwrap();
+        let main_store = context::open(&main, OpenMode::RuntimeValidate)
+            .unwrap()
+            .unwrap();
         assert_eq!(linked_store.key().database(), main_store.key().database());
-        assert_eq!(super::super::git::repo_lock(&main), super::super::git::repo_lock(&linked));
-        let foreign_create = command(foreign_id,"foreign","tasks.create",foreign_id,"0",
-            json!({"description":"Must not use an unrelated root"}));
-        linked_store.write(|db| {
-            db.execute("INSERT INTO workspace_projects VALUES (?,?,?,'now',1)",
-                (foreign_id, unrelated.to_str(), actor()))?;
-            Ok(())
-        }).unwrap();
-        assert_eq!(workspace::create_draft(&linked_store, foreign_id, &actor(), &foreign_create)
-            .err().expect("unrelated path was admitted").code(), "unauthorized");
+        assert_eq!(
+            super::super::git::repo_lock(&main),
+            super::super::git::repo_lock(&linked)
+        );
+        let foreign_create = command(
+            foreign_id,
+            "foreign",
+            "tasks.create",
+            foreign_id,
+            "0",
+            json!({"description":"Must not use an unrelated root"}),
+        );
+        linked_store
+            .write(|db| {
+                db.execute(
+                    "INSERT INTO workspace_projects VALUES (?,?,?,'now',1)",
+                    (foreign_id, unrelated.to_str(), actor()),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            workspace::create_draft(&linked_store, foreign_id, &actor(), &foreign_create)
+                .err()
+                .expect("unrelated path was admitted")
+                .code(),
+            "unauthorized"
+        );
 
         for (kind, key) in [("main", "direct"), ("worktree", "managed")] {
-            let create = command(project, &format!("create-{key}"), "tasks.create", project, "0",
-                json!({"description":"Review a finished answer","checkout":{"kind":kind}}));
-            assert_eq!(workspace::create_draft(&main_store, project, &actor(), &create)
-                .err().expect("sibling path was admitted").code(), "unauthorized");
+            let create = command(
+                project,
+                &format!("create-{key}"),
+                "tasks.create",
+                project,
+                "0",
+                json!({"description":"Review a finished answer","checkout":{"kind":kind}}),
+            );
+            assert_eq!(
+                workspace::create_draft(&main_store, project, &actor(), &create)
+                    .err()
+                    .expect("sibling path was admitted")
+                    .code(),
+                "unauthorized"
+            );
             let created = service.workspace(create).await.unwrap();
             assert_eq!(created["outcome"], "recorded", "{created}");
             let draft = created["target"].as_str().unwrap();
-            let start = command(project, &format!("start-{key}"), "tasks.start", draft,
-                created["entityVersion"].as_str().unwrap(), json!({}));
-            assert_eq!(workspace::start_native(&main_store, project, &actor(), &start)
-                .unwrap_err().code(), "unauthorized");
+            let start = command(
+                project,
+                &format!("start-{key}"),
+                "tasks.start",
+                draft,
+                created["entityVersion"].as_str().unwrap(),
+                json!({}),
+            );
+            assert_eq!(
+                workspace::start_native(&main_store, project, &actor(), &start)
+                    .unwrap_err()
+                    .code(),
+                "unauthorized"
+            );
             let started = service.workspace(start).await.unwrap();
             assert_eq!(started["outcome"], "recorded", "{started}");
             let execution = started["target"].as_str().unwrap();
-            let (task, checkout) = linked_store.read(|db| {
-                let binding = workspace::control::binding(db, linked.to_str().unwrap(), project,
-                    &actor(), execution)?;
-                let checkout = workspace::worktrees::resolve_on(
-                    db, linked_store.key(), &binding.task, &binding.owner)?;
-                assert!(workspace::worktrees::resolve_on(
-                    db, main_store.key(), &binding.task, &binding.owner).is_err());
-                Ok((binding.task, checkout.path().to_owned()))
-            }).unwrap();
+            let (task, checkout) = linked_store
+                .read(|db| {
+                    let binding = workspace::control::binding(
+                        db,
+                        linked.to_str().unwrap(),
+                        project,
+                        &actor(),
+                        execution,
+                    )?;
+                    let checkout = workspace::worktrees::resolve_on(
+                        db,
+                        linked_store.key(),
+                        &binding.task,
+                        &binding.owner,
+                    )?;
+                    assert!(workspace::worktrees::resolve_on(
+                        db,
+                        main_store.key(),
+                        &binding.task,
+                        &binding.owner
+                    )
+                    .is_err());
+                    Ok((binding.task, checkout.path().to_owned()))
+                })
+                .unwrap();
             assert_ne!(checkout, main);
             if kind == "main" {
                 assert_eq!(checkout, linked);
             } else {
                 assert_ne!(checkout, linked);
                 assert!(checkout.join(".git").is_file());
-                fs::write(checkout.join("managed-only"), "only in the managed checkout").unwrap();
+                fs::write(
+                    checkout.join("managed-only"),
+                    "only in the managed checkout",
+                )
+                .unwrap();
             }
 
             // Supply an informational completion, not a paid agent run. Review
@@ -1009,26 +1210,46 @@ mod native_acceptance_tests {
                 lifecycle::event_tx(db, &task, "ANSWER_SUBMITTED", json!({"text":"Fixture answer."}))?;
                 Ok(())
             }).unwrap();
-            let board = service.native_query(json!({
-                "protocol":{"major":2,"mapping":2}, "requestId":"board", "projectId":project,
-                "operation":"tasks.board", "payload":{"id":project}
-            })).await.unwrap();
+            let board = service
+                .native_query(json!({
+                    "protocol":{"major":2,"mapping":2}, "requestId":"board", "projectId":project,
+                    "operation":"tasks.board", "payload":{"id":project}
+                }))
+                .await
+                .unwrap();
             let items = board["data"]["value"]["items"].as_array().unwrap();
-            assert!(items.iter().any(|item| item["taskId"] == draft && item["phase"] == "result"), "{board}");
-            let facts = machine("product.facts", json!({"taskIds":[draft]})).await.unwrap();
+            assert!(
+                items
+                    .iter()
+                    .any(|item| item["taskId"] == draft && item["phase"] == "result"),
+                "{board}"
+            );
+            let facts = machine("product.facts", json!({"taskIds":[draft]}))
+                .await
+                .unwrap();
             assert_eq!(facts["ok"], true, "{facts}");
             let card = &facts["result"]["product"]["tasks"][draft];
             assert_eq!(card["reviewActions"]["accept"], true, "{card}");
-            let reply = machine("product.task", json!({"action":"accept","taskId":draft,
-                "version":card["result"]["sourceVersion"], "digest":card["result"]["digest"]}))
-                .await.unwrap();
+            let reply = machine(
+                "product.task",
+                json!({"action":"accept","taskId":draft,
+                "version":card["result"]["sourceVersion"], "digest":card["result"]["digest"]}),
+            )
+            .await
+            .unwrap();
             assert_eq!(reply["ok"], true, "{reply}");
             let product = super::super::native::product(&state, project).unwrap();
             let accepted = &product["tasks"][draft];
             assert_eq!(accepted["status"], "ready_to_merge", "{accepted}");
             assert_eq!(accepted["acceptance"]["digest"], card["result"]["digest"]);
-            assert_eq!(accepted["acceptedRevision"], super::super::legacy_source::capture_for_acceptance(&checkout).unwrap());
-            assert_ne!(accepted["acceptedRevision"], super::super::legacy_source::capture_for_acceptance(&main).unwrap());
+            assert_eq!(
+                accepted["acceptedRevision"],
+                super::super::legacy_source::capture_for_acceptance(&checkout).unwrap()
+            );
+            assert_ne!(
+                accepted["acceptedRevision"],
+                super::super::legacy_source::capture_for_acceptance(&main).unwrap()
+            );
             assert!(fs::read_to_string(main.join("main-only")).is_ok());
         }
         service.stop().await.unwrap();
@@ -1145,10 +1366,20 @@ mod native_acceptance_tests {
                 Ok(())
             }).await;
             settings::write_json(&product_path(&state, "project").unwrap(), &product).unwrap();
-            let result = automatic(&root, "project", &draft, &state, &mut product, &mut Git::new())
-                .await
-                .unwrap();
-            assert_eq!(result["accepted"], expected, "{origin}/{fresh_pass}/{current_resolution}: {result}");
+            let result = automatic(
+                &root,
+                "project",
+                &draft,
+                &state,
+                &mut product,
+                &mut Git::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                result["accepted"], expected,
+                "{origin}/{fresh_pass}/{current_resolution}: {result}"
+            );
             assert_eq!(product["tasks"][&draft]["acceptance"].is_object(), expected);
             runtime.shutdown().await;
             drop(runtime);
@@ -1165,7 +1396,9 @@ mod native_acceptance_tests {
         }
         std::fs::create_dir_all(&deep).unwrap();
         std::fs::write(deep.join("file"), "fixture").unwrap();
-        let digest = crate::native_effects::observe_digest(root.clone()).await.unwrap();
+        let digest = crate::native_effects::observe_digest(root.clone())
+            .await
+            .unwrap();
         with_task(&runtime, move |db, task| {
             db.execute(
                 "UPDATE runtime_events SET payload_json=json_set(payload_json,
@@ -1181,8 +1414,16 @@ mod native_acceptance_tests {
         let state = automatic_state(&root);
         let mut product = sprint_product(&draft, "automatic");
         settings::write_json(&product_path(&state, "project").unwrap(), &product).unwrap();
-        let outcome = automatic(&root, "project", &draft, &state, &mut product, &mut Git::new())
-            .await.unwrap();
+        let outcome = automatic(
+            &root,
+            "project",
+            &draft,
+            &state,
+            &mut product,
+            &mut Git::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome["failed"], "workspace_unobservable", "{outcome}");
         assert!(outcome["reason"].as_str().unwrap().contains("depth limit"));
         assert!(product["tasks"][&draft]["acceptance"].is_null());
@@ -1191,12 +1432,14 @@ mod native_acceptance_tests {
                 "SELECT r.state,json_extract(e.payload_json,'$.reason')
                  FROM runtime_tasks r JOIN runtime_events e ON e.task_id=r.task_id
                  WHERE r.task_id=? AND e.type='WORKSPACE_ACCEPTANCE_OBSERVATION_UNAVAILABLE'",
-                [task], |row| Ok((row.get(0)?, row.get(1)?)),
+                [task],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             assert_eq!(diagnosis.0, "COMPLETED");
             assert_eq!(diagnosis.1, "source_depth_limit");
             Ok(())
-        }).await;
+        })
+        .await;
         runtime.shutdown().await;
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
@@ -1210,18 +1453,27 @@ mod native_acceptance_tests {
         let state = automatic_state(&root);
         let mut product = sprint_product(&draft, "automatic");
         settings::write_json(&product_path(&state, "project").unwrap(), &product).unwrap();
-        let p = json!({"version":shown["result"]["sourceVersion"],"digest":shown["result"]["digest"]});
+        let p =
+            json!({"version":shown["result"]["sourceVersion"],"digest":shown["result"]["digest"]});
         let failure = "native_verification_sandbox_unavailable";
         let mut git = Git::new();
-        let owner = crate::native_effects::DIGEST_OBSERVATION_FAILURE.scope(
-            failure, accept(&root, "project", &draft, &state, &mut product, &p, &mut git),
-        ).await.unwrap_err();
+        let owner = crate::native_effects::DIGEST_OBSERVATION_FAILURE
+            .scope(
+                failure,
+                accept(&root, "project", &draft, &state, &mut product, &p, &mut git),
+            )
+            .await
+            .unwrap_err();
         assert_eq!(owner.code, "workspace_unobservable");
         assert!(owner.message.contains("its sandbox is unavailable"));
         assert!(owner.message.contains("Restore local sandbox support"));
-        let queue = crate::native_effects::DIGEST_OBSERVATION_FAILURE.scope(
-            failure, automatic(&root, "project", &draft, &state, &mut product, &mut git),
-        ).await.unwrap();
+        let queue = crate::native_effects::DIGEST_OBSERVATION_FAILURE
+            .scope(
+                failure,
+                automatic(&root, "project", &draft, &state, &mut product, &mut git),
+            )
+            .await
+            .unwrap();
         assert_eq!(queue["failed"], owner.code);
         assert_eq!(queue["reason"], owner.message);
         assert!(product["tasks"][&draft]["acceptance"].is_null());
@@ -1230,13 +1482,15 @@ mod native_acceptance_tests {
                 "SELECT r.state,count(*),min(json_extract(e.payload_json,'$.diagnostic'))
                  FROM runtime_tasks r JOIN runtime_events e ON e.task_id=r.task_id
                  WHERE r.task_id=? AND e.type='WORKSPACE_ACCEPTANCE_OBSERVATION_UNAVAILABLE'",
-                [task], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                [task],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             assert_eq!(state, "COMPLETED");
             assert_eq!(count, 1);
             assert_eq!(diagnostic, failure);
             Ok(())
-        }).await;
+        })
+        .await;
         runtime.shutdown().await;
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
@@ -1920,26 +2174,115 @@ mod native_acceptance_tests {
             .unwrap();
         facts["product"]["tasks"][draft].clone()
     }
+
+    #[tokio::test]
+    async fn scoped_product_facts_project_only_the_selected_execution() {
+        let (root, runtime, unrelated) = completed().await;
+        let selected = runtime.host.executor.publication(|store| {
+            let command = json!({"protocol":{"major":1,"minor":8},"requestId":"scoped-draft",
+                "projectId":"project","actorId":actor(),"operation":"tasks.create","target":"project",
+                "expectedVersion":"0","ownerEpoch":null,
+                "payload":{"description":"Read only this task","checkout":{"kind":"main"}}});
+            let draft = workspace::create_draft(store, "project", &actor(), &command)?.receipt;
+            let start = json!({"protocol":{"major":1,"minor":8},"requestId":"scoped-start",
+                "projectId":"project","actorId":actor(),"operation":"tasks.start",
+                "target":draft["target"],"expectedVersion":draft["entityVersion"],
+                "ownerEpoch":null,"payload":{}});
+            workspace::start_native(store, "project", &actor(), &start)?;
+            Ok(draft["target"].as_str().unwrap().to_owned())
+        }).unwrap().await.unwrap().unwrap();
+        let scope = json!([selected]).to_string();
+        let state = root.join("ui-state");
+        let path = super::super::native::product_path(&state, "project").unwrap();
+        let mut saved = json!({"tasks":{(unrelated.as_str()):{"legacyPayload":""}}});
+        let empty = serde_json::to_vec(&saved).unwrap().len();
+        saved["tasks"][&unrelated]["legacyPayload"] =
+            json!("x".repeat(super::super::native::FRAME_BUDGET - empty));
+        super::super::settings::write_json(&path, &saved).unwrap();
+        let full = super::super::task_facts::native_presented(
+            &root,
+            &state,
+            "project",
+            &mut Git::new(),
+            false,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(full.code, "machine_reply_too_large");
+        let saved = super::super::task_facts::native_presented(
+            &root,
+            &state,
+            "project",
+            &mut Git::new(),
+            false,
+            Some(&scope),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.code));
+        assert_eq!(saved["hasGit"], true);
+        assert_eq!(saved["tasks"].as_object().unwrap().len(), 1);
+        assert!(saved["tasks"][&selected].is_object());
+        let other_project = super::super::task_facts::native_presented(
+            &root,
+            &state,
+            "another-project",
+            &mut Git::new(),
+            false,
+            Some(&scope),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.code));
+        assert_eq!(other_project["tasks"], json!({}));
+        let scoped = runtime
+            .owner_facts_scoped(
+                "project",
+                saved,
+                json!({"scoped":true,"taskIds":[selected]}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scoped["testExecutionReads"], 1);
+        assert_eq!(scoped["product"]["tasks"].as_object().unwrap().len(), 1);
+        assert!(scoped["product"]["tasks"][&unrelated].is_null());
+        assert!(presented(&runtime, &unrelated).await.is_object());
+        runtime.shutdown().await;
+        drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[tokio::test]
     async fn local_release_run_refuses_ordinary_work_and_records_unobservable_inputs() {
-        let base = std::env::temp_dir().join(format!("release-qualification-owner-{}", crate::identity().unwrap()));
+        let base = std::env::temp_dir().join(format!(
+            "release-qualification-owner-{}",
+            crate::identity().unwrap()
+        ));
         let root = base.join("project");
         std::fs::create_dir_all(&root).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let service = crate::Service::bind_native(crate::Config {
-            allowed_root: base.clone(),
-            state_dir: base.join("state"),
-            runtime_dir: base.join("run"),
-            launch: crate::LaunchSpec::bare(),
-            request_timeout: std::time::Duration::from_secs(10),
-            shutdown_timeout: std::time::Duration::from_millis(150),
-            event_capacity: 32,
-        }, Arc::new(UnqualifiedRoutes)).await.unwrap();
-        let project = service.register(&root, "Release fixtures").await.unwrap()["projectId"].as_str().unwrap().to_owned();
+        let service = crate::Service::bind_native(
+            crate::Config {
+                allowed_root: base.clone(),
+                state_dir: base.join("state"),
+                runtime_dir: base.join("run"),
+                launch: crate::LaunchSpec::bare(),
+                request_timeout: std::time::Duration::from_secs(10),
+                shutdown_timeout: std::time::Duration::from_millis(150),
+                event_capacity: 32,
+            },
+            Arc::new(UnqualifiedRoutes),
+        )
+        .await
+        .unwrap();
+        let project = service.register(&root, "Release fixtures").await.unwrap()["projectId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         service.activate(&project).await.unwrap();
         let runtime = service.state.lock().await.native[&project].clone();
-        runtime.followers.store(false, std::sync::atomic::Ordering::Relaxed);
+        runtime
+            .followers
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         let project_key = project.clone();
         let drafts = runtime.host.executor.publication(move |store| {
             let mut drafts = Vec::new();
@@ -1968,8 +2311,14 @@ mod native_acceptance_tests {
             Ok(drafts)
         }).unwrap().await.unwrap().unwrap();
         let facts = |op: &str| json!({"op":op,"projectId":project,"params":{"taskIds":drafts}});
-        let board = service.machine(serde_json::from_value(facts("product.board")).unwrap()).await.unwrap();
-        let active = service.machine(serde_json::from_value(facts("product.facts")).unwrap()).await.unwrap();
+        let board = service
+            .machine(serde_json::from_value(facts("product.board")).unwrap())
+            .await
+            .unwrap();
+        let active = service
+            .machine(serde_json::from_value(facts("product.facts")).unwrap())
+            .await
+            .unwrap();
         let ordinary = drafts[0].as_str().unwrap();
         let designated = drafts[1].as_str().unwrap();
         let rows = &active["result"]["product"]["tasks"];
@@ -1977,20 +2326,45 @@ mod native_acceptance_tests {
         let qualification = &rows[designated]["releaseQualification"];
         assert_eq!(qualification["state"], "pending", "{qualification}");
         assert_eq!(qualification["gates"].as_array().unwrap().len(), 6);
-        assert_eq!(qualification, &board["result"]["tasks"][designated]["releaseQualification"]);
-        let source = crate::native_effects::observe_digest(root.clone()).await.unwrap();
+        assert_eq!(
+            qualification,
+            &board["result"]["tasks"][designated]["releaseQualification"]
+        );
+        let source = crate::native_effects::observe_digest(root.clone())
+            .await
+            .unwrap();
         let unavailable = json!({"path":base.join("missing-input"),"sha256":"b".repeat(64)});
-        let request = |draft: &Value, key: &str| json!({"projectId":project,"taskId":draft,"requestId":key,
-            "run":{"sourceDigest":source,"channel":"dev","runner":unavailable,"fakePeer":unavailable,"priorArchive":unavailable}});
+        let request = |draft: &Value, key: &str| {
+            json!({"projectId":project,"taskId":draft,"requestId":key,
+            "run":{"sourceDigest":source,"channel":"dev","runner":unavailable,"fakePeer":unavailable,"priorArchive":unavailable}})
+        };
         let method = "releaseQualification.run";
-        assert_eq!(service.dispatch(method, request(&drafts[0], "ordinary")).await.unwrap_err().to_string(),
-            "release_qualification_not_available");
-        let reply = service.dispatch(method, request(&drafts[1], "release")).await.unwrap();
-        assert_eq!(reply["diagnostic"], "release_input_identity_invalid", "{reply}");
+        assert_eq!(
+            service
+                .dispatch(method, request(&drafts[0], "ordinary"))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "release_qualification_not_available"
+        );
+        let reply = service
+            .dispatch(method, request(&drafts[1], "release"))
+            .await
+            .unwrap();
+        assert_eq!(
+            reply["diagnostic"], "release_input_identity_invalid",
+            "{reply}"
+        );
         assert_eq!(reply["releaseQualification"]["state"], "blocked", "{reply}");
         assert!(reply["archivePath"].is_null());
-        assert_eq!(service.dispatch(method, request(&drafts[1], "release")).await.unwrap_err().to_string(),
-            "release_qualification_request_replayed");
+        assert_eq!(
+            service
+                .dispatch(method, request(&drafts[1], "release"))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "release_qualification_request_replayed"
+        );
         if crate::native_sandbox::abi() > 0 {
             let runner = base.join("fixture-runner");
             let script = r#"#!/bin/sh
@@ -2012,14 +2386,26 @@ esac
             let failed = service.dispatch(method, run).await.unwrap();
             let suite = &failed["releaseQualification"]["diagnostics"]["no_paid_suite"];
             assert_eq!(suite["exitCode"], 101, "{failed}");
-            assert_eq!(suite["rustFailures"][0]["name"], "fixtures::deliberate_failure");
-            let projected = service.machine(serde_json::from_value(facts("product.facts")).unwrap()).await.unwrap();
-            assert_eq!(&projected["result"]["product"]["tasks"][designated]["releaseQualification"]
-                ["diagnostics"]["no_paid_suite"], suite);
+            assert_eq!(
+                suite["rustFailures"][0]["name"],
+                "fixtures::deliberate_failure"
+            );
+            let projected = service
+                .machine(serde_json::from_value(facts("product.facts")).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                &projected["result"]["product"]["tasks"][designated]["releaseQualification"]
+                    ["diagnostics"]["no_paid_suite"],
+                suite
+            );
 
             let reference = &suite["logRef"];
-            let log = |task: &Value, id: &Value| json!({"projectId":project,"taskId":task,"logId":id});
-            let read = |task: &Value, id: &Value| service.dispatch("releaseQualification.log", log(task, id));
+            let log =
+                |task: &Value, id: &Value| json!({"projectId":project,"taskId":task,"logId":id});
+            let read = |task: &Value, id: &Value| {
+                service.dispatch("releaseQualification.log", log(task, id))
+            };
             let valid = read(&drafts[1], &reference["id"]).await.unwrap();
             assert_eq!(&valid["logRef"], reference);
             let content = valid["content"].as_str().unwrap();
@@ -2033,7 +2419,10 @@ esac
             std::fs::write(root.join("changed-source.txt"), b"stale source").unwrap();
             assert!(read(&drafts[1], &reference["id"]).await.is_err());
             std::fs::remove_file(root.join("changed-source.txt")).unwrap();
-            let replacement = service.dispatch(method, request(&drafts[1], "new-release-run")).await.unwrap();
+            let replacement = service
+                .dispatch(method, request(&drafts[1], "new-release-run"))
+                .await
+                .unwrap();
             assert_eq!(replacement["diagnostic"], "release_input_identity_invalid");
             assert!(read(&drafts[1], &reference["id"]).await.is_err());
         }
@@ -2048,28 +2437,46 @@ esac
             self as gate, Channel, GateOutcome, Observation, Policy, Profile,
         };
         let (root, runtime, draft) = completed().await;
-        let policy = Policy { profile: Profile::CortexDesktopDebV1, channel: Channel::Dev };
+        let policy = Policy {
+            profile: Profile::CortexDesktopDebV1,
+            channel: Channel::Dev,
+        };
         let task_key = draft.clone();
-        runtime.host.executor.publication(move |store| {
-            store.write(|db| {
-                let task: String = db.query_row(
-                    "SELECT runtime_task_id FROM workspace_executions WHERE task_id=?", [&task_key], |r| r.get(0),
-                )?;
-                gate::bind_tx(db, &task, policy)
+        runtime
+            .host
+            .executor
+            .publication(move |store| {
+                store.write(|db| {
+                    let task: String = db.query_row(
+                        "SELECT runtime_task_id FROM workspace_executions WHERE task_id=?",
+                        [&task_key],
+                        |r| r.get(0),
+                    )?;
+                    gate::bind_tx(db, &task, policy)
+                })
             })
-        }).unwrap().await.unwrap().unwrap();
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
 
         let state = root.join(".cortex-dev/release-acceptance-state");
         std::fs::create_dir(&state).unwrap();
         let mut product = json!({"tasks":{},"sprints":[]});
         product["tasks"][&draft] = json!({"checkout":{"kind":"main"}});
-        let params = |task: &Value| json!({"action":"accept","taskId":draft,"digest":task["result"]["digest"],
-            "version":task["result"]["sourceVersion"],"acknowledgeOpenChecks":false});
+        let params = |task: &Value| {
+            json!({"action":"accept","taskId":draft,"digest":task["result"]["digest"],
+            "version":task["result"]["sourceVersion"],"acknowledgeOpenChecks":false})
+        };
         let blocked = presented(&runtime, &draft).await;
         let before = product.clone();
         let refusal = accept(&root, "project", &draft, &state, &mut product, &params(&blocked), &mut Git::new())
             .await.err().expect("a completed task with ordinary passing verification cannot bypass release qualification");
-        assert_eq!(refusal.code, "release_qualification_required", "{}", refusal.message);
+        assert_eq!(
+            refusal.code, "release_qualification_required",
+            "{}",
+            refusal.message
+        );
         assert_eq!(product, before);
 
         use std::io::Write;
@@ -2078,11 +2485,19 @@ esac
         crate::local::private_tree(&archive_dir).unwrap();
         let archive = archive_dir.canonicalize().unwrap().join("candidate.deb");
         let fixture_package = b"disposable qualification evidence fixture";
-        std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600)
-            .open(&archive).unwrap().write_all(fixture_package).unwrap();
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&archive)
+            .unwrap()
+            .write_all(fixture_package)
+            .unwrap();
         let archive_sha = format!("{:x}", Sha256::digest(fixture_package));
         let observed_archive = archive.clone();
-        let digest = crate::native_effects::observe_digest(root.clone()).await.unwrap();
+        let digest = crate::native_effects::observe_digest(root.clone())
+            .await
+            .unwrap();
         let task_key = draft.clone();
         runtime.host.executor.publication(move |store| {
             store.write(|db| {
@@ -2121,19 +2536,47 @@ esac
         std::fs::rename(&observed_archive, &renamed).unwrap();
         for replaced in [false, true] {
             if replaced {
-                std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600)
-                    .open(&observed_archive).unwrap().write_all(b"replacement bytes").unwrap();
+                std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&observed_archive)
+                    .unwrap()
+                    .write_all(b"replacement bytes")
+                    .unwrap();
             }
-            let refusal = accept(&root, "project", &draft, &state, &mut product, &params(&qualified), &mut Git::new())
-                .await.err().expect("invalid retained archive must block acceptance");
+            let refusal = accept(
+                &root,
+                "project",
+                &draft,
+                &state,
+                &mut product,
+                &params(&qualified),
+                &mut Git::new(),
+            )
+            .await
+            .err()
+            .expect("invalid retained archive must block acceptance");
             assert_eq!(refusal.code, "release_qualified_archive_unavailable");
             assert_eq!(product, before);
         }
         std::fs::rename(&renamed, &observed_archive).unwrap();
-        let accepted = accept(&root, "project", &draft, &state, &mut product, &params(&qualified), &mut Git::new())
-            .await.unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
+        let accepted = accept(
+            &root,
+            "project",
+            &draft,
+            &state,
+            &mut product,
+            &params(&qualified),
+            &mut Git::new(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
         assert_eq!(accepted["done"], true);
-        assert_eq!(product["tasks"][&draft]["acceptance"]["digest"], qualified["result"]["digest"]);
+        assert_eq!(
+            product["tasks"][&draft]["acceptance"]["digest"],
+            qualified["result"]["digest"]
+        );
         runtime.shutdown().await;
     }
 
@@ -2147,49 +2590,109 @@ esac
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let base = std::env::temp_dir().join(format!("owner-board-facts-{}", crate::identity().unwrap()));
-        std::fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+        let base =
+            std::env::temp_dir().join(format!("owner-board-facts-{}", crate::identity().unwrap()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&base)
+            .unwrap();
         let _cleanup = Cleanup(base.clone());
         let root = base.join("project");
         std::fs::create_dir(&root).unwrap();
         let state = base.join("state");
-        let service = crate::Service::bind_native(crate::Config {
-            allowed_root: base.clone(), state_dir: state.clone(), runtime_dir: base.join("run"),
-            launch: crate::LaunchSpec::bare(), request_timeout: std::time::Duration::from_secs(10),
-            shutdown_timeout: std::time::Duration::from_millis(150), event_capacity: 32,
-        }, Arc::new(UnqualifiedRoutes)).await.unwrap();
+        let service = crate::Service::bind_native(
+            crate::Config {
+                allowed_root: base.clone(),
+                state_dir: state.clone(),
+                runtime_dir: base.join("run"),
+                launch: crate::LaunchSpec::bare(),
+                request_timeout: std::time::Duration::from_secs(10),
+                shutdown_timeout: std::time::Duration::from_millis(150),
+                event_capacity: 32,
+            },
+            Arc::new(UnqualifiedRoutes),
+        )
+        .await
+        .unwrap();
         let registration = service.register(&root, "Display fixture").await.unwrap();
         let project = registration["projectId"].as_str().unwrap();
         service.activate(project).await.unwrap();
         let runtime = service.state.lock().await.native[project].clone();
-        runtime.followers.store(false, std::sync::atomic::Ordering::Relaxed);
+        runtime
+            .followers
+            .store(false, std::sync::atomic::Ordering::Relaxed);
 
-        let store = context::open(&root, OpenMode::RuntimeValidate).unwrap().unwrap();
+        let store = context::open(&root, OpenMode::RuntimeValidate)
+            .unwrap()
+            .unwrap();
         let command = |key: &str, operation: &str, target: &str, version: &str, payload: Value| {
             json!({"protocol":{"major":1,"minor":8},"requestId":key,"projectId":project,
                 "actorId":actor(),"operation":operation,"target":target,"expectedVersion":version,
                 "ownerEpoch":null,"payload":payload})
         };
-        let settings_for = |model: &str| json!({"model":model,"effort":"high","mode":"guarded","language":"en"});
+        let settings_for =
+            |model: &str| json!({"model":model,"effort":"high","mode":"guarded","language":"en"});
         let astra = "codex:astra";
         let opus = "claude:opus";
-        let create = workspace::create_draft(&store, project, &actor(), &command("create-display",
-            "tasks.create", project, "0", json!({"description":"Display fixture","settings":settings_for(astra)}))).unwrap().receipt;
+        let create = workspace::create_draft(
+            &store,
+            project,
+            &actor(),
+            &command(
+                "create-display",
+                "tasks.create",
+                project,
+                "0",
+                json!({"description":"Display fixture","settings":settings_for(astra)}),
+            ),
+        )
+        .unwrap()
+        .receipt;
         let draft = create["target"].as_str().unwrap();
-        let started = workspace::start_native(&store, project, &actor(), &command("start-display",
-            "tasks.start", draft, create["entityVersion"].as_str().unwrap(), json!({}))).unwrap();
+        let started = workspace::start_native(
+            &store,
+            project,
+            &actor(),
+            &command(
+                "start-display",
+                "tasks.start",
+                draft,
+                create["entityVersion"].as_str().unwrap(),
+                json!({}),
+            ),
+        )
+        .unwrap();
         let task = started["task"].as_str().unwrap();
 
-        let machine = |op, params| service.machine(
-            serde_json::from_value(json!({"op":op,"projectId":project,"params":params})).unwrap(),
-        );
+        let machine = |op, params| {
+            service.machine(
+                serde_json::from_value(json!({"op":op,"projectId":project,"params":params}))
+                    .unwrap(),
+            )
+        };
         let update = |model: &str| {
-            let accepted = store.write(|db| {
-                lifecycle::event_tx(db, task, "NATIVE_TASK_SETTINGS", json!({"settings":settings_for(model)}))?;
-                let _ = lifecycle::event_tx(db, task, "TASK_STATE_CHANGED", json!({"previous":"RECONCILING","state":"COMPLETED"}))?;
-                db.query_row("SELECT max(id) FROM runtime_events WHERE task_id=?", [task], |row| row.get::<_, i64>(0))
+            let accepted = store
+                .write(|db| {
+                    lifecycle::event_tx(
+                        db,
+                        task,
+                        "NATIVE_TASK_SETTINGS",
+                        json!({"settings":settings_for(model)}),
+                    )?;
+                    let _ = lifecycle::event_tx(
+                        db,
+                        task,
+                        "TASK_STATE_CHANGED",
+                        json!({"previous":"RECONCILING","state":"COMPLETED"}),
+                    )?;
+                    db.query_row(
+                        "SELECT max(id) FROM runtime_events WHERE task_id=?",
+                        [task],
+                        |row| row.get::<_, i64>(0),
+                    )
                     .map_err(Into::into)
-            }).unwrap();
+                })
+                .unwrap();
             let saved = json!({"tasks":{draft:{"settings":settings_for(astra),"status":"done","closedAs":"as_is",
                 "acceptance":{"version":accepted.to_string(),"digest":"fixture-result"}}},"sprints":[]});
             let path = product_path(&state, project).unwrap();
@@ -2201,7 +2704,9 @@ esac
             let event_id = update(model);
             assert_ne!(event_id, number.to_string());
             let board = machine("product.board", json!({})).await.unwrap();
-            let details = machine("product.facts", json!({"taskIds":[],"defer":true})).await.unwrap();
+            let details = machine("product.facts", json!({"taskIds":[],"defer":true}))
+                .await
+                .unwrap();
             let card = &board["result"]["tasks"][draft];
             let full = &details["result"]["product"]["tasks"][draft];
             assert_eq!(full["settings"]["model"], model);
@@ -2211,17 +2716,31 @@ esac
             assert_eq!(card["settings"], full["settings"]);
             assert_eq!(card["acceptance"], full["acceptance"]);
             let fallback = super::super::task_facts::read(&root, &state, project, &mut Git::new())
-                .await.unwrap();
+                .await
+                .unwrap();
             assert_eq!(fallback["tasks"][draft]["acceptance"], full["acceptance"]);
             assert_eq!(fallback["tasks"][draft]["settings"], full["settings"]);
             // Presentation never rewrites the concurrency identity in the saved decision.
-            assert_eq!(super::super::native::product(&state, project).unwrap()["tasks"][draft]["acceptance"]["version"], event_id);
+            assert_eq!(
+                super::super::native::product(&state, project).unwrap()["tasks"][draft]
+                    ["acceptance"]["version"],
+                event_id
+            );
         }
         // Publishing again does not relabel or replace the already accepted decision.
-        let saved = super::super::native::product(&state, project).unwrap()["tasks"][draft]["acceptance"].clone();
-        store.write(|db| {
-            lifecycle::event_tx(db, task, "TASK_STATE_CHANGED", json!({"previous":"RECONCILING","state":"COMPLETED"}))
-        }).unwrap();
+        let saved = super::super::native::product(&state, project).unwrap()["tasks"][draft]
+            ["acceptance"]
+            .clone();
+        store
+            .write(|db| {
+                lifecycle::event_tx(
+                    db,
+                    task,
+                    "TASK_STATE_CHANGED",
+                    json!({"previous":"RECONCILING","state":"COMPLETED"}),
+                )
+            })
+            .unwrap();
         let card = machine("product.board", json!({})).await.unwrap();
         let acceptance = &card["result"]["tasks"][draft]["acceptance"];
         assert_eq!(acceptance["displayVersion"], 2);
@@ -2304,6 +2823,25 @@ esac
     #[tokio::test]
     async fn native_workers_report_their_edits_result_and_checks() {
         let (root, runtime, draft) = completed().await;
+        // A pending edit with the same digest must never supply a recorded write's diff.
+        with_task(&runtime, |db, task| {
+            let pending = json!({
+                "complete": false,
+                "path": "work.txt",
+                "reply": {"structuredContent": {
+                    "path": "work.txt",
+                    "sha256": "s",
+                    "diff": "--- work.txt\n+++ work.txt\n@@ -1,0 +1,1 @@\n+WRONG\n",
+                    "diff_truncated": false,
+                }},
+            });
+            db.execute(
+                "INSERT INTO runtime_requests VALUES (?,'k0','ch-work','project_edit','d',?)",
+                (task, pending.to_string()),
+            )?;
+            Ok(())
+        })
+        .await;
         let facts = runtime
             .owner_facts(
                 "project",
@@ -3098,7 +3636,14 @@ esac
         let historical = &legacy[0];
         assert_eq!(historical["status"], "failed", "{legacy}");
         assert_eq!(historical["blockerKind"], work["blockerKind"]);
-        for key in ["summary", "outcome", "reportId", "objectiveStatus", "remaining", "blockerDetail"] {
+        for key in [
+            "summary",
+            "outcome",
+            "reportId",
+            "objectiveStatus",
+            "remaining",
+            "blockerDetail",
+        ] {
             assert_eq!(historical["result"][key], work["result"][key], "{key}");
         }
         let review = workers
@@ -3338,12 +3883,91 @@ esac
             &task["result"]["checks"].as_array().unwrap()[1..],
             &[
                 json!({"name":"Live desktop","outcome":"not_run","detail":paid,
-                    "technicalReason":paid,"source":"worker","kind":"policy","rerunnable":false}),
+                    "technicalReason":paid,"source":"worker","kind":"policy","rerunnable":false,"blocking":false}),
                 json!({"name":"Deployment","outcome":"not_run","detail":forbidden,
                     "technicalReason":forbidden,"source":"worker","kind":"policy","rerunnable":false}),
             ]
         );
         assert!(task["reviewActions"].get("notRunChecks").is_none());
+        runtime.shutdown().await;
+        drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn completion_keeps_live_qualification_open_only_when_required() {
+        let (root, runtime, draft) = completed().await;
+        let goal = "Test the adapter offline. Publish the exact production recipe and a bounded live qualification procedure; fixtures alone do not qualify a voice.";
+        let reason = "The assignment authorizes offline tests only; voice qualification requires a separately authorized paid run and human listening.";
+        with_task(&runtime, move |db, task| {
+            db.execute(
+                "INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+                 VALUES (?,'NATIVE_START_ADMITTED','runtime',?,'2026-11-19T00:00:00Z')",
+                (task, json!({"goal":goal}).to_string()),
+            )?;
+            db.execute(
+                "UPDATE runtime_tasks SET plan_json=json_set(plan_json,'$.outcomes',json(?)) WHERE task_id=?",
+                (json!([{"id":"local","statement":"Offline tests cover the adapter."},
+                    {"id":"procedure","statement":"Publish the speech contract with the exact production recipe and bounded live qualification procedure; fixtures alone do not qualify a voice."}]).to_string(), task),
+            )?;
+            Ok(())
+        })
+        .await;
+        report_checks(
+            &runtime,
+            json!([{"name":"Voice qualification","outcome":"not_run","blocker":reason}]),
+            json!([]),
+        )
+        .await;
+        let task = presented(&runtime, &draft).await;
+        assert_eq!(task["reviewActions"]["accept"], true, "{task}");
+        assert_eq!(
+            task["reviewActions"]["acknowledgeOpenChecks"], false,
+            "{task}"
+        );
+        let checks = task["result"]["checks"].as_array().unwrap();
+        let skipped = checks
+            .iter()
+            .find(|row| row["name"] == "Voice qualification")
+            .unwrap();
+        assert_eq!(skipped["detail"], reason);
+        assert_eq!(skipped["outcome"], "not_run");
+        assert_eq!(skipped["blocking"], false);
+        assert!(super::super::task_auto_repair::finish_asks(checks, true).is_empty());
+
+        // Even the canonical no-paid wording cannot waive an accepted manual
+        // obligation, which has no command or receipt.
+        report_checks(
+            &runtime,
+            json!([{"name":"Voice qualification","outcome":"not_run",
+                "blocker":"paid live check not requested by the owner"}]),
+            json!([]),
+        )
+        .await;
+        for requirement in [
+            "Publish a bounded live qualification procedure and verify it on a live provider.",
+            "The owner must listen to the voice and approve it.",
+        ] {
+            with_task(&runtime, move |db, task| {
+                db.execute(
+                    "UPDATE runtime_tasks SET plan_json=json_set(plan_json,'$.outcomes[1].statement',?) WHERE task_id=?",
+                    (requirement, task),
+                )?;
+                Ok(())
+            })
+            .await;
+            let task = presented(&runtime, &draft).await;
+            assert_eq!(
+                task["reviewActions"]["acknowledgeOpenChecks"], true,
+                "{task}"
+            );
+            let asks = super::super::task_auto_repair::finish_asks(
+                task["result"]["checks"].as_array().unwrap(),
+                true,
+            );
+            assert_eq!(asks.len(), 1);
+            assert!(asks[0].contains("без проверки «Voice qualification»"));
+        }
         runtime.shutdown().await;
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
@@ -3476,6 +4100,7 @@ esac
                 .contains(&json!({
                     "name":"npm test","outcome":"not_run","source":"worker","kind":"automated",
                     "rerunnable":false,"command":["npm","test"],
+                    "blocking":false,
                     "detail":"npm is not installed in the guarded sandbox.",
                     "technicalReason":"npm is not installed in the guarded sandbox."
                 })),
@@ -3543,7 +4168,10 @@ esac
             json!([]),
             json!([
                 {"name":"Changes outside the recorded writes","outcome":"unverified","source":"runtime",
-                 "blocker":"Changes made by commands outside the recorded writes could not be listed; inspect the folder."}
+                 "blocker":"Changes made by commands outside the recorded writes could not be listed; inspect the folder."},
+                {"name":"Word-for-word recording and transcript check","outcome":"not_run","source":"runtime",
+                 "blocker":"The owner excluded this check from the private handoff of these materials.",
+                 "check_id":"private_handoff_transcript","purpose":"private_handoff"}
             ]),
         )
         .await;
@@ -3569,6 +4197,19 @@ esac
                 .iter()
                 .any(|c| {
                     c["name"] == "Changes outside the recorded writes" && c["kind"] == "manual"
+                }),
+            "{task}"
+        );
+        assert!(
+            task["result"]["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| {
+                    c["name"] == "Word-for-word recording and transcript check"
+                        && c["outcome"] == "not_run"
+                        && c["source"] == "runtime"
+                        && c["kind"] == "manual"
                 }),
             "{task}"
         );

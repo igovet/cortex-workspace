@@ -53,7 +53,11 @@ impl Program {
         let real = |value: &str| {
             for (source, target) in &mounts {
                 if let Ok(rest) = Path::new(value).strip_prefix(target) {
-                    let path = if rest.as_os_str().is_empty() { source.clone() } else { source.join(rest) };
+                    let path = if rest.as_os_str().is_empty() {
+                        source.clone()
+                    } else {
+                        source.join(rest)
+                    };
                     return path.to_string_lossy().into_owned();
                 }
             }
