@@ -253,10 +253,6 @@ dl { margin: 0; }
    to within a pixel of the label's baseline and of the middle of its own box. */
 .kv dd.mono { padding-top: .16em; }
 
-@media (max-width: 1439px) {
-  .inspector { display: none; position: fixed; top: 46px; right: 8px; bottom: 8px; z-index: 30; width: 320px; border: 0; border-radius: var(--r-card); box-shadow: var(--shadow-menu); }
-}
-
 /* ---------- Terminal panel ---------- */
 .terminal { display: none; flex: none; flex-direction: column; height: 176px; border-top: 1px solid var(--line); background: var(--bg-sidebar); }
 .term-tab { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px; border-radius: 5px; }

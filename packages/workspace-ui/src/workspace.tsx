@@ -355,7 +355,11 @@ export function Workspace(props: WorkspaceProps) {
       router: tabRouter, machine, go, terminalAvailable,
       toggleTerminal() { if (terminalAvailable()) panels.toggleTerminal(); },
       inspectable: () => !["task", "sprint", "archive", "settings"].includes(route().name),
-      selected: () => local().selected(), select: id => local().select(id),
+      selected: () => local().selected(),
+      select(id) {
+        local().select(id);
+        if (id !== null) panels.setRightPanel(true);
+      },
       reworkIntent: () => local().reworkIntent(),
       dismissRework: () => local().setReworkIntent(null),
       returnForRework(taskId) {
@@ -688,7 +692,7 @@ export function Workspace(props: WorkspaceProps) {
   // The frame is built whole, in the same update that ends the logo, so no partial interface is ever painted.
   return <WsContext.Provider value={ws}><Show when={framed()} fallback={<StartupScreen logo={props.logo} notice={props.notice} />}>
     <div class="ws-app" data-page={route().name} data-shell={phone ? "phone" : undefined} data-compact-web={compactWeb() ? "" : undefined} data-drawer={drawerMode() ? (drawer() ? "open" : "closed") : undefined} data-sidebar={panels.sidebarShown() ? "shown" : "hidden"} data-inspector={!panels.inspectorVisible() || !inspectable() || !store.ready() ? "hidden" : "shown"}
-      data-overlay={(phone || !panels.wide()) && panels.inspectorVisible() && inspectable() && store.ready() ? "open" : "closed"} data-terminal={panels.terminalOpen() ? "open" : "closed"} style={{ "--sidebar-w": `${panels.sidebarWidth()}px`, "--inspector-w": `${panels.rightWidth()}px` }}>
+      data-overlay={inspectorDrawer() ? "open" : "closed"} data-terminal={panels.terminalOpen() ? "open" : "closed"} style={{ "--sidebar-w": `${panels.sidebarWidth()}px`, "--inspector-w": `${panels.rightWidth()}px` }}>
       <div class="ws-shell" ref={shell}>
         <Show when={phone || compactWeb()} fallback={<TitleBar drawerOpen={drawerMode() ? drawer() : undefined} />}>
           <PhoneBar title={titleOf(tabs.activeId())} drawerOpen={drawer()} openDrawer={() => setDrawer(true)}

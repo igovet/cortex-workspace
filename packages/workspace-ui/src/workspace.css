@@ -40,10 +40,6 @@ html:not([data-keyboard]) [data-placed-focus] { --focus-line: 1px solid var(--fg
 .nav[aria-disabled="true"]:hover, .snav[aria-disabled="true"]:hover { background: none; }
 .ws-side-empty { padding: 4px 8px; }
 
-/* Inspector: docked at 1440 and up, an overlay below, as in the mockups. */
-@media (min-width: 1440px) { [data-inspector="hidden"] .inspector { display: none; } }
-@media (max-width: 1439px) { [data-overlay="open"] .inspector { display: flex; } }
-
 [data-terminal="open"] .terminal { display: flex; }
 .ws-terminal { height: clamp(176px, 28vh, 360px); overflow: hidden; }
 .terminal-screen { flex: 1 1 auto; min-height: 0; min-width: 0; padding: 6px 10px; overflow: hidden; }
@@ -1084,7 +1080,7 @@ html[data-hidden] *, html[data-hidden] *::after { animation-play-state: paused !
    bottom edge stop short of it, so a scrollbar is always grabbed and an edge always resizes. The desktop bridge widens the
    inset on a scaled display. */
 :root { --ws-edge: 6px; }
-.d-scroll, .sp-scroll, .cf-scroll, .ws-read-b, .inspector, .ebody, .dview, .hist, .cdetail, .terminal-screen { margin-right: var(--ws-edge); }
+.d-scroll, .sp-scroll, .cf-scroll, .ws-read-b, .ebody, .dview, .hist, .cdetail, .terminal-screen { margin-right: var(--ws-edge); }
 .board-wrap { margin-right: var(--ws-edge); }
 .card-project { margin-top: 5px; color: var(--fg-2); font-size: var(--t-cap); overflow-wrap: anywhere; }
 .board-list-title { display: grid; min-width: 0; line-height: 15px; }

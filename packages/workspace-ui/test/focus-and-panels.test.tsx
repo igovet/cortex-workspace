@@ -71,6 +71,18 @@ describe("panel toggles", () => {
     expect(panel.hidden).toBe(true);
   });
 
+  it.each([BOARD, PROJECT])("previews a board card in the desktop workspace column at %s", async path => {
+    vi.stubGlobal("matchMedia", () => Object.assign(new EventTarget(), { matches: false }));
+    await open(path);
+    const card = document.querySelector<HTMLElement>(".card-link")!;
+    card.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+    await flush();
+    expect(document.querySelector(".workspace > aside.inspector")?.textContent).toContain("Selected task");
+    expect(app().dataset.overlay).toBe("closed");
+    expect(document.querySelector(".ws-right-backdrop")).toBeNull();
+    expect(document.querySelector("main")?.inert).toBeFalsy();
+  });
+
   it("carries the choice between different projects and tasks, the board and reload", async () => {
     await open(TASK);
     toggle("Work panel")!.click();

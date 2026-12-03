@@ -84,34 +84,6 @@
 }
 
 .create-in { max-inline-size: 44rem; gap: 16px; }
-/* The open Inspector shares the grid with the creation form. A floating
-   Inspector would intercept the save action at the end of the composer. */
-.ws-app[data-page="new"][data-inspector="shown"] .workspace > .inspector {
-  position: static;
-  margin: 0;
-  width: clamp(240px, 25vw, 320px);
-  border: 0;
-  border-inline-start: 1px solid var(--line);
-  border-radius: 0;
-  box-shadow: none;
-}
-@media (max-width: 1023px) {
-  .ws-app[data-page="new"][data-overlay="open"] .workspace {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(0, 1fr) minmax(0, min(30%, 12rem));
-  }
-  .ws-app[data-page="new"][data-overlay="open"][data-sidebar="shown"]:not([data-drawer]) .workspace {
-    grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
-  }
-  .ws-app[data-page="new"][data-overlay="open"] .workspace > .sidebar { grid-row: 1 / -1; }
-  .ws-app[data-page="new"][data-overlay="open"] .workspace > .inspector {
-    grid-column: -2 / -1;
-    grid-row: 2;
-    width: auto;
-    border-inline-start: 0;
-    border-block-start: 1px solid var(--line);
-  }
-}
 .create-in .rc {
   --choice-text-size: 15px;
   gap: 12px;
