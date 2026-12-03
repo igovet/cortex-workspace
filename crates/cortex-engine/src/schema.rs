@@ -35,6 +35,20 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
         .iter()
         .map(|id| snapshot()["tools"][id.as_str().unwrap()].clone())
         .collect::<Vec<_>>();
+    if role == "worker" && tools.iter().any(|t| t["name"] == "project_read") {
+        tools.push(json!({
+            "name":"audit_predecessor_check",
+            "title":"Compare a predecessor's check with current files",
+            "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
+            "description":"Inspect confirmed check references in a published execution report from this same task, including a failed earlier assignment, or compare one retained check's bound contents with your current checkout. Returns same, changed, or insufficient with the scope actually checked. This does not run or pass a check.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["report_id"],
+                "properties":{
+                    "report_id":{"type":"string","minLength":1,"maxLength":128,"description":"Exact published predecessor report ID. Earlier revisions of this same task qualify; reports of other tasks or projects do not."},
+                    "tool_call_ref":{"type":"string","minLength":1,"maxLength":160,"description":"Exact retained check reference. Omit to list up to 24 reported references without reading current files."}
+                }
+            }
+        }));
+    }
     if tools.iter().any(|t| t["name"] == "read_report") {
         tools.push(json!({
             "name":"read_workspace_item",
@@ -198,6 +212,21 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
                     "description":"Only when the review packet advertises this check and the word-for-word comparison could not run. Use the same ID as item, with tool_unavailable as blocker. Report unread files separately."
                 });
             }
+            result["inputSchema"]["properties"]["replacement_decisions"] = json!({
+                "type":"array",
+                "description":"Independent reviewer decisions for pending corrected-check proposals. Use each tuple from the review packet once. Approve only when the evidence supports every proposed replacement.",
+                "items":{
+                    "type":"object", "additionalProperties":false,
+                    "required":["criterion","failed_receipt","corrected_receipt","decision","reason"],
+                    "properties":{
+                        "criterion":{"type":"string","minLength":1,"maxLength":128},
+                        "failed_receipt":{"type":"string","minLength":1,"maxLength":128},
+                        "corrected_receipt":{"type":"string","minLength":1,"maxLength":128},
+                        "decision":{"type":"string","enum":["accept","reject"]},
+                        "reason":{"type":"string","minLength":1,"maxLength":1000}
+                    }
+                }
+            });
         }
     }
     if role == "coordinator" && stage != Some("active_steering") {

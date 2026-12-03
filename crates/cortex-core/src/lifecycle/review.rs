@@ -12,6 +12,206 @@ use rusqlite::{OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Validate and retain reviewer decisions for corrected failed checks.
+///
+/// A replacement is only a proposal until an independent review explicitly
+/// decides its exact `(criterion, failed_receipt, corrected_receipt)` tuple.
+/// The execution result is deliberately never rewritten: the decision is
+/// copied onto the immutable review result and therefore cannot turn the old
+/// failed evidence into a pass.
+pub fn validate_replacement_decisions_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    assignment: &str,
+    revision: i64,
+    result: &mut Value,
+) -> CoreResult<()> {
+    let (node, role): (String, String) = db.query_row(
+        "SELECT node_id,role FROM runtime_nodes WHERE task_id=? AND assignment_ref=? AND revision=? AND stage='review'",
+        (task, assignment, revision),
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let proposals = pending_replacement_reviews(db, task, revision, &node)?;
+    if proposals.is_empty() && result.get("replacement_decisions").is_none() {
+        return Ok(());
+    }
+    if role != "worker-code-reviewer" {
+        return refuse("replacement_decision_reviewer_required");
+    }
+    apply_replacement_decisions(proposals, result)
+}
+
+fn apply_replacement_decisions(proposals: Vec<Value>, result: &mut Value) -> CoreResult<()> {
+    let mut pending = BTreeMap::new();
+    for mut proposal in proposals {
+        let field = |key: &str| {
+            proposal[key]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or(CoreError::Refused("invalid_replacement_review"))
+        };
+        let key = (
+            field("criterion")?,
+            field("failed_receipt")?,
+            field("corrected_receipt")?,
+        );
+        proposal.as_object_mut().unwrap().remove("reason");
+        if pending.insert(key, proposal).is_some() {
+            return refuse("replacement_review_duplicate");
+        }
+    }
+    let decisions = result
+        .get("replacement_decisions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut seen = BTreeSet::new();
+    let mut validated = Vec::new();
+    for decision in decisions {
+        let text = |name: &str| decision[name].as_str().filter(|s| !s.trim().is_empty());
+        let criterion =
+            text("criterion").ok_or(CoreError::Refused("invalid_replacement_decision"))?;
+        let failed =
+            text("failed_receipt").ok_or(CoreError::Refused("invalid_replacement_decision"))?;
+        let corrected =
+            text("corrected_receipt").ok_or(CoreError::Refused("invalid_replacement_decision"))?;
+        let reason = text("reason").ok_or(CoreError::Refused("invalid_replacement_decision"))?;
+        let decision_name =
+            text("decision").ok_or(CoreError::Refused("invalid_replacement_decision"))?;
+        let normalized = decision_name.to_ascii_lowercase();
+        if !matches!(
+            normalized.as_str(),
+            "accept" | "accepted" | "reject" | "rejected"
+        ) {
+            return refuse("invalid_replacement_decision");
+        }
+        let key = (
+            criterion.to_owned(),
+            failed.to_owned(),
+            corrected.to_owned(),
+        );
+        let Some(binding) = pending.get(&key) else {
+            return refuse("replacement_decision_not_bound");
+        };
+        if !seen.insert(key.clone()) {
+            return refuse("replacement_decision_duplicate");
+        }
+        let mut canonical = json!({
+            "criterion": key.0,
+            "failed_receipt": key.1,
+            "corrected_receipt": key.2,
+            "decision": if matches!(normalized.as_str(), "accept" | "accepted") { "accepted" } else { "rejected" },
+            "reason": reason,
+        });
+        if let Some(object) = canonical.as_object_mut() {
+            if let Some(binding) = binding.as_object() {
+                object.extend(binding.clone());
+            }
+        }
+        validated.push(canonical);
+    }
+    if result["verdict"] == "APPROVE" && seen.len() != pending.len() {
+        return refuse("replacement_review_pending");
+    }
+    if result["verdict"] == "APPROVE" && validated.iter().any(|d| d["decision"] == "rejected") {
+        return refuse("replacement_review_rejected");
+    }
+    if !pending.is_empty() || !validated.is_empty() {
+        result["replacement_decisions"] = json!(validated);
+    }
+    Ok(())
+}
+
+/// Canonical pending replacement tuples shown in a review packet. This is read
+/// from the immutable execution results for the current task revision; callers
+/// must not construct these tuples from model text.
+pub fn pending_replacement_reviews(
+    db: &rusqlite::Connection,
+    task: &str,
+    revision: i64,
+    review: &str,
+) -> CoreResult<Vec<Value>> {
+    let mut out = Vec::new();
+    let mut stmt = db.prepare(
+        "SELECT assignment_ref,result_json FROM runtime_nodes
+         WHERE task_id=? AND revision=? AND stage='execution'
+         AND EXISTS (SELECT 1 FROM json_each(result_json,'$.checks') c
+             WHERE json_extract(c.value,'$.replacement_review.status')='pending')",
+    )?;
+    let mut candidates = stmt.query((task, revision))?;
+    let Some(mut row) = candidates.next()? else {
+        return Ok(out);
+    };
+    let reports = crate::assignment_brief::review_reports(db, task, review)?;
+    let required: BTreeSet<&str> = reports["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(reports["unavailable"].as_array().into_iter().flatten())
+        .filter_map(|entry| entry["report_id"].as_str())
+        .collect();
+    loop {
+        let assignment: String = row.get(0)?;
+        let value: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        if required.contains(value["report_ref"].as_str().unwrap_or_default()) {
+            for check in value["checks"].as_array().into_iter().flatten() {
+                let review = &check["replacement_review"];
+                if review["status"] == "pending" {
+                    out.push(json!({
+                        "assignment_ref": assignment,
+                        "report_ref": value["report_ref"],
+                        "report_digest": value["report_digest"],
+                        "revision": revision,
+                        "project_digest": value["project_digest"],
+                        "criterion": review["criterion"],
+                        "failed_receipt": review["failed_receipt"],
+                        "corrected_receipt": review["corrected_receipt"],
+                        "reason": review["reason"],
+                    }));
+                }
+            }
+        }
+        let Some(next) = candidates.next()? else {
+            break;
+        };
+        row = next;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod replacement_decision_tests {
+    use super::*;
+
+    #[test]
+    fn approval_requires_and_retains_exact_replacement_decision() {
+        let proposal = json!({"criterion":"A1","failed_receipt":"f1","corrected_receipt":"c1","reason":"cursor defect","assignment_ref":"exec"});
+        let decision = json!({"criterion":"A1","failed_receipt":"f1","corrected_receipt":"c1","decision":"accept","reason":"verified cursor behavior"});
+        let mut approved = json!({"verdict":"APPROVE"});
+        assert_eq!(
+            apply_replacement_decisions(vec![proposal.clone()], &mut approved)
+                .unwrap_err()
+                .code(),
+            "replacement_review_pending"
+        );
+        approved["replacement_decisions"] = json!([decision.clone(), decision.clone()]);
+        assert_eq!(
+            apply_replacement_decisions(vec![proposal.clone()], &mut approved)
+                .unwrap_err()
+                .code(),
+            "replacement_decision_duplicate"
+        );
+        approved["replacement_decisions"] = json!([decision]);
+        apply_replacement_decisions(vec![proposal], &mut approved).unwrap();
+        assert_eq!(approved["replacement_decisions"][0]["decision"], "accepted");
+        assert_eq!(
+            approved["replacement_decisions"][0]["reason"],
+            "verified cursor behavior"
+        );
+    }
+}
+
 pub mod private_handoff;
 
 pub fn escalate_for_observed_risk_tx(

@@ -541,7 +541,12 @@ fn read_output_with_integrity(
             "id":id,"large_output_id":id,"offset":offset,"output":String::from_utf8_lossy(&b),
             "chunk":chunk,"encoding":encoding,"byte_count":count,"truncated":truncated,
             "exit_status":{"exit_code":code,"signal":signal},"failure":failure,
-            "source_kind":kind,"source_ref":if native{Value::Null}else{json!(hash)},
+            // Public paged reads keep native paths opaque. The private whole
+            // verification used by result admission exposes the digest so the
+            // service can carry the exact verified artifact into core evidence.
+            "source_kind":kind,"source_ref":if native {
+                if verify_whole { json!(hash) } else { Value::Null }
+            } else { json!(hash) },
             "integrity_verified":native,"next_offset":if end<count as u64{json!(end)}else{Value::Null},
             "complete":offset==0&&b.len() as i64==count
         });

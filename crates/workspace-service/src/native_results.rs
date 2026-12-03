@@ -54,7 +54,8 @@ fn validate_result(
     args: &Value,
     evidence: &EvidenceSnapshot,
 ) -> CoreResult<Vec<Value>> {
-    validate_result_with(store, c, i, args, evidence, &Relief::default())
+    let mut evidence = copy_evidence(evidence);
+    validate_result_with(store, c, i, args, &mut evidence, &Relief::default())
 }
 /// What the runtime relaxes for a submission after the same correctable refusal
 /// repeated [`SAME_REFUSAL_LIMIT`] times in one attempt (see [`relieve`]): it never
@@ -75,7 +76,7 @@ fn validate_result_with(
     c: &Credential,
     i: &Identity,
     args: &Value,
-    evidence: &EvidenceSnapshot,
+    evidence: &mut EvidenceSnapshot,
     relief: &Relief,
 ) -> CoreResult<Vec<Value>> {
     if i.role != "worker" || !matches!(i.stage.as_deref(), Some("execution" | "review")) {
@@ -237,6 +238,11 @@ fn validate_result_with(
                     && v["byte_count"] == run.receipt["byte_count"]
                     && v["exit_status"]["exit_code"] == run.receipt["exit_code"]
                     && v["failure"] == run.receipt["failure"];
+                if run.output_verified {
+                    if let Some(digest) = v["source_ref"].as_str() {
+                        evidence.artifacts.insert(id.to_owned(), digest.to_owned());
+                    }
+                }
             }
         }
     }
@@ -348,6 +354,7 @@ fn validate_result_with(
             if matches!(
                 error.code(),
                 "invalid_check_retraction" | "invalid_check_supersession"
+                    | "invalid_replacement_proposal"
             ) =>
         {
             // Assess the original observations without the requested correction.
@@ -400,6 +407,7 @@ fn validate_result_with(
             worker_checks::attribute_foreign(db, &i.task, assignment, &mut checks, &runs)
         })?;
     }
+    validate_replacement_proposals(&checks, &runs, checkout_digest, evidence)?;
     // A reviewer that does not approve (REQUEST_CHANGES, BLOCK or INCOMPLETE) may cite
     // an open failed check as evidence for its verdict; only APPROVE cannot.
     let review_requests_changes = i.stage.as_deref() == Some("review")
@@ -409,8 +417,10 @@ fn validate_result_with(
                 .any(|x| v.eq_ignore_ascii_case(x))
         });
     for check in &checks {
+        let replacement_pending = check["replacement_review"]["status"] == "pending";
         if check["outcome"] == "failed"
             && !worker_checks::resolved(check)
+            && !replacement_pending
             && args["assignment_outcome"] != "failed"
             && !review_requests_changes
         {
@@ -451,6 +461,79 @@ fn validate_result_with(
         }
     }
     Ok(checks)
+}
+
+/// A worker may carry a verified corrected receipt only as a proposal. It is
+/// admitted to the result so the mandatory independent review can decide the
+/// criterion; it never changes the failed check's outcome here.
+fn validate_replacement_proposals(
+    checks: &[Value],
+    runs: &[lifecycle::worker_checks::Run],
+    checkout_digest: Option<&str>,
+    evidence: &EvidenceSnapshot,
+) -> CoreResult<()> {
+    for check in checks {
+        let Some(proposal) = check.get("replacement_proposal") else {
+            continue;
+        };
+        let valid_text = |field: &str| {
+            proposal[field]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+        };
+        if check["outcome"] != "failed"
+            || check["evidence_strength"] != "verified"
+            || !valid_text("criterion")
+            || !valid_text("corrected_by")
+            || !valid_text("reason")
+        {
+            return Err(CoreError::Refused("invalid_replacement_proposal"));
+        }
+        let corrected_by = proposal["corrected_by"].as_str().unwrap();
+        let targets: Vec<_> = checks
+            .iter()
+            .filter(|candidate| {
+                candidate["tool_call_ref"] == corrected_by
+                    && candidate["outcome"] == "passed"
+                    && candidate["evidence_strength"] == "verified"
+                    && candidate["revision_binding"]["kind"] == "checkout"
+                    && checkout_digest.is_some_and(|digest| {
+                        candidate["revision_digest"] == digest
+                    })
+            })
+            .collect();
+        let Some(target) = targets.first() else {
+            return Err(CoreError::Refused("invalid_replacement_proposal"));
+        };
+        if targets.len() != 1 || target["tool_call_ref"] == check["tool_call_ref"] {
+            return Err(CoreError::Refused("invalid_replacement_proposal"));
+        }
+        let Some(run) = runs
+            .iter()
+            .find(|run| run.receipt["tool_call_ref"] == corrected_by)
+        else {
+            return Err(CoreError::Refused("invalid_replacement_proposal"));
+        };
+        if run.receipt["complete"] != true
+            || run.receipt["exit_code"] != 0
+            || !run.receipt["failure"].is_null()
+        {
+            return Err(CoreError::Refused("invalid_replacement_proposal"));
+        }
+        let output_id = run.receipt["large_output_id"]
+            .as_str()
+            .ok_or(CoreError::Refused("invalid_replacement_proposal"))?;
+        if !evidence.artifacts.contains_key(output_id) {
+            return Err(CoreError::Refused("invalid_replacement_proposal"));
+        }
+        if check["replacement_review"]["status"] != "pending"
+            || check["replacement_review"]["criterion"] != proposal["criterion"]
+            || check["replacement_review"]["corrected_receipt"] != corrected_by
+        {
+            return Err(CoreError::Refused("invalid_replacement_proposal"));
+        }
+    }
+    Ok(())
 }
 
 /// A reviewer's report is not complete merely because its result mentions it.
@@ -872,6 +955,11 @@ mod evidence_tests {
             "review_file_coverage_required",
             "review_block_findings_required",
             "review_not_covered_required",
+            "replacement_review_pending",
+            "replacement_review_rejected",
+            "replacement_decision_duplicate",
+            "replacement_decision_not_bound",
+            "invalid_replacement_decision",
             "assignment_blocker_required",
         ] {
             assert!(correctable(code), "{code}");
@@ -1713,6 +1801,12 @@ pub(super) fn correctable(code: &str) -> bool {
             | "invalid_publication"
             | "invalid_check_retraction"
             | "invalid_check_supersession"
+            | "invalid_replacement_proposal"
+            | "invalid_replacement_decision"
+            | "replacement_decision_duplicate"
+            | "replacement_decision_not_bound"
+            | "replacement_review_pending"
+            | "replacement_review_rejected"
             | "result_report_not_owned"
             | "deliverable_output_missing"
             | "deliverable_output_duplicate"
@@ -1843,6 +1937,7 @@ pub(super) fn refusal_reply_with(code: &str, missing: Option<Vec<String>>) -> Va
         "objective_partial_blocker_required" => "objective_status partial (with the undone parts in remaining) is accepted only at a dead end, as assignment_outcome failed with its blocker. Finish the remaining parts listed in missing in this session and submit objective_status complete; only a part you genuinely cannot do goes back as a failed assignment.",
         "review_goal_coverage_required" => "An approval answers, in goal_coverage, every outcome of the review packet goal (listed in missing) exactly once: delivered true only when the reviewed work delivers it as the goal states it. Approving a stage that leaves an outcome undelivered is fine: report it as delivered false.",
         "open_failed_check" => "The listed checks are open. Inspect their receipts first. If the receipt proves a safe local repair, you may rerun the exact command under the same accepted scope. Do not blindly repeat opaque shells or commands with unknown external effects (including an HTTP conflict): retain the original failed receipt and submit assignment_outcome failed with blocker.kind and a concrete blocker.detail when safe repair is not established. A replacement must have its own receipt and must never be reported as a pass for the original check. For partial work, set objective_status partial and name the unfinished parts in remaining.",
+        "invalid_replacement_proposal" => "A replacement proposal must name one criterion, a distinct verified exit-0 receipt on the current checkout, and a concrete reason. The runtime keeps the original failed evidence; correct the proposal or submit assignment_outcome failed with a blocker. Only the independent reviewer can decide equivalence.",
         "failed_check_repair_required" => "A project check failed. Repair the cause in your scope and rerun only when the receipt establishes that the exact command is safe and has no unknown external effect. Otherwise retain the current failed receipt and submit assignment_outcome failed with a concrete blocker. Never turn an opaque or externally-conflicted command into passed evidence.",
         "omitted_failed_check" => "A failed check run that an earlier submission cited is missing (each is named in missing by its tool_call_ref). Cite each again as a failed check; a verified exact passing rerun cited as passed under the same name closes it. At a genuine dead end, submit assignment_outcome \"failed\" with its blocker.",
         "check_blocker_required" => "Give each listed not_run or unverified check a concrete blocker. At a dead end, submit assignment_outcome failed with a blocker describing why this attempt cannot proceed safely.",
@@ -1852,6 +1947,12 @@ pub(super) fn refusal_reply_with(code: &str, missing: Option<Vec<String>>) -> Va
         "invalid_check_retraction" | "invalid_check_supersession" => "The cited correction is not eligible. It applies only to a failed check whose run is a mistaken invocation of your own (a standalone python/python3 -c probe for invocation_error, or a mistyped command line for command_correction), when corrected_by is the tool_call_ref of a passed check with exactly the same name, cited by no other correction, whose run is the same operation, cwd and profile, came later in this attempt and whose argv is a recognised correction of the failed one, with no other later unresolved or failed run of the failed command. A genuine nonzero observation is a real failed check: retain its receipt. Repeat it only when its effects are known and safe; otherwise submit assignment_outcome \"failed\" with a concrete blocker. A separate replacement never passes the original check.",
         "result_report_not_owned" => "The report_id must name a report this attempt published.",
         "request_key_reused" => "Use a new request_key.",
+        "invalid_replacement_decision" | "replacement_decision_duplicate" | "replacement_decision_not_bound" =>
+            "Use each replacement tuple from this review packet once. Include your decision and the evidence for it.",
+        "replacement_review_pending" =>
+            "Review the original and corrected runs for each pending criterion before approving. Record what you could assess and use INCOMPLETE for evidence you could not verify.",
+        "replacement_review_rejected" =>
+            "Your decision rejects evidence for a criterion. Submit the finding and a verdict consistent with that decision.",
         "invalid_arguments" => "The arguments do not match the advertised result_submit schema.",
         _ => "",
     };
@@ -1877,6 +1978,9 @@ pub(super) fn refusal_reply_with(code: &str, missing: Option<Vec<String>>) -> Va
         "tool_blocker_evidence_required" => Some("blocker.capability"),
         "objective_partial_blocker_required" => Some("objective_status"),
         "review_goal_coverage_required" => Some("goal_coverage"),
+        "invalid_replacement_decision" | "replacement_decision_duplicate"
+        | "replacement_decision_not_bound" | "replacement_review_pending"
+        | "replacement_review_rejected" => Some("replacement_decisions"),
         "native_summary_required" => Some("summary"),
         "invalid_publication" => Some("report_title"),
         "open_failed_check"
@@ -1886,7 +1990,7 @@ pub(super) fn refusal_reply_with(code: &str, missing: Option<Vec<String>>) -> Va
         | "check_blocker_required"
         | "failed_check_repair_required"
         | "invalid_check_retraction"
-        | "invalid_check_supersession" => Some("checks"),
+        | "invalid_check_supersession" | "invalid_replacement_proposal" => Some("checks"),
         _ => None,
     };
     if let Some(field) = field {
@@ -2062,12 +2166,13 @@ fn refusal_limit(code: &str) -> usize {
     }
 }
 /// Refusals that name a failed check the worker could not close.
-const FAILED_CHECK_CODES: [&str; 5] = [
+const FAILED_CHECK_CODES: [&str; 6] = [
     "open_failed_check",
     "omitted_failed_check",
     "failed_check_repair_required",
     "invalid_check_retraction",
     "invalid_check_supersession",
+    "invalid_replacement_proposal",
 ];
 fn copy_evidence(e: &EvidenceSnapshot) -> EvidenceSnapshot {
     EvidenceSnapshot {
@@ -2447,7 +2552,7 @@ fn submit_once(
     if evidence.incomplete || evidence.cap_reached || evidence.metadata_only {
         evidence.project_digest = None;
     }
-    let mut checks = validate_result_with(store, credential, &i, args, &evidence, relief)?;
+    let mut checks = validate_result_with(store, credential, &i, args, &mut evidence, relief)?;
     if args["assignment_outcome"] != "failed" {
         // An uncited live command is superseded after the result commits. A
         // cited command must settle before its receipt can substantiate a check.
@@ -2508,7 +2613,18 @@ fn submit_once(
     // corrected resubmission with the same request_key is a new payload, not a conflict.
     store.write(|db| {
         channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
-        waits::check_mutation_tx(db, &i.task, assignment)
+        waits::check_mutation_tx(db, &i.task, assignment)?;
+        if i.stage.as_deref() == Some("review") {
+            // Refuse an incomplete decision before binding its key or publishing
+            // the report. Core rechecks the proposal when the verdict commits.
+            let revision = lifecycle::domain::task_tx(db, &i.task)?.1;
+            let mut decision = json!({"verdict":args["verdict"].as_str().unwrap_or("").to_ascii_uppercase()});
+            if let Some(items) = args.get("replacement_decisions") {
+                decision["replacement_decisions"] = items.clone();
+            }
+            lifecycle::review::validate_replacement_decisions_tx(db, &i.task, assignment, revision, &mut decision)?;
+        }
+        Ok(())
     })?;
     let prior_report = if is_report_id(text(args, "report")?) {
         let id = text(args, "report")?;
@@ -2895,6 +3011,127 @@ mod refusal_limit_tests {
         (root, store, c, i)
     }
 
+    #[tokio::test]
+    async fn native_submission_hands_two_exact_replacements_to_review_but_refuses_a_second_criterion() {
+        use std::io::Write;
+
+        for unresolved_a2 in [false, true] {
+            let (root, store, _, _) = fixture("execution");
+            let owner = cortex_core::ownership::OwnerEpoch {
+                owner: "owner".into(),
+                epoch: 1,
+            };
+            let worker = store.write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='EXECUTING',revision=1,plan_json=? WHERE task_id='t'",
+                    [json!({"verification":[["cargo","test"]]}).to_string()],
+                )?;
+                db.execute("INSERT INTO runtime_nodes
+                    VALUES ('t',1,'work','worker-backend-dev','Check criteria','[]','[]','execution','running','a',NULL)", [])?;
+                channels::issue_tx(db, "t", &owner, channels::Principal::Worker { assignment: "a" })
+            }).unwrap();
+            store.write(|db| channels::bind_session_tx(db, &worker, "fixture-session")).unwrap();
+            let identity = store
+                .read(|db| channels::authenticate(db, &worker.channel_id, worker.secret(), true))
+                .unwrap();
+            std::fs::write(root.join("source.txt"), "checked bytes").unwrap();
+            let evidence = crate::native_effects::observe(root.clone()).await.unwrap();
+            let digest = evidence.project_digest.as_deref().unwrap();
+            let out = store.key().directory().join("t/.native-output");
+            cortex_core::store::locks::private_directory(out.parent().unwrap(), true).unwrap();
+            cortex_core::store::locks::private_directory(&out, true).unwrap();
+            let mut checks = Vec::new();
+            for (id, exit) in [("a1-first", 1), ("a1-second", 1), ("a1-corrected", 0), ("a2-failed", 1)] {
+                if id == "a2-failed" && !unresolved_a2 {
+                    continue;
+                }
+                let reference = format!("native-command:{id}");
+                let filename = format!("{id}.bin");
+                let mut file = cortex_core::store::locks::open_private(&out.join(&filename), true, false).unwrap();
+                file.write_all(id.as_bytes()).unwrap();
+                file.sync_all().unwrap();
+                let receipt = json!({"tool_call_ref":reference,"argv":["cargo","test","--test",id],
+                    "cwd":root,"profile":"development","complete":true,"settled":true,"exit_code":exit,
+                    "failure":null,"large_output_id":id,"byte_count":id.len(),"revision_digest":digest});
+                store.write(|db| {
+                    db.execute("INSERT INTO large_outputs VALUES (?,'t',?,'terminal',?,?,?,0,?,NULL,NULL,'fixture')",
+                        (id, &worker.channel_id, crate::native_project::digest(id.as_bytes()), filename, id.len() as i64, exit))?;
+                    db.execute("INSERT INTO runtime_requests VALUES ('t',?,?,'command_run','bound',?)",
+                        (id, &worker.channel_id, receipt.to_string()))?;
+                    Ok(())
+                }).unwrap();
+                let mut check = json!({"name":id,"outcome":if exit == 0 {"passed"} else {"failed"},
+                    "tool_call_ref":reference});
+                if id == "a1-first" || id == "a1-second" {
+                    check["replacement_proposal"] = json!({"criterion":"A1",
+                        "corrected_by":"native-command:a1-corrected",
+                        "reason":"The corrected test uses the supported fixture binding."});
+                }
+                checks.push(check);
+            }
+            let skeleton = cortex_core::assignment_brief::skeleton("worker-backend-dev", "execution");
+            let mut report = String::from("# Check results\n");
+            for section in skeleton["sections"].as_array().unwrap() {
+                report.push_str(&format!("\n{}\n\nRetained fixture observations.\n",
+                    section["heading"].as_str().unwrap()));
+            }
+            let args = json!({"request_key":"submit","report":report,"summary":"Retained check observations.",
+                "checks":checks});
+            let submitted = submit(&store, &worker, &identity, &args, copy_evidence(&evidence), &[]);
+            if unresolved_a2 {
+                assert_eq!(submitted.unwrap_err().code(), "open_failed_check");
+                let items = refusal_missing(&store, &worker, &identity, &args, "open_failed_check")
+                    .unwrap().join("\n");
+                assert!(items.contains("native-command:a2-failed"), "{items}");
+                store.read(|db| {
+                    let (status, result): (String, Option<String>) = db.query_row(
+                        "SELECT status,result_json FROM runtime_nodes WHERE assignment_ref='a'",
+                        [], |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    assert_eq!(status, "running");
+                    assert!(result.is_none());
+                    Ok(())
+                }).unwrap();
+            } else {
+                let submitted = submitted.unwrap();
+                assert_eq!(submitted["outcome"], "recorded");
+                assert_eq!(submitted["certified"], false);
+                store.write(|db| {
+                    let (status, raw): (String, String) = db.query_row(
+                        "SELECT status,result_json FROM runtime_nodes WHERE assignment_ref='a'",
+                        [], |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    let result: Value = serde_json::from_str(&raw)?;
+                    assert_eq!(status, "completed");
+                    assert_eq!(result["checks"][0]["outcome"], "failed");
+                    assert_eq!(result["checks"][1]["outcome"], "failed");
+                    assert_eq!(result["checks"][2]["outcome"], "passed");
+                    completion::add_review_tx(db, "t", &evidence)?;
+                    let packet = crate::native_driver::review_packet::draft_for_test(
+                        db, "t", "_review_1", root.clone(), copy_evidence(&evidence),
+                    )?;
+                    let replacement = &packet["replacement_reviews"];
+                    assert_eq!(replacement["status"], "pending");
+                    let items = replacement["items"].as_array().unwrap();
+                    assert_eq!(items.len(), 2);
+                    for (item, failed) in items.iter().zip(["native-command:a1-first", "native-command:a1-second"]) {
+                        assert_eq!(item["criterion"], "A1");
+                        assert_eq!(item["failed_receipt"], failed);
+                        assert_eq!(item["corrected_receipt"], "native-command:a1-corrected");
+                        assert_eq!(item["assignment_ref"], "a");
+                        assert_eq!(item["project_digest"], digest);
+                        assert_eq!(item["revision"], 1);
+                        assert_eq!(item["report_ref"], submitted["report_ref"]);
+                        assert_eq!(item["report_digest"], result["report_digest"]);
+                    }
+                    Ok(())
+                }).unwrap();
+            }
+            drop(store);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     #[test]
     fn verdict_recheck_uses_fresh_bytes_of_the_leased_review_files() {
         let (root, store, _, _) = fixture("review");
@@ -2954,7 +3191,8 @@ mod refusal_limit_tests {
         };
         let evidence = EvidenceSnapshot::default();
         let refusal = |args: &Value| {
-            validate_result_with(&store, &c, &i, args, &evidence, &relief)
+            let mut evidence = copy_evidence(&evidence);
+            validate_result_with(&store, &c, &i, args, &mut evidence, &relief)
                 .unwrap_err()
                 .code()
         };

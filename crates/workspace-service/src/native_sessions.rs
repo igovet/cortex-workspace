@@ -662,6 +662,65 @@ impl NativeHost {
             .await?;
         let root = checkout.path().to_path_buf();
         let worktree = checkout.worktree.as_ref().map(|tree| tree.id.clone());
+        let visual = if let Some(assignment) = &assignment {
+            let (task, owner, assignment) = (task.clone(), owner.clone(), assignment.clone());
+            let selected = receive(self.executor.read(move |db| {
+                cortex_core::ownership::check_tx(db, &task, &owner)?;
+                let (revision, node, stage, scope, plan): (
+                    i64,
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                ) = db
+                    .query_row(
+                        "SELECT n.revision,n.node_id,n.stage,n.scope_json,t.plan_json
+                        FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+                        WHERE n.task_id=? AND n.assignment_ref=? AND n.revision=t.revision
+                          AND n.status='running' AND n.result_json IS NULL",
+                        (&task, &assignment),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .optional()?
+                    .ok_or(CoreError::Refused("native_task_interrupted"))?;
+                let Some(plan) = plan.filter(|_| stage == "execution") else {
+                    return Ok(None);
+                };
+                let plan = serde_json::from_str(&plan)?;
+                let node = lifecycle::plan::node_routing(&plan, &node);
+                let paths = cortex_core::visual_evidence::paths(&node)?;
+                if paths.is_empty() {
+                    return Ok(None);
+                }
+                if node["read_only"] != true {
+                    return Err(CoreError::Refused("invalid_visual_evidence"));
+                }
+                let scope = cortex_core::scheduler::policy::effective_scope_tx(
+                    db,
+                    &task,
+                    Some(&assignment),
+                    &scope,
+                )?;
+                Ok(Some((revision, scope, paths)))
+            })?)
+            .await?;
+            if let Some((revision, scope, paths)) = selected {
+                let root = root.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        crate::native_visual_evidence::collect(&root, revision, &scope, &paths)
+                    })
+                    .await
+                    .map_err(|_| {
+                        CoreError::Refused(crate::native_visual_evidence::UNAVAILABLE)
+                    })??,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let engine_kind = route.launch.engine;
         if worktree.is_some() {
             if engine_kind == cortex_engine::environment::EngineKind::OpenCode {
@@ -1306,6 +1365,9 @@ impl NativeHost {
                 }
                 phase = "initialize";
                 e.initialize(route.deadline).await?;
+                if visual.is_some() && !e.prompt_capabilities().image {
+                    return Err(Error::Refused(crate::native_visual_evidence::ENGINE_UNAVAILABLE));
+                }
                 // An optional server that already exited (for example, one refused by
                 // its own startup checks inside the containment) is withheld rather
                 // than handed to the engine as a dead relay.
@@ -1519,6 +1581,11 @@ impl NativeHost {
                 "engine_authentication_required"
             } else if invalid_launch && observation == ProcessObservation::ConfirmedExited {
                 cortex_core::lifecycle::automatic::INVALID_SESSION_LAUNCH
+            } else if matches!(
+                error,
+                Error::Refused(crate::native_visual_evidence::ENGINE_UNAVAILABLE)
+            ) {
+                crate::native_visual_evidence::ENGINE_UNAVAILABLE
             } else if worktree.is_some() && phase == "launch" && matches!(error, Error::Forbidden) {
                 "worktree_confinement_unavailable"
             } else {
@@ -1663,6 +1730,7 @@ impl NativeHost {
             policy,
             active_steering: steering,
             ordinary_coordinator: matches!(who, SessionRole::Coordinator),
+            visual,
             delivered_attachments: std::sync::Mutex::new(std::collections::HashSet::new()),
             refusal_is_degenerate: std::sync::atomic::AtomicBool::new(false),
             dispatched_prompts: std::sync::atomic::AtomicI64::new(0),
@@ -1943,6 +2011,7 @@ pub struct SessionDriver {
     policy: Arc<CorePolicy>,
     active_steering: bool,
     ordinary_coordinator: bool,
+    visual: Option<crate::native_visual_evidence::Evidence>,
     /// Retained attachment bodies already delivered to this engine session.
     delivered_attachments: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Whether an ACP `refusal` stop ends a turn as degenerate (set for runtime-driven
@@ -2263,12 +2332,31 @@ impl SessionDriver {
             Ok(content)
         })).await?;
         let caps = self.engine.prompt_capabilities();
-        let (attachments, fresh) = {
+        let (attachments, mut fresh, visual_blocks, visual_binding) = {
             let sent = self.delivered_attachments.lock().unwrap();
-            crate::native_attachments::prompt_blocks(&stored, &sent, caps, self.engine_kind)
+            let (attachments, fresh) =
+                crate::native_attachments::prompt_blocks(&stored, &sent, caps, self.engine_kind);
+            let (visual_blocks, binding) = if let Some(evidence) = &self.visual {
+                let (content, keys) = crate::native_attachments::prompt_blocks(
+                    &evidence.images,
+                    &sent,
+                    caps,
+                    self.engine_kind,
+                );
+                let binding = (!keys.is_empty()).then(|| evidence.binding());
+                ((content, keys), binding)
+            } else {
+                ((Vec::new(), Vec::new()), None)
+            };
+            (attachments, fresh, visual_blocks, binding)
         };
         let mut blocks = vec![json!({"type":"text","text":prompt})];
         blocks.extend(attachments);
+        if let Some(binding) = &visual_binding {
+            blocks.push(json!({"type":"text","text":format!("Required visual inputs in image-block order: {}", binding["images"])}));
+        }
+        blocks.extend(visual_blocks.0);
+        fresh.extend(visual_blocks.1);
         let c = self.credential.clone();
         let transmitted = delivery.clone();
         let bundle = self.instructions.clone();
@@ -2276,6 +2364,18 @@ impl SessionDriver {
         receive(self.executor.write(move|db|{
             let i=channels::authenticate(db,&c.channel_id,c.secret(),true)?;
             let session=format!("native:{}:{}",i.attempt,i.session.as_deref().unwrap());
+            if let Some(mut visual) = visual_binding {
+                let (_, revision) = lifecycle::domain::task_tx(db, &i.task)?;
+                if visual["revision"].as_i64() != Some(revision) {
+                    return Err(CoreError::Refused("native_task_interrupted"));
+                }
+                visual["assignment_ref"] = json!(i.assignment);
+                visual["attempt_id"] = json!(i.attempt);
+                visual["channel_id"] = json!(c.channel_id);
+                visual["engine_session_ref"] = json!(session);
+                visual["delivery_id"] = json!(transmitted);
+                lifecycle::event_tx(db, &i.task, "NATIVE_VISUAL_INPUT_BOUND", visual)?;
+            }
             db.execute("UPDATE capsule_deliveries SET state='continuation_observed',updated_at=?
                 WHERE engine_session_ref=? AND state='delivery_confirmed'",(cortex_core::now(),&session))?;
             db.execute("UPDATE capsule_deliveries SET state='transmitted',updated_at=? WHERE id=? AND state='built'",(cortex_core::now(),&transmitted))?;
@@ -5630,6 +5730,15 @@ impl CorePolicy {
                 .await;
                 return crate::native_tool_errors::outcome(
                     result.map(crate::native_sources::reply),
+                );
+            }
+            if name == "audit_predecessor_check" {
+                let i = self.identity(true).await?;
+                if !same(&i, &expected) {
+                    return Err(Error::Refused("channel_identity_changed"));
+                }
+                return crate::native_tool_errors::outcome(
+                    crate::native_check_audit::execute(&self.executor, c, i, arguments).await,
                 );
             }
             if crate::native_documents::read_only(&name) {

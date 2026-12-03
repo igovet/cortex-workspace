@@ -41,8 +41,43 @@ impl Observation {
             packet["private_handoff_review"] = check;
         }
         review_reading(db, task, node, &mut packet)?;
+        let revision: i64 = db.query_row(
+            "SELECT revision FROM runtime_tasks WHERE task_id=?",
+            [task],
+            |r| r.get(0),
+        )?;
+        let replacements = cortex_core::lifecycle::review::pending_replacement_reviews(
+            db,
+            task,
+            revision,
+            node,
+        )?;
+        if !replacements.is_empty() {
+            packet["replacement_reviews"] = json!({
+                "status":"pending",
+                "instruction":"For each tuple, independently decide accept or reject and submit replacement_decisions. APPROVE requires a decision for every tuple; the original failed evidence remains unchanged.",
+                "items":replacements,
+            });
+        }
         Ok(packet)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn draft_for_test(
+    db: &Connection,
+    task: &str,
+    node: &str,
+    root: PathBuf,
+    evidence: completion::EvidenceSnapshot,
+) -> CoreResult<Value> {
+    Observation {
+        root,
+        evidence,
+        manifest: None,
+        hashes: Manifest::new(),
+    }
+    .draft(db, task, node)
 }
 
 struct Prepared {

@@ -534,6 +534,7 @@ pub fn review_reports(db: &Connection, task: &str, review: &str) -> CoreResult<V
         marker: Option<String>,
         wrote: bool,
         typed_output: bool,
+        pending_replacement: bool,
     }
     let nodes: Vec<Node> = db
         .prepare(
@@ -546,7 +547,9 @@ pub fn review_reports(db: &Connection, task: &str, review: &str) -> CoreResult<V
                 EXISTS(SELECT 1 FROM reports r JOIN editions d ON d.report_id=r.id
                   JOIN report_provenance p ON p.edition_sequence=d.sequence JOIN json_each(p.artifacts) a
                   WHERE r.task_id=n.task_id AND r.id=json_extract(n.result_json,'$.report_ref')
-                    AND json_extract(a.value,'$.kind') IN ('json','markdown'))
+                    AND json_extract(a.value,'$.kind') IN ('json','markdown')),
+                EXISTS(SELECT 1 FROM json_each(n.result_json,'$.checks') c
+                  WHERE json_extract(c.value,'$.replacement_review.status')='pending')
              FROM runtime_nodes n WHERE n.task_id=? AND n.revision=? AND n.rowid!=?
              AND json_type(n.result_json,'$.report_ref')='text' ORDER BY n.rowid",
         )?
@@ -560,6 +563,7 @@ pub fn review_reports(db: &Connection, task: &str, review: &str) -> CoreResult<V
                 marker: r.get(5)?,
                 wrote: r.get(6)?,
                 typed_output: r.get(7)?,
+                pending_replacement: r.get(8)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?
@@ -582,7 +586,7 @@ pub fn review_reports(db: &Connection, task: &str, review: &str) -> CoreResult<V
     let mut chosen: Vec<&Node> = if previous.is_some() || !round.iter().any(|n| n.wrote) {
         round.clone()
     } else {
-        round.iter().copied().filter(|n| n.wrote).collect()
+        round.iter().copied().filter(|n| n.wrote || n.pending_replacement).collect()
     };
     chosen.extend(previous);
     for node in &nodes {
@@ -658,6 +662,7 @@ pub fn review_reports(db: &Connection, task: &str, review: &str) -> CoreResult<V
                     marker: r.get(5)?,
                     wrote: false,
                     typed_output: false,
+                    pending_replacement: false,
                 })
             },
         )?
@@ -1123,6 +1128,16 @@ mod tests {
         assert_eq!(ids(&first["required"]), [r(4, "work")]);
         let optional = ids(&first["optional"]);
         assert!(optional.contains(&r(4, "scan")) && optional.contains(&r(4, "_consultation")));
+        store.write(|db| {
+            db.execute("UPDATE runtime_nodes SET result_json=json_set(result_json,'$.checks',json(?))
+                WHERE task_id='t' AND revision=4 AND node_id='scan'",
+                [json!([{"replacement_review":{"status":"pending","criterion":"scan"}}]).to_string()])?;
+            Ok(())
+        }).unwrap();
+        let current = store.read(|db| review_reports(db, "t", "_review_1")).unwrap();
+        assert!(ids(&current["required"]).contains(&r(4, "scan")));
+        let later = store.read(|db| review_reports(db, "t", "_review_3")).unwrap();
+        assert!(!ids(&later["required"]).contains(&r(4, "scan")));
         // A required report without a published edition is unavailable, not required.
         store
             .write(|db| {

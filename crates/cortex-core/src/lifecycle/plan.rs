@@ -1047,6 +1047,7 @@ fn validate_inner(plan: &Value, allow_legacy_verification: bool) -> CoreResult<V
                 "competencies",
                 "base_sufficiency_reason",
                 "required_reports",
+                "visual_evidence",
             ]
             .contains(&k.as_str())
         }) {
@@ -1132,6 +1133,7 @@ fn validate_inner(plan: &Value, allow_legacy_verification: bool) -> CoreResult<V
             return refuse("invalid_dependencies");
         }
         crate::required_reports::validate(n)?;
+        crate::visual_evidence::validate(n)?;
         normalized["tasks"][index]["scope"] = json!(canonical);
         normalized["tasks"][index]["role"] = json!(role);
         if let Some(items) = n.get("competencies") {

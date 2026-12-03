@@ -390,6 +390,13 @@ Failed check history now derives exact
 latest-rerun closures, explicit probe retractions and supported invocation
 corrections; unknown or trivial passed claims stay unverified, and an open failed
 check is refused naming the check, its receipt and the gap that keeps it open.
+A worker who corrects a test driver can submit the original failures and a
+verified result from the corrected driver for independent review. The reviewer
+decides whether that result demonstrates the specific criterion. The task
+retains each original failure in its history.
+An auditor can also compare the files bound to an earlier check with their
+current contents and report whether they match, have changed, or lack enough
+evidence for a comparison.
 Inline shell scripts verify only as `umask`/`export`/`cd`/`set` setup followed by
 one simple check command; other inline-shell status-flow analysis remains
 unfinished.
@@ -981,6 +988,8 @@ remain history; they require a new session for new work.
 In **New task** or **Knowledge and skills**, enter a [task title before saving](docs/cortex-workspace/local-task-execution.md#automatic-task-titles) to skip automatic naming. If you leave it blank, Workspace saves the task from its description and requests a title in the background. Saving a draft does not start the task. Long saved descriptions open in full in the task conversation and in [Edit task](docs/cortex-workspace/local-task-execution.md#editing-saved-tasks-and-closing-sprints); the board only carries a short preview when the full text does not fit.
 
 Open an [attachment](docs/cortex-workspace/local-task-execution.md#attachments) from a draft or conversation to view images, formatted Markdown, UTF-8 text or a static HTML layout. Long text has a **Next part** control.
+
+For [independent visual review](docs/features/design-workflow/index.md#visual-quality-gate-and-evidence), capture screenshots first and list their exact PNG paths in the read-only review step. Cortex checks the image bytes and the selected engine's ability to receive them before starting the inspection.
 
 Workspace reads as a conversation on every page, and every message box is one shared composer: Attach and
 Voice in the same places, model and effort where an engine is called (never in an answer, which continues

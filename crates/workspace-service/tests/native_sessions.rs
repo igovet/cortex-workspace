@@ -10989,6 +10989,153 @@ async fn attachments_reach_the_engine_as_readable_blocks() {
     d.shutdown().await.unwrap();
     close(h).await;
 }
+/// Exercise the real ACP initialize and prompt frames using the recording no-model peer.
+async fn visual_review_requires_delivered_pixels() {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    for (case, expected) in [
+        ("valid", None),
+        ("missing", Some("visual_evidence_unavailable")),
+        ("invalid", Some("visual_evidence_unavailable")),
+        (
+            "no-image-capability",
+            Some("visual_evidence_engine_unavailable"),
+        ),
+    ] {
+        let p = Project::new();
+        let path = ".design-evidence/home.png";
+        std::fs::create_dir(p.0.join(".design-evidence")).unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut png = png::Encoder::new(&mut bytes, 2, 1);
+            png.set_color(png::ColorType::Rgb);
+            png.set_depth(png::BitDepth::Eight);
+            png.write_header()
+                .unwrap()
+                .write_image_data(&[34, 106, 170, 80, 120, 55])
+                .unwrap();
+        }
+        if case != "missing" {
+            let data: &[u8] = if case == "invalid" {
+                b"no pixels"
+            } else {
+                &bytes
+            };
+            std::fs::write(p.0.join(path), data).unwrap();
+        }
+        let h = p.host().await;
+        let owner = h
+            .create(
+                "visual".into(),
+                "Review retained UI pixels".into(),
+                "owner".into(),
+            )
+            .await
+            .unwrap();
+        let coordinator = h
+            .dispatch(
+                "visual".into(),
+                owner.clone(),
+                SessionRole::Coordinator,
+                p.route(),
+            )
+            .await
+            .unwrap();
+        coordinator.prompt(&call("plan_submit", json!({
+            "request_key":"visual-plan",
+            "plan":{"tasks":[{"id":"inspect","role":"general","objective":"Inspect the saved visual evidence.",
+                "read_only":true,"dependencies":[],"scope":[".design-evidence"],"model":"auto",
+                "visual_evidence":[path]}],"verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]}
+        }))).await.unwrap();
+        coordinator.shutdown().await.unwrap();
+        let step = h.advance("visual".into(), owner.clone()).await.unwrap();
+        let assignment = step["assignments"][0]["assignment_ref"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{case}: visual assignment must be admitted, got {step}"));
+        std::fs::write(p.0.join("record-prompts"), "").unwrap();
+        if case == "no-image-capability" {
+            std::fs::write(p.0.join("prompt-caps.txt"), "none").unwrap();
+        }
+        let launched = h
+            .dispatch(
+                "visual".into(),
+                owner,
+                SessionRole::Worker {
+                    assignment: assignment.to_owned(),
+                },
+                p.route(),
+            )
+            .await;
+        let log = p.0.join("prompt-log.jsonl");
+        let store = p.store();
+        if let Some(reason) = expected {
+            assert_eq!(launched.err().expect(case).code(), reason);
+            assert!(!log.exists(), "an unsupported visual review sent a prompt");
+            let bindings: i64 = store
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM runtime_events WHERE task_id='visual'
+                    AND type='NATIVE_VISUAL_INPUT_BOUND'",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(bindings, 0);
+        } else {
+            let worker = launched.unwrap();
+            worker.prompt("Review the screen.").await.unwrap();
+            worker.prompt("Continue the review.").await.unwrap();
+            let log = std::fs::read_to_string(log).unwrap();
+            let frames: Vec<Value> = log
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let prompt = &frames[0];
+            let image = prompt["prompt"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|block| block["type"] == "image")
+                .unwrap();
+            assert_eq!(image["mimeType"], "image/png");
+            assert_eq!(
+                base64::engine::general_purpose::STANDARD
+                    .decode(image["data"].as_str().unwrap())
+                    .unwrap(),
+                bytes
+            );
+            assert!(
+                !frames[1]["prompt"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|block| block["type"] == "image")
+            );
+            let binding: String = store
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT payload_json FROM runtime_events WHERE task_id='visual'
+                    AND type='NATIVE_VISUAL_INPUT_BOUND'",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            let binding: Value = serde_json::from_str(&binding).unwrap();
+            assert_eq!(binding["assignment_ref"], assignment);
+            assert_eq!(binding["images"][0]["path"], path);
+            assert_eq!(
+                binding["images"][0]["sha256"],
+                format!("{:x}", Sha256::digest(&bytes))
+            );
+            assert!(binding["attempt_id"].is_string() && binding["engine_session_ref"].is_string());
+            worker.shutdown().await.unwrap();
+        }
+        close(h).await;
+    }
+}
+
 /// A project change observed while the verification commands run must never become a
 /// pass: the review no longer describes the verified revision.
 async fn verification_drift_blocks_the_pass() {
@@ -13408,6 +13555,12 @@ fn main() {
         }
         if mode == "verification-drift" {
             verification_drift_blocks_the_pass().await;
+            return;
+        }
+        if mode == "visual-evidence" {
+            tokio::time::timeout(Duration::from_secs(60), visual_review_requires_delivered_pixels())
+                .await.expect("visual review scenario exceeded deadline");
+            println!("visual evidence: PNG prompt binding, missing and corrupt pixels, unsupported engine passed");
             return;
         }
         if mode == "release-verification-choice" || mode.is_empty() {

@@ -3270,6 +3270,14 @@
                       "minLength": 1,
                       "type": "string"
                     },
+                    "visual_evidence": {
+                      "description": "Only for a separate, read-only visual inspection of retained screenshots: exact checkout-relative PNG paths within this node’s input scope. Place capture in a predecessor; do not put future images in the capture node. The runtime validates these files and hands their pixels to the selected engine before asking for a visual verdict. A missing file or unsupported engine blocks this inspection.",
+                      "items": {"type": "string", "minLength": 1, "maxLength": 512},
+                      "minItems": 1,
+                      "maxItems": 8,
+                      "uniqueItems": true,
+                      "type": "array"
+                    },
                     "read_only": {
                       "description": "Set true on any investigation, observation or testing node that needs no project writes. The runtime withholds its write reservation, restricts the engine and commands to read-only checkout access, and runs no outside commands or external servers for that node. Give its actual input paths in scope so a check can bind those inputs. A QA node that creates or changes tests is a writer; leave this field false or omitted.",
                       "type": "boolean"
@@ -3629,6 +3637,17 @@
                   "maxItems": 128,
                   "minItems": 1,
                   "type": "array"
+                },
+                "replacement_proposal": {
+                  "additionalProperties": false,
+                  "description": "Propose, without superseding or passing the failed check, that an independently assigned reviewer decide whether a later corrected receipt is equivalent for one named criterion.",
+                  "properties": {
+                    "criterion": {"type":"string","minLength":1,"maxLength":128},
+                    "corrected_by": {"type":"string","minLength":1,"maxLength":128},
+                    "reason": {"type":"string","minLength":1,"maxLength":1000,"pattern":"[\\s\\S]*\\S[\\s\\S]*"}
+                  },
+                  "required": ["criterion","corrected_by","reason"],
+                  "type": "object"
                 },
                 "command_correction": {
                   "additionalProperties": false,

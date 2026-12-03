@@ -7272,6 +7272,7 @@ dependencies = [
  "icu_normalizer",
  "icu_properties",
  "libc",
+ "png",
  "portable-pty",
  "regex",
  "rusqlite",

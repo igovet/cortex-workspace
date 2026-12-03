@@ -37,6 +37,7 @@ mod native_activity;
 #[doc(hidden)]
 pub mod native_askpass;
 mod native_attachments;
+mod native_visual_evidence;
 mod native_batch;
 mod native_cargo;
 mod native_change_set;
@@ -96,6 +97,7 @@ mod native_timing;
 mod native_tool_errors;
 mod native_turn_guard;
 mod native_work_set;
+mod native_check_audit;
 mod notifier;
 mod project_guard;
 mod project_release_owner;

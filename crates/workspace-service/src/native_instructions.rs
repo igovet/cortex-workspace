@@ -118,6 +118,7 @@ pub(crate) fn supports(stage: Option<&str>, name: &str) -> bool {
         | "synthesis_submit"
         | "peer_coordination"
         | "verification_submit"
+        | "audit_predecessor_check"
         | "replan_request"
         | "scope_request"
         | "escalation_request"

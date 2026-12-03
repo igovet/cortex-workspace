@@ -371,7 +371,9 @@ pub(crate) fn coordinator_continuation_prompt(state: &str) -> String {
     } else {
         "For any unresolved outcome, do not synthesize: continue with replan_request and a plan that delivers the remaining outcomes (the capsule's plan_summary.outcomes lists every outcome verbatim; a new plan keeps each by its id)."
     };
-    format!("Continue from the retained-state capsule. First compare the verified work with the original goal, the owner's messages and every plan outcome. Reconcile with synthesis_submit only when every outcome is done; {action} When only the owner can observe a required result, immediately use user_question_request with the exact action and observation needed. After a refused submission correct the indicated field and resubmit without posting a prose summary. Ask a structured user question only for a decision about the work itself (never about runtime failures, retries or limits) and keep working on everything it does not block, propose a scoped repair plan for failing project code and keep each unresolved verification command in it (plan_summary.required_verification lists their argv verbatim; the runtime appends any you leave out). Use verification_submit only to correct the verification procedure or rerun the reviewed work. Never certify missing evidence.")
+    format!(
+        "Continue from the retained-state capsule. First compare the verified work with the original goal, the owner's messages and every plan outcome. Reconcile with synthesis_submit only when every outcome is done; {action} When an earlier step captured screenshots but could not inspect them, preserve the successful capture and plan a separate read-only review of the exact retained PNG files. A successful screen capture alone leaves the visual inspection unresolved. When only the owner can observe a required result, immediately use user_question_request with the exact action and observation needed. After a refused submission correct the indicated field and resubmit without posting a prose summary. Ask a structured user question only for a decision about the work itself (never about runtime failures, retries or limits) and keep working on everything it does not block, propose a scoped repair plan for failing project code and keep each unresolved verification command in it (plan_summary.required_verification lists their argv verbatim; the runtime appends any you leave out). Use verification_submit only to correct the verification procedure or rerun the reviewed work. Never certify missing evidence."
+    )
 }
 struct Pump {
     cancel: watch::Sender<bool>,
@@ -2188,6 +2190,44 @@ impl Runtime {
         // A degenerate worker turn is replaced by the ordinary lost-worker path.
         match result {
             Err(error) if error.code() == "native_turn_degenerate" => Ok(()),
+            Err(error)
+                if matches!(
+                    error.code(),
+                    crate::native_visual_evidence::UNAVAILABLE
+                        | crate::native_visual_evidence::ENGINE_UNAVAILABLE
+                        | "visual_evidence_scope_refused"
+                ) =>
+            {
+                let t = task.to_owned();
+                let o = owner.clone();
+                let a = assignment["assignment_ref"].clone();
+                let reason = error.code();
+                self.host
+                    .executor
+                    .write(move |db| {
+                        use cortex_core::lifecycle::{domain, event_tx};
+                        cortex_core::ownership::check_tx(db, &t, &o)?;
+                        if domain::task_tx(db, &t)? != (cortex_core::TaskState::Executing, revision)
+                        {
+                            return Ok(());
+                        }
+                        event_tx(
+                            db,
+                            &t,
+                            "NATIVE_VISUAL_INPUT_BLOCKED",
+                            json!({
+                                "reason":reason, "assignment_ref":a, "revision":revision,
+                                "node":node["id"], "paths":node["visual_evidence"],
+                            }),
+                        )?;
+                        if !domain::return_to_coordinator_tx(db, &t, reason)? {
+                            domain::stop_tx(db, &t, reason)?;
+                        }
+                        Ok(())
+                    })?
+                    .await
+                    .map_err(|_| CoreError::Refused("native_host_closed"))?
+            }
             other => other,
         }
     }

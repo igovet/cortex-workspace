@@ -582,6 +582,7 @@ pub fn evaluate(checks: &[Value], runs: &[Run], digest: Option<&str>) -> CoreRes
             "flaky",
             "attributed_to",
             "foreign_failure",
+            "replacement_review",
         ] {
             c.as_object_mut()
                 .ok_or(CoreError::Refused("invalid_native_result"))?
@@ -700,6 +701,68 @@ pub fn evaluate(checks: &[Value], runs: &[Run], digest: Option<&str>) -> CoreRes
         {
             out[index]["retracted_by"] = json!("probe_withdrawn");
             out[index]["current_outcome"] = json!("retracted");
+        }
+        // A replacement is a single, explicit intent.  Do not silently ignore
+        // a second correction/retraction intent when the same check carries it.
+        // The reviewer must see one unambiguous proposal, while the original
+        // failure remains intact until that review decides equivalence.
+        if let Some(proposal) = check.get("replacement_proposal") {
+            let has_other_intent = ["invocation_error", "command_correction"]
+                .iter()
+                .any(|field| check.get(*field).is_some_and(Value::is_object))
+                || check["probe_withdrawn"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty());
+            if has_other_intent {
+                return Err(CoreError::Refused("invalid_replacement_proposal"));
+            }
+            let criterion = proposal["criterion"].as_str().filter(|s| !s.trim().is_empty());
+            let corrected_ref = proposal["corrected_by"].as_str().filter(|s| !s.trim().is_empty());
+            let reason = proposal["reason"].as_str().filter(|s| !s.trim().is_empty());
+            let Some((corrected_index, corrected)) = corrected_ref.and_then(|reference| {
+                checks.iter().enumerate().find(|(_, candidate)| {
+                    candidate["outcome"] == "passed"
+                        && candidate["tool_call_ref"] == reference
+                })
+            }) else {
+                return Err(CoreError::Refused("invalid_replacement_proposal"));
+            };
+            if criterion.is_none()
+                || reason.is_none()
+                || check["outcome"] != "failed"
+                || a.strength != "verified"
+                || assessments[corrected_index].strength != "verified"
+            {
+                return Err(CoreError::Refused("invalid_replacement_proposal"));
+            }
+            let Some(corrected_run_index) = assessments[corrected_index].run else {
+                return Err(CoreError::Refused("invalid_replacement_proposal"));
+            };
+            let corrected_run = runs.get(corrected_run_index).ok_or(CoreError::Refused(
+                "invalid_replacement_proposal",
+            ))?;
+            let failed_run = runs
+                .get(a.run.ok_or(CoreError::Refused(
+                    "invalid_replacement_proposal",
+                ))?)
+                .ok_or(CoreError::Refused("invalid_replacement_proposal"))?;
+            if !failed_run.verified_failure()
+                || !corrected_run.complete()
+                || corrected_run.receipt["exit_code"] != 0
+                || corrected_run.reference() != corrected["tool_call_ref"]
+                || corrected_run.order <= failed_run.order
+                || runs.iter().filter(|run| run.reference() == corrected_run.reference()).count() != 1
+            {
+                return Err(CoreError::Refused("invalid_replacement_proposal"));
+            }
+            out[index]["replacement_review"] = json!({
+                "status":"pending",
+                "criterion":criterion.unwrap(),
+                "failed_receipt":check["tool_call_ref"],
+                "corrected_receipt":corrected_run.reference(),
+                "reason":reason.unwrap()
+            });
+            continue;
         }
         for (field, derived, code) in [
             (
@@ -1365,6 +1428,77 @@ mod tests {
                 assert!(evaluate_pair(&out, &lost).is_err());
             }
         }
+    }
+
+    #[test]
+    fn replacement_proposal_keeps_failed_receipt_pending_independent_review() {
+        let failed_argv = python("assert False");
+        let corrected_argv = python("assert True");
+        let runs = vec![
+            run("a1-old", 1, 1, failed_argv, "AssertionError\n"),
+            run("a1-old-retry", 2, 1, python("assert False"), "AssertionError\n"),
+            run("a1-corrected", 3, 0, corrected_argv, ""),
+        ];
+        let mut failed = check("failed", "a1-old");
+        failed["replacement_proposal"] = json!({
+            "criterion":"A1",
+            "corrected_by":"a1-corrected",
+            "reason":"The corrected driver uses a cursor-from-end strategy; independent review must decide whether it tests the same A1 criterion."
+        });
+        let mut second = check("failed", "a1-old-retry");
+        second["name"] = json!("A1 prototype driver retry");
+        second["replacement_proposal"] = json!({
+            "criterion":"A1",
+            "corrected_by":"a1-corrected",
+            "reason":"The same corrected receipt is proposed for the second original A1 attempt; review both failures explicitly."
+        });
+        let mut a2 = check("failed", "a2-failed");
+        a2["name"] = json!("A2 independent check");
+        let runs = {
+            let mut runs = runs;
+            runs.push(run("a2-failed", 4, 1, python("assert False"), "AssertionError\n"));
+            runs
+        };
+        let corrected = check("passed", "a1-corrected");
+        let out = evaluate_pair(&[failed, second, corrected, a2], &runs).unwrap();
+        assert_eq!(out[0]["outcome"], "failed");
+        assert_eq!(out[0]["replacement_review"]["status"], "pending");
+        assert!(out[0]["superseded_by"].is_null());
+        assert_eq!(out[1]["outcome"], "failed");
+        assert!(out[1]["superseded_by"].is_null());
+        assert_eq!(out[2]["outcome"], "passed");
+        assert_eq!(out[3]["outcome"], "failed");
+        assert!(out[3]["replacement_review"].is_null());
+
+        let mut forged = out[0].clone();
+        forged["replacement_proposal"]["corrected_by"] = json!("missing-receipt");
+        assert!(matches!(
+            evaluate_pair(&[forged, out[1].clone(), out[2].clone(), out[3].clone()], &runs),
+            Err(error) if error.code() == "invalid_replacement_proposal"
+        ));
+    }
+
+    #[test]
+    fn replacement_proposal_rejects_mixed_correction_intents() {
+        let runs = vec![
+            run("a1-old", 1, 1, python("assert False"), "AssertionError\n"),
+            run("a1-corrected", 2, 0, python("assert True"), ""),
+        ];
+        let mut failed = check("failed", "a1-old");
+        failed["replacement_proposal"] = json!({
+            "criterion":"A1",
+            "corrected_by":"a1-corrected",
+            "reason":"Ask an independent reviewer to compare the corrected driver."
+        });
+        failed["command_correction"] = json!({
+            "corrected_by":"a1-corrected",
+            "reason":"Also treat this as a command correction."
+        });
+        let corrected = check("passed", "a1-corrected");
+        assert!(matches!(
+            evaluate_pair(&[failed, corrected], &runs),
+            Err(error) if error.code() == "invalid_replacement_proposal"
+        ));
     }
     #[test]
     fn unsafe_corrections_table() {

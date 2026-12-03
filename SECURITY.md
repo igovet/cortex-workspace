@@ -1871,6 +1871,13 @@ of one task stay within 10 MiB because each engine prompt carries them all; an
 uncaptured image or an over-budget follow-up refuses before any write. Files are fsynced before metadata commits; a rolled-back
 admission may leave unreferenced private files, never accepted/replayed input.
 Outgoing prompts verify stored body hashes and carry native image/resource blocks.
+Read-only visual inspection can separately bind named PNGs from its checkout.
+The service opens only bounded files within the assignment's scope, refuses
+private paths, links and mount aliases, validates the PNG pixels and checks the
+selected engine's observed ACP image capability before creating a session. It
+binds only paths, digests and sizes to the revision, assignment and attempt in
+the event log. Pixel bytes enter the engine prompt through the existing ACP
+image transport. Missing evidence sends the assignment back for repair.
 Native engine-side ACP frames are bounded at 16 MiB to accommodate base64
 expansion. Incoming client lines keep Python's 15 MiB bound; an oversized,
 malformed or unterminated line is answered with a JSON-RPC error that never
@@ -4006,6 +4013,14 @@ only at identical argv/cwd, despite their necessarily different profiles. Neithe
 no-paid fake-launch tests nor startup smoke establishes real containment or GUI
 behavior. Paid CLI/desktop qualification still requires the owner's explicit
 mode-specific request.
+
+When a worker proposes a corrected check for a failed one, the runtime binds
+the proposal to both command receipts and the checkout under review. The
+worker cannot approve the substitution. A pending proposal requires an
+independent review even when the worker changed no project files.
+The read-only evidence audit uses a stored same-task report and a verified
+command receipt to select the original digest. Runtime observations supply the
+current digest. A successful comparison covers only the files in that binding.
 
 ### Owner's ssh-agent
 

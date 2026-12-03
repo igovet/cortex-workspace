@@ -2015,6 +2015,145 @@ fn resolved_check_history_is_rederived_at_completion() {
         }
     }
 }
+#[test]
+fn replacement_proposal_needs_bound_independent_review_and_full_final_verification() {
+    for mode in ["accepted", "forged_pending", "unrelated_failure", "stale_checkout",
+        "partial_verification", "dropped_verification_receipt", "wrong_report", "stale_decision"] {
+        let (_p, store, owner) = setup();
+        let mut observed = evidence('a');
+        observed.artifacts.insert("r".into(), "f".repeat(64));
+        observed.artifacts.insert("review".into(), "e".repeat(64));
+        for id in ["failed", "corrected", "unrelated"] {
+            observed.artifacts.insert(id.into(), "b".repeat(64));
+        }
+        let proposal = json!({"criterion":"timing","corrected_by":"corrected","reason":"Use the production clock"});
+        let mut checks = vec![
+            json!({"name":"Original timing run","outcome":"failed","tool_call_ref":"failed",
+                "replacement_proposal":proposal}),
+            json!({"name":"Production clock run","outcome":"passed","tool_call_ref":"corrected"}),
+        ];
+        if mode == "forged_pending" {
+            checks[0].as_object_mut().unwrap().remove("replacement_proposal");
+            checks[0]["replacement_review"] = json!({"status":"pending","criterion":"timing",
+                "failed_receipt":"failed","corrected_receipt":"corrected"});
+        }
+        if mode == "unrelated_failure" {
+            checks.push(json!({"name":"Another criterion","outcome":"failed","tool_call_ref":"unrelated"}));
+        }
+        store.write(|db| {
+            if mode == "partial_verification" {
+                db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id='t'",
+                    [json!({"verification":[["true"],["cargo","test"]]}).to_string()])?;
+            }
+            for (reference, code) in [("failed", 1), ("corrected", 0), ("unrelated", 1)] {
+                let receipt = json!({"tool_call_ref":reference,"argv":["cargo","test","--test",reference],
+                    "cwd":"/fixture","profile":"development","complete":true,"exit_code":code,
+                    "failure":null,"revision_digest":"a".repeat(64),"large_output_id":reference,"byte_count":0});
+                db.execute("INSERT INTO runtime_requests VALUES ('t',?,'c','command_run','bound',?)",
+                    (reference, receipt.to_string()))?;
+                db.execute("INSERT INTO large_outputs VALUES (?,'t','c','terminal',?,'fixture',0,0,?,NULL,NULL,'now')",
+                    (reference, "b".repeat(64), code))?;
+            }
+            publish(db, "a", "r")?;
+            record_result_tx(db, "t", "a", &json!({"report_ref":"r","summary":"Timing verified","checks":checks}), &observed)?;
+            let (status, raw): (String, String) = db.query_row(
+                "SELECT status,result_json FROM runtime_nodes WHERE assignment_ref='a'",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let stored: Value = serde_json::from_str(&raw)?;
+            assert_eq!(stored["checks"][0]["outcome"], "failed");
+            if matches!(mode, "forged_pending" | "unrelated_failure") {
+                assert_eq!(status, "failed");
+                if mode == "forged_pending" {
+                    assert!(stored["checks"][0]["replacement_review"].is_null());
+                }
+                return Ok(());
+            }
+            assert_eq!(status, "completed");
+            assert_eq!(stored["checks"][0]["replacement_review"]["status"], "pending");
+            // This checkout is identical to the baseline. The pending proposal
+            // still requires a reviewer and cannot take the no-change waiver.
+            add_review_tx(db, "t", &observed)?;
+            assert_eq!(task_tx(db, "t")?.0, TaskState::Reviewing);
+            bind(db, "_review_1", "ar", "xr", "cr")?;
+            for (assignment, node, model) in [("a","n","worker-model"), ("ar","_review_1","review-model")] {
+                event_tx(db, "t", "NATIVE_ROUTE_SELECTED", json!({
+                    "assignment_ref":assignment,"node":node,"revision":1,"route_engine":"codex","model":model
+                }))?;
+            }
+            start_review_tx(db, "t", "ar", &observed)?;
+            publish(db, "ar", "review")?;
+            let mut decision = json!({"report_ref":"review","summary":"Approved","verdict":"APPROVE","checks":[]});
+            assert_eq!(record_result_tx(db, "t", "ar", &decision, &observed).unwrap_err().code(),
+                "replacement_review_pending");
+            decision["replacement_decisions"] = json!([{"criterion":"timing","failed_receipt":"failed",
+                "corrected_receipt":"corrected","decision":"reject","reason":"The check is not equivalent"}]);
+            assert_eq!(record_result_tx(db, "t", "ar", &decision, &observed).unwrap_err().code(),
+                "replacement_review_rejected");
+            decision["replacement_decisions"][0]["decision"] = json!("accept");
+            decision["replacement_decisions"][0]["reason"] = json!("The corrected test covers the same timing assertions");
+            record_result_tx(db, "t", "ar", &decision, &observed)?;
+            cortex_core::lifecycle::review::advance_tx(db, "t")?;
+            Ok(())
+        }).unwrap();
+        if matches!(mode, "forged_pending" | "unrelated_failure") {
+            continue;
+        }
+        assert_eq!(state(&store), "VERIFYING", "{mode}");
+        if mode == "partial_verification" {
+            store.write(|db| {
+                retain_check_tx(db, "t", &owner, "check", &["true".into()],
+                    &CommandObservation { complete: true, exit_code: Some(0), receipt_ref: "fixture:1".into() }, &observed)?;
+                assert!(!record_verification_tx(db, "t", &["check".into()], &observed)?);
+                assert_eq!(complete_tx(db, "t", &observed).unwrap_err().code(), "completion_not_expected");
+                Ok(())
+            }).unwrap();
+            continue;
+        }
+        verified(&store, &owner, &observed);
+        observed.workers.insert("xa".into(), ProcessObservation::ConfirmedExited);
+        observed.workers.insert("xr".into(), ProcessObservation::ConfirmedExited);
+        if mode == "stale_checkout" {
+            observed.project_digest = Some("d".repeat(64));
+        }
+        if mode == "dropped_verification_receipt" {
+            store.write(|db| {
+                db.execute("UPDATE runtime_events SET payload_json=json_set(payload_json,'$.checks',json('[]'))
+                    WHERE task_id='t' AND type='VERIFICATION_PASSED'", [])?;
+                Ok(())
+            }).unwrap();
+        }
+        if mode == "wrong_report" {
+            observed.artifacts.insert("different-report".into(), "c".repeat(64));
+            store.write(|db| {
+                db.execute("INSERT INTO reports VALUES ('different-report','t','report','different.md','now')", [])?;
+                db.execute("UPDATE runtime_nodes SET result_json=json_set(result_json,'$.report_ref','different-report','$.report_digest',?)
+                    WHERE assignment_ref='a'", ["c".repeat(64)])?;
+                Ok(())
+            }).unwrap();
+        }
+        if mode == "stale_decision" {
+            store.write(|db| {
+                db.execute("UPDATE runtime_nodes SET result_json=json_set(result_json,'$.replacement_decisions[0].revision',0)
+                    WHERE assignment_ref='ar'", [])?;
+                db.execute("UPDATE runtime_events SET payload_json=json_set(payload_json,'$.result.replacement_decisions[0].revision',0)
+                    WHERE task_id='t' AND type='WORKER_COMPLETED' AND json_extract(payload_json,'$.assignment_ref')='ar'", [])?;
+                Ok(())
+            }).unwrap();
+        }
+        let completion = store.write(|db| complete_tx(db, "t", &observed));
+        match mode {
+            "accepted" => {
+                completion.unwrap();
+                assert_eq!(state(&store), "COMPLETED");
+            }
+            "stale_checkout" | "wrong_report" | "stale_decision" =>
+                assert_eq!(completion.unwrap_err().code(), "completion_unresolved_worker_check"),
+            _ => assert_eq!(completion.unwrap_err().code(), "completion_verification_missing"),
+        }
+    }
+}
+
 // A worker's `checks[].command` is descriptive: the cited receipt is the run. A verified
 // pass whose description differs from the receipt's argv (an abbreviated inline script,
 // as a live reviewer sent) completes after passing runtime verification; the receipt

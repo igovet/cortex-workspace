@@ -1063,6 +1063,22 @@ pub(super) async fn observe_result_checkout(root: PathBuf) -> CoreResult<(String
     Ok((observed.digest, observed.head))
 }
 
+pub(super) async fn observe_audit_checkout(
+    root: PathBuf,
+) -> CoreResult<(String, usize, Vec<String>)> {
+    let observed = observe_checkout(root, 0, ManifestMode::Identity, false).await?;
+    if observed.flags.incomplete || observed.flags.cap_reached || observed.flags.metadata_only {
+        return Err(CoreError::Refused("current_scope_unobservable"));
+    }
+    let count = observed.manifest.len();
+    let paths = observed.manifest.into_keys().take(24).scan(4096usize, |remaining, path| {
+        let size = serde_json::to_vec(&path).ok()?.len();
+        *remaining = remaining.checked_sub(size)?;
+        Some(path)
+    }).collect();
+    Ok((observed.digest, count, paths))
+}
+
 /// Source file bytes from the same complete observation as the release digest.
 /// Ignored files and credentials outside the checkout are not build inputs.
 pub(super) async fn observe_release_inputs(

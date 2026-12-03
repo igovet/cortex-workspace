@@ -48,6 +48,14 @@ a gap. Discarded candidates remain ineligible.
 
 A worker's failed check is closed only by an exact later passing rerun of the same argv and cwd; that exact rerun may cross between `command_run` and `outside_command` in either direction, preserving both receipts and their operation/profile provenance, while a same-operation profile change still never matches. A supported syntax, regex, or statically proven literal-expectation error in the worker's own bounded, self-contained standalone Python probe may instead be retracted by a later verified passing correction; the failure stays as `retracted` history and is never a pass. A supported standalone-Python probe mistake or a direct Python script's argparse startup error (exit code 2) may instead be superseded by an explicit `command_correction` (`superseded` history, never a pass). A complete whole-tree `git diff --check` whose whitespace diagnostics name only paths reserved by sibling writers of the same plan revision is `not_attributable` and does not fail the submitting check. Runtime verification failures and real project test/lint/build failures are never retracted (see [check history](../features/orchestration/index.md#check-history-and-current-outcome)). The Rust check-history, correction, retraction and evidence-strength cases are in `cargo test -p cortex-core --lib worker_checks` and `cargo test -p cortex-core --test lifecycle_parity resolved_check_history_is_rederived_at_completion`.
 
+When a faulty driver prevents an exact rerun from demonstrating a criterion,
+the worker can identify the criterion, explain the correction and reference a
+separate verified passing command from the current checkout. Each failed
+receipt remains in the report. An independent reviewer must evaluate each
+proposed replacement against its criterion before approving the report.
+Acceptance of that evidence applies only to the named criterion. Runtime
+verification and unrelated checks retain their own requirements.
+
 The task capsule records Git status at startup in `environment.facts.git.status`.
 For `not_a_repository`, workers use filesystem checks for file claims. If the
 checkout changes during the task, workers check its current repository status

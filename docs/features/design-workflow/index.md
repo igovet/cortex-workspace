@@ -6,7 +6,7 @@ specialist sources under `agent-sources/` (`ux-designer`, `frontend-dev`, `mobil
 `skills/`, and the role registration (`profiles.json`).
 
 The design workflow is coordinator guidance that arranges existing roles. It adds no
-agent, no new profile, no MCP tool, no design store and no acceptance gate. The runtime
+agent, new profile, MCP tool or design store. The runtime
 still owns scheduling, permissions, independent code review, verification and
 completion. Intake that precedes design is described in
 [requirements intake](../requirements-intake/index.md).
@@ -96,6 +96,23 @@ Evidence rules:
   covers the same states after fixes.
 - Missing evidence and unresolved material findings remain explicit blockers in the
   reported outcome. They are not turned into diagnostic passes.
+
+Put image capture and independent visual inspection in separate, dependent plan
+nodes. A read-only node can require up to eight exact checkout-relative PNG
+inputs in `visual_evidence`. Before launch the runtime reads the scoped files
+and checks that they contain decodable pixels within the 4 MiB aggregate
+budget. It checks the selected engine's actual ACP image capability before
+opening the reviewer session. The first prompt carries these exact image
+blocks and the path, digest and size of each input. A later prompt in the same
+session refers to the images already sent. The runtime records the binding to
+the assignment and attempt. The binding records which inputs were prepared,
+and the reviewer still has to report what they inspected. Missing pixels or
+an unsupported route return the inspection for a repair plan. Existing
+combined assignments can keep successfully captured files and hand them to
+a separate read-only follow-up when inspection could not be performed.
+An individual `project_read` can return an image MCP block from the checkout
+after a capture. A batch returns image metadata and requests an individual read.
+If the engine cannot show the image block, keep the visual inspection unverified.
 
 ## Bundled design skills
 

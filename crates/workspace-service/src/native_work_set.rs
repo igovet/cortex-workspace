@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -69,8 +69,19 @@ fn listed(root: &Path, roots: &BTreeSet<String>) -> Option<BTreeSet<String>> {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let out = command.output().ok().filter(|o| o.status.success())?;
-    out.stdout
+    const LIST_BYTES: u64 = 8 * 1024 * 1024;
+    let mut child = command.stdout(std::process::Stdio::piped()).spawn().ok()?;
+    let mut output = Vec::new();
+    let stdout = child.stdout.take()?;
+    let bounded = stdout.take(LIST_BYTES + 1).read_to_end(&mut output).is_ok()
+        && output.len() as u64 <= LIST_BYTES;
+    if !bounded {
+        let _ = child.kill();
+    }
+    if !child.wait().ok()?.success() || !bounded {
+        return None;
+    }
+    output
         .split(|b| *b == 0)
         .filter(|p| !p.is_empty())
         .map(|p| String::from_utf8(p.to_vec()).ok())
@@ -107,11 +118,11 @@ pub(crate) fn state(root: &Path, path: &str, budget: &mut u64) -> Option<String>
     if !kind.is_file() {
         return Some(format!("special:{:o}", meta.mode()));
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&at)
-        .ok()?;
+    if meta.nlink() != 1 {
+        return None;
+    }
+    let folder = crate::native_project::open_project_root(root).ok()?;
+    let file = crate::native_project::openat(&folder, path, libc::O_RDONLY).ok()?;
     let mut hasher = Sha256::new();
     let mut reader = file.take(*budget + 1);
     let mut buffer = [0u8; 65536];
@@ -269,6 +280,7 @@ pub(crate) fn binding_at_submission(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn git(root: &Path, args: &[&str]) {
         assert!(std::process::Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
@@ -280,6 +292,7 @@ mod tests {
             .unwrap()
             .success());
     }
+
     #[test]
     fn a_work_set_digest_sees_only_its_own_files() {
         let root = std::env::temp_dir().join(format!(

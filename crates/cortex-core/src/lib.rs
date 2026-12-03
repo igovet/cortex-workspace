@@ -19,6 +19,7 @@ pub mod projections;
 pub mod question_narration;
 pub mod recovery_context;
 pub mod required_reports;
+pub mod visual_evidence;
 pub mod routing;
 pub mod scheduler;
 pub mod store;

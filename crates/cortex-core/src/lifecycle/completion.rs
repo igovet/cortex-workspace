@@ -963,6 +963,13 @@ fn schedule_review_tx(
     let accepted = plan::plan_in_force(db, task)?.unwrap_or(Value::Null);
     let publication_pending = !plan::after_verification(&accepted).is_empty()
         || plan::verified_outcomes_pending(db, task)?;
+    let replacement_pending: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_nodes n, json_each(n.result_json,'$.checks') c
+           WHERE n.task_id=? AND n.revision=? AND n.stage='execution' AND n.status='completed'
+             AND json_extract(c.value,'$.replacement_review.status')='pending')",
+        (task, revision),
+        |r| r.get(0),
+    )?;
     // Metadata-only or incomplete observations can be forged (mtime restored), so they
     // never support a waiver; the review then runs.
     let waivable = !after_drift
@@ -970,6 +977,7 @@ fn schedule_review_tx(
         && !snapshot.incomplete
         && !typed_outputs
         && !publication_pending
+        && !replacement_pending
         && !super::automatic::enabled(db, task)?;
     if waivable && !nodes.iter().any(|n| n.1 == "review") {
         if let Some(d) = observed {
@@ -2552,6 +2560,86 @@ fn review_independence_tx(
     }
     Ok(Independence::Refused)
 }
+fn assignment_runs(
+    db: &Connection,
+    task: &str,
+    assignment: Option<&str>,
+    snapshot: &EvidenceSnapshot,
+) -> CoreResult<Vec<super::worker_checks::Run>> {
+    let channel: Option<String> = db
+        .query_row(
+            "SELECT c.channel_id FROM trusted_channels c JOIN delegation_provisioning p
+           ON p.task_id=c.task_id AND p.attempt_id=c.attempt_id
+           WHERE c.task_id=? AND p.idempotency_key=? ORDER BY c.rowid DESC LIMIT 1",
+            (task, assignment),
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut runs = match channel {
+        Some(channel) => super::worker_checks::load_runs(db, task, &channel)?,
+        None => Vec::new(),
+    };
+    super::worker_checks::observe_outputs(db, task, &mut runs, &snapshot.artifacts)?;
+    Ok(runs)
+}
+
+fn prepare_check_replacements(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+    stage: &str,
+    result: &mut Value,
+    snapshot: &EvidenceSnapshot,
+) -> CoreResult<()> {
+    strip_replacement_reviews(result);
+    let Some(checks) = result["checks"].as_array_mut() else {
+        return Ok(());
+    };
+    if !checks
+        .iter()
+        .any(|c| c.get("replacement_proposal").is_some())
+    {
+        return Ok(());
+    }
+    if stage != "execution" || snapshot.metadata_only || snapshot.cap_reached || snapshot.incomplete
+    {
+        return refuse("invalid_replacement_proposal");
+    }
+    let digest = digest(snapshot)?;
+    let runs = assignment_runs(db, task, Some(assignment), snapshot)?;
+    let observed = super::worker_checks::evaluate(checks, &runs, Some(digest))?;
+    for (check, current) in checks.iter_mut().zip(&observed) {
+        if check.get("replacement_proposal").is_none() {
+            continue;
+        }
+        let pending = &current["replacement_review"];
+        if !exact_replacement_target(pending, &observed, digest) {
+            return refuse("invalid_replacement_proposal");
+        }
+        check["replacement_review"] = pending.clone();
+    }
+    Ok(())
+}
+
+fn strip_replacement_reviews(result: &mut Value) {
+    if let Some(checks) = result["checks"].as_array_mut() {
+        for fields in checks.iter_mut().filter_map(Value::as_object_mut) {
+            fields.remove("replacement_review");
+        }
+    }
+}
+
+fn exact_replacement_target(pending: &Value, checks: &[Value], digest: &str) -> bool {
+    pending["status"] == "pending"
+        && checks.iter().any(|c| {
+            c["outcome"] == "passed"
+                && c["evidence_strength"] == "verified"
+                && c["revision_binding"]["kind"] == "checkout"
+                && c["revision_digest"] == digest
+                && c["tool_call_ref"] == pending["corrected_receipt"]
+        })
+}
+
 pub fn record_result_tx(
     db: &Transaction<'_>,
     task: &str,
@@ -2572,12 +2660,15 @@ pub fn record_result_tx(
     }
     if let Some(old) = old {
         let mut old: Value = serde_json::from_str(&old)?;
+        let mut proposed = result.clone();
+        strip_replacement_reviews(&mut old);
+        strip_replacement_reviews(&mut proposed);
         if let Some(o) = old.as_object_mut() {
             o.remove("report_digest");
             o.remove("project_digest");
             o.remove("ignored_digest");
         }
-        return if old == *result {
+        return if old == proposed {
             Ok(())
         } else {
             refuse("conflicting_assignment_result")
@@ -2637,6 +2728,7 @@ pub fn record_result_tx(
     if let Some(digest) = &snapshot.ignored_digest {
         result["ignored_digest"] = json!(digest);
     }
+    prepare_check_replacements(db, task, assignment, &stage, &mut result, snapshot)?;
     // Nothing the worker can still do may be left undone; result_submit refuses the
     // same before publication with the exact items, and the assignment stays active.
     if let Some((code, _)) = outstanding_tx(db, task, assignment, &stage, &result)? {
@@ -2665,8 +2757,11 @@ pub fn record_result_tx(
         || result["objective_status"] == "partial"
         || (!requests_changes
             && result["checks"].as_array().is_some_and(|c| {
-                c.iter()
-                    .any(|c| c["outcome"] == "failed" && !super::worker_checks::resolved(c))
+                c.iter().any(|c| {
+                    c["outcome"] == "failed"
+                        && !super::worker_checks::resolved(c)
+                        && c["replacement_review"]["status"] != "pending"
+                })
             }));
     // Passed worker checks are not promoted into final verification evidence.
     if stage == "review" {
@@ -2675,6 +2770,16 @@ pub fn record_result_tx(
         {
             return refuse("review_verdict_required");
         }
+        // Corrected failed checks remain historical evidence until this exact,
+        // independent review decides their criterion.  Keep the decision on the
+        // immutable review result; never mutate the execution result into a pass.
+        super::review::validate_replacement_decisions_tx(
+            db,
+            task,
+            assignment,
+            revision,
+            &mut result,
+        )?;
         let start: String = db
             .query_row(
                 "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='REVIEW_STARTED'
@@ -4592,6 +4697,67 @@ fn settled_verification_failure(
 }
 
 /// Runtime alone calls this after reconciling processes and safe artifact reads.
+/// A pending proposal is closed only by the independently routed review of
+/// this result and these checkout bytes. The execution and its receipt remain
+/// failed in the retained history.
+fn replacement_accepted(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    assignment: Option<&str>,
+    result: &Value,
+    pending: &Value,
+    digest: &str,
+) -> CoreResult<bool> {
+    let Some(assignment) = assignment else {
+        return Ok(false);
+    };
+    let Some(review) = completion_review(db, task)? else {
+        return Ok(false);
+    };
+    if review.status != "completed" || review.assignment.as_deref() == Some(assignment) {
+        return Ok(false);
+    }
+    let Some(raw) = review.result else {
+        return Ok(false);
+    };
+    let review: Value = serde_json::from_str(&raw)?;
+    if review["verdict"] != "APPROVE"
+        || review["review_independence"]["status"] != "independent"
+        || review["project_digest"] != digest
+    {
+        return Ok(false);
+    }
+    let (review_event, _) = review_binding_tx(db, task)?;
+    let event: String = db.query_row(
+        "SELECT payload_json FROM runtime_events WHERE task_id=? AND id=?",
+        (task, review_event),
+        |r| r.get(0),
+    )?;
+    let event: Value = serde_json::from_str(&event)?;
+    if event["result"] != review {
+        return Ok(false);
+    }
+    Ok(review["replacement_decisions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|decision| {
+            decision["assignment_ref"] == assignment
+                && decision["report_ref"] == result["report_ref"]
+                && decision["report_digest"] == result["report_digest"]
+                && decision["revision"] == revision
+                && decision["project_digest"] == digest
+                && decision["criterion"] == pending["criterion"]
+                && decision["failed_receipt"] == pending["failed_receipt"]
+                && decision["corrected_receipt"] == pending["corrected_receipt"]
+                && decision["decision"] == "accepted"
+        })
+        .take(2)
+        .count()
+        == 1)
+}
+
 pub fn complete_tx(
     db: &Transaction<'_>,
     task: &str,
@@ -4737,17 +4903,11 @@ pub fn complete_tx(
                 return refuse("completion_answer_missing");
             }
         }
+        let mut reviewed_replacement = false;
         for (_, r, assignment, _) in nodes {
             let v: Value = serde_json::from_str(&r.unwrap())?;
             if let Some(checks) = v["checks"].as_array() {
-                let channel: Option<String> = db.query_row(
-                    "SELECT c.channel_id FROM trusted_channels c JOIN delegation_provisioning p ON p.task_id=c.task_id AND p.attempt_id=c.attempt_id WHERE c.task_id=? AND p.idempotency_key=? ORDER BY c.rowid DESC LIMIT 1",
-                    (task,assignment.as_deref()), |r|r.get(0)).optional()?;
-                let mut runs = match channel {
-                    Some(channel) => super::worker_checks::load_runs(db, task, &channel)?,
-                    None => Vec::new(),
-                };
-                super::worker_checks::observe_outputs(db, task, &mut runs, &snapshot.artifacts)?;
+                let mut runs = assignment_runs(db, task, assignment.as_deref(), snapshot)?;
                 super::worker_checks::accept_recorded_bindings(db, task, checks, &mut runs)?;
                 let mut current =
                     super::worker_checks::evaluate(checks, &runs, v["project_digest"].as_str())?;
@@ -4755,6 +4915,30 @@ pub fn complete_tx(
                     super::worker_checks::attribute_foreign(db, task, a, &mut current, &runs)?;
                 }
                 for (check, now) in checks.iter().zip(&current) {
+                    if check["replacement_review"]["status"] == "pending" {
+                        let pending = &check["replacement_review"];
+                        let exact = (!snapshot.metadata_only
+                            && !snapshot.cap_reached
+                            && !snapshot.incomplete)
+                            .then(|| digest(snapshot).ok())
+                            .flatten()
+                            .filter(|digest| v["project_digest"] == *digest);
+                        let Some(exact) = exact else {
+                            return refuse("completion_unresolved_worker_check");
+                        };
+                        if check["outcome"] != "failed"
+                            || now["evidence_strength"] != "verified"
+                            || now["replacement_review"] != *pending
+                            || !exact_replacement_target(pending, &current, exact)
+                            || !replacement_accepted(
+                                db, task, revision, assignment.as_deref(), &v, pending, exact,
+                            )?
+                        {
+                            return refuse("completion_unresolved_worker_check");
+                        }
+                        reviewed_replacement = true;
+                        continue;
+                    }
                     if super::worker_checks::resolved(check) {
                         if !super::worker_checks::resolved(now)
                             || [
@@ -4853,18 +5037,27 @@ pub fn complete_tx(
                 .ok_or(CoreError::Refused("completion_review_missing"))?,
             binding.digest.as_str(),
         );
-        let latest: Option<(i64, String, String)> = db
+        let latest: Option<(i64, String, String, String)> = db
             .query_row(
-                "SELECT id,type,payload_json FROM runtime_events WHERE task_id=?
+                "SELECT id,type,actor,payload_json FROM runtime_events WHERE task_id=?
             AND (type IN ('VERIFICATION_PASSED','VERIFICATION_FAILED')
               OR type='VERIFICATION_REVISED' AND json_extract(payload_json,'$.accepted_unverified') IS NOT NULL)
             ORDER BY id DESC LIMIT 1",
                 [task],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let (id, kind, s) = latest.ok_or(CoreError::Refused("completion_verification_missing"))?;
+        let (id, kind, actor, s) =
+            latest.ok_or(CoreError::Refused("completion_verification_missing"))?;
         let v: Value = serde_json::from_str(&s)?;
+        if reviewed_replacement
+            && (kind != "VERIFICATION_PASSED"
+                || actor != "runtime"
+                || binding.owner_close.is_some()
+                || !retained_verification_pass(db, task, id, &v)?)
+        {
+            return refuse("completion_verification_missing");
+        }
         let disposition = if kind == "VERIFICATION_FAILED" && id > basis {
             settled_verification_failure(db, task, id, &v, &binding)?
         } else {
