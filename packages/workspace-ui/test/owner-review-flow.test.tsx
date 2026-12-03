@@ -208,13 +208,15 @@ it("Request changes keeps Send and reopen a real button, with no words beside it
   await mount(inReview([{ name: "Focused tests", detail: "", outcome: "passed" }]), taskPath + "/changes");
   button("Request changes…")!.click(); await settle();
   // The shared composer's paper plane, named for what it does. Nothing is written beside it; its reason is its own box.
-  const send = document.querySelector<HTMLButtonElement>('dialog[open] button[aria-label="Send and reopen"]')!;
+  const send = document.querySelector<HTMLButtonElement>('.dock button[aria-label="Send and reopen"]')!;
   expect(send.tagName).toBe("BUTTON");
   expect(send.getAttribute("aria-disabled")).toBe("true");
   expect(send.getAttribute("data-why")).toBe("Say what should change");
-  expect(document.querySelector("dialog[open] .c-bar .l-reason")).toBeNull();
-  expect(document.querySelector("dialog[open] .c-bar")!.textContent).not.toContain("Say what should change");
-  const field = document.querySelector<HTMLTextAreaElement>("dialog[open] textarea")!;
+  expect(document.querySelector(".dock .c-bar .l-reason")).toBeNull();
+  expect(document.querySelector(".dock .c-bar")!.textContent).not.toContain("Say what should change");
+  expect(document.querySelector("dialog[open]")).toBeNull();
+  const field = document.querySelector<HTMLTextAreaElement>(".dock textarea")!;
+  expect(document.activeElement).toBe(field);
   field.value = "Keep the old menu order"; field.dispatchEvent(new Event("input", { bubbles: true })); await settle();
   expect(send.getAttribute("aria-disabled")).toBeNull();
 });

@@ -91,10 +91,19 @@ pub fn event_tx(db: &Connection, task: &str, kind: &str, mut payload: Value) -> 
     {
         crate::workspace::anchor_conversation_decision_tx(db, task, &mut payload)?;
     }
+    let completed = kind == "TASK_STATE_CHANGED"
+        && payload["state"] == "COMPLETED"
+        && payload["previous"] != "COMPLETED";
+    if completed {
+        payload["workspace_result_history_version"] = json!(1);
+    }
     let at = crate::now();
     db.execute("INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at) VALUES (?,?,'runtime',?,?)",
         (task,kind,serde_json::to_string(&payload)?,&at))?;
     let id = db.last_insert_rowid();
+    if completed {
+        crate::workspace::record_completed_result_tx(db, task, id, &at)?;
+    }
     if kind == "NATIVE_COMMAND_STARTED" && payload["channel_id"].is_null() {
         if let Some(run) = payload["verificationRun"]
             .as_str()

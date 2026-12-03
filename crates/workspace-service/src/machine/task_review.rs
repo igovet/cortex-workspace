@@ -500,16 +500,21 @@ fn automatic_finish_consent(product: &Value, task: &str, p: &Value) -> Result<Op
         return Ok(None);
     }
     let sprint_id = consent["sprintId"].as_str().filter(|s| !s.is_empty());
-    let target = finish_branch(&consent["targetBranch"]);
+    let target = consent.get("targetBranch").and_then(|branch| match branch {
+        Value::Null => Some(None),
+        value => finish_branch(value).map(Some),
+    });
     let Some((sprint_id, target)) = sprint_id.zip(target) else {
         return Err(refuse(
             "invalid_request",
-            "Automatic finish consent must name the sprint and target branch.",
+            "Automatic finish consent must name the sprint and use the exact target branch, or explicitly select a folder without Git.",
         ));
     };
     let record = &product["tasks"][task];
     if record["sprintId"] != sprint_id
-        || finish_branch(&record["targetBranch"]).is_some_and(|branch| branch != target)
+        || target.is_some_and(|target| {
+            finish_branch(&record["targetBranch"]).is_some_and(|branch| branch != target)
+        })
     {
         return Err(refuse(
             "stale_result",
@@ -524,7 +529,9 @@ fn automatic_finish_consent(product: &Value, task: &str, p: &Value) -> Result<Op
             .is_some_and(|ids| ids.iter().any(|id| id == task))
         || record["purged"] == true
         || !record["archive"].is_null()
-        || finish_branch(&sprint["targetBranch"]).is_some_and(|branch| branch != target)
+        || target.is_some_and(|target| {
+            finish_branch(&sprint["targetBranch"]).is_some_and(|branch| branch != target)
+        })
         || sprint["queueState"] != "paused"
         || !matches!(
             (
@@ -650,13 +657,22 @@ async fn accept_inner(
     };
     let finish_consent = automatic_finish_consent(product, task, p)?;
     if let Some(consent) = finish_consent.as_ref() {
-        let current_branch = git.out(&path, &["branch", "--show-current"]).await?;
-        // Without a saved target, consent names the working branch, not the
-        // repository default (which may be a different branch).
-        if consent["targetBranch"] != current_branch.trim() {
+        let current_target = if consent["targetBranch"].is_null() {
+            checkout.is_none() && crate::native_effects::no_repository(&path).await
+        } else {
+            let current_branch = git.out(&path, &["branch", "--show-current"]).await?;
+            // Without a saved target, consent names the working branch rather
+            // than the repository default (which may be a different branch).
+            consent["targetBranch"] == current_branch.trim()
+        };
+        if !current_target {
             return Err(refuse(
                 "automatic_finish_unavailable",
-                "The project folder is no longer on the requested target branch. Refresh before approving finish.",
+                if consent["targetBranch"].is_null() {
+                    "Cortex could not confirm that the project folder is without Git. Refresh before approving finish."
+                } else {
+                    "The project folder is no longer on the requested target branch. Refresh before approving finish."
+                },
             ));
         }
     }
@@ -726,7 +742,7 @@ async fn accept_inner(
     let accepted: Result<Value> = store.write(|db| Ok((|| {
         // Start/owner replacement cannot race evidence validation and overlay replacement.
         let (actions, counts, runtime_task) = validate(db, &store, root, project, task, &record, p, native.as_ref().ok())?;
-        if automatic {
+        if automatic || finish_consent.is_some() {
             if crate::native_driver::sprints::unsettled_task_effects(db, &runtime_task)
                 .map_err(context::core)?.is_some()
             {

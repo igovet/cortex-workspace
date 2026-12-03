@@ -19,7 +19,6 @@ pub mod projections;
 pub mod question_narration;
 pub mod recovery_context;
 pub mod required_reports;
-pub mod visual_evidence;
 pub mod routing;
 pub mod scheduler;
 pub mod store;
@@ -27,6 +26,7 @@ pub mod strategy;
 #[cfg(feature = "test-observations")]
 #[doc(hidden)]
 pub mod test_observations;
+pub mod visual_evidence;
 pub mod workspace;
 pub use error::{CoreError, CoreResult};
 pub use store::{OpenMode, ProjectKey, Store, StoreChannel};

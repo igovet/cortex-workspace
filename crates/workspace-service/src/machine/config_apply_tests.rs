@@ -48,7 +48,9 @@ fn apply_the_recorded_oracle_complete_replies_files_and_modes() {
     ))
     .unwrap();
     use preset::oracle_delta as delta;
-    let stock = c["cases"][0]["files"]["routing.json"]["content"].as_str().unwrap();
+    let stock = c["cases"][0]["files"]["routing.json"]["content"]
+        .as_str()
+        .unwrap();
     let stock_value: Value = serde_json::from_str(stock).unwrap();
     let bundled = delta::bundled_routing();
     let indent = |body: &str| body.trim_end().replace('\n', "\n        ");
@@ -90,9 +92,12 @@ fn apply_the_recorded_oracle_complete_replies_files_and_modes() {
         delta::update_routing(&mut expected_reply, &mut expected_files, routing);
         let result = &mut expected_reply["result"];
         if result["settings"]["routing_profiles"]["status"] == "created" {
-            let old = expected_files["routing-profiles.json"]["content"].as_str().unwrap();
+            let old = expected_files["routing-profiles.json"]["content"]
+                .as_str()
+                .unwrap();
             let old_routing_token = case["reply"]["result"]["files"]["routing"]["revision"]
-                .as_str().unwrap();
+                .as_str()
+                .unwrap();
             let old_body = indent(stock);
             assert_eq!(old.matches(&old_body).count(), 1);
             let profile = old.replace(&old_body, &indent(&bundled)).replace(

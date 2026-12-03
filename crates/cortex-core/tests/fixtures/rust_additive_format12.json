@@ -144,6 +144,24 @@
     "sql": "CREATE INDEX host_transcript_by_message ON host_transcript(session_id, kind, message_id)"
   },
   {
+    "name": "trusted_channels_by_worker_attempt",
+    "type": "index",
+    "tbl_name": "trusted_channels",
+    "sql": "CREATE INDEX trusted_channels_by_worker_attempt ON trusted_channels(task_id,attempt_id,assignment_id,role,channel_id)"
+  },
+  {
+    "name": "runtime_events_configured_channel",
+    "type": "index",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE INDEX runtime_events_configured_channel ON runtime_events(task_id,json_extract(payload_json,'$.channel_id'),id) WHERE type='NATIVE_SESSION_CONFIGURED' AND json_valid(payload_json)"
+  },
+  {
+    "name": "runtime_events_worker_outcome",
+    "type": "index",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE INDEX runtime_events_worker_outcome ON runtime_events(task_id,json_extract(payload_json,'$.attempt_id'),json_extract(payload_json,'$.assignment_ref'),type)\n WHERE type IN ('WORKER_FAILED','WORKER_COMPLETED') AND actor='runtime' AND json_valid(payload_json)"
+  },
+  {
     "name": "runtime_events_by_tool_call_ref",
     "type": "index",
     "tbl_name": "runtime_events",

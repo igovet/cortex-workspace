@@ -504,9 +504,11 @@ export type TimelineEntry =
   | { id: string; kind: "plan" }
   | { id: string; kind: "workers"; title: string; workerIds: string[] }
   /** One authenticated worker dispatch, in the retained conversation order. */
-  | { id: string; kind: "worker_attempt"; workerId: string; attemptId: string; at?: number; route?: WorkerRoute }
+  | { id: string; kind: "worker_attempt"; workerId: string; attemptId: string; at?: number; route?: WorkerRoute; roleLabel?: string; terminalStatus?: "completed" | "failed" }
   /** The first supervised command start of a runtime verification run. */
   | { id: string; kind: "runtime_verification"; runId: string; at?: number }
+  /** A published result anchored to its original place in the retained conversation. */
+  | { id: string; kind: "result"; sourceEventId: string; version: string; text: string | null; paged?: true; at?: number }
   | { id: string; kind: "message"; messageId: string }
   | { id: string; kind: "decision"; decisionId: string }
   | { id: string; kind: "line"; icon: string; text: string; at: number | null; rule: boolean }
@@ -654,7 +656,7 @@ export type WorkspaceCommand =
       | { choice: "unconfirmed"; executionId: string; expectedVersion: string }
     )
   | { type: "rerun_check"; taskId: string; digest: string; checkIndex: number }
-  | { type: "accept_result"; taskId: string; digest: string; sourceVersion?: string; openChecks?: boolean; automaticFinish?: { sprintId: string; targetBranch: string }; now?: number }
+  | { type: "accept_result"; taskId: string; digest: string; sourceVersion?: string; openChecks?: boolean; automaticFinish?: { sprintId: string; targetBranch: string | null }; now?: number }
   | { type: "integrate"; taskId: string; method: "squash" | "pr" | "commit"; confirmed: boolean; digest: string; targetBranch: string; now: number; message?: string; title?: string; draft?: boolean; deleteWorktree?: boolean }
   | { type: "request_changes"; taskId: string; text: string; attachments?: AttachmentInput[]; now?: number }
   | { type: "rework_task"; taskId: string; resultVersion?: string; resultDigest?: string; expectedVersion: string; ownerEpoch: string | null; executionId: string | null; text: string; attachments?: AttachmentInput[] }

@@ -1,7 +1,7 @@
 //! Bind a read-only assignment to immutable in-memory pixels from its checkout.
 use crate::{native_attachments, native_project};
 use cortex_core::{CoreError, CoreResult};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     io::{Cursor, Read},
     os::unix::fs::MetadataExt,

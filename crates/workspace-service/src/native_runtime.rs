@@ -249,7 +249,7 @@ pub fn worker_ending_class(cause: &str, facts: &Value) -> &'static str {
 mod external_probe;
 pub(crate) use external_probe::probe_external;
 
-pub use crate::machine::config_action::bundled_preset_baseline;
+pub use crate::machine::config_action::{bundled_auxiliary_defaults, bundled_preset_baseline};
 
 /// Generate the absent first-run profile from routing/defaults/MCP/connections
 /// bytes. The caller owns the configuration lock and no-replacement publication;

@@ -2240,8 +2240,11 @@ pub async fn main() {
                         && raw.ends_with("\n\nDetailed\n\nRestart delivery proof")
                     {
                         use std::io::Write;
-                        let mut receipt = std::fs::OpenOptions::new().create(true).append(true)
-                            .open("worker-question-answer-received").unwrap();
+                        let mut receipt = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open("worker-question-answer-received")
+                            .unwrap();
                         writeln!(receipt, "{sid}").unwrap();
                     }
                     let proposal = std::fs::read_to_string("proposal.json").ok();

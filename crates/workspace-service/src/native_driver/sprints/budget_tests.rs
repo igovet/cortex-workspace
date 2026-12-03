@@ -5551,8 +5551,9 @@ async fn owner_finish_consent_finishes_and_advances(target: &str) {
         let base = json!({"action":"accept","taskId":tasks[0],"version":review["version"],
             "digest":review["digest"],"acknowledgeOpenChecks":true});
         for (branch, code) in [
-            ("", "invalid_request"),
-            ("main", "automatic_finish_unavailable"),
+            (json!(""), "invalid_request"),
+            (json!("main"), "automatic_finish_unavailable"),
+            (Value::Null, "automatic_finish_unavailable"),
         ] {
             let mut params = base.clone();
             params["automaticFinish"] = json!({"sprintId":id,"targetBranch":branch});
@@ -6000,6 +6001,105 @@ async fn automatic_sprint_finishes_in_a_folder_without_git_by_itself() {
         .unwrap();
     assert!(!service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_null());
     service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn automatic_sprint_owner_can_finish_in_place_without_a_git_target() {
+    for mode in ["open_policy_check", "already_accepted", "git_restored"] {
+        let (scratch, folder, service, runtime, project, id, tasks) =
+            automatic_fixture("dev", "main", "main").await;
+        let task_id = &tasks[0];
+        let saved_git = scratch.0.join("saved-git");
+        std::fs::rename(folder.join(".git"), &saved_git).unwrap();
+        let mut jobs = Jobs::default();
+        service
+            .sprint_pass(&project, &runtime, &mut jobs, false)
+            .await
+            .unwrap();
+        let task = settled_peer(&runtime, task_id).await;
+        verified_fixture(&runtime, task.clone(), true).await;
+        if mode == "open_policy_check" {
+            runtime.host.executor.write(move |db| {
+                let checks = json!([{"name":"Staging deployment","outcome":"not_run",
+                    "blocker":"Deployment is prohibited by policy."}]);
+                db.execute("UPDATE runtime_nodes SET result_json=json_set(result_json,'$.checks',json(?))
+                    WHERE task_id=? AND stage='review'", (checks.to_string(), &task))?;
+                Ok(())
+            }).unwrap().await.unwrap().unwrap();
+        }
+        let product = call(&service, "product.read", &project, json!({})).await;
+        let review = &product["tasks"][task_id]["reviewActions"];
+        assert_eq!(review["acknowledgeOpenChecks"], mode == "open_policy_check");
+        let mut accept = json!({"action":"accept","taskId":task_id,"version":review["version"],
+            "digest":review["digest"],"acknowledgeOpenChecks":mode == "open_policy_check"});
+        if mode != "open_policy_check" {
+            call(&service, "product.task", &project, accept.clone()).await;
+        }
+        service
+            .sprint_pass(&project, &runtime, &mut jobs, false)
+            .await
+            .unwrap();
+        let hold = sprint(&service, &project, &id).await;
+        assert_eq!(hold["targetBranch"], "dev", "{hold}");
+        assert_eq!(
+            hold["automaticQueue"]["code"],
+            if mode == "open_policy_check" {
+                "automatic_acceptance_blocked"
+            } else {
+                "owner_accepted"
+            },
+            "{hold}"
+        );
+        assert!(hold["automaticQueue"]["ownerActions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("allow_finish")));
+        let consent = json!({"sprintId":id,"targetBranch":null});
+        accept["automaticFinish"] = consent.clone();
+        call(&service, "product.task", &project, accept).await;
+        let board = call(&service, "product.board", &project, json!({})).await;
+        assert_eq!(
+            board["tasks"][task_id]["acceptance"]["finishConsent"],
+            consent
+        );
+        assert!(board["tasks"][task_id]["acceptance"]["automatic"].is_null());
+        if mode == "git_restored" {
+            std::fs::rename(&saved_git, folder.join(".git")).unwrap();
+        }
+        service
+            .sprint_pass(&project, &runtime, &mut jobs, false)
+            .await
+            .unwrap();
+        let board = call(&service, "product.board", &project, json!({})).await;
+        let result = &board["tasks"][task_id];
+        if mode == "git_restored" {
+            assert_eq!(result["status"], "ready_to_merge", "{result}");
+            assert!(result["integration"].is_null());
+            assert_eq!(git_fixture(&folder, &["rev-list", "--count", "HEAD"]), "1");
+            assert_eq!(
+                sprint(&service, &project, &id).await["queueState"],
+                "paused"
+            );
+        } else {
+            assert_eq!(result["status"], "done", "{result}");
+            assert_eq!(result["closedAs"], "as_is");
+            assert_eq!(result["notVerifiedByCortex"], false);
+            assert_eq!(
+                result["acceptance"]["open"]["not_run"],
+                u64::from(mode == "open_policy_check")
+            );
+            assert!(result["integration"].is_null(), "{result}");
+            assert!(!folder.join(".git").exists());
+            service
+                .sprint_pass(&project, &runtime, &mut jobs, false)
+                .await
+                .unwrap();
+            assert!(
+                service.native_tasks(&project).await.unwrap()[&tasks[1]]["executionId"].is_string()
+            );
+        }
+        service.stop().await.unwrap();
+    }
 }
 
 #[tokio::test]

@@ -17,7 +17,9 @@ const CHECKOUT_ROOTS: &str = "CREATE TABLE IF NOT EXISTS workspace_checkout_root
 /// - `host_transcript_by_message`: one worker's narration (`{attempt}:` message identities) of a session.
 pub const READ_INDEXES: &str = "CREATE INDEX IF NOT EXISTS host_transcript_by_message ON host_transcript(session_id, kind, message_id);
 CREATE INDEX IF NOT EXISTS trusted_channels_by_worker_attempt ON trusted_channels(task_id,attempt_id,assignment_id,role,channel_id);
-CREATE INDEX IF NOT EXISTS runtime_events_configured_channel ON runtime_events(task_id,json_extract(payload_json,'$.channel_id'),id) WHERE type='NATIVE_SESSION_CONFIGURED' AND json_valid(payload_json);";
+CREATE INDEX IF NOT EXISTS runtime_events_configured_channel ON runtime_events(task_id,json_extract(payload_json,'$.channel_id'),id) WHERE type='NATIVE_SESSION_CONFIGURED' AND json_valid(payload_json);
+CREATE INDEX IF NOT EXISTS runtime_events_worker_outcome ON runtime_events(task_id,json_extract(payload_json,'$.attempt_id'),json_extract(payload_json,'$.assignment_ref'),type)
+ WHERE type IN ('WORKER_FAILED','WORKER_COMPLETED') AND actor='runtime' AND json_valid(payload_json);";
 // Optional format-12 data for native output persisted by newer services.
 pub const LARGE_OUTPUT_BLOCKS: &str = "CREATE TABLE IF NOT EXISTS large_output_blocks (
  output_id TEXT NOT NULL REFERENCES large_outputs(id) ON DELETE CASCADE,

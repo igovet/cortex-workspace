@@ -284,6 +284,26 @@ it.each([false, true])("authorizes Automatic to finish the displayed result from
   confirm.click(); confirm.click(); await settle();
   expect(port.commands.map(c => c.payload)).toEqual([expect.objectContaining({ type: "accept_result", taskId: "t", digest: "digest", sourceVersion: "47", automaticFinish: { sprintId: "sp", targetBranch: "main" }, openChecks: true })]);
 });
+it.each([false, true])("confirms a folder-only finish despite a saved branch, previously accepted=%s", async accepted => {
+  const state = awaitingFinish(accepted);
+  state.projects[0].hasGit = false;
+  const port = await mount(state, taskPath);
+  const card = document.querySelector('[aria-label="Your decision is needed"]')!;
+  expect(card.textContent).not.toMatch(/target branch|checked out/i);
+  expect(card.textContent).toContain("Close as is…");
+  buttons("Allow Automatic to finish…")[0].click(); await settle();
+  const dialog = document.querySelector("dialog[open]")!;
+  expect(dialog.textContent).toContain("project folder");
+  expect(dialog.textContent).toContain("Staging check");
+  expect(dialog.textContent).not.toMatch(/commit|branch|merge/i);
+  dialog.querySelector<HTMLInputElement>("input[type=checkbox]")!.click();
+  buttons("Allow Automatic to finish")[0].click(); await settle();
+  expect(port.commands.map(c => c.payload)).toEqual([expect.objectContaining({
+    type: "accept_result", taskId: "t", sourceVersion: "47", digest: "digest", openChecks: true,
+    automaticFinish: { sprintId: "sp", targetBranch: null },
+  })]);
+});
+
 it("names and sends the working branch when no task or sprint target is saved", async () => {
   const state = awaitingFinish(false);
   state.tasks[0].targetBranch = "";
@@ -313,13 +333,14 @@ it.each(["", "feature"])("links to branch selection when the working branch is %
   expect(port.commands).toHaveLength(0);
 });
 
-it.each(["result", "branch"])("expires an open finish approval when the %s changes", async change => {
+it.each(["result", "branch", "repository"])("expires an open finish approval when the %s changes", async change => {
   const state = awaitingFinish(false);
   const port = await mount(state, taskPath);
   buttons("Allow Automatic to finish…")[0].click(); await settle();
   document.querySelector<HTMLInputElement>("dialog[open] input[type=checkbox]")!.click();
   const next = structuredClone(state);
   if (change === "result") next.tasks[0].result!.sourceVersion = "48";
+  else if (change === "repository") next.projects[0].hasGit = false;
   else next.tasks[0].checkout = { ...next.tasks[0].checkout, branch: "another-branch" };
   port.emit(projection("2", next)); await settle();
   const confirm = buttons("Allow Automatic to finish")[0];

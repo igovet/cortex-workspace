@@ -1,8 +1,7 @@
 import { render } from "solid-js/web";
 import { afterEach, expect, it } from "vitest";
-import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, type Decision, type Sprint, type Task, type WorkspaceCommand } from "@cortex/workspace-domain";
+import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, type Decision, type ResultTextPage, type ResultTextRead, type Sprint, type Task, type WorkspaceCommand } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
-import { taskDraftScope } from "../src/local-drafts";
 import { flush, projection, scriptedPort, withTask } from "./support";
 
 // The task screen read as a conversation: decisions and results inline, one composer, details one activation away.
@@ -26,8 +25,7 @@ function world(task: Partial<Task>, decisions: Decision[] = []) {
   state.machines[0].connection = "connected";
   return state;
 }
-async function mount(state: ReturnType<typeof world>, draftNamespace?: string[], suffix = "") {
-  const p = scriptedPort({ capabilities: { everything: true, operations: [] } });
+async function mount(state: ReturnType<typeof world>, draftNamespace?: string[], suffix = "", p = scriptedPort({ capabilities: { everything: true, operations: [] } })) {
   history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/t${suffix}`);
   const root = document.createElement("div"); document.body.append(root);
   dispose = render(() => <Workspace port={p.port} draftNamespace={draftNamespace} />, root);
@@ -135,6 +133,89 @@ it("shows the result inline once nothing is pending", async () => {
   await mount(world({ status: "review", result, workspaceDigest: "d" }));
   expect($(".timeline .rcard")?.textContent).toContain("Result v1");
   expect($(".ws-prev-result")).toBeNull();
+});
+
+it("keeps superseded result versions at their original positions and restores them on a fresh read", async () => {
+  const first = { ...result!, sourceVersion: "1", summary: "First synthesis" };
+  const second = { ...first, version: 2, sourceVersion: "2", kind: "answer" as const, summary: "Second answer" };
+  const third = { ...first, version: 3, sourceVersion: "3", summary: "Third synthesis" };
+  const marker = (r: typeof first) => ({ id: `result:${r.version + 100}`, kind: "result" as const, sourceEventId: String(r.version + 100), version: String(r.version), text: r.summary });
+  const state = world({ status: "done", result: first, executionId: "e", workspaceDigest: "d" });
+  state.sessions[0].timeline = [marker(first)];
+  const port = await mount(state);
+  expect(all(".rcard-b").map(row => row.textContent)).toEqual(["First synthesis"]);
+  typeMessage("Give me a second opinion.");
+  named("Send message now")!.click();
+  await settle();
+  expect(sent(port).map(s => s.text)).toEqual(["Give me a second opinion."]);
+
+  const running = world({ ...live, result: { ...second, summary: "Unfinished command observations" } });
+  running.sessions[0].timeline = [marker(first), { id: "follow-up", kind: "said", text: "Give me a second opinion." }];
+  port.emit(projection("2", { ...state, sessions: running.sessions })); await settle();
+  const previous = $<HTMLButtonElement>('.ws-prev-result[data-result-version="1"] .fold')!;
+  expect(previous.getAttribute("aria-expanded")).toBe("false");
+  expect(previous.compareDocumentPosition($(".timeline .mine")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect($(".rcard")).toBeNull();
+  previous.click();
+  expect($(".ws-past-result-body")?.textContent).toBe("First synthesis");
+  port.emit(projection("3", running)); await settle();
+  expect(all(".ws-prev-result")).toHaveLength(1);
+  expect($('.ws-prev-result[data-result-version="1"] .fold')).toBe(previous);
+  expect($(".ws-past-result-body")?.textContent).toBe("First synthesis");
+
+  const finished = world({ status: "done", result: third, executionId: "e", workspaceDigest: "d" });
+  finished.sessions[0].timeline = [...running.sessions[0].timeline, marker(second), { id: "another", kind: "said", text: "Keep the details." }, marker(third)];
+  dispose?.(); document.body.innerHTML = "";
+  await mount(finished);
+  expect(all(".rcard-b").map(row => row.textContent)).toEqual(["Third synthesis"]);
+  expect(all<HTMLElement>(".ws-prev-result").map(row => row.dataset.resultVersion)).toEqual(["1", "2"]);
+  const prior = $<HTMLButtonElement>('.ws-prev-result[data-result-version="2"] .fold')!;
+  expect(prior.getAttribute("aria-expanded")).toBe("false");
+  prior.click();
+  expect($(".ws-past-result-body")?.textContent).toBe("Second answer");
+  expect(all('.ws-prev-result[data-result-version="2"] button')).toEqual([prior]);
+  prior.click();
+  expect($(".ws-past-result-body")).toBeNull();
+});
+
+it("reads a large earlier result in contiguous pages, ignores a dismissed read, and retries with focus preserved", async () => {
+  const text = "Проверено содержание.\n\n".repeat(3_200) + "Последняя строка результата.";
+  expect(new TextEncoder().encode(text).length).toBeGreaterThan(96 * 1024);
+  const chars = [...text];
+  const state = world(live);
+  state.sessions[0].timeline = [{ id: "result:101", kind: "result", sourceEventId: "101", version: "1", text: null, paged: true }];
+  const port = scriptedPort({ capabilities: { everything: true, operations: [] } });
+  const requests: {scope: ResultTextRead; cursor: string}[] = [];
+  let release!: () => void;
+  const page = (cursor: string): ResultTextPage => {
+    const end = Math.min(Number(cursor) + 4096, chars.length);
+    return { cursor, text: chars.slice(Number(cursor), end).join(""), totalCharacters: chars.length, nextCursor: end === chars.length ? null : String(end) };
+  };
+  port.port.readHistoricalResult = async (scope, cursor = "0") => {
+    requests.push({scope, cursor});
+    if (requests.length === 1) await new Promise<void>(resolve => { release = resolve; });
+    if (requests.length === 2) throw new Error("Unavailable now");
+    return page(cursor);
+  };
+  await mount(state, undefined, "", port);
+  const fold = () => $<HTMLButtonElement>(".ws-prev-result .fold")!;
+  expect(requests).toEqual([]);
+  fold().click(); await settle();
+  expect(requests).toMatchObject([{scope: {projectId: "p", taskId: "t", executionId: "e", sourceEventId: "101"}, cursor: "0"}]);
+  expect($(".ws-prev-result [role=status]")?.textContent).toBe("Loading result text…");
+  fold().click();
+  expect(fold().getAttribute("aria-expanded")).toBe("false");
+  release(); await settle();
+  expect(requests.map(item => item.cursor)).toEqual(["0"]);
+  expect($(".ws-past-result-body")).toBeNull();
+  fold().click(); await settle();
+  expect($(".ws-prev-result [role=alert]")?.textContent).toBe("This result could not be loaded.");
+  const retry = named("Retry")!;
+  retry.focus(); retry.click(); await settle();
+  expect(document.activeElement).toBe(fold());
+  expect(requests.slice(2).map(item => item.cursor)).toEqual(Array.from({length: Math.ceil(chars.length / 4096)}, (_, i) => String(i * 4096)));
+  expect($(".ws-past-result-body")?.textContent).toContain("Последняя строка результата.");
+  expect($(".ws-prev-result [role=alert]")).toBeNull();
 });
 
 it("keeps the primary owner composer usable for stale results and sends a repair message", async () => {
@@ -395,40 +476,7 @@ it("offers no Stop where nothing runs: a question waits, or the task is in revie
   dispose?.(); document.body.innerHTML = "";
   await mount(world({ status: "review", result, workspaceDigest: "d" }));
   expect(named("Send and reopen")).toBeTruthy();
-  named("Ask about result…")!.click(); await settle();
-  expect(action().getAttribute("aria-label")).toBe("Ask about result v1");
-  expect(action().getAttribute("aria-disabled")).toBe("true");
-});
-
-it("migrates an unsent result question to the same task's coordinator draft when it goes stale", async () => {
-  const p = await mount(world({ status: "review", result, workspaceDigest: "d" }));
-  named("Ask about result…")!.click(); await settle();
-  const questionField = $<HTMLTextAreaElement>('.dock textarea')!;
-  questionField.value = "Question that must not be lost";
-  questionField.dispatchEvent(new Event("input", { bubbles: true }));
-  const input = $<HTMLInputElement>('.dock input[type="file"]')!;
-  Object.defineProperty(input, "files", { configurable: true, value: [new File(["bytes"], "question.txt", { type: "text/plain" })] });
-  input.dispatchEvent(new Event("change", { bubbles: true })); await settle();
-  p.emit(projection("2", world({ status: "review", result, workspaceDigest: "changed" }))); await settle();
-  expect($<HTMLTextAreaElement>('.dock [aria-label="Message"]')?.value).toBe("Question that must not be lost");
-  expect($<HTMLElement>('.dock .ws-att')?.textContent).toContain("question.txt");
-});
-
-it("restores the current result's saved text on first opening a stale review", async () => {
-  const state = world({ status: "review", result, workspaceDigest: "changed" });
-  const base = taskDraftScope(state.tasks[0], state.machines[0].id);
-  const saved = (id: string, text: string) => {
-    localStorage.setItem(id, "previous");
-    localStorage.setItem(id + ":previous", text);
-  };
-  const key = (scope: readonly (string | null)[]) => "cw.unsent-text.v1:" + JSON.stringify(["upgrade", ...scope]);
-  const exact = key([...base, "result-question", "1", "d"]);
-  const other = key([...base, "result-question", "2", "another"]);
-  saved(exact, "Please continue"); saved(other, "Other result");
-  await mount(state, ["upgrade"]);
-  expect($<HTMLTextAreaElement>('.dock [aria-label="Message"]')?.value).toBe("Please continue");
-  expect(localStorage.getItem(exact + ":previous")).toBeNull();
-  expect(localStorage.getItem(other + ":previous")).toBe("Other result");
+  expect(named("Ask about result…")).toBeUndefined();
 });
 
 it("switches the work dock without replacing the conversation or submitting a draft", async () => {

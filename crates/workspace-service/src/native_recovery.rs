@@ -1301,10 +1301,7 @@ fn recover_task_tx(
         {
             w["continuation_required"] = json!(true);
             w["reason"] = json!("native_session_lost");
-            if w["kind"] == "external_job"
-                || w["kind"].is_null()
-                || w["kind"] == "question"
-            {
+            if w["kind"] == "external_job" || w["kind"].is_null() || w["kind"] == "question" {
                 // The producer may still be running, but the exact worker that
                 // asked to be resumed is gone. Preserve the pending card or
                 // observation for recovery and retire this delivery without

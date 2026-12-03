@@ -17,8 +17,7 @@ import { Action, Whole } from "./layout";
 import { createLocalInput, taskDraftScope } from "./local-drafts";
 import { createSuggest, SUGGEST_HINT, SuggestList, type SlashCommand, type SuggestOptions } from "./suggest";
 import { MarkdownMirror, fenceCompletion, onFenceLine, MIRROR_MAX_CHARS } from "./markdown-field";
-import { acceptBlocked, changesOffered, stale } from "./review-model";
-import type { ResultQuestions } from "./result-questions";
+import { changesOffered, stale } from "./review-model";
 import { duration, reworkBinding, resumeState, stopLabel, stopTaskBlocked, taskSettings, workingNow, type ComposerMode, type SessionModel } from "./session-model";
 import { PlanningPlace, usePlanningSprint, useTaskRoutes } from "./task-place";
 
@@ -783,7 +782,7 @@ function Delivery(props: { value: "send_now" | "queue"; onChange: (value: "send_
  * Stop, Resume and Start stay in the task's "…" menu too. While a question waits, it folds to one line so a general message is
  * never mistaken for an answer. The dock stands below the conversation in the panel's column, never over it.
  */
-export function Composer(props: { registerChanges?: (action?: () => void) => void; discussion?: ResultQuestions; model: Accessor<SessionModel | null>; team?: JSX.Element; folded?: boolean; onUnsent?: (unsent: boolean) => void; resultQuestion?: boolean; onExitResultQuestion?: () => void }) {
+export function Composer(props: { registerChanges?: (action?: (suggestion?: string) => boolean) => void; model: Accessor<SessionModel | null>; team?: JSX.Element; folded?: boolean; onUnsent?: (unsent: boolean) => void }) {
   const ws = useWs();
   const planning = usePlanningSprint();
   // A sprint owns one draft and editor even before its planner exists or after it is replaced.
@@ -791,21 +790,12 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
   const id = () => m().view.id;
   const mode = () => props.model()?.mode;
   const [rework, setRework] = createSignal(false);
-  // Result Q&A is only for a current, trustworthy result. A stale result must
-  // fall back to the primary owner-message route so the owner can continue the
-  // task instead of being trapped in a read-only result card.
-  const reviewResult = () => !rework() && !planning() && props.resultQuestion === true && mode() === "review" && !!m().view.task.result && m().view.task.status !== "failed" && !stale(m().view.task);
-  const questionLabel = () => `${ws.t("askAboutResult")} v${m().view.task.result?.version}`;
-  const questionOff = () => !ws.store.resultQa || !props.discussion?.target() ? ws.t("resultQuestionsUnavailable")
-    : acceptBlocked(m().view.task) ?? (m().view.task.reviewActions?.pending ? ws.t("resultQuestionsUnavailable") : undefined);
+  const [change, setChange] = createSignal<{ taskId: string; version: number; sourceVersion?: string; digest: string; scope: readonly (string | null)[] }>();
+  const changeDraft = () => change()?.taskId === props.model()?.view.id ? change() : undefined;
   // A route chosen while the task works applies from its next turn: said quietly beside the choice, never waited for.
   const [nextTurn, setNextTurn] = createSignal(false);
   createEffect(on(() => props.model()?.view.id, () => setNextTurn(false), { defer: true }));
-  const draftKey = () => { const s = planning(); return s ? `sprint:${s.id}` : reviewResult() ? JSON.stringify(scope()) : id(); };
-  const resultScope = () => {
-    const v = props.model()?.view, result = v?.task.result;
-    return v && result ? [...taskDraftScope(v.task, v.machine.id), "result-question", result.sourceVersion ?? String(result.version), result.digest] : undefined;
-  };
+  const draftKey = () => { const s = planning(); return s ? `sprint:${s.id}` : id(); };
   // Before the first planner is linked the sprint itself owns the input. Bind that
   // one staged edit when the matching planner row arrives, in either read order.
   let waiting: { source: string; planner?: string } | undefined;
@@ -813,8 +803,7 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
     const s = planning(), v = props.model()?.view;
     if (!s) {
       if (!v) return undefined;
-      const base = taskDraftScope(v.task, v.machine.id), result = v.task.result;
-      return reviewResult() && result ? [...base, "result-question", result.sourceVersion ?? String(result.version), result.digest] : [...base, "coordinator"];
+      return [...taskDraftScope(v.task, v.machine.id), "coordinator"];
     }
     const provisional = [ws.machine().id, s.projectId, null, null, null, null, null, "planner", s.id];
     const source = JSON.stringify(provisional);
@@ -848,30 +837,7 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
     }
     return bound;
   });
-  // A result-question draft is still the owner's unsent work. If the result
-  // becomes stale while it is open, move it to the coordinator draft only when
-  // that destination has no newer content; never overwrite a newer owner edit.
   const local = createLocalInput(ws.localDrafts, scope);
-  createEffect(() => {
-    const v = props.model()?.view, current = scope(), legacy = resultScope();
-    if (!v || !current || current[7] !== "coordinator" || !legacy || !stale(v.task)) return;
-    untrack(() => {
-      const store = ws.localDrafts;
-      if (store) {
-        const from = store.key(legacy), to = store.key(current), saved = store.read(from);
-        if (saved && !store.read(to)) {
-          store.set(to, saved.text);
-          store.confirmed(from, saved.version);
-        }
-      } else {
-        const from = JSON.stringify(legacy), saved = ws.drafts.get(from);
-        if (saved && !ws.drafts.get(v.id)) {
-          ws.drafts.set(v.id, saved);
-          ws.drafts.delete(from);
-        }
-      }
-    });
-  });
   const [ephemeral, setText] = createSignal(ws.localDrafts ? "" : ws.drafts.get(draftKey()) ?? "");
   createEffect(on(draftKey, key => { if (!ws.localDrafts) setText(ws.drafts.get(key) ?? ""); }));
   const text = () => local.enabled() ? local.text() : ephemeral();
@@ -881,15 +847,6 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
   };
   const mic = createDictation();
   const files = createAttachments(scope);
-  createEffect(() => {
-    const v = props.model()?.view, current = scope(), legacy = resultScope();
-    if (!v || !current || current[7] !== "coordinator" || !legacy || !stale(v.task)) return;
-    const stages = staged.get(ws), old = stages?.get(JSON.stringify(legacy));
-    if (old && !old.busy() && old.files().length && !files.files().length) {
-      files.set(old.files());
-      old.clear();
-    }
-  });
   const unsent = () => !!text().trim() || files.files().length > 0;
   createUnsent(unsent);
   createEffect(() => props.onUnsent?.(unsent()));
@@ -942,21 +899,25 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
   };
   const send = (value: string) => {
     if (sending() || !value.trim() || files.busy() || planning() && (planningOff() || planningPending() || mode() === "stopping")) return;
-    if (reviewResult()) {
-      const discussion = props.discussion;
-      if (!discussion || questionOff() || discussion.pending() || files.files().length || exceedsTextLimit(value, PASTE_ATTACH_CHARS)) return;
-      if (local.enabled() && text() !== value) local.set(value);
-      const draft = local.snapshot(), current = discussion.key();
-      void discussion.ask(value, draft?.version).then(confirmed => {
-        if (!confirmed) return;
-        if (draft) draft.confirm();
-        else if (discussion.key() === current && text() === value) write("");
-      });
-      return;
-    }
     const originalFiles = files.files();
     const prepared = files.prepare(value);
     if (!prepared) return;
+    const request = changeDraft();
+    if (request) {
+      if (changeBlocked()) return;
+      const draft = local.snapshot(), clearFiles = files.clearSubmitted();
+      setSending(true);
+      void ws.run({ type: "request_changes", taskId: request.taskId, ...prepared, now: now() }).then(receipt => {
+        if (!receipt.ok) return;
+        draft?.confirm();
+        clearFiles();
+        if (changeDraft() === request) {
+          if (!draft && text() === value && JSON.stringify(scope()) === JSON.stringify(request.scope)) write("");
+          setChange(undefined);
+        }
+      }).finally(() => setSending(false));
+      return;
+    }
     const target = binding();
     if (target) {
       if (!reworking() || reworkPending() || ws.gate("rework_task")) return;
@@ -1012,20 +973,26 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
     if (!draft) done();
   };
   const changesAvailable = () => {
-    if (!reviewResult()) return false;
-    const task = m().view.task;
-    return changesOffered(task) && !stale(task) && task.reviewActions?.pending !== true;
+    const task = props.model()?.view.task;
+    return !planning() && !!task?.result && changesOffered(task) && !stale(task) && task.reviewActions?.pending !== true;
   };
-  const changeRequest = () => {
-    const result = m().view.task.result;
-    if (!result || !changesAvailable() || files.busy() || props.discussion?.pending() || ws.gate("request_changes")) return;
-    const value = text(), draft = local.snapshot(), current = id(), attachments = files.files(), clearSubmitted = files.clearSubmitted();
-    ws.open({ kind: "changes", taskId: current, text: value, attachments, result: { digest: result.digest, sourceVersion: result.sourceVersion },
-      sent: () => {
-        if (draft) draft.confirm();
-        else if (id() === current && text() === value) write("");
-        clearSubmitted();
-      } });
+  const changeBlocked = () => {
+    const target = changeDraft(), view = m().view, result = view.task.result;
+    if (!target) return;
+    if (!changesAvailable() || !result || result.digest !== target.digest || result.sourceVersion !== target.sourceVersion || result.version !== target.version ||
+      !taskDraftScope(view.task, view.machine.id).every((part, index) => part === target.scope[index]))
+      return "The result changed. Select Request changes again for the current version.";
+    if (sending()) return "Sending…";
+    return ws.gate("request_changes");
+  };
+  const changeRequest = (suggestion?: string) => {
+    const result = m().view.task.result, source = scope();
+    if (!result || !source || !changesAvailable() || sending() || files.busy() || ws.gate("request_changes")) return false;
+    if (suggestion && suggestion !== text()) write(text() ? text() + "\n" + suggestion : suggestion);
+    setChange({ taskId: id(), version: result.version, sourceVersion: result.sourceVersion, digest: result.digest, scope: source });
+    setOpened(true);
+    queueMicrotask(() => { if (shown()) input?.focus(); });
+    return true;
   };
   createEffect(() => {
     props.registerChanges?.(changesAvailable() ? changeRequest : undefined);
@@ -1044,8 +1011,8 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
     queueMicrotask(() => input?.focus());
   });
   const readOnly = () => planning() ? planningOff()
+    : changeDraft() ? (sending() ? "Sending…" : undefined)
     : reworkPending() ? "Sending and reopening…"
-    : reviewResult() ? undefined
     : mode() === "archived" ? CLOSED_TEXT.archived
     : binding() ? undefined
     : rework() && mode() !== "live" ? "Rework is no longer available. Recheck the task before sending."
@@ -1072,7 +1039,7 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
   /** The run control the action button is with an empty field, or none: then it sends. */
   const control = (): RunControl =>
     planning() ? planningControl()
-    : reworkPending() || reworking() ? null
+    : changeDraft() || reworkPending() || reworking() ? null
     : mode() === "draft" ? { label: "Start", icon: "play", needs: "start_task", go: () => void startWithGuidance(), effect: text().trim() || files.files().length ? "Start runs this task, then sends your guidance." : "Start runs this task." }
     : mode() === "stopping" && empty() ? { label: "Stopping", icon: "loader", why: STOPPING, go: () => undefined, effect: "Stopping the task. Send a follow-up to continue after the stop." }
     : !props.folded && empty() && !stopTaskBlocked(m().view) ? { label: stopLabel(resumable()), icon: "stop", needs: "stop_task", go: () => ws.stopTask(id()),
@@ -1083,8 +1050,8 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
       : { label: "Resume", icon: "play", why: resumeState(m().view)?.why || "This task cannot be resumed now", go: () => undefined, effect: resumeState(m().view)?.why || "This task cannot be resumed now" }
     : null;
   const plane = (): { label: string; needs?: WorkspaceCommand["type"] } => planning() ? { label: changingRequest() ? (classifiedPlanningFailure(planning()!) ? "Send amendment and retry" : "Send and resume planning") : props.model() ? "Send message now" : "Send to the planner", needs: "plan_message" }
+    : changeDraft() ? { label: "Send and reopen", needs: "request_changes" }
     : reworking() ? { label: "Send and reopen", needs: "rework_task" }
-    : reviewResult() ? { label: questionLabel() }
     : mode() === "review" ? { label: "Send and reopen", needs: "request_changes" }
     : mode() === "paused" ? { label: "Send and resume", needs: "send_message" }
     : delivery() === "queue" && mode() === "live" ? { label: "Queue message", needs: "send_message" }
@@ -1095,15 +1062,14 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
     return s && !changingRequest() && (mode() === "draft" || (s.planning === "planning" && s.planningTaskId && !props.model()))
       ? mode() === "draft" ? "Planning is starting." : "Loading the planning conversation…" : undefined;
   };
-  const sendWhy = () => reviewResult() && (questionOff() || props.discussion?.pending() || files.files().length || exceedsTextLimit(text(), PASTE_ATTACH_CHARS))
-    ? questionOff() ?? (props.discussion?.pending() ? ws.t("sendingResultQuestion") : files.files().length ? ws.t("resultQuestionFiles") : ws.t("resultQuestionLimit"))
+  const sendWhy = () => changeDraft() ? changeBlocked() ?? (files.busy() ? "Attachments are still loading" : text().trim() ? undefined : "Say what should change")
     : mode() === "stopping" ? (text().trim() ? undefined : "Write a message first") : planningPending() ?? (files.busy() ? "Attachments are still loading" : text().trim() ? undefined : "Write a message first");
   const planningEffect = () => control()?.effect ?? (changingRequest() ? (classifiedPlanningFailure(planning()!) ? "Sending your amendment starts planning again." : "Sending your changes resumes planning.") : props.folded ? "To the planner, not an answer to the question."
     : planning()!.planning === "ready" ? "Sending asks for changes to the plan. Create tasks waits for the revised plan." : undefined);
-  const effect = () => reviewResult() ? ws.t("resultQuestionEffect") : planning() ? planningEffect() : reworking() ? "Sending reopens this task for rework" : control()?.effect ?? (mode() === "review" ? "Sending requests changes and reopens this task. Acceptance of this result is cleared."
+  const effect = () => changeDraft() ? `Sending requests changes to v${changeDraft()!.version} and reopens this task. Acceptance of this result is cleared.` : planning() ? planningEffect() : reworking() ? "Sending reopens this task for rework" : control()?.effect ?? (mode() === "review" ? "Sending requests changes and reopens this task. Acceptance of this result is cleared."
     : mode() === "paused" ? "Sending resumes the task."
     : props.folded ? "To the coordinator, not an answer to the question." : undefined);
-  const placeholder = () => reviewResult() ? questionLabel() : mode() === "stopping" ? "Send instructions to continue after the stop" : planning() ? "Message the planner, tag @files, or use /commands and /skills" : delivery() === "queue" && mode() === "live" ? "Message the coordinator — it will be queued" : SUGGEST_HINT;
+  const placeholder = () => changeDraft() ? "Say what should change. Tag @files or use /skills." : mode() === "stopping" ? "Send instructions to continue after the stop" : planning() ? "Message the planner, tag @files, or use /commands and /skills" : delivery() === "queue" && mode() === "live" ? "Message the coordinator — it will be queued" : SUGGEST_HINT;
   // `/` runs what this screen already offers: the title band's Stop or Resume, the delivery choice, the task's areas and New task.
   const commands = (): SlashCommand[] => {
     if (!props.model()) return [];
@@ -1129,7 +1095,7 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
     ];
   };
   // A draft in progress is never folded away.
-  const folded = () => props.folded && !reworking() && !changingRequest() && !opened() && !text().trim() && files.files().length === 0;
+  const folded = () => props.folded && !changeDraft() && !reworking() && !changingRequest() && !opened() && !text().trim() && files.files().length === 0;
   createEffect(() => { if (!props.folded) setOpened(false); });
   let input: HTMLTextAreaElement | undefined;
   const shown = useContext(ScreenActive);
@@ -1145,7 +1111,6 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
     if (!shown() || !props.model() || readOnly() || mode() === "stopping" || !ws.can(FEATURES.attachments)) return;
     const taskId = id(), moved = stagedText().get(taskId);
     if (moved === undefined) return;
-    if (reviewResult()) { props.onExitResultQuestion?.(); return; }
     untrack(() => {
       const remaining = new Map(stagedText());
       remaining.delete(taskId);
@@ -1155,10 +1120,6 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
       queueMicrotask(() => { if (shown()) input?.focus(); });
     });
   });
-  const moveResultQuestion = () => {
-    const reason = stageTaskText(ws, id(), text(), () => write(""));
-    if (reason) files.refuse(reason);
-  };
   createEffect(() => { if (planning() ? readOnly() : mode() !== "live" && mode() !== "paused") mic.stop(); });
   const queue = () => <Show when={showQueue()}>
       <div class="queue" role="group" aria-label="Queued messages, not sent">
@@ -1185,20 +1146,19 @@ export function Composer(props: { registerChanges?: (action?: () => void) => voi
     <Show when={!folded()} fallback={<div class="mc-fold"><button type="button" class="btn btn-line" onClick={() => { setOpened(true); queueMicrotask(() => input?.focus()); }}>Send a separate message to the {planning() ? "planner" : "coordinator"}</button></div>}>
       <Show when={!planning() && mode() === "draft"}><RequestStatus text={ws.store.pendingTask("start_task", id()) ? REQUESTING.start_task : undefined} /></Show>
       <Show when={reworkError()}><div class="mc-effect st-bad" role="alert">{reworkError()}</div></Show>
-      <Show when={reviewResult() && props.discussion?.error()}><div class="mc-effect st-bad" role="alert">{props.discussion?.error()} <button type="button" class="lnk" onClick={() => props.discussion?.retry()}>{ws.t("resultQuestionsRefresh")}</button></div></Show>
-      <MessageComposer group="Task composer" leading={queue()} label={planning() ? "Message the planner" : reviewResult() ? questionLabel() : "Message"}
-        pasteTarget={planning() || reviewResult() ? undefined : pasteTargetForTask(props.model()?.view)}
-        extra={<><Show when={reviewResult() && props.onExitResultQuestion}><button type="button" class="btn btn-line btn-sm" onClick={exceedsTextLimit(text(), PASTE_ATTACH_CHARS) ? moveResultQuestion : props.onExitResultQuestion}>{exceedsTextLimit(text(), PASTE_ATTACH_CHARS) ? "Move text to task message" : ws.t("sendTaskMessage") + "…"}</button></Show><Show when={changesAvailable() && unsent()}><button type="button" class="btn btn-line btn-sm" {...ws.needs("request_changes")} disabled={files.busy() || props.discussion?.pending()} onClick={changeRequest}>{ws.t("resultRequestChanges")}…</button></Show></>} inputId={planning() ? "ws-plan-input" : undefined} placeholder={placeholder()} text={text()} onText={write} files={files} mic={mic}
-        suggest={reviewResult() ? undefined : { projectId: planning()?.projectId ?? m().view.project.id, taskId: props.model()?.view.id, commands: props.model() ? commands : undefined, skills: true }}
+      <MessageComposer group="Task composer" leading={queue()} label={changeDraft() ? "What should change" : planning() ? "Message the planner" : "Message"}
+        pasteTarget={planning() ? undefined : pasteTargetForTask(props.model()?.view)}
+        extra={<Show when={changeDraft()}><button type="button" class="btn btn-line btn-sm" disabled={sending()} onClick={() => { setChange(undefined); input?.focus(); }}>Cancel</button></Show>} inputId={planning() ? "ws-plan-input" : undefined} placeholder={placeholder()} text={text()} onText={write} files={files} mic={mic}
+        suggest={{ projectId: planning()?.projectId ?? m().view.project.id, taskId: props.model()?.view.id, commands: props.model() ? commands : undefined, skills: true }}
         effect={control()?.icon === "stop" ? undefined : effect()} off={readOnly()} attachOff={mode() === "stopping" ? STOPPING : undefined} voiceOff={mode() === "stopping" ? STOPPING : undefined}
         draft={{ shown: local.hasDraft(), warning: local.warning() ? ws.t("textDraftStorageUnavailable") : undefined, discard: () => local.set("") }}
         inputRef={el => { input = el; }}
-        route={<Show when={planning()} fallback={<Show when={!reviewResult()}><RouteBar id="task" up combined needs="set_task_settings" settings={taskSettings(m())} hint={nextTurn() && mode() === "live" ? "Applies from the next turn" : undefined} disabled={readOnly() || mode() === "stopping" ? "Unavailable for this task now" : undefined}
-          onChange={settings => { setNextTurn(true); void ws.run({ type: "set_task_settings", taskId: id(), settings: { ...taskSettings(m()), ...settings } }); }} /></Show>}>{s =>
+        route={<Show when={planning()} fallback={<RouteBar id="task" up combined needs="set_task_settings" settings={taskSettings(m())} hint={nextTurn() && mode() === "live" ? "Applies from the next turn" : undefined} disabled={readOnly() || mode() === "stopping" ? "Unavailable for this task now" : undefined}
+          onChange={settings => { setNextTurn(true); void ws.run({ type: "set_task_settings", taskId: id(), settings: { ...taskSettings(m()), ...settings } }); }} />}>{s =>
           // The planner's model is the sprint's, changed for the planning task and every later planning pass at once.
           <RouteBar id="task" up combined needs="set_sprint_settings" settings={props.model() ? taskSettings(m()) : { ...machineDefaults(ws.machine()).settings, ...s().settings }} disabled={(props.model() && readOnly()) || mode() === "stopping" ? "Unavailable for planning now" : undefined}
             onChange={settings => ws.run({ type: "set_sprint_settings", sprintId: s().id, settings })} />}</Show>}
-        delivery={<Show when={mode() === "live" && !planning()}><Delivery value={delivery()} onChange={setDelivery} off={ws.gate("send_message")} /></Show>}
+        delivery={<Show when={mode() === "live" && !planning() && !changeDraft()}><Delivery value={delivery()} onChange={setDelivery} off={ws.gate("send_message")} /></Show>}
         send={control() ? { label: control()!.label, needs: control()!.needs, why: control()!.why, go: control()!.go, run: { icon: control()!.icon, hint: control()!.effect } }
           : { label: plane().label, needs: plane().needs, why: sendWhy(), go: () => send(text()), insertAndSend: planning() || mode() === "live" || mode() === "review" || mode() === "paused" ? send : undefined }} />
     </Show>

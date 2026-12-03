@@ -4,7 +4,7 @@ import { createEffect, createMemo, createResource, createSignal, For, Match, on,
 import { capabilityOf, FEATURES, isOpen, type Activity, type Decision, type OwnerHoldAction, type TimelineEntry, type Worker } from "@cortex/workspace-domain";
 import { CodeView } from "./code";
 import { archiveRow, daysLeft } from "./archive-model";
-import { createResultQuestions, ResultQuestionHistory } from "./result-questions";
+import { ResultChat, type ResultChatTarget } from "./result-questions";
 import { AttachChips, Composer, TaskAttachments } from "./composer";
 import { questionCopy } from "./copy";
 import { useWs } from "./ctx";
@@ -14,11 +14,12 @@ import { ConflictPanel, ReadyPanel } from "./merge";
 import { Answered, QuestionForm, type Ask, type AskAnswer } from "./questions";
 import { taskDraftScope } from "./local-drafts";
 import { ChangesPanel, ResultCard, type ChangesViewState } from "./review";
+import { PreviousResult } from "./previous-result";
 import { ActionBar, Page, StatusLane, Whole, type StripItem } from "./layout";
 import { TaskActions, TaskWorkDetails, taskWhyId, titleBlock } from "./task-chrome";
-import { inConflict, mergeControls, repoOf, sentence, taskCheckout } from "./review-model";
+import { inConflict, mergeControls, repoOf, sentence, stale, taskCheckout } from "./review-model";
 import type { Route } from "./router";
-import { age, attemptsSpentOn, automaticFinishBranch, clock, humanStatus, ownerHold, replanStopping, reviewDeadEnd, sprintRoute, stopReason, type OwnerHold } from "./selectors";
+import { age, attemptsSpentOn, automaticFinishTarget, clock, humanStatus, ownerHold, replanStopping, reviewDeadEnd, sprintRoute, stopReason, type OwnerHold } from "./selectors";
 import { inTask } from "./status-text";
 import { attemptsByNode, closeBlocked, contextOf, coordinatorLine, duration, elapsedOf, isFinished, messageDelivery, reviewLine, workersOutcome, phases, resumeState, sessionModel, taskSettings, tokens, unconfirmedState, verificationFace, workerLabel, workerState, workingNow, type SessionModel } from "./session-model";
 import { externalWaiters } from "./session-model";
@@ -74,6 +75,14 @@ function resultHeld(m: SessionModel, pending: boolean): string | null {
   if (workingNow(m)) return "Work is running";
   if (m.mode === "live") return "Waiting for your message";
   return null;
+}
+
+export function ConversationReply(props: { text: string; at?: number | null; latest?: boolean; children?: JSX.Element }) {
+  return <div class="conversation-reply" classList={{ "conversation-reply-latest": props.latest }}>
+    <div class="conversation-author">Coordinator<Show when={props.at != null}><time datetime={new Date(props.at!).toISOString()}>{clock(props.at!)}</time></Show></div>
+    <div class="ai"><ResultText breaks text={props.text} />{props.children}</div>
+    <MessageTools text={props.text} />
+  </div>;
 }
 
 function Brief(props: { m: SessionModel; active: boolean }) {
@@ -505,11 +514,11 @@ export function OwnerHoldCard(props: { m: SessionModel; route: TaskRoute }) {
   const error = () => refused()?.message ?? null;
   const title = (h: OwnerHold) => h.mode === "automatic" ? "Automatic needs your decision" : h.source === "queue" ? "The queue needs your decision" : "This task needs your decision";
   const offer = () => {
-    const v = view(), r = v.task.result, branch = automaticFinishBranch(v);
-    return v.sprint && r?.sourceVersion && branch ? { sprintId: v.sprint.id, targetBranch: branch, sourceVersion: r.sourceVersion, digest: r.digest } : null;
+    const v = view(), r = v.task.result, branch = automaticFinishTarget(v);
+    return v.sprint && r?.sourceVersion && branch !== undefined ? { sprintId: v.sprint.id, targetBranch: branch, sourceVersion: r.sourceVersion, digest: r.digest } : null;
   };
-  const needsBranch = () => view().sprint && !automaticFinishBranch(view());
-  const loading = (a: OwnerHoldAction) => a === "allow_finish" ? (offer() ? null : "Waiting for the result and target branch…")
+  const needsBranch = () => view().project.hasGit !== false && view().sprint && automaticFinishTarget(view()) === undefined;
+  const loading = (a: OwnerHoldAction) => a === "allow_finish" ? (offer() ? null : view().project.hasGit === false ? "Waiting for the project folder result…" : "Waiting for the result and target branch…")
     : a === "accept_result" && !view().task.result ? "Loading the result…" : null;
   const why = (a: OwnerHoldAction) => (a === "close_as_is" ? closeBlocked(props.m) : loading(a) ?? (sent() === a ? "Sent. Waiting for the queue to act on it…" : null))
     ?? (refused()?.action === a ? refused()!.message : null);
@@ -803,7 +812,9 @@ function FileWaitStatus(props: { m: SessionModel }) {
 
 export function Conversation(props: {
   model: Accessor<SessionModel | null>; now: number; pick: string; onPick: (key: string) => void; route?: TaskRoute; hidden?: boolean;
+  askAboutResult?: () => void;
   reviewInDock?: boolean;
+  registerChanges?: (action?: (suggestion?: string) => boolean) => void;
   closeInDock?: boolean;
   /** Sprint content stays visible independently of the first read of its linked runtime task. */
   sprintFeed?: { brief: JSX.Element; saved: (runtimeVisible: Accessor<boolean>) => { tail: JSX.Element; actions: JSX.Element; count: Accessor<number> }; onUnsent: (unsent: boolean) => void };
@@ -828,7 +839,11 @@ export function Conversation(props: {
     return ws.panels.showStreamingText() || terminal ? rows
       : rows.filter(row => row.kind !== "cortex" || !row.streaming);
   }, undefined, { equals: sameItems });
-  const ids = createMemo(() => timeline().filter(e => e.kind !== "workers" && (e.kind !== "message" || factsReady()) && (e.kind !== "fold" || !!shownFold(e, ws.panels.showAllTools()).text)).map(e => e.id), undefined, { equals: sameItems });
+  const ids = createMemo(() => {
+    const facts = factsReady();
+    return timeline().filter(e => e.kind !== "workers" && ((e.kind !== "message" && e.kind !== "result") || facts)
+      && (e.kind !== "fold" || !!shownFold(e, ws.panels.showAllTools()).text)).map(e => e.id);
+  }, undefined, { equals: sameItems });
   const windowed = createHistoryWindow(ids, () => scroller);
   const entries = createMemo(() => new Map(timeline().map(e => [e.id, e])));
   const attemptWorkers = createMemo(() => new Map(props.model()?.workers.map(w => [w.id, w])));
@@ -1025,19 +1040,34 @@ export function Conversation(props: {
   const activeDecisionIds = createMemo(() => new Set(actions().flatMap(group => group.decisions.map(d => d.id))));
   // While a decision waits or work runs, no completed result and no Accept stand beside it: the last one stays as history.
   const held = () => m().view.task.result ? resultHeld(m(), asks().length > 0) : null;
-  const changesAt = (): Route => ({ name: "task", machine: m().view.machine.id, task: m().view.id, tab: "changes" });
+  const hasResultHistory = createMemo(() => props.model()?.session.timeline.some(row => row.kind === "result") === true);
+  const resultMarker = createMemo(() => {
+    const model = props.model(), version = model?.view.task.result?.version;
+    if (version === undefined) return undefined;
+    return model?.session.timeline.find(row => row.kind === "result" && row.version === String(version))?.id;
+  });
+  const resultContinued = createMemo(() => {
+    const marker = resultMarker(), rows = props.model()?.session.timeline;
+    if (!marker || !rows) return false;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i];
+      if (row.id === marker) return false;
+      if (row.kind === "said" || row.kind === "message") return true;
+    }
+    return false;
+  });
   const waiting = () => runtimeVisible() && factsReady() && stranded() && m().view.task.observedPhase !== "recovery"
     && (m().view.task.status === "needs_you" || m().view.task.conflict !== "none");
-  const currentResult = () => runtimeVisible() && factsReady() && !!m().view.task.result && !held() && !planning();
+  const currentResult = () => runtimeVisible() && factsReady() && !!m().view.task.result && !held() && !resultContinued() && !planning();
+  const tailResult = () => currentResult() && !resultMarker() && !m().session.historyLater;
   const [resultControls, setResultControls] = createSignal<HTMLElement>();
-  const [resultQuestion, setResultQuestion] = createSignal(false);
-  createEffect(on(() => props.model()?.view.id, () => setResultQuestion(false), { defer: true }));
+  const currentCard = () => <ResultCard m={m()} reviewInDock={props.reviewInDock} actionsMount={ws.compactControls?.() ? resultControls() : undefined} askAboutResult={props.askAboutResult} requestChanges={() => changeDraft?.()} />;
   const finalReplyInCard = createMemo(() => {
-    if (!currentResult()) return;
+    if (!tailResult()) return;
     const rows = m().session.timeline;
     for (let i = rows.length - 1; i >= 0; i--) {
       const row = rows[i];
-      if (row.kind === "said" || row.kind === "message") return;
+      if (row.kind === "said" || row.kind === "message" || row.kind === "result") return;
       if (row.kind === "cortex") return row.id;
     }
   });
@@ -1083,12 +1113,7 @@ export function Conversation(props: {
       if (form && form.getBoundingClientRect().height > scroller.clientHeight) follow.scrollTo(form, "start");
     });
   }));
-  let changeDraft: (() => void) | undefined;
-  const discussion = createResultQuestions(ws.store.resultQa, () => {
-    if (!ws.can(FEATURES.resultQa) || !props.model() || !currentResult()) return null;
-    const result = m().view.task.result;
-    return result?.sourceVersion && result.digest ? { taskId: m().view.id, sourceVersion: result.sourceVersion, digest: result.digest, version: result.version } : null;
-  }, () => visibleScreen() && !props.hidden && !planning(), jumpLatest);
+  let changeDraft: ((suggestion?: string) => boolean) | undefined;
   const [finding, setFinding] = createSignal(false), [findText, setFindText] = createSignal(""), [matchAt, setMatchAt] = createSignal(0);
   let findField: HTMLInputElement | undefined;
   const matches = createMemo(() => {
@@ -1098,7 +1123,7 @@ export function Conversation(props: {
       const row = entries().get(id);
       if (!row) return false;
       const text = row.kind === "message" ? message(row.messageId)?.text
-        : row.kind === "worker_attempt" ? workerLabel(attemptWorker(row) ?? { role: "Worker" })
+        : row.kind === "worker_attempt" ? workerLabel(attemptWorker(row) ?? { role: row.roleLabel ?? "Worker" })
         : row.kind === "runtime_verification" ? "Runtime verification"
         : row.kind === "decision" ? [decision(row.decisionId)?.text, decision(row.decisionId)?.answer?.text].join(" ")
         : row.kind === "fold" ? shownFold(row, ws.panels.showAllTools()).text
@@ -1111,7 +1136,9 @@ export function Conversation(props: {
     if (!hits.length) return;
     const at = ((from + step) % hits.length + hits.length) % hits.length;
     setMatchAt(at);
-    windowed.show(hits[at], row => follow.scrollTo(row));
+    const id = hits[at];
+    if (entries().get(id)?.kind === "result" && (id !== resultMarker() || !currentResult()) && !opened.is(id)) opened.toggle(id);
+    windowed.show(id, row => follow.scrollTo(row));
   };
   onMount(() => {
     const find = (e: KeyboardEvent) => {
@@ -1133,7 +1160,7 @@ export function Conversation(props: {
     return next;
   });
   const questionInDock = () => !props.sprintFeed && props.model()?.mode === "live" && m().open.some(d => d.kind === "question" && !d.suspended && !d.unavailable && !submittedQuestions().has(d.id));
-  return <section class="task-panel" classList={{ "sp-conv": !!props.sprintFeed, "task-conversation": !props.sprintFeed }} aria-label="Conversation" hidden={props.hidden}>
+  return <section class="task-panel task-conversation" classList={{ "sp-conv": !!props.sprintFeed }} aria-label="Conversation" hidden={props.hidden}>
     <Show when={finding()}>
       <div class="ws-conversation-find">
         <input ref={findField} class="inp" aria-label="Find in loaded conversation" placeholder="Find in loaded conversation" value={findText()}
@@ -1179,16 +1206,24 @@ export function Conversation(props: {
           })()}</Match>
           <Match when={entry(id).kind === "worker_attempt"}>{(() => {
             const row = () => entry(id) as Extract<TimelineEntry, {kind: "worker_attempt"}>;
-            return <ConversationAttempt row={row()} worker={attemptWorker(row())} identityConflict={attemptWorkers().has(row().workerId) && !attemptWorker(row())}
+            return <ConversationAttempt row={row()} worker={attemptWorker(row())}
               taskId={m().view.id} machine={m().view.machine.id} now={props.now} state={opened} />;
+          })()}</Match>
+          <Match when={entry(id).kind === "result" && !planning()}>{(() => {
+            const row = () => entry(id) as Extract<TimelineEntry, {kind: "result"}>;
+            const scope = () => {
+              const { project, task } = m().view;
+              return row().paged && task.executionId ? { projectId: project.id, taskId: task.id, executionId: task.executionId, sourceEventId: row().sourceEventId } : undefined;
+            };
+            return <Show when={currentResult() && id === resultMarker()}
+              fallback={<PreviousResult version={row().version} text={row().text} reason={id === resultMarker() ? held() : null}
+                scope={scope()} active={shown()} open={opened.is(id)} toggle={() => opened.toggle(id)} />}>{currentCard()}</Show>;
           })()}</Match>
           <Match when={entry(id).kind === "cortex"}>{(() => {
             const row = () => entry(id) as Extract<TimelineEntry, { kind: "cortex" }>;
             const text = () => row().text;
-            return <Show when={id !== finalReplyInCard()}><div class="conversation-reply" classList={{ "conversation-reply-latest": id === latestCoordinator() && !m().session.historyLater }}>
-              <Show when={!props.sprintFeed}><div class="conversation-author">Coordinator<Show when={row().at !== undefined}><time datetime={new Date(row().at!).toISOString()}>{clock(row().at!)}</time></Show></div></Show>
-              <div class="ai"><ResultText breaks text={text()} /></div><MessageTools text={text()} />
-            </div></Show>;
+            return <Show when={id !== finalReplyInCard()}><ConversationReply text={text()} at={row().at}
+              latest={id === latestCoordinator() && !m().session.historyLater} /></Show>;
           })()}</Match>
           <Match when={entry(id).kind === "said"}>{(() => {
             const text = () => (entry(id) as Extract<TimelineEntry, { kind: "said" }>).text;
@@ -1236,9 +1271,11 @@ export function Conversation(props: {
           </Show>
         </div>}</Show>
         <Show when={!props.sprintFeed && factsReady()}><SentMessages place={sentHere()} /></Show>
-        <Show when={factsReady() && m().view.task.result && held() && !planning()}>
-          <div class="answered ws-prev-result" role="note"><I n="eye" s={14} /><span>Previous result v{m().view.task.result!.version}, read-only. {held()}.</span> <A class="lnk ws-ml4" to={changesAt()}>Open</A></div>
-        </Show>
+        <Show when={factsReady() && !hasResultHistory() && !!held() && !planning() && m().view.task.result}>{result => {
+          const id = () => `legacy-result:${result().sourceVersion ?? result().version}`;
+          return <PreviousResult version={String(result().version)} text={result().summary} reason={held()}
+            open={opened.is(id())} toggle={() => opened.toggle(id())} />;
+        }}</Show>
         </Show>
         <Show when={!loading()}>{saved?.tail}</Show>
         <Show when={runtimeVisible() && factsReady() && (m().mode === "live" || (m().mode === "automatic" && m().view.filesWait))}>
@@ -1249,14 +1286,14 @@ export function Conversation(props: {
         <Show when={runtimeVisible() && !factsReady()}><LoadingStrip label="Loading workers and results…" /></Show>
         <div class="conversation-actions">
           <Show when={keepOwnerActions()}>
-          <div class="conversation-actions" hidden={actions().length === 0 && !waiting() && !currentResult()}>
+          <div class="conversation-actions" hidden={actions().length === 0 && !waiting() && !tailResult()}>
             <Keyed each={actions()} by={group => group.key}>{group =>
               <Show when={group().decisions[0].kind === "question"} fallback={<DecisionCard m={m()} d={group().decisions[0]} now={props.now} />}>
                 <Questions m={m()} onSubmitting={onSubmitting} asks={group().decisions} now={props.now} />
               </Show>
             }</Keyed>
             <Show when={waiting()}><Waiting m={m()} /></Show>
-            <Show when={currentResult()}><ResultCard m={m()} reviewInDock={props.reviewInDock} actionsMount={ws.compactControls?.() ? resultControls() : undefined} askAboutResult={() => setResultQuestion(true)} requestChanges={() => changeDraft ? changeDraft() : ws.open({ kind: "changes", taskId: m().view.id })} /><ResultQuestionHistory discussion={discussion} model={m} /></Show>
+            <Show when={tailResult()}>{currentCard()}</Show>
           </div>
           </Show>
           <Show when={props.route && props.model() && !planning()}><OwnerHoldCard m={m()} route={props.route!} /><UnconfirmedCard m={m()} route={props.route!} recheck={props.recheck} /><DeadEndCard m={m()} /><TaskOwnerActions task={m().view.id} /></Show>
@@ -1275,7 +1312,7 @@ export function Conversation(props: {
           capability/read must not replace the owner's message field with only a
           team bar; MessageComposer preserves the draft and reports a real refusal. */}
       <Show when={!props.sprintFeed || ws.can(capabilityOf("plan_message"))} fallback={team()}>
-        <Composer model={props.model} registerChanges={action => { changeDraft = action; }} discussion={discussion} resultQuestion={resultQuestion()} onExitResultQuestion={() => setResultQuestion(false)} team={<>{team()}<Show when={!props.sprintFeed}><div class="conversation-result-actions" ref={setResultControls} /></Show></>} folded={props.sprintFeed ? props.model()?.open.some(d => d.kind === "question") : questionInDock()} onUnsent={props.sprintFeed?.onUnsent} />
+        <Composer model={props.model} registerChanges={action => { changeDraft = action; props.registerChanges?.(action); }} team={<>{team()}<Show when={!props.sprintFeed}><div class="conversation-result-actions" ref={setResultControls} /></Show></>} folded={props.sprintFeed ? props.model()?.open.some(d => d.kind === "question") : questionInDock()} onUnsent={props.sprintFeed?.onUnsent} />
       </Show>
     </div>
   </section>;
@@ -1376,7 +1413,7 @@ function WorktreeRecovery() {
 }
 
 /** The same Changes tab carries the diff review, Ready to merge and the conflict, so a task's state decides what it opens on. */
-function ChangesTab(props: { m: SessionModel; route: TaskRoute; viewState: ChangesViewState }) {
+function ChangesTab(props: { requestChanges: () => void; m: SessionModel; route: TaskRoute; viewState: ChangesViewState }) {
   const ws = useWs();
   const merges = (m: SessionModel) => { const t = m.view.task; return !m.view.automaticFact && (inConflict(t) || t.status === "ready_to_merge" || t.integration?.method === "squash" || t.integration?.method === "commit"); };
   // A board read that lands before its facts shows the task without the overlay that lifts it to Ready to merge, and a read
@@ -1392,9 +1429,9 @@ function ChangesTab(props: { m: SessionModel; route: TaskRoute; viewState: Chang
   const m = () => shown();
   const t = () => m().view.task;
   const unavailable = () => { const c = t().checkout; return c.kind === "worktree" && c.unavailable; };
-  return <Switch fallback={<ChangesPanel m={m()} route={props.route} viewState={props.viewState} />}>
-    <Match when={m().view.project.hasGit === false}><ChangesPanel m={m()} route={props.route} viewState={props.viewState} /></Match>
-    <Match when={unavailable()}><WorktreeRecovery /><ChangesPanel m={m()} route={props.route} viewState={props.viewState} /></Match>
+  return <Switch fallback={<ChangesPanel requestChanges={props.requestChanges} m={m()} route={props.route} viewState={props.viewState} />}>
+    <Match when={m().view.project.hasGit === false}><ChangesPanel requestChanges={props.requestChanges} m={m()} route={props.route} viewState={props.viewState} /></Match>
+    <Match when={unavailable()}><WorktreeRecovery /><ChangesPanel requestChanges={props.requestChanges} m={m()} route={props.route} viewState={props.viewState} /></Match>
     <Match when={props.route.sub === "conflict" && (!!t().merge?.conflictId || !m().view.automaticFact)}><ConflictPanel m={m()} route={props.route} /></Match>
     <Match when={props.route.sub === undefined && (inConflict(t()) || !!t().merge?.freshChecks || merges(m()))}><ReadyPanel m={m()} route={props.route} /></Match>
   </Switch>;
@@ -1419,11 +1456,12 @@ export function TaskPage(props: { id: string }) {
   const changesView: ChangesViewState = {};
   const model = createMemo<SessionModel>(prev => sessionModel(ws.store.index(), props.id) ?? prev!);
   const address = () => ws.router.route() as TaskRoute;
+  const [selectedResult, selectResult] = createSignal<ResultChatTarget>();
   const open = ws.panels.rightPanelVisible;
   const route = createMemo(() => {
     const current = address();
     if (!open()) return taskAt(current);
-    return hasTaskPanelDestination(current, !!ws.store.sideChat) ? current : taskAt(current, "workers");
+    return hasTaskPanelDestination(current, !!(ws.store.sideChat || selectedResult())) ? current : taskAt(current, "workers");
   });
   createEffect(on(address, current => {
     if (current.name === "task" && current.worker === CORTEX) ws.router.go(taskAt(current), { replace: true });
@@ -1435,6 +1473,7 @@ export function TaskPage(props: { id: string }) {
   const onPick = (key: string) => ws.go(workerAt(key));
   const m = () => model();
   const conversationRoute = createMemo(() => taskAt({ name: "task", machine: m().view.machine.id, task: props.id }));
+  let changeDraft: ((suggestion?: string) => boolean) | undefined;
   const closeDock = () => ws.panels.setRightPanel(false);
   const closeInDock = () => {
     const { task, target, automaticFact } = m().view;
@@ -1442,7 +1481,14 @@ export function TaskPage(props: { id: string }) {
       && !(task.checkout.kind === "worktree" && task.checkout.unavailable)
       && task.integrationFacts?.targetBranch === target && task.integrationFacts.alreadyInTarget;
   };
-  const openChat = () => ws.go(taskAt(route(), "chat"));
+  const openChat = () => { selectResult(undefined); ws.go(taskAt(route(), "chat")); };
+  const askAboutResult = () => {
+    const result = m().view.task.result;
+    if (!result?.sourceVersion || !result.digest || stale(m().view.task)) return;
+    selectResult({ taskId: props.id, sourceVersion: result.sourceVersion, version: result.version, digest: result.digest });
+    ws.go(taskAt(route(), "chat"));
+  };
+  createEffect(on(() => props.id, () => selectResult(undefined), { defer: true }));
   createBodyMark("tab", () => "conversation");
   createBodyMark("stop", () => ["paused", "stopping"].includes(m().view.task.status) ? "stopped" : undefined);
   // A narrow window holds the sidebar away on every page: the workspace shell does it (workspace.tsx).
@@ -1584,7 +1630,7 @@ export function TaskPage(props: { id: string }) {
       <div class="main-body task-conversation-workspace">
         <div class="task-conversation-layout">
           <div class="task-body task-conversation-column" inert={open() && ws.compactControls?.()}>
-            <Conversation model={model} now={now()} pick={pick()} onPick={onPick} route={conversationRoute()} reviewInDock={tab() === "changes"} closeInDock={closeInDock()} recheck={offline.action} actions={
+            <Conversation askAboutResult={m().view.task.result?.sourceVersion && ws.store.resultQa && ws.can(FEATURES.resultQa) ? askAboutResult : undefined} registerChanges={action => { changeDraft = action; }} model={model} now={now()} pick={pick()} onPick={onPick} route={conversationRoute()} reviewInDock={tab() === "changes"} closeInDock={closeInDock()} recheck={offline.action} actions={
               <For each={status().filter(item => item.action && (item !== offline || m().mode === "offline"))}>{item =>
                 <ActionBar place="card">{item.action}</ActionBar>
               }</For>
@@ -1596,10 +1642,13 @@ export function TaskPage(props: { id: string }) {
               <Match when={tab() === "workers"}>
                 <DockWorkers model={model} now={now()} route={route()} />
               </Match>
-              <Match when={tab() === "changes"}><ChangesTab m={m()} route={route()} viewState={changesView} /></Match>
+              <Match when={tab() === "changes"}><ChangesTab requestChanges={() => { if (ws.compactControls?.()) closeDock(); changeDraft?.(); }} m={m()} route={route()} viewState={changesView} /></Match>
               <Match when={tab() === "code"}><CodeTab m={m()} route={route()} /></Match>
             </Switch></Show>
-            <SideChat taskId={props.id} defaults={() => taskSettings(m())} dock={{ open: () => tab() === "chat", show: openChat, close: closeDock }} />
+            <Show when={shown() && tab() === "chat" && selectedResult()}>{target =>
+              <ResultChat target={target} model={model} close={closeDock} stageChange={text => { if (!changeDraft?.(text)) return false; closeDock(); return true; }} generalChat={ws.store.sideChat ? openChat : undefined} />
+            }</Show>
+            <SideChat taskId={props.id} defaults={() => taskSettings(m())} dock={{ open: () => tab() === "chat" && !selectedResult(), show: openChat, close: closeDock }} />
           </WorkDock>
         </div>
       </div>

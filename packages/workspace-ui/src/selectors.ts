@@ -70,20 +70,21 @@ export function ownerHold(view: ReviewHoldView): OwnerHold | null {
   return null;
 }
 
-/** Automatic finish can authorize only the named branch checked out in the project folder.
- * A saved task or sprint target constrains it; a repository default does not. */
-export function automaticFinishBranch({ sprint, task, project }: TaskView): string | null {
+/** An explicit null authorizes finishing in the project folder. Undefined means the destination is unavailable.
+ * A Git target must match the checked-out branch and any saved task and sprint targets. */
+export function automaticFinishTarget({ sprint, task, project }: TaskView): string | null | undefined {
+  if (!sprint || task.checkout.kind !== "main") return undefined;
+  if (project.hasGit === false) return null;
   const branch = task.checkout.branch;
-  if (!sprint || task.checkout.kind !== "main" || project.hasGit === false || !branch?.trim()) return null;
-  return [task.targetBranch, sprint.targetBranch].every(target => !target?.trim() || target === branch) ? branch : null;
+  if (!branch?.trim()) return undefined;
+  return [task.targetBranch, sprint.targetBranch].every(target => !target?.trim() || target === branch) ? branch : undefined;
 }
 
-/** One authorization applies to a displayed service result on its own local branch. */
 export function automaticFinishOffer(view: TaskView) {
-  const { sprint, task } = view, target = automaticFinishBranch(view);
+  const { sprint, task } = view, target = automaticFinishTarget(view);
   if (!sprint || sprint.queueState !== "paused" || !automaticAcceptanceHold(view) || automaticStaleResultHold(view) ||
       !task.result?.sourceVersion || staleResult(task) || task.acceptance?.automatic || task.conflict !== "none" ||
-      task.integration || !target || task.reviewActions?.pending || !task.reviewActions?.accept) return null;
+      task.integration || target === undefined || task.reviewActions?.pending || !task.reviewActions?.accept) return null;
   return { sprintId: sprint.id, targetBranch: target, sourceVersion: task.result.sourceVersion, digest: task.result.digest };
 }
 

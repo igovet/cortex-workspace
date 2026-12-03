@@ -129,6 +129,10 @@ npm --prefix integrations/paseo run test:store-reader
 
 The cargo parity tests compare the Rust binary byte-for-byte with golden outcomes recorded once from the former Python readers and Python management API (`tests/parity-golden.json`, `tests/config-parity-golden.json`) on fixture format-12 stores and fixture homes. The test needs no Python, and the oracle can no longer be re-run. `tests/config_parity.rs` (with `tests/config_parity/workflows.rs`) covers each read, request-shape refusal and write workflow of `cortex-paseo-tools config` (defaults, routing, MCP servers, connections, profiles, default preset, project ceiling, catalogue refresh, discovery and onboarding: successes, read-back, stale revisions and validation refusals); only the two native message texts declared by the reused producers' fixtures are accepted as differences, and only timestamps (plus revisions derived from timestamped documents) are normalized. It also checks that the documented native limits refuse with `config_api_unavailable` and change no file. `test:store-reader` needs the `cortex-paseo-tools` debug build the cargo test leaves in `target/debug`, and additionally drives each operation class through the real plugin handlers with `PATH` emptied.
 
+The preset workflows account for the current public asset and the auxiliary
+file created by Apply preset. They check the exact shipped routing and defaults
+on disk, the review baseline and the auxiliary file's contents and private mode.
+
 For native queue/edit/send/retry or provider-delivery changes, discover the installed Metro bundle read-only, then supply that exact path:
 
 ```

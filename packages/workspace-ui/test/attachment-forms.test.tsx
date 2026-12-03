@@ -692,6 +692,7 @@ describe("after sending", () => {
   it("stops a working planner from the empty planning composer, and the field's text makes it the plane again", async () => {
     const s = machine({ product: { sprints: [{ id: "sp", projectId: "p", description: "Plan", title: "S", planning: "planning", runMode: "manual", targetBranch: null, conversation: [], plan: null, materializedVersion: null, taskIds: [], queueState: "idle", pauseReason: null }] } });
     await open(s, `/m/${LOCAL_MACHINE_ID}/p/p/s/sp/planning`);
+    expect(document.querySelector(".sp-conv.task-conversation .dock .composer")).not.toBeNull();
     const last = () => [...document.querySelector(".sp-conv .dock .c-bar")!.querySelectorAll("button")].at(-1)!;
     expect(last().getAttribute("aria-label")).toBe("Stop");
     fill("Message the planner", "Use this too");
@@ -937,7 +938,7 @@ describe("every message form sends its files", () => {
 });
 
 describe("dialogs and comments", () => {
-  function mount(options: { conflict?: boolean; status?: Task["status"]; messages?: Message[]; comments?: ReviewComment[]; composer?: boolean; resultQuestion?: boolean } = {}) {
+  function mount(options: { conflict?: boolean; status?: Task["status"]; messages?: Message[]; comments?: ReviewComment[]; composer?: boolean } = {}) {
     const state = emptyWorkspace(), cap = { everything: true, operations: [] };
     state.machines[0].connection = "connected";
     state.projects.push({ id: "p", machineId: state.machines[0].id, name: "Project", repository: "/p", openBranch: "dev", defaultBranch: "main" });
@@ -945,6 +946,7 @@ describe("dialogs and comments", () => {
     state.tasks.push({ ...draftTask(), workspaceDigest: "d", status: options.status ?? "review", ...(options.conflict ? { executionId: "e", conflict: "conflict", merge: stoppedMerge() } : {}), checkout: { kind: "main", branch: "dev" }, result: { version: 1, digest: "d", summary: "R", checks: [], acceptanceAvailable: true, at: null, warnings: [] } as never });
     const script = scriptedPort({ capabilities: cap });
     let openDialog!: (d: WsDialog) => void;
+    let startChanges: (() => void) | undefined;
     const root = document.createElement("div"); document.body.append(root);
     dispose = render(() => {
       const store = createWorkspaceStore(script.port, { initial: { state, version: "1", capabilities: cap } });
@@ -957,15 +959,15 @@ describe("dialogs and comments", () => {
       } as unknown as Ws;
       openDialog = setDialog;
       return <WsContext.Provider value={ws}><ReviewDialogs /><div id="diff"><Diff file={{ path: "a.ts", hunks: [{ header: "@@", lines: [{ kind: "add", old: null, new: 1, text: "x" }] }] } as never} layout="unified" taskId="t" comments={options.comments ?? []} /></div>
-        {options.composer ? <div class="dock"><Composer model={() => sessionModel(store.index(), "t")!} resultQuestion={options.resultQuestion} /></div> : null}</WsContext.Provider>;
+        {options.composer ? <div class="dock"><Composer model={() => sessionModel(store.index(), "t")!} registerChanges={action => { startChanges = action; }} /></div> : null}</WsContext.Provider>;
     }, root);
-    return { script, open: (d: WsDialog) => openDialog(d) };
+    return { script, open: (d: WsDialog) => openDialog(d), startChanges: () => startChanges?.() };
   }
   const commandOf = (script: ReturnType<typeof scriptedPort>, type: WorkspaceCommand["type"]) => script.commands.map(c => c.payload as WorkspaceCommand).find(c => c.type === type) as unknown as { attachments?: { name: string }[] };
 
   it.each(["request_changes", "add_comment"] as const)("moves oversized typed text into a file on %s", async kind => {
-    const h = mount();
-    if (kind === "request_changes") h.open({ kind: "changes", taskId: "t" });
+    const h = mount({ composer: kind === "request_changes" });
+    if (kind === "request_changes") h.startChanges();
     else $<HTMLElement>('[aria-label="Comment on line 1"]')!.click();
     await settled();
     const value = "x".repeat(MAX_TEXT_CHARACTERS) + "\n😀";
@@ -979,9 +981,9 @@ describe("dialogs and comments", () => {
   });
 
   it("request changes sends its files", async () => {
-    const h = mount();
-    h.open({ kind: "changes", taskId: "t" });
-    const dlg = $("dialog[open]")!;
+    const h = mount({ composer: true });
+    h.startChanges();
+    const dlg = $(".dock .composer")!;
     const box = dlg.querySelector<HTMLTextAreaElement>("textarea")!;
     box.value = "Fix this"; box.dispatchEvent(new Event("input", { bubbles: true }));
     pick(dlg, [new File(["bytes"], "fix.png", { type: "image/png" })]);
@@ -1043,17 +1045,14 @@ describe("dialogs and comments", () => {
     expect(dock().querySelector(".composer .ws-att")?.textContent).toContain(name);
   };
 
-  it("the review discussion sends its files with the change request", async () => {
-    const h = mount({ composer: true, resultQuestion: true });
-    fill("Ask about result v1", "See this");
-    pick(dock(), [new File(["bytes"], "review.png", { type: "image/png" })]);
-    await settled();
-    expect($<HTMLElement>('.dock button[aria-label="Ask about result v1"]')!.getAttribute("aria-disabled")).toBe("true");
+  it("keeps a task message and its attached files when Request changes focuses the main composer", async () => {
+    const h = mount({ composer: true });
+    await typeAndAttach("review.png");
+    h.startChanges(); await settled();
+    expect(document.activeElement).toBe(dock().querySelector("textarea"));
+    expect(document.querySelector("dialog[open]")).toBeNull();
     expect(h.script.commands).toHaveLength(0);
-    dock().querySelectorAll<HTMLButtonElement>("button").forEach(b => { if (b.textContent === "Request changes…") b.click(); });
-    await settled();
-    expect($('dialog[open] .ws-att')?.textContent).toContain("review.png");
-    $<HTMLElement>('dialog[open] button[aria-label="Send and reopen"]')!.click();
+    button("Send and reopen").click();
     await settled();
     expect(commandOf(h.script, "request_changes")).toMatchObject({ text: "See this", attachments: [{ name: "review.png" }] });
   });

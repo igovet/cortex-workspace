@@ -20,7 +20,7 @@ import { capabilitiesWire, flush, scriptedTransport, wireDecision, wireTask } fr
  * (`np1.<limit>.<row>`, `nt1.<limit>.<row>`, `nh.<limit>.<top>.<consumed>`), and a read that names a cursor with another
  * page size is refused with `invalid_cursor`.
  */
-function service(options: { backward?: boolean; earlierDelay?: number; decisions?: WireDecision[]; decisionRevision?: string } = {}) {
+function service(options: { backward?: boolean; earlierDelay?: number; decisions?: WireDecision[]; decisionRevision?: string; resultText?: (params: unknown) => unknown } = {}) {
   const revisions = { history: options.decisionRevision, decisions: options.decisionRevision };
   const cards = options.decisions ?? [];
   const stamped = (revision: string | undefined) => revision === undefined ? {} : { decisionRevision: revision };
@@ -85,7 +85,8 @@ function service(options: { backward?: boolean; earlierDelay?: number; decisions
     },
     "decisions.list": () => ({ items: cards, nextCursor: null, highWatermark: "1", ...stamped(revisions.decisions) }),
     "machine.call": raw => {
-      const op = (raw as { op: string }).op;
+      const { op, params } = raw as { op: string; params?: unknown };
+      if (op === "product.task" && options.resultText) return { ok: true, result: options.resultText(params) };
       if (op === "overview") return { ok: true, result: { name: "This machine" } };
       if (op === "project.config.read") return { ok: true, result: { value: {}, tokens: {} } };
       if (op === "config.read") return { ok: true, result: { config: emptyConfig(), connections: [], tokens: {} } };
@@ -196,6 +197,47 @@ it("opens a dense conversation on about one screen of its newest entries, then r
   expect(svc.limits.length).toBe(Math.ceil(all.length / screen));
   expect(svc.refused).toEqual([]);
   expect(svc.reads.filter(r => r.operation === "history.earlier" && r.cursor === null)).toHaveLength(1);
+});
+
+it("reads each previous result on its original page, without adding it to the latest history window", async () => {
+  const svc = service();
+  const publication = (event: string, version: string, text: string | null) => {
+    svc.add("system", text ?? "");
+    Object.assign(svc.rows.at(-1)!, { resultSnapshot: { sourceEventId: event, version }, text,
+      ...(text === null ? { availability: "unavailable", reason: "content_exceeds_page_limit" } : {}) });
+  };
+  publication("103", "1", null);
+  for (let i = 0; i < 150; i++) svc.add("user", `Owner message ${i}`);
+  publication("507", "2", "Newest result.");
+  const { store, session, timeline } = open(svc.s, PAGE_SCREEN);
+  const resultRows = () => timeline().filter(row => row.kind === "result");
+  await vi.waitFor(() => expect(session()?.historyEarlier?.state).toBe("available"));
+  expect(resultRows()).toMatchObject([{ sourceEventId: "507", version: "2", text: "Newest result." }]);
+  store.loadEarlierHistory("task-1");
+  await vi.waitFor(() => expect(resultRows()).toHaveLength(2));
+  expect(resultRows()).toMatchObject([
+    { sourceEventId: "103", version: "1", text: null, paged: true },
+    { sourceEventId: "507", version: "2", text: "Newest result." },
+  ]);
+  expect(timeline()[0]).toBe(resultRows()[0]);
+  expect(timeline().at(-1)).toBe(resultRows()[1]);
+  expect(svc.reads.every(read => read.operation === "history.earlier")).toBe(true);
+});
+
+it("binds a historical result read to the exact project, task, execution and returned publication", async () => {
+  const resultText = vi.fn((params: unknown): unknown => ({ ...(params as object), availability: "available", totalCharacters: 11, nextCursor: null, text: "Saved text." }));
+  const svc = service({ resultText });
+  svc.add("user", "Comment after the first result.");
+  const { store, timeline } = open(svc.s);
+  await vi.waitFor(() => expect(timeline()).toHaveLength(1));
+  const scope = { projectId: "p", taskId: "task-1", executionId: "execution", sourceEventId: "103" };
+  await expect(store.readHistoricalResult(scope, "0")).resolves.toEqual({ cursor: "0", totalCharacters: 11, nextCursor: null, text: "Saved text." });
+  expect(resultText.mock.calls[0][0]).toEqual({ action: "result_text", taskId: "task-1", executionId: "execution", sourceEventId: "103", cursor: "0" });
+  await expect(store.readHistoricalResult({ ...scope, projectId: "other-project" }, "0")).rejects.toThrow("no longer available");
+  await expect(store.readHistoricalResult({ ...scope, executionId: "other-execution" }, "0")).rejects.toThrow("no longer available");
+  expect(resultText).toHaveBeenCalledTimes(1);
+  resultText.mockReturnValueOnce({ taskId: "task-1", executionId: "execution", sourceEventId: "forged", availability: "available", cursor: "0", totalCharacters: 11, nextCursor: null, text: "Wrong text." });
+  await expect(store.readHistoricalResult(scope, "0")).rejects.toThrow("could not be confirmed");
 });
 
 it("opens a tool-heavy conversation whose first window takes several pages, all of one page size, and reads it to its beginning", async () => {

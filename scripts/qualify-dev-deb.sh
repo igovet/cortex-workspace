@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Real-environment qualification of a trusted, locally built Workspace Dev archive.
 # Runs the extracted Dev package as the owner (real HOME, keyring, native and gh
-# logins) with private Dev XDG roots, so the persistent release and Dev
-# installations, their settings and stores, production ~/.paseo and owner projects
-# are never used. Environment gaps are recorded facts, never dead ends.
+# logins) with private Dev XDG roots. It reads portable routing/defaults only.
+# Persistent installations, application stores, production ~/.paseo and owner
+# projects remain outside the test.
 set -Eeuo pipefail
 umask 022
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
@@ -21,7 +21,7 @@ usage() {
 Usage (real host, as the owner):
   bash scripts/qualify-dev-deb.sh probe
   bash scripts/qualify-dev-deb.sh package-engines --archive PATH|newest
-  bash scripts/qualify-dev-deb.sh smoke [--archive PATH|newest] [--xvfb|--real-display] [--verify-service-restart] [--mcp-marketplace --bundled-evidence DIR]
+  bash scripts/qualify-dev-deb.sh smoke [--archive PATH|newest] [--xvfb|--real-display] [--light-route ENGINE/MODEL:EFFORT] [--verify-service-restart] [--mcp-marketplace --bundled-evidence DIR]
   bash scripts/qualify-dev-deb.sh drive --archive PATH|newest --smoke-evidence DIR [--xvfb] [--capture-opener] [--restart-service-once] [--mcp-marketplace --bundled-evidence DIR] -- DRIVER [ARG ...]
   bash scripts/qualify-dev-deb.sh install [--askpass] --archive PATH|newest
   bash scripts/qualify-dev-deb.sh cleanup build-XXXXXXXX [build-XXXXXXXX ...]
@@ -29,12 +29,14 @@ probe prints broad host diagnostics (display, logins, sudo, Docker, free space, 
 Smoke and drive do not run probe; their GitHub login fact is limited to the active account on github.com.
 smoke extracts the exact Dev archive, starts its service and desktop with private Dev roots and the owner's real
   logins, and reads back settings and the observed light route. It sends no task and makes no paid call.
+  The light coordinator comes from the owner's saved portable routing profile.
+  --light-route names an eligible route for this scenario when quota or owner preference determines the choice.
 drive does the same, then runs a trusted absolute foreground DRIVER (only for an owner-approved paid scenario).
 --restart-service-once requires one driver-requested restart of the private service during an active task.
 --verify-service-restart restarts the private service before smoke inputs, without creating a task.
 --archive newest reuses the newest local Dev archive. Only smoke can build without --archive.
 Smoke and drive require a trusted Dev build manifest; drive requires the evidence directory of a
-successful private Xvfb smoke for the exact same archive SHA-256.
+successful private Xvfb smoke for the exact same archive, portable settings and observed light route.
 --mcp-marketplace skips Docker preflight, requires an existing archive and private Xvfb, and requires
   --bundled-evidence DIR from a separate package-engines run on the same archive (that packaging step uses Docker).
   Drive also requires matching Marketplace smoke evidence. Do not run the general probe for Marketplace checks.
@@ -397,7 +399,7 @@ case ${1:-} in
     *) usage >&2; exit 2 ;;
 esac
 
-archive= archive_spec= smoke_evidence= display_mode=auto marketplace=no bundled_evidence= restart_service=no verify_service_restart=no
+archive= archive_spec= smoke_evidence= display_mode=auto marketplace=no bundled_evidence= restart_service=no verify_service_restart=no light_spec=
 inherited_display=${DISPLAY:-}
 while (($#)); do
     case $1 in
@@ -407,6 +409,10 @@ while (($#)); do
         --smoke-evidence)
             [[ $mode == drive && $# -ge 2 && -n $2 ]] || die 'Expected drive --smoke-evidence DIR.'
             smoke_evidence=$2; shift 2 ;;
+        --light-route)
+            [[ $mode == smoke && $# -ge 2 && -z $light_spec && $2 =~ ^(codex-acp|claude-agent-acp)/[A-Za-z0-9._-]{1,80}:[a-z0-9_-]{1,30}$ ]] ||
+                die 'Expected one smoke --light-route ENGINE/MODEL:EFFORT.'
+            light_spec=$2; shift 2 ;;
         --bundled-evidence)
             [[ $# -ge 2 && -z $bundled_evidence && -n $2 ]] || die 'Expected one --bundled-evidence DIR.'
             bundled_evidence=$2; shift 2 ;;
@@ -457,8 +463,10 @@ if [[ $mode == drive ]]; then
     smoke_evidence=$(realpath -e -- "$smoke_evidence") || die 'Smoke evidence directory does not exist.'
     [[ ${smoke_evidence%/*} == "$builds" && ${smoke_evidence##*/} == dev-evidence.???????? ]] &&
         owned_dir "$builds" && owned_dir "$smoke_evidence" &&
-        owned_file "$smoke_evidence/smoke-passed.sha256" ||
+        owned_file "$smoke_evidence/smoke-passed.sha256" && owned_file "$smoke_evidence/light-route" ||
         die 'Expected a trusted private Xvfb smoke pass receipt.'
+    IFS=$'\t' read -r smoke_engine smoke_model smoke_effort _ <"$smoke_evidence/light-route"
+    light_spec="$smoke_engine/$smoke_model:$smoke_effort"
 fi
 if [[ $restart_service == yes || $verify_service_restart == yes ]]; then
     have perl && perl -MIO::Socket::UNIX -MSocket=SOL_SOCKET,SO_PEERCRED,SOCK_STREAM -e 'exit 0' ||
@@ -498,10 +506,16 @@ teardown() {
         rm -rf --one-file-system -- "$prefix_root"
         ledger "teardown prefix removed=$([[ -e $prefix_root ]] && echo no || echo yes)"
     fi
+    if [[ -s $evidence/portable-inputs.sha256 ]] &&
+        ! sha256sum --check --status "$evidence/portable-inputs.sha256"; then
+        ledger 'portable-profile-bytes=changed'
+        if ((rc == 0)); then rc=1; fi
+    fi
     if ((rc == 0 && ${#unobserved[@]} > 0)); then rc=3; fi
     if [[ $rc == 0 && $mode == smoke && $display_mode == xvfb ]]; then
         # Publish only after all smoke gates and cleanup, never for exit 3.
         if [[ ! -e $scratch ]] &&
+            [[ -s $evidence/light-route ]] &&
             (umask 077; printf '%s\n' "$actual" >"$evidence/.smoke-passed.tmp") &&
             mv -T -- "$evidence/.smoke-passed.tmp" "$evidence/smoke-passed.sha256"; then :
         else rc=1
@@ -607,23 +621,45 @@ mkdir -m 0700 "$prefix"/{config,state,run,cache,data,projects}
 socket="$prefix/run/$package/service.sock"
 runtime="$prefix/usr/lib/$package/runtime"
 
-if [[ $mode == smoke ]]; then
-    # Private smoke settings only; the adapter must still report the real catalog.
-    smoke_model=gpt-6-luna
-    smoke_effort=high
-    owner="$prefix/config/$package/cortex"
-    (
-        umask 077
-        mkdir -p -- "$owner"
-        jq -n --arg model "$smoke_model" '{
-            model_policy_version:2, providers:["codex-acp"],
-            enabled:{"codex-acp":[$model]},
-            models:{"codex-acp":{auto:[$model], tiers:{($model):["light"]}}}
-        }' >"$owner/routing.json"
-        jq -n --arg model "$smoke_model" --arg effort "$smoke_effort" '{
-            defaults:{coordinator:{engine:"codex-acp", model:$model, parameters:{thought_level:$effort}}}
-        }' >"$owner/defaults.json"
-    )
+# Copy portable policy only into the isolated Dev root. Connections, project
+# state, credentials and the persistent application configuration stay in place.
+portable="${XDG_CONFIG_HOME:-$HOME/.config}/cortex"
+owner="$prefix/config/$package/cortex"
+owned_file "$portable/routing.json" && owned_file "$portable/defaults.json" ||
+    die 'Expected owner-owned portable routing and defaults.'
+sha256sum -- "$portable/routing.json" "$portable/defaults.json" >"$evidence/portable-inputs.sha256"
+mkdir -m 0700 -- "$owner"
+(
+    umask 077
+    jq -e 'with_entries(select(.key as $key | [
+        "model_policy_version", "providers", "deny", "enabled", "models", "tiers",
+        "pin", "engine_affinity", "auto_allow", "quota_windows", "coordinator_models"
+    ] | index($key)))' "$portable/routing.json" >"$owner/routing.json"
+) || die 'Could not read the portable routing profile.'
+light=$(jq -er --arg route "$light_spec" '
+    . as $rules | [.coordinator_models[] | select(
+        (.engine == "codex-acp" or .engine == "claude-agent-acp")
+        and (.model | type == "string" and test("^[A-Za-z0-9._-]{1,80}$"))
+        and (.tiers.light.min | type == "string" and test("^[a-z0-9_-]{1,30}$"))
+        and ($route == "" or ((.engine + "/" + .model + ":" + .tiers.light.min) == $route))
+        and (.engine as $engine | ($rules.providers | index($engine)) != null)
+        and (.engine as $engine | .model as $model | ($rules.enabled[$engine] | index($model)) != null)
+        and (([.model, (.engine + "/" + .model), (.engine + "/*")] - ($rules.deny // [])) | length == 3)
+    ) | [.engine, .model, .tiers.light.min]] | first | @tsv
+' "$owner/routing.json") || die 'Requested or default native light coordinator is not eligible in the saved portable profile.'
+IFS=$'\t' read -r light_engine light_model light_effort <<<"$light"
+(
+    umask 077
+    jq -e --arg engine "$light_engine" --arg model "$light_model" --arg effort "$light_effort" '
+        {ceiling, defaults} | del(.ceiling | select(. == null))
+        | .defaults.coordinator = {engine:$engine, model:$model, parameters:{thought_level:$effort}}
+    ' "$portable/defaults.json" >"$owner/defaults.json"
+) || die 'Could not apply the light coordinator to the private defaults.'
+settings_digest=$(cd "$owner" && sha256sum -- routing.json defaults.json | sha256sum | cut -d' ' -f1)
+printf '%s\t%s\n' "$light" "$settings_digest" >"$evidence/light-route"
+if [[ $mode == drive ]]; then
+    owned_file "$smoke_evidence/light-route" && cmp -s "$smoke_evidence/light-route" "$evidence/light-route" ||
+        die 'Drive light route or portable settings differ from the smoke evidence.'
 fi
 
 # A fresh Git fixture in the private qualification roots; no owner configuration or
@@ -906,17 +942,23 @@ else
     gap 'desktop window (no display available; service-only run)'
 fi
 
-if [[ $mode == smoke ]]; then
+if [[ $mode == smoke || $mode == drive ]]; then
     readiness_rc=0
     record readiness "$evidence/readiness.out" timeout --kill-after=5 120 env "${candidate[@]}" \
         "$prefix/usr/lib/$package/engines/node/bin/node" "$root/scripts/qualify-dev-readiness.mjs" \
-        "$socket" "$smoke_model" "$smoke_effort" || readiness_rc=$?
+        "$socket" "$light_engine" "$light_model" "$light_effort" || readiness_rc=$?
     if ((readiness_rc != 0)); then
         reason=$(grep -Eo 'settings readiness refused: [a-z0-9_]{1,64}' "$evidence/readiness.out" | head -n 1) || reason=unknown
         case $reason in
-            *native_login_required*|*engine_unavailable*) gap "route readback (${reason#settings readiness refused: }; Codex login is a host fact)" ;;
+            *native_login_required*|*engine_unavailable*) gap "route readback (${reason#settings readiness refused: }; native login is a host fact)" ;;
             *) die "Machine settings or route/default readback failed: ${reason#settings readiness refused: }." ;;
         esac
+    fi
+    if [[ $mode == drive && $readiness_rc == 0 ]]; then
+        owned_file "$smoke_evidence/readiness.out" &&
+            cmp -s <(grep -E '^(effective catalogue|portable coordinator default)=' "$smoke_evidence/readiness.out") \
+                <(grep -E '^(effective catalogue|portable coordinator default)=' "$evidence/readiness.out") ||
+            die 'Drive observed a different coordinator route than the smoke.'
     fi
 fi
 if [[ -n $window ]]; then
@@ -935,7 +977,8 @@ fi
 if [[ $mode == drive ]]; then
     [[ -n $window && ${#unobserved[@]} == 0 ]] || die 'Drive prerequisites were not all observed; driver was not started.'
     verify_desktop_window || die 'Display or desktop window identity lost before driver dispatch.'
-    driver_env=("CWQ_PROJECTS=$prefix/projects" "CWQ_PREFIX=$prefix" "CWQ_CONFIG=$prefix/config" "CWQ_STATE=$prefix/state" "CWQ_SOCKET=$socket" "CWQ_WINDOW=$window" "CWQ_EVIDENCE=$evidence")
+    driver_env=("CWQ_PROJECTS=$prefix/projects" "CWQ_PREFIX=$prefix" "CWQ_CONFIG=$prefix/config" "CWQ_STATE=$prefix/state" "CWQ_SOCKET=$socket" "CWQ_WINDOW=$window" "CWQ_EVIDENCE=$evidence"
+        "CWQ_LIGHT_ENGINE=$light_engine" "CWQ_LIGHT_MODEL=$light_model" "CWQ_LIGHT_EFFORT=$light_effort")
     if [[ $restart_service == yes ]]; then
         restart_control="$scratch/restart"
         mkdir -m 0700 -- "$restart_control"

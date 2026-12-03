@@ -92,9 +92,17 @@ it("keeps a historical route when the roster has moved on and shows the running 
   const service = attemptMachine(true);
   const historical = service.pages[0].find(row => row.workerDispatch)!.workerDispatch!;
   historical.route = { engine: "claude-agent-acp", model: "sonnet", modelLabel: "Archived Sonnet", effort: "low" };
-  service.workers[1].runtimeAttemptId = "replacement";
+  historical.roleLabel = "Mobile + Data developer";
+  service.workers.pop(); // The previous assignment has disappeared from the roster after the retry.
+  const marker = { ...service.pages[1][0], historyId: "terminal", sequence: "7",
+    workerDispatch: { workerId: historical.workerId, attemptId: historical.attemptId, updateOnly: true, terminalStatus: "failed" as const } };
+  service.pages[1].push(marker, { ...marker, historyId: "different", sequence: "8",
+    workerDispatch: { ...marker.workerDispatch, workerId: "another-assignment", terminalStatus: "completed" } });
   await mount(service);
   const [first, retry] = attempts();
+  expect(attempts()).toHaveLength(2);
+  expect(first.querySelector(".attempt-name")?.textContent).toBe("Mobile + Data developer");
+  expect(first.querySelector(".attempt-state")?.textContent).toBe("Failed");
   expect(first.querySelector(".attempt-name")?.nextElementSibling?.textContent).toBe("Claude · Archived Sonnet, Low");
   expect(first.querySelector(".attempt-worker-link")).toBeNull();
   expect(retry.querySelector(".attempt-route")?.textContent).toBe("Codex · GPT-6.2 Astra, High");

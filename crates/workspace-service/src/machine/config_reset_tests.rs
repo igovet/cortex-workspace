@@ -76,8 +76,9 @@ fn reset_matches_the_recorded_oracle_replies_all_bytes_and_modes() {
         let f = Fixture::new();
         let mut initial = case["initial"].clone();
         let unchanged = case["name"] == "no-change-still-backs-up";
-        let [bundled_routing, bundled_defaults] =
-            payloads().unwrap().map(|bytes| String::from_utf8(bytes).unwrap());
+        let [bundled_routing, bundled_defaults] = payloads()
+            .unwrap()
+            .map(|bytes| String::from_utf8(bytes).unwrap());
         if unchanged {
             initial["routing.json"] = json!(bundled_routing);
             initial["defaults.json"] = json!(bundled_defaults);
@@ -102,8 +103,7 @@ fn reset_matches_the_recorded_oracle_replies_all_bytes_and_modes() {
             oracle_delta::baseline(&mut files);
             if unchanged {
                 for file in ["routing.json", "defaults.json"] {
-                    let backup =
-                        format!("{file}.cortex-backup-{}", c["stamp"].as_str().unwrap());
+                    let backup = format!("{file}.cortex-backup-{}", c["stamp"].as_str().unwrap());
                     files[backup]["content"] = initial[file].clone();
                 }
             }

@@ -98,13 +98,28 @@ pub struct HistoryRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification_start: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_snapshot: Option<ResultSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResultSnapshot {
+    pub source_event_id: String,
+    pub version: Version,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkerDispatch {
     pub worker_id: String,
     pub attempt_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_status: Option<String>,
+    /// A later cursor position updates the original dispatch without adding another visible row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<WorkerDispatchRoute>,
 }

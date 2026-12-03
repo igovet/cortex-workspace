@@ -34,7 +34,7 @@ export function useWorkAreas() {
       case "workers": return true;
       case "changes": return ws.store.mode === "demo" || ws.can(capabilityOf("accept_result")) || ws.can(capabilityOf("request_changes"));
       case "code": return ws.store.mode === "demo" || ws.can(capabilityOf("git_fetch")) || ws.can(FEATURES.editFiles);
-      case "chat": return !!ws.store.sideChat;
+      case "chat": return !!ws.store.sideChat || !!ws.store.resultQa && ws.router.route().name === "task" && (ws.router.route() as TaskRoute).tab === "chat";
     }
   });
 }

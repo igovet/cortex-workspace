@@ -1071,11 +1071,16 @@ pub(super) async fn observe_audit_checkout(
         return Err(CoreError::Refused("current_scope_unobservable"));
     }
     let count = observed.manifest.len();
-    let paths = observed.manifest.into_keys().take(24).scan(4096usize, |remaining, path| {
-        let size = serde_json::to_vec(&path).ok()?.len();
-        *remaining = remaining.checked_sub(size)?;
-        Some(path)
-    }).collect();
+    let paths = observed
+        .manifest
+        .into_keys()
+        .take(24)
+        .scan(4096usize, |remaining, path| {
+            let size = serde_json::to_vec(&path).ok()?.len();
+            *remaining = remaining.checked_sub(size)?;
+            Some(path)
+        })
+        .collect();
     Ok((observed.digest, count, paths))
 }
 

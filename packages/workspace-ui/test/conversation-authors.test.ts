@@ -13,6 +13,31 @@ it("reads the coordinator's messages as before when the service has left the wor
   expect(out[0]).toMatchObject({ at: Date.parse(at(1)) });
 });
 
+it("keeps published results in the history and replaces only the narration attached to their own turn", () => {
+  const firstTurn = "a".repeat(24), answerTurn = "b".repeat(24);
+  const publication = (n: number, version: string, text: string, replyTurn?: string): FeedRow => ({
+    historyId: `publication-${version}`, sequence: String(n), revision: "1", kind: "system", text,
+    recordedAt: at(n), resultSnapshot: { sourceEventId: `event-${version}`, version }, replyTurn,
+  });
+  const rows = [
+    { ...say(1, "A separate status."), replyTurn: firstTurn },
+    publication(2, "1", "Runtime synthesis."),
+    { historyId: "owner", sequence: "3", revision: "1", kind: "user", text: "One more question." },
+    { ...say(4, "Published answer streamed once."), replyTurn: answerTurn },
+    publication(5, "2", "Published answer streamed once.", answerTurn),
+    { ...publication(6, "2", "Published answer streamed once.", answerTurn), historyId: "replayed-publication" },
+  ];
+  const entries = conversationOf(rows, { description: "", answers: [] }).map(row => row.entry);
+  expect(entries.map(entry => entry.kind)).toEqual(["cortex", "result", "said", "result"]);
+  expect(entries[1]).toMatchObject({ sourceEventId: "event-1", version: "1", text: "Runtime synthesis." });
+  expect(entries[3]).toMatchObject({ sourceEventId: "event-2", version: "2", text: "Published answer streamed once." });
+  expect(conversationOf(rows.slice(3, 5), { description: "", answers: [], partial: true, noteCutReply: true }).map(row => row.entry.kind))
+    .toEqual(["result"]);
+  const legacy = [{ ...say(4, "Published answer streamed once."), sequence: "4" }, publication(5, "2", "Published answer streamed once.")];
+  expect(conversationOf(legacy, { description: "", answers: [] }).map(row => row.entry.kind)).toEqual(["result"]);
+  expect(conversationOf(legacy, { description: "", answers: [], breaks: ["4"] }).map(row => row.entry.kind)).toEqual(["cortex", "result"]);
+});
+
 it.each([null, "now", "2026-11-15T10:00:01", "0"])("leaves a reply untimed when its first stored chunk has %s", recordedAt => {
   const out = conversationOf([{ ...say(1, "First chunk,"), recordedAt }, say(2, " last chunk.")], { description: "", answers: [] });
   expect(out).toHaveLength(1);

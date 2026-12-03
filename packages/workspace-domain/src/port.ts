@@ -99,6 +99,9 @@ export type QueryOperation = keyof QueryResults;
 
 export type BranchRead = { branch: string; headSha: string; commits?: import("./types").Commit[]; directory?: string; entries?: Array<{ name: string; path: string; kind: "file" | "directory" | "symlink" | "submodule" }>; path?: string; text?: string | null };
 
+export type ResultTextRead = { projectId: string; taskId: string; executionId: string; sourceEventId: string };
+export type ResultTextPage = { text: string; cursor: string; nextCursor: string | null; totalCharacters: number };
+
 export interface WorkspacePort {
   /** Read an exact local branch without changing any checkout. */
   readBranch?(projectId: string, branch: string, location: { directory?: string; file?: string; headSha?: string }): Promise<BranchRead>;
@@ -138,6 +141,8 @@ export interface WorkspacePort {
   cancelDirectorySearch?(machineId: string, session: string): Promise<void>;
   readWorkerActivity?(taskId: string, workerId: string, cursor?: string): Promise<Pick<Worker, "activity" | "activityCursor" | "messages">>;
   readReport?(taskId: string, reportId: string, cursor?: string, limit?: number): Promise<import("@cortex/workspace-contract").ReportPage>;
+  /** One bounded page from an exact publication in the task's retained Conversation. */
+  readHistoricalResult?(scope: ResultTextRead, cursor?: string): Promise<ResultTextPage>;
   /** Retry a Git snapshot without rereading the board. The answer arrives as a project-scoped update. */
   retryRepository?(projectId: string): void;
   /** Reads one task's retained conversation again now, after a read that did not complete. The result arrives as an update. */

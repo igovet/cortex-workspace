@@ -93,7 +93,7 @@
         "minor": 0
       },
       "buildIdentity": "1.0.6+test",
-      "schemaFingerprint": "46472737bd3ca0eb7a792ef76f15fc1109f94eafa08db5b1adb592b1f37ff5b7",
+      "schemaFingerprint": "7d41e8afed5d0b9f7bd2a25e4ee39d7b64f6661e8f40ac5cc990681944802a01",
       "mappingVersion": "1",
       "operations": [
         "capabilities.get",
@@ -1369,7 +1369,7 @@
         "futureField": true
       },
       "buildIdentity": "1.0.6+test",
-      "schemaFingerprint": "46472737bd3ca0eb7a792ef76f15fc1109f94eafa08db5b1adb592b1f37ff5b7",
+      "schemaFingerprint": "7d41e8afed5d0b9f7bd2a25e4ee39d7b64f6661e8f40ac5cc990681944802a01",
       "mappingVersion": "1",
       "operations": [
         "capabilities.get",

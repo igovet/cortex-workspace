@@ -716,13 +716,16 @@ pub fn evaluate(checks: &[Value], runs: &[Run], digest: Option<&str>) -> CoreRes
             if has_other_intent {
                 return Err(CoreError::Refused("invalid_replacement_proposal"));
             }
-            let criterion = proposal["criterion"].as_str().filter(|s| !s.trim().is_empty());
-            let corrected_ref = proposal["corrected_by"].as_str().filter(|s| !s.trim().is_empty());
+            let criterion = proposal["criterion"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty());
+            let corrected_ref = proposal["corrected_by"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty());
             let reason = proposal["reason"].as_str().filter(|s| !s.trim().is_empty());
             let Some((corrected_index, corrected)) = corrected_ref.and_then(|reference| {
                 checks.iter().enumerate().find(|(_, candidate)| {
-                    candidate["outcome"] == "passed"
-                        && candidate["tool_call_ref"] == reference
+                    candidate["outcome"] == "passed" && candidate["tool_call_ref"] == reference
                 })
             }) else {
                 return Err(CoreError::Refused("invalid_replacement_proposal"));
@@ -738,20 +741,25 @@ pub fn evaluate(checks: &[Value], runs: &[Run], digest: Option<&str>) -> CoreRes
             let Some(corrected_run_index) = assessments[corrected_index].run else {
                 return Err(CoreError::Refused("invalid_replacement_proposal"));
             };
-            let corrected_run = runs.get(corrected_run_index).ok_or(CoreError::Refused(
-                "invalid_replacement_proposal",
-            ))?;
+            let corrected_run = runs
+                .get(corrected_run_index)
+                .ok_or(CoreError::Refused("invalid_replacement_proposal"))?;
             let failed_run = runs
-                .get(a.run.ok_or(CoreError::Refused(
-                    "invalid_replacement_proposal",
-                ))?)
+                .get(
+                    a.run
+                        .ok_or(CoreError::Refused("invalid_replacement_proposal"))?,
+                )
                 .ok_or(CoreError::Refused("invalid_replacement_proposal"))?;
             if !failed_run.verified_failure()
                 || !corrected_run.complete()
                 || corrected_run.receipt["exit_code"] != 0
                 || corrected_run.reference() != corrected["tool_call_ref"]
                 || corrected_run.order <= failed_run.order
-                || runs.iter().filter(|run| run.reference() == corrected_run.reference()).count() != 1
+                || runs
+                    .iter()
+                    .filter(|run| run.reference() == corrected_run.reference())
+                    .count()
+                    != 1
             {
                 return Err(CoreError::Refused("invalid_replacement_proposal"));
             }
@@ -1436,7 +1444,13 @@ mod tests {
         let corrected_argv = python("assert True");
         let runs = vec![
             run("a1-old", 1, 1, failed_argv, "AssertionError\n"),
-            run("a1-old-retry", 2, 1, python("assert False"), "AssertionError\n"),
+            run(
+                "a1-old-retry",
+                2,
+                1,
+                python("assert False"),
+                "AssertionError\n",
+            ),
             run("a1-corrected", 3, 0, corrected_argv, ""),
         ];
         let mut failed = check("failed", "a1-old");
@@ -1456,7 +1470,13 @@ mod tests {
         a2["name"] = json!("A2 independent check");
         let runs = {
             let mut runs = runs;
-            runs.push(run("a2-failed", 4, 1, python("assert False"), "AssertionError\n"));
+            runs.push(run(
+                "a2-failed",
+                4,
+                1,
+                python("assert False"),
+                "AssertionError\n",
+            ));
             runs
         };
         let corrected = check("passed", "a1-corrected");

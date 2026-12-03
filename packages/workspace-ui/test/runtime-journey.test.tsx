@@ -196,9 +196,9 @@ it.skipIf(!socket || !project)("owner screens survive window detach through the 
     expect(existsSync(project!+"/resources-received")).toBe(true);
     expect(document.querySelector(".mock-chip")).toBeNull();
     button("Request changes…").click();
-    const feedback = document.querySelector("dialog textarea") as HTMLTextAreaElement;
+    const feedback = document.querySelector(".dock textarea") as HTMLTextAreaElement;
     feedback.value="Owner review feedback"; feedback.dispatchEvent(new Event("input",{bubbles:true}));
-    document.querySelector<HTMLButtonElement>('dialog[open] button[aria-label="Send and reopen"]')!.click();
+    document.querySelector<HTMLButtonElement>('.dock button[aria-label="Send and reopen"]')!.click();
     await until(()=>existsSync(project!+"/review-returned"));
     await until(()=>document.querySelector(".rcard-h")?.textContent?.includes("Result v2") === true);
     expect(document.body.textContent).toContain("Review feedback returned to Cortex.");

@@ -2,7 +2,7 @@ import { CODE_LANGUAGE, type LocalCodePort } from "./code-support";
 import { batch, createMemo, createSignal, onCleanup } from "solid-js";
 import { applyConversation, sessionInState, withoutConversation, applyFacts, applyTaskFacts, applyMachineFacts, applyProjection, applySprintDeletion, capabilityOf, compareVersions, emptyWorkspace, engineSetupUnderWay, FEATURES, hasCapability, noCapabilities, projectionKey } from "@cortex/workspace-domain";
 import { FactsReadOrder } from "./facts-order";
-import type { ConversationUpdate } from "@cortex/workspace-domain";
+import type { ConversationUpdate, ResultTextRead } from "@cortex/workspace-domain";
 import type { Attachment, AttachmentInput, AttachmentRef, CommandEnvelope, CommandReceipt, FileRead, GitInterest, FolderListing, FolderListRequest, IntegrationText, IntegrationTextRequest, LiveSprintGraph, MachineFacts, RemoteOperation, RemoteRequests, RemoteStatus, PortCapabilities, PortConnection, PortUpdate, ProjectFacts, RepositoryReadState, ProjectRepo, ProjectionUpdate, ProjectSkills, SprintGraphEdit, SprintGraphWrite, SprintOrder, WorkspaceCommand, WorkspacePort, WorkspaceState } from "@cortex/workspace-domain";
 import type { OwnerActionVerb } from "@cortex/workspace-domain";
 import { downloadAttachment } from "./attachments";
@@ -911,6 +911,11 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
       return track(port.readReport(taskId, reportId, cursor));
     },
     readReportTitle: (taskId: string, reportId: string) => port.readReport?.(taskId, reportId, undefined, 1),
+    readHistoricalResult: (scope: ResultTextRead, cursor: string) => {
+      if (!port.readHistoricalResult) return Promise.reject(new Error("Historical result text is unavailable."));
+      // The fold remains operable while a page is in flight so it can be dismissed.
+      return port.readHistoricalResult(scope, cursor);
+    },
     /** Reads one file of a checkout into its record, so the Code view and search can show it. */
     async loadSource(projectId: string, checkoutId: string, file: string) {
       const read = await port.readFile?.(checkoutId, file).catch(() => null);

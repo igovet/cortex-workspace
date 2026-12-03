@@ -948,9 +948,12 @@ fn preset_associates_the_sonnet_window_with_both_exact_sonnet_routes() {
     );
     assert_eq!(preset["language"], "ru");
     let auxiliary = json!({"engine":"codex-acp","model":"gpt-6-luna","effort":"low"});
-    assert_eq!(preset["auxiliary_models"], json!({
-        "title":auxiliary,"sprint_title":auxiliary,"commit":auxiliary,"squash":auxiliary,"push":auxiliary
-    }));
+    assert_eq!(
+        preset["auxiliary_models"],
+        json!({
+            "title":auxiliary,"sprint_title":auxiliary,"commit":auxiliary,"squash":auxiliary,"push":auxiliary
+        })
+    );
     // This digest covers the complete portable asset, including priority
     // order within arrays and the disabled example tools.
     use sha2::{Digest, Sha256};
@@ -961,12 +964,15 @@ fn preset_associates_the_sonnet_window_with_both_exact_sonnet_routes() {
     let flagship = json!({"flagship":{"min":"low","max":"xhigh"}});
     let other = json!({"deep":{"min":"high","max":"xhigh"},
         "standard":{"min":"medium","max":"high"},"light":{"min":"medium","max":"medium"}});
-    assert_eq!(routing["coordinator_models"], json!([
-        {"engine":claude,"model":"opus","tiers":flagship},
-        {"engine":"codex-acp","model":"gpt-6.2-astra","tiers":flagship},
-        {"engine":"codex-acp","model":"gpt-6.2-sol","tiers":other},
-        {"engine":claude,"model":"sonnet","tiers":other},
-    ]));
+    assert_eq!(
+        routing["coordinator_models"],
+        json!([
+            {"engine":claude,"model":"opus","tiers":flagship},
+            {"engine":"codex-acp","model":"gpt-6.2-astra","tiers":flagship},
+            {"engine":"codex-acp","model":"gpt-6.2-sol","tiers":other},
+            {"engine":claude,"model":"sonnet","tiers":other},
+        ])
+    );
     assert_eq!(
         preset["coordinator"],
         json!({"engine":claude,"model":"opus","parameters":{"thought_level":"medium"}})
@@ -985,10 +991,7 @@ fn preset_associates_the_sonnet_window_with_both_exact_sonnet_routes() {
     }
     assert_eq!(
         frontend_design,
-        [
-            (claude, "opus"),
-            ("codex-acp", "gpt-6.2-astra")
-        ]
+        [(claude, "opus"), ("codex-acp", "gpt-6.2-astra")]
     );
 }
 

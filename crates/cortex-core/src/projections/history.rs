@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use workspace_protocol::{
     core::{Page, Version},
-    read::{HistoryRow, ReadPage, WorkerDispatch, WorkerDispatchRoute},
+    read::{HistoryRow, ReadPage, ResultSnapshot, WorkerDispatch, WorkerDispatchRoute},
 };
 
 fn hidden(title: &str) -> bool {
@@ -567,6 +567,110 @@ type Source = (
     String,
     Option<String>,
 );
+
+/// Recover the result identity written by pre-snapshot runtimes. This is deliberately
+/// task/row scoped: it never scans projects or loads transcript bodies, and only
+/// accepts an exact synthesis publication in the completion cycle represented by
+/// this assistant row. New snapshot rows bypass this path entirely.
+fn legacy_result_snapshot(
+    db: &Connection,
+    task: &str,
+    text: Option<&str>,
+    at: &str,
+) -> CoreResult<Option<ResultSnapshot>> {
+    let Some(text) = text.filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    let plain_text = text.strip_prefix(PARAGRAPH).unwrap_or(text);
+    // Work out the lifecycle interval first. A text match alone is not enough:
+    // the same synthesis may be proposed again after reopen, or appear in an
+    // ordinary assistant reply. Accept exactly one runtime publication in one
+    // post-boundary/pre-completion interval visible to this transcript row.
+    let candidates = db
+        .prepare(
+            "SELECT c.id, p.id
+             FROM runtime_events c
+             JOIN runtime_events p ON p.task_id=c.task_id
+               AND (p.actor='runtime' OR p.actor IS NULL)
+               AND p.type IN ('ANSWER_SUBMITTED','SYNTHESIS_RUNTIME_COMPOSED','SYNTHESIS_SUBMITTED')
+               AND json_type(p.payload_json,'$.text')='text'
+               AND json_extract(p.payload_json,'$.text') IN (?2,?3)
+               AND p.id<c.id AND p.created_at<=?4
+               AND p.id>COALESCE((SELECT max(previous.id) FROM runtime_events previous
+                   WHERE previous.task_id=c.task_id AND previous.id<c.id
+                     AND (previous.type='TASK_REOPENED' OR
+                       (previous.type='TASK_STATE_CHANGED'
+                        AND json_extract(previous.payload_json,'$.state')='COMPLETED'
+                       AND json_extract(previous.payload_json,'$.previous') IS NOT 'COMPLETED'))),0)
+               AND p.id=(SELECT max(last.id) FROM runtime_events last
+                 WHERE last.task_id=c.task_id AND (last.actor='runtime' OR last.actor IS NULL)
+                   AND last.type IN ('ANSWER_SUBMITTED','SYNTHESIS_RUNTIME_COMPOSED','SYNTHESIS_SUBMITTED')
+                   AND last.id<c.id AND last.created_at<=?4
+                   AND last.id>COALESCE((SELECT max(previous_last.id) FROM runtime_events previous_last
+                     WHERE previous_last.task_id=c.task_id AND previous_last.id<c.id
+                       AND (previous_last.type='TASK_REOPENED' OR
+                         (previous_last.type='TASK_STATE_CHANGED'
+                          AND json_extract(previous_last.payload_json,'$.state')='COMPLETED'
+                          AND json_extract(previous_last.payload_json,'$.previous') IS NOT 'COMPLETED'))),0))
+             WHERE c.task_id=?1 AND (c.actor='runtime' OR c.actor IS NULL) AND c.type='TASK_STATE_CHANGED'
+               AND json_extract(c.payload_json,'$.state')='COMPLETED'
+               AND json_extract(c.payload_json,'$.previous') IS NOT 'COMPLETED'
+               AND c.created_at<=?4
+             ORDER BY c.id, p.id",
+        )?
+        .query_map((task, text, plain_text, at), |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut cycles = candidates
+        .chunk_by(|a, b| a.0 == b.0)
+        .map(|cycle| (cycle[0].0, cycle.last().unwrap().1));
+    let Some((completion_id, source)) = cycles.next() else {
+        return Ok(None);
+    };
+    // A row can only belong to one completion generation. Repeated matching
+    // text in another generation is deliberately ambiguous, even though the
+    // latest source within this generation is safe to select.
+    if cycles.next().is_some() {
+        return Ok(None);
+    }
+    // A newer runtime may have emitted the explicit marker alongside the old
+    // assistant text. In that case the marker owns the identity; do not expose
+    // a second synthetic result for the same publication.
+    let marked: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM host_updates
+         WHERE session_id IN (SELECT acp_session_id FROM workspace_executions WHERE runtime_task_id=?1)
+           AND json_valid(update_json)
+           AND json_extract(update_json,'$.sessionUpdate')='workspace_result_snapshot'
+           AND json_extract(update_json,'$.resultSnapshot.sourceEventId')=?2)",
+        (task, source.to_string()),
+        |row| row.get(0),
+    )?;
+    if marked {
+        return Ok(None);
+    }
+    let version: i64 = db.query_row(
+        "SELECT count(*) FROM runtime_events
+         WHERE task_id=?1 AND type='TASK_STATE_CHANGED'
+           AND json_extract(payload_json,'$.state')='COMPLETED'
+           AND json_extract(payload_json,'$.previous') IS NOT 'COMPLETED'
+           AND id<=?2",
+        (task, completion_id),
+        |row| row.get(0),
+    )?;
+    Ok(Some(ResultSnapshot {
+        source_event_id: source.to_string(),
+        version: ver(version)?,
+    }))
+}
+
+fn legacy_history_available(db: &Connection, task: &str) -> CoreResult<bool> {
+    // Prepare once per history page. Old minimal fixtures/stores may not have
+    // this table or actor column; preparation failure disables the optional
+    // compatibility path without spending a VM step per assistant row.
+    let Ok(_) = db.prepare("SELECT actor FROM runtime_events LIMIT 0") else {
+        return Ok(false);
+    };
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='TASK_STATE_CHANGED' AND json_extract(payload_json,'$.state')='COMPLETED')", [task], |row| row.get(0))?)
+}
 /// The rows of `session` that one of `sqls` (one per display table, each through its (session, seq) index) selects,
 /// merged by sequence: ascending, or descending for a backward read. Each statement takes the session, its two
 /// position bounds `a` and `b` and the row limit.
@@ -898,12 +1002,73 @@ fn dispatch_route(
     }))
 }
 
+const DISPATCH_OUTCOME_SQL: &str = "SELECT DISTINCT type FROM runtime_events
+    WHERE task_id=?1 AND type IN ('WORKER_FAILED','WORKER_COMPLETED') AND actor='runtime'
+      AND json_valid(payload_json) AND json_extract(payload_json,'$.attempt_id')=?2
+      AND json_extract(payload_json,'$.assignment_ref')=?3 LIMIT 2";
+
+fn dispatch_label(
+    db: &Connection,
+    task: &str,
+    dispatch: &WorkerDispatch,
+) -> CoreResult<Option<String>> {
+    let identity = (task, &dispatch.attempt_id, &dispatch.worker_id);
+    // The delivery index narrows this to the attempt before extracting its profile and module IDs.
+    // Never hydrate the brief, the instructions or the report to display a worker name.
+    let label: Option<(String, String)> = db.query_row(
+        "SELECT json_extract(payload_json,'$.profile'),
+                (SELECT json_group_array(json_extract(m.value,'$.id'))
+                 FROM json_each(e.payload_json,'$.competency_modules') m WHERE m.type='object')
+         FROM runtime_events e WHERE task_id=?1 AND type='NATIVE_ATTEMPT_DELIVERY' AND actor='runtime'
+           AND json_valid(payload_json) AND json_extract(payload_json,'$.attempt')=?2
+           AND json_extract(payload_json,'$.assignment_ref')=?3 AND json_extract(payload_json,'$.role')='worker'
+           AND json_type(payload_json,'$.profile')='text' ORDER BY id LIMIT 1",
+        identity, |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    if let Some((role, modules)) = label.filter(|(role, _)| !role.is_empty()) {
+        let modules: Vec<Value> = serde_json::from_str(&modules)?;
+        return Ok(Some(
+            workspace_protocol::worker_labels::display_label(
+                role.strip_prefix("worker-").unwrap_or(&role),
+                modules.iter().filter_map(Value::as_str),
+            )
+            .into_owned(),
+        ));
+    }
+    Ok(None)
+}
+
+fn dispatch_outcome(
+    db: &Connection,
+    task: &str,
+    dispatch: &WorkerDispatch,
+) -> CoreResult<Option<String>> {
+    let outcomes = db
+        .prepare(DISPATCH_OUTCOME_SQL)?
+        .query_map((task, &dispatch.attempt_id, &dispatch.worker_id), |r| {
+            r.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if let [kind] = outcomes.as_slice() {
+        return Ok(Some(
+            if kind == "WORKER_FAILED" {
+                "failed"
+            } else {
+                "completed"
+            }
+            .into(),
+        ));
+    }
+    Ok(None)
+}
+
 fn display_row(
     db: &Connection,
     session: &str,
     runtime: &str,
     source: &Source,
     closed_replies: &mut HashMap<String, bool>,
+    legacy_enabled: bool,
 ) -> CoreResult<Option<HistoryRow>> {
     let (seq, kind, text, update, at, message) = source;
     // A worker's or reviewer's narration is not the task's conversation: it is read on that worker's own page. A row
@@ -928,16 +1093,30 @@ fn display_row(
     }
     let worker_dispatch = update_value
         .as_ref()
-        .filter(|update| update["sessionUpdate"] == "workspace_worker_dispatch")
+        .filter(|update| {
+            matches!(
+                field(update, "sessionUpdate"),
+                Some("workspace_worker_dispatch" | "workspace_worker_outcome")
+            )
+        })
         .and_then(|update| {
+            let update_only = update["sessionUpdate"] == "workspace_worker_outcome";
             Some(WorkerDispatch {
                 worker_id: field(update, "workerId")?.to_owned(),
                 attempt_id: field(update, "attemptId")?.to_owned(),
                 route: None,
+                role_label: None,
+                terminal_status: None,
+                update_only,
             })
         });
     let worker_dispatch = if let Some(mut dispatch) = worker_dispatch {
-        dispatch.route = dispatch_route(db, runtime, &dispatch.worker_id, &dispatch.attempt_id)?;
+        if !dispatch.update_only {
+            dispatch.route =
+                dispatch_route(db, runtime, &dispatch.worker_id, &dispatch.attempt_id)?;
+            dispatch.role_label = dispatch_label(db, runtime, &dispatch)?;
+        }
+        dispatch.terminal_status = dispatch_outcome(db, runtime, &dispatch)?;
         Some(dispatch)
     } else {
         None
@@ -977,7 +1156,18 @@ fn display_row(
     } else {
         (None, None)
     };
-    let (kind, text, status) = if closed.is_some() {
+    let (kind, text, status) = if update_value
+        .as_ref()
+        .is_some_and(|update| update["sessionUpdate"] == "workspace_result_snapshot")
+    {
+        (
+            "system".into(),
+            update_value
+                .as_ref()
+                .and_then(|update| update["text"].as_str().map(str::to_owned)),
+            None,
+        )
+    } else if closed.is_some() {
         (
             "system".into(),
             Some("Display update: Reply closed".into()),
@@ -1019,6 +1209,17 @@ fn display_row(
             None,
         )
     };
+    let legacy_snapshot = if legacy_enabled
+        && update_value
+            .as_ref()
+            .is_some_and(|update| update["sessionUpdate"] == "workspace_result_snapshot")
+    {
+        None
+    } else if legacy_enabled && kind == "assistant" {
+        legacy_result_snapshot(db, runtime, text.as_deref(), at)?
+    } else {
+        None
+    };
     let mut item = HistoryRow {
         history_id: format!(
             "wh_{}",
@@ -1033,6 +1234,16 @@ fn display_row(
         availability: "available".into(),
         worker_dispatch,
         verification_start,
+        result_snapshot: update_value
+            .as_ref()
+            .and_then(|update| {
+                let snapshot = update.get("resultSnapshot")?;
+                Some(ResultSnapshot {
+                    source_event_id: snapshot.get("sourceEventId")?.as_str()?.to_owned(),
+                    version: ver(snapshot.get("version")?.as_str()?.parse::<i64>().ok()?).ok()?,
+                })
+            })
+            .or(legacy_snapshot),
         reply_turn,
         reply_closed,
         question_context_sequence: None,
@@ -1143,10 +1354,17 @@ pub(super) fn page(db: &Connection, project: &str, p: &Page) -> CoreResult<ReadP
     let mut bytes = 256;
     let mut question_narration = LegacyQuestionNarration::new(db)?;
     let mut closed_replies = HashMap::new();
+    let legacy_enabled = legacy_history_available(db, &runtime)?;
     for source in rows.iter().take(p.limit as usize) {
         if !question_narration.hidden(db, session, &runtime, source)? {
-            if let Some(mut item) = display_row(db, session, &runtime, source, &mut closed_replies)?
-            {
+            if let Some(mut item) = display_row(
+                db,
+                session,
+                &runtime,
+                source,
+                &mut closed_replies,
+                legacy_enabled,
+            )? {
                 item.question_context_sequence =
                     question_narration.context(db, session, &runtime, source)?;
                 if !fits(&mut items, &mut bytes, item)? {
@@ -1235,10 +1453,17 @@ pub(super) fn earlier(
     let mut bytes = 256;
     let mut question_narration = LegacyQuestionNarration::new(db)?;
     let mut closed_replies = HashMap::new();
+    let legacy_enabled = legacy_history_available(db, &runtime)?;
     for source in rows.iter().take(p.limit as usize) {
         if !question_narration.hidden(db, session, &runtime, source)? {
-            if let Some(mut item) = display_row(db, session, &runtime, source, &mut closed_replies)?
-            {
+            if let Some(mut item) = display_row(
+                db,
+                session,
+                &runtime,
+                source,
+                &mut closed_replies,
+                legacy_enabled,
+            )? {
                 item.question_context_sequence =
                     question_narration.context(db, session, &runtime, source)?;
                 if !fits(&mut items, &mut bytes, item)? {
@@ -1704,6 +1929,61 @@ mod tests {
                 "{done}"
             );
         }
+    }
+
+    #[test]
+    fn historical_dispatch_role_and_terminal_status_survive_a_retry() {
+        let db = retained(0);
+        db.execute_batch(crate::store::schema::READ_INDEXES)
+            .unwrap();
+        db.execute_batch("DELETE FROM host_updates;
+          INSERT INTO acp_host_sessions VALUES ('s','/p','r','{\"name\":\"cortex-native\"}','{}','[]','now',NULL);
+          INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at) VALUES
+          ('r','NATIVE_ATTEMPT_DELIVERY','runtime','{\"role\":\"worker\",\"profile\":\"worker-general\",\"attempt\":\"old\",\"assignment_ref\":\"a\",\"competency_modules\":[{\"id\":\"data\"},{\"id\":\"mobile\"}]}','now'),
+          ('r','WORKER_COMPLETED','runtime','{\"attempt_id\":\"new\",\"assignment_ref\":\"a\"}','now'),
+          ('r','WORKER_COMPLETED','runtime','{\"attempt_id\":\"old\",\"assignment_ref\":\"b\"}','now');").unwrap();
+        crate::workspace::record_worker_conversation_dispatch_tx(&db, "r", "a", "old", "now")
+            .unwrap();
+        let request = Page {
+            target: "t".into(),
+            cursor: None,
+            limit: 10,
+        };
+        let before = page(&db, "p", &request).unwrap();
+        let first = before.items[0].worker_dispatch.as_ref().unwrap();
+        assert_eq!(first.role_label.as_deref(), Some("Mobile + Data developer"));
+        assert!(first.terminal_status.is_none());
+        db.execute("INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+            VALUES ('r','WORKER_FAILED','runtime','{\"attempt_id\":\"old\",\"assignment_ref\":\"a\"}','now')", []).unwrap();
+        crate::workspace::record_worker_conversation_outcome_tx(&db, "r", "a", "old").unwrap();
+        crate::workspace::record_worker_conversation_dispatch_tx(&db, "r", "a", "new", "now")
+            .unwrap();
+        let after = page(&db, "p", &request).unwrap();
+        let historical = after.items[0].worker_dispatch.as_ref().unwrap();
+        assert_eq!(historical.terminal_status.as_deref(), Some("failed"));
+        assert_eq!(historical.role_label, first.role_label);
+        let tail = page(
+            &db,
+            "p",
+            &Page {
+                cursor: before.tail_cursor,
+                ..request
+            },
+        )
+        .unwrap();
+        let marker = tail.items[0].worker_dispatch.as_ref().unwrap();
+        assert!(marker.update_only);
+        assert_eq!(
+            (&marker.worker_id, &marker.attempt_id),
+            (&first.worker_id, &first.attempt_id)
+        );
+        assert_eq!(marker.terminal_status.as_deref(), Some("failed"));
+        let retry = tail.items[1].worker_dispatch.as_ref().unwrap();
+        assert!(!retry.update_only && retry.role_label.is_none());
+        assert_eq!(retry.terminal_status.as_deref(), Some("completed"));
+        db.execute("INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+            VALUES ('r','WORKER_COMPLETED','runtime','{\"attempt_id\":\"old\",\"assignment_ref\":\"a\"}','now')", []).unwrap();
+        assert!(dispatch_outcome(&db, "r", first).unwrap().is_none());
     }
 
     #[test]

@@ -353,7 +353,8 @@ fn validate_result_with(
         Err(error)
             if matches!(
                 error.code(),
-                "invalid_check_retraction" | "invalid_check_supersession"
+                "invalid_check_retraction"
+                    | "invalid_check_supersession"
                     | "invalid_replacement_proposal"
             ) =>
         {
@@ -497,9 +498,7 @@ fn validate_replacement_proposals(
                     && candidate["outcome"] == "passed"
                     && candidate["evidence_strength"] == "verified"
                     && candidate["revision_binding"]["kind"] == "checkout"
-                    && checkout_digest.is_some_and(|digest| {
-                        candidate["revision_digest"] == digest
-                    })
+                    && checkout_digest.is_some_and(|digest| candidate["revision_digest"] == digest)
             })
             .collect();
         let Some(target) = targets.first() else {
@@ -1978,8 +1977,10 @@ pub(super) fn refusal_reply_with(code: &str, missing: Option<Vec<String>>) -> Va
         "tool_blocker_evidence_required" => Some("blocker.capability"),
         "objective_partial_blocker_required" => Some("objective_status"),
         "review_goal_coverage_required" => Some("goal_coverage"),
-        "invalid_replacement_decision" | "replacement_decision_duplicate"
-        | "replacement_decision_not_bound" | "replacement_review_pending"
+        "invalid_replacement_decision"
+        | "replacement_decision_duplicate"
+        | "replacement_decision_not_bound"
+        | "replacement_review_pending"
         | "replacement_review_rejected" => Some("replacement_decisions"),
         "native_summary_required" => Some("summary"),
         "invalid_publication" => Some("report_title"),
@@ -1990,7 +1991,8 @@ pub(super) fn refusal_reply_with(code: &str, missing: Option<Vec<String>>) -> Va
         | "check_blocker_required"
         | "failed_check_repair_required"
         | "invalid_check_retraction"
-        | "invalid_check_supersession" | "invalid_replacement_proposal" => Some("checks"),
+        | "invalid_check_supersession"
+        | "invalid_replacement_proposal" => Some("checks"),
         _ => None,
     };
     if let Some(field) = field {
@@ -2618,11 +2620,18 @@ fn submit_once(
             // Refuse an incomplete decision before binding its key or publishing
             // the report. Core rechecks the proposal when the verdict commits.
             let revision = lifecycle::domain::task_tx(db, &i.task)?.1;
-            let mut decision = json!({"verdict":args["verdict"].as_str().unwrap_or("").to_ascii_uppercase()});
+            let mut decision =
+                json!({"verdict":args["verdict"].as_str().unwrap_or("").to_ascii_uppercase()});
             if let Some(items) = args.get("replacement_decisions") {
                 decision["replacement_decisions"] = items.clone();
             }
-            lifecycle::review::validate_replacement_decisions_tx(db, &i.task, assignment, revision, &mut decision)?;
+            lifecycle::review::validate_replacement_decisions_tx(
+                db,
+                &i.task,
+                assignment,
+                revision,
+                &mut decision,
+            )?;
         }
         Ok(())
     })?;
@@ -3012,7 +3021,8 @@ mod refusal_limit_tests {
     }
 
     #[tokio::test]
-    async fn native_submission_hands_two_exact_replacements_to_review_but_refuses_a_second_criterion() {
+    async fn native_submission_hands_two_exact_replacements_to_review_but_refuses_a_second_criterion(
+    ) {
         use std::io::Write;
 
         for unresolved_a2 in [false, true] {
@@ -3030,7 +3040,9 @@ mod refusal_limit_tests {
                     VALUES ('t',1,'work','worker-backend-dev','Check criteria','[]','[]','execution','running','a',NULL)", [])?;
                 channels::issue_tx(db, "t", &owner, channels::Principal::Worker { assignment: "a" })
             }).unwrap();
-            store.write(|db| channels::bind_session_tx(db, &worker, "fixture-session")).unwrap();
+            store
+                .write(|db| channels::bind_session_tx(db, &worker, "fixture-session"))
+                .unwrap();
             let identity = store
                 .read(|db| channels::authenticate(db, &worker.channel_id, worker.secret(), true))
                 .unwrap();
@@ -3041,13 +3053,20 @@ mod refusal_limit_tests {
             cortex_core::store::locks::private_directory(out.parent().unwrap(), true).unwrap();
             cortex_core::store::locks::private_directory(&out, true).unwrap();
             let mut checks = Vec::new();
-            for (id, exit) in [("a1-first", 1), ("a1-second", 1), ("a1-corrected", 0), ("a2-failed", 1)] {
+            for (id, exit) in [
+                ("a1-first", 1),
+                ("a1-second", 1),
+                ("a1-corrected", 0),
+                ("a2-failed", 1),
+            ] {
                 if id == "a2-failed" && !unresolved_a2 {
                     continue;
                 }
                 let reference = format!("native-command:{id}");
                 let filename = format!("{id}.bin");
-                let mut file = cortex_core::store::locks::open_private(&out.join(&filename), true, false).unwrap();
+                let mut file =
+                    cortex_core::store::locks::open_private(&out.join(&filename), true, false)
+                        .unwrap();
                 file.write_all(id.as_bytes()).unwrap();
                 file.sync_all().unwrap();
                 let receipt = json!({"tool_call_ref":reference,"argv":["cargo","test","--test",id],
@@ -3069,63 +3088,87 @@ mod refusal_limit_tests {
                 }
                 checks.push(check);
             }
-            let skeleton = cortex_core::assignment_brief::skeleton("worker-backend-dev", "execution");
+            let skeleton =
+                cortex_core::assignment_brief::skeleton("worker-backend-dev", "execution");
             let mut report = String::from("# Check results\n");
             for section in skeleton["sections"].as_array().unwrap() {
-                report.push_str(&format!("\n{}\n\nRetained fixture observations.\n",
-                    section["heading"].as_str().unwrap()));
+                report.push_str(&format!(
+                    "\n{}\n\nRetained fixture observations.\n",
+                    section["heading"].as_str().unwrap()
+                ));
             }
             let args = json!({"request_key":"submit","report":report,"summary":"Retained check observations.",
                 "checks":checks});
-            let submitted = submit(&store, &worker, &identity, &args, copy_evidence(&evidence), &[]);
+            let submitted = submit(
+                &store,
+                &worker,
+                &identity,
+                &args,
+                copy_evidence(&evidence),
+                &[],
+            );
             if unresolved_a2 {
                 assert_eq!(submitted.unwrap_err().code(), "open_failed_check");
                 let items = refusal_missing(&store, &worker, &identity, &args, "open_failed_check")
-                    .unwrap().join("\n");
+                    .unwrap()
+                    .join("\n");
                 assert!(items.contains("native-command:a2-failed"), "{items}");
-                store.read(|db| {
-                    let (status, result): (String, Option<String>) = db.query_row(
-                        "SELECT status,result_json FROM runtime_nodes WHERE assignment_ref='a'",
-                        [], |r| Ok((r.get(0)?, r.get(1)?)),
-                    )?;
-                    assert_eq!(status, "running");
-                    assert!(result.is_none());
-                    Ok(())
-                }).unwrap();
+                store
+                    .read(|db| {
+                        let (status, result): (String, Option<String>) = db.query_row(
+                            "SELECT status,result_json FROM runtime_nodes WHERE assignment_ref='a'",
+                            [],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )?;
+                        assert_eq!(status, "running");
+                        assert!(result.is_none());
+                        Ok(())
+                    })
+                    .unwrap();
             } else {
                 let submitted = submitted.unwrap();
                 assert_eq!(submitted["outcome"], "recorded");
                 assert_eq!(submitted["certified"], false);
-                store.write(|db| {
-                    let (status, raw): (String, String) = db.query_row(
-                        "SELECT status,result_json FROM runtime_nodes WHERE assignment_ref='a'",
-                        [], |r| Ok((r.get(0)?, r.get(1)?)),
-                    )?;
-                    let result: Value = serde_json::from_str(&raw)?;
-                    assert_eq!(status, "completed");
-                    assert_eq!(result["checks"][0]["outcome"], "failed");
-                    assert_eq!(result["checks"][1]["outcome"], "failed");
-                    assert_eq!(result["checks"][2]["outcome"], "passed");
-                    completion::add_review_tx(db, "t", &evidence)?;
-                    let packet = crate::native_driver::review_packet::draft_for_test(
-                        db, "t", "_review_1", root.clone(), copy_evidence(&evidence),
-                    )?;
-                    let replacement = &packet["replacement_reviews"];
-                    assert_eq!(replacement["status"], "pending");
-                    let items = replacement["items"].as_array().unwrap();
-                    assert_eq!(items.len(), 2);
-                    for (item, failed) in items.iter().zip(["native-command:a1-first", "native-command:a1-second"]) {
-                        assert_eq!(item["criterion"], "A1");
-                        assert_eq!(item["failed_receipt"], failed);
-                        assert_eq!(item["corrected_receipt"], "native-command:a1-corrected");
-                        assert_eq!(item["assignment_ref"], "a");
-                        assert_eq!(item["project_digest"], digest);
-                        assert_eq!(item["revision"], 1);
-                        assert_eq!(item["report_ref"], submitted["report_ref"]);
-                        assert_eq!(item["report_digest"], result["report_digest"]);
-                    }
-                    Ok(())
-                }).unwrap();
+                store
+                    .write(|db| {
+                        let (status, raw): (String, String) = db.query_row(
+                            "SELECT status,result_json FROM runtime_nodes WHERE assignment_ref='a'",
+                            [],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )?;
+                        let result: Value = serde_json::from_str(&raw)?;
+                        assert_eq!(status, "completed");
+                        assert_eq!(result["checks"][0]["outcome"], "failed");
+                        assert_eq!(result["checks"][1]["outcome"], "failed");
+                        assert_eq!(result["checks"][2]["outcome"], "passed");
+                        completion::add_review_tx(db, "t", &evidence)?;
+                        let packet = crate::native_driver::review_packet::draft_for_test(
+                            db,
+                            "t",
+                            "_review_1",
+                            root.clone(),
+                            copy_evidence(&evidence),
+                        )?;
+                        let replacement = &packet["replacement_reviews"];
+                        assert_eq!(replacement["status"], "pending");
+                        let items = replacement["items"].as_array().unwrap();
+                        assert_eq!(items.len(), 2);
+                        for (item, failed) in items
+                            .iter()
+                            .zip(["native-command:a1-first", "native-command:a1-second"])
+                        {
+                            assert_eq!(item["criterion"], "A1");
+                            assert_eq!(item["failed_receipt"], failed);
+                            assert_eq!(item["corrected_receipt"], "native-command:a1-corrected");
+                            assert_eq!(item["assignment_ref"], "a");
+                            assert_eq!(item["project_digest"], digest);
+                            assert_eq!(item["revision"], 1);
+                            assert_eq!(item["report_ref"], submitted["report_ref"]);
+                            assert_eq!(item["report_digest"], result["report_digest"]);
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
             }
             drop(store);
             std::fs::remove_dir_all(root).unwrap();

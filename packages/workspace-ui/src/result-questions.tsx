@@ -1,18 +1,23 @@
+import { moveSideChatText } from "./composer";
+import { createLocalInput, taskDraftScope } from "./local-drafts";
+import { autoGrow } from "./autogrow";
+import { I } from "./kit";
+import { exceedsTextLimit, PASTE_ATTACH_CHARS } from "./attachments";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, type Accessor } from "solid-js";
 import type { ResultBinding, ResultQaPort, SideChatEntry } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
-import { reworkBinding, type SessionModel } from "./session-model";
-import { acceptBlocked } from "./review-model";
+import type { SessionModel } from "./session-model";
+import { changesOffered, stale } from "./review-model";
 import { ResultText } from "./result-text";
 import { sideChatReason } from "./side-chat";
 
 type Attempt = { pending: boolean; question: string; requestId: string };
-type Target = ResultBinding & { version: number };
+export type ResultChatTarget = ResultBinding & { version: number };
 export const resultKey = (binding: ResultBinding) => JSON.stringify([binding.taskId, binding.sourceVersion, binding.digest]);
 const sessions = new WeakMap<ResultQaPort, Map<string, Attempt>>();
 const changes = new WeakMap<ResultQaPort, ReturnType<typeof createSignal<number>>>();
 
-export function createResultQuestions(port: ResultQaPort | undefined, target: Accessor<Target | null>, active: Accessor<boolean>, onLocalAsk: () => void) {
+function createResultQuestions(port: ResultQaPort | undefined, target: Accessor<ResultChatTarget>) {
   const [entries, setEntries] = createSignal<SideChatEntry[]>([]);
   const [error, setError] = createSignal("");
   const [pending, setPending] = createSignal(false);
@@ -22,10 +27,10 @@ export function createResultQuestions(port: ResultQaPort | undefined, target: Ac
   const updated = port && (changes.get(port) ?? createSignal(0));
   if (port && attempts && updated) { sessions.set(port, attempts); changes.set(port, updated); }
   createEffect(on(key, () => { setEntries([]); setError(""); }));
-  createEffect(on([key, active, retry, () => updated?.[0]()], () => {
+  createEffect(on([key, retry, () => updated?.[0]()], () => {
     const binding = target(), scope = key();
     setPending(!!scope && !!attempts?.get(scope)?.pending);
-    if (!port || !binding || !active()) return;
+    if (!port || !binding) return;
     let alive = true, timer: ReturnType<typeof setTimeout>;
     onCleanup(() => { alive = false; clearTimeout(timer); });
     const { taskId, sourceVersion, digest } = binding;
@@ -62,7 +67,6 @@ export function createResultQuestions(port: ResultQaPort | undefined, target: Ac
       const requestId = draftVersion ?? (previous?.question === question ? previous.requestId : crypto.randomUUID());
       const attempt = { pending: true, question, requestId };
       attempts.set(scope, attempt); setPending(true); setError("");
-      if (active()) onLocalAsk();
       try {
         const { taskId, sourceVersion, digest } = t;
         const reply = await port.ask({ taskId, sourceVersion, digest, question, requestId });
@@ -75,10 +79,8 @@ export function createResultQuestions(port: ResultQaPort | undefined, target: Ac
     },
   };
 }
-export type ResultQuestions = ReturnType<typeof createResultQuestions>;
 
-/** An imperative only offers the owner a button. It never changes what Enter sends. */
-export function suggestsEdit(question: string) {
+function suggestsEdit(question: string) {
   if (question.includes("?")) return false;
   const words = question.trim().toLowerCase().split(/[\s,.!:]+/u);
   const verb = ["please", "пожалуйста"].includes(words[0]) ? words[1] : words[0];
@@ -86,37 +88,69 @@ export function suggestsEdit(question: string) {
     "исправь", "исправьте", "измени", "измените", "добавь", "добавьте",
     "удали", "удалите", "переименуй", "переименуйте", "замени", "замените"].includes(verb);
 }
-export function ResultQuestionHistory(props: { discussion: ResultQuestions; model: Accessor<SessionModel> }) {
+
+export function ResultChat(props: { target: Accessor<ResultChatTarget>; model: Accessor<SessionModel>; close: () => void; stageChange: (text: string) => boolean; generalChat?: () => void }) {
   const ws = useWs();
-  const [sending, setSending] = createSignal(false);
-  const [problem, setProblem] = createSignal("");
-  const available = () => !acceptBlocked(props.model().view.task) && reworkBinding(props.model().view, true);
-  function reopen(question: string) {
-    const target = q.target(), bound = available();
-    if (!target || !bound || sending() || ws.gate("rework_task")) return;
-    const send = async () => {
-      const now = q.target(), current = available();
-      if (!now || !current || resultKey(now) !== resultKey(target) || current.expectedVersion !== bound.expectedVersion || sending()) return false;
-      setSending(true); setProblem("");
-      try {
-        const receipt = await ws.run({ type: "rework_task", taskId: target.taskId, ...bound, resultVersion: target.sourceVersion, resultDigest: target.digest, text: question });
-        if (!receipt.ok && q.key() === resultKey(target)) setProblem(receipt.message);
-        return receipt.ok;
-      } finally { setSending(false); }
-    };
-    if (props.model().view.task.reworkWarnings?.includes("dependents_started")) ws.open({ kind: "confirm", title: "Return this task for rework?", note: "Dependent sprint tasks already started using the old result.", action: "Send and reopen", go: send });
-    else void send();
-  }
-  const q = props.discussion;
-  return <Show when={q.entries().length}><section class="result-questions" aria-label={`${ws.t("resultQuestionsTitle")} v${q.target()?.version}`}>
-    <h3>{ws.t("resultQuestionsTitle")} v{q.target()?.version}</h3>
-    <For each={q.entries()}>{entry => <article>
-      <p class="ws-result-question">{entry.question}</p>
-      <Show when={entry.state === "done"}><ResultText breaks text={entry.answer ?? ""} /></Show>
-      <Show when={entry.state === "running"}><span role="status">Answering…</span></Show>
-      <Show when={entry.state === "failed" || entry.state === "interrupted"}><p>{sideChatReason(entry)}</p></Show>
-      <Show when={available() && suggestsEdit(entry.question)}><button type="button" class="btn btn-line btn-sm" {...ws.needs("rework_task")} disabled={sending()} onClick={() => reopen(entry.question)}>{ws.t("resultReopenWith")}</button></Show>
-    </article>}</For>
-    <Show when={problem()}><p role="alert">{problem()}</p></Show>
-  </section></Show>;
+  const q = createResultQuestions(ws.store.resultQa, props.target);
+  const scope = () => {
+    const view = props.model().view, result = props.target();
+    return [...taskDraftScope(view.task, view.machine.id), "result-question", result.sourceVersion, result.digest];
+  };
+  const draft = createLocalInput(ws.localDrafts, scope);
+  const [fallback, setFallback] = createSignal("");
+  const key = () => JSON.stringify(scope());
+  createEffect(on(key, k => setFallback(ws.drafts.get(k) ?? "")));
+  const text = () => draft.enabled() ? draft.text() : fallback();
+  const write = (value: string) => {
+    if (draft.enabled()) draft.set(value);
+    else { ws.drafts.set(key(), value); setFallback(value); }
+  };
+  const available = () => {
+    const task = props.model().view.task, selected = props.target();
+    return task.id === selected.taskId && task.result?.sourceVersion === selected.sourceVersion && task.result.digest === selected.digest && !stale(task);
+  };
+  const [moveError, setMoveError] = createSignal("");
+  const canRequestChanges = () => available() && changesOffered(props.model().view.task) && !props.model().view.task.reviewActions?.pending && !ws.gate("request_changes");
+  const stageChange = (question: string) => {
+    if (!canRequestChanges() || !props.stageChange(question)) setMoveError("The changes composer is unavailable. The question is still here.");
+  };
+  const moveLongText = () => {
+    if (!available() || q.pending()) return;
+    const reason = moveSideChatText(ws, props.target().taskId, text(), () => { write(""); props.close(); });
+    if (reason) setMoveError(reason);
+  };
+  const tooLong = () => exceedsTextLimit(text(), PASTE_ATTACH_CHARS);
+  const send = async () => {
+    if (!available() || !text().trim() || tooLong() || q.pending()) return;
+    const value = text(), k = key(), saved = draft.snapshot();
+    if (await q.ask(value, saved?.version)) {
+      if (saved) saved.confirm();
+      else if (ws.drafts.get(k) === value) { ws.drafts.delete(k); if (key() === k) setFallback(""); }
+    }
+  };
+  let input: HTMLTextAreaElement | undefined;
+  createEffect(on(props.target, () => queueMicrotask(() => input?.focus())));
+  const label = () => ws.t("askAboutResult") + " v" + props.target().version;
+  return <section class="sidechat sidechat-docked" aria-label={label()}>
+    <header class="sidechat-head"><strong class="sidechat-title">{label()}</strong>
+      <Show when={props.generalChat}><button type="button" class="lnk" onClick={props.generalChat}>Task side chat</button></Show>
+    </header>
+    <div class="sidechat-log result-questions" aria-live="polite">
+      <For each={q.entries()}>{entry => <article class="sidechat-entry"><p class="sidechat-author">You</p><p class="sidechat-q">{entry.question}</p>
+        <Show when={entry.state === "done"}><div class="sidechat-a"><ResultText breaks text={entry.answer ?? ""} /></div></Show>
+        <Show when={entry.state === "running"}><p role="status">Answering…</p></Show>
+        <Show when={entry.state === "failed" || entry.state === "interrupted"}><p>{sideChatReason(entry)}</p></Show>
+        <Show when={canRequestChanges() && suggestsEdit(entry.question)}><button type="button" class="btn btn-line btn-sm" onClick={() => stageChange(entry.question)}>Draft these changes…</button></Show>
+      </article>}</For>
+    </div>
+    <Show when={q.error()}><p role="alert">{q.error()} <button type="button" class="lnk" onClick={q.retry}>{ws.t("resultQuestionsRefresh")}</button></p></Show>
+    <Show when={!available()}><p role="status">{ws.t("resultQuestionsUnavailable")}</p></Show>
+    <Show when={moveError()}><p role="alert">{moveError()}</p></Show>
+    <Show when={tooLong()}><p role="status">{ws.t("resultQuestionLimit")} <button type="button" class="lnk" disabled={!available() || q.pending()} onClick={moveLongText}>Move text to task message</button></p></Show>
+    <form class="sidechat-form" onSubmit={e => { e.preventDefault(); void send(); }}>
+      <textarea class="inp" rows={2} ref={el => { input = el; autoGrow(el, text); }} aria-label={label()} placeholder={label()} value={text()}
+        onInput={e => write(e.currentTarget.value)} onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send(); } }} />
+      <button class="btn btn-primary btn-sm" aria-label="Ask" type="submit" disabled={!available() || !text().trim() || q.pending() || tooLong()}><I n="send" s={14} /></button>
+    </form>
+  </section>;
 }

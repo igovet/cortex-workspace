@@ -253,7 +253,7 @@ fn host(cli: &Cli) -> Res<i32> {
     }
     if matches!(
         cli.flag("only"),
-        Some("baseline" | "typography" | "conversation-workers")
+        Some("baseline" | "typography" | "conversation-workers" | "review-history")
     ) {
         let mask = tmp.0.join("empty");
         std::fs::create_dir(&mask).map_err(|e| e.to_string())?;

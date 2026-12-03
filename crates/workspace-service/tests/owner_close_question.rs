@@ -23,8 +23,7 @@ fn temp_root() -> Scratch {
     scratch
 }
 
-#[tokio::test]
-async fn coordinator_typed_close_is_terminal_and_idempotent_through_service() {
+async fn run_close_case(normal_post_verification: bool, planning: bool, stale: bool) {
     let scratch = temp_root();
     let base = &scratch.0;
     let root = base.join("repo");
@@ -58,6 +57,12 @@ async fn coordinator_typed_close_is_terminal_and_idempotent_through_service() {
         cortex_core::OpenMode::Initialize,
     )
     .unwrap();
+    let revision = if normal_post_verification { 26 } else { 119 };
+    let state = if normal_post_verification && !planning {
+        "RECONCILING"
+    } else {
+        "PLANNING"
+    };
     store
         .write(|db| {
             db.execute(
@@ -69,7 +74,7 @@ async fn coordinator_typed_close_is_terminal_and_idempotent_through_service() {
                 [root.to_str().unwrap()],
             )?;
             db.execute(
-                "INSERT INTO runtime_tasks(task_id,state,goal,blocker,synthesis,revision,created_at,updated_at) VALUES ('r1','PLANNING','Typed close','project_unobservable_too_many_paths','unverified: project_unobservable_too_many_paths',119,'now','now')",
+                &format!("INSERT INTO runtime_tasks(task_id,state,goal,blocker,synthesis,revision,created_at,updated_at) VALUES ('r1','{state}','Typed close','project_unobservable_too_many_paths','unverified: project_unobservable_too_many_paths',{revision},'now','now')"),
                 [],
             )?;
             db.execute(
@@ -94,13 +99,26 @@ async fn coordinator_typed_close_is_terminal_and_idempotent_through_service() {
                 "TASK_CREATED",
                 json!({"execution_host":"rust"}),
             )?;
+            if normal_post_verification {
+                let verification_event = cortex_core::lifecycle::event_tx(db, "r1", "VERIFICATION_PASSED",
+                    json!({"revision":26,"revision_digest":"a".repeat(64)}))?;
+                cortex_core::lifecycle::event_tx(db, "r1", "VERIFIED_OUTCOMES_PENDING",
+                    json!({"revision":26,"verification_event":verification_event,"outcomes":[{"id":"cleanup","status":"deferred"}]}))?;
+                if stale {
+                    cortex_core::lifecycle::event_tx(db, "r1", "USER_STEERING", json!({"revision":26}))?;
+                }
+            }
             cortex_core::lifecycle::skill_proposals::request(
                 db,
                 &root,
                 "r1",
                 "coord-channel",
                 "coord-close",
-                &json!({"question":"Close this task?","options":["Close task as is","Continue working"],"recommended":1,"owner_action":"close_as_is"}),
+                &if normal_post_verification {
+                    json!({"question":"Всё сделано и проверено. Закрываем задачу?","options":["Закрыть задачу","Удалить тестовые записи из production, потом закрыть","Продолжить работу"],"recommended": if state == "PLANNING" { 3 } else { 1 }})
+                } else {
+                    json!({"question":"Close this task?","options":["Close task as is","Continue working"],"recommended":1,"owner_action":"close_as_is"})
+                },
             )?;
             Ok(())
         })
@@ -116,7 +134,40 @@ async fn coordinator_typed_close_is_terminal_and_idempotent_through_service() {
         .unwrap_or_else(|error| panic!("list failed: {error}"));
     let decision = &listed["items"][0];
     assert_eq!(decision["askedBy"], "coordinator", "{listed}");
+    if normal_post_verification && stale {
+        assert!(
+            decision.get("ownerAction").is_none(),
+            "stale evidence must not gain close semantics: {listed}"
+        );
+        assert!(
+            decision["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|option| option.get("action").is_none()),
+            "{listed}"
+        );
+        service.stop().await.unwrap();
+        return;
+    }
     assert_eq!(decision["ownerAction"], "close_as_is", "{listed}");
+    assert_eq!(
+        decision["options"].as_array().unwrap().len(),
+        if normal_post_verification { 3 } else { 2 },
+        "{listed}"
+    );
+    if normal_post_verification {
+        let options = decision["options"].as_array().unwrap();
+        assert_eq!(options[0]["action"], "close_as_is", "{listed}");
+        assert!(
+            options[1].get("action").is_none(),
+            "deferred cleanup must not close: {listed}"
+        );
+        assert!(
+            options[2].get("action").is_none(),
+            "continue must not close: {listed}"
+        );
+    }
     let option = decision["options"]
         .as_array()
         .unwrap()
@@ -171,7 +222,7 @@ async fn coordinator_typed_close_is_terminal_and_idempotent_through_service() {
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            assert_eq!(limitation, ("unverified: project_unobservable_too_many_paths".to_owned(), 119));
+            assert_eq!(limitation, ("unverified: project_unobservable_too_many_paths".to_owned(), revision));
             let questions: i64 = db.query_row(
                 "SELECT count(*) FROM runtime_events WHERE task_id='r1' AND type='USER_QUESTION_REQUESTED'",
                 [],
@@ -194,4 +245,24 @@ async fn coordinator_typed_close_is_terminal_and_idempotent_through_service() {
         })
         .unwrap();
     service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn coordinator_typed_close_is_terminal_and_idempotent_through_service() {
+    run_close_case(false, false, false).await;
+}
+
+#[tokio::test]
+async fn coordinator_normal_post_verification_close_is_terminal_and_idempotent_through_service() {
+    run_close_case(true, false, false).await;
+}
+
+#[tokio::test]
+async fn coordinator_normal_post_verification_close_is_allowed_in_planning_state() {
+    run_close_case(true, true, false).await;
+}
+
+#[tokio::test]
+async fn coordinator_stale_verification_does_not_gain_close_semantics() {
+    run_close_case(true, false, true).await;
 }

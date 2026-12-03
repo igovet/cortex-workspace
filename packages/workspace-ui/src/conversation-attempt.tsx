@@ -86,16 +86,18 @@ function AttemptEvidence(props: { w: Worker; state: OpenState; scope: string }) 
   </div>;
 }
 
-export function ConversationAttempt(props: { row: Dispatch; worker?: Worker; identityConflict: boolean; machine: string; taskId: string; now: number; state: OpenState }) {
+export function ConversationAttempt(props: { row: Dispatch; worker?: Worker; machine: string; taskId: string; now: number; state: OpenState }) {
   const ws = useWs();
   const routes = useTaskRoutes(() => ({ machine: props.machine, id: props.taskId }));
   const w = () => props.worker;
-  const name = () => w() ? workerLabel(w()!) : "Worker";
+  const name = () => workerLabel(w() ?? {role: props.row.roleLabel ?? "Worker"});
   const attempt = () => w()?.attempt;
   const route = () => ws.route(props.row.route ?? null);
   const suffix = () => (attempt()?.of ?? 0) > 1 || (attempt()?.n ?? 0) > 1 ? ", attempt " + attempt()!.n : "";
   const face = () => {
     const worker = w();
+    const terminal = props.row.terminalStatus;
+    if (terminal && (worker?.stale || terminal !== worker?.status)) return workerFace(terminal);
     if (!worker || worker.stale) return workerFace("unknown");
     if (worker.result?.objectiveStatus === "partial") return { label: "Partially delivered", tone: "st-warn" };
     return workerState(worker);
@@ -108,7 +110,7 @@ export function ConversationAttempt(props: { row: Dispatch; worker?: Worker; ide
   const open = () => props.state.is(props.row.id);
   const toggle = () => props.state.toggle(props.row.id);
   return <ActivityDisclosure class="conversation-attempt" workerId={props.row.workerId} label={name() + " attempt"}
-    name={name() + suffix()} to={props.identityConflict ? undefined : routes.workers(props.row.workerId)} route={route()} status={face().label} tone={face().tone}
+    name={name() + suffix()} to={w() ? routes.workers(props.row.workerId) : undefined} route={route()} status={face().label} tone={face().tone}
     time={timing()} open={open()} toggle={toggle}>
     <Show when={w()} fallback={<p class="attempt-empty">This attempt’s details are unavailable.</p>}>
       {worker => <AttemptEvidence w={worker()} state={props.state} scope={props.row.id} />}

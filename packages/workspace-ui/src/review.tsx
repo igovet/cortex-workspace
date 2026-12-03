@@ -236,7 +236,7 @@ function AcceptBlockerBody(props: { m: SessionModel; id?: string }) {
 }
 
 /** The decision on a result, at the top of Changes: the version, its checks, Request changes and Accept, in one row. */
-export function ReviewBar(props: { m: SessionModel }) {
+export function ReviewBar(props: { requestChanges?: () => void; m: SessionModel }) {
   const ws = useWs();
   const why = createUniqueId();
   const t = () => props.m.view.task;
@@ -256,7 +256,7 @@ export function ReviewBar(props: { m: SessionModel }) {
       <span class={`st ${failed() ? "st-bad" : allPassed() ? "st-ok" : "st-idle"}`}><I n={failed() ? "x-circle" : allPassed() ? "check-circle" : "circle"} s={12} />{checksLine(r().checks)}</span></>} hint={hint()}>
       <Show when={contained() && t().status === "ready_to_merge"}><A class="btn btn-primary" to={ready()}>Review closure</A></Show>
       <Show when={!contained() && reviewActionsShown(props.m) && !stale(t())}>
-        <Show when={reviewing() && t().reviewActions?.pending !== true}><button class="btn btn-line" {...ws.needs("request_changes")} onClick={() => ws.open({ kind: "changes", taskId: t().id })}>Request changes…</button></Show>
+        <Show when={reviewing() && t().reviewActions?.pending !== true}><button class="btn btn-line" {...ws.needs("request_changes")} onClick={() => props.requestChanges?.()}>Request changes…</button></Show>
         <Show when={t().status === "ready_to_merge"} fallback={<Show when={acceptOffered(t())}><AcceptButton m={props.m} describedBy={describedBy()} /></Show>}><Show when={!t().acceptance}><AcceptButton m={props.m} line describedBy={describedBy()} /></Show><Show when={props.m.view.project.hasGit !== false} fallback={<button class="btn btn-primary" {...ws.needs("close_task")} aria-disabled={closeBlocked(props.m) ? "true" : undefined} data-why={closeBlocked(props.m) ?? undefined} onClick={() => { if (!closeBlocked(props.m)) ws.closeTask(t().id); }}>Close task…</button>}><A class="btn btn-primary" to={ready()}>{sameBranch(t(), props.m.view.target) ? "Finish task" : "Open Ready to merge"}</A></Show></Show>
       </Show>
     </ActionBar>
@@ -309,7 +309,7 @@ export function ResultCard(props: { m: SessionModel; reviewInDock?: boolean; act
   const notes = () => warnings().filter(informational);
   const actions = () => <ActionBar place="card" class="rv-card-f" label="Result actions" start={<><A class="btn btn-primary rv-review-link" to={changes()}>{props.m.view.project.hasGit === false ? "Review result" : "Review changes"}</A><Show when={props.askAboutResult && !stale(t())}><button type="button" class="lnk" onClick={props.askAboutResult}>{ws.t("askAboutResult")}…</button></Show></>}>
       <Show when={reviewHere() && reviewActionsShown(props.m) && !stale(t())}>
-        <Show when={changesOffered(t()) && t().reviewActions?.pending !== true}><button class="btn btn-sm" {...ws.needs("request_changes")} onClick={() => props.requestChanges ? props.requestChanges() : ws.open({ kind: "changes", taskId: t().id })}>{ws.t("resultRequestChanges")}…</button></Show>
+        <Show when={changesOffered(t()) && t().reviewActions?.pending !== true}><button class="btn btn-sm" {...ws.needs("request_changes")} onClick={() => props.requestChanges?.()}>{ws.t("resultRequestChanges")}…</button></Show>
         <Show when={!automaticAcceptanceHold(props.m.view)}><Show when={t().status === "ready_to_merge"} fallback={<Show when={acceptOffered(t())}><AcceptButton m={props.m} small describedBy={describedBy()} /></Show>}><Show when={!t().acceptance}><AcceptButton m={props.m} small line describedBy={describedBy()} /></Show><A class="btn btn-primary btn-sm" to={ready()}>{props.m.view.project.hasGit === false || sameBranch(t(), props.m.view.target) ? "Finish task" : "Open Ready to merge"}</A></Show></Show>
       </Show>
     </ActionBar>;
@@ -322,7 +322,7 @@ export function ResultCard(props: { m: SessionModel; reviewInDock?: boolean; act
     <Show when={notes().length}><details class="rcard-note cap"><summary>Verification notes</summary><For each={notes()}>{warning => <p><ReportText text={humanStatus(warning)} /></p>}</For></details></Show>
     <ResultScope result={r()} machineId={props.m.view.machine.id} />
     <OpenChecks checks={r().checks} taskId={t().id} readOnly={!reviewHere()} />
-    <Show when={stale(t()) && !mergedAndRemoved()}><Row class="rv-stale" lead={<I n="alert" s={14} class="st-warn" />} title="Stale result" detail="The worktree has changed since this result was checked." end={<span>Recorded by runtime</span>} /></Show>
+    <Show when={stale(t()) && !mergedAndRemoved()}><Row class="rv-stale" lead={<I n="alert" s={14} class="st-warn" />} title="Stale result" detail={props.m.view.project.hasGit === false ? "The project folder has changed since this result was checked." : "The worktree has changed since this result was checked."} end={<span>Recorded by runtime</span>} /></Show>
     <Show when={reviewHere() && !automaticAcceptanceHold(props.m.view)}><AcceptBlocker m={props.m} id={why} /></Show>
     <Show when={props.actionsMount} fallback={actions()}>{mount => <Portal mount={mount()}>{actions()}</Portal>}</Show>
   </div>;
@@ -370,7 +370,7 @@ export type ChangesViewState = {
   scope?: string; layout?: "unified" | "split"; hideSpace?: boolean; current?: string | null;
 };
 
-export function ChangesPanel(props: { m: SessionModel; route: TaskRoute; viewState: ChangesViewState }) {
+export function ChangesPanel(props: { requestChanges?: () => void; m: SessionModel; route: TaskRoute; viewState: ChangesViewState }) {
   const ws = useWs();
   const t = () => props.m.view.task;
   const state = () => ws.store.state();
@@ -438,7 +438,7 @@ export function ChangesPanel(props: { m: SessionModel; route: TaskRoute; viewSta
   </>} />;
   return <section class="task-panel rv-panel" aria-label={noGit() ? "Result" : "Changes"} onKeyDown={e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } }}>
     <Page class={bounded() ? "l-work" : undefined} scroll={bounded() ? "none" : "vertical"} bodyRef={rememberPageScroll}
-      head={<Show when={t().result} fallback={<Show when={automaticAcceptanceHold(props.m.view)}><AcceptBlocker m={props.m} /></Show>}><ReviewBar m={props.m} /></Show>}
+      head={<Show when={t().result} fallback={<Show when={automaticAcceptanceHold(props.m.view)}><AcceptBlocker m={props.m} /></Show>}><ReviewBar requestChanges={props.requestChanges} m={props.m} /></Show>}
       foot={<Show when={!noGit()}><ActionBar class="rv-foot" label="Review comments" start={<>
         <span class="cap muted">{drafts() ? `${drafts()} comment${drafts() === 1 ? "" : "s"}` : "No comments"}</span>
         <button class="btn btn-line" aria-disabled={drafts() ? undefined : "true"} data-why={drafts() ? undefined : "Add a comment on a line first"} {...ws.needs("send_comments")} onClick={send}>Send<Show when={ws.keys("Ctrl+Enter")}>{k => <span class="key">{k()}</span>}</Show></button>

@@ -18,14 +18,14 @@ import { Answered, QuestionForm, type AskAnswer } from "./questions";
 import type { Route } from "./router";
 import { activePlanningWarning, clock, decisionRoute, humanStatus, classifiedPlanningFailure, planningChangeRequired, planningFailureDetails, planningRequestInvalid, savedPlanningText, stoppedPlanningText, planningTaskOf, describeSprintMode, sprintModeLabel, sprintTitle, sprintView, stopReason, type ProjectSummary } from "./selectors";
 import { ReportReader } from "./report-dialog";
-import { Conversation as TaskConversation, firstWorker, TaskWorkers, useSessionClock } from "./session";
+import { Conversation as TaskConversation, ConversationReply, firstWorker, TaskWorkers, useSessionClock } from "./session";
 import { sessionModel, type SessionModel } from "./session-model";
 import { PlanningPlace } from "./task-place";
 import { Skeleton } from "./skeleton";
 import { share } from "./stable";
 import { ResultText } from "./result-text";
 import { ResultScope } from "./result-links";
-import { CopySource, MessageTools } from "./message-copy";
+import { CopySource } from "./message-copy";
 import { SentMessages } from "./sent";
 import { createLabel, itemTitle, planCaption, planGraph, planningAsks, planningThread, planRows, queueStall, separateWorktrees, sprintCheckoutLabel, sprintGap, sprintSummary, SPRINT_CLOSE_NOTE, type PlanRow } from "./sprint-model";
 import { graphCounts, planLayers } from "./plan-graph";
@@ -251,7 +251,7 @@ export function SprintActions(props: { compactMenu?: JSX.Element; summary?: Proj
     <Pop id="m-sprint-menu" class="pop-right" align="right" label="Sprint actions" onKeyDown={navigateMenu}>
       <CopyObjectId menu autofocus object={{ kind: "sprint", id: props.sprint.id }} />
       <Show when={props.summary}>{summary => <ProjectMenuDetails summary={summary()} sprint={props.sprint} />}</Show>
-      <Show when={props.tab === "summary"}><QueueButton sprint={props.sprint} menu /></Show>
+      <Show when={props.tab === "summary" || ws.compactControls?.()}><QueueButton sprint={props.sprint} menu /></Show>
       <Show when={mergeable()}><MenuItem label="Merge sprint branch…" needs="merge_sprint" onSelect={mergeSprint} /></Show>
       <Show when={hasGit() && props.sprint.merge}><span class="cap muted">Merged into {props.sprint.merge!.target}</span></Show>
       <Show when={!props.sprint.archivedAt && planning() && props.sprint.planning !== "cancelled"}><MenuItem icon="x" label="Cancel planning" needs="cancel_planning" onSelect={() => ws.run({ type: "cancel_planning", sprintId: props.sprint.id })} /></Show>
@@ -265,7 +265,7 @@ export function SprintActions(props: { compactMenu?: JSX.Element; summary?: Proj
 /** What the owner asked of the sprint, as the head of its planning conversation. */
 function SprintBrief(props: { sprint: Sprint }) {
   const ws = useWs();
-  return <div class="brief"><ResultText breaks text={props.sprint.description} /><AttachChips files={props.sprint.attachments} open />
+  return <div class="brief"><div class="brief-body"><ResultText breaks text={props.sprint.description} /><AttachChips files={props.sprint.attachments} open /></div>
     <div class="meta"><Show when={ws.t("planningBadge")}><span>{ws.t("planningBadge")}</span></Show><Show when={props.sprint.description}><CopySource text={props.sprint.description} /></Show></div></div>;
 }
 
@@ -359,7 +359,7 @@ function SprintConversation(props: {
     };
     const tail = <>
         <Keyed each={thread()} by={e => e.key}>{e => <Switch>
-          <Match when={e().kind === "note"}><div class="ai"><ResultText breaks text={e().text} /><AttachChips files={e().attachments} open /></div><MessageTools text={e().text} /></Match>
+          <Match when={e().kind === "note"}><ConversationReply text={e().text} at={e().at}><AttachChips files={e().attachments} open /></ConversationReply></Match>
           <Match when={e().kind === "qa"}><Answered question={e().question ?? ""} description={e().description} options={e().options} answer={e().text} at={e().at} files={e().attachments} /></Match>
           <Match when={e().kind === "message"}><div class="mine"><ResultText breaks text={e().text} /><AttachChips files={e().attachments} open /></div><div class="mine-meta"><I n="check" s={12} />Sent to the planner<Show when={e().at !== null}><span>{clock(e().at)}</span></Show><CopySource text={e().text} /></div></Match>
           <Match when={e().kind === "event"}><div class="answered"><I n="check" s={14} /><span>{e().text}</span><Show when={e().at !== null}><span class="faint">{clock(e().at)}</span></Show></div></Match>
@@ -919,7 +919,7 @@ function PlanningTab(props: { route: SprintRoute; sprint: Sprint; summary: Proje
         end={<>
           <RunMode sprint={s()} describedBy={created() ? queueWhy : why} /><QueueHelp sprint={s()} />
           <SprintTarget sprint={s()} summary={props.summary} class="l-tight-hide" />
-          <Show when={created()} fallback={<Show when={!conversationTab()}>{createButton()}</Show>}><QueueButton sprint={s()} steady describedBy={queueWhy} /></Show>
+          <Show when={created()} fallback={<Show when={!conversationTab()}>{createButton()}</Show>}><Show when={!ws.compactControls?.()}><QueueButton sprint={s()} steady describedBy={queueWhy} /></Show></Show>
         </>} />
       <Tabs route={props.route} sprint={s()} />
     </Show>}

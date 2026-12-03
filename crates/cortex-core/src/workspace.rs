@@ -139,6 +139,18 @@ pub(crate) fn record_worker_conversation_dispatch_tx(
     record_conversation_update_tx(db, task, &update, at)
 }
 
+/// Wake a tailing conversation after the roster has moved on. Only the exact attempt identity
+/// and its terminal event enter history. The report and the delivery stay in the runtime store.
+pub(crate) fn record_worker_conversation_outcome_tx(
+    db: &rusqlite::Connection,
+    task: &str,
+    assignment: &str,
+    attempt: &str,
+) -> CoreResult<()> {
+    let update = json!({"sessionUpdate":"workspace_worker_outcome","workerId":assignment,"attemptId":attempt});
+    record_conversation_update_tx(db, task, &update, &crate::now())
+}
+
 pub(crate) fn record_verification_conversation_start_tx(
     db: &rusqlite::Connection,
     task: &str,
@@ -180,6 +192,68 @@ fn record_conversation_update_tx(
          WHERE e.runtime_task_id=?1 AND t.execution_id=e.execution_id AND h.client_info=?4",
         (task, update.to_string(), at, r#"{"name":"cortex-native"}"#),
     )?;
+    Ok(())
+}
+
+/// Capture a result made by an older installation before reopening clears
+/// its displayed synthesis. New installations publish it on completion.
+pub(crate) fn retain_legacy_result_before_reopen_tx(
+    db: &rusqlite::Connection,
+    task: &str,
+) -> CoreResult<()> {
+    let previous: Option<(i64, String, bool)> = db
+        .query_row(
+            "SELECT id, created_at, json_extract(payload_json,'$.workspace_result_history_version') IS NULL
+             FROM runtime_events WHERE task_id=? AND type='TASK_STATE_CHANGED'
+               AND json_extract(payload_json,'$.state')='COMPLETED'
+               AND json_extract(payload_json,'$.previous') IS NOT 'COMPLETED'
+             ORDER BY id DESC LIMIT 1",
+            [task], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some((completion, at, true)) = previous {
+        record_completed_result_tx(db, task, completion, &at)?;
+    }
+    Ok(())
+}
+
+/// Publish the text the owner can read at completion, at its own position in
+/// the native conversation. Older generations cannot supply a missing result.
+pub(crate) fn record_completed_result_tx(
+    db: &rusqlite::Connection,
+    task: &str,
+    completion: i64,
+    at: &str,
+) -> CoreResult<()> {
+    let source: Option<(i64, String)> = db.query_row(
+        "SELECT e.id,t.synthesis FROM runtime_tasks t
+         JOIN workspace_executions w ON w.runtime_task_id=t.task_id
+         JOIN acp_host_sessions h ON h.session_id=w.acp_session_id
+         JOIN runtime_events e ON e.task_id=t.task_id
+         WHERE t.task_id=?1 AND h.client_info=?2 AND t.state='COMPLETED'
+           AND t.synthesis IS NOT NULL AND t.synthesis!='' AND e.actor='runtime'
+           AND e.type IN ('ANSWER_SUBMITTED','SYNTHESIS_RUNTIME_COMPOSED','SYNTHESIS_SUBMITTED')
+           AND json_type(e.payload_json,'$.text')='text'
+           AND e.id<?3 AND e.id>(SELECT coalesce(max(id),0) FROM runtime_events
+               WHERE task_id=?1 AND id<?3 AND (type IN ('PLAN_ACCEPTED','TASK_REOPENED')
+                   OR (type='TASK_STATE_CHANGED' AND json_extract(payload_json,'$.state')='COMPLETED')))
+         ORDER BY e.id DESC LIMIT 1",
+        (task, r#"{"name":"cortex-native"}"#, completion),
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    if let Some((source, text)) = source {
+        let version: i64 = db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE task_id=?1 AND type='TASK_STATE_CHANGED'
+             AND id<=?2 AND json_extract(payload_json,'$.state')='COMPLETED'
+             AND json_extract(payload_json,'$.previous') IS NOT 'COMPLETED'",
+            (task, completion),
+            |row| row.get(0),
+        )?;
+        let update = json!({"sessionUpdate":"workspace_result_snapshot",
+            "resultSnapshot":{"sourceEventId":source.to_string(),"version":version.to_string()},
+            "text":text});
+        record_conversation_update_tx(db, task, &update, at)?;
+    }
     Ok(())
 }
 

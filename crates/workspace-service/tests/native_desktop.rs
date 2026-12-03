@@ -5340,7 +5340,12 @@ async fn binary_journey(scenario: &str) {
     }
     async fn rpc_allow_error(socket: &Path, method: &str, params: Value) -> Value {
         let mut stream = workspace_service::connect(socket).await.unwrap();
-        workspace_service::write_frame(&mut stream, &json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})).await.unwrap();
+        workspace_service::write_frame(
+            &mut stream,
+            &json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
+        )
+        .await
+        .unwrap();
         workspace_service::read_frame(&mut stream).await.unwrap()
     }
     async fn pause_history(socket: &Path, project: &str, task: &str) -> Vec<Value> {
@@ -6168,9 +6173,15 @@ async fn binary_journey(scenario: &str) {
         } else {
             None
         };
-        let restart_event_before: i64 = store.read(|db| Ok(db.query_row(
-            "SELECT coalesce(max(rowid),0) FROM runtime_events", [], |r| r.get(0)
-        )?)).unwrap();
+        let restart_event_before: i64 = store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT coalesce(max(rowid),0) FROM runtime_events",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
         if scenario == "question-term" {
             let pid = child.id().expect("service pid") as i32;
             assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
@@ -6245,8 +6256,10 @@ async fn binary_journey(scenario: &str) {
         } else {
             "(type='NATIVE_RECOVERY_RESUMED' AND json_extract(payload_json,'$.restart_resume')=1)"
         };
-        let restart_sql = format!("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE id>{restart_event_before}
-            AND (type IN ('NATIVE_RECOVERY_REQUIRED','AUTOMATIC_CONTINUATION') OR {resume_event}))");
+        let restart_sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE id>{restart_event_before}
+            AND (type IN ('NATIVE_RECOVERY_REQUIRED','AUTOMATIC_CONTINUATION') OR {resume_event}))"
+        );
         restart_signal(&store, &restart_sql).await;
         let opaque_restart = opaque_before.is_some_and(|before| {
             let (_, after) = observe();
@@ -6291,18 +6304,26 @@ async fn binary_journey(scenario: &str) {
         if matches!(scenario, "question" | "question-term") {
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
-                    if workspace_service::connect(&socket).await.is_ok() { break; }
+                    if workspace_service::connect(&socket).await.is_ok() {
+                        break;
+                    }
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-            }).await.expect("service did not become reachable after restart");
+            })
+            .await
+            .expect("service did not become reachable after restart");
             {
                 tokio::time::timeout(Duration::from_secs(10), async {
                     loop {
                         let status = rpc(&socket, "projects.status", json!({"projectId":id})).await;
-                        if status["ready"] == true { break; }
+                        if status["ready"] == true {
+                            break;
+                        }
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     }
-                }).await.expect("project did not finish activation after restart");
+                })
+                .await
+                .expect("project did not finish activation after restart");
             }
             // The ordinary native service route exposes exactly the same owner
             // card after SIGKILL/restart. Answering the exact request twice is
@@ -6316,25 +6337,53 @@ async fn binary_journey(scenario: &str) {
                     )
                 })
                 .unwrap();
-            let answer_event_before: i64 = store.read(|db| Ok(db.query_row(
-                "SELECT coalesce(max(rowid),0) FROM runtime_events", [], |r| r.get(0)
-            )?)).unwrap();
+            let answer_event_before: i64 = store
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT coalesce(max(rowid),0) FROM runtime_events",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
             let (first_answer, answer) = loop {
-                let decisions = rpc(&socket, "workspace", json!({
-                    "protocol":{"major":1,"minor":8},"projectId":id,
-                    "requestId":"question-restart-decisions","operation":"decisions.list",
-                    "target":execution,"cursor":null,"limit":100
-                })).await;
+                let decisions = rpc(
+                    &socket,
+                    "workspace",
+                    json!({
+                        "protocol":{"major":1,"minor":8},"projectId":id,
+                        "requestId":"question-restart-decisions","operation":"decisions.list",
+                        "target":execution,"cursor":null,"limit":100
+                    }),
+                )
+                .await;
                 let items = decisions["items"].as_array().unwrap();
-                assert_eq!(items.len(), 1, "restart duplicated the worker question: {decisions}");
+                assert_eq!(
+                    items.len(),
+                    1,
+                    "restart duplicated the worker question: {decisions}"
+                );
                 let question = &items[0];
-                assert_eq!(question["questionId"].as_str(), question_before_restart.as_deref(), "question replacement lost wait binding: {question}");
-                assert_eq!(question["status"], "pending", "worker question was not answerable: {question}");
-                let mut candidate = command(id, "decisions.answer", question["decisionId"].clone(), "question-restart-answer", json!({
-                    "executionId":execution,"acpSessionId":question["acpSessionId"],"batchId":null,
-                    "answers":[{"decisionId":question["decisionId"],"questionId":question["questionId"],"expectedVersion":question["version"],
-                    "optionId":question["options"].as_array().unwrap().first().unwrap()["optionId"],"text":format!("{}\n\nRestart delivery proof",question["options"][0]["label"].as_str().unwrap())}]
-                }));
+                assert_eq!(
+                    question["questionId"].as_str(),
+                    question_before_restart.as_deref(),
+                    "question replacement lost wait binding: {question}"
+                );
+                assert_eq!(
+                    question["status"], "pending",
+                    "worker question was not answerable: {question}"
+                );
+                let mut candidate = command(
+                    id,
+                    "decisions.answer",
+                    question["decisionId"].clone(),
+                    "question-restart-answer",
+                    json!({
+                        "executionId":execution,"acpSessionId":question["acpSessionId"],"batchId":null,
+                        "answers":[{"decisionId":question["decisionId"],"questionId":question["questionId"],"expectedVersion":question["version"],
+                        "optionId":question["options"].as_array().unwrap().first().unwrap()["optionId"],"text":format!("{}\n\nRestart delivery proof",question["options"][0]["label"].as_str().unwrap())}]
+                    }),
+                );
                 candidate["expectedVersion"] = question["version"].clone();
                 candidate["ownerEpoch"] = question["ownerEpoch"].clone();
                 let reply = rpc_allow_error(&socket, "workspace", candidate.clone()).await;
@@ -6342,20 +6391,32 @@ async fn binary_journey(scenario: &str) {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
-                assert!(reply.get("error").is_none(), "decisions.answer failed: {reply}");
+                assert!(
+                    reply.get("error").is_none(),
+                    "decisions.answer failed: {reply}"
+                );
                 break (reply["result"].clone(), candidate);
             };
             let second_reply = rpc_allow_error(&socket, "workspace", answer).await;
-            assert!(second_reply.get("error").is_none(), "replayed decisions.answer failed: {second_reply}");
+            assert!(
+                second_reply.get("error").is_none(),
+                "replayed decisions.answer failed: {second_reply}"
+            );
             let second_answer = second_reply["result"].clone();
             assert_eq!(
                 first_answer, second_answer,
                 "answer replay was not idempotent"
             );
             restart_signal(&store, "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='WORKER_WAIT_CHANGED' AND json_extract(payload_json,'$.status')='resumed')").await;
-            let receipts = std::fs::read_to_string(f.0.join("project/worker-question-answer-received")).unwrap();
+            let receipts =
+                std::fs::read_to_string(f.0.join("project/worker-question-answer-received"))
+                    .unwrap();
             let sessions: Vec<_> = receipts.lines().collect();
-            assert_eq!(sessions.len(), 1, "expected one physical delivery of the exact owner answer");
+            assert_eq!(
+                sessions.len(),
+                1,
+                "expected one physical delivery of the exact owner answer"
+            );
             store.read(|db| {
                 let question_id = question_before_restart.as_deref().unwrap();
                 let answer_count: i64 = db.query_row("SELECT count(*) FROM pending_questions
@@ -6489,7 +6550,11 @@ async fn binary_journey(scenario: &str) {
             .unwrap()
             .success());
         if matches!(scenario, "question" | "question-term") {
-            let signal = if scenario == "question-term" { "SIGTERM" } else { "SIGKILL" };
+            let signal = if scenario == "question-term" {
+                "SIGTERM"
+            } else {
+                "SIGKILL"
+            };
             println!("{signal}: same question, one exact answer received by the replacement worker, one settled delivery");
         } else {
             println!("service SIGKILL during {scenario}: no session or command replay");
@@ -7522,7 +7587,7 @@ fn main() {
     }
     if mode == "worker-question-restart-probe" {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-        for scenario in ["question", "question-term"] {
+            for scenario in ["question", "question-term"] {
                 tokio::time::timeout(Duration::from_secs(60), binary_journey(scenario))
                     .await
                     .unwrap_or_else(|_| {

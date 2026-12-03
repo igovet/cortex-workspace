@@ -461,6 +461,7 @@ async fn integrate(
     let scheduler_sprint = &params["sprintId"];
     let recheck = &params["expectedHold"];
     let automatic_params;
+    let mut in_place_only = false;
     let params = if automatic {
         let task = params["taskId"].as_str().ok_or_else(malformed)?;
         if !scheduler_sprint.is_string()
@@ -471,10 +472,17 @@ async fn integrate(
         let accepted = &record["acceptance"];
         let consent = &accepted["finishConsent"];
         let finish_consent_target = super::task_review::finish_branch(&consent["targetBranch"]);
+        in_place_only = consent["sprintId"] == *scheduler_sprint
+            && record["checkout"]["kind"] == "main"
+            && consent.get("targetBranch").is_some_and(Value::is_null);
         let finish_consent_matches = consent["sprintId"] == *scheduler_sprint
             && record["checkout"]["kind"] == "main"
-            && finish_consent_target.is_some_and(|target| {
-                finish_target_unchanged(&saved, record, scheduler_sprint, target)
+            && (if in_place_only {
+                crate::native_effects::no_repository(root).await
+            } else {
+                finish_consent_target.is_some_and(|target| {
+                    finish_target_unchanged(&saved, record, scheduler_sprint, target)
+                })
             });
         if record["status"] == "ready_to_merge"
             && accepted.is_object()
@@ -500,7 +508,7 @@ async fn integrate(
         );
         let mut request = json!({"taskId":task,"method":"commit","digest":accepted["digest"],
             "message":"Finish verified Workspace task","requestId":format!("automatic-finish-{identity}")});
-        if finish_consent_matches {
+        if finish_consent_matches && !in_place_only {
             request["targetBranch"] = consent["targetBranch"].clone();
         }
         automatic_params = request;
@@ -627,6 +635,17 @@ async fn integrate(
                 "Files changed after acceptance. Rerun checks and accept the new result.",
             ));
         }
+    }
+    if in_place_only {
+        // Consent for a folder without Git authorizes only an in-place close.
+        // A newly available repository can never turn it into Git consent.
+        if binding.is_some() || !crate::native_effects::no_repository(&path).await {
+            return Err(refuse(
+                "automatic_finish_unavailable",
+                "The project folder is no longer confirmed to be without Git. Refresh before approving finish.",
+            ));
+        }
+        return finish_in_place(state, project, task, record, scheduler_sprint, recheck);
     }
     if no_file_changes {
         return finish_no_changes(

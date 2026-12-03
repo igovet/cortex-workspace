@@ -586,7 +586,11 @@ pub fn review_reports(db: &Connection, task: &str, review: &str) -> CoreResult<V
     let mut chosen: Vec<&Node> = if previous.is_some() || !round.iter().any(|n| n.wrote) {
         round.clone()
     } else {
-        round.iter().copied().filter(|n| n.wrote || n.pending_replacement).collect()
+        round
+            .iter()
+            .copied()
+            .filter(|n| n.wrote || n.pending_replacement)
+            .collect()
     };
     chosen.extend(previous);
     for node in &nodes {
@@ -1128,15 +1132,26 @@ mod tests {
         assert_eq!(ids(&first["required"]), [r(4, "work")]);
         let optional = ids(&first["optional"]);
         assert!(optional.contains(&r(4, "scan")) && optional.contains(&r(4, "_consultation")));
-        store.write(|db| {
-            db.execute("UPDATE runtime_nodes SET result_json=json_set(result_json,'$.checks',json(?))
+        store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_nodes SET result_json=json_set(result_json,'$.checks',json(?))
                 WHERE task_id='t' AND revision=4 AND node_id='scan'",
-                [json!([{"replacement_review":{"status":"pending","criterion":"scan"}}]).to_string()])?;
-            Ok(())
-        }).unwrap();
-        let current = store.read(|db| review_reports(db, "t", "_review_1")).unwrap();
+                    [
+                        json!([{"replacement_review":{"status":"pending","criterion":"scan"}}])
+                            .to_string(),
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let current = store
+            .read(|db| review_reports(db, "t", "_review_1"))
+            .unwrap();
         assert!(ids(&current["required"]).contains(&r(4, "scan")));
-        let later = store.read(|db| review_reports(db, "t", "_review_3")).unwrap();
+        let later = store
+            .read(|db| review_reports(db, "t", "_review_3"))
+            .unwrap();
         assert!(!ids(&later["required"]).contains(&r(4, "scan")));
         // A required report without a published edition is unavailable, not required.
         store

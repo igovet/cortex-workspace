@@ -8,7 +8,7 @@ import { nativeDelta, nativeVersion } from "./native";
 import { followPage, type FollowHistory, type FollowPage, type HistoryFollowRequest } from "./history-follow";
 import { readOwnerActionReply, readOwnerActions, type OwnerActionRequests } from "@cortex/workspace-domain";
 import { applyNativeTaskDelta, nativeTaskAt as nativeTask, weeklyUsage } from "@cortex/workspace-domain";
-import type { NativeHistoryHead, NativeTaskDelta, NativeTaskDeltaScope, NativeTaskSnapshot } from "@cortex/workspace-domain";
+import type { NativeHistoryHead, NativeTaskDelta, NativeTaskDeltaScope, NativeTaskSnapshot, ResultTextPage } from "@cortex/workspace-domain";
 import { conversationOf, ordinal, sequenceOrder, shownFold, type Dated } from "./history";
 import { firstWindowEntries, slowRead, type SessionReads } from "../first-view";
 import { CODE_LANGUAGE, CodeRefusal, type CodeEvent, type CodeFile, type LocalCodePort } from "../code-support";
@@ -4077,6 +4077,19 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       const result = decodeResponse("ReportPage", reply).value;
       if (result.reportId !== reportId) throw new Error("Report identity mismatch.");
       return result;
+    },
+    async readHistoricalResult({ projectId, taskId, executionId, sourceEventId }, cursor = "0") {
+      const current = () => tasks.get(taskId)?.projectId === projectId && tasks.get(taskId)?.executionId === executionId;
+      if (!machineOn || !current()) throw new Error("This result is no longer available in this conversation.");
+      const reply = await machine<Partial<ResultTextPage> & { taskId?: string; executionId?: string; sourceEventId?: string; availability?: string } | null>(
+        "product.task", projectId, { action: "result_text", taskId, executionId, sourceEventId, cursor },
+      );
+      if (!current() || reply?.taskId !== taskId || reply.executionId !== executionId || reply.sourceEventId !== sourceEventId
+        || reply.availability !== "available" || typeof reply.text !== "string" || reply.cursor !== cursor
+        || (reply.nextCursor !== null && typeof reply.nextCursor !== "string") || typeof reply.totalCharacters !== "number") {
+        throw new Error("The requested result page could not be confirmed.");
+      }
+      return { text: reply.text, cursor, nextCursor: reply.nextCursor, totalCharacters: reply.totalCharacters };
     },
     async readBranch(projectId, branch, location) {
       if (!negotiated || !branchReadAvailable) throw new Error("Branch browsing requires a newer machine service.");

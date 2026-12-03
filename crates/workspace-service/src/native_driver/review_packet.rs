@@ -46,12 +46,8 @@ impl Observation {
             [task],
             |r| r.get(0),
         )?;
-        let replacements = cortex_core::lifecycle::review::pending_replacement_reviews(
-            db,
-            task,
-            revision,
-            node,
-        )?;
+        let replacements =
+            cortex_core::lifecycle::review::pending_replacement_reviews(db, task, revision, node)?;
         if !replacements.is_empty() {
             packet["replacement_reviews"] = json!({
                 "status":"pending",

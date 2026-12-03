@@ -228,7 +228,7 @@ it.each(["message", "result question", "request changes"])("brings the owner's %
     [...document.querySelectorAll<HTMLButtonElement>(".rcard button.lnk")].find(b => b.textContent?.trim().startsWith("Ask about result"))?.click();
     await settle();
   }
-  const field = document.querySelector<HTMLTextAreaElement>(".dock textarea")!;
+  const field = document.querySelector<HTMLTextAreaElement>(mode === "result question" ? ".work-dock .sidechat textarea" : ".dock textarea")!;
   field.value = "What changed?"; field.dispatchEvent(new Event("input", { bubbles: true })); await settle();
   field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
   await settle();
@@ -239,6 +239,6 @@ it.each(["message", "result question", "request changes"])("brings the owner's %
   } else {
     expect(p.commands.at(-1)?.payload.type).toBe(mode === "message" ? "send_message" : "request_changes");
   }
-  expect(top).toBe(1600);
-  expect(document.querySelector(".ws-pill")).toBeNull();
+  expect(top).toBe(mode === "result question" ? 300 : 1600);
+  expect(!!document.querySelector(".ws-pill")).toBe(mode === "result question");
 });

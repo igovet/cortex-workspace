@@ -621,6 +621,11 @@ pub async fn run(
                 "product.task" if super::side_chat::handles(params) => {
                     super::side_chat::run(root, project, state, params, config).await
                 }
+                "product.task" if params["action"] == "result_text" => {
+                    // Historical result expansion is a bounded read and must not
+                    // acquire the mutable task lane or run Git/worktree checks.
+                    super::task_actions::result_text(root, project, params)
+                }
                 "product.task" => {
                     let mut reply =
                         super::task_actions::run(root, project, state, params, &mut git).await?;

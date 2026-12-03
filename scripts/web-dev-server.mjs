@@ -14,7 +14,7 @@ const direct = new Set(["service.status","service.capabilities","projects.list",
 const machineReads = new Set(["overview","workflow.describe","config.read","project.config.read","repo.snapshot","repo.file","repo.list","repo.skills","workers","product.read","product.board","product.facts"]);
 const workspaceReads = new Set(["project.snapshot","tasks.list","tasks.get","executions.get","decisions.list","decisions.get","results.get","reports.read","history.page","events.page","requests.get","tasks.create"]);
 function allowed(op, message) {
-  if (op === "machine.call") return machineReads.has(message?.op) || (message?.op === "product.task" && message?.params?.action === "edit") || (message?.op === "product.attachment" && ["upload","read"].includes(message?.params?.action)) || (message?.op === "project.paste_file" && ["stage","save","cancel"].includes(message?.params?.action));
+  if (op === "machine.call") return machineReads.has(message?.op) || (message?.op === "product.task" && ["edit","result_text"].includes(message?.params?.action)) || (message?.op === "product.attachment" && ["upload","read"].includes(message?.params?.action)) || (message?.op === "project.paste_file" && ["stage","save","cancel"].includes(message?.params?.action));
   if (direct.has(op)) return true;
   if (op === "tasks.create" && !(typeof message?.payload?.draftTitle === "string" && message.payload.draftTitle.trim())) return false;
   return workspaceReads.has(message?.operation) && op === message.operation;

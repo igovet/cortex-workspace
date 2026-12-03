@@ -16,6 +16,8 @@ const SIZES = [[1280, 800], [1920, 1080]];
 const PROBE = probe("layout-fit.PROBE.js");
 // The full rules, for screens built from the layout primitives. A string in `problems` is a failure.
 const STRICT = sub(probe("layout-fit.STRICT.js"), "LABEL_FIT", env("CW_LABEL_FIT"));
+const REVIEW_COMPOSER_STRICT = STRICT.replace(/^const scope = .+;$/m, "const scope = document.querySelector('.dock .composer');");
+if (REVIEW_COMPOSER_STRICT === STRICT) throw Error("The review composer scope was not found in the strict probe");
 
 // One line per screen held to the full rules above: name, query, ready expression, sizes.
 const HARNESS = "document.querySelector('.l-page .l-bar') && window.flip";
@@ -211,7 +213,7 @@ const FAULTS = [
   ["label wraps in a growing box", "primitives", ".l-bar-actions .btn{white-space:normal!important;width:42px!important;height:auto!important}", null, "wrapped label: button"],
   ["strip out of bounds", "primitives", ".l-strip{min-height:10px!important;max-height:20px!important;padding:0!important}", null, "strip height"],
   ["reason not visible", "primitives", ".l-reason{visibility:hidden!important}", null, "no visible reason"],
-  ["composer reason popup not visible", "result-conversation", ".l-why-tip{visibility:hidden!important}", null, 'no visible reason: "Send and reopen"'],
+  ["composer reason popup not visible", "changes-git", ".l-why-tip{visibility:hidden!important}", "[...document.querySelectorAll('.rv-bar button')].find(button => button.textContent.trim() === 'Request changes…').click();", 'no visible reason: "Send and reopen"'],
   ["disabled primary flat", "primitives", ".btn-primary[aria-disabled=true]{background:none!important;box-shadow:none!important}", null, "lost its shape"],
   ["heading on top of the row above", "primitives", ".l-sect{margin-top:-14px!important}", null, "heading crowds"],
   ["heading off the row edge", "primitives", ".l-sect{padding-inline-start:40px!important}", null, "row edge"],
@@ -235,10 +237,13 @@ const FAULTS = [
 // Review states reached by pressing what the owner presses: a name, the screen, what must be ready, the steps (script, then what
 // must hold after it), and the sizes. Each one is held to the full rules, a dialog in its own scope.
 const press = (selector, text) => `[...document.querySelectorAll(${json(selector)})].find(e=>e.textContent.trim()===${json(text)}).click()`;
-const DIALOG_OPEN = "document.querySelector('dialog[open] [data-bar=dialog]')";
+const REVIEW_FIELD = '.dock .composer textarea[aria-label="What should change"]';
+const REVIEW_SEND = '.dock .composer button[aria-label="Send and reopen"]';
+const REVIEW_FOCUSED = `document.activeElement.matches(${json(REVIEW_FIELD)}) && !document.querySelector('dialog[open]')`;
+const REVIEW_READY = `document.querySelector(${json(REVIEW_SEND)})?.getAttribute('aria-disabled') === null`;
 const WHOLE = "document.querySelector('.rv-more').click()";
 const LONG_REQUEST = "Пожалуйста, верните прежний порядок пунктов бокового меню и оставьте подписи только у групп. ".repeat(6);
-const FILL = "const f=document.querySelector('dialog[open] textarea');f.focus();document.execCommand('insertText',false," + json(LONG_REQUEST) + ")";
+const FILL = `const f=document.querySelector(${json(REVIEW_FIELD)});f.focus();document.execCommand('insertText',false,${json(LONG_REQUEST)})`;
 const OPEN_HOLD = [press(".titlebar button", "See what is needed"), HOLD_CARD];
 const OPEN_STALE_HOLD = [OPEN_HOLD[0], STALE_CARD];
 const CLOSE_HOLD = [press(".chat-review-hold button", "Close as is…"), 'document.querySelector(\'dialog[open][data-dialog="Close task"] [data-bar=dialog]\')'];
@@ -276,8 +281,8 @@ const FLOWS = [
   ["task-unknown-state-rechecked", UNKNOWN_AT, UNKNOWN_READY, [[press(".l-task .l-strip button", "Re-check state"), "document.querySelector('.l-task .l-strip-t').textContent.includes('Still not confirmed')"]], FULL],
   ["changes-whole", review_at("rv/changes"), CHANGES, [[WHOLE, "document.querySelector('.rv-sum.open')"]], OWNER],
   ["changes-git-whole", review_at("rg/changes"), CHANGES, [[WHOLE, "document.querySelector('.rv-sum.open')"]], OWNER],
-  ["dialog-request-empty", review_at("rg/changes"), CHANGES, [[press(".rv-bar button", "Request changes…"), DIALOG_OPEN]], OWNER],
-  ["dialog-request-filled", review_at("rg/changes"), CHANGES, [[press(".rv-bar button", "Request changes…"), DIALOG_OPEN], [FILL, "!document.querySelector('dialog[open] .btn-primary[aria-disabled]')"]], OWNER],
+  ["composer-request-empty", review_at("rg/changes"), CHANGES, [[press(".rv-bar button", "Request changes…"), REVIEW_FOCUSED]], OWNER],
+  ["composer-request-filled", review_at("rg/changes"), CHANGES, [[press(".rv-bar button", "Request changes…"), REVIEW_FOCUSED], [FILL, REVIEW_READY]], OWNER],
   ["dialog-accept-open-checks", review_at("rv/changes"), CHANGES, [[press(".rv-bar button", "Accept v1"), "document.querySelector('dialog[open][data-dialog=\"Accept with open checks\"] [data-bar=dialog]')"]], OWNER],
   ["dialog-merge", review_at("rm/changes"), READY, [[press(".ready button", "Review and merge…"), "document.querySelector('dialog[open][data-dialog=\"Finish task\"] [data-bar=dialog]')"]], OWNER],
   ["dialog-close", review_at("rn/changes"), READY, [[press(".ready button", "Close as is…"), "document.querySelector('dialog[open][data-dialog=\"Close task\"] [data-bar=dialog]')"]], OWNER],
@@ -337,7 +342,12 @@ await main(async () => {
     return size;
   };
   const check = async (results, name) => { const result = await js(PROBE); results[name] = result; await capture(name); return result.problems; };
-  const check_strict = async (results, name) => { const result = await js(STRICT); results[name] = result; await capture(name); return result.problems; };
+  const check_strict = async (results, name) => {
+    const result = await js(name.startsWith("composer-request-") ? REVIEW_COMPOSER_STRICT : STRICT);
+    results[name] = result;
+    await capture(name);
+    return result.problems;
+  };
   const clickVisible = async (element, description) => {
     const point = await js(`const target = ${element}; if (!target) return null;
       target.scrollIntoView({block:'nearest'});
@@ -681,21 +691,21 @@ return {label:(el.getAttribute('aria-label')||el.textContent).trim().slice(0,32)
     // that reason. Neither state moves the controls relative to their row.
     await open_state("changes-git");
     await js(press(".rv-bar button", "Request changes…") + ";return 1");
-    await wait(DIALOG_OPEN);
+    await wait(REVIEW_FOCUSED);
     await sleep(.3);
-    // Measured within the composer's tools row: the field above grows with its text, so the dialog may grow, but the row must not change.
-    const boxes = "const bar=document.querySelector('dialog[open] .mc .c-bar'),f=bar.getBoundingClientRect();return {bar:[f.width,f.height],boxes:[...bar.querySelectorAll('.btn, .ib')].map(b=>{const r=b.getBoundingClientRect();return [(b.getAttribute('aria-label')||b.textContent).trim(),r.left-f.left,r.top-f.top,r.width,r.height,b.getAttribute('aria-disabled'),b.dataset.why??null]})}";
+    // Measure the tools relative to their row, since the text field above grows as the owner types.
+    const boxes = "const bar=document.querySelector('.dock .composer .c-bar'),f=bar.getBoundingClientRect();return {bar:[f.width,f.height],boxes:[...bar.querySelectorAll('.btn, .ib, .c-send')].map(b=>{const r=b.getBoundingClientRect();return [(b.getAttribute('aria-label')||b.textContent).trim(),r.left-f.left,r.top-f.top,r.width,r.height,b.getAttribute('aria-disabled'),b.dataset.why??null]})}";
     const before = await js(boxes);
-    await js("document.querySelector('dialog[open] .c-send').click();return 1");
+    await clickVisible(`document.querySelector(${json(REVIEW_SEND)})`, "Send and reopen");
     await wait("document.querySelector('.l-why-tip:popover-open')");
     const sendTip = await js(TIP_STATE);
     await js("document.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));return 1");
     await js(FILL + ";return 1");
     await sleep(.3);
     const after = await js(boxes);
-    results.dialog_flip = {before, after, tip: sendTip};
+    results.review_composer_flip = {before, after, tip: sendTip};
     const moved = before.boxes.filter((b, i) => !eq(b.slice(0, 5), after.boxes[i]?.slice(0, 5)));
-    failures.dialog_flip = [...(sendTip.open && sendTip.text === "Say what should change" ? [] : [`empty: reason says ${json(sendTip)}`]), ...(before.boxes.some(b => b[0] === "Send and reopen" && b[5] === "true") ? [] : ["Send and reopen is not a disabled button"]),
+    failures.review_composer_flip = [...(sendTip.open && sendTip.text === "Say what should change" ? [] : [`empty: reason says ${json(sendTip)}`]), ...(before.boxes.some(b => b[0] === "Send and reopen" && b[5] === "true") ? [] : ["Send and reopen is not a disabled button"]),
       ...(after.boxes.some(b => b[0] === "Send and reopen" && b[5] === null && b[6] === null) ? [] : ["Send and reopen did not enable and clear its reason"]), ...moved.map(m => `moved: ${json(m)}`), ...(after.boxes.length === before.boxes.length ? [] : ["the controls changed number"]), ...(eq(after.bar, before.bar) ? [] : [`the footer changed size: ${json(before.bar)} ${json(after.bar)}`])];
   }
 
@@ -948,8 +958,7 @@ return {problems,names,card:[r.left,r.top,r.right,r.bottom],text:card.innerText}
     ["task", grow_route("/m/<M>/t/r-now"), null, null, ".dock .composer textarea:not(:disabled)", ".dock .c-bar .ib, .dock .c-bar .c-send", ".timeline"],
     // The planning chat is its own tab, with the whole width at every window size.
     ["sprint", grow_route("/m/<M>/p/p/s/sp/planning"), "document.querySelector('.sp-conv:not([hidden]) .composer textarea')", null, ".sp-conv:not([hidden]) .composer textarea", ".sp-conv .c-bar .ib, .sp-conv .c-bar .c-send", ".sp-conv .timeline"],
-    // A dialog draft is the shared composer, whose layout must not stretch it while it is measured: emptied, it returns to its first height.
-    ["request-changes", review_at("rg/changes"), CHANGES, press(".rv-bar button", "Request changes…"), "dialog[open] .composer textarea", "dialog[open] .c-bar .ib, dialog[open] [data-bar=dialog] .btn", null],
+    ["request-changes", review_at("rg/changes"), CHANGES, press(".rv-bar button", "Request changes…"), REVIEW_FIELD, ".dock .c-bar .ib, .dock .c-bar .c-send", ".timeline"],
   ];
   const GROW_SIZES = [[1280, 800], [960, 540]];
   const GROW_TEXT = Array.from({length: 80}, (_, i) => `Line ${i} of a long pasted message`).join("\n");

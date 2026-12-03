@@ -79,14 +79,30 @@ it("disables rerun while pending, blocks repeat input and releases on refusal", 
 it("disables Send and reopen for the entire request and preserves input on failure", async () => {
   const p = await mount(review(), taskPath);
   button("Request changes…").click(); await settle();
-  const field = document.querySelector<HTMLTextAreaElement>("dialog textarea")!;
+  const field = document.querySelector<HTMLTextAreaElement>(".dock textarea")!;
   field.value = "Please fix"; field.dispatchEvent(new Event("input", { bubbles: true }));
-  const send = document.querySelector<HTMLButtonElement>('dialog [aria-label="Send and reopen"]')!; send.click(); send.click();
+  const send = document.querySelector<HTMLButtonElement>('.dock [aria-label="Send and reopen"]')!; send.click(); send.click();
   expect(p.commands.filter(c => c.operation === "request_changes")).toHaveLength(1);
-  expect(send.disabled).toBe(true);
-  expect(send.getAttribute("aria-busy")).toBe("true");
+  expect(send.getAttribute("aria-disabled")).toBe("true");
   p.receipt(false); await settle();
-  expect(send.disabled).toBe(false); expect(field.value).toBe("Please fix");
+  expect(send.getAttribute("aria-disabled")).toBeNull(); expect(field.value).toBe("Please fix");
+});
+
+it("keeps revision-bound feedback unsent when a newer result arrives", async () => {
+  const state = review(), p = await mount(state, taskPath);
+  button("Request changes…").click(); await settle();
+  const field = document.querySelector<HTMLTextAreaElement>('.dock textarea[aria-label="What should change"]')!;
+  field.value = "Keep the title"; field.dispatchEvent(new Event("input", { bubbles: true }));
+  const newer = structuredClone(state);
+  newer.tasks[0].result!.version++;
+  p.emit(projection("2", newer)); await settle();
+  const send = document.querySelector<HTMLButtonElement>('.dock [aria-label="Send and reopen"]')!;
+  expect(send.dataset.why).toContain("The result changed");
+  send.click();
+  expect(p.commands).toHaveLength(0);
+  expect(field.value).toBe("Keep the title");
+  button("Request changes…").click(); await settle(); send.click();
+  expect(p.commands.map(c => c.operation)).toEqual(["request_changes"]);
 });
 
 it("shows a worker's role and actual state without claiming it is unassigned", async () => {

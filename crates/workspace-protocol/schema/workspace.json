@@ -4,7 +4,7 @@
   "title": "Cortex Workspace wire subset",
   "x-wire-version": {
     "major": 1,
-    "minor": 25
+    "minor": 26
   },
   "x-mapping-version": "1",
   "x-limits": {
@@ -1980,6 +1980,9 @@
           "properties": {
             "workerId": {"$ref": "#/$defs/Identity"},
             "attemptId": {"$ref": "#/$defs/Identity"},
+            "roleLabel": {"type": "string"},
+            "terminalStatus": {"type": "string", "enum": ["completed", "failed"]},
+            "updateOnly": {"type": "boolean"},
             "route": {
               "type": "object",
               "properties": {
@@ -1994,6 +1997,12 @@
           "additionalProperties": false
         },
         "verificationStart": {"$ref": "#/$defs/Identity"},
+        "resultSnapshot": {
+          "type": "object",
+          "properties": {"sourceEventId": {"$ref": "#/$defs/Identity"}, "version": {"$ref": "#/$defs/Decimal"}},
+          "required": ["sourceEventId", "version"],
+          "additionalProperties": false
+        },
         "historyId": {
           "$ref": "#/$defs/Identity"
         },

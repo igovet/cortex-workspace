@@ -37,7 +37,6 @@ mod native_activity;
 #[doc(hidden)]
 pub mod native_askpass;
 mod native_attachments;
-mod native_visual_evidence;
 mod native_batch;
 mod native_cargo;
 mod native_change_set;
@@ -65,6 +64,7 @@ mod native_outside_test_gate;
 mod native_owner_controls;
 mod native_owner_decisions;
 mod native_shared_verification;
+mod native_visual_evidence;
 mod owner_command_output;
 mod owner_edit_diff;
 // Owner actions: access a task lacks (a login, a token, sudo), resolved by the owner.
@@ -72,6 +72,7 @@ mod native_mcp_signin;
 mod native_owner_actions;
 mod native_pipeline;
 // Environment preflight facts recorded at task start (no model call).
+mod native_check_audit;
 pub mod native_preflight;
 mod native_project;
 mod native_project_ops;
@@ -97,7 +98,6 @@ mod native_timing;
 mod native_tool_errors;
 mod native_turn_guard;
 mod native_work_set;
-mod native_check_audit;
 mod notifier;
 mod project_guard;
 mod project_release_owner;

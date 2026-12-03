@@ -231,13 +231,22 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
     }
     if role == "coordinator" && stage != Some("active_steering") {
         if let Some(peer) = tools.iter_mut().find(|t| t["name"] == "peer_coordination") {
-            if let Some(actions) = peer["inputSchema"]["properties"]["action"]["enum"].as_array_mut() {
-                actions.retain(|action| !matches!(action.as_str(), Some("wait_for_task" | "cancel_task_wait")));
+            if let Some(actions) =
+                peer["inputSchema"]["properties"]["action"]["enum"].as_array_mut()
+            {
+                actions.retain(|action| {
+                    !matches!(action.as_str(), Some("wait_for_task" | "cancel_task_wait"))
+                });
             }
         }
     }
     if role == "coordinator" && stage == Some("peer_coordination") {
-        tools.retain(|t| matches!(t["name"].as_str(), Some("peer_coordination" | "tools_discover")));
+        tools.retain(|t| {
+            matches!(
+                t["name"].as_str(),
+                Some("peer_coordination" | "tools_discover")
+            )
+        });
     }
     if role == "coordinator" && stage == Some("active_steering") {
         let mut plan = tools
@@ -246,7 +255,10 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             .and_then(|t| t["inputSchema"]["properties"].get("plan"))
             .cloned()
             .ok_or(Error::Forbidden)?;
-        tools.retain(|t| t["name"] == "peer_coordination" || active_steering_read(t["name"].as_str().unwrap_or_default()));
+        tools.retain(|t| {
+            t["name"] == "peer_coordination"
+                || active_steering_read(t["name"].as_str().unwrap_or_default())
+        });
         let source = json!({"type":"string","minLength":1,"maxLength":128,
             "description":"Exact owner message request shown in this steering prompt."});
         let key = json!({"type":"string","minLength":1,"maxLength":128,
@@ -710,16 +722,27 @@ fn owner_decision_tools_are_only_offered_on_the_scoped_coordinator_channel() {
     )
     .is_err());
     assert!(validate(schema, &json!({"question":"Keep it?","request_key":"ask"})).is_err());
-    assert!(validate(schema, &json!({
-        "question":"What should happen?","options":["Close","Continue"],
-        "recommended":1,"request_key":"close","owner_action":"close_as_is"
-    })).is_ok());
+    assert!(validate(
+        schema,
+        &json!({
+            "question":"What should happen?","options":["Close","Continue"],
+            "recommended":1,"request_key":"close","owner_action":"close_as_is"
+        })
+    )
+    .is_ok());
     let worker_question = catalogue("worker", Some("worker-backend-dev"), Some("execution"))
-        .unwrap().into_iter().find(|tool| tool["name"] == "ask_question").unwrap();
-    assert!(validate(&worker_question["inputSchema"], &json!({
-        "question":"What should happen?","options":["Close","Continue"],
-        "recommended":1,"request_key":"close","owner_action":"close_as_is"
-    })).is_err());
+        .unwrap()
+        .into_iter()
+        .find(|tool| tool["name"] == "ask_question")
+        .unwrap();
+    assert!(validate(
+        &worker_question["inputSchema"],
+        &json!({
+            "question":"What should happen?","options":["Close","Continue"],
+            "recommended":1,"request_key":"close","owner_action":"close_as_is"
+        })
+    )
+    .is_err());
 }
 
 #[test]

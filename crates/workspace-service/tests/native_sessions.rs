@@ -11105,13 +11105,11 @@ async fn visual_review_requires_delivered_pixels() {
                     .unwrap(),
                 bytes
             );
-            assert!(
-                !frames[1]["prompt"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|block| block["type"] == "image")
-            );
+            assert!(!frames[1]["prompt"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|block| block["type"] == "image"));
             let binding: String = store
                 .read(|db| {
                     Ok(db.query_row(

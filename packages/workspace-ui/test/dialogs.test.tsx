@@ -64,7 +64,6 @@ function mount(accepted = true, remote = "origin", checks: Check[] = [{ name: "C
 }
 
 const cases: { name: string; dialog?: WsDialog; prepare?: () => void; action: string; operation: WorkspaceCommand["type"] }[] = [
-  { name: "review feedback", dialog: { kind: "changes", taskId: "t", text: "Keep my feedback" }, action: "Send and reopen", operation: "request_changes" },
   { name: "acceptance", dialog: { kind: "accept", taskId: "t" }, prepare: () => { const el = active()!.querySelector<HTMLInputElement>('input[type="checkbox"]')!; el.checked = true; el.dispatchEvent(new Event("change", { bubbles: true })); }, action: "Accept v1", operation: "accept_result" },
   { name: "merge", dialog: { kind: "merge", taskId: "t", how: "squash" }, action: "Confirm merge into main", operation: "integrate" },
   { name: "conflict guidance", dialog: { kind: "cortex", taskId: "t" }, action: "Hand to the app", operation: "resolve_with_cortex" },
@@ -92,7 +91,6 @@ it.each(cases)("$name stays open pending/refused, then closes and returns focus 
   expect(active()?.querySelector('[role="alert"]')?.textContent).toBe("Refused");
   if (status) expect(status.textContent).toBe("");
   if (c.name === "profile") expect(h.ws.settings.draftsOn(h.state.machines[0].id)).toBe(1);
-  if (c.name === "review feedback") expect(active()!.querySelector("textarea")!.value).toBe("Keep my feedback");
   button(c.action).click();
   h.script.receipt(true);
   await settle();
@@ -236,19 +234,6 @@ it.each(["native", "key"])("connection (%s) stays open pending/refused, then clo
   expect(document.activeElement).toBe(h.trigger());
 });
 
-it("a newer result projection is not a review acknowledgement", async () => {
-  const h = mount();
-  h.open({ kind: "changes", taskId: "t", text: "Feedback" });
-  button("Send and reopen").click();
-  h.script.emit(projection("2", { ...h.state, tasks: h.state.tasks.map(t => ({ ...t, result: { ...t.result!, version: 2 } })) }));
-  await settle();
-  expect(active()?.textContent).toContain("Request changes to v2");
-  h.script.receipt(true);
-  await settle();
-  expect(active()).toBeNull();
-  expect(document.activeElement).toBe(h.trigger());
-});
-
 it.each(["confirm", "prompt"] as const)("%s callbacks keep a refusal open and close an acknowledged action", async kind => {
   const h = mount();
   const command = { type: "rename_machine" as const, machineId: h.state.machines[0].id, name: "Desk" };
@@ -279,12 +264,12 @@ it("unsaved settings keep the dialog, destination and draft after a save refusal
 
 it("cancellation returns focus and a reopened dialog does not repeat an old refusal", async () => {
   const h = mount();
-  h.open({ kind: "changes", taskId: "t", text: "Feedback" });
-  button("Send and reopen").click(); h.script.receipt(false); await settle();
+  h.open({ kind: "push", checkoutId: "p:main" });
+  button("Push").click(); h.script.receipt(false); await settle();
   active()!.dispatchEvent(new Event("cancel", { cancelable: true }));
   expect(active()).toBeNull();
   expect(document.activeElement).toBe(h.trigger());
-  h.open({ kind: "changes", taskId: "t" });
+  h.open({ kind: "push", checkoutId: "p:main" });
   expect(active()?.querySelector('[role="alert"]')).toBeNull();
 });
 

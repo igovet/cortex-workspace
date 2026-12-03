@@ -2896,6 +2896,7 @@ pub fn record_result_tx(
         },
         json!({"assignment_ref":assignment,"attempt_id":attempt,"result":result}),
     )?;
+    crate::workspace::record_worker_conversation_outcome_tx(db, task, assignment, &attempt)?;
     if failed && stage == "execution" {
         super::obstacles::classify_failed_tx(db, task)?;
     }
@@ -4931,7 +4932,13 @@ pub fn complete_tx(
                             || now["replacement_review"] != *pending
                             || !exact_replacement_target(pending, &current, exact)
                             || !replacement_accepted(
-                                db, task, revision, assignment.as_deref(), &v, pending, exact,
+                                db,
+                                task,
+                                revision,
+                                assignment.as_deref(),
+                                &v,
+                                pending,
+                                exact,
                             )?
                         {
                             return refuse("completion_unresolved_worker_check");

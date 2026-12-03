@@ -246,7 +246,8 @@ fn play(fixture: &mut Fixture, case: &Case) -> (Vec<(Vec<u8>, Option<i32>)>, Str
 pub fn run(fixture: &mut Fixture, report: &mut Report, route: &str) {
     let bundled: Value = serde_json::from_str(include_str!(
         "../../../../policy/model-settings-default.json"
-    )).unwrap();
+    ))
+    .unwrap();
 
     for case in cases(route) {
         let recorded = fixture.oracle(&format!("workflow/{}", case.name));
@@ -316,27 +317,44 @@ pub fn run(fixture: &mut Fixture, report: &mut Report, route: &str) {
         }
         report.cases += 1;
         let preset_contract = matches!(case.name, "preset-fresh" | "preset-reset");
-        let creates_auxiliary = case.name == "preset-fresh" || case.name.starts_with("preset-apply-");
+        let creates_auxiliary =
+            case.name == "preset-fresh" || case.name.starts_with("preset-apply-");
         if creates_auxiliary {
             let path = fixture.at("config/cortex/auxiliary-models.json");
-            if fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            if fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                 != Some(bundled["auxiliary_models"].clone())
                 || fs::metadata(&path).is_ok_and(|m| m.permissions().mode() & 0o777 != 0o600)
             {
-                report.failures.push(format!("{}: auxiliary settings differ from the preset", case.name));
+                report.failures.push(format!(
+                    "{}: auxiliary settings differ from the preset",
+                    case.name
+                ));
             }
         }
-        let rust_tree = if creates_auxiliary { without_auxiliary_preset(&rust_tree) } else { rust_tree };
+        let rust_tree = if creates_auxiliary {
+            without_auxiliary_preset(&rust_tree)
+        } else {
+            rust_tree
+        };
         if preset_contract {
-            let content = |file| fs::read(fixture.at(file)).ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            let content = |file| {
+                fs::read(fixture.at(file))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            };
             if content("config/cortex/routing.json") != Some(bundled["routing"].clone())
-                || content("config/cortex/defaults.json") != Some(serde_json::json!({
-                    "defaults":{"coordinator":bundled["coordinator"],"language":bundled["language"]}
-                }))
+                || content("config/cortex/defaults.json")
+                    != Some(serde_json::json!({
+                        "defaults":{"coordinator":bundled["coordinator"],"language":bundled["language"]}
+                    }))
                 || !has_current_preset_review(fixture, &rust_tree)
             {
-                report.failures.push(format!("{}: current preset contract markers missing", case.name));
+                report.failures.push(format!(
+                    "{}: current preset contract markers missing",
+                    case.name
+                ));
             }
         } else if python_tree != rust_tree {
             let diff: Vec<_> = python_tree

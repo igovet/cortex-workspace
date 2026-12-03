@@ -89,10 +89,6 @@
   margin-block: 4px;
 }
 
-.sp-conv .conversation-reply {
-  display: contents;
-}
-
 .task-conversation .conversation-author {
   margin-bottom: 6px;
   font: 550 12px/1.3 var(--font);

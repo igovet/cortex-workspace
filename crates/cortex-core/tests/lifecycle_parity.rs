@@ -2017,8 +2017,16 @@ fn resolved_check_history_is_rederived_at_completion() {
 }
 #[test]
 fn replacement_proposal_needs_bound_independent_review_and_full_final_verification() {
-    for mode in ["accepted", "forged_pending", "unrelated_failure", "stale_checkout",
-        "partial_verification", "dropped_verification_receipt", "wrong_report", "stale_decision"] {
+    for mode in [
+        "accepted",
+        "forged_pending",
+        "unrelated_failure",
+        "stale_checkout",
+        "partial_verification",
+        "dropped_verification_receipt",
+        "wrong_report",
+        "stale_decision",
+    ] {
         let (_p, store, owner) = setup();
         let mut observed = evidence('a');
         observed.artifacts.insert("r".into(), "f".repeat(64));
@@ -2033,12 +2041,17 @@ fn replacement_proposal_needs_bound_independent_review_and_full_final_verificati
             json!({"name":"Production clock run","outcome":"passed","tool_call_ref":"corrected"}),
         ];
         if mode == "forged_pending" {
-            checks[0].as_object_mut().unwrap().remove("replacement_proposal");
+            checks[0]
+                .as_object_mut()
+                .unwrap()
+                .remove("replacement_proposal");
             checks[0]["replacement_review"] = json!({"status":"pending","criterion":"timing",
                 "failed_receipt":"failed","corrected_receipt":"corrected"});
         }
         if mode == "unrelated_failure" {
-            checks.push(json!({"name":"Another criterion","outcome":"failed","tool_call_ref":"unrelated"}));
+            checks.push(
+                json!({"name":"Another criterion","outcome":"failed","tool_call_ref":"unrelated"}),
+            );
         }
         store.write(|db| {
             if mode == "partial_verification" {
@@ -2101,18 +2114,43 @@ fn replacement_proposal_needs_bound_independent_review_and_full_final_verificati
         }
         assert_eq!(state(&store), "VERIFYING", "{mode}");
         if mode == "partial_verification" {
-            store.write(|db| {
-                retain_check_tx(db, "t", &owner, "check", &["true".into()],
-                    &CommandObservation { complete: true, exit_code: Some(0), receipt_ref: "fixture:1".into() }, &observed)?;
-                assert!(!record_verification_tx(db, "t", &["check".into()], &observed)?);
-                assert_eq!(complete_tx(db, "t", &observed).unwrap_err().code(), "completion_not_expected");
-                Ok(())
-            }).unwrap();
+            store
+                .write(|db| {
+                    retain_check_tx(
+                        db,
+                        "t",
+                        &owner,
+                        "check",
+                        &["true".into()],
+                        &CommandObservation {
+                            complete: true,
+                            exit_code: Some(0),
+                            receipt_ref: "fixture:1".into(),
+                        },
+                        &observed,
+                    )?;
+                    assert!(!record_verification_tx(
+                        db,
+                        "t",
+                        &["check".into()],
+                        &observed
+                    )?);
+                    assert_eq!(
+                        complete_tx(db, "t", &observed).unwrap_err().code(),
+                        "completion_not_expected"
+                    );
+                    Ok(())
+                })
+                .unwrap();
             continue;
         }
         verified(&store, &owner, &observed);
-        observed.workers.insert("xa".into(), ProcessObservation::ConfirmedExited);
-        observed.workers.insert("xr".into(), ProcessObservation::ConfirmedExited);
+        observed
+            .workers
+            .insert("xa".into(), ProcessObservation::ConfirmedExited);
+        observed
+            .workers
+            .insert("xr".into(), ProcessObservation::ConfirmedExited);
         if mode == "stale_checkout" {
             observed.project_digest = Some("d".repeat(64));
         }
@@ -2124,7 +2162,9 @@ fn replacement_proposal_needs_bound_independent_review_and_full_final_verificati
             }).unwrap();
         }
         if mode == "wrong_report" {
-            observed.artifacts.insert("different-report".into(), "c".repeat(64));
+            observed
+                .artifacts
+                .insert("different-report".into(), "c".repeat(64));
             store.write(|db| {
                 db.execute("INSERT INTO reports VALUES ('different-report','t','report','different.md','now')", [])?;
                 db.execute("UPDATE runtime_nodes SET result_json=json_set(result_json,'$.report_ref','different-report','$.report_digest',?)
@@ -2147,9 +2187,14 @@ fn replacement_proposal_needs_bound_independent_review_and_full_final_verificati
                 completion.unwrap();
                 assert_eq!(state(&store), "COMPLETED");
             }
-            "stale_checkout" | "wrong_report" | "stale_decision" =>
-                assert_eq!(completion.unwrap_err().code(), "completion_unresolved_worker_check"),
-            _ => assert_eq!(completion.unwrap_err().code(), "completion_verification_missing"),
+            "stale_checkout" | "wrong_report" | "stale_decision" => assert_eq!(
+                completion.unwrap_err().code(),
+                "completion_unresolved_worker_check"
+            ),
+            _ => assert_eq!(
+                completion.unwrap_err().code(),
+                "completion_verification_missing"
+            ),
         }
     }
 }

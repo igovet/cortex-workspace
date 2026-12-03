@@ -64,7 +64,8 @@ describe("text the owner wrote", () => {
 
   it("shows a sprint request, the planner's notes and the owner's messages with their line breaks and Markdown", async () => {
     await mount(world({ conversation: [{ kind: "note", text: "Planner one\nPlanner two\n\n- **first**" }, { kind: "message", text: "Owner one\nOwner two" }] }), `/m/${LOCAL_MACHINE_ID}/p/p/s/sp/planning`);
-    expectFormatted($(".brief")!);
+    expectFormatted($(".task-conversation .brief-body")!);
+    expect($(".conversation-reply .conversation-author")?.textContent).toBe("Coordinator");
     expect($(".sp-conv .ai")?.querySelector("p")?.innerHTML).toBe("Planner one<br>Planner two");
     expect($(".sp-conv .ai strong")?.textContent).toBe("first");
     expect($(".sp-conv .mine p")?.innerHTML).toBe("Owner one<br>Owner two");

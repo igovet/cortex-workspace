@@ -205,6 +205,182 @@ fn task_id(p: &Value) -> Result<&str> {
         .ok_or_else(|| refuse("invalid_task", "Unknown task."))
 }
 
+const RESULT_TEXT_SLICE: usize = 4096;
+
+/// Read one bounded slice of an already published result. This deliberately does
+/// not use the mutable product projection: the task, execution and publication
+/// event must all bind to one exact runtime record before any text is returned.
+pub(crate) fn result_text(root: &Path, project: &str, p: &Value) -> Result<Value> {
+    object_params(p)?;
+    let task = task_id(p)?.to_owned();
+    let execution = p["executionId"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .ok_or_else(|| refuse("invalid_execution", "The result execution is missing."))?;
+    let source_event = p["sourceEventId"]
+        .as_str()
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|id| *id > 0)
+        .ok_or_else(|| refuse("invalid_result", "The result publication is missing."))?;
+    let cursor = p["cursor"]
+        .as_str()
+        .unwrap_or("0")
+        .parse::<usize>()
+        .map_err(|_| refuse("invalid_cursor", "The result cursor is invalid."))?;
+    if cursor > i64::MAX as usize {
+        return Err(refuse("invalid_cursor", "The result cursor is invalid."));
+    }
+    let store = context::open(root, OpenMode::LiveReadOnly)?
+        .ok_or_else(|| refuse("result_unavailable", "The project store is unavailable."))?;
+    store
+        .read(|db| {
+            let runtime: String = runtime_of(db, project, &task)?
+                .ok_or_else(|| cortex_core::CoreError::Refused("unknown_task"))?;
+            let bound: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_executions
+                 WHERE execution_id=?1 AND task_id=?2 AND runtime_task_id=?3)",
+                (&execution, &task, &runtime),
+                |row| row.get(0),
+            )?;
+            if !bound {
+                return Err(cortex_core::CoreError::Refused("result_unavailable"));
+            }
+            // Read the frozen publication captured for the exact source event. The
+            // runtime event is only the identity; re-reading its raw synthesis could
+            // expose an earlier draft that was replaced before publication. SQLite's
+            // substr/length keep each response bounded even for very large results.
+            let Some((text, total)): Option<(String, i64)> = db
+                .query_row(
+                    "SELECT substr(json_extract(h.update_json,'$.text'), ?3 + 1, ?4),
+                            length(json_extract(h.update_json,'$.text'))
+                     FROM host_updates h
+                     WHERE h.session_id IN
+                       (SELECT acp_session_id FROM workspace_executions
+                        WHERE runtime_task_id=?1 AND execution_id=?2)
+                       AND json_extract(h.update_json,'$.sessionUpdate')='workspace_result_snapshot'
+                       AND json_extract(h.update_json,'$.resultSnapshot.sourceEventId')=?5
+                       AND json_type(h.update_json,'$.text')='text'
+                     ORDER BY h.seq DESC LIMIT 1",
+                    (
+                        &runtime,
+                        &execution,
+                        cursor as i64,
+                        RESULT_TEXT_SLICE as i64,
+                        source_event.to_string(),
+                    ),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()?
+            else {
+                return Err(cortex_core::CoreError::Refused("result_unavailable"));
+            };
+            let start = (cursor as i64).min(total.max(0)) as usize;
+            let end = start + text.chars().count();
+            let mut result = json!({
+                "text": text,
+                "cursor": start.to_string(),
+                "nextCursor": (end < total as usize).then(|| end.to_string()),
+                "totalCharacters": total,
+                "availability": "available"
+            });
+            result["taskId"] = json!(task);
+            result["executionId"] = json!(execution);
+            result["sourceEventId"] = json!(source_event.to_string());
+            Ok(result)
+        })
+        .map_err(context::core)
+}
+
+#[cfg(test)]
+mod result_text_endpoint_tests {
+    use super::result_text;
+    use cortex_core::{projections::ProjectionReader, OpenMode, Store};
+    use serde_json::json;
+    use std::fs;
+    use workspace_protocol::{
+        core::{CoreQuery, Page},
+        read::QueryReply,
+    };
+
+    #[test]
+    fn reads_only_the_exact_published_snapshot_in_bounded_slices() {
+        let base = std::env::temp_dir().join(format!(
+            "cortex-result-text-{}",
+            super::super::settings::unique()
+        ));
+        let root = base.join("repo");
+        fs::create_dir_all(&root).unwrap();
+        let key = super::super::context::key(&root).unwrap();
+        let store = Store::open(key.clone(), OpenMode::Initialize).unwrap();
+        let body = format!("{}Конец результата.", "раздел 🙂\n".repeat(15_000));
+        assert!(body.len() > 96 * 1024);
+        store.write(|db| {
+            db.execute("INSERT INTO workspace_projects VALUES ('p',?,'owner','now',1)", [&root.to_string_lossy()])?;
+            db.execute("INSERT INTO workspace_tasks(task_id,project_id,description,version,execution_id,created_at) VALUES ('task','p','Fixture',1,'ex','now')", [])?;
+            db.execute("INSERT INTO tasks VALUES ('rt',?,'now')", [&root.to_string_lossy()])?;
+            db.execute("INSERT INTO runtime_tasks(task_id,state,goal,synthesis,created_at,updated_at) VALUES ('rt','COMPLETED','Goal','Published','now','now')", [])?;
+            db.execute("INSERT INTO acp_host_sessions VALUES ('sess',?,'rt',?,'{}','[]','now',NULL)", (&root.to_string_lossy(), r#"{"name":"cortex-native"}"#))?;
+            db.execute("INSERT INTO workspace_executions(execution_id,task_id,runtime_task_id,acp_session_id,owner_epoch,bound_at) VALUES ('ex','task','rt','sess',1,'now')", [])?;
+            db.execute("INSERT INTO runtime_events(id,task_id,type,actor,payload_json,created_at) VALUES (42,'rt','ANSWER_SUBMITTED','runtime',?,'now')", [json!({"text":body}).to_string()])?;
+            let update = json!({"sessionUpdate":"workspace_result_snapshot","resultSnapshot":{"sourceEventId":"42","version":"1"},"text":body}).to_string();
+            db.execute("INSERT INTO host_updates(session_id,seq,update_json,created_at) VALUES ('sess',7,?,'now')", [&update])?;
+            db.execute("INSERT INTO host_updates(session_id,seq,update_json,created_at) VALUES ('sess',8,?,'now')", [json!({"sessionUpdate":"assistant_message","text":"unpublished"}).to_string()])?;
+            Ok(())
+        }).unwrap();
+        let reader = ProjectionReader::new(
+            Store::open(key, OpenMode::LiveReadOnly).unwrap(),
+            "p".into(),
+            "owner".into(),
+        )
+        .unwrap();
+        let QueryReply::History(history) = reader
+            .query(CoreQuery::History(Page {
+                target: "task".into(),
+                cursor: None,
+                limit: 1,
+            }))
+            .unwrap()
+            .data
+        else {
+            panic!("expected history")
+        };
+        let row = &history.items[0];
+        assert_eq!(row.result_snapshot.as_ref().unwrap().source_event_id, "42");
+        assert!(row.text.is_none());
+        assert_eq!(row.reason.as_deref(), Some("content_exceeds_page_limit"));
+        drop(reader);
+        let request =
+            json!({"action":"result_text","taskId":"task","executionId":"ex","sourceEventId":"42"});
+        let characters = body.chars().count();
+        let mut combined = String::new();
+        for offset in (0..characters).step_by(super::RESULT_TEXT_SLICE) {
+            let mut next = request.clone();
+            next["cursor"] = json!(offset.to_string());
+            let page = result_text(&root, "p", &next).unwrap();
+            let end = characters.min(offset + super::RESULT_TEXT_SLICE);
+            assert_eq!(page["text"].as_str().unwrap().chars().count(), end - offset);
+            assert_eq!(page["totalCharacters"], characters);
+            assert_eq!(page["cursor"], offset.to_string());
+            assert_eq!(
+                page["nextCursor"],
+                json!((end < characters).then(|| end.to_string()))
+            );
+            combined.push_str(page["text"].as_str().unwrap());
+        }
+        assert_eq!(combined, body);
+        let wrong_scope = json!({"action":"result_text","taskId":"other","executionId":"ex","sourceEventId":"42"});
+        assert!(result_text(&root, "p", &wrong_scope).is_err());
+        let wrong_execution = json!({"action":"result_text","taskId":"task","executionId":"ex-elsewhere","sourceEventId":"42"});
+        assert!(result_text(&root, "p", &wrong_execution).is_err());
+        assert!(result_text(&root, "unrelated-project", &request).is_err());
+        let unpublished =
+            json!({"action":"result_text","taskId":"task","executionId":"ex","sourceEventId":"99"});
+        assert!(result_text(&root, "p", &unpublished).is_err());
+        drop(store);
+        let _ = fs::remove_dir_all(base);
+    }
+}
+
 pub async fn run(
     root: &Path,
     project: &str,

@@ -15,10 +15,11 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub(super) const PROJECTS: [&str; 5] = ["journey", "second", "terminal", "voice", "attachments"];
-const STAGES: [&str; 11] = [
+const STAGES: [&str; 12] = [
     "common",
     "typography",
     "conversation-workers",
+    "review-history",
     "lifecycle",
     "baseline",
     "controls",

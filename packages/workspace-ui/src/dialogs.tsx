@@ -10,7 +10,7 @@ import { createRequestFeedback, REQUESTING, RequestStatus } from "./request-feed
 import { I, MenuItem, Modal, Pop, useWantOverview } from "./kit";
 import { ActionBar, Row, Whole } from "./layout";
 import { behindTarget, checksLine, conflictFacts, fileName, mergeControls, finishBlocked, needsOverride, repoOf, targetOptions, taskCheckout, worktreeWork } from "./review-model";
-import { automaticFinishBranch, automaticFinishOffer, clock, ownerHold, sameBranch } from "./selectors";
+import { automaticFinishTarget, automaticFinishOffer, clock, ownerHold, sameBranch } from "./selectors";
 import { same as sameData } from "./stable";
 import { acceptBlocked } from "./review-model";
 import { CHECK_ICON } from "./worker";
@@ -18,7 +18,6 @@ import { CHECK_ICON } from "./worker";
 export type WsDialog =
   | { kind: "edit-task"; taskId: string }
   | { kind: "accept"; taskId: string; automaticFinish?: NonNullable<ReturnType<typeof automaticFinishOffer>> }
-  | { kind: "changes"; taskId: string; text?: string; attachments?: import("@cortex/workspace-domain").AttachmentInput[]; result?: { digest: string; sourceVersion?: string }; sent?: () => void }
   | { kind: "cortex"; taskId: string }
   | { kind: "clear-legacy-merge"; taskId: string }
   | { kind: "merge"; taskId: string; how: "squash" | "pr" }
@@ -71,7 +70,7 @@ function Accept(props: { d: Of<"accept">; onClose: () => void }) {
     if (consent) {
       const r = view().task.result, hold = ownerHold(view());
       return hold?.actions.includes("allow_finish") && hold.sprintId === consent.sprintId && r?.digest === consent.digest &&
-        r.sourceVersion === consent.sourceVersion && automaticFinishBranch(view()) === consent.targetBranch
+        r.sourceVersion === consent.sourceVersion && automaticFinishTarget(view()) === consent.targetBranch
         ? null : "This result or target changed. Close and reopen the approval.";
     }
     // Hybrid: the queue asks for the owner's acceptance of this result with its recorded checks.
@@ -96,7 +95,7 @@ function Accept(props: { d: Of<"accept">; onClose: () => void }) {
         <div class="pre ws-rows"><For each={shownChecks()}>{c => <ReviewCheckRow check={c} />}</For></div>
       </Show>
       <Show when={automaticFinish()} fallback={<label class="ck"><input type="checkbox" checked={sure()} onChange={e => setSure(e.currentTarget.checked)} /><span>I accept v{r().version} knowing these checks did not pass<span class="hint ws-block">They stay on the record, and acceptance applies to exactly this version.</span></span></label>}>
-        <div class="note-box plain"><I n="check-circle" s={14} /><span>Allow Automatic to verify this exact result, commit the task's local changes on <span class="mono">{automaticFinish()!.targetBranch}</span>, and close the task after verification succeeds. No push, merge, or other result is included.</span></div>
+        <div class="note-box plain"><I n="check-circle" s={14} /><Show when={automaticFinish()!.targetBranch !== null} fallback={<span>Allow Automatic to verify this exact result and close the task in its project folder.</span>}><span>Allow Automatic to verify this exact result, commit the task's local changes on <span class="mono">{automaticFinish()!.targetBranch}</span>, and close the task after verification succeeds. No push, merge, or other result is included.</span></Show></div>
         <label class="ck"><input type="checkbox" checked={sure()} onChange={e => setSure(e.currentTarget.checked)} /><span>I approve this Automatic finish for result v{initial.version}<span class="hint ws-block">Open or skipped checks remain recorded and are not silently marked passed.</span></span></label>
       </Show>
     </div>
@@ -111,37 +110,6 @@ function Accept(props: { d: Of<"accept">; onClose: () => void }) {
 function TaskRoute(props: { settings: Parameters<ReturnType<typeof useWs>["route"]>[0] }) {
   const ws = useWs();
   return <div class="c-route"><Show when={ws.route(props.settings)}>{r => <span class="sel mc-fixed" role="note" aria-label={`Task model: ${r()}`}><I n="cpu" s={14} /><span class="sel-t">{r()}</span></span>}</Show></div>;
-}
-
-function Changes(props: { d: Of<"changes">; onClose: () => void }) {
-  const ws = useWs();
-  const view = useTask(props.d.taskId);
-  const [text, setText] = createSignal(props.d.text ?? "");
-  const files = createAttachments(), mic = createDictation();
-  if (props.d.attachments) files.set(props.d.attachments);
-  const expected = props.d.result ?? view().task.result;
-  const changed = () => !!expected && (view().task.result?.digest !== expected.digest || view().task.result?.sourceVersion !== expected.sourceVersion);
-  const [sending, setSending] = createSignal(false);
-  const send = async () => {
-    if (changed() || sending() || !text().trim() || files.busy()) return;
-    const prepared = files.prepare(text());
-    if (!prepared) return;
-    setSending(true);
-    try {
-      const receipt = await ws.run({ type: "request_changes", taskId: props.d.taskId, ...prepared, now: ws.store.clock() });
-      if (receipt.ok) { props.d.sent?.(); props.onClose(); }
-    } finally { setSending(false); }
-  };
-  return <>
-    <Head title={`Request changes to v${view().task.result?.version ?? ""}`} close="Cancel" onClose={props.onClose} />
-    <div class="dlg-b">
-      <MessageComposer class="mc-inline" label="What should change" placeholder="Say what should change. Tag @files or use /skills." text={text()} onText={setText} files={files} mic={mic} autofocus
-        suggest={{ projectId: view().task.projectId, taskId: props.d.taskId, skills: true }}
-        effect="Sending reopens this task. Any acceptance of this version goes away." route={<TaskRoute settings={view().task.settings} />}
-        send={{ label: "Send and reopen", needs: "request_changes", why: changed() ? "The result changed. Reopen this request for the current version." : sending() ? "Sending…" : text().trim() ? files.busy() ? "Wait for the files to finish attaching" : undefined : "Say what should change", go: send }} />
-    </div>
-    <ActionBar place="dialog"><button class="btn btn-line btn-lg" onClick={() => props.onClose()}>Cancel</button></ActionBar>
-  </>;
 }
 
 /** The only place a merge or a pull request happens. The target and every precondition are shown before the owner confirms. */
@@ -578,7 +546,6 @@ export function ReviewDialogs() {
     <Modal open={open("describe")} onClose={close} label={of("describe")?.title ?? "Describe"}><Show when={of("describe")} keyed>{x => <Describe d={x} onClose={close} />}</Show></Modal>
     <Modal open={open("edit-task")} onClose={close} label="Edit task"><Show when={of("edit-task")} keyed>{x => <EditTask taskId={x.taskId} onClose={close} />}</Show></Modal>
     <Modal open={open("accept")} onClose={close} label={of("accept")?.automaticFinish ? "Allow Automatic to finish" : "Accept with open checks"}><Show when={of("accept")} keyed>{x => <Accept d={x} onClose={close} />}</Show></Modal>
-    <Modal open={open("changes")} onClose={close} label="Request changes"><Show when={of("changes")} keyed>{x => <Changes d={x} onClose={close} />}</Show></Modal>
     <Modal open={open("merge")} onClose={close} label="Finish task" class="wide"><Show when={of("merge")} keyed>{x => <Merge d={x} onClose={close} />}</Show></Modal>
     <Modal open={open("cortex")} onClose={close} label="Resolve automatically"><Show when={of("cortex")} keyed>{x => <AutoResolve d={x} onClose={close} />}</Show></Modal>
     <Modal open={open("delete")} onClose={close} label="Delete worktree"><Show when={of("delete")} keyed>{x => <DeleteWorktree d={x} onClose={close} />}</Show></Modal>

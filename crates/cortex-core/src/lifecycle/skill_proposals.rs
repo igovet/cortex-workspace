@@ -12,6 +12,25 @@ fn normalized(s: &str) -> String {
         .to_lowercase()
         .replace('ſ', "s")
 }
+
+/// The coordinator's post-verification close question is a normal question at
+/// the tool boundary (it deliberately carries no owner_action).  Once the
+/// runtime has a current deferred-verification record, an explicitly close-like
+/// option is the typed close decision; arbitrary prose must not acquire close
+/// semantics.
+fn post_verification_close_form(form: &Value) -> bool {
+    let Some(options) = form["options"].as_array() else {
+        return false;
+    };
+    options
+        .iter()
+        .filter_map(super::waits::option_label)
+        .filter(|label| {
+            super::reconciliation::close_choice(&super::reconciliation::close_normalized(label))
+        })
+        .count()
+        == 1
+}
 pub fn safe_options(options: &Value, action: &str) -> bool {
     let pairs = match action {
         "create" => [
@@ -208,7 +227,7 @@ pub fn request(
             } else {
                 None
             };
-            let owner_action = args["owner_action"].as_str();
+            let mut owner_action = args["owner_action"].as_str();
             if owner_action.is_some_and(|action| action != "close_as_is")
                 || owner_action.is_some() && (proposal.is_some() || args.get("questions").is_some())
             {
@@ -220,6 +239,41 @@ pub fn request(
                 .unwrap_or_else(|| vec![args.clone()]);
             if forms.is_empty() || forms.len() > 8 {
                 return refuse("question_batch_invalid");
+            }
+            // This is the one runtime-owned normal question that may settle a
+            // task after verification.  The source payload remains an ordinary
+            // question; the persisted action is derived only from the current
+            // Planning/Reconciling state and a matching, current
+            // VERIFIED_OUTCOMES_PENDING record. The source payload remains an
+            // ordinary question; the persisted action is runtime-derived.
+            let effective_owner_close = owner_action.is_none()
+                && matches!(state, TaskState::Planning | TaskState::Reconciling)
+                && proposal.is_none()
+                && args.get("questions").is_none()
+                && forms.len() == 1
+                && post_verification_close_form(&forms[0])
+                && db.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM runtime_events p
+                         JOIN runtime_events v ON v.task_id=p.task_id
+                           AND v.id=json_extract(p.payload_json,'$.verification_event')
+                           AND v.id<p.id AND v.actor='runtime' AND v.type='VERIFICATION_PASSED'
+                           AND json_extract(v.payload_json,'$.revision')=?2
+                         WHERE p.task_id=?1 AND p.actor='runtime' AND p.type='VERIFIED_OUTCOMES_PENDING'
+                           AND json_extract(p.payload_json,'$.revision')=?2
+                           AND NOT EXISTS(
+                             SELECT 1 FROM runtime_events newer
+                             WHERE newer.task_id=p.task_id AND newer.id>v.id
+                               AND newer.type IN ('VERIFICATION_PASSED','VERIFICATION_FAILED','VERIFICATION_REVISED',
+                                 'TASK_REOPENED','PLAN_ACCEPTED','PLAN_AMENDED',
+                                 'REPLAN_REQUEST_ACCEPTED','USER_STEERING')
+                           )
+                       )",
+                    (task, revision),
+                    |row| row.get::<_, bool>(0),
+                )?;
+            if effective_owner_close {
+                owner_action = Some("close_as_is");
             }
             let mut asked = Vec::with_capacity(forms.len());
             for f in &forms {
@@ -288,10 +342,36 @@ pub fn request(
                 } else {
                     "Continue working"
                 };
-                asked[0].options = vec![
-                    json!({"label":close,"action":"close_as_is"}),
-                    json!({"label":continue_label,"action":"continue"}),
-                ];
+                if effective_owner_close {
+                    // Preserve every coordinator-supplied option. Add typed
+                    // semantics only to the unambiguous close label; all other
+                    // choices retain their ordinary non-terminal meaning.
+                    asked[0].options = asked[0]
+                        .options
+                        .iter()
+                        .map(|option| {
+                            let label = super::waits::option_label(option).unwrap_or_default();
+                            if super::reconciliation::close_choice(
+                                &super::reconciliation::close_normalized(label),
+                            ) {
+                                let mut typed = if option.is_string() {
+                                    json!({"label":label})
+                                } else {
+                                    option.clone()
+                                };
+                                typed["action"] = json!("close_as_is");
+                                typed
+                            } else {
+                                option.clone()
+                            }
+                        })
+                        .collect();
+                } else {
+                    asked[0].options = vec![
+                        json!({"label":close,"action":"close_as_is"}),
+                        json!({"label":continue_label,"action":"continue"}),
+                    ];
+                }
             }
             let topics: Vec<_> = forms
                 .iter()

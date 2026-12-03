@@ -1756,7 +1756,7 @@ pub fn answer_grounds(db: &Connection, task: &str) -> CoreResult<Option<&'static
     }
     allowed(steered, "steered")
 }
-fn close_choice(s: &str) -> bool {
+pub(crate) fn close_choice(s: &str) -> bool {
     matches!(
         s,
         "close the task"
@@ -1784,7 +1784,7 @@ fn close_as_is_choice(s: &str) -> bool {
     )
 }
 
-fn close_normalized(text: &str) -> String {
+pub(crate) fn close_normalized(text: &str) -> String {
     normalized(text.trim().trim_end_matches(['.', '!', '?']))
 }
 

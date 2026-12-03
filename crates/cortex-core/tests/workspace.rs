@@ -143,7 +143,6 @@ fn workspace_resume_keeps_an_open_question_reachable_after_large_decision_histor
     );
 }
 
-
 #[test]
 fn native_draft_commits_options_receipt_and_outbox_without_a_runtime_task() {
     let (_p, s) = setup();
@@ -1330,6 +1329,180 @@ fn owner_messages_read_back_as_user_turns_in_the_task_history() {
         .filter_map(|r| r.text.clone())
         .collect();
     assert_eq!(said, ["Also add a docstring", "Please rename the helper"]);
+}
+
+#[test]
+fn result_history_survives_reopen_and_paginates_versions() {
+    use cortex_core::{lifecycle, projections::ProjectionReader, OpenMode};
+    use workspace_protocol::{
+        core::{CoreQuery, Page},
+        read::QueryReply,
+    };
+    let (p, s) = setup();
+    let draft = create_draft(&s, "p", "owner", &command()).unwrap().receipt["target"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let started =
+        cortex_core::workspace::start_native(&s, "p", "owner", &start_command(&draft, "start"))
+            .unwrap();
+    let task = started["task"].as_str().unwrap().to_owned();
+    s.write(|db| {
+        // A pre-upgrade completion still has its exact displayed result in the task
+        // row. The first owner prompt after upgrade must capture it before clearing it.
+        db.execute("UPDATE runtime_tasks SET revision=1,state='COMPLETED',synthesis='v1 final' WHERE task_id=?", [&task])?;
+        lifecycle::event_tx(db, &task, "SYNTHESIS_SUBMITTED", json!({"text":"v1 final","revision":1}))?;
+        db.execute("INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+            VALUES (?,'TASK_STATE_CHANGED','runtime',?,?)",
+            (&task, json!({"state":"COMPLETED","previous":"RECONCILING"}).to_string(), cortex_core::now()))?;
+        assert!(lifecycle::domain::reopen_tx(db, &task)?);
+        db.execute("UPDATE runtime_tasks SET revision=2 WHERE task_id=?", [&task])?;
+        db.execute("UPDATE runtime_tasks SET state='COMPLETED',synthesis='v2 final' WHERE task_id=?", [&task])?;
+        lifecycle::event_tx(db, &task, "SYNTHESIS_SUBMITTED", json!({"text":"v2 final","revision":2}))?;
+        lifecycle::event_tx(db, &task, "TASK_STATE_CHANGED", json!({"state":"COMPLETED","previous":"RECOVERING"}))?;
+        Ok(())
+    }).unwrap();
+    let reader = ProjectionReader::new(
+        Store::open(p.key(), OpenMode::LiveReadOnly).unwrap(),
+        "p".into(),
+        "owner".into(),
+    )
+    .unwrap();
+    let mut cursor = None;
+    let mut rows = Vec::new();
+    loop {
+        let QueryReply::History(page) = reader
+            .query(CoreQuery::History(Page {
+                target: draft.clone(),
+                cursor: cursor.clone(),
+                limit: 1,
+            }))
+            .unwrap()
+            .data
+        else {
+            panic!("not history")
+        };
+        rows.extend(
+            page.items
+                .into_iter()
+                .filter(|row| row.result_snapshot.is_some()),
+        );
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(rows.len(), 2, "one immutable row per completed generation");
+    let snapshots: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let snapshot = row.result_snapshot.as_ref().unwrap();
+            (
+                snapshot.source_event_id.clone(),
+                snapshot.version.clone(),
+                row.text.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        snapshots[0].1,
+        workspace_protocol::core::Version::new(1).unwrap()
+    );
+    assert_eq!(
+        snapshots[1].1,
+        workspace_protocol::core::Version::new(2).unwrap()
+    );
+    assert_eq!(snapshots[0].2.as_deref(), Some("v1 final"));
+    assert_eq!(snapshots[1].2.as_deref(), Some("v2 final"));
+    assert_ne!(
+        snapshots[0].0, snapshots[1].0,
+        "reopen must bind a new source event"
+    );
+}
+
+/// A store upgraded from before `workspace_result_snapshot` still exposes the
+/// exact published synthesis once, bound to its completion cycle. Reopening
+/// creates a second version without duplicating either legacy result.
+#[test]
+fn legacy_result_history_survives_reopen_without_snapshot_markers() {
+    use cortex_core::{lifecycle, projections::ProjectionReader, OpenMode};
+    use workspace_protocol::{
+        core::{CoreQuery, Page},
+        read::QueryReply,
+    };
+    let (p, s) = setup();
+    let draft = create_draft(&s, "p", "owner", &command()).unwrap().receipt["target"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let started =
+        cortex_core::workspace::start_native(&s, "p", "owner", &start_command(&draft, "legacy"))
+            .unwrap();
+    let task = started["task"].as_str().unwrap().to_owned();
+    s.write(|db| {
+        let session: String = db.query_row("SELECT acp_session_id FROM workspace_executions WHERE runtime_task_id=?", [&task], |r| r.get(0))?;
+        db.execute("UPDATE runtime_tasks SET revision=1,state='COMPLETED',synthesis='legacy one' WHERE task_id=?", [&task])?;
+        lifecycle::event_tx(db, &task, "SYNTHESIS_SUBMITTED", json!({"text":"legacy one","revision":1}))?;
+        lifecycle::event_tx(db, &task, "TASK_STATE_CHANGED", json!({"state":"COMPLETED","previous":"RECONCILING"}))?;
+        db.execute("UPDATE runtime_tasks SET revision=2,state='RECOVERING',synthesis=NULL WHERE task_id=?", [&task])?;
+        lifecycle::event_tx(db, &task, "TASK_REOPENED", json!({"revision":2}))?;
+        db.execute("UPDATE runtime_tasks SET state='COMPLETED',synthesis='legacy two' WHERE task_id=?", [&task])?;
+        lifecycle::event_tx(db, &task, "SYNTHESIS_SUBMITTED", json!({"text":"legacy two","revision":2}))?;
+        lifecycle::event_tx(db, &task, "TASK_STATE_CHANGED", json!({"state":"COMPLETED","previous":"RECOVERING"}))?;
+        db.execute("INSERT INTO host_transcript(session_id,seq,kind,text,message_id,created_at) VALUES (?,?, 'agent_message', ?, ?, '9999')",
+            (&session, 1000_i64, "legacy one", "legacy-message-1"))?;
+        db.execute("INSERT INTO host_transcript(session_id,seq,kind,text,message_id,created_at) VALUES (?,?, 'agent_message', ?, ?, '9999')",
+            (&session, 1001_i64, "legacy two", "legacy-message-2"))?;
+        // Simulate a pre-upgrade store: lifecycle events and transcript text
+        // exist, but the newer explicit snapshot updates do not.
+        db.execute("DELETE FROM host_updates WHERE json_extract(update_json,'$.sessionUpdate')='workspace_result_snapshot'", [])?;
+        Ok(())
+    }).unwrap();
+    let reader = ProjectionReader::new(
+        Store::open(p.key(), OpenMode::LiveReadOnly).unwrap(),
+        "p".into(),
+        "owner".into(),
+    )
+    .unwrap();
+    let mut cursor = None;
+    let mut rows = Vec::new();
+    loop {
+        let QueryReply::History(page) = reader
+            .query(CoreQuery::History(Page {
+                target: draft.clone(),
+                cursor: cursor.clone(),
+                limit: 1,
+            }))
+            .unwrap()
+            .data
+        else {
+            panic!("not history")
+        };
+        rows.extend(
+            page.items
+                .into_iter()
+                .filter(|row| row.result_snapshot.is_some()),
+        );
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.iter()
+            .filter_map(|row| row.text.as_deref())
+            .collect::<Vec<_>>(),
+        ["legacy one", "\n\nlegacy two"]
+    );
+    assert_eq!(
+        rows[0].result_snapshot.as_ref().unwrap().version,
+        workspace_protocol::core::Version::new(1).unwrap()
+    );
+    assert_eq!(
+        rows[1].result_snapshot.as_ref().unwrap().version,
+        workspace_protocol::core::Version::new(2).unwrap()
+    );
 }
 #[test]
 fn native_binding_failure_rolls_back_every_identity_and_event() {

@@ -270,7 +270,7 @@ export function Workspace(props: WorkspaceProps) {
   const store = createWorkspaceStore(port, { now: props.now, initial: props.initial, track: press.track, ...(phone ? { withhold: PHONE_WITHHELD } : {}) });
   const desktopPanels = createPanels(!!phone, props.streamingText);
   const tabs = createTabs(props.shell && props.draftNamespace ? JSON.stringify(props.draftNamespace) : undefined, route => {
-    if (route.name === "task" && hasTaskPanelDestination(route, !!store.sideChat)) desktopPanels.setRightPanel(true);
+    if (route.name === "task" && hasTaskPanelDestination(route, !!(store.sideChat || store.resultQa))) desktopPanels.setRightPanel(true);
   });
   // The phone shell marks the root, so its touch sizes apply there and nowhere else.
   if (phone) {

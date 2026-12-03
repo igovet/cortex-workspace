@@ -51,6 +51,80 @@ impl J {
         Ok(db)
     }
 
+    fn review_history(&mut self) -> Res<()> {
+        self.draft_to_question()?;
+        let project = self.home.join("journey");
+        self.fill("Your answer", "Explain the result, please.")?;
+        self.click_pointer("Send answer")?;
+        self.wait("first settled result for review history", 90, |j| {
+            Ok(j.task_state(&project)?.as_deref() == Some("COMPLETED")
+                && j.text_seen("Owner decision explained."))
+        })?;
+        self.review_feedback_history(&project)?;
+        self.close_window()
+    }
+
+    fn review_feedback_history(&mut self, project: &std::path::Path) -> Res<()> {
+        let before_head =
+            self.js("return document.querySelector('.rcard-h')?.textContent ?? '';")?;
+        let before_body =
+            self.js("return document.querySelector('.rcard .rcard-b')?.textContent.trim() ?? '';")?;
+        require(!before_body.is_empty(), "first result has no visible text")?;
+        self.click_pointer("Request changes…")?;
+        self.wait_js(
+            "review_composer_focused",
+            15,
+            r#"return document.activeElement?.matches('.dock .composer textarea[aria-label="What should change"]') && !document.querySelector('dialog[open], [inert]') ? 'yes' : '';"#,
+        )?;
+        self.fill("What should change", "Owner review feedback")?;
+        let submitted = std::time::Instant::now();
+        self.click_document_control(r#".dock .composer button[aria-label="Send and reopen"]"#)?;
+        self.wait_js(
+            "review_composer_submitted",
+            30,
+            r#"return !document.querySelector('dialog[open], [inert], .dock .composer textarea[aria-label="What should change"]') ? 'yes' : '';"#,
+        )?;
+        self.step(
+            "review_feedback_submitted_from_composer",
+            vec![("elapsed_ms", n(submitted.elapsed().as_millis() as i64))],
+        );
+        let before = before_head;
+        self.wait("review_returns_to_cortex", 90, |j| {
+            let head = j.js("return document.querySelector('.rcard-h')?.textContent ?? '';")?;
+            Ok(j.task_state(project)?.as_deref() == Some("COMPLETED")
+                && head.starts_with("Result v")
+                && head != before)
+        })?;
+        let now = self.js("return document.querySelector('.rcard-h')?.textContent ?? '';")?;
+        self.step(
+            "review_feedback_and_second_result",
+            vec![("previous", s(before)), ("now", s(now))],
+        );
+        let prior_toggle = r#".ws-prev-result[data-result-version="1"] .fold"#;
+        self.wait_js(
+            "previous_result_v1_starts_collapsed",
+            15,
+            r#"return document.querySelector('.ws-prev-result[data-result-version="1"] .fold[aria-expanded="false"]') && !document.querySelector('.ws-prev-result[data-result-version="1"] .ws-past-result-body') ? 'yes' : '';"#,
+        )?;
+        self.click_document_control(prior_toggle)?;
+        let original = crate::json::quote(&before_body, true);
+        self.wait_js(
+            "previous_result_v1_text_differs_from_v2",
+            15,
+            &format!(
+                r#"const past = document.querySelector('.ws-prev-result[data-result-version="1"] .ws-past-result-body')?.textContent.trim(); const current = document.querySelector('.rcard .rcard-b')?.textContent.trim(); return past === {original} && current && past !== current && document.querySelector('.ws-prev-result[data-result-version="1"] .fold[aria-expanded="true"]') ? 'yes' : '';"#
+            ),
+        )?;
+        self.click_document_control(prior_toggle)?;
+        self.wait_js(
+            "previous_result_v1_can_collapse",
+            15,
+            r#"return document.querySelector('.ws-prev-result[data-result-version="1"] .fold[aria-expanded="false"]') && !document.querySelector('.ws-prev-result[data-result-version="1"] .ws-past-result-body') ? 'yes' : '';"#,
+        )?;
+        self.step("review_history_preserves_prior_result", vec![]);
+        Ok(())
+    }
+
     fn conversation_workers(&mut self) -> Res<()> {
         let db = self.draft_to_question()?;
         self.wait_js("coordinator_question_author", 20, "return [...document.querySelectorAll('.ws-dc-from')].some(e => e.textContent.trim().toLowerCase() === 'question from the coordinator') ? 'yes' : ''")?;
@@ -513,6 +587,9 @@ pub(super) fn drive(j: &mut J) -> Res<()> {
     if only.as_deref() == Some("conversation-workers") {
         return j.conversation_workers();
     }
+    if only.as_deref() == Some("review-history") {
+        return j.review_history();
+    }
     if wanted("lifecycle") {
         j.lifecycle()?;
     }
@@ -754,35 +831,7 @@ impl J {
         self.audit("actual finished worker", "light")?;
         self.go(&task_at)?;
         sleep_ms(300);
-        let before_head =
-            self.js("return document.querySelector('.rcard-h')?.textContent ?? '';")?;
-        self.js("window.__cwReviewTrigger = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Request changes…'); window.__cwReviewTrigger.focus(); return 'yes';")?;
-        self.press("Request changes…")?;
-        self.fill("What should change", "Owner review feedback")?;
-        let submitted = std::time::Instant::now();
-        self.click("Send and reopen")?;
-        self.wait_js(
-            "review_dialog_closed",
-            30,
-            "return document.querySelector('dialog[open]') ? '' : 'yes';",
-        )?;
-        let focus = self.q("const trigger = window.__cwReviewTrigger; return JSON.stringify({triggerConnected:trigger.isConnected,focusReturned:document.activeElement === (trigger.isConnected ? trigger : document.querySelector('main')),active:document.activeElement?.tagName,explicitInert:document.querySelectorAll('[inert]').length});")?;
-        let ok = flag(&focus, "focusReturned") && num(&focus, "explicitInert") == 0.0;
-        let mut pairs = vec![("elapsed_ms", n(submitted.elapsed().as_millis() as i64))];
-        pairs.extend(outcome_pairs(&focus));
-        self.check("review_dialog_closed", ok, pairs);
-        let before = before_head;
-        self.wait("review_returns_to_cortex", 90, |j| {
-            let head = j.js("return document.querySelector('.rcard-h')?.textContent ?? '';")?;
-            Ok(j.task_state(&project)?.as_deref() == Some("COMPLETED")
-                && head.starts_with("Result v")
-                && head != before)
-        })?;
-        let now = self.js("return document.querySelector('.rcard-h')?.textContent ?? '';")?;
-        self.step(
-            "review_feedback_and_second_result",
-            vec![("previous", s(before)), ("now", s(now))],
-        );
+        self.review_feedback_history(&project)?;
         // A held worker keeps the task executing: the streaming, queue and steer screens need a turn that stays open.
         let hold = "Hold the turn open for streaming";
         write(&project.join("scenario.txt"), "hold")?;

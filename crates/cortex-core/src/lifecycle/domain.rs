@@ -555,6 +555,9 @@ pub fn reopen_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
     if closed {
         return refuse("task_not_resumable");
     }
+    if state == TaskState::Completed {
+        crate::workspace::retain_legacy_result_before_reopen_tx(db, task)?;
+    }
     db.execute(
         "UPDATE runtime_tasks SET state='RECOVERING',synthesis=NULL,blocker=NULL,updated_at=? WHERE task_id=?",
         (crate::now(), task),
@@ -574,6 +577,9 @@ pub(crate) fn owner_rework_tx(
     mut payload: Value,
 ) -> CoreResult<i64> {
     let (state, revision) = task_tx(db, task)?;
+    if state == TaskState::Completed {
+        crate::workspace::retain_legacy_result_before_reopen_tx(db, task)?;
+    }
     let synthesis: Option<String> = db.query_row(
         "SELECT synthesis FROM runtime_tasks WHERE task_id=?",
         [task],

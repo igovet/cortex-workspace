@@ -274,7 +274,11 @@ fn apply_inner(
     let publications = plans
         .into_iter()
         .map(|(index, body)| (folder.join(files[index]), body))
-        .chain(auxiliary.into_iter().map(|body| (auxiliary_path.clone(), body)));
+        .chain(
+            auxiliary
+                .into_iter()
+                .map(|body| (auxiliary_path.clone(), body)),
+        );
     for (published, (path, body)) in publications.enumerate() {
         let created = publish(&path, &body).map_err(|error| {
             if published > 0 { refuse("machine_outcome_unknown",

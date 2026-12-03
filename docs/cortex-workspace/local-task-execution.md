@@ -910,8 +910,9 @@ the send's `requestId` as its id; a history `user` row carries no request
 identity, so it is matched by text among the rows that arrived after the send.
 A refused send keeps its text and files on its line with Retry; the local copy
 is display only and never stands for a recorded message. Attachments of an owner message are validated before admission and retained with it (see Attachments); an invalid file refuses before mutation. Retry is allowed only for waiting/blocked/recovering work, not a
-completed task. Workspace provides **Request changes…** to reopen an
-eligible result that is still open. Questions about a current result use the
+completed task. **Request changes…** focuses the main conversation field and keeps its draft and attachments.
+**Send and reopen** submits feedback for the selected result. If the result changes
+while the owner is writing, the field retains the draft and asks the owner to select the current version. Questions about a current result use the
 separate [read-only answer path](#questions-about-results). A plain late message to a closed
 or cancelled execution still refuses with `task_not_resumable`; use the separate
 [Return for rework](#return-for-rework) action.
@@ -1330,7 +1331,7 @@ itself once it confirms; see unconfirmed task state above), a prerequisite was c
 target branch, a failed commit, or a finish precondition outside the task.
 
 The owner actions are: **Allow Automatic to finish…** (accept the displayed version with its recorded
-checks and let Automatic commit it on the named branch and close it), **Accept with recorded checks…**
+checks and let Automatic finish it in the project folder or on the named Git branch), **Accept with recorded checks…**
 (Hybrid), **Let the agent fix it** (one more bounded repair after the automatic ones, or after a failed
 commit a fresh result that Automatic checks and commits again; the queue sends it by itself on its next
 pass, and it applies only to the hold it was offered on), **Allow more attempts** (renews the continuation
@@ -1343,7 +1344,7 @@ never repeated automatically and is never handed to an agent; its card offers on
 for a stopped run, **I checked it, continue**. A normally completed Automatic task reaches Done without
 any owner action.
 
-For **Allow Automatic to finish…**, the named branch must be checked out in the project folder and match any saved task or sprint target. If neither target was saved, Workspace names the branch checked out in the project folder, even when it is not the repository default. If there is no matching branch, **Choose a target branch** opens the sprint so you can pick a target and check it out before allowing finish.
+In a folder without Git, **Allow Automatic to finish…** authorizes verification and closure of the displayed result in place. Open checks remain on the result. In a Git repository, the named branch must be checked out in the project folder and match any saved task or sprint target. If neither target was saved, Workspace names the branch checked out in the project folder, even when it is not the repository default. If there is no matching branch, **Choose a target branch** opens the sprint so you can pick a target and check it out before allowing finish.
 
 **Unknown effects on a held task.** Before any hold is saved, the service checks the task's dispatched
 actions whose outcome is still unknown (the same receipts that refuse an agent repair, more attempts and
@@ -1367,14 +1368,18 @@ When a tool needs permission, its decision in the conversation names the operati
 
 The sidebar keeps the task title visible during recovery. A short status appears beside the title, with the detailed reason available in the task.
 
-The current result card replaces the final coordinator reply in the conversation, including when the coordinator phrased the result differently. The recorded reply remains available when the card is held.
+Conversation keeps a published result at its recorded position. After the owner
+continues the conversation, the earlier result starts collapsed under its version
+number. Open it to read the recorded text. Review and acceptance actions belong
+to the current result. The same history is available when reopening the chat.
+Long result text loads in bounded pages on expansion. Collapse the result or
+switch tasks to stop reading it. Retry appears if a page could not be loaded.
 
-For planned work the card shows the original request verbatim and lists available
-plan criteria under **Tracked criteria**, alongside remaining checks and limitations.
+For planned work the original request appears in the conversation brief. The
+current result card lists available plan criteria, remaining checks and limitations.
 **Reported done** identifies a reported outcome with evidence. **Closed as is by
 owner, unfinished** requires the recorded finish decision for that result and an
-outcome explicitly left unfinished. Other criteria remain open or unassessed. The card states that coverage
-of any untracked part of the original request is unassessed there. If some
+outcome explicitly left unfinished. Other criteria remain open or unassessed. If some
 historical criteria could not be included, it says so. Accepted-result and
 automated-check counts remain separate; the full result summary stays visible.
 
@@ -1653,8 +1658,8 @@ need your action. A Pull that works does not establish permission to Push.
 During review, send text and attachments in the ordinary task composer to continue
 work with the coordinator. A change to the worktree can block acceptance while
 follow-up instructions remain available. For a read-only answer, choose
-**Ask about result…** on an eligible result card. The question and answer
-appear in Conversation and stay bound to the task, result version and digest.
+**Ask about result…** on an eligible result card. Side chat opens with its own draft. Press Enter to send. The question and answer
+stay in Side chat, bound to the task, result version and digest. Choose **Task side chat** to return to the general task discussion. For an edit suggested in a question, **Draft these changes…** adds its text to the main changes editor. **Move text to task message** stages an over-limit draft as an attachment. You can edit the task message before sending it.
 
 ## Result links
 
