@@ -273,18 +273,17 @@ it.each([0,1100])("visible typed/pasted Git draft commits after %i ms, with real
   expect(m.git("log","-1","--format=%B")).toBe(message);
 });
 
-it("keeps Git empty-message refusal and explains disabled Pull for a remote without an upstream",async()=>{
+it("keeps Git empty-message refusal and omits Pull for a remote without an upstream",async()=>{
   const m=await machine(); m.git("remote","add","origin",resolve(m.home,"remote.git")); await m.ready();
   expect((await m.helper("git",{action:"commit",message:"  "})).ok).toBe(false);
   m.s.answers["projects.list"]=()=>[{projectId:m.id,displayName:"Fixture",canonicalRoot:m.repo,activation:{}}];
   history.replaceState(null,"",`/m/local/p/${m.id}/git`);
   const root=document.createElement("div");document.body.append(root);
   dispose=render(()=><Workspace port={m.p}/>,root); await settle();
-  document.querySelector<HTMLButtonElement>('button[aria-label="Git actions"]')!.click();
-  const unavailable=all('#m-git [role="menuitem"]').find(item => item.textContent?.trim().startsWith("Pull"))!;
-  expect(unavailable.getAttribute("aria-disabled")).toBe("true");
-  expect(unavailable.textContent).toMatch(/upstream|tracking/i);
-  unavailable.click(); await settle();
+  document.querySelector<HTMLButtonElement>('button[aria-label="Project actions"]')!.click();
+  const actions=all('#m-project [role="menuitem"]');
+  expect(actions.some(item => item.textContent?.trim() === "Fetch")).toBe(true);
+  expect(actions.some(item => item.textContent?.trim().startsWith("Pull"))).toBe(false);
   expect(m.s.calls.filter(c=>c.operation==="machine.call" && (c.message as {op:string}).op==="git" && (c.message as {params?: {action?:string}}).params?.action==="pull")).toHaveLength(0);
 });
 

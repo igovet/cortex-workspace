@@ -1,6 +1,6 @@
 import { FileContext } from "./result-links";
 import { CopyButton } from "./message-copy";
-import { createMemo, createSignal, createUniqueId, For, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, Show } from "solid-js";
 import { draftNotice, WRITING_CHANGES } from "./copy";
 import { GitLetter } from "./diff";
 import type { CheckoutOperation, Commit, GitFile, ProjectRepo, RepoCheckout } from "@cortex/workspace-domain";
@@ -126,8 +126,8 @@ function Status(props: { repo: ProjectRepo; c: RepoCheckout; codeAt: (path: stri
       {/* Why Commit is off, or what it will take in, is said in the bar's own slot: the box never grows a line for it. */}
       <ActionBar place="card" class="commit-bar" hint={stagesAll() ? `Nothing is staged, so Commit includes all ${c().files.length} change${c().files.length === 1 ? "" : "s"}.` : undefined} start={<>
         <button class="btn btn-sm" aria-description={ws.t("generateCommit")} {...ws.needs("git_draft")} disabled={writing() || !c().files.length} onClick={generate}><I n="sparkles" s={12} />Generate</button>
-        <button data-tooltip="" class="ib ws-ib" popovertarget="m-commit" aria-label="More commit options"><I n="more" s={14} /></button>
-        <Pop id="m-commit" class="pop-up" align="up" label="Commit options"><MenuItem label="Amend last commit…" disabled={last() && c().draft.trim() ? undefined : "Write a message first"} needs="git_commit" onSelect={() => ws.open({ kind: "amend", checkoutId: c().id, message: c().draft, pushed: remote() && !!last()?.pushed })} /></Pop>
+        <Show when={last() && c().draft.trim() && !ws.gate("git_commit")}><button data-tooltip="" class="ib ws-ib" popovertarget="m-commit" aria-label="More commit options"><I n="more" s={14} /></button>
+        <Pop id="m-commit" class="pop-up" align="up" label="Commit options"><MenuItem label="Amend last commit…" disabled={last() && c().draft.trim() ? undefined : "Write a message first"} needs="git_commit" onSelect={() => ws.open({ kind: "amend", checkoutId: c().id, message: c().draft, pushed: remote() && !!last()?.pushed })} /></Pop></Show>
       </>}>
         <button class="btn btn-primary btn-sm" ref={commitButton} aria-disabled={blocked() ? "true" : undefined} data-why={blocked()} {...ws.needs("git_commit")} onClick={commit}>Commit<Show when={ws.keys("Ctrl+Enter")}>{k => <span class="key">{k()}</span>}</Show></button>
       </ActionBar>
@@ -158,7 +158,6 @@ function History(props: { repo: ProjectRepo; c: RepoCheckout }) {
   </>;
 }
 
-type Menu = { row: WorktreeRow };
 /** GitHub CLI availability comes with the machine's overview, read when this item is first shown. Not known yet is not "missing". */
 function PrItem(props: { taskId: string; blocked: string | undefined }) {
   const ws = useWs();
@@ -174,11 +173,12 @@ function Worktrees(props: { repo: ProjectRepo | null; summary: ProjectSummary; p
     const occupied = new Set(props.repo?.checkouts.map(checkout => checkout.branch));
     return props.repo?.branches.filter(branch => !occupied.has(branch.name)) ?? [];
   });
-  const [menu, setMenu] = createSignal<Menu | null>(null);
+  const [menuKey, setMenuKey] = createSignal<string | null>(null);
   let pop: HTMLDivElement | undefined;
-  const open = (row: WorktreeRow, trigger: HTMLElement) => { setMenu({ row }); if (pop) { place(pop, trigger, "right"); pop.showPopover?.(); } };
+  const open = (row: WorktreeRow, trigger: HTMLElement) => { setMenuKey(row.key); if (pop) { place(pop, trigger, "right"); pop.showPopover?.(); } };
   // The rows are rebuilt on every read; the open menu follows its row by key, so it acts on what the row holds now.
-  const row = () => { const m = menu(); return m ? rows().find(r => r.key === m.row.key) ?? m.row : null; };
+  const row = () => rows().find(r => r.key === menuKey());
+  createEffect(() => { if (menuKey() && !row()) { pop?.hidePopover?.(); setMenuKey(null); } });
   const task = () => row()?.task ?? null;
   const c = () => row()?.checkout ?? null;
   const finished = () => { const t = task()?.task; return !!t && ["review", "ready_to_merge"].includes(t.status) ? undefined : "Available for a finished task"; };
@@ -203,11 +203,10 @@ function Worktrees(props: { repo: ProjectRepo | null; summary: ProjectSummary; p
       <div class="gt"><For each={otherBranches()}>{b => <div class="gr" style={{ "--cols": COLS }}><span class="trunc"><span class="mono ws-fg">{b.name}</span><span class="sub">{b.where}</span></span><span class="cap muted trunc">{b.task ?? "None"}</span><span class="cap tnum">{b.ahead} / {b.behind}</span><span><span class="st st-idle">No checkout</span></span><span></span></div>}</For></div>
     </Show>
     <Pop id="m-worktree" class="pop-right" label="Worktree actions" ref={el => { pop = el; }}>
-      <Show when={menu()}>
+      <Show when={row()}>
         <Show when={task()}>{v => <MenuItem icon="arrow-right" label="Open task" onSelect={() => ws.go({ name: "task", machine: v().machine.id, task: v().id })} />}</Show>
         <Show when={c()}>{x => <MenuItem icon="branch" label="Show in Git" onSelect={() => props.pick(x().id)} />}</Show>
-        <MenuItem icon="terminal" label="Open worktree terminal" disabled="This service offers project shells only. Open the project terminal from its board." />
-        <MenuItem icon="external" label={ws.externalLabel()} disabled={ws.noOpener("workspace.open_editor", "noExternal")} onSelect={() => { const x = c(); if (x) ws.run({ type: "open_editor", projectId: x.projectId, checkoutId: x.id }); }} />
+        <MenuItem icon="external" label={ws.externalLabel()} disabled={!c() ? ws.t("noWorktreeRecord") : ws.noOpener("workspace.open_editor", "noExternal")} onSelect={() => { const x = c(); if (x) ws.run({ type: "open_editor", projectId: x.projectId, checkoutId: x.id }); }} />
         <Show when={task()}>{v => <>
           <div class="mi-sep"></div>
           <Show when={v().task.checkout.kind === "worktree" && !sameBranch(v().task, v().target)}>

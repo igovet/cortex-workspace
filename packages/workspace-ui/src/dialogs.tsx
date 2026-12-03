@@ -281,7 +281,7 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
           <button class="pick wide mono" popovertarget="m-merge-target" aria-label={`Merge into ${target()}`}><I n="branch" s={14} class="faint" /><span class="l-whole">{target()}</span><I n="chevron-down" s={12} /></button>
           <Pop id="m-merge-target" class="pop-anchor" align="left" label="Merge into" style={{ width: "300px" }}>
             <div class="mi-h">Merge into</div>
-            <For each={targets()}>{o => <MenuItem label={<span class="mono">{o.name}</span>} sub={o.sub} check={o.name === target()} needs="set_target" onSelect={() => setTarget(o.name)} />}</For>
+            <For each={targets()}>{o => <MenuItem option label={<span class="mono">{o.name}</span>} sub={o.sub} check={o.name === target()} needs="set_target" onSelect={() => setTarget(o.name)} />}</For>
             <div class="mi-sep"></div>
             <MenuItem label="Other branch…" onSelect={() => setOther("")} />
           </Pop>

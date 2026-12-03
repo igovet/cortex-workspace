@@ -338,16 +338,26 @@ await main(async () => {
   };
   const check = async (results, name) => { const result = await js(PROBE); results[name] = result; await capture(name); return result.problems; };
   const check_strict = async (results, name) => { const result = await js(STRICT); results[name] = result; await capture(name); return result.problems; };
+  const clickVisible = async (element, description) => {
+    const point = await js(`const target = ${element}; if (!target) return null;
+      target.scrollIntoView({block:'nearest'});
+      const rect = target.getBoundingClientRect(), x = Math.round(rect.left + rect.width / 2), y = Math.round(rect.top + rect.height / 2);
+      return target.contains(document.elementFromPoint(x, y)) ? [x, y] : null;`);
+    if (!point) throw Error(`Control is not hittable: ${description}`);
+    const [x, y] = await host.origin();
+    xdotool('mousemove', x + point[0], y + point[1], 'click', 1);
+  };
+  const closeCodeInspector = async () => {
+    const inspector = "document.querySelector('#workspace-inspector')";
+    if (!await js(`return Boolean(${inspector})`)) return;
+    await clickVisible(`document.querySelector('button[aria-label="Inspector"][aria-pressed="true"], button[aria-controls="workspace-inspector"][aria-pressed="true"]')`, 'Inspector toggle');
+    await wait(`!(${inspector})`);
+  };
   const openCodeTabs = async () => {
     for (const file of CODE_TAB_FILES) {
       const fileRow = `[...document.querySelectorAll('button.tn[role=treeitem]')].find(item => item.textContent.startsWith(${json(file)}))`;
       await wait(fileRow);
-      const point = await js(`const row = ${fileRow}; row.scrollIntoView({block:'nearest'});
-        const rect = row.getBoundingClientRect(), x = Math.round(rect.left + rect.width / 2), y = Math.round(rect.top + rect.height / 2);
-        return row.contains(document.elementFromPoint(x, y)) ? [x, y] : null;`);
-      if (!point) throw Error(`Code tree file is not hittable: ${file}`);
-      const [x, y] = await host.origin();
-      xdotool('mousemove', x + point[0], y + point[1], 'click', 1);
+      await clickVisible(fileRow, file);
       try { await wait(`${fileRow}?.getAttribute('aria-current') === 'true'`); }
       catch (error) { throw Error(`Code tree did not select ${file}: ${error.message}`, {cause: error}); }
     }
@@ -1062,6 +1072,7 @@ return {problems,names,card:[r.left,r.top,r.right,r.bottom],text:card.innerText}
             await capture(key);
             continue;
           }
+          if (name === "code") await closeCodeInspector();
           failures[key] = await check_strict(results, key);
         }
       }
@@ -1069,12 +1080,14 @@ return {problems,names,card:[r.left,r.top,r.right,r.bottom],text:card.innerText}
         for (const [width, height] of wanted(name) ? narrow(sizes) : []) {
           const key = `${name}-${width}x${height}`;
           await open_page(query, width, height, ready);
+          if (name === "code-search") await closeCodeInspector();
           for (const [script, after] of steps) { await js(script + ";return 1"); await wait(after); await sleep(.3); }
           failures[key] = await check_strict(results, key);
         }
       }
       for (const [width, height] of wanted("code-tabs") ? narrow(OWNER) : []) {
         await open_page(STATE_OF.code[0], width, height, STATE_OF.code[1]);
+        await closeCodeInspector();
         await openCodeTabs();
         const key = `code-tabs-${width}x${height}`;
         failures[key] = await check_strict(results, key);
@@ -1099,6 +1112,7 @@ return {problems,names,card:[r.left,r.top,r.right,r.bottom],text:card.innerText}
       await wait("document.querySelector('.gr')");
       failures[`branches-${size}`] = await check(results, `branches-${size}`);
       await load("code", width, height, CODE_READY);
+      await closeCodeInspector();
       await click(".side-h .seg button", "Files");
       await wait("document.querySelector('.tn')");
       failures[`code-${size}`] = await check(results, `code-${size}`);

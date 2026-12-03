@@ -140,27 +140,25 @@ it("reconfirms retained worktree cleanup after refresh without reopening the che
   button(label, "dialog[open]")!.click();
   await settled();
   expect(requests).toHaveLength(1);
-  expect(menu().getAttribute("aria-disabled")).toBe("true");
+  expect(menu()).toBeFalsy();
 
   state = "ready";
   s.send({ type: "refresh" });
   await settled();
   expect(menu().getAttribute("aria-disabled")).toBeNull();
-  expect(all('#m-task [role="menuitem"]').find(el => el.textContent?.includes("Worktree unavailable"))?.getAttribute("aria-disabled")).toBe("true");
+  expect(all('#m-task [role="menuitem"]').some(el => el.textContent?.includes("Worktree unavailable"))).toBe(false);
   menu().click();
   expect(requests).toHaveLength(1);
   button(label, "dialog[open]")!.click();
   await settled();
   expect(requests).toEqual(Array(2).fill({ action: "close_remove_worktree", taskId: "task-1", confirmed: true }));
-  expect(menu().getAttribute("aria-disabled")).toBe("true");
+  expect(menu()).toBeFalsy();
 
   // An uncertain outcome can still have a usable checkout (for example after a squash).
   state = "uncertain";
   s.send({ type: "refresh" });
   await settled();
-  expect(menu().getAttribute("aria-disabled")).toBe("true");
-  expect(menu().textContent).toContain("Worktree cleanup is unavailable.");
-  menu().click();
+  expect(menu()).toBeFalsy();
   expect($("dialog[open]")).toBeNull();
   expect(requests).toHaveLength(2);
 });
@@ -774,7 +772,8 @@ describe("task session on real data", () => {
 
   it("shows the current project branch, not the Git default", async () => {
     await open(machine(), `/m/${LOCAL_MACHINE_ID}/p/p/board`);
-    expect(document.querySelector('[aria-label="Current branch: dev"]')?.textContent).toBe("dev");
+    expect(document.querySelector("#m-project")?.textContent).toContain("Current branch: dev");
+    expect(document.querySelector(".titlebar .branch-chip")).toBeNull();
   });
 
   it("shows the workers in the conversation, in the pane and on their tab", async () => {
@@ -1008,18 +1007,14 @@ describe("task session on real data", () => {
     expect(all('[aria-label="Task composer"] button').at(-1)?.getAttribute("aria-label")).toBe("Stop");
   });
 
-  it("explains why the worktree terminal is disabled before pressing it", () => {
+  it("omits the unavailable worktree terminal and its explanation", () => {
     const state = reviewWorld(), index = buildIndex(state, 0), toggleTerminal = vi.fn();
     const ws = { store: { state: () => state, index: () => index }, terminalAvailable: () => true, toggleTerminal, panels: { terminalOpen: () => false } } as unknown as Ws;
     const root = document.body.appendChild(document.createElement("div"));
     dispose = render(() => <WsContext.Provider value={ws}><BranchChip view={index.byId.get("rg")!} /></WsContext.Provider>, root);
 
-    const action = button("Open worktree terminal", "#m-wt")!;
-    expect(action.getAttribute("aria-disabled")).toBe("true");
-    const reason = document.getElementById(action.getAttribute("aria-describedby")!);
-    expect(reason?.textContent).toBe("The terminal opens in the project folder only. Open it from the project board.");
-    expect(reason?.closest("[hidden]")).toBeNull();
-    action.click();
+    expect(button("Open worktree terminal", "#m-wt")).toBeUndefined();
+    expect(document.querySelector("#m-wt")?.textContent).not.toContain("The terminal opens in the project folder only");
     expect(toggleTerminal).not.toHaveBeenCalled();
   });
 

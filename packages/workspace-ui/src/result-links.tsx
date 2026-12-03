@@ -90,13 +90,13 @@ const mediaArtifact = /\.(?:mp4|m4v|webm|ogv|mov|mkv|avi|srt|vtt|ass|ssa)$/i;
 const CHECKOUT_WAIT_MS = 5000;
 type PathInfo = { path: string; codeAvailable?: boolean; notice?: string; artifact?: boolean; resolving?: boolean; address?: boolean };
 type LinkAction = { label: string; run: () => Promise<boolean | void> };
-function PathPopover(props: { id: string; trigger: HTMLElement; info: PathInfo; actions: LinkAction[]; retry?: () => void; close: () => void; point?: { x: number; y: number } }) {
+function PathPopover(props: { contextMenu: boolean; id: string; trigger: HTMLElement; info: PathInfo; actions: LinkAction[]; retry?: () => void; close: () => void; point?: { x: number; y: number } }) {
   let panel!: HTMLDivElement;
   let copyButton!: HTMLButtonElement;
   const [status, setStatus] = createSignal("");
   const [opening, setOpening] = createSignal<LinkAction>();
   const openingReasonId = createUniqueId();
-  const openingReason = () => opening() ? "Waiting for the selected action to finish." : undefined;
+  const openingReason = () => !props.contextMenu && opening() ? "Waiting for the selected action to finish." : undefined;
   const [manualPath, setManualPath] = createSignal<string | null>(null);
   let manualField: HTMLTextAreaElement | undefined;
   let attempt = 0;
@@ -111,6 +111,7 @@ function PathPopover(props: { id: string; trigger: HTMLElement; info: PathInfo; 
   };
   const run = async (action: LinkAction) => {
     if (opening()) return;
+    if (props.contextMenu) placeFocus(copyButton, { preventScroll: true });
     setOpening(action);
     setStatus("");
     try { if (await action.run() !== false) props.close(); }
@@ -161,7 +162,7 @@ function PathPopover(props: { id: string; trigger: HTMLElement; info: PathInfo; 
           });
           return <button ref={el => { button = el; }} class="btn btn-sm" type="button" onClick={() => retry()()}>Retry</button>;
         }}</Show>
-        <For each={props.actions}>{action => <button class="btn btn-sm" type="button" aria-disabled={!!opening() || undefined} aria-describedby={opening() ? openingReasonId : undefined} data-why={openingReason()} onClick={() => void run(action)}>{action.label}</button>}</For>
+        <For each={props.contextMenu && opening() ? [] : props.actions}>{action => <button class="btn btn-sm" type="button" aria-disabled={!!opening() || undefined} aria-describedby={opening() ? openingReasonId : undefined} data-why={openingReason()} onClick={() => void run(action)}>{action.label}</button>}</For>
       </div>
       <Show when={openingReason()}>{reason => <div id={openingReasonId} role="status">{reason()}</div>}</Show>
       <Show when={status()}><div role="status">{status()}</div></Show>
@@ -181,12 +182,13 @@ export function ResultLink(props: { href: string; reference?: FileReference; cla
   const [status, setStatus] = createSignal("");
   let active = true;
   let element!: HTMLElement;
+  const [contextMenu, setContextMenu] = createSignal(false);
   const [menuTrigger, setMenuTrigger] = createSignal<HTMLElement>();
   // A link and its popover keep one shared identity for the life of the link.
   const linkId = ws && (props.reference || address()) ? `result-path-${createUniqueId()}` : undefined;
   onCleanup(() => { active = false; });
   const artifactInfo = (path: string): PathInfo => ({
-    path, artifact: true, notice: !ws?.openResultTarget || !ws.can("workspace.open_editor") ? "Opening in a desktop app is unavailable." : undefined,
+    path, artifact: true, notice: !contextMenu() && (!ws?.openResultTarget || !ws.can("workspace.open_editor")) ? "Opening in a desktop app is unavailable." : undefined,
   });
   const checkoutForScope = () => {
     const source = scope?.();
@@ -301,6 +303,7 @@ export function ResultLink(props: { href: string; reference?: FileReference; cla
     setStatus("");
     setInfo(undefined);
     setRelativePath(undefined);
+    setContextMenu(!!target);
     setMenuTrigger(target instanceof Element ? target.closest<HTMLElement>("button, a, [tabindex]") ?? element : element);
     setPoint(position);
     if (address()) setInfo({ path: props.href, address: true });
@@ -318,6 +321,7 @@ export function ResultLink(props: { href: string; reference?: FileReference; cla
     if (props.inert || !ws || busy()) return;
     if (pathInfo()) { close(); return; }
     setStatus("");
+    setContextMenu(false);
     if (address()) {
       setBusy(true);
       try { await openAddress(); }
@@ -362,7 +366,7 @@ export function ResultLink(props: { href: string; reference?: FileReference; cla
   const reason = () => {
     const path = pathInfo();
     if (!path || path.address) return;
-    if (path.notice) return path.notice;
+    if (path.notice || contextMenu()) return path.notice;
     if (path.path.startsWith("~/")) return "Copy this path to open it from your home folder.";
     if (tidyPath(path.path).split("/").includes("..") && !path.artifact) return "A parent-relative path cannot be opened here. Copy the path or use an absolute file link.";
     if (ws?.machine().kind !== "local" || ws?.shell?.kind === "phone") return "The editor and file manager are available on the local desktop.";
@@ -402,7 +406,7 @@ export function ResultLink(props: { href: string; reference?: FileReference; cla
     onClick={props.contextOnly ? undefined : (e: MouseEvent) => { if (!suppressSelectionClick(e, element as HTMLAnchorElement)) void activate(e); }}
     onAuxClick={props.contextOnly ? undefined : (e: MouseEvent) => { e.preventDefault(); e.stopPropagation(); }}>{props.children}</Dynamic>
     <Show when={status()}><span role="status"> {status()}</span></Show>
-    <Show when={pathInfo()}>{path => <PathPopover id={`${linkId}-details`} trigger={menuTrigger() ?? element} info={{ ...path(), notice: reason() }} point={point()} actions={actions()} close={close}
+    <Show when={pathInfo()}>{path => <PathPopover contextMenu={contextMenu()} id={`${linkId}-details`} trigger={menuTrigger() ?? element} info={{ ...path(), notice: reason() }} point={point()} actions={actions()} close={close}
       retry={checkoutTimedOut() && relativePath() && !resolvedRelativePath() ? retry : undefined} />}</Show></Show>;
 }
 

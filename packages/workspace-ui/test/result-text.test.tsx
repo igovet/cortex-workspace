@@ -201,7 +201,7 @@ it("keeps local native actions out of menus for files on a paired machine", asyn
   });
   const commands = (link: HTMLAnchorElement) => contextActions(link).map(button => button.textContent);
   expect(commands(inside)).toEqual(["Copy path", "Open in Code"]);
-  expect(document.querySelector(".ws-path-pop")?.textContent).toContain("on the local desktop");
+  expect(document.querySelector(".ws-path-pop")?.textContent).not.toContain("on the local desktop");
   document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   expect(commands(outside)).toEqual(["Copy path"]);
   expect(open).not.toHaveBeenCalled();

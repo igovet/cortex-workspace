@@ -108,6 +108,12 @@ it("refreshes cached Git on open, parked-tab return, return to the window and pe
   expect(document.body.textContent).not.toContain("Workspace refresh failed.");
 });
 
+function projectActions() {
+  const button = document.querySelector<HTMLButtonElement>('.titlebar button[aria-label="Project actions"]')!;
+  button.click();
+  return document.getElementById(button.getAttribute("popovertarget")!)!;
+}
+
 async function openUnknownGit(backgroundGitFetch = false) {
   const state = emptyWorkspace();
   state.machines[0].connection = "connected";
@@ -175,7 +181,7 @@ it("fetches open projects on entry, focus and the three-minute interval without 
   await settled();
   expect(app.show()).toContain("Incoming commits");
   expect(app.show()).toContain("New remote commit");
-  expect(document.querySelector(".hg-sync")?.getAttribute("aria-label")).toBe("1 ahead, 1 behind");
+  expect(projectActions().textContent).toContain("1 ahead, 1 behind");
 
   await vi.advanceTimersByTimeAsync(GIT_BACKGROUND_FETCH_MS - FOCUS_STALE_MS - 60);
   expect(app.fetching).toHaveLength(2);
@@ -210,12 +216,12 @@ it("publishes a slow Git reply for its own project despite an overlapping presen
   app.finish("q", app.loaded("q", "project-q"));
   await settled();
   expect(app.show()).toContain("project-q");
-  expect(document.querySelector(".hg-sync")?.getAttribute("aria-label")).toBe("2 ahead");
+  expect(projectActions().textContent).toContain("2 ahead");
   app.navigate(GIT);
   await settled();
   expect(app.show()).toContain("project-p");
   expect(app.show()).not.toContain("project-q");
-  expect(document.querySelector(".hg-sync")?.getAttribute("aria-label")).toBe("1 ahead");
+  expect(projectActions().textContent).toContain("1 ahead");
 });
 
 it("shows a safe timeout reason, backs off, retries on demand and shows no repository only after confirmation", async () => {
@@ -246,15 +252,22 @@ it("shows a safe timeout reason, backs off, retries on demand and shows no repos
 it("drops a cached Git branch when the project board reopens after external Git removal", async () => {
   const app = await openUnknownGit();
   await vi.advanceTimersByTimeAsync(60);
-  app.finish("p", app.loaded("p", "master"));
+  const dirty = app.loaded("p", "master");
+  Object.assign(dirty.result.checkouts[0], { files: [{ path: "a.txt", stage: "unstaged", status: "M", hunks: [] }] });
+  app.finish("p", dirty);
   await settled();
   expect(app.show()).toContain("master");
 
   app.navigate(`${HOME}/p/p/board`);
   await settled();
-  expect(document.querySelector('[aria-label="Current branch: master"]')).toBeTruthy();
+  const menu = projectActions();
+  expect(menu.textContent).toContain("Current branch: master");
+  expect(menu.textContent).toContain("1 uncommitted file");
+  expect(document.querySelector('.titlebar [aria-label="Commit"]')).toBeTruthy();
   const previous = app.loaded("p", "master").result;
   app.finish("p", { ok: true, result: { ...previous, hasGit: false, openBranch: "", defaultBranch: "", checkouts: [] } });
   await settled();
-  expect(document.querySelector('[aria-label="Current branch: master"]')).toBeNull();
+  expect(menu.textContent).not.toContain("Current branch:");
+  expect(menu.textContent).not.toContain("uncommitted file");
+  expect(document.querySelector('.titlebar [aria-label="Commit"]')).toBeNull();
 });

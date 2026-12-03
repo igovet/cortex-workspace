@@ -40,13 +40,11 @@ for (const kind of ["main","worktree"] as const) it(`task menu opens the actual 
   expect(p.commands.at(-1)?.payload).toMatchObject({type:"open_editor",projectId:"p",checkoutId:kind==="main"?"p:main":"p:tree"});
 });
 
-it("an unavailable editor has a visible reason in the menu",async()=>{
+it("an unavailable editor is absent from the menu",async()=>{
   const {root}=await open(base(),"/m/local/t/t",{everything:false,operations:["tasks.start"]});
   root.querySelector<HTMLButtonElement>('[aria-label="Task actions"]')!.click(); await settle();
   const editor=[...root.querySelectorAll<HTMLButtonElement>("#m-task button")].find(b=>b.textContent?.startsWith("Open in VS Code"))!;
-  expect(editor.getAttribute("aria-disabled")).toBe("true");
-  expect(editor.textContent).toMatch(/editor|native|desktop|offered|available/i);
-  expect(editor.textContent).not.toBe("Open in VS Code");
+  expect(editor).toBeUndefined();
 });
 
 it("diagnostics show the failing check, recovery, and copy both",async()=>{
@@ -89,8 +87,7 @@ it("a missing worktree never opens the main project instead",async()=>{
   const {root,p}=await open(s,"/m/local/t/t");
   root.querySelector<HTMLButtonElement>('[aria-label="Task actions"]')!.click(); await settle();
   const editor=[...root.querySelectorAll<HTMLButtonElement>("#m-task button")].find(b=>b.textContent?.startsWith("Open in VS Code"))!;
-  expect(editor.textContent).toContain("no longer available");
-  expect(editor.getAttribute("aria-disabled")).toBe("true"); editor.click(); await settle();
+  expect(editor).toBeUndefined();
   expect(p.commands).toHaveLength(0);
 });
 

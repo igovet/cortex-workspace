@@ -304,8 +304,7 @@ describe("the task page", () => {
     expect(composerAction().getAttribute("aria-label")).not.toBe("Resume");
     const items = await menuItems();
     expect(menuItem(items, "Continue")!.getAttribute("aria-disabled")).toBeNull();
-    expect(menuItem(items, "Resume")?.getAttribute("aria-disabled")).toBe("true");
-    expect(menuItem(items, "Resume")?.dataset.why).toBeTruthy();
+    expect(menuItem(items, "Resume")).toBeUndefined();
     // Work details names the same action.
     $('.titlebar button[aria-label="Work panel"]')!.click(); await settle();
     expect(inspectorState()).toContain("Continue lets the coordinator decide the next step");
@@ -327,8 +326,7 @@ describe("the task page", () => {
       expect(band()).not.toContain("Resume");
       const items = await menuItems();
       expect(menuItem(items, "Continue")).toBeUndefined();
-      expect(menuItem(items, "Resume")?.getAttribute("aria-disabled")).toBe("true");
-      expect(menuItem(items, "Resume")?.dataset.why).toBeTruthy();
+      expect(menuItem(items, "Resume")).toBeUndefined();
       expect(p.commands).toHaveLength(0);
     });
   }
@@ -342,8 +340,7 @@ describe("the task page", () => {
     expect(band()).not.toContain("Resume");
     const items = await menuItems();
     expect(menuItem(items, "Continue")).toBeUndefined();
-    expect(menuItem(items, "Resume")?.getAttribute("aria-disabled")).toBe("true");
-    expect(menuItem(items, "Resume")?.dataset.why).toBeTruthy();
+    expect(menuItem(items, "Resume")).toBeUndefined();
     expect(p.commands).toHaveLength(0);
   });
 
@@ -364,8 +361,7 @@ describe("the task page", () => {
     expect(resume.getAttribute("aria-disabled")).toBe("true");
     resume.click(); await settle();
     const items = await menuItems();
-    expect(menuItem(items, "Resume")!.getAttribute("aria-disabled")).toBe("true");
-    expect(menuItem(items, "Resume")!.textContent).toContain("did not confirm that it stopped");
+    expect(menuItem(items, "Resume")).toBeUndefined();
     expect(p.commands).toHaveLength(0);
   });
 
@@ -377,8 +373,7 @@ describe("the task page", () => {
       expect(band()).not.toContain("Resume");
       const items = await menuItems();
       expect(menuItem(items, "Continue")).toBeUndefined();
-      expect(menuItem(items, "Resume")?.getAttribute("aria-disabled")).toBe("true");
-      expect(menuItem(items, "Resume")?.dataset.why).toBeTruthy();
+      expect(menuItem(items, "Resume")).toBeUndefined();
       expect(p.commands).toHaveLength(0);
     });
   }

@@ -84,13 +84,11 @@ it("cards cannot be dragged or dropped to Done; the menu opens confirmation", as
   expect(document.body.textContent).toContain("Closure could not be confirmed.");
   expect(p.commands).toHaveLength(1);
 });
-it("running cards explain Stop first without opening the dialog or issuing a command", async () => {
+it("running cards offer Stop and omit external closure", async () => {
   const s = withTask(emptyWorkspace(), "Running"); s.tasks[0].status = "working"; s.tasks[0].process = "live";
   const p = await mount(s);
-  const entry = externalAction("Actions for Running")!;
-  expect(entry.getAttribute("aria-disabled")).toBe("true");
-  expect(entry.textContent).toContain("Stop the task");
-  entry.click(); await settle();
+  expect(externalAction("Actions for Running")).toBeUndefined();
+  expect(document.querySelector('#m-task [data-task-action="stop"]')).not.toBeNull();
   expect(document.querySelector("dialog[open]")).toBeNull();
   expect(p.commands).toHaveLength(0);
 });

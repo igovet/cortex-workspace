@@ -245,11 +245,7 @@ it("a sprint whose tasks could not be loaded offers Retry and refuses to archive
   expect(text()).toContain("Task details unavailable");
   expect(text()).not.toContain("No tasks yet");
   expect(control("Retry")).toBeTruthy();
-  expect(control("Close sprint…")).toBeTruthy();
-  const close = control("Close sprint…")!;
-  expect(close.getAttribute("aria-disabled")).toBe("true");
-  expect(close.getAttribute("data-why")).toContain("gone: task details not loaded");
-  close.click(); await settle();
+  expect(control("Close sprint…")).toBeUndefined();
   expect(text()).not.toContain("Close this sprint?");
 });
 

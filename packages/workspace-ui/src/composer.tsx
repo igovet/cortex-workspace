@@ -303,11 +303,11 @@ export function RouteBar(props: { id: string; hint?: string; settings: TaskSetti
   const settingsText = () => [options().modes.length ? `Access mode: ${label(options().modes, props.settings.mode)}` : "", options().languages.length ? `Message language: ${label(options().languages, props.settings.language)}` : ""].filter(Boolean).join(", ");
   const modelItems = () => <>
       <div class="mi-h">Coordinator model for this task</div>
-      <For each={options().models}>{m => <MenuItem label={m.label} sub={m.unavailable ?? m.engine} disabled={m.unavailable} check={m.id === model()} onSelect={() => props.onChange({ model: m.id, effort: effortFor(m.id) })} />}</For>
+      <For each={options().models}>{m => <MenuItem option label={m.label} sub={m.unavailable ?? m.engine} disabled={m.unavailable} check={m.id === model()} onSelect={() => props.onChange({ model: m.id, effort: effortFor(m.id) })} />}</For>
   </>;
   const effortItems = () => <>
       <div class="mi-h">Effort</div>
-      <For each={efforts()}>{e => <MenuItem label={e.label} sub={e.unavailable} disabled={e.unavailable} check={e.id === effortFor(model())} onSelect={() => props.onChange({ effort: e.id })} />}</For>
+      <For each={efforts()}>{e => <MenuItem option label={e.label} sub={e.unavailable} disabled={e.unavailable} check={e.id === effortFor(model())} onSelect={() => props.onChange({ effort: e.id })} />}</For>
   </>;
   const setItems = () => <>
         <Show when={options().modes.length}>
@@ -742,14 +742,14 @@ function QueueRow(props: { message: Accessor<Message>; ids: Accessor<string[]>; 
     <Show when={props.ids().length > 1} fallback={<span class="qrow-label">Queued</span>}><button data-tooltip="Drag to reorder" type="button" class="ib grip" aria-label={`Reorder: ${props.message().text}`}
       onKeyDown={e => { const by = e.key === "ArrowUp" ? -1 : e.key === "ArrowDown" ? 1 : 0; if (by) { e.preventDefault(); move(by); } }}><I n="grip" /></button></Show>
     <Whole class="qrow-t" text={props.message().text} />
-    <span class="qrow-end">
+    <Show when={!ws.gate("remove_queued") || (!ws.gate("send_queued") && !canSend())}><span class="qrow-end">
       <button ref={trigger} class="ib" type="button" aria-label={menuLabel()} aria-haspopup="menu" popovertarget={menuId} data-tooltip="Message actions"><I n="more" /></button>
     </span>
     <Pop id={menuId} class="pop" align="right" role="menu" label={menuLabel()} onKeyDown={navigateMenu}>
       <MenuItem autofocus label="Edit" needs="remove_queued" onSelect={edit} />
       <MenuItem label="Send now" needs="send_queued" disabled={canSend()} onSelect={() => finish({ type: "send_queued", messageId: id(), resume: true, now: ws.store.clock() })} />
       <MenuItem label="Remove" needs="remove_queued" onSelect={() => finish({ type: "remove_queued", messageId: id() })} />
-    </Pop>
+    </Pop></Show>
   </div>;
 }
 

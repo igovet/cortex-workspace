@@ -98,7 +98,7 @@ function WorkKinds(props: { c: Ctx }) {
             <For each={preferred()}>{x => <span class="chip ws-static">{x.label}<Show when={!props.c.off()}><button class="ws-att-x" aria-label={`Remove ${x.label} from ${k.label}`} onClick={() => props.c.set(setPreferred(r(), x.engine, x.id, k.id, false))}><I n="x" s={12} /></button></Show></span>}</For>
             <Show when={!props.c.off()}><button class="chip" popovertarget={`m-pref-${key}`} aria-label={`Add a preferred model for ${k.label}`}><I n="plus" s={12} />Add</button>
               <Pop id={`m-pref-${key}`} class="pop-right" align="right" label={`Preferred for ${k.label}`}>
-                <For each={models().filter(x => !preferred().includes(x))}>{x => <MenuItem label={x.label} sub={x.id} disabled={r().engines[x.engine].auto.includes(x.id) ? undefined : "Turn on Auto first."} onSelect={() => props.c.set(setPreferred(r(), x.engine, x.id, k.id, true))} />}</For>
+                <For each={models().filter(x => !preferred().includes(x))}>{x => <MenuItem option label={x.label} sub={x.id} disabled={r().engines[x.engine].auto.includes(x.id) ? undefined : "Turn on Auto first."} onSelect={() => props.c.set(setPreferred(r(), x.engine, x.id, k.id, true))} />}</For>
               </Pop></Show>
           </span>
           <span class="ws-tags"><For each={lights()}>{x => {

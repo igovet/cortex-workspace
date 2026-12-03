@@ -166,8 +166,8 @@ export function Archive() {
         <MenuItem icon="undo" label="Restore" disabled={r().view.machine.connection === "connected" ? undefined : `${r().view.machine.name} is offline`} needs="restore_task" onSelect={() => restore(r().view.id)} />
         <MenuItem icon="eye" label="Open read-only" onSelect={() => ws.go({ name: "task", machine: r().view.machine.id, task: r().view.id })} />
         <Show when={r().blocker}><MenuItem icon="question" label="Decide…" onSelect={() => setBlocked(r())} /></Show>
-        <div class="mi-sep"></div>
-        <MenuItem icon="trash" label="Delete now…" danger disabled={r().blocker ?? undefined} onSelect={() => setPurging([r().view.id])} />
+        <Show when={!r().blocker}><div class="mi-sep"></div>
+        <MenuItem icon="trash" label="Delete now…" danger disabled={r().blocker ?? undefined} onSelect={() => setPurging([r().view.id])} /></Show>
       </>}</Show>
     </Pop>
     <Modal open={purging() !== null} onClose={() => setPurging(null)} label="Delete from the Archive"><Show when={purging()} keyed>{list => <PurgeDialog ids={list} onClose={() => setPurging(null)} onDone={() => setSelected(new Set<string>())} />}</Show></Modal>

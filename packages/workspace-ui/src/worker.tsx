@@ -292,7 +292,7 @@ function WorkerComposer(props: { model: Accessor<SessionModel>; w: Worker; onSen
       <Pop id={`m-delivery-${idBase()}`} class="pop-up" align="up" label="Delivery to this worker" style={{ width: "300px" }}>
         <div class="mi-h">Delivery to this worker</div>
         <MenuItem label="Next step" sub="Delivered at the worker's next tool call" check />
-        <MenuItem label="Interrupt now" disabled="Unavailable: not qualified for this engine" />
+        <MenuItem option label="Interrupt now" disabled="Unavailable: not qualified for this engine" />
       </Pop>
     </Show>}
     send={stop() ? { label: "Stop worker…", needs: "stop_worker", go: () => props.onStop?.(), run: { icon: "stop" } }

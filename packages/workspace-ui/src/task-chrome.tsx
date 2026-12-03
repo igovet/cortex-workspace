@@ -48,7 +48,6 @@ export function BranchChip(props: { view: TaskView }) {
   const t = () => props.view.task;
   const branch = () => taskBranch(props.view);
   const worktree = () => t().checkout.kind === "worktree";
-  const terminalReason = () => worktree() ? "The terminal opens in the project folder only. Open it from the project board." : undefined;
   const uncommitted = () => taskCheckout(ws.store.state(), t())?.files.length ?? m()?.session.changes?.files;
   return <Show when={props.view.project.hasGit !== false}>
     <button class="chip branch-chip" popovertarget="m-wt" aria-label={`${worktree() ? "Worktree" : "Project folder"}${branch() ? ` ${branch()}` : ""}`}><I n="branch" s={12} /><Show when={branch()} fallback={<span>{worktree() ? "Worktree" : "Project folder"}</span>}><span data-tooltip-cut="" class="mono trunc" style={{ "max-width": "170px" }}>{branch()}</span></Show></button>
@@ -60,15 +59,13 @@ export function BranchChip(props: { view: TaskView }) {
         <Show when={props.view.target}><dt>{sameBranch(t(), props.view.target) ? "Target branch" : "Merge into"}</dt><dd class="mono">{props.view.target}</dd></Show>
         <Show when={uncommitted() !== undefined}><dt>Uncommitted</dt><dd>{uncommitted() ? `${uncommitted()} files` : "None"}</dd></Show>
       </dl>
-      <Show when={ws.terminalAvailable()}>
+      <Show when={ws.terminalAvailable() && !worktree()}>
         <div class="row" style={{ "margin-top": "10px" }}>
-          <button class="btn btn-line btn-sm" aria-disabled={worktree() ? "true" : undefined} aria-describedby={worktree() ? "worktree-terminal-reason" : undefined} data-why={terminalReason()} onClick={e => {
-            if (worktree()) return;
+          <button class="btn btn-line btn-sm" onClick={e => {
             (e.currentTarget.closest("[popover]") as HTMLElement).hidePopover?.();
             if (!ws.panels.terminalOpen()) ws.toggleTerminal();
-          }}>{worktree() ? "Open worktree terminal" : "Open terminal here"}</button>
+          }}>Open terminal here</button>
         </div>
-        <Show when={terminalReason()}>{reason => <p id="worktree-terminal-reason" class="cap muted">{reason()}</p>}</Show>
       </Show>
     </Pop>
   </Show>;
@@ -94,11 +91,11 @@ export function titleBlock(m: SessionModel): string | null {
  * the Git controls and the task menu. Its state reads in the strip under the tabs, the sidebar and the composer; Start, Stop
  * and Resume are the composer's action button and stay in the menu. Offline and unconfirmed tasks offer nothing that could mislead.
  */
-export function TaskActions(props: { view: TaskView; git?: JSX.Element; place?: "conversation"; closeInDock?: boolean }) {
+export function TaskActions(props: { view: TaskView; git?: JSX.Element; place?: "conversation" | "menu"; closeInDock?: boolean }) {
   const ws = useWs();
   const model = useModel(() => props.view.id);
   const actions = createMemo(() => taskActionsFor(props.view, ws));
-  const action = (id: string) => actions().find(a => a.id === id);
+  const action = (id: string) => actions().find(a => a.id === id && (props.place !== "menu" || a.enabled));
   const task = () => props.view.task;
   const canMessage = () => ws.can(capabilityOf("send_message"));
   const closePrimary = () => !props.closeInDock && (model()?.mode === "ended" || (model()?.mode === "review" && task().status === "ready_to_merge"

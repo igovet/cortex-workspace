@@ -1163,9 +1163,9 @@ button.step-t { text-align: left; font: inherit; }
 .code-body > .ed { container: code-editor / inline-size; }
 .ecrumb.l-toolbar { container: ecrumb / inline-size; }
 @container code-editor (max-width: 390px) {
-  .ecrumb.l-toolbar[data-bar="toolbar-sm"] { height: auto; min-height: var(--toolbar-h-sm); flex-wrap: wrap; gap: 4px; padding-block: 4px; }
-  .ecrumb .l-z-mid { flex: 1 0 100%; }
-  .ecrumb .l-z-end { width: 100%; flex-wrap: wrap; gap: 4px; }
+  .ecrumb.l-toolbar[data-bar="toolbar-sm"] { height: auto; min-height: var(--toolbar-h-sm); flex-wrap: wrap; gap: 4px; padding-block: 3px; }
+  .ecrumb .l-z-mid { flex: 1 1 8ch; }
+  .ecrumb .l-z-end { max-width: 100%; margin-inline-start: auto; flex-wrap: wrap; gap: 4px; }
   .ecrumb .ws-save-state { min-width: 0; text-align: left; }
 }
 @media (max-width: 600px) {
@@ -1727,3 +1727,7 @@ html[data-shell="phone"] :is(details > summary, .fold-h > .fold, .step-row.ev-to
 
 .panel-resize-guide { position: fixed; z-index: 1000; width: 2px; pointer-events: none; background: var(--accent); will-change: transform; }
 .ws-resize { touch-action: none; }
+
+.project-menu-path { max-inline-size: min(32rem, calc(100vw - 3rem)); overflow-wrap: anywhere; }
+.ws-phonebar .project-band-commit { inline-size: 32px; justify-content: center; padding-inline: 0; }
+.ws-phonebar .project-band-commit > span { display: none; }

@@ -77,7 +77,7 @@ function Matrix(props: { server: McpServer; seen: McpObservation | null; set: (s
       <span class="ws-push"></span>
       <button class="btn btn-line btn-sm" popovertarget={chosen().length && !props.off ? `m-bulk-${props.prefix}` : undefined} aria-disabled={chosen().length && !props.off ? undefined : "true"} data-why={props.off ?? (chosen().length ? undefined : "Tick tools on the left first")}>Set selected<I n="chevron-down" s={12} /></button>
       <Pop id={`m-bulk-${props.prefix}`} class="pop-right" align="right" label="Set selected">
-        <MenuItem label="Off" onSelect={() => bulk("off")} /><MenuItem label="Writing only" onSelect={() => bulk("writing")} /><MenuItem label="Read-only too" onSelect={() => bulk("read_only")} /><MenuItem label="Coordinator too" disabled={s().coordinatorTools ? undefined : "Choose coordinator tools first"} onSelect={() => bulk("coordinator")} />
+        <MenuItem option label="Off" onSelect={() => bulk("off")} /><MenuItem option label="Writing only" onSelect={() => bulk("writing")} /><MenuItem option label="Read-only too" onSelect={() => bulk("read_only")} /><MenuItem option label="Coordinator too" disabled={s().coordinatorTools ? undefined : "Choose coordinator tools first"} onSelect={() => bulk("coordinator")} />
       </Pop>
       <button class="btn btn-line btn-sm" aria-disabled={props.seen && !props.off ? undefined : "true"} data-why={props.off ?? (props.seen ? undefined : "Check the server first")} onClick={() => { if (props.seen && !props.off) { props.set(suggestLevels(s(), rows())); setNote("Server says: filled from the server's hints. Hints are claims, so read them before saving."); } }}>Suggest from server</button>
       <Show when={props.check}><button class="btn btn-line btn-sm" aria-disabled={props.off || props.checking || (!ws.demo && !ws.store.discoverMcp) ? "true" : undefined} data-why={props.off} onClick={() => { if (!props.off && !props.checking) props.check!(); }}>Check tools</button></Show>
@@ -411,12 +411,12 @@ function ServerList(props: { tab?: string }) {
             <span class="cap muted">{s().containment === "none" ? "No sandbox" : s().network ? "On" : "Off"}</span>
             <span class="cap muted tnum">{seen() ? clock(seen()!.at) : ""}</span>
             <span onClick={e => e.stopPropagation()}><Sw label={`${s().name} enabled`} checked={s().enabled} disabled={off()} onChange={enabled => d.set(patchServer(d.value(), s().name, x => ({ ...x, enabled })))} /></span>
-            <span class="row ws-gap4" onClick={e => e.stopPropagation()}><A class="btn btn-line btn-sm" to={orchTo(m().id, "tools", { server: s().name, tab: "tools" })} aria-label={`Edit ${s().name}`}>Edit</A><button data-tooltip="" class="ib ws-ib" popovertarget={off() ? undefined : `m-srv-${slug(s().name)}`} aria-label={`More for ${s().name}`} aria-disabled={off() ? "true" : undefined} data-why={off()}><I n="more" s={14} /></button>
+            <span class="row ws-gap4" onClick={e => e.stopPropagation()}><A class="btn btn-line btn-sm" to={orchTo(m().id, "tools", { server: s().name, tab: "tools" })} aria-label={`Edit ${s().name}`}>Edit</A><Show when={!off()}><button data-tooltip="" class="ib ws-ib" popovertarget={`m-srv-${slug(s().name)}`} aria-label={`More for ${s().name}`}><I n="more" s={14} /></button>
               <Pop id={`m-srv-${slug(s().name)}`} class="pop-right" align="right" label={s().name}>
                 <MenuItem icon="refresh" label="Check tools" needs="record_mcp_tools" onSelect={() => check(s())} />
                 <MenuItem icon="copy" label="Duplicate…" onSelect={() => duplicate(s())} />
                 <MenuItem icon="trash" label="Remove…" danger onSelect={() => remove(s())} />
-              </Pop></span>
+              </Pop></Show></span>
           </div>;
         }}</Keyed>
       </div></div>

@@ -87,13 +87,23 @@
   }
   .work-dock-grip-x { display: none; }
   .work-dock-grip-y { display: block; }
+  .work-dock:has(.code-body) { height: min(var(--work-dock-height, 340px), max(128px, 52cqh)); }
 }
-@container work-dock (max-width: 640px) {
+/* Keep the file tree beside the editor whenever both fit. In a short dock the
+   content can scroll to keep each pane's controls and several rows reachable. */
+@container work-dock (min-width: 540px) and (max-width: 720px) {
+  .work-dock .code-body { grid-template-columns: minmax(200px, 32%) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  .work-dock-content > .task-panel:has(> .code-body) { min-height: 152px; }
+}
+@container work-dock (max-width: 539.98px) {
+  .work-dock-content > .task-panel:has(> .code-body) { min-height: 280px; }
   .work-dock .code-body {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(0, min(140px, 32%)) minmax(0, 1fr);
+    grid-template-rows: clamp(120px, 32%, 140px) minmax(0, 1fr);
   }
   .work-dock .code-body > .side-pane { border-right: 0; border-bottom: 1px solid var(--line); }
+}
+@container work-dock (max-width: 640px) {
   .work-dock .rv-panel .chg-body { min-height: 120px; }
 }
 .work-dock[hidden] { display: none; }

@@ -17,9 +17,10 @@ it("keeps a menu to a sane width in the stylesheet", () => {
 });
 
 it("shows a short hint for a long disabled reason and keeps the whole reason in data-why", () => {
-  dispose = render(() => <WsContext.Provider value={ws}><MenuItem label="Close sprint…" disabled={LONG} /></WsContext.Provider>, document.body);
+  dispose = render(() => <WsContext.Provider value={ws}><MenuItem option label="Unavailable choice" disabled={LONG} /><MenuItem label="Close sprint…" disabled={LONG} /></WsContext.Provider>, document.body);
   const item = document.querySelector<HTMLElement>("[role='menuitem']")!;
   expect(item.getAttribute("data-why")).toBe(LONG);
+  expect(document.body.textContent).not.toContain("Close sprint…");
   const hint = item.querySelector(".mi-why")!.textContent!;
   expect(hint.length).toBeLessThanOrEqual(REASON_HINT_MAX);
   expect(hint.endsWith("…")).toBe(true);

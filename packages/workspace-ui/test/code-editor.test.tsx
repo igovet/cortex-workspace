@@ -658,7 +658,7 @@ describe("autosave", () => {
 
 describe("opening things elsewhere", () => {
   it("puts exactly three commands in one file actions menu and opens the file palette", async () => {
-    await open(disk());
+    await open(disk(undefined, ["native.open_editor", "native.open_editor.vscode", "native.reveal_file"]));
     expect(all(".ecrumb button[popovertarget]")).toHaveLength(1);
     const labels = all(".ecrumb button").map(b => b.getAttribute("aria-label") ?? b.textContent?.trim());
     expect(labels).not.toContain("Go to file");
@@ -674,17 +674,11 @@ describe("opening things elsewhere", () => {
     expect($('dialog[open] input[aria-label="Go to file"]')).not.toBeNull();
   });
 
-  it("says why when this computer has no openers and dispatches neither command", async () => {
+  it("shows only Go to file when this computer has no openers", async () => {
     const d = disk();
     await open(d);
-    const [, external, reveal] = fileActions();
-    expect(external.getAttribute("aria-disabled")).toBe("true");
-    expect(external.dataset.why).toContain("No external editor was found");
-    expect(reveal.getAttribute("aria-disabled")).toBe("true");
-    expect(reveal.dataset.why).toContain("No file manager or folder opener was found");
-    external.click();
-    reveal.click();
-    await settled();
+    const items = fileActions();
+    expect(items.map(item => item.querySelector(".grow")?.textContent)).toEqual(["Go to file"]);
     expect(d.calls.some(c => ["native.open_editor", "native.reveal_file"].includes(c.operation))).toBe(false);
   });
 
@@ -701,8 +695,9 @@ describe("opening things elsewhere", () => {
   it("reveals exactly the current checkout file without a line", async () => {
     const d = disk(undefined, ["native.reveal_file"]);
     await open(d, CODE("b.txt") + "&line=1");
-    const [, external, reveal] = fileActions();
-    expect(external.getAttribute("aria-disabled")).toBe("true");
+    const items = fileActions();
+    expect(items.map(item => item.querySelector(".grow")?.textContent)).toEqual(["Go to file", "Show in file manager"]);
+    const reveal = items[1];
     expect(reveal.getAttribute("aria-disabled")).toBeNull();
     reveal.click();
     await settled();

@@ -122,7 +122,7 @@ it("closes a sprint only after clear confirmation, hides it in active lists and 
   expect(f.commands[1]).toEqual({type:"restore_task",taskId:"t",now:1});
 });
 
-it("disables both Close sprint entry points and names each blocking member", () => {
+it("omits Close sprint when members block closure", () => {
   const f = fixture();
   const sprint: Sprint = {id:"s",projectId:"p",title:"Delivery",description:"Scope",runMode:"manual",planning:"created",
     conversation:[],plan:null,materializedVersion:1,taskIds:["t"],queueState:"paused",pauseReason:null,targetBranch:null};
@@ -130,14 +130,7 @@ it("disables both Close sprint entry points and names each blocking member", () 
   f.state.tasks = [{...f.state.tasks[0],title:"Running member",status:"working"},
     {...draftTask(),id:"reverse",sprintId:"s",title:"Disputed member",status:"done",warnings:["contradictory_evidence"]}];
   f.mount(() => <SprintActions sprint={sprint} tab="summary" />);
-  const primary = button("Close sprint…");
-  const menu = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(b => b.textContent?.includes("Close sprint…"))!;
-  for (const close of [primary, menu]) {
-    expect(close.getAttribute("aria-disabled")).toBe("true");
-    expect(close.getAttribute("data-why")).toContain("Running member: started but not done");
-    expect(close.getAttribute("data-why")).toContain("Disputed member: task records disagree");
-    close.click();
-  }
+  expect([...document.querySelectorAll("button")].some(b => b.textContent?.includes("Close sprint…"))).toBe(false);
   expect(f.ws.open).not.toHaveBeenCalled();
   expect(f.commands).toEqual([]);
 });

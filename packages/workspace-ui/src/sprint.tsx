@@ -1,3 +1,5 @@
+import { CopyObjectId } from "./object-id";
+import { ProjectCommit, ProjectMenuDetails } from "./git-actions";
 import { TaskBranch } from "./task-branch";
 import { batch, createEffect, createMemo, createSignal, createUniqueId, For, Match, on, onCleanup, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
 import { automaticQueueOf, COMPLEXITY_LABELS, dependencyProblem, isOpen, openPlanningQuestion, queueDrivenMode, runBlocker, sprintCloseBlockers, SPRINT_RUN_MODES, type AttachmentInput, type PlanItem, type Sprint, type SprintGraphEdit, type WorkspaceState } from "@cortex/workspace-domain";
@@ -9,7 +11,7 @@ import { autoGrow } from "./autogrow";
 import { REQUESTING, RequestLabel } from "./request-feedback";
 import { FieldEdit } from "./field-edit";
 import { createBodyMark, ScreenActive } from "./freshness";
-import { A, I, Keyed, MenuItem, Modal, placeFocus, Pop } from "./kit";
+import { A, I, Keyed, MenuItem, Modal, navigateMenu, placeFocus, Pop } from "./kit";
 import { ActionBar, Page, revealCutIn, revealWhenCut, SectionHead, StatusLane, Toolbar, type StripItem, type StripTone } from "./layout";
 import { Hint } from "./settings-kit";
 import { Answered, QuestionForm, type AskAnswer } from "./questions";
@@ -97,7 +99,7 @@ const queueBlocker = (state: WorkspaceState, sprint: Sprint) => sprint.runMode =
  * The sprint's one run control: Start in Manual, Run, Pause or Continue in a queued mode. `steady` keeps one width as its label swaps.
  * A refusal is said in the strip `describedBy` names, or by a press; the control itself never holds the words.
  */
-export function QueueButton(props: { sprint: Sprint; line?: boolean; small?: boolean; steady?: boolean; describedBy?: string }) {
+export function QueueButton(props: { menu?: boolean; sprint: Sprint; line?: boolean; small?: boolean; steady?: boolean; describedBy?: string }) {
   const ws = useWs();
   const size = () => `${props.small ? " btn-sm" : ""}${props.steady ? " l-act-slot" : ""}`;
   const blocker = () => queueBlocker(ws.store.state(), props.sprint);
@@ -110,6 +112,15 @@ export function QueueButton(props: { sprint: Sprint; line?: boolean; small?: boo
   // A run that cannot go takes the shared disabled look of a main action (layout.css): an outlined secondary only greys its
   // label, and beside the other outlined controls of the board bar a disabled Continue queue read as usable.
   const runCls = () => blocker() || ws.gate("run_sprint") ? `btn btn-primary${size()}` : cls();
+  if (props.menu) return <Show when={!props.sprint.archivedAt && props.sprint.planning === "created"}>
+    <Show when={queueDrivenMode(props.sprint.runMode)} fallback={<Show when={next()}>{task =>
+      <MenuItem icon="play" label={`Start task ${number()}`} needs="start_task" onSelect={() => ws.run({ type: "start_task", taskId: task().id, now: ws.store.clock() })} />
+    }</Show>}>
+      <Show when={props.sprint.queueState === "running"} fallback={<Show when={!complete() && !blocker()}><MenuItem icon="play" label={props.sprint.queueState === "paused" ? "Continue queue" : "Run sprint"} needs="run_sprint" onSelect={run} /></Show>}>
+        <MenuItem icon="pause" label="Pause queue" needs="pause_sprint" onSelect={() => ws.run({ type: "pause_sprint", sprintId: props.sprint.id })} />
+      </Show>
+    </Show>
+  </Show>;
   return <Show when={!props.sprint.archivedAt && props.sprint.planning === "created"}>
     <Show when={queueDrivenMode(props.sprint.runMode)} fallback={<Show when={next()}>{v => <button class={cls()} aria-describedby={described("start_task")} {...ws.needs("start_task")} onClick={() => ws.run({ type: "start_task", taskId: v().id, now: ws.store.clock() })}><RequestLabel pending={ws.store.pendingTask("start_task", v().id)} text={REQUESTING.start_task}>Start task {number()}</RequestLabel></button>}</Show>}>
       <Show when={props.sprint.queueState === "running"} fallback={<Show when={!complete()}>
@@ -220,10 +231,9 @@ export function SprintLifecycleItems(props: { sprint: Sprint; focusTrigger?: () 
   </>;
 }
 
-export function SprintActions(props: { sprint: Sprint; tab: SprintRoute["tab"] }) {
+export function SprintActions(props: { compactMenu?: JSX.Element; summary?: ProjectSummary; sprint: Sprint; tab: SprintRoute["tab"] }) {
   const ws = useWs();
   const planning = () => props.sprint.planning !== "created";
-  const { closeWhy, close, remove } = sprintLifecycle(() => props.sprint);
   // A shared-worktree sprint is merged into its target once, after every member finished onto its branch.
   const hasGit = useSprintGit(() => props.sprint);
   const mergeable = () => hasGit() && props.sprint.checkout?.kind === "worktree" && props.sprint.checkout.shared === true && !props.sprint.merge && !props.sprint.archivedAt
@@ -233,23 +243,23 @@ export function SprintActions(props: { sprint: Sprint; tab: SprintRoute["tab"] }
     ws.open({kind:"confirm",title:"Merge the sprint branch?",action:"Merge sprint",note:`All finished tasks are merged into ${target} as one commit, then the sprint worktree is removed. The branch stays in Git.`,
       go:async () => (await ws.run({type:"merge_sprint",sprintId:props.sprint.id,confirmed:true})).ok});
   };
-  const deleteButton = () => <button class="btn btn-line" {...ws.needs("delete_sprint")} onClick={remove}>Delete sprint…</button>;
-  return <Show when={!props.sprint.archivedAt} fallback={<Show when={props.sprint.deletion} fallback={<><span class="st st-idle">Closed sprint</span>{deleteButton()}</>}>
-    <span class="st st-warn">Deleting</span><button class="btn btn-line" {...ws.needs("delete_sprint")} onClick={remove}>Retry delete…</button>
-  </Show>}><>
-    <Show when={props.tab === "summary"}><QueueButton sprint={props.sprint} line /></Show>
-    <Show when={props.sprint.planning === "created"}><button class="btn btn-line tb-fold" onClick={() => ws.newItem("task", props.sprint.projectId, props.sprint.id)}><I n="plus" s={14} />New task</button></Show>
-    <Show when={mergeable()}><button class="btn btn-primary tb-fold" {...ws.needs("merge_sprint")} onClick={mergeSprint}>Merge sprint branch…</button></Show>
-    <Show when={hasGit() && props.sprint.merge}><span class="cap muted">Merged into {props.sprint.merge!.target}</span></Show>
-    <button class="btn btn-line tb-fold" aria-disabled={closeWhy() ? "true" : undefined} data-why={closeWhy()} onClick={close}>Close sprint…</button>
-    <button data-tooltip="" class="ib" popovertarget="m-sprint-menu" aria-label="Sprint actions"><I n="more" /></button>
-    <Pop id="m-sprint-menu" class="pop-right" align="right" label="Sprint actions">
-      <Show when={props.sprint.planning === "created"}><div class="tb-fold-only"><MenuItem icon="plus" label="New task" onSelect={() => ws.newItem("task", props.sprint.projectId, props.sprint.id)} /></div></Show>
-      <Show when={planning() && props.sprint.planning !== "cancelled"}><MenuItem icon="x" label="Cancel planning" needs="cancel_planning" onSelect={() => ws.run({ type: "cancel_planning", sprintId: props.sprint.id })} /></Show>
-      <Show when={props.sprint.planning === "cancelled" && !planningChangeRequired(props.sprint)}><MenuItem icon="play" label={props.sprint.planningFailure ? "Retry planning" : "Resume planning"} needs="resume_planning" onSelect={() => ws.run({ type: "resume_planning", sprintId: props.sprint.id })} /></Show>
+  return <>
+    <Show when={props.sprint.archivedAt}><span class="st st-idle">{props.sprint.deletion ? "Deleting" : "Closed sprint"}</span></Show>
+    <Show when={!props.sprint.archivedAt && props.sprint.planning === "created"}><button class="btn btn-line" onClick={() => ws.newItem("task", props.sprint.projectId, props.sprint.id)}><I n="plus" s={14} />New task</button></Show>
+    <Show when={!props.sprint.archivedAt && ws.shell?.kind !== "phone" && props.summary}>{summary => <ProjectCommit summary={summary()} sprint={props.sprint} />}</Show>
+    <Show when={!props.compactMenu}><button data-tooltip="" class="ib" popovertarget="m-sprint-menu" aria-label="Sprint actions"><I n="more" /></button></Show>
+    <Pop id="m-sprint-menu" class="pop-right" align="right" label="Sprint actions" onKeyDown={navigateMenu}>
+      <CopyObjectId menu autofocus object={{ kind: "sprint", id: props.sprint.id }} />
+      <Show when={props.summary}>{summary => <ProjectMenuDetails summary={summary()} sprint={props.sprint} />}</Show>
+      <Show when={props.tab === "summary"}><QueueButton sprint={props.sprint} menu /></Show>
+      <Show when={mergeable()}><MenuItem label="Merge sprint branch…" needs="merge_sprint" onSelect={mergeSprint} /></Show>
+      <Show when={hasGit() && props.sprint.merge}><span class="cap muted">Merged into {props.sprint.merge!.target}</span></Show>
+      <Show when={!props.sprint.archivedAt && planning() && props.sprint.planning !== "cancelled"}><MenuItem icon="x" label="Cancel planning" needs="cancel_planning" onSelect={() => ws.run({ type: "cancel_planning", sprintId: props.sprint.id })} /></Show>
+      <Show when={!props.sprint.archivedAt && props.sprint.planning === "cancelled" && !planningChangeRequired(props.sprint)}><MenuItem icon="play" label={props.sprint.planningFailure ? "Retry planning" : "Resume planning"} needs="resume_planning" onSelect={() => ws.run({ type: "resume_planning", sprintId: props.sprint.id })} /></Show>
+      {props.compactMenu}
       <SprintLifecycleItems sprint={props.sprint} />
     </Pop>
-  </></Show>;
+  </>;
 }
 
 /** What the owner asked of the sprint, as the head of its planning conversation. */

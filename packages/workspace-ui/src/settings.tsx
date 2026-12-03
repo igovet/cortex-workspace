@@ -143,11 +143,11 @@ function Connections() {
         <span><span class={`st ${stateOf(c()).tone}`}><I n={stateOf(c()).icon} s={12} />{stateOf(c()).text}</span></span>
         <span class="row ws-gap4"><button class="btn btn-line btn-sm" aria-disabled={off() ? "true" : undefined} data-why={off()} {...ws.needs("check_connection")} onClick={guard(() => ws.run({ type: "check_connection", machineId: m().id, connectionId: c().id, now: ws.store.clock() }))}>Check</button>
           <button class="btn btn-sm" aria-disabled={off() ? "true" : undefined} data-why={off()} {...ws.needs("refresh_models")} onClick={guard(() => ws.run({ type: "refresh_models", machineId: m().id, now: ws.store.clock() }))}>Refresh models</button></span>
-        <button class="ib ws-ib" popovertarget={off() ? undefined : `m-conn-${c().id}`} aria-label={`More for ${c().label}`} aria-disabled={off() ? "true" : undefined} data-why={off()}><I n="more" s={14} /></button>
+        <Show when={!off() && (!ws.gate("set_sessions") || !ws.gate("remove_connection"))}><button class="ib ws-ib" popovertarget={`m-conn-${c().id}`} aria-label={`More for ${c().label}`}><I n="more" s={14} /></button>
         <Pop id={`m-conn-${c().id}`} class="pop-right" align="right" label={c().label}>
           <MenuItem icon="sliders" label="Maximum sessions…" needs="set_sessions" onSelect={() => ws.open({ kind: "prompt", title: `Maximum sessions on ${c().label}`, label: "Sessions, 1 to 64", value: String(c().sessions), action: "Save", go: text => ws.run({ type: "set_sessions", machineId: m().id, connectionId: c().id, sessions: Number(text) }).then(r => r.ok) })} />
           <MenuItem icon="trash" label="Remove…" danger needs="remove_connection" onSelect={() => ws.open({ kind: "confirm", title: `Remove ${c().label}?`, danger: true, action: "Remove", note: "Tasks already running keep their route. New tasks can no longer use it.", go: () => ws.run({ type: "remove_connection", machineId: m().id, connectionId: c().id }).then(r => r.ok) })} />
-        </Pop>
+        </Pop></Show>
       </div>}</Keyed>
     </div></div>
     <div class="row ws-gap4"><span class="cap muted">Which models each engine offers, and which are on:</span><A class="lnk" to={orchTo(m().id, "models")}>Models</A></div>

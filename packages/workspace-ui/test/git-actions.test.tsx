@@ -179,6 +179,7 @@ async function open(s: WorkspaceState, path: string, p = port(() => ({}))) {
 }
 const band = (root: HTMLElement) => root.querySelector<HTMLElement>(".titlebar .tb-actions")!;
 const gitPrimaryButton = (root: HTMLElement) => band(root).querySelector<HTMLButtonElement>('[aria-label="Git"] .hg-a')!;
+const projectItem = (root: HTMLElement, label: string) => [...root.querySelectorAll<HTMLButtonElement>("#m-project .mi")].find(b => b.querySelector(".grow")?.firstChild?.textContent === label);
 const menuLabels = (root: HTMLElement) => [...root.querySelectorAll<HTMLElement>("#m-git .mi")].map(b => b.querySelector(".grow")!.firstChild!.textContent);
 
 function typeInto(field: HTMLTextAreaElement, value: string) {
@@ -367,7 +368,8 @@ describe("accepted result freshness at Finish", () => {
     expect(confirmPr().getAttribute("aria-disabled")).toBeNull();
 
     p.emit(projection("2", world(c, { ...ready, workspaceDigest: "different" }))); await settle();
-    for (const button of [cardPr(), cardMerge(), menu("Create PR…"), confirmPr()]) {
+    expect(menu("Create PR…")).toBeUndefined();
+    for (const button of [cardPr(), cardMerge(), confirmPr()]) {
       expect(button.getAttribute("aria-disabled")).toBe("true");
       expect(button.textContent ?? "").not.toContain("View PR");
     }
@@ -414,7 +416,7 @@ describe("View PR in the merge card", () => {
     const { root, p } = await open(state(), "/m/local/t/t/changes");
     expect(row(root).textContent).toContain(PR_UNKNOWN);
     expect(viewPr(row(root))).toBeUndefined();
-    expect([...root.querySelectorAll("#m-git [data-why]")].map(e => e.getAttribute("data-why"))).toContain(PR_UNKNOWN);
+    expect([...root.querySelectorAll("#m-git [data-why]")].map(e => e.getAttribute("data-why"))).not.toContain(PR_UNKNOWN);
     expect(p.commands).toEqual([]);
   });
 
@@ -486,13 +488,11 @@ describe("the band on screen", () => {
     const s = world(checkout({ ahead: 1, behind: 2 }), null);
     const p = port(() => ({}));
     const { root } = await open(s, "/m/local/p/p/board", p);
-    const primary = gitPrimaryButton(root);
-    expect(primary.getAttribute("aria-label")).toBe("Pull…");
-    expect(band(root).querySelector(".hg-sync")?.textContent).toBe("↑1↓2");
-    const menu = [...root.querySelectorAll("#m-git [data-why]")].map(e => e.getAttribute("data-why")).join("\n");
-    expect(menu).toContain(DIVERGED);
-    expect(menu).toContain("The remote has commits you do not have. Pull first.");
-    primary.click(); await settle();
+    expect(gitPrimaryButton(root)).toBeNull();
+    expect(band(root).querySelector(".hg-sync")).toBeNull();
+    expect(root.querySelector("#m-project")?.textContent).toContain("1 ahead, 2 behind");
+    expect(projectItem(root, "Push")).toBeUndefined();
+    projectItem(root, "Pull…")!.click(); await settle();
     expect(p.commands).toEqual([]);
     const dialog = root.querySelector<HTMLDialogElement>("dialog[open]")!;
     expect(dialog.textContent).toContain("this branch has 1 commit that");
@@ -517,7 +517,7 @@ describe("the band on screen", () => {
     const why = "Git could not authenticate to the remote. Nothing was pulled. Check your credentials.";
     const p = port(c => c.payload.type === "git_pull" ? { ok: false, outcome: "refused", message: why } : {});
     const { root } = await open(s, "/m/local/p/p/board", p);
-    gitPrimaryButton(root).click(); await settle();
+    projectItem(root, "Pull")!.click(); await settle();
     expect(p.commands.map(c => c.payload.type)).toEqual(["git_pull"]);
     const alert = root.querySelector("#m-git-fail [role=alert]")!;
     expect(alert.textContent).toContain(why);
@@ -529,7 +529,7 @@ describe("the band on screen", () => {
     const busy = "A fetch, pull or push of this project is still running. Try again when it finishes.";
     const p = port(c => c.payload.type === "git_pull" ? { ok: false, outcome: "refused", message: busy } : {});
     const { root } = await open(s, "/m/local/p/p/board", p);
-    gitPrimaryButton(root).click(); await settle();
+    projectItem(root, "Pull")!.click(); await settle();
     expect(p.commands.map(c => c.payload)).toEqual([expect.objectContaining({ type: "git_pull", checkoutId: "p:main" })]);
     expect(root.querySelector("#m-git-fail [role=alert]")!.textContent).toContain(busy);
   });
@@ -542,19 +542,29 @@ describe("the band on screen", () => {
     expect(primary.classList.contains("btn-primary")).toBe(true);
     expect([...band(root).querySelectorAll("button")].filter(b => b.textContent === "Merge…")).toHaveLength(1);
     // This port offers every command, so Update from main is listed too; the real service does not offer it today.
-    expect(menuLabels(root)).toEqual(["Commit…", "Fetch", "Pull", "Push", "Pull and push", "Update from main…", "Merge locally…", "Create PR…", "Archive task…"]);
+    expect(menuLabels(root)).toEqual(["Fetch", "Pull", "Update from main…", "Merge locally…", "Create PR…", "Archive task…"]);
     primary.click(); await settle();
     expect(root.querySelector("dialog[open]")?.getAttribute("data-dialog")).toBe("Finish task");
   });
 
+  it("keeps the local change count in Project actions when Commit is the only applicable Git action", async () => {
+    const { root } = await open(world(checkout({ files: [file("a.ts")], draft: "Update a" }), null, ""), "/m/local/p/p/board");
+    expect(root.querySelector("#m-project")?.textContent).toContain("1 uncommitted file");
+    expect(projectItem(root, "Fetch")).toBeUndefined();
+    expect(band(root).querySelector(".hg-sync")).toBeNull();
+    band(root).querySelector<HTMLButtonElement>('[aria-label="Commit"]')!.click(); await settle();
+    expect(root.querySelector("dialog[open] h2")?.textContent).toContain("Commit in main");
+  });
+
   it("shows no task item on the project's own board, and the open-in menu holds only what is there", async () => {
     const { root } = await open(world(checkout(), null), "/m/local/p/p/board");
-    expect(menuLabels(root)).toEqual(["Commit…", "Fetch", "Pull", "Push", "Pull and push"]);
-    expect(gitPrimaryButton(root).getAttribute("aria-label")).toBe("Up to date");
-    // Nothing to do is not a dead control: it opens the menu, where each item says why it is on or off.
-    expect(gitPrimaryButton(root).getAttribute("aria-disabled")).toBeNull();
-    expect(gitPrimaryButton(root).getAttribute("aria-haspopup")).toBe("menu");
-    expect([...root.querySelectorAll("#m-open-in .mi")].map(b => b.textContent)).toEqual(expect.arrayContaining(["Open in Code tab"]));
+    expect(gitPrimaryButton(root)).toBeNull();
+    expect(band(root).querySelector(".hs-open, .branch-chip, .hg-sync, .ws-object-id")).toBeNull();
+    expect(projectItem(root, "Fetch")).toBeDefined();
+    expect(projectItem(root, "Push")).toBeUndefined();
+    expect(projectItem(root, "Archive task…")).toBeUndefined();
+    expect(projectItem(root, "Open in Code tab")).toBeDefined();
+    expect(root.querySelector('#m-project [aria-label="Copy project ID"]')).not.toBeNull();
   });
 
   it("opens Update from main and sends the update command only after confirmation", async () => {

@@ -98,12 +98,12 @@ export function CopyButton(props: { text: () => string; label: string; ariaLabel
  * Copies a message's Markdown source exactly as it was recorded, never what the screen made of it: a view that clips or
  * folds the message still copies the whole of it. "Copied" is said only after the clipboard took the text.
  */
-export function CopySource(props: { text: string | null | undefined; label?: string }) {
+export function CopySource(props: { menu?: boolean; text: string | null | undefined; label?: string }) {
   let button: HTMLButtonElement | undefined;
   const { state, copy, manual, dismiss } = createCopy(() => props.text);
   const label = () => props.label ?? "Copy message as Markdown";
   return <span class="ws-copy-src">
-    <button ref={button} type="button" class="ws-copy-btn" aria-label={label()} onClick={() => void copy()}>
+    <button ref={button} type="button" class="ws-copy-btn" role={props.menu ? "menuitem" : undefined} aria-label={label()} onClick={() => void copy()}>
       <I n={state() === "copied" ? "check" : "copy"} s={12} /><span>Copy</span>
     </button>
     <CopyNote state={state()} />

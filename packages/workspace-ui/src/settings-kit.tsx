@@ -86,7 +86,7 @@ export function Pick(props: { id: string; label: string; value: string; options:
       <span class="trunc">{text()}</span><I n="chevron-down" s={12} />
     </button>
     <Pop id={props.id} class="pop-right" align="right" label={props.label}>
-      <Keyed each={props.options} by={o => o.id}>{o => <MenuItem label={o().label} sub={o().sub ?? o().off} disabled={o().off} check={o().id === props.value} onSelect={() => props.onPick(o().id)} />}</Keyed>
+      <Keyed each={props.options} by={o => o.id}>{o => <MenuItem option label={o().label} sub={o().sub ?? o().off} disabled={o().off} check={o().id === props.value} onSelect={() => props.onPick(o().id)} />}</Keyed>
     </Pop>
   </>;
 }

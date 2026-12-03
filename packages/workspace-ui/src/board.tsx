@@ -454,7 +454,7 @@ export function TaskMenu(props: { taskId: string | null; sprint?: Sprint; focusT
   const ws = useWs();
   const actions = createMemo(() => {
     const view = props.taskId ? ws.store.index().byId.get(props.taskId) : undefined;
-    return view ? taskActionsFor(view, ws) : [];
+    return view ? taskActionsFor(view, ws).filter(action => action.enabled) : [];
   });
   return <Pop id="m-task" class="pop-right" role="menu" label={props.sprint ? "Sprint actions" : "Task actions"} ref={props.ref} onKeyDown={e => {
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); e.currentTarget.hidePopover?.(); props.focusTrigger?.(); return; }
@@ -463,7 +463,7 @@ export function TaskMenu(props: { taskId: string | null; sprint?: Sprint; focusT
     <Show when={props.sprint}>{s => <SprintLifecycleItems sprint={s()} focusTrigger={props.focusTrigger} />}</Show>
     <Keyed each={actions()} by={a => a.id}>{a => <>
       <Show when={a().id === "open_editor"}><div class="mi-sep" /></Show>
-      <MenuItem actionId={a().id} icon={a().icon} label={a().label} sub={a().sub} keys={a().keys} danger={a().danger} disabled={a().why} onSelect={() => void a().run()} />
+      <MenuItem actionId={a().id} icon={a().icon} label={a().label} sub={a().sub} keys={a().keys} danger={a().danger} onSelect={() => void a().run()} />
     </>}</Keyed>
     <Show when={!props.sprint && props.taskId || undefined}>{id => <><div class="mi-sep" /><CopyObjectId menu object={{ kind: "task", id: id() }} /><button class="mi" role="menuitem" popovertarget="m-machine"><I n="laptop" />Machine</button></>}</Show>
   </Pop>;

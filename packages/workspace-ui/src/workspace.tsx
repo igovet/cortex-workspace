@@ -748,7 +748,7 @@ export function Workspace(props: WorkspaceProps) {
             </div>
           </div>
         </Show>
-        <FrameMenus />
+        <FrameMenus compactWeb={compactWeb()} />
         <TaskMenu taskId={menuTask()} focusTrigger={() => rowTrigger?.isConnected && rowTrigger.focus({ preventScroll: true })} sprint={menuSprint() && store.state().sprints.find(s => s.id === menuSprint()!.id && s.projectId === menuSprint()!.projectId)} ref={el => { taskMenu = el; }} />
       </div>
       <Show when={branchCopy.state() !== "idle"}><div class="ws-branch-copy"><CopyFeedback action={branchCopy} trigger={() => document.querySelector<HTMLButtonElement>('[aria-label="Task actions"]') ?? undefined} /></div></Show>

@@ -3,7 +3,7 @@ import { TaskBranch, taskBranch } from "./task-branch";
 import { createMemo, For, Match, Show, Switch, type JSX } from "solid-js";
 import { CopyObjectId, type ObjectId } from "./object-id";
 import { LiveTerminal } from "./terminal";
-import { FEATURES, queueDrivenMode, type Sprint } from "@cortex/workspace-domain";
+import { FEATURES, sprintCloseBlockers, queueDrivenMode, type Sprint } from "@cortex/workspace-domain";
 import { ArchiveFacts, DeleteArchive } from "./archive";
 import { rowContextMenu, taskContextMenu, TaskMenuButton } from "./task-menu-trigger";
 import { useWs, type PhoneFrame, type WindowChrome } from "./ctx";
@@ -12,8 +12,8 @@ import { machineLine, machineRefusal } from "./phone-words";
 import { Confirmed } from "./freshness";
 import { CodePanel } from "./code";
 import { GitPanel } from "./git";
-import { A, closePop, FactLine, I, Keyed, MenuItem, OverviewShown, Pop, useWantOverview } from "./kit";
-import { revealCutIn, Strip, Whole } from "./layout";
+import { A, closePop, FactLine, I, Keyed, MenuItem, navigateMenu, OverviewShown, Pop, useWantOverview } from "./kit";
+import { revealCutIn, Strip } from "./layout";
 import { SIDEBAR_DEFAULT, SIDEBAR_MAX, SIDEBAR_MIN } from "./prefs";
 import { APP_SECTIONS, MACHINE_SECTIONS, ORCHESTRATION_LABELS, ORCHESTRATION_SECTIONS, orchestrationSection, type OrchestrationSection, type Route, type SettingsSection } from "./router";
 import { defaultCheckout, repoOf, taskCheckout, unavailableCheckout } from "./review-model";
@@ -22,7 +22,7 @@ import { sessionModel, workerLabel, workerState } from "./session-model";
 import { same } from "./stable";
 import { SprintActions, SprintCrumb } from "./sprint";
 import { BranchChip, TaskActions, TaskTitle, taskTitle, taskWhyId } from "./task-chrome";
-import { BandActions } from "./git-actions";
+import { BandActions, ProjectCommit, ProjectMenuDetails } from "./git-actions";
 import { progressLine } from "./session";
 import { taskAt, TaskWorkToggle, useWorkAreas } from "./work-dock";
 import { Skeleton, unreachable } from "./skeleton";
@@ -164,14 +164,10 @@ export function TitleBar(props: { drawerOpen?: boolean }) {
           </>}</Match>
         </Switch>
       </div>
-      <Show when={!taskRoute() && ctx.object()} keyed>{object => <CopyObjectId object={object} />}</Show>
+
       <Show when={ctx.view()}>{v => <BranchChip view={v()} />}</Show>
       <Show when={route().name === "home"}><Facts /></Show>
       <Show when={route().name === "archive"}><ArchiveFacts /></Show>
-      <Show when={route().name === "project" && !areaName() && ctx.summary()}>{s => <>
-        <span class="mono faint trunc tb-repo" style={{ "margin-left": "4px" }}>{s().project.repository}</span>
-        <Show when={s().project.hasGit !== false && s().project.openBranch}><span class="chip branch-chip" aria-label={`Current branch: ${s().project.openBranch}`} style={{ "max-width": "194px" }}><I n="branch" s={12} /><Whole class="mono" text={s().project.openBranch} /></span></Show>
-      </>}</Show>
       <span class="grow"></span>
       <div class="tb-actions">
         <Show when={ctx.view()?.project.hasGit !== false && showTaskChanges() && taskRoute()}>{r => <A class="task-changes-toggle" to={taskAt(r(), "changes")}
@@ -180,14 +176,13 @@ export function TitleBar(props: { drawerOpen?: boolean }) {
         </A>}</Show>
         <Show when={ctx.view()} fallback={<Show when={ctx.sprint()} fallback={<Show when={route().name === "archive"} fallback={<>
           <Show when={areaName() === "Code"}><button class="btn btn-line" onClick={() => ws.setCodeLeft("search")}><I n="search" s={14} />Search</button></Show>
-          <Show when={areaName() === "Git" && ctx.summary()?.project.hasGit !== false && ctx.summary()}>{s => <button class="btn btn-line" {...ws.needs("create_branch")} onClick={() => ws.open({ kind: "branch", projectId: s().project.id })}><I n="branch" s={14} />New branch</button>}</Show>
-          <Show when={route().name === "project" && ctx.summary()}>{s => <BandActions view={null} summary={s()} />}</Show>
+          <Show when={route().name === "project" && ctx.summary()}>{s => <ProjectCommit summary={s()} />}</Show>
           <Show when={route().name !== "new" && route().name !== "settings" && !areaName()}><span class="split">
             <button class="btn btn-primary" onClick={() => ws.newItem("task")}><I n="plus" s={14} />New task</button>
             <button class="btn btn-primary" popovertarget="m-new" aria-label="New task or sprint"><I n="chevron-down" s={14} /></button>
           </span></Show>
           <Show when={route().name === "project"}><button data-tooltip="" class="ib" popovertarget="m-project" aria-label="Project actions"><I n="more" /></button></Show>
-        </>}><DeleteArchive /></Show>}>{s => <SprintActions sprint={s()} tab={(route() as Extract<Route, { name: "sprint" }>).tab} />}</Show>}>{v => <TaskActions view={v()} git={<Show when={ctx.summary()}>{s => <BandActions view={v()} summary={s()} whyId={taskWhyId(v().id)} hasChangesCount={showTaskChanges() && changeCount() !== undefined} />}</Show>} />}</Show>
+        </>}><DeleteArchive /></Show>}>{s => <SprintActions summary={ctx.summary() ?? undefined} sprint={s()} tab={(route() as Extract<Route, { name: "sprint" }>).tab} />}</Show>}>{v => <TaskActions view={v()} git={<Show when={ctx.summary()}>{s => <BandActions view={v()} summary={s()} whyId={taskWhyId(v().id)} hasChangesCount={showTaskChanges() && changeCount() !== undefined} />}</Show>} />}</Show>
       </div>
       <div class="tb-fixed">
         {ws.demo?.chip()}
@@ -297,13 +292,14 @@ function SprintSideRow(props: { row: Extract<SideRow, { kind: "sprint" }>; machi
   const progressLabel = () => [word(), breakdown()].filter(Boolean).join(". ");
   const label = () => [title(), progressLabel(), own() ? "new update" : props.members ? "new update in its tasks" : ""].filter(Boolean).join(" — ");
   const tooltip = () => [sprintTitle(sprint()), progressLabel()].filter(Boolean).join(" — ");
-  return <div class="task-row-actions" {...rowContextMenu(sprint, ws.openSprintMenu)}><A class={`task-row${own() || props.members ? " unseen" : ""}`} to={sprintRoute(props.machine, sprint())} aria-current={current() ? "page" : undefined}
+  const actionable = () => !ws.gate("delete_sprint") || (!sprint().archivedAt && !sprint().deletion && !ws.gate("close_sprint") && !sprintCloseBlockers(ws.store.state(), sprint()).length);
+  return <div class="task-row-actions" {...rowContextMenu(() => actionable() ? sprint() : undefined, ws.openSprintMenu)}><A class={`task-row${own() || props.members ? " unseen" : ""}`} to={sprintRoute(props.machine, sprint())} aria-current={current() ? "page" : undefined}
     aria-label={label()} data-tooltip={showsProgress() ? tooltip() : undefined}>
     <span class="sb-row-state" aria-hidden="true"><I n="layers" s={14} class="faint" /></span><span class="trunc" data-tooltip-cut={showsProgress() ? undefined : ""}>{shownTitle()}</span>
     <span class={`sig tnum${showsProgress() ? " sb-sprint-progress" : ""}${sprint().deletion || asks() ? " st-warn" : ""}`}>{word()}</span>
     <Show when={own() || props.members}><NewMark text={own() ? "new update" : "new update in its tasks"} /></Show>
-  </A><button type="button" class="ib" data-tooltip="Sprint actions" aria-label={`Actions for sprint ${sprintTitle(sprint())}`} aria-haspopup="menu"
-    onClick={e => ws.openSprintMenu(sprint(), e.currentTarget)}><I n="more" s={14} /></button></div>;
+  </A><Show when={actionable()}><button type="button" class="ib" data-tooltip="Sprint actions" aria-label={`Actions for sprint ${sprintTitle(sprint())}`} aria-haspopup="menu"
+    onClick={e => ws.openSprintMenu(sprint(), e.currentTarget)}><I n="more" s={14} /></button></Show></div>;
 }
 
 function TaskRow(props: { view: TaskView; nested?: boolean; needsYou?: boolean }) {
@@ -656,8 +652,9 @@ export function Terminal() {
 }
 
 /** Menus that belong to the frame. They stay mounted so their triggers can open them natively. */
-export function FrameMenus() {
+export function FrameMenus(props: { compactWeb?: boolean }) {
   const ws = useWs();
+  const ctx = useRouteContext();
   const machines = () => ws.store.state().machines;
   const current = () => ws.machine();
   const limits = createMemo(() => engineLimits(ws.store.state(), current()), undefined, { equals: same });
@@ -681,9 +678,13 @@ export function FrameMenus() {
       <MenuItem icon="plus" label="New task" keys="Ctrl+N" onSelect={() => ws.newItem("task")} />
       <MenuItem icon="layers" label="New sprint" keys="Ctrl+Shift+N" needs="create_sprint" onSelect={() => ws.newItem("sprint")} />
     </Pop>
-    <Pop id="m-project" class="pop-right" align="right" label="Project actions">
-      <Show when={ws.shell.kind !== "phone"}><MenuItem icon="terminal" label="Open in terminal" disabled={ws.terminalAvailable() ? undefined : ws.t("notAvailable")} onSelect={() => { if (!ws.panels.terminalOpen()) ws.toggleTerminal(); }} /></Show>
-      <Show when={ws.shell.kind !== "phone"}><MenuItem icon="external" label={ws.externalLabel()} disabled={ws.noOpener("workspace.open_editor", "noExternal")} onSelect={() => { const id = projectId(); if (id) ws.run({type:"open_editor",projectId:id}); }} /></Show>
+    <Pop id="m-project" class="pop-right" align="right" label="Project actions" onKeyDown={navigateMenu}>
+      <Show when={!!projectId() && ctx.summary()}>{summary => <>
+        <Show when={ctx.object()} keyed>{object => <CopyObjectId menu autofocus object={object} />}</Show>
+        <ProjectMenuDetails summary={summary()} />
+        <Show when={summary().project.hasGit !== false && ["git", "worktrees"].includes((ws.router.route() as Extract<Route, { name: "project" }>).view ?? "")}><MenuItem icon="branch" label="New branch" needs="create_branch" onSelect={() => ws.open({ kind: "branch", projectId: summary().project.id })} /></Show>
+      </>}</Show>
+      <Show when={props.compactWeb}><WorkspaceMenuLink /></Show>
       <MenuItem icon="settings" label="Project settings" onSelect={() => { const id = projectId(); if (id) ws.go({ name: "project", machine: current().id, project: id, view: "settings", scope: { kind: "all" } }); }} />
       <div class="mi-sep"></div>
       <MenuItem icon="x" label="Remove project…" danger needs="remove_project" onSelect={() => { const id=projectId(); if (id) ws.open({kind:"confirm",title:"Remove this project?",danger:true,action:"Remove",note:"Stops its work and removes this project from the list. Files, branches and task history are kept. You can add the folder again.",go:async()=>{const result=await ws.run({type:"remove_project",projectId:id,confirmed:true});if(result.ok)ws.go({name:"home",machine:current().id});return result.ok;}}); }} />
@@ -725,10 +726,15 @@ export function PhoneBar(props: { title: string; drawerOpen: boolean; openDrawer
     <div class="ws-phonebar-a">
       <Show when={taskRoute()}>{r => <TaskWorkToggle route={r()} />}</Show>
       <Show when={!taskRoute() && ws.inspectable()}><button class="ib right-panel-toggle" aria-label="Details" aria-controls="workspace-inspector" aria-pressed={ws.panels.inspectorVisible()} onClick={() => ws.panels.toggleInspector()}><I n="panel-right" /></button></Show>
+      <Show when={route().name === "project" && ctx.summary()}>{summary => <>
+        <Show when={ws.shell.kind !== "phone"}><ProjectCommit summary={summary()} /></Show>
+        <Show when={!area()}><button class="btn btn-primary" onClick={() => ws.newItem("task")}><I n="plus" s={14} />New task</button></Show>
+      </>}</Show>
+      <Show when={ctx.sprint()}>{sprint => <SprintActions sprint={sprint()} summary={ctx.summary() ?? undefined} tab={(route() as Extract<Route, { name: "sprint" }>).tab} compactMenu={props.webActions ? <WorkspaceMenuLink /> : undefined} />}</Show>
       <Show when={!props.webActions} fallback={props.webActions}>
-      <Show when={!taskRoute() && ctx.object()} keyed>{object => <CopyObjectId object={object} />}</Show>
+
       <Show when={ctx.view()} fallback={<>
-        <Show when={["home", "inbox", "project"].includes(route().name) && !area()}><button class="btn btn-primary" onClick={() => ws.newItem("task")}><I n="plus" s={14} />New task</button></Show>
+        <Show when={["home", "inbox"].includes(route().name) && !area()}><button class="btn btn-primary" onClick={() => ws.newItem("task")}><I n="plus" s={14} />New task</button></Show>
 
         <Show when={route().name === "project"}><button class="ib" popovertarget="m-project" aria-label="Project actions"><I n="more" /></button></Show>
       </>}>{v => <button class="ib" aria-label="Task actions" onClick={e => ws.openTaskMenu(v().id, e.currentTarget)}><I n="more" /></button>}</Show>
@@ -737,38 +743,39 @@ export function PhoneBar(props: { title: string; drawerOpen: boolean; openDrawer
   </header>;
 }
 
+function WorkspaceMenuLink() {
+  return <button type="button" class="mi" role="menuitem" popovertarget="compact-web-actions" onClick={e => closePop(e.currentTarget)}><I n="layers" /><span>Tabs and workspace actions</span></button>;
+}
+
 /** Desktop-capable commands within the compact Web title bar. */
 export function CompactWebActions(props: { tabs: JSX.Element }) {
   const ws = useWs();
   const ctx = useRouteContext();
   const route = () => ws.router.route();
   const menu = "compact-web-actions";
+  const target = () => ctx.sprint() ? "m-sprint-menu" : route().name === "project" && ctx.summary() ? "m-project" : menu;
   return <>
-    <button class="ib" type="button" aria-label="More actions" aria-haspopup="dialog" popovertarget={menu}><I n="more" /></button>
+    <button class="ib" type="button" aria-label="More actions" aria-haspopup={target() === menu ? "dialog" : "menu"} popovertarget={target()}><I n="more" /></button>
     <Pop id={menu} class="compact-web-actions" align="right" role="dialog" label="More actions">
       {props.tabs}
       <div class="compact-web-commands">
-        <button type="button" class="btn btn-line" disabled={!ws.router.canBack()} onClick={e => { closePop(e.currentTarget); ws.router.back(); }}><I n="arrow-left" s={14} />Back</button>
-        <button type="button" class="btn btn-line" disabled={!ws.router.canForward()} onClick={e => { closePop(e.currentTarget); ws.router.forward(); }}><I n="arrow-right" s={14} />Forward</button>
+        <Show when={ws.router.canBack()}><button type="button" class="btn btn-line" onClick={e => { closePop(e.currentTarget); ws.router.back(); }}><I n="arrow-left" s={14} />Back</button></Show>
+        <Show when={ws.router.canForward()}><button type="button" class="btn btn-line" onClick={e => { closePop(e.currentTarget); ws.router.forward(); }}><I n="arrow-right" s={14} />Forward</button></Show>
         <Show when={ws.terminalAvailable()}><button type="button" class="btn btn-line" aria-pressed={ws.panels.terminalOpen()} onClick={e => { closePop(e.currentTarget); ws.toggleTerminal(); }}><I n="panel-bottom" s={14} />Terminal</button></Show>
         <Show when={ws.inspectable()}><button type="button" class="btn btn-line" aria-pressed={ws.panels.inspectorVisible()} onClick={e => { closePop(e.currentTarget); ws.panels.toggleInspector(); }}><I n="panel-right" s={14} />Inspector</button></Show>
         <button type="button" class="btn btn-line" popovertarget="m-machine"><I n="laptop" s={14} />Machine</button>
         <button type="button" class="btn btn-line" popovertarget="m-new"><I n="plus" s={14} />New task or sprint</button>
-        <Show when={ctx.object()} keyed>{object => <CopyObjectId object={object} />}</Show>
+        <Show when={ctx.view() && ctx.object()} keyed>{object => <CopyObjectId object={object} />}</Show>
       </div>
       <Show when={ctx.view()}>{view => <div class="compact-web-commands">
         <TaskTitle view={view()} />
         <BranchChip view={view()} />
-        <TaskActions view={view()} git={<Show when={ctx.summary()}>{summary => <BandActions view={view()} summary={summary()} whyId={taskWhyId(view().id)} />}</Show>} />
+        <TaskActions place="menu" view={view()} git={<Show when={ctx.summary()}>{summary => <BandActions compact view={view()} summary={summary()} whyId={taskWhyId(view().id)} />}</Show>} />
       </div>}</Show>
-      <Show when={ctx.sprint()}>{sprint => <div class="compact-web-commands"><SprintActions sprint={sprint()} tab={(route() as Extract<Route, { name: "sprint" }>).tab} /></div>}</Show>
       <Show when={route().name === "project" && ctx.summary()}>{summary => <div class="compact-web-commands">
         <Show when={(route() as Extract<Route, { name: "project" }>).view === "code"}><button class="btn btn-line" type="button" onClick={e => { closePop(e.currentTarget); ws.setCodeLeft("search"); }}><I n="search" s={14} />Search files</button></Show>
-        <Show when={summary().project.hasGit !== false && ["git", "worktrees"].includes((route() as Extract<Route, { name: "project" }>).view ?? "")}><button class="btn btn-line" type="button" {...ws.needs("create_branch")} onClick={() => ws.open({ kind: "branch", projectId: summary().project.id })}><I n="branch" s={14} />New branch</button></Show>
-        <BandActions view={null} summary={summary()} />
-        <button type="button" class="btn btn-line" popovertarget="m-project">Project actions</button>
       </div>}</Show>
-      <Show when={route().name === "archive"}><div class="compact-web-commands"><DeleteArchive /></div></Show>
+      <Show when={route().name === "archive" && ws.store.index().archive.length}><div class="compact-web-commands"><DeleteArchive /></div></Show>
     </Pop>
   </>;
 }

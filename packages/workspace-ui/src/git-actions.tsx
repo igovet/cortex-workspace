@@ -1,8 +1,9 @@
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
-import { acceptedVersionSuffix, capabilityOf, type RepoCheckout } from "@cortex/workspace-domain";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
+import { acceptedVersionSuffix, capabilityOf, type RepoCheckout, type Sprint } from "@cortex/workspace-domain";
 import { useWs, type Ws } from "./ctx";
 import { A, I, Keyed, MenuItem, place, Pop } from "./kit";
 import { draftNotice, WRITING_CHANGES } from "./copy";
+import { CopySource } from "./message-copy";
 import { autoGrow } from "./autogrow";
 import { ActionBar, Strip } from "./layout";
 import { DIRTY, gitItems, gitPrimary, LIVE_WRITER, operationWord, syncCounts, trackedChanges, updateBlocked, type GitFacts, type GitItemId } from "./git-actions-model";
@@ -26,14 +27,26 @@ export function openTargets(ws: Pick<Ws, "can" | "externalLabel" | "terminalAvai
 const [lastOpen, setLastOpen] = persisted<OpenTarget["id"] | "">("cw.ws.openIn", "", v => v === "" || v === "editor" || v === "code" || v === "terminal");
 
 /** What the band's two split buttons act on: the task on view, or the project folder when no task is open. */
-type Scope = { view: TaskView | null; summary: ProjectSummary };
+type Scope = { view: TaskView | null; summary: ProjectSummary; sprint?: Sprint };
 function useScope(props: Scope) {
   const ws = useWs();
   const projectId = () => props.view?.project.id ?? props.summary.project.id;
   const repo = createMemo(() => repoOf(ws.store.state(), projectId()));
-  const selected = () => { const r = ws.router.route(); return r.name === "project" && r.project === projectId() && ["code", "git", "worktrees"].includes(r.view ?? "") ? r.checkout : undefined; };
+  const selected = createMemo(() => {
+    const sprint = props.sprint;
+    if (sprint?.checkout?.kind === "worktree") {
+      if (!sprint.checkout.shared) return null;
+      const state = ws.store.state();
+      const members = state.tasks.filter(t => t.projectId === projectId() && t.sprintId === sprint.id && t.id !== sprint.planningTaskId);
+      const ids = new Set(members.map(t => t.checkout.kind === "worktree" ? taskCheckout(state, t)?.id : undefined));
+      return ids.size === 1 ? [...ids][0] ?? null : null;
+    }
+    const route = ws.router.route();
+    return route.name === "project" && route.project === projectId() && ["code", "git", "worktrees"].includes(route.view ?? "") ? route.checkout : undefined;
+  });
   const checkout = createMemo(() => {
     const state = ws.store.state(), id = selected();
+    if (id === null) return null;
     if (props.view) return taskCheckout(state, props.view.task);
     if (id) return unavailableCheckout(state, projectId(), id) ? null : repo()?.checkouts.find(c => c.id === id) ?? null;
     return repo()?.checkouts.find(c => c.kind === "main") ?? null;
@@ -41,13 +54,13 @@ function useScope(props: Scope) {
   return { projectId, repo, checkout, selected };
 }
 
-export function OpenInButton(props: Scope) {
+function OpenTargetItems(props: Scope) {
   const ws = useWs();
   const s = useScope(props);
   const worktree = () => props.view?.task.checkout.kind === "worktree" || (!!s.selected() && s.checkout()?.kind !== "main");
-  const targets = createMemo(() => openTargets(ws, s.checkout(), worktree()));
+  const targets = createMemo(() => openTargets(ws, s.checkout(), worktree()).filter(t => t.id !== "editor" || !ws.gate("open_editor")));
   const primary = () => targets().find(t => t.id === lastOpen()) ?? targets()[0];
-  const codeRoute = (): Route => props.view ? { name: "task", machine: props.view.machine.id, task: props.view.id, tab: "code" } : { name: "project", machine: props.summary.machine.id, project: props.summary.project.id, view: "code", scope: { kind: "all" }, checkout: s.selected() };
+  const codeRoute = (): Route => props.view ? { name: "task", machine: props.view.machine.id, task: props.view.id, tab: "code" } : { name: "project", machine: props.summary.machine.id, project: props.summary.project.id, view: "code", scope: { kind: "all" }, checkout: s.selected() ?? undefined };
   const open = (t: OpenTarget) => {
     setLastOpen(t.id);
     if (t.id === "code") return ws.go(codeRoute());
@@ -56,14 +69,8 @@ export function OpenInButton(props: Scope) {
     if (!c && worktree()) return;
     void ws.run({ type: "open_editor", projectId: s.projectId(), ...(c ? { checkoutId: c.id } : {}) });
   };
-  return <span class="split hs hs-open" role="group" aria-label="Open">
-    <button class="btn btn-line hs-a" aria-label={primary().label} onClick={() => open(primary())}><I n={primary().icon} s={14} /></button>
-    <button class="btn btn-line hs-m" popovertarget="m-open-in" aria-label="Open in…"><I n="chevron-down" s={12} /></button>
-    <Pop id="m-open-in" class="pop-right" align="right" label="Open in">
-      {/* Kept by id: the targets are rebuilt whenever the checkout record changes, and an open menu must not redraw its rows. */}
-      <Keyed each={targets()} by={t => t.id}>{t => <MenuItem icon={t().icon} label={t().label} check={t().id === primary().id} onSelect={() => open(t())} />}</Keyed>
-    </Pop>
-  </span>;
+  return <Keyed each={targets()} by={t => t.id}>{t => <MenuItem icon={t().icon} label={t().label} check={t().id === primary().id} onSelect={() => open(t())} />}</Keyed>;
+
 }
 
 /** Pull and push, or one of them, with the service's own words for anything that stops it. */
@@ -71,10 +78,10 @@ type Failure = { message: string; retry?: () => void };
 
 /**
  * The checkout's Git state at a glance and its one next action, with every other Git and task action one click away in a menu
- * that always lists the same items in the same order. Every action is an existing service operation behind its own
+ * that lists available items in a consistent order. Every action is an existing service operation behind its own
  * confirmation; nothing here forces, resets or discards.
  */
-export function GitButton(props: Scope & { whyId?: string; hasChangesCount?: boolean }) {
+export function GitButton(props: Scope & { menu?: boolean; compact?: boolean; whyId?: string; hasChangesCount?: boolean }) {
   const ws = useWs();
   const s = useScope(props);
   // A Git status line, not a Git screen: read as this opens, with the task's own events, on return to the window and after
@@ -93,7 +100,7 @@ export function GitButton(props: Scope & { whyId?: string; hasChangesCount?: boo
   const counts = createMemo(() => syncCounts({ repo: s.repo(), checkout: s.checkout() }));
   const fail = (message: string, retry?: () => void) => {
     setFailure({ message, retry });
-    queueMicrotask(() => { if (failPop && split) { place(failPop, split, "right"); failPop.showPopover?.(); } });
+    queueMicrotask(() => { if (failPop) { const anchor = split ?? document.querySelector<HTMLElement>('[aria-label="Sprint actions"], [aria-label="Project actions"]'); if (anchor) place(failPop, anchor, "right"); failPop.showPopover?.(); } });
   };
   // One action at a time from here. The service refuses at once, with its reason, when another Git action of the project runs.
   const step = async (id: GitItemId, run: () => Promise<boolean>) => {
@@ -152,39 +159,41 @@ export function GitButton(props: Scope & { whyId?: string; hasChangesCount?: boo
     if (id === "view_pr") return void command({ type: "open_pull_request", projectId: v.project.id, taskId: v.id }, () => act("view_pr"));
     if (id === "archive") return ws.archiveTask(v.id);
   };
-  // Only a merge the task page explains is ever off. Anything else with nothing to do now, or with a reason it cannot run,
-  // opens the menu, where every item says why it is on or off; a running action only shows its progress.
+  const visibleItems = createMemo(() => items().filter(item => !item.why && (!props.menu || item.id !== "commit")));
   const off = () => primary().id === "merge" && !!primary().why && !running();
   const press = (e: MouseEvent) => {
     const p = primary();
     if (running() || off()) return;
     if (p.id && !p.why) return act(p.id);
-    if (menu) { place(menu, e.currentTarget as HTMLElement, "right"); menu.showPopover?.(); }
+    if (visibleItems().length && menu) { place(menu, e.currentTarget as HTMLElement, "right"); menu.showPopover?.(); }
   };
   const dirty = () => { const files = counts()?.files; return files ? `${files} uncommitted file${files === 1 ? "" : "s"}` : ""; };
   const sync = () => { const n = counts(); if (!n) return ""; return [n.ahead ? `${n.ahead} ahead` : "", n.behind ? `${n.behind} behind` : "", props.hasChangesCount ? "" : dirty()].filter(Boolean).join(", "); };
-  const at = (id: GitItemId) => items().findIndex(i => i.id === id);
-  const sep = (id: GitItemId) => { const i = at(id); return i > 0 && (id === "fetch" || id === "archive" || id === "resolve" || ((id === "update" || id === "merge" || id === "view_pr") && !["update", "merge", "pr"].includes(items()[i - 1].id))); };
+  const at = (id: GitItemId) => visibleItems().findIndex(i => i.id === id);
+  const sep = (id: GitItemId) => { const i = at(id); return i > 0 && (id === "fetch" || id === "archive" || id === "resolve" || ((id === "update" || id === "merge" || id === "view_pr") && !["update", "merge", "pr"].includes(visibleItems()[i - 1].id))); };
+  const rows = () => <Keyed each={visibleItems()} by={i => i.id}>{i => <>
+        <Show when={sep(i().id)}><div class="mi-sep"></div></Show>
+        <MenuItem icon={i().icon} label={i().label} sub={i().sub} onSelect={() => act(i().id)} />
+      </>}</Keyed>;
   return <>
+    <Show when={!props.menu} fallback={<><Show when={sync()}>{label => <div class="mi-h">{label()}</div>}</Show>{rows()}</>}>
     <Show when={sync()}><span class="hg-sync tnum" role="note" aria-label={sync()}>
       <Show when={counts()?.ahead}><span>↑{counts()!.ahead}</span></Show><Show when={counts()?.behind}><span>↓{counts()!.behind}</span></Show>
       <Show when={!props.hasChangesCount && counts()?.files}><span class="hg-dirty"><i class="hg-dot" aria-hidden="true" />{counts()!.files}</span></Show>
     </span></Show>
+    <Show when={visibleItems().length || running() || (!props.compact && off())} fallback={<Show when={!props.compact}><span class="cap muted">{primary().label}</span></Show>}>
     <span class="split hs" role="group" aria-label="Git" ref={split}>
-      <button class={`btn ${primary().strong ? "btn-primary" : "btn-line"} hs-a hg-a`} aria-label={primary().label} aria-busy={running() ? "true" : undefined}
+      <Show when={!props.compact || !off()}><button class={`btn ${primary().strong ? "btn-primary" : "btn-line"} hs-a hg-a`} aria-label={primary().label} aria-busy={running() ? "true" : undefined}
         aria-haspopup={!running() && !off() && (!primary().id || primary().why) ? "menu" : undefined}
         aria-disabled={off() ? "true" : undefined} data-why={off() ? primary().why : undefined} aria-describedby={off() ? props.whyId : undefined} onClick={press}>
-        <I n={primary().icon} s={14} class={running() ? "spin" : undefined} /><span class="hs-t">{primary().label}</span></button>
-      <button class={`btn ${primary().strong ? "btn-primary" : "btn-line"} hs-m`} popovertarget="m-git" aria-label="Git actions"><I n="branch" s={14} class="hs-n" /><I n="chevron-down" s={12} /></button>
-    </span>
-    <Pop id="m-git" class="pop-right" align="right" label="Git actions" style={{ "min-width": "260px" }} ref={el => { menu = el; el.addEventListener("toggle", reread); }}>
+        <I n={primary().icon} s={14} class={running() ? "spin" : undefined} /><span class="hs-t">{primary().label}</span></button></Show>
+      <Show when={visibleItems().length}><button class={`btn ${primary().strong ? "btn-primary" : "btn-line"} hs-m`} popovertarget="m-git" aria-label="Git actions"><I n="branch" s={14} class="hs-n" /><I n="chevron-down" s={12} /></button></Show>
+    </span></Show>
+    <Show when={visibleItems().length}><Pop id="m-git" class="pop-right" align="right" label="Git actions" style={{ "min-width": "260px" }} ref={el => { menu = el; el.addEventListener("toggle", reread); }}>
       <Show when={props.hasChangesCount && dirty()}>{label => <div class="mi-h">{label()}</div>}</Show>
-      {/* Kept by id: the list is rebuilt on every Git read, and its rows must not be redrawn under the pointer. */}
-      <Keyed each={items()} by={i => i.id}>{i => <>
-        <Show when={sep(i().id)}><div class="mi-sep"></div></Show>
-        <MenuItem icon={i().icon} label={i().label} sub={i().why ? undefined : i().sub} disabled={i().why} onSelect={() => act(i().id)} />
-      </>}</Keyed>
-    </Pop>
+      {rows()}
+    </Pop></Show>
+    </Show>
     <Pop id="m-git-fail" class="pop-right" label="Git action failed" style={{ width: "320px", padding: "10px 12px" }} ref={el => { failPop = el; }}>
       <Show when={failure()}>{f => <div role="alert" class="hg-fail"><span>{f().message}</span>
         <span class="row ws-mt6"><Show when={f().retry}><button class="btn btn-line btn-sm" onClick={() => { failPop?.hidePopover?.(); f().retry!(); }}>Retry</button></Show>
@@ -193,12 +202,45 @@ export function GitButton(props: Scope & { whyId?: string; hasChangesCount?: boo
   </>;
 }
 
-/** The title band's two split buttons, desktop only: open the checkout somewhere, and its Git actions. A folder without Git has only the first. */
-export function BandActions(props: Scope & { whyId?: string; hasChangesCount?: boolean }) {
+export function ProjectMenuDetails(props: { summary: ProjectSummary; sprint?: Sprint }) {
+  const ws = useWs();
+  const project = () => props.summary.project;
+  const scope = useScope({ view: null, get summary() { return props.summary; }, get sprint() { return props.sprint; } });
+  let details!: HTMLDivElement;
+  onMount(() => {
+    const menu = details.closest("[popover]");
+    const refresh = (event: Event) => {
+      if ((event as ToggleEvent).newState === "open" && ws.shell.kind !== "phone" && project().hasGit !== false)
+        void ws.store.refreshProjectFacts(project().id, true);
+    };
+    menu?.addEventListener("toggle", refresh);
+    onCleanup(() => menu?.removeEventListener("toggle", refresh));
+  });
+  const path = () => scope.checkout()?.path ?? project().repository;
+  const branch = () => scope.checkout()?.branch ?? (props.sprint?.checkout?.kind === "worktree" ? undefined : project().openBranch);
+  return <div ref={details}>
+    <Show when={path()}>{path => <div class="mi-h project-menu-path"><span class="mono">{path()}</span> <CopySource menu text={path()} label="Copy project path" /></div>}</Show>
+    <Show when={project().hasGit !== false && branch()}>{branch => <div class="mi-h">Current branch: {branch()}</div>}</Show>
+    <Show when={ws.shell.kind !== "phone"}><OpenTargetItems view={null} summary={props.summary} sprint={props.sprint} /></Show>
+    <Show when={ws.shell.kind !== "phone" && scope.selected() !== null && project().hasGit !== false}><GitButton menu view={null} summary={props.summary} sprint={props.sprint} /></Show>
+  </div>;
+}
+
+/** Commit always opens the confirmation for the checkout shown in the project band. */
+export function ProjectCommit(props: { summary: ProjectSummary; sprint?: Sprint }) {
+  const ws = useWs();
+  const scope = useScope({ view: null, get summary() { return props.summary; }, get sprint() { return props.sprint; } });
+  const why = () => gitItems({ checkout: scope.checkout(), repo: scope.repo(), task: null, gate: ws.gate, offered: type => ws.can(capabilityOf(type)), running: null }).find(item => item.id === "commit")?.why;
+  return <Show when={props.summary.project.hasGit !== false && !why() && scope.checkout()}>{checkout =>
+    <button class="btn btn-line btn-sm project-band-commit" aria-label="Commit" data-tooltip="Commit" onClick={() => { if (!why()) ws.open({ kind: "commit", checkoutId: checkout().id }); }}><I n="commit" s={14} /><span>Commit</span></button>
+  }</Show>;
+}
+
+/** The task title band uses its own next Git action. */
+export function BandActions(props: Scope & { compact?: boolean; whyId?: string; hasChangesCount?: boolean }) {
   const ws = useWs();
   return <Show when={ws.shell.kind !== "phone"}>
-    <Show when={!props.view}><OpenInButton view={props.view} summary={props.summary} /></Show>
-    <Show when={(props.view?.project ?? props.summary.project).hasGit !== false}><GitButton view={props.view} summary={props.summary} whyId={props.whyId} hasChangesCount={props.hasChangesCount} /></Show>
+    <Show when={(props.view?.project ?? props.summary.project).hasGit !== false}><GitButton compact={props.compact} view={props.view} summary={props.summary} whyId={props.whyId} hasChangesCount={props.hasChangesCount} /></Show>
   </Show>;
 }
 

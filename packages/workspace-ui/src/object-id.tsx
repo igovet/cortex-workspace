@@ -6,7 +6,7 @@ import { selectManualField, writeClipboard } from "./message-copy";
 export type ObjectId = { kind: "task" | "sprint" | "project"; id: string };
 
 /** The parent keys this control to the current object, including pending clipboard feedback. */
-export function CopyObjectId(props: { object: ObjectId; menu?: boolean }) {
+export function CopyObjectId(props: { object: ObjectId; menu?: boolean; autofocus?: boolean }) {
   const ws = useWs();
   const [result, setResult] = createSignal<"idle" | "copied" | "manual">("idle");
   let attempt = 0;
@@ -26,7 +26,7 @@ export function CopyObjectId(props: { object: ObjectId; menu?: boolean }) {
     else { field?.focus(); field?.select(); }
   }
   return <span class="ws-object-id">
-    <button ref={button} type="button" class={props.menu ? "mi" : "ib"} role={props.menu ? "menuitem" : undefined} aria-label={label()} data-tooltip={props.menu ? undefined : label()} onClick={() => void copy()}>
+    <button ref={button} type="button" autofocus={props.autofocus} class={props.menu ? "mi" : "ib"} role={props.menu ? "menuitem" : undefined} aria-label={label()} data-tooltip={props.menu ? undefined : label()} onClick={() => void copy()}>
       <I n={result() === "copied" ? "check" : "copy"} s={14} /><Show when={props.menu}><span>{label()}</span></Show>
     </button>
     <span aria-live="polite">{result() === "copied" ? ws.t("objectIdCopied") : ""}</span>

@@ -115,16 +115,16 @@ it("hydrates only the open brief and never saves a preview in place of its full 
   await settle();
 });
 
-it("uses the same action ids and disabled reasons in list, board, Home, sidebar, task and palette", async () => {
+it("shows only available task menu actions in list, board, Home, sidebar and task", async () => {
   await mount(taskRoute);
   get<HTMLButtonElement>('button[aria-label="Task actions"]').click();
   const expected = menu();
-  expect(expected.map(([id]) => id)).toEqual(expect.arrayContaining(["answer", "stop", "resume", "archive", "pin", "open_editor", "copy_branch", "diagnostics"]));
-  expect(expected.find(([id]) => id === "resume")?.[1]).toBe("This task is not paused");
-  expect(expected.find(([id]) => id === "preview")?.[1]).toBe("This screen has no inspector");
+  expect(expected.map(([id]) => id)).toEqual(expect.arrayContaining(["answer", "stop", "pin", "open_editor", "copy_branch", "diagnostics"]));
+  expect(expected.every(([, why]) => !why)).toBe(true);
+  expect(expected.some(([id]) => id === "resume" || id === "preview")).toBe(false);
   key(document, "k", { ctrlKey: true });
   await settle();
-  expect(entries('[role="option"][data-task-action]')).toEqual(expected);
+  expect(entries('[role="option"][data-task-action]').filter(([, why]) => !why)).toEqual(expected);
   const project = { name: "project", machine, project: "p", scope: { kind: "all" } } as const;
   for (const [route, selector] of [
     [{ ...project, view: "list" }, ".lrow-shell"],
@@ -134,9 +134,26 @@ it("uses the same action ids and disabled reasons in list, board, Home, sidebar,
   ] satisfies [Route, string][]) {
     await mount(route);
     get<HTMLButtonElement>(`${selector} button[aria-label="Actions for Unified controls"]`).click();
-    const reason = route.name === "task" ? "This screen has no inspector" : undefined;
-    expect(menu(), selector).toEqual(expected.map(([id, why]) => [id, id === "preview" ? reason : why]));
+    expect(menu().some(([id]) => id === "preview")).toBe(route.name !== "task");
+    expect(menu().filter(([id]) => id !== "preview"), selector).toEqual(expected);
   }
+});
+
+it("updates the open task menu when a running task stops", async () => {
+  const p = await mount(taskRoute, world({ status: "working", process: "live" }));
+  get<HTMLButtonElement>('button[aria-label="Task actions"]').click();
+  const ids = () => menu().map(([id]) => id);
+  expect(ids()).toContain("stop");
+  expect(ids()).not.toContain("resume");
+
+  p.emit(projection("2", world({ status: "paused", process: "stopped" })));
+  await settle();
+  expect(ids()).toContain("resume");
+  expect(ids()).not.toContain("stop");
+  const pop = get("#m-task");
+  expect(pop.querySelector("[data-why], [aria-disabled=true]")).toBeNull();
+  key(pop, "Home");
+  expect(document.activeElement).toBe(pop.querySelector("[role=menuitem]"));
 });
 
 it.each([false, true])("keeps task overflow actions available in the %s compact layout", async compact => {
@@ -149,7 +166,7 @@ it.each([false, true])("keeps task overflow actions available in the %s compact 
   }
   get<HTMLButtonElement>(compact ? "#compact-web-actions [aria-label='Task actions']" : '.titlebar [aria-label="Task actions"]').click();
   expect(get('#m-task [data-task-action="open_editor"]')).toBeTruthy();
-  expect(get('#m-task [data-task-action="archive"]')).toBeTruthy();
+  expect(get('#m-task [data-task-action="stop"]')).toBeTruthy();
   expect(get('#m-task [aria-label="Copy task ID"]')).toBeTruthy();
   expect(get('#m-task [popovertarget="m-machine"]')).toBeTruthy();
   vi.unstubAllGlobals();
