@@ -12,13 +12,14 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
-    // Drawing edge to edge, the system no longer resizes the page for the on-screen keyboard. Give
-    // the page exactly the space above it, so a composer or a form's button is never under the keys.
-    // The status and navigation bars stay the page's own business (its safe-area insets).
+    // Fit the WebView itself, including its top-layer dialogs, inside the visible system UI.
     val content = findViewById<View>(android.R.id.content)
     ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
-      view.setPadding(0, 0, 0, insets.getInsets(WindowInsetsCompat.Type.ime()).bottom)
-      insets
+      val occupied = insets.getInsets(WindowInsetsCompat.Type.systemBars() or
+        WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
+      view.setPadding(occupied.left, occupied.top, occupied.right, occupied.bottom)
+      insets.inset(occupied.left, occupied.top, occupied.right, occupied.bottom)
     }
+    ViewCompat.requestApplyInsets(content)
   }
 }
