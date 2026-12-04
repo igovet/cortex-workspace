@@ -1,6 +1,7 @@
 import { render } from "solid-js/web";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, overlayTask, type Decision, type Sprint, type Task, type Worker, type WorkspaceState } from "@cortex/workspace-domain";
+import { sprintAnswerOrder } from "./sprint-answer-order";
 import { Workspace } from "../src";
 import type { PhoneFrame, PhoneWorkspace } from "../src/ctx";
 import { targetPlace } from "../src/notification-target";
@@ -105,6 +106,19 @@ describe("a sprint planned by a runtime task", () => {
     expect($(".work-dock:not([hidden])")).toBeNull();
     expect(location.pathname).toBe(path);
     expect(conversation()).toBe(main);
+  });
+
+  it("places saved sprint history around the runtime answer batch and replaces the note when its runtime copy arrives", async () => {
+    const state = sprintAnswerOrder(world());
+    const p = await mount(`/m/${M}/p/p/s/sp/planning`, state);
+    const order = () => all(".timeline .ai, .timeline .qa-a").map(el => el.textContent);
+    const expected = ["Coordinator note before the answers", ...state.sessions[0].decisions.map(d => d.answer!.text), "Later answer"];
+    expect(order()).toEqual(expected);
+    const refreshed = structuredClone(state);
+    const note = refreshed.sprints[0].conversation[0];
+    refreshed.sessions[0].timeline.unshift({ id: "note", kind: "cortex", text: note.text, at: note.at ?? undefined });
+    p.emit(projection("2", refreshed)); await settle();
+    expect(order()).toEqual(expected);
   });
 
   it("answers its question through the sprint's planning", async () => {

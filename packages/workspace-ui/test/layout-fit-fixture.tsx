@@ -9,6 +9,7 @@ import { capabilitiesWire, projection, scriptedPort, scriptedTransport, snapshot
 import { Primitives } from "./layout-fit-primitives";
 import { reviewWorld } from "./layout-fit-review";
 import { conversationWorld } from "./conversation-world";
+import { sprintAnswerOrder } from "./sprint-answer-order";
 import { pagesWorld, settingsWorld } from "./pages-world";
 import "../src/fonts.css";
 import "../src/mockup-styles.css";
@@ -325,6 +326,7 @@ function planningSprint(s: ReturnType<typeof conversationWorld>) {
   s.sprints = [{ id: "ps", projectId: "p", title: "Спринт: поля ввода, растущие вместе с текстом, во всех формах создания задач и сообщений",
     description: OWNER, runMode: "automatic", targetBranch: null, planning: "question", planningTaskId: "c-ask", conversation: [], plan: null, materializedVersion: null,
     taskIds: [], queueState: "idle", pauseReason: null, checkout: { kind: "main" } }];
+  if (query.has("sprintAnswerOrder")) sprintAnswerOrder(s);
   if (query.has("planningFailure")) {
     const sprint = s.sprints[0];
     sprint.planning = "cancelled";

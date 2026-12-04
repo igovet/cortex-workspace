@@ -29,7 +29,7 @@ import { ResultText } from "./result-text";
 import { ResultScope } from "./result-links";
 import { CopySource } from "./message-copy";
 import { SentMessages } from "./sent";
-import { createLabel, itemTitle, planCaption, planGraph, planningAsks, planningThread, planRows, queueStall, separateWorktrees, sprintCheckoutLabel, sprintGap, sprintSummary, SPRINT_CLOSE_NOTE, type PlanRow } from "./sprint-model";
+import { createLabel, itemTitle, planCaption, planGraph, planningAsks, planningThread, planRows, queueStall, separateWorktrees, sprintCheckoutLabel, sprintGap, sprintSummary, SPRINT_CLOSE_NOTE, type PlanRow, type ThreadEntry } from "./sprint-model";
 import { graphCounts, planLayers } from "./plan-graph";
 import { GraphView, type GraphApi, type GraphLinks, type GraphMemory } from "./sprint-graph";
 import { arrange, INLINE_FLOOR, inlineScale, type Opened } from "./sprint-space";
@@ -294,7 +294,7 @@ function SprintConversation(props: {
   const model = createMemo(() => { const id = props.taskId; return id ? sessionModel(ws.store.index(), id) : null; });
   const now = useSessionClock();
   const onPick = (key: string) => ws.go(planningRoute(ws.machine().id, s(), "workers", key));
-  const saved = (runtimeVisible: Accessor<boolean>) => {
+  const saved = (runtimeVisible: Accessor<boolean>, visibleIds: Accessor<string[]>) => {
     const session = () => ws.store.state().sessions.find(x => x.taskId === s().planningTaskId);
     const activeDecisions = () => model()?.session.decisions.filter(d => d.kind === "question" && (isOpen(d) || d.held)) ?? [];
     const asks = createMemo<ReturnType<typeof planningAsks>>(prev => {
@@ -308,7 +308,7 @@ function SprintConversation(props: {
         || !!task && activeDecisions().some(d => d.text === openPlanningQuestion(s())?.text);
       if (!task) return planningThread(s(), model() ? undefined : session(), showingQuestion);
       const rows = task.session.timeline;
-      const notes = new Set(rows.flatMap(e => e.kind === "cortex" ? [e.text.trim()] : []));
+      const notes = rows.filter(e => e.kind === "cortex");
       const fileNames = (files?: AttachmentInput[]) => JSON.stringify((files ?? []).map(attachmentName).sort());
       const messageKey = (text: string, files?: AttachmentInput[]) => JSON.stringify([text.trim(), fileNames(files)]);
       const messagesById = new Map(task.messages.map(m => [m.id, m]));
@@ -325,7 +325,13 @@ function SprintConversation(props: {
       const answered = task.session.decisions.flatMap(d => decisionIds.has(d.id) && d.kind === "question" && d.answer && !d.held && !d.withdrawn
         ? [{ question: d.text, answer: d.answer }] : []);
       return planningThread(s(), undefined, showingQuestion).filter(e => {
-        if (e.kind === "note") return !!e.attachments?.length || !notes.has(e.text.trim());
+        if (e.kind === "note") {
+          if (e.attachments?.length) return true;
+          const index = notes.findIndex(row => row.text.trim() === e.text.trim() && (e.at == null || row.at == null || row.at === e.at));
+          if (index < 0) return true;
+          notes.splice(index, 1);
+          return false;
+        }
         // Each visible runtime row replaces at most one saved entry. Older saved answers may not carry the question.
         if (e.kind === "message") {
           const at = messages.indexOf(messageKey(e.text, e.attachments));
@@ -360,13 +366,51 @@ function SprintConversation(props: {
       if (s().planningTaskId) return "Loading the planning conversation…";
       return phase === "planning" ? "Planning is starting…" : null;
     };
-    const tail = <>
-        <Keyed each={thread()} by={e => e.key}>{e => <Switch>
+    // Keep runtime order and insert unmatched sprint history before the first later visible row.
+    const positions = createMemo(() => {
+      const byAnchor = new Map<string | null, ThreadEntry[]>();
+      const remaining = thread();
+      if (!remaining.length) return byAnchor;
+      const task = runtimeVisible() ? model() : null;
+      if (!task || !remaining.some(entry => entry.at !== null)) {
+        byAnchor.set(null, remaining);
+        return byAnchor;
+      }
+      const visible = new Set(visibleIds());
+      const decisions = new Map(task.session.decisions.map(d => [d.id, d]));
+      const messages = new Map(task.messages.map(m => [m.id, m.at]));
+      const anchors: { id: string; at: number }[] = [];
+      for (const row of task.session.timeline) {
+        if (!visible.has(row.id)) continue;
+        const decision = row.kind === "decision" ? decisions.get(row.decisionId) : undefined;
+        const at = decision?.answer?.at ?? decision?.at ?? (row.kind === "message" ? messages.get(row.messageId) : "at" in row ? row.at : null);
+        // A lower timestamp cannot be the first later row if an earlier row already exceeds it.
+        if (at != null && (!anchors.length || at > anchors[anchors.length - 1].at)) anchors.push({ id: row.id, at });
+      }
+      for (const entry of remaining) {
+        const at = entry.at;
+        let low = 0, high = anchors.length;
+        while (at !== null && low < high) {
+          const mid = Math.floor((low + high) / 2);
+          if (anchors[mid].at > at) high = mid;
+          else low = mid + 1;
+        }
+        const key = at === null ? null : anchors[low]?.id ?? null;
+        const bucket = byAnchor.get(key);
+        if (bucket) bucket.push(entry);
+        else byAnchor.set(key, [entry]);
+      }
+      return byAnchor;
+    });
+    const renderRows = (rows: Accessor<ThreadEntry[]>) => <Keyed each={rows()} by={e => e.key}>{e => <Switch>
           <Match when={e().kind === "note"}><ConversationReply text={e().text} at={e().at}><AttachChips files={e().attachments} open /></ConversationReply></Match>
           <Match when={e().kind === "qa"}><Answered question={e().question ?? ""} description={e().description} options={e().options} answer={e().text} at={e().at} files={e().attachments} /></Match>
           <Match when={e().kind === "message"}><div class="mine"><ResultText breaks text={e().text} /><AttachChips files={e().attachments} open /></div><div class="mine-meta"><I n="check" s={12} />Sent to the planner<Show when={e().at !== null}><span>{clock(e().at)}</span></Show><CopySource text={e().text} /></div></Match>
           <Match when={e().kind === "event"}><div class="answered"><I n="check" s={14} /><span>{e().text}</span><Show when={e().at !== null}><span class="faint">{clock(e().at)}</span></Show></div></Match>
-        </Switch>}</Keyed>
+        </Switch>}</Keyed>;
+    const before = (id: string) => renderRows(() => positions().get(id) ?? []);
+    const tail = <>
+        {renderRows(() => positions().get(null) ?? [])}
         <SentMessages place={sentHere()} />
         <Show when={pending()}>{label => <div class="answered" role="status">{label()}</div>}</Show>
     </>;
@@ -377,7 +421,7 @@ function SprintConversation(props: {
           note={() => null} onSend={answer}
           waiting={ask => ask.at === null ? "" : clock(ask.at)} /></Show>
     </>;
-    return { tail, actions, count: () => thread().length + ws.store.sends.shown(sentHere()).length + asks().length + (s().plan ? 1 : 0) };
+    return { before, tail, actions, count: () => thread().length + ws.store.sends.shown(sentHere()).length + asks().length + (s().plan ? 1 : 0) };
   };
   const sprintFeed = { brief: <SprintBrief sprint={s()} />, saved, onUnsent: props.onUnsent };
   return <PlanningPlace.Provider value={{ sprint: s, changingRequest: props.changingRequest }}>

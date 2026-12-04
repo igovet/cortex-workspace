@@ -203,7 +203,7 @@ without a loaded planner keep their saved notes, messages and questions in Conve
 available recovery actions beside the plan actions in the conversation.
 
 When the linked read-only planner is loaded, the Conversation uses its runtime feed: the coordinator's
-messages, "Worked …" step folds, question and permission cards and the task composer. The Workers section of the Work panel shows the planning team. Saved entries stay visible if they are not already shown in the feed. Workers is the
+messages, "Worked …" step folds, question and permission cards and the task composer. The Workers section of the Work panel shows the planning team. Saved planning entries appear once alongside runtime messages. A timestamped entry appears before the first later runtime row, using the answer time for settled questions. Workers is the
 planner's Work details. A message asks for changes to the plan and continues the same planning task;
 an answer, Stop, Resume and the model choice go through the sprint's planning. Review the proposal
 on Plan; Create tasks stays explicit in the sprint header. The planning task itself has no row, card, count, page,

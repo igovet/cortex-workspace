@@ -817,7 +817,7 @@ export function Conversation(props: {
   registerChanges?: (action?: (suggestion?: string) => boolean) => void;
   closeInDock?: boolean;
   /** Sprint content stays visible independently of the first read of its linked runtime task. */
-  sprintFeed?: { brief: JSX.Element; saved: (runtimeVisible: Accessor<boolean>) => { tail: JSX.Element; actions: JSX.Element; count: Accessor<number> }; onUnsent: (unsent: boolean) => void };
+  sprintFeed?: { brief: JSX.Element; saved: (runtimeVisible: Accessor<boolean>, visibleIds: Accessor<string[]>) => { before: (id: string) => JSX.Element; tail: JSX.Element; actions: JSX.Element; count: Accessor<number> }; onUnsent: (unsent: boolean) => void };
   actions?: JSX.Element;
   recheck?: JSX.Element;
 }) {
@@ -904,7 +904,7 @@ export function Conversation(props: {
   const runtimeVisible = () => attested() && !loading();
   const confirmedExecution = createMemo<string | undefined>(previous => runtimeVisible() ? historyKey() : previous);
   const keepOwnerActions = () => runtimeVisible() || (confirmedExecution() !== undefined && confirmedExecution() === historyKey());
-  const saved = props.sprintFeed?.saved(runtimeVisible);
+  const saved = props.sprintFeed?.saved(runtimeVisible, ids);
   const more = () => {
     const state = props.model()?.session.historyEarlier?.state;
     return runtimeVisible() && (state === "available" || state === "loading");
@@ -1198,7 +1198,7 @@ export function Conversation(props: {
             {() => <Plan m={m()} />}
           </Fold>
         </Show>
-        <windowed.Feed onMeasure={syncHistory}>{id => <Switch>
+        <windowed.Feed onMeasure={syncHistory}>{id => <>{saved?.before(id)}<Switch>
           <Match when={entry(id).kind === "runtime_verification"}>{(() => {
             const row = () => entry(id) as Extract<TimelineEntry, {kind: "runtime_verification"}>;
             return <ConversationVerification row={row()} commands={m().session.verificationCommands ?? []} taskId={m().view.id}
@@ -1262,7 +1262,7 @@ export function Conversation(props: {
           <Match when={entry(id).kind === "divider"}>
             <div class="divide" role="separator">{(entry(id) as Extract<TimelineEntry, { kind: "divider" }>).text}</div>
           </Match>
-        </Switch>}</windowed.Feed>
+        </Switch></>}</windowed.Feed>
         <Show when={m().session.historyLater}>{later => <div class="ws-later">
           <Show when={later().state !== "loading"} fallback={<LoadingStrip label="Loading newer conversation…" />}>
             <Show when={later().state === "failed"}><p role="alert">Newer conversation could not be read.</p></Show>
