@@ -6,6 +6,12 @@ Workspace wait presentation does not resolve waits, grant access, or alter owner
 
 Host memory admission delays managed launches; it is not a sandbox, an OS memory limit, or permission to run a command. Queued work still needs its current owner and channel authority. Workspace wait indicators are presentation of recorded state, not permission to access files or bypass a hold.
 
+The shared Workspace composer does not expand authority when it is reused by a
+task, sprint, worker or side-chat surface. A model or effort change only changes
+the route for that composer submission. A result question stays in the isolated
+side-chat channel and is bound to the displayed task result; it cannot change
+the task or replace the retained conversation result.
+
 Decisions carried into worker briefs preserve the existing command and access checks. Verification uses an already permitted checkout target or private scratch for Cargo output. A verification run holds a task-local lease and the scheduler preserves checkout writer exclusion. Before recording an outcome, the runtime checks the active owner, plan revision, review or owner decision and checkout binding again.
 
 A recorded terminal worker report, including a failed report, can keep its

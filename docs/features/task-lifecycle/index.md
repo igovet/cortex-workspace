@@ -509,6 +509,14 @@ verified, so it leaves the Inbox, archives without a question (by Archive or
 automatically) and settles its sprint dependency like any closed task. A saved
 disposition always wins; nothing is certified.
 
+During startup recovery, an answered close-as-is decision is reusable only when
+it is the current task question at the same revision, its answer exactly matches
+the offered close-as-is option, and no later steering, reopening, plan change or
+answer supersedes it. The runtime applies that decision transactionally before
+rechecking the project tree, records the owner resolution as uncertified, and
+preserves unknown-process limitations. An explanatory legacy comment or an
+ambiguous answer remains unresolved and cannot close the task automatically.
+
 An Automatic sprint can return a completed result to the coordinator when the checkout has changed or an ordinary required check still needs work. The coordinator must publish a fresh result. A pending permission or a dispatched action with an unknown outcome requires separate resolution. An owner can give a paused Automatic sprint permission to finish an eligible result on its current branch. The service binds that decision to the exact version and digest and retains the outcomes of acknowledged checks.
 
 A queue hold of a task whose dispatched actions still have an unknown outcome is decided by that fact for every hold code. While only command receipts are unsettled, the runtime acts next ("Waiting for an unconfirmed command of this task to settle"): it re-settles such receipts by itself once nothing can still run them, and the hold is decided again; a command stays the runtime's to settle however long it takes (no time cap); only an unknown effect of a result the queue would finish (a write, an edit, a call that no continuation re-verified) goes to the owner. The owner's hold says in plain words that the outcome cannot be confirmed and offers only actions the service accepts in that state, always including Close as is; no agent repair, renewed attempts or automatic finish is offered. Confirming Close as is on that hold records each unknown receipt as settled with an unknown outcome (`settled_by: owner_close_as_is`) and an `OWNER_ACKNOWLEDGED_UNKNOWN_EFFECTS` event, never a success; a worker still being stopped refuses it. Closing a task with a run first checks the saved task's close without effect (`product.task` `close` with `preflight: true`) before the run records its resolution. See [sprint run modes](../../cortex-workspace/local-task-execution.md#sprint-run-modes).

@@ -79,6 +79,12 @@ coordinator, including when the worktree has changed. In Conversation, **Request
 focuses the message field. Sending the draft requests rework. Choose **Ask about result…**
 to discuss that version in the side chat. The main conversation keeps its own draft and history. [Questions about results](docs/cortex-workspace/local-task-execution.md#questions-about-results).
 
+Task creation, sprint planning, task editing, Conversation, worker chat and side
+chat use the same message composer. The available route controls vary by
+surface, while model and effort changes remain in the composer and do not send
+the current draft. On narrow screens the composer keeps the same controls in a
+bottom sheet, and result questions retain the selected result version.
+
 In a Workspace task, **Side chat** (or Ctrl+Shift+J) opens a floating window for your own questions about the task. It knows the task (description, state, reports, recent messages, its diff and its files through read-only tools) but never enters the task's conversation, never reaches its coordinator and never changes the task. Drag it by its header, resize it from its corner, collapse it with Esc to a pill or close it; on a phone it is a bottom sheet. It starts on the task's model and effort, and you can pick another for the chat only. Its history is kept per task in the machine's private state. See [task side chat](docs/features/side-chat/index.md).
 
 Workspace reserves room for saving task drafts and active-task model or effort changes while a sprint is running. If a new draft is saved but joining the sprint is not confirmed, refresh the project and check for the existing draft before retrying. See [Workspace project actions](docs/features/workspaces-and-integration/index.md).
