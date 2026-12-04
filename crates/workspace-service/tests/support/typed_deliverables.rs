@@ -1,7 +1,7 @@
 use super::*;
 use rusqlite::OptionalExtension;
 
-pub(super) async fn run(replan: bool, automatic: bool) -> CoreResult<()> {
+pub(super) async fn run(replan: bool, automatic: bool, owner_close: bool) -> CoreResult<()> {
     let fixture = Fixture::new();
     let scenario = if automatic {
         "typed-deliverables-auto"
@@ -9,7 +9,7 @@ pub(super) async fn run(replan: bool, automatic: bool) -> CoreResult<()> {
         "typed-deliverables"
     };
     std::fs::write(fixture.0.join("project/scenario.txt"), scenario)?;
-    if automatic {
+    if automatic || owner_close {
         let root = fixture.0.join("project");
         for args in [
             &["symbolic-ref", "HEAD", "refs/heads/main"][..],
@@ -37,8 +37,8 @@ pub(super) async fn run(replan: bool, automatic: bool) -> CoreResult<()> {
         .to_owned();
     service.activate(&project).await.unwrap();
     let id = machine(&service, "product.sprint", &project, json!({
-        "action":"create","description":"Typed dependency fixture","runMode":if automatic {"automatic"} else {"manual"},"checkout":{"kind":"main"},
-        "targetBranch":if automatic {json!("main")} else {Value::Null}
+        "action":"create","description":"Typed dependency fixture","runMode":if automatic || owner_close {"automatic"} else {"manual"},"checkout":{"kind":"main"},
+        "targetBranch":if automatic || owner_close {json!("main")} else {Value::Null}
     })).await["sprintId"].clone();
     let consumer = |key: &str, version: &str| {
         json!({
@@ -64,7 +64,7 @@ pub(super) async fn run(replan: bool, automatic: bool) -> CoreResult<()> {
         .unwrap();
     assert_eq!(invalid["code"], "deliverable_not_declared", "{invalid}");
     let mut items = vec![producer, consumer("b", "1.0")];
-    if !replan && !automatic {
+    if !replan && !automatic && !owner_close {
         items.push(consumer("c", "1.0"));
     }
     machine(&service, "product.sprint", &project, sprint(json!(items))).await;
@@ -126,6 +126,146 @@ pub(super) async fn run(replan: bool, automatic: bool) -> CoreResult<()> {
             }
         }
     }).await.expect("typed producer did not settle");
+    if owner_close {
+        // Historical state: a legacy producer certified its reviewed artifact
+        // while one worker draft write still lacked a terminal receipt.
+        store.write(|db| {
+            let (channel, draft): (String, String) = db.query_row(
+                "SELECT d.actor,json_extract(d.result_json,'$.result.draft_id') FROM runtime_requests d
+                 JOIN runtime_requests p ON p.task_id=d.task_id AND p.actor=d.actor
+                 WHERE d.task_id=? AND d.operation='create_draft' AND p.operation='write_report'
+                 AND p.request_key=? ORDER BY d.rowid LIMIT 1",
+                (&a_runtime, requirement["publication"]["request"].as_str().unwrap()),
+                |row| Ok((row.get(0)?,row.get(1)?)),
+            )?;
+            let args = json!({"request_key":"legacy-draft","draft_id":draft,
+                "content":format!("Cortex draft ID: `{draft}`\n\nUnconfirmed replacement.")});
+            cortex_core::lifecycle::request_tx(db,&a_runtime,&channel,"legacy-draft","draft_write",&args,
+                || Ok(json!({"status":"pending"})))?;
+            Ok(())
+        })?;
+        let server = tokio::spawn(service.clone().serve());
+        machine(
+            &service,
+            "product.sprint",
+            &project,
+            json!({"action":"patch","sprintId":id,"patch":{"queueState":"running"}}),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let board = machine(&service, "product.board", &project, json!({})).await;
+                let sprint = board["sprints"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["id"] == id)
+                    .unwrap();
+                if sprint["automaticQueue"]["settling"]["owner"] == true {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("producer's unknown write was not offered to the owner");
+        let close = |preflight: bool| json!({"action":"close","choice":"as_is","taskId":a,"confirmed":true,"preflight":preflight});
+        assert_eq!(
+            machine(&service, "product.task", &project, close(true)).await["preflight"],
+            true
+        );
+        let (execution, version): (String, i64) = store.read(|db| {
+            Ok(db.query_row(
+                "SELECT execution_id,version FROM workspace_tasks WHERE project_id=? AND task_id=?",
+                (&project, a),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })?;
+        let closed=service.control_execution(json!({"projectId":project,"executionId":execution,"expectedVersion":version.to_string(),"action":"close_task","confirmed":true,"requestId":"close-with-unknown"})).await?;
+        assert_eq!(closed["state"], "COMPLETED");
+        std::fs::write(
+            fixture.0.join("project/scenario.txt"),
+            "typed-deliverables-consumer",
+        )?;
+        std::fs::write(fixture.0.join("project/.git/typed-producer-id"), a)?;
+        assert_eq!(
+            machine(&service, "product.task", &project, close(false)).await["done"],
+            true
+        );
+        let (done,owner,ack)=store.read(|db| {
+            let event=|kind:&str|db.query_row("SELECT id,payload_json FROM runtime_events WHERE task_id=? AND type=? ORDER BY id DESC LIMIT 1",(&a_runtime,kind),|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)));
+            Ok((event("TASK_STATE_CHANGED")?,event("OWNER_TASK_RESOLVED")?,event("OWNER_ACKNOWLEDGED_UNKNOWN_EFFECTS")?))
+        })?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&done.1)?["state"],
+            "COMPLETED"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&owner.1)?,
+            json!({"certified":false})
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&ack.1)?,
+            json!({"request":"close_as_is","count":1})
+        );
+        assert!(
+            requirement["verification_event"].as_i64().unwrap() < done.0
+                && done.0 < owner.0
+                && owner.0 < ack.0
+        );
+        let bound=tokio::time::timeout(Duration::from_secs(35),async {
+            loop {
+                let record:Option<(String,String)>=store.read(|db|Ok(db.query_row("SELECT e.runtime_task_id,b.payload_json FROM workspace_executions e JOIN runtime_events b ON b.task_id=e.runtime_task_id WHERE e.task_id=? AND b.type='SPRINT_INPUTS_BOUND' ORDER BY b.id DESC LIMIT 1",[b],|r|Ok((r.get(0)?,r.get(1)?))).optional()?))?;
+                if let Some(record)=record {break CoreResult::Ok(record);}
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("consumer failed to bind the reviewed input")?;
+        let prepared = serde_json::from_str::<Value>(&bound.1)?["inputs"][0].clone();
+        assert_eq!(prepared["report_id"], requirement["report_id"]);
+        assert_eq!(prepared["sha256"], requirement["sha256"]);
+        assert_eq!(prepared["artifact_sha256"], requirement["artifact_sha256"]);
+        assert_eq!(
+            prepared["verification_event"],
+            requirement["verification_event"]
+        );
+        assert_eq!(
+            prepared["provenance"]["status"],
+            "previously_verified_before_owner_close"
+        );
+        assert_eq!(prepared["provenance"]["owner_close_event"], owner.0);
+        assert_eq!(prepared["provenance"]["unknown_effects_event"], ack.0);
+        assert!(!prepared["provenance"]["limitations"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let evidence = store.read(|db| {
+            cortex_core::deliverables::read_for_consumer(&store, db, &bound.0, a, "sample", "1.0")
+        })?;
+        assert_eq!(evidence["binding_status"], "bound");
+        for key in [
+            "report_id",
+            "sha256",
+            "artifact_sha256",
+            "verification_event",
+            "provenance",
+        ] {
+            assert_eq!(evidence["binding"][key], prepared[key]);
+        }
+        assert_eq!(evidence["deliverable"]["data"], json!({"answer":42}));
+        let marker = fixture.0.join("project/.git/typed-output-read");
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !marker.is_file() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("authenticated consumer failed to read its bound artifact");
+        assert_eq!(std::fs::read_to_string(marker)?, "ok");
+        println!("verified {} -> completed {} -> owner {} -> acknowledged {}, consumer retained artifact {}",requirement["verification_event"],done.0,owner.0,ack.0,prepared["artifact_sha256"]);
+        service.stop().await.unwrap();
+        server.await.unwrap().unwrap();
+        return Ok(());
+    }
     if !replan {
         let (execution, version): (String, i64) = store.read(|db| {
             Ok(db.query_row(

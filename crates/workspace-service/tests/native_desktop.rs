@@ -7557,6 +7557,7 @@ fn main() {
     if matches!(
         mode.as_str(),
         "typed-deliverables-probe"
+            | "typed-deliverables-owner-close-probe"
             | "typed-deliverables-replan-probe"
             | "typed-deliverables-auto-probe"
     ) {
@@ -7570,6 +7571,7 @@ fn main() {
                 typed_deliverables::run(
                     mode.ends_with("replan-probe"),
                     mode.ends_with("auto-probe"),
+                    mode.ends_with("owner-close-probe"),
                 ),
             )
             .await
