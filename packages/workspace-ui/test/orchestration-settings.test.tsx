@@ -256,6 +256,7 @@ describe("orchestration settings, organised as the Cortex settings panel", () =>
   it("Routing: shows its groups in the panel's order, and the writer's ladder follows complexity", async () => {
     await open(`${M}/orchestration/routing`);
     expect(all(".set-in > .set-grp").map(g => g.id)).toEqual(["set-files", "set-policy", "set-roles", "set-kinds", "set-quota", "set-deny", "set-router"]);
+    expect($("#set-router")?.textContent).toContain("Effort by complexitylow: Low, normal: Medium, high: High");
     const labels = all("#set-roles .ws-group").map(el => el.textContent);
     expect(labels).toEqual(["New plan nodes", "Runtime stages", "Retained roles from earlier plans"]);
     const planRows = all("#set-roles .ws-group")[0];

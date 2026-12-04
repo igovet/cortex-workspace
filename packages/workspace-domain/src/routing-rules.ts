@@ -1,5 +1,5 @@
 import type { Ceiling, CoordinatorModel, EffortRange, EngineCatalogue, EngineKey, EngineRules, ModelPolicy, Problem, RoutePin, RoutingRules, SprintRoute, Tier } from "./types";
-import { EFFORT_BY_TIER, EFFORT_LEVELS, effortLabel, engineLabel, ENGINE_KEYS, ENGINES, FALLBACK_ORDER, HOT_PERCENT, NEUTRAL_POLICY, RESERVED_WORDS, ROLE_CATALOG, TIER_LABELS, TIERS, WORK_KINDS } from "./catalog";
+import { EFFORT_BY_COMPLEXITY, EFFORT_LEVELS, effortLabel, engineLabel, ENGINE_KEYS, ENGINES, FALLBACK_ORDER, HOT_PERCENT, NEUTRAL_POLICY, RESERVED_WORDS, ROLE_CATALOG, TIER_LABELS, TIERS, WORK_KINDS } from "./catalog";
 
 type Catalogue = Record<EngineKey, EngineCatalogue>;
 const copy = (rules: RoutingRules): RoutingRules => structuredClone(rules);
@@ -200,14 +200,22 @@ export function permitted(p: ModelPolicy, efforts: readonly string[], served: Ti
   const range = p.tierEfforts?.[served];
   if (range) return efforts.filter(e => rank(e) >= 0 && rank(e) >= rank(range.min) && rank(e) <= rank(range.max));
   const top = p.maxEffort ?? (served === "flagship" ? "high" : null);
-  return efforts.filter(e => (e !== "max" || served === "light") && (!p.effortFloor || rank(e) >= rank(p.effortFloor)) && (!top || rank(e) <= rank(top)));
+  return efforts.filter(e => (rank(e) >= 0 && (e !== "max" || served === "light" || !!p.effortLadder?.includes(e))) && (!p.effortFloor || rank(e) >= rank(p.effortFloor)) && (!top || rank(e) <= rank(top)));
 }
 /** The level of `list` closest to `target`; a tie goes to the lower one. */
 export function nearest(target: string, list: readonly string[]) {
   return list.length ? list.reduce((best, e) => Math.abs(rank(e) - rank(target)) < Math.abs(rank(best) - rank(target)) ? e : best, list[0]) : target;
 }
-/** What automatic routing starts this model at on this tier: the tier's usual effort, moved into what is permitted. */
-export const tierEffort = (p: ModelPolicy, efforts: readonly string[], tier: Tier) => nearest(EFFORT_BY_TIER[tier], permitted(p, orderedLevels(efforts), tier));
+export function tierEffort(p: ModelPolicy, efforts: readonly string[], tier: Tier, input: PreviewInput) {
+  const list = permitted(p, orderedLevels(efforts), tier);
+  if (!list.length) return "";
+  const base = EFFORT_BY_COMPLEXITY[input.complexity], index = rank(base);
+  const retry = Number(input.attempt === "escalated");
+  const ladder = !p.tierEfforts?.[tier] && (tier === "light" || p.alsoStandardFor?.includes(input.kind)) ? p.effortLadder : null;
+  const target = ladder?.length ? ladder[Math.min(index + retry, ladder.length - 1)] : base;
+  const review = EFFORT_LEVELS[index + retry];
+  return nearest(input.kind === "review" && rank(review) > rank(target) ? review : target, list);
+}
 const orderedLevels = (efforts: readonly string[]) => [...efforts].sort((a, b) => rank(a) - rank(b));
 
 /** The coordinator list of these rules, or null for a profile written before it (the coordinator then follows the worker tiers). */
@@ -302,8 +310,17 @@ export function previewRoute(input: PreviewInput, ctx: PreviewContext): RoutePre
     if (!rules.engines[pin.engine].enabled.includes(pin.model)) return stop(denyTokens(rules, pin.engine, pin.model).length ? "route_denied" : "pinned_route_unavailable", "The pinned model is disabled. A pin is strict, so the work is refused, not moved.");
     const label = modelLabel(catalogue, pin.engine, pin.model), why = refusal(ctx, pin.engine, pin.model);
     if (why) return stop(denyTokens(rules, pin.engine, pin.model).length ? "route_denied" : "pinned_route_unavailable", `Pinned to ${label}. ${why}. A pin is strict, so the work is refused, not moved.`);
-    const effort = pin.effort ?? EFFORT_BY_TIER[tier];
-    return { ...empty, pinned: true, served: tier, effort, rows: [{ engine: pin.engine, model: pin.model, label: `${engineLabel(pin.engine)} · ${label}`, tier, effort, usage: usageOf(ctx, pin.engine, pin.model), decidedBy: "Pinned, strict" }] };
+    const placed = rules.engines[pin.engine].tiers[pin.model] ?? [];
+    const served = FALLBACK_ORDER[tier].find(t => placed.includes(t)) ?? placed[0];
+    if (!served) return stop("policy_missing", "The pinned model has no eligible category for this work.");
+    if (served === "flagship" && !escalate) return stop("pinned_route_unavailable", "This flagship pin requires an escalated attempt.");
+    const policy = policyOf(rules, pin.engine, pin.model);
+    const offered = catalogue[pin.engine].models.find(m => m.id === pin.model)?.efforts ?? [];
+    if (pin.effort && !placed.some(t => permitted(policy, offered, t).includes(pin.effort!))) {
+      return stop("pinned_effort_unavailable", "The pinned effort is unavailable for this model.");
+    }
+    const effort = pin.effort ?? tierEffort(policy, offered, served, input);
+    return { ...empty, pinned: true, served, effort, rows: [{ engine: pin.engine, model: pin.model, label: `${engineLabel(pin.engine)} · ${label}`, tier: served, effort, usage: usageOf(ctx, pin.engine, pin.model), decidedBy: "Pinned, strict" }] };
   }
   type Candidate = { engine: EngineKey; model: string; label: string; tiers: Tier[]; policy: ModelPolicy; efforts: string[]; usage: number | null };
   const usable: Candidate[] = [], excluded: PreviewExcluded[] = [];
@@ -330,13 +347,7 @@ export function previewRoute(input: PreviewInput, ctx: PreviewContext): RoutePre
   const allKnown = inTier.every(c => c.usage !== null);
   const order = (c: Candidate) => [preferred(c) ? 0 : 1, hot(c) ? 1 : 0, c.engine === lean ? 0 : 1, allKnown ? c.usage! : 0, ENGINE_KEYS.indexOf(c.engine)];
   const ranked = inTier.map((c, i) => ({ c, key: [...order(c), i] })).sort((a, b) => { for (let i = 0; i < a.key.length; i++) if (a.key[i] !== b.key[i]) return a.key[i] - b.key[i]; return 0; }).map(x => x.c);
-  const effortOf = (c: Candidate) => {
-    const list = permitted(c.policy, orderedLevels(c.efforts), served);
-    if (stretch(c) && c.policy.effortLadder && served === "standard") return nearest(c.policy.effortLadder[escalate ? Math.min(1, c.policy.effortLadder.length - 1) : 0], list);
-    let target = EFFORT_BY_TIER[served];
-    if (escalate && tierFor(input.role, false, input.complexity) === tier) target = (EFFORT_LEVELS as readonly string[])[Math.min(rank(target) + 1, rank("high"))];
-    return nearest(target, list);
-  };
+  const effortOf = (c: Candidate) => tierEffort(c.policy, c.efforts, served, input);
   const decided = (c: Candidate) => hot(c) ? "Hot plan" : preferred(c) ? "Preferred" : lean && c.engine === lean ? `Lean to ${engineLabel(lean)}` : allKnown && inTier.length > 1 ? "Lower usage" : "Engine order";
   const rows = ranked.map((c): PreviewRow => ({ engine: c.engine, model: c.model, label: c.label, tier: served, effort: effortOf(c), usage: c.usage, decidedBy: decided(c) }));
   for (const c of usable) {
@@ -353,7 +364,7 @@ export function previewGrid(attempt: "first" | "escalated", ctx: PreviewContext)
     role: r.id, label: r.label,
     cells: (["low", "normal", "high"] as const).map(complexity => {
       const p = previewRoute({ role: r.id, kind: r.kind, complexity, attempt }, ctx);
-      return { complexity, text: p.blocked ? p.blocked.code : `${p.rows[0].label}, ${p.rows[0].effort}`, blocked: !!p.blocked };
+      return { complexity, text: p.blocked ? p.blocked.code : [p.rows[0].label, p.rows[0].effort].filter(Boolean).join(", "), blocked: !!p.blocked };
     }),
   }));
 }

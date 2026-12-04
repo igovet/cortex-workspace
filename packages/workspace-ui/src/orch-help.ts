@@ -93,17 +93,17 @@ export const HELP = {
     [
       ["Policy engine / Policy model + Add model policy", "Add a rule block for an exact engine id and model id."],
       ["Automatic members for <engine>", "Complete list of that engine's models automatic routing may use; empty means none. Recommended: list every model you want workers to use."],
-      ["Policy tiers", "Work level the model serves: light (simple, cheap tasks; effort low), standard (normal work; medium), deep (architecture, security, hard analysis; high), flagship (only on escalation or when you ask for that model; high). Several tiers are allowed. Recommended: cheap fast models light/standard, strong models deep, the most capable flagship."],
+      ["Policy tiers", "Work level the model serves: light (simple tasks), standard (normal work), deep (architecture, security and hard analysis), flagship (escalation or an explicit model request). Several tiers are allowed. Recommended: cheap fast models light/standard, strong models deep, the most capable flagship."],
       ["effort_floor", "Lowest effort this model is ever run at. Recommended: set it for models that work badly at low effort."],
       ["max_effort", "Highest effort allowed; without it a flagship model stops at high. Recommended: unset, or xhigh/max only for a model you accept as expensive."],
-      ["effort_ladder", "For a light model: 1–3 ascending efforts for light work, standard work, and a retry after falling short. Choose only this model's observed levels with Add, then reorder or remove entries. Clearing the list writes Neutral (unset)."],
+      ["effort_ladder", "Choose up to three ascending efforts for low, normal and high complexity. Escalation advances one step. A shorter ladder reuses its last step. A category with an explicit range uses complexity directly. Choose only this model's observed levels with Add, then reorder or remove entries. Clearing the list writes Neutral (unset)."],
       ["also_standard_for", "Work kinds where a light model also counts as a standard candidate."],
       ["preferred_for", "Work kinds this model is preferred for within its tier; pick them from the list. The model must be an automatic member. With preferred_when set, these kinds only narrow that condition (none: any kind)."],
       ["preferred_when", "Optional free-text condition, for example \"frontend changes without design work\". The runtime cannot judge text: the coordinator reads it, and for each task step that meets it names this model, which then ranks first as preferred. Steps that do not meet it treat the model as an ordinary candidate. Retries and fixes ignore the condition. Up to 500 characters."],
       ["request_names", "Extra lowercase names (Russian stems allowed) that count as you naming this model in a request such as \"do it with …\". Recommended: the short name you actually type."],
     ],
   ),
-  tierEfforts: "For each tier the model is placed in, the lowest and highest effort it may run at there. Automatic routing starts at the tier's usual effort (light low, standard medium, deep and flagship high) and moves it into the range. These ranges are for workers: the coordinator uses Coordinator models (only a profile without that list lets the coordinator follow these tiers). No range keeps the effort floor and max effort for that tier. Removing a tier removes its range.",
+  tierEfforts: "For each tier the model is placed in, the lowest and highest effort it may run at there. Automatic routing starts at low, medium or high effort according to task complexity and moves it into the range. These ranges are for workers: the coordinator uses Coordinator models (only a profile without that list lets the coordinator follow these tiers). No range keeps the effort floor and max effort for that tier. Removing a tier removes its range.",
   quotaWindows: helpBlock(
     "Ties the plan usage windows an engine reports (weekly, per-model weekly…) to exact models, so an exhausted window blocks only the models it covers. Without it every applicable window counts for every model of that engine (safe but may block too much).",
     [
@@ -118,7 +118,7 @@ export const HELP = {
     [
       ["Pin N role", "Worker role (for example worker-security-auditor) or * for all roles."],
       ["Pin N engine / model", "Exact engine and model id; OpenCode models are provider/model."],
-      ["Pin N effort", "Fixed effort from this exact model’s observed levels, or Engine default. Unknown levels show a marked global fallback; saved unsupported values are preserved."],
+      ["Pin N effort", "Choose Automatic to use task complexity within the model’s category, or select a specific effort. Unknown levels show a marked global fallback; saved unsupported values are preserved."],
       ["Recommended", "no pins — automatic routing balances cost, quota and quality. Pin only a role that must always use one model."],
     ],
   ),
@@ -142,7 +142,7 @@ export const HELP = {
       ["Use", "Off hides every model of the engine from the selector, refuses it when chosen or pinned and removes it from automatic routing (saved as engine/*). Recommended: on for every engine you pay for."],
       ["Automatic routing may use <engine>", "Off keeps automatic worker routing, failover and pins away from the engine; its models stay selectable by hand. Recommended: on, so workers can use both plans."],
       ["Use <model> for automatic ranking", "Adds the model to the engine's Automatic members list. Recommended: on for models you want workers to use."],
-      ["Automatic tiers for <model>", "Which work levels the model serves (light, standard, deep, flagship); it runs at that tier's effort. No tier means it is never picked automatically."],
+      ["Automatic tiers for <model>", "Which work levels the model serves (light, standard, deep, flagship). No tier means it is never picked automatically."],
       ["Preferred work for <model>", "Work kinds where this model is ranked first within its tier; availability, policy and plan usage still apply. Recommended: mark only clear strengths."],
       ["Allow <model> in automatic routing", "Exact exception for a model left out of automatic routing by default; membership and a tier are still required."],
       ["Now", "State under the rules in use at the moment. Quota and recorded unavailability are decided per dispatch and not shown."],

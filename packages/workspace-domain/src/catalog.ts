@@ -35,7 +35,7 @@ export function resolveEffort(chosen = "", setting = "", offered?: readonly stri
 }
 export const effortLabel = (id: string) => EFFORT_LABELS[id] ?? id;
 export const COMPLEXITY_LABELS: Record<PlanComplexity, string> = { low: "Low", normal: "Normal", high: "High" };
-export const EFFORT_BY_TIER: Record<Tier, string> = { flagship: "high", deep: "high", standard: "medium", light: "low" };
+export const EFFORT_BY_COMPLEXITY = { low: "low", normal: "medium", high: "high" } as const;
 export const FALLBACK_ORDER: Record<Tier, Tier[]> = {
   flagship: ["flagship", "deep", "standard", "light"], deep: ["deep", "standard", "light"], standard: ["standard", "deep", "light"], light: ["light", "standard", "deep"],
 };

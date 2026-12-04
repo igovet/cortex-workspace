@@ -1,5 +1,5 @@
 import { createMemo, createSignal, For, onMount, Show } from "solid-js";
-import { ACCESS_LABELS, EFFORT_BY_TIER, effortLabel, engineLabel, ENGINE_KEYS, ENGINES, FALLBACK_ORDER, HOT_PERCENT, kindLabel, modelLabel, orphanTokens, policyOf, projectsWithRouting, RANK_ORDER, RESERVED_ROLE, roleUse, ROLE_CATALOG, routingSource, setAffinity, setDeny, setPin, setPreferred, setStretch, TIER_LABELS, TIERS, tierFor, unmappedWindows, WORK_KINDS, type EngineKey, type QuotaWindow, type RoutePin, type RoutingRules } from "@cortex/workspace-domain";
+import { ACCESS_LABELS, EFFORT_BY_COMPLEXITY, effortLabel, engineLabel, ENGINE_KEYS, ENGINES, FALLBACK_ORDER, HOT_PERCENT, kindLabel, modelLabel, orphanTokens, policyOf, projectsWithRouting, RANK_ORDER, RESERVED_ROLE, roleUse, ROLE_CATALOG, routingSource, setAffinity, setDeny, setPin, setPreferred, setStretch, TIER_LABELS, TIERS, tierFor, unmappedWindows, WORK_KINDS, type EngineKey, type QuotaWindow, type RoutePin, type RoutingRules } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { A, I, MenuItem, Pop } from "./kit";
 import { HELP } from "./orch-help";
@@ -27,7 +27,7 @@ function PinEditor(props: { role: string; label: string; c: Ctx; done: () => voi
     <div class="row ws-gap4">
       <Pick id={`m-pin-e-${key}`} label={`${props.label} pin engine`} width="110px" value={on(cur().engine).length ? cur().engine : ""} empty="Choose an engine" disabled={props.c.off() ?? (ENGINE_KEYS.some(e => on(e).length) ? undefined : unavailable())} options={ENGINES.filter(e => on(e.id).length).map(e => ({ id: e.id, label: e.label }))} onPick={engine => set({ engine: engine as EngineKey, model: on(engine as EngineKey)[0], effort: null })} />
       <Pick id={`m-pin-m-${key}`} label={`${props.label} pin model`} width="170px" value={model()} empty="Choose a model" disabled={props.c.off() ?? (on(cur().engine).length ? undefined : unavailable())} options={on(cur().engine).map(id => ({ id, label: modelLabel(cat(), cur().engine, id), sub: id }))} onPick={model => set({ ...cur(), model, effort: null })} />
-      <Pick id={`m-pin-f-${key}`} label={`${props.label} pin effort`} width="130px" value={model() ? cur().effort ?? "" : ""} disabled={props.c.off() ?? (model() ? undefined : "Choose an enabled model first.")} options={[{ id: "", label: "Engine default" }, ...efforts().map(e => ({ id: e, label: effortLabel(e) }))]} onPick={effort => set({ ...cur(), effort: effort || null })} />
+      <Pick id={`m-pin-f-${key}`} label={`${props.label} pin effort`} width="130px" value={model() ? cur().effort ?? "" : ""} disabled={props.c.off() ?? (model() ? undefined : "Choose an enabled model first.")} options={[{ id: "", label: "Automatic" }, ...efforts().map(e => ({ id: e, label: effortLabel(e) }))]} onPick={effort => set({ ...cur(), effort: effort || null })} />
       <span class="ws-push"></span>
       <Show when={pin()}><button class="btn btn-sm" aria-disabled={props.c.off() ? "true" : undefined} data-why={props.c.off()} onClick={() => { if (!props.c.off()) { props.c.set(setPin(r(), props.role, null)); props.done(); } }}>Remove pin</button></Show>
       <button class="btn btn-line btn-sm" onClick={() => { if (!pin() && !props.c.off() && model()) set(cur()); props.done(); }}>Done</button>
@@ -216,7 +216,7 @@ function ModelPolicies(props: { c: Ctx }) {
 export function RouterRules() {
   return <div class="surface">
     <Srow t="Tier fallback order" d={[...TIERS].reverse().map(t => `${TIER_LABELS[t]}: ${FALLBACK_ORDER[t].map(x => TIER_LABELS[x as keyof typeof TIER_LABELS] ?? x).join(", ")}`).join(". ")}><Lock /></Srow>
-    <Srow t="Effort by tier" d={[...TIERS].reverse().map(t => `${TIER_LABELS[t]}: ${effortLabel(EFFORT_BY_TIER[t])}`).join(", ")}><Lock /></Srow>
+    <Srow t="Effort by complexity" d={Object.entries(EFFORT_BY_COMPLEXITY).map(([complexity, effort]) => `${complexity}: ${effortLabel(effort)}`).join(", ")}><Lock /></Srow>
     <Srow t="Rank order" d={RANK_ORDER.join(", ")}><Lock /></Srow>
     <Srow t="Hot band" d={`At ${HOT_PERCENT}% of a quota window a route ranks behind cooler ones; at 100% it is left out.`}><Lock /></Srow>
     <Srow t="Flagship" d="Reached only by escalation, a confirmed request of yours, or a pin. Ordinary work tops out at deep, and low complexity moves a role one tier lighter."><Lock /></Srow>

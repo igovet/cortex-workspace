@@ -378,7 +378,7 @@ describe("route preview", () => {
   it("keeps the fixed rules a click away, read-only", async () => {
     await orch("effective");
     await click(named(".ws-adv-h", "How the router decides"));
-    for (const t of ["Tier fallback order", "Effort by tier", "Rank order"]) expect(named(".srow", t).textContent).toContain("Built in");
+    for (const t of ["Tier fallback order", "Effort by complexity", "Rank order"]) expect(named(".srow", t).textContent).toContain("Built in");
   });
   it("says when nothing can run", async () => {
     await orch("effective");

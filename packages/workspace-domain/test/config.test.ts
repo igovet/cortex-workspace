@@ -120,7 +120,7 @@ describe("tier effort ranges and the coordinator profile", () => {
     expect(permitted({ ...NEUTRAL_POLICY, effortFloor: "medium", maxEffort: "xhigh" }, ALL, "standard")).toEqual(["medium", "high", "xhigh"]);
     expect(permitted(NEUTRAL_POLICY, ALL, "light")).toEqual(ALL);
     expect(permitted(NEUTRAL_POLICY, ALL, "standard")).toEqual(["low", "medium", "high", "xhigh"]);
-    expect(tierEffort({ ...NEUTRAL_POLICY, tierEfforts: { standard: { min: "high", max: "xhigh" } } }, ALL, "standard")).toBe("high");
+    expect(tierEffort({ ...NEUTRAL_POLICY, tierEfforts: { standard: { min: "high", max: "xhigh" } } }, ALL, "standard", { complexity: "low", attempt: "first", kind: "implementation", role: "worker-general" })).toBe("high");
   });
   it("sets and clears a range, and dropping a tier drops its range", () => {
     const { r } = world();
@@ -137,6 +137,32 @@ describe("tier effort ranges and the coordinator profile", () => {
     r.providers = [claude];
     const preview = previewRoute({ role: "worker-architect", kind: "architecture", complexity: "normal", attempt: "first" }, { rules: r, ceiling: c.surfaces.user_defaults.ceiling, catalogue: c.catalogue });
     expect(preview.rows[0]).toMatchObject({ model: "sonnet", tier: "deep", effort: "xhigh" });
+  });
+  it("uses complexity for automatic and pinned routes in the same fallback category", () => {
+    const { c, r } = world();
+    const engine = r.engines[claude];
+    engine.auto = ["sonnet"];
+    engine.tiers = { sonnet: ["standard"] };
+    r.providers = [claude];
+    const preview = (complexity: "low" | "normal" | "high") => previewRoute({
+      role: "worker-general", kind: "implementation", complexity, attempt: "first",
+    }, { rules: r, ceiling: c.surfaces.user_defaults.ceiling, catalogue: c.catalogue }).rows[0];
+    const efforts = () => (["low", "normal", "high"] as const).map(x => preview(x).effort);
+    expect(efforts()).toEqual(["low", "medium", "high"]);
+    r.pins["*"] = { engine: claude, model: "sonnet", effort: null };
+    expect(efforts()).toEqual(["low", "medium", "high"]);
+    engine.policy.sonnet = { ...NEUTRAL_POLICY, tierEfforts: { standard: { min: "medium", max: "high" } } };
+    expect(preview("low")).toMatchObject({ tier: "standard", effort: "medium" });
+    r.pins["*"].effort = "high";
+    expect(efforts()).toEqual(["high", "high", "high"]);
+  });
+  it("indexes a light ladder by complexity and retry, preferring an explicit range", () => {
+    const policy = { ...NEUTRAL_POLICY, effortLadder: ["medium", "high", "max"] };
+    const input = { role: "worker-general", kind: "implementation", complexity: "normal", attempt: "first" } as const;
+    expect(tierEffort(policy, ALL, "light", input)).toBe("high");
+    expect(tierEffort(policy, ALL, "light", { ...input, attempt: "escalated" })).toBe("max");
+    expect(tierEffort({ ...policy, tierEfforts: { light: { min: "low", max: "high" } } }, ALL, "light", input)).toBe("medium");
+    expect(tierEffort(NEUTRAL_POLICY, ALL, "standard", { ...input, kind: "review", attempt: "escalated" })).toBe("high");
   });
   it("offers the coordinator only models with a tier and the union of their tiers' efforts", () => {
     const { machine, c, r } = world();

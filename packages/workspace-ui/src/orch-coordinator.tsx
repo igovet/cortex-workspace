@@ -82,7 +82,7 @@ export function CoordinatorModels() {
           <SetH title={<span id="set-cm-sprint-h">{workspaceCopy("coordinatorModelsSprint")}</span>} />
           <div class="surface ws-pad ws-legend">
             <p>Low complexity: Light, then Standard. Normal: Standard, then Deep, then Light. High: Frontier, then Deep.</p>
-            <p>Among the models of a category, a provider whose limit is used up is skipped, one above 95% goes last, then the least used goes first. The effort starts at the category's usual level (Light low, Standard medium, Deep and Frontier high) and moves into the model's range.</p>
+            <p>Among the models of a category, a provider whose limit is used up is skipped, one above 95% goes last, then the least used goes first. Low, normal and high task complexity request low, medium and high effort respectively. The selected model uses the closest level its category allows.</p>
           </div>
         </section>
       </>}
