@@ -59,8 +59,12 @@ The slots are shared across projects and Cortex processes for the same
 Linux user in the same network namespace. When the budget falls, active
 commands keep their slots and new commands wait for capacity.
 
+Set `CORTEX_HEAVY_COMMAND_AUTO_MAX` from one to eight to change the ceiling while retaining automatic sizing. For example, a ceiling of eight allows six commands on a quiet host with 24 available logical CPUs and at least 24 GiB of headroom above the memory floor.
+
+Workspace allows one background Git fetch per Linux user and network namespace alongside builds. It skips a fetch if another fetch holds the permit, available memory falls below the heavy-command floor, or observed memory or CPU pressure reaches the thresholds above. The existing per-repository Git lock still serializes operations in the checkout.
+
 Set `CORTEX_HEAVY_COMMAND_LIMIT` to an integer from one to eight to use a fixed
-limit across those processes. Missing or invalid settings select the adaptive
+limit across those processes, overriding the automatic ceiling. Missing or invalid fixed limits select the adaptive
 default. The memory checks apply with either limit. Cortex recognizes builds,
 Cargo tests, package-manager commands and package build scripts, including
 common shell wrappers. Engine startups use a separate slot until setup

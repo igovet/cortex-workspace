@@ -16,6 +16,7 @@ use std::{
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const MAX_SLOTS: u8 = 8;
+const DEFAULT_AUTO_MAX: u8 = 4;
 
 fn pressure_avg10(sample: &str, kind: &str) -> Option<f64> {
     let mut fields = sample
@@ -140,7 +141,13 @@ impl Host {
         host
     }
 
-    fn parallel_slots(self, reserve_kib: u64, per_slot_kib: u64, cpus_per_slot: usize) -> usize {
+    fn parallel_slots(
+        self,
+        reserve_kib: u64,
+        per_slot_kib: u64,
+        cpus_per_slot: usize,
+        ceiling: u8,
+    ) -> usize {
         if self.cpu_pressure.is_none_or(|value| value >= 25.0)
             || self.memory.full_avg10.is_none_or(|value| value >= 1.0)
         {
@@ -149,8 +156,9 @@ impl Host {
         let Some(available) = self.memory.available_kib else {
             return 1;
         };
-        let by_memory = (available.saturating_sub(reserve_kib) / per_slot_kib).clamp(1, 4) as usize;
-        by_memory.min((self.cpus / cpus_per_slot).clamp(1, 4))
+        let by_memory = (available.saturating_sub(reserve_kib) / per_slot_kib)
+            .clamp(1, ceiling.into()) as usize;
+        by_memory.min((self.cpus / cpus_per_slot).clamp(1, ceiling.into()))
     }
 }
 
@@ -228,6 +236,7 @@ struct Limits {
     critical_kib: u64,
     heavy_kib: u64,
     slots: Option<u8>,
+    auto_max: u8,
 }
 
 impl Limits {
@@ -244,6 +253,8 @@ impl Limits {
             critical_kib: critical * 1024,
             heavy_kib: heavy.max(critical) * 1024,
             slots: number("CORTEX_HEAVY_COMMAND_LIMIT", 1, MAX_SLOTS.into()).map(|n| n as u8),
+            auto_max: number("CORTEX_HEAVY_COMMAND_AUTO_MAX", 1, MAX_SLOTS.into())
+                .map_or(DEFAULT_AUTO_MAX, |n| n as u8),
         }
     }
 
@@ -268,8 +279,9 @@ impl Limits {
 
     fn heavy_slots(self, host: Host) -> u8 {
         const PER_COMMAND_KIB: u64 = 4 * 1024 * 1024;
-        self.slots
-            .unwrap_or_else(|| host.parallel_slots(self.heavy_kib, PER_COMMAND_KIB, 4) as u8)
+        self.slots.unwrap_or_else(|| {
+            host.parallel_slots(self.heavy_kib, PER_COMMAND_KIB, 4, self.auto_max) as u8
+        })
     }
 }
 
@@ -285,7 +297,7 @@ fn sprint_limit(limits: Limits, host: Host) -> usize {
         return 0;
     }
     const PER_TASK_KIB: u64 = 2 * 1024 * 1024;
-    host.parallel_slots(limits.heavy_kib, PER_TASK_KIB, 2)
+    host.parallel_slots(limits.heavy_kib, PER_TASK_KIB, 2, 4)
 }
 
 /// A Linux abstract socket is a kernel-owned lock, shared by Cortex processes
@@ -557,17 +569,22 @@ pub(super) async fn launch_authority(
     .await
 }
 
-/// Background fetch is optional: never queue while the host is under pressure.
+/// A short background fetch shares one permit across projects and never queues.
+/// Keep enough headroom to unpack incoming objects even when a build is active.
+fn try_background_fetch(host: Host, limits: Limits, namespace: &str) -> CoreResult<Option<Permit>> {
+    if limits.pressure(host.memory, Work::Heavy).is_some()
+        || host.memory.full_avg10.is_some_and(|avg| avg >= 1.0)
+        || host.cpu_pressure.is_some_and(|avg| avg >= 25.0)
+    {
+        return Ok(None);
+    }
+    Ok(bind_slot(namespace, "git.fetch")?.map(|slot| Permit { _slot: Some(slot) }))
+}
+
 pub(super) fn background_fetch() -> Option<Permit> {
-    let limits = Limits::host();
-    try_admit(
-        || Host::sample(limits.slots.is_none()),
-        limits,
-        Work::Heavy,
-        &admission_namespace(),
-    )
-    .ok()
-    .and_then(Result::ok)
+    try_background_fetch(Host::sample(true), Limits::host(), &admission_namespace())
+        .ok()
+        .flatten()
 }
 
 pub(super) fn auxiliary_engine() -> Result<Permit, &'static str> {
@@ -624,6 +641,7 @@ mod tests {
                 critical_kib: 512,
                 heavy_kib: 1024,
                 slots: Some(1),
+                auto_max: DEFAULT_AUTO_MAX,
             };
             wait_for_admission(
                 &store,
@@ -698,6 +716,7 @@ mod tests {
             critical_kib: 512 * 1024,
             heavy_kib: 1536 * 1024,
             slots: None,
+            auto_max: DEFAULT_AUTO_MAX,
         };
         assert_eq!(sprint_limit(limits, sample(16, 0.0, 16, Some(0.0))), 4);
         assert_eq!(sprint_limit(limits, sample(16, 0.0, 4, Some(0.0))), 2);
@@ -726,6 +745,7 @@ mod tests {
             critical_kib: 512 * 1024,
             heavy_kib: 1536 * 1024,
             slots: None,
+            auto_max: DEFAULT_AUTO_MAX,
         };
         assert_eq!(limits.heavy_slots(sample(64, 0.0, 32, Some(0.0))), 4);
         assert_eq!(limits.heavy_slots(sample(16, 0.0, 8, Some(0.0))), 2);
@@ -745,11 +765,73 @@ mod tests {
     }
 
     #[test]
+    fn raised_auto_ceiling_still_tracks_resources_and_leaves_sprint_limit_unchanged() {
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: None,
+            auto_max: 8,
+        };
+        assert_eq!(limits.heavy_slots(sample(64, 0.0, 32, Some(0.0))), 8);
+        assert_eq!(limits.heavy_slots(sample(64, 0.0, 20, Some(0.0))), 5);
+        assert_eq!(limits.heavy_slots(sample(12, 0.0, 32, Some(0.0))), 2);
+        assert_eq!(limits.heavy_slots(sample(64, 1.0, 32, Some(0.0))), 1);
+        assert_eq!(sprint_limit(limits, sample(64, 0.0, 32, Some(0.0))), 4);
+    }
+
+    #[test]
+    fn background_fetch_can_overlap_a_build_but_yields_to_another_fetch_or_host_pressure() {
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: Some(1),
+            auto_max: DEFAULT_AUTO_MAX,
+        };
+        let namespace = format!(
+            "cortex.test.{}.{}",
+            std::process::id(),
+            crate::native_effects::identity().unwrap()
+        );
+        let quiet = || sample(12, 0.0, 8, Some(0.0));
+        let build = try_admit(quiet, limits, Work::Heavy, &namespace)
+            .unwrap()
+            .ok()
+            .unwrap();
+        let fetch = try_background_fetch(quiet(), limits, &namespace)
+            .unwrap()
+            .unwrap();
+        assert!(try_background_fetch(quiet(), limits, &namespace)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            try_admit(quiet, limits, Work::Heavy, &namespace)
+                .unwrap()
+                .err(),
+            Some("heavy_command_slot")
+        );
+        drop(fetch);
+        assert!(try_background_fetch(quiet(), limits, &namespace)
+            .unwrap()
+            .is_some());
+        drop(build);
+        for host in [
+            sample(1, 0.0, 8, Some(0.0)),
+            sample(12, 1.0, 8, Some(0.0)),
+            sample(12, 0.0, 8, Some(25.0)),
+        ] {
+            assert!(try_background_fetch(host, limits, &namespace)
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
     fn heavy_commands_share_capacity_across_budget_contraction() {
         let limits = Limits {
             critical_kib: 512 * 1024,
             heavy_kib: 1536 * 1024,
             slots: None,
+            auto_max: DEFAULT_AUTO_MAX,
         };
         let namespace = format!(
             "cortex.test.{}.{}",
@@ -799,6 +881,7 @@ mod tests {
             critical_kib: 512,
             heavy_kib: 1024,
             slots: Some(1),
+            auto_max: DEFAULT_AUTO_MAX,
         };
         let sample = |available| {
             Memory::parse(
@@ -837,6 +920,7 @@ mod tests {
             critical_kib: 512,
             heavy_kib: 1024,
             slots: Some(1),
+            auto_max: DEFAULT_AUTO_MAX,
         };
         let namespace = format!(
             "cortex.test.{}.{}",
