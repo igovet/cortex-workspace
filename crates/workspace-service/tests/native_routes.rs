@@ -3349,32 +3349,45 @@ fn consultant_uses_consultation_list_and_falls_back_to_design() {
 }
 
 #[test]
-fn same_deep_model_uses_the_work_complexity_for_sprint_and_worker() {
+fn automatic_effort_follows_complexity_in_every_model_tier() {
     let (f, mut rules) = profile_fixture();
     let range = json!({"min":"low","max":"high"});
-    rules["coordinator_models"] = json!([
-        {"engine":"codex-acp","model":"sol","tiers":{"deep":range}}
-    ]);
-    rules["models"]["codex-acp"]["tiers"]["sol"] = json!(["deep"]);
-    rules["models"]["codex-acp"]["policy"]["sol"]["tier_efforts"] = json!({"deep":range});
     rules["pin"] = json!({"backend-dev":"codex-acp/sol"});
-    f.write("config/cortex/routing.json", &rules);
-    let resolver = f.load().unwrap();
-    for (complexity, expected) in [("low", "low"), ("normal", "medium"), ("high", "high")] {
-        let sprint = resolver.sprint_route(complexity).unwrap().unwrap();
-        assert_eq!(sprint["tier"], "deep");
-        assert_eq!(sprint["effort"], expected);
-        let worker = resolver
-            .choose(
-                "worker-backend-dev",
-                &json!({"complexity":complexity}),
-                &Default::default(),
-                false,
-                None,
-            )
-            .unwrap();
-        assert_eq!(worker.model(), "sol");
-        assert_eq!(worker.parameters["thought_level"], expected);
+    for (tier, sprint_complexities) in [
+        ("light", &["low", "normal"][..]),
+        ("standard", &["low", "normal"][..]),
+        ("deep", &["low", "normal", "high"][..]),
+        ("flagship", &["high"][..]),
+    ] {
+        rules["coordinator_models"] = json!([
+            {"engine":"codex-acp","model":"sol","tiers":{(tier):range}}
+        ]);
+        rules["models"]["codex-acp"]["tiers"]["sol"] = json!([tier]);
+        rules["models"]["codex-acp"]["policy"]["sol"]["tier_efforts"] = json!({(tier):range});
+        f.write("config/cortex/routing.json", &rules);
+        let resolver = f.load().unwrap();
+        for (complexity, expected) in [("low", "low"), ("normal", "medium"), ("high", "high")] {
+            if sprint_complexities.contains(&complexity) {
+                let sprint = resolver.sprint_route(complexity).unwrap().unwrap();
+                assert_eq!(sprint["tier"], tier);
+                assert_eq!(sprint["effort"], expected, "sprint on {tier}");
+            }
+            let worker = resolver
+                .choose(
+                    "worker-backend-dev",
+                    &json!({"complexity":complexity}),
+                    &Default::default(),
+                    tier == "flagship",
+                    None,
+                )
+                .unwrap();
+            assert_eq!(worker.model(), "sol");
+            assert_eq!(worker.decision["tier"], tier);
+            assert_eq!(
+                worker.parameters["thought_level"], expected,
+                "worker on {tier}"
+            );
+        }
     }
 }
 
