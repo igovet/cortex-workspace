@@ -2957,25 +2957,30 @@ async fn controls(scenario: &str, action: &str) {
                 .read(|db| Ok(db.query_row(sql, [], |r| r.get::<_, i64>(0))?))
                 .unwrap()
         };
-        // No owner action or service notification drives either timed retry.
-        while count("SELECT count(*) FROM runtime_events WHERE type='WORKER_WAIT_CHANGED'
-            AND json_extract(payload_json,'$.status')='open' AND json_extract(payload_json,'$.retry_attempt')=1")==0 {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        let granted = action == "release";
-        if granted {
+        let open_access = "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='WORKER_WAIT_CHANGED'
+            AND json_extract(payload_json,'$.kind')='access' AND json_extract(payload_json,'$.status')='open'
+            AND json_extract(payload_json,'$.reason')='active_writer_conflict')";
+        restart_signal(&store, open_access).await;
+        let wait_id: String = store.read(|db| Ok(db.query_row(
+            "SELECT json_extract(payload_json,'$.wait_id') FROM runtime_events WHERE type='WORKER_WAIT_CHANGED'
+             AND json_extract(payload_json,'$.kind')='access' AND json_extract(payload_json,'$.status')='open'",
+            [], |r| r.get(0))?)).unwrap();
+        // Cross the initial timer with the path held. Unchanged conflicts are
+        // polled in memory and leave the original durable reservation intact.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if action == "release" {
             store.write(|db| {
-                db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE idempotency_key='access-holder-assignment'", [])?;
+                assert_eq!(db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE idempotency_key='access-holder-assignment'", [])?, 1);
                 Ok(())
             }).unwrap();
-        }
-        if !granted {
-            // A held path never ends in a refusal: the reservation stays queued past
-            // the old two-retry limit and the worker is neither resumed nor denied.
-            while count("SELECT count(*) FROM runtime_events WHERE type='WORKER_WAIT_CHANGED'
-                AND json_extract(payload_json,'$.status')='open' AND json_extract(payload_json,'$.retry_attempt')=3")==0 {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
+        } else {
+            // Keep the path held for two more polling periods.
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            let changes: i64 = store.read(|db| Ok(db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE type='WORKER_WAIT_CHANGED'
+                 AND json_extract(payload_json,'$.wait_id')=?",
+                [&wait_id], |r| r.get(0))?)).unwrap();
+            assert_eq!(changes, 1);
             assert_eq!(
                 count("SELECT count(*) FROM runtime_events WHERE type='ACCESS_DECIDED'"),
                 0
@@ -2998,17 +3003,9 @@ async fn controls(scenario: &str, action: &str) {
         }
         let decision: String = store.read(|db| Ok(db.query_row("SELECT payload_json FROM runtime_events WHERE type='WORKER_CONTINUATION_STARTED'", [], |r| r.get(0))?)).unwrap();
         let wait: Value = serde_json::from_str(&decision).unwrap();
-        assert_eq!(
-            wait["access_decision"]["status"],
-            if granted { "granted" } else { "denied" }
-        );
-        if !granted {
-            assert_eq!(wait["access_decision"]["reason"], "active_writer_conflict");
-        }
-        assert_eq!(
-            count("SELECT count(*) FROM runtime_events WHERE type='ACCESS_GRANTED'"),
-            i64::from(granted)
-        );
+        assert_eq!(wait["wait_id"], wait_id);
+        assert_eq!(wait["access_decision"]["status"], "granted");
+        assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='ACCESS_GRANTED'"), 1);
         assert_eq!(
             count("SELECT count(*) FROM runtime_events WHERE type='WORKER_CONTINUATION_STARTED'"),
             1
@@ -3019,6 +3016,7 @@ async fn controls(scenario: &str, action: &str) {
             ),
             0
         );
+        restart_signal(&store, "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='WORKER_COMPLETED')").await;
         let recorded: bool = store.read(|db| Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='WORKER_COMPLETED' AND json_extract(payload_json,'$.attempt_id')=?)",
             [wait["attempt_id"].as_str().unwrap()], |r| r.get(0))?)).unwrap();
         assert!(recorded);
