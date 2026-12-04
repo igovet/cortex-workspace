@@ -2698,6 +2698,68 @@ mod restart_tests {
             .unwrap()
     }
 
+    #[test]
+    fn recovering_applies_only_typed_owner_close_and_is_idempotent() {
+        for typed in [true, false] {
+            let (root, store) = empty_store();
+            store
+                .write(|db| {
+                    db.execute("UPDATE runtime_tasks SET state='PLANNING', revision=1 WHERE task_id='t'", [])?;
+                    let mut args = json!({
+                        "question": "Close this task?",
+                        "options": ["Close task as is", "Continue working"],
+                        "recommended": 1,
+                        "request_key": if typed { "typed-close" } else { "ordinary-question" }
+                    });
+                    if typed {
+                        args["owner_action"] = json!("close_as_is");
+                    }
+                    let question = cortex_core::lifecycle::skill_proposals::request(
+                        db, &root, "t", "coordinator", "recovery-close", &args,
+                    )?;
+                    let id = question["question_id"].as_str().unwrap();
+                    assert!(cortex_core::lifecycle::waits::answer_selected_tx(
+                        db, "t", id, "Close task as is", "text", Some("owner"), Some(0),
+                    )?);
+                    db.execute(
+                        "UPDATE runtime_tasks SET state='RECOVERING', blocker='restart' WHERE task_id='t'",
+                        [],
+                    )?;
+                    let result = recover_task_tx(
+                        db, "t", "RECOVERING", "owner".into(), 1, false, false,
+                        Some("boot"), false,
+                    )?;
+                    assert!(result.is_none());
+                    let state: String = db.query_row(
+                        "SELECT state FROM runtime_tasks WHERE task_id='t'", [], |r| r.get(0),
+                    )?;
+                    let resolved: i64 = db.query_row(
+                        "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='OWNER_TASK_RESOLVED'",
+                        [], |r| r.get(0),
+                    )?;
+                    if typed {
+                        assert_eq!(state, "CANCELLED");
+                        assert_eq!(resolved, 1);
+                        recover_task_tx(
+                            db, "t", "RECOVERING", "owner".into(), 1, false, false,
+                            Some("boot-again"), false,
+                        )?;
+                        assert_eq!(db.query_row(
+                            "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='OWNER_TASK_RESOLVED'",
+                            [], |r| r.get::<_, i64>(0),
+                        )?, 1);
+                    } else {
+                        assert_eq!(state, "RECOVERING");
+                        assert_eq!(resolved, 0);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            drop(store);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     /// Owner store 2026-11-26 (t_1a47c7660a94): a completed node with an empty
     /// `result_json` made recovery fail with `storage_unavailable` on every start.
     #[test]

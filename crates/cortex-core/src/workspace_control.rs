@@ -1009,9 +1009,10 @@ pub fn recover_owner_close_as_is_tx(
     db: &Transaction<'_>,
     task: &str,
 ) -> CoreResult<bool> {
-    let row: Option<(i64, String, i64, String, i64, Option<i64>)> = db
+    let row: Option<(i64, String, String, String, i64, Option<i64>)> = db
         .query_row(
-            "SELECT q.id,q.payload_json,a.id,a.answer_text,e.id
+            "SELECT q.id,q.payload_json,a.id,a.answer_text,e.id,
+                    json_extract(e.payload_json,'$.selected_option_index')
              FROM runtime_events q
              JOIN pending_questions a ON a.task_id=q.task_id
                 AND a.id=json_extract(q.payload_json,'$.question_id')
