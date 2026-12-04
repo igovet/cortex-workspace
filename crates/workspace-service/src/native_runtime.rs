@@ -1026,6 +1026,16 @@ impl Runtime {
                 error => Err(error),
             })?;
             let mut goal = goal;
+            if let Some(data) = db.query_row(
+                "SELECT e.payload_json FROM runtime_events e JOIN runtime_tasks t USING(task_id)
+                 WHERE e.task_id=?1 AND e.type='REVIEW_OUTCOMES_OUTSIDE_PLAN'
+                 AND json_extract(e.payload_json,'$.revision')=t.revision
+                 AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
+                     AND type IN ('PLAN_ACCEPTED','PLAN_AMENDED','TASK_REOPENED')),0)
+                 ORDER BY e.id DESC LIMIT 1", [&task], |r| r.get::<_,String>(0)
+            ).optional()? {
+                goal.push_str(&format!("\nRead the independent review and the owner's decision on the outcomes outside the executable plan. Preserve completed fixes and their reports when planning the remaining outcomes. Review data: {data}"));
+            }
             let handoff: Option<(String, String, String, String)> = db.query_row(
                 "SELECT json_extract(e.payload_json,'$.node'),json_extract(e.payload_json,'$.assignment_ref'),
                         json_extract(e.payload_json,'$.detail'),json_extract(e.payload_json,'$.needed_scope')
@@ -2718,6 +2728,10 @@ impl NativeHost {
             };
             if trigger.started {
                 return Ok(Some((trigger, None)));
+            }
+            if trigger.review_outcomes {
+                let prompt = format!("An independent review identified undelivered outcomes outside this plan. Read its report and the recorded owner decisions. If a recorded owner answer settles the scope, end the turn for ordinary planning with that answer. If a new owner choice is needed, ask a concrete scope or priority question using user_question_request. If ordinary replanning suffices, end the turn for the coordinator to plan after the fixes settle. Independent fixes continue. This turn grants no permissions and starts no operational action. Review data: {}", trigger.detail);
+                return Ok(Some((trigger, Some(prompt))));
             }
             let snapshot: Option<String> = db.query_row(
                 "SELECT json_extract(payload_json,'$.brief') FROM runtime_events

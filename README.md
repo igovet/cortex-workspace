@@ -912,6 +912,7 @@ checkout requires a fresh result.
 Independent reviewers can check which files from their review packet still need
 reading, including files that changed after the packet was prepared. The
 review submission binds its own fresh evidence.
+When an independent review requests changes and identifies an undelivered outcome deferred beyond the current assignments, the coordinator can ask the owner about that outcome while other repairs run. The decision and completed repair reports return to planning before another full review.
 An executing writer can request more paths while a queued review waits for
 that writer to finish. The runtime still checks those paths against active
 review and competing writers before granting the request.

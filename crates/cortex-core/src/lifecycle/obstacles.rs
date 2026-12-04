@@ -1466,6 +1466,7 @@ pub fn classify_failed_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
 /// An exact failed execution assignment awaiting a coordinator decision.
 #[derive(Debug)]
 pub struct DecisionTrigger {
+    pub review_outcomes: bool,
     pub obstacle: String,
     pub assignment: String,
     pub node: String,
@@ -1483,6 +1484,9 @@ pub fn decision_trigger(
     task: &str,
     obstacle: Option<&str>,
 ) -> CoreResult<Option<DecisionTrigger>> {
+    if let Some(trigger) = review_outcome_trigger(db, task, obstacle)? {
+        return Ok(Some(trigger));
+    }
     Ok(db.query_row(
         "SELECT json_extract(d.payload_json,'$.obstacle'),n.assignment_ref,n.node_id,n.objective,
                 coalesce(json_extract(s.payload_json,'$.full_detail'),json_extract(s.payload_json,'$.detail')),
@@ -1507,8 +1511,48 @@ pub fn decision_trigger(
          ORDER BY d.id LIMIT 1",
         (task, obstacle),
         |r| Ok(DecisionTrigger {
-            obstacle: r.get(0)?, assignment: r.get(1)?, node: r.get(2)?,
+            review_outcomes: false, obstacle: r.get(0)?, assignment: r.get(1)?, node: r.get(2)?,
             objective: r.get(3)?, detail: r.get(4)?, started: r.get(5)?,
+        }),
+    ).optional()?)
+}
+
+/// A submitted independent review can identify undelivered goals beyond all executable nodes.
+fn review_outcome_trigger(
+    db: &Connection,
+    task: &str,
+    obstacle: Option<&str>,
+) -> CoreResult<Option<DecisionTrigger>> {
+    Ok(db.query_row(
+        "SELECT e.payload_json,n.assignment_ref,n.node_id,n.objective,json_extract(e.payload_json,'$.obstacle'),
+             EXISTS(SELECT 1 FROM runtime_events c WHERE c.task_id=t.task_id
+             AND c.type='OWNER_DECISION_COORDINATOR_STARTED'
+             AND json_extract(c.payload_json,'$.obstacle')=json_extract(e.payload_json,'$.obstacle'))
+         FROM runtime_tasks t JOIN runtime_events e USING(task_id)
+         JOIN runtime_nodes n ON n.task_id=t.task_id AND n.revision=t.revision
+           AND n.node_id=json_extract(e.payload_json,'$.review') AND n.stage='review'
+           AND n.status='completed' AND n.assignment_ref IS NOT NULL
+           AND json_extract(n.result_json,'$.report_ref')=json_extract(e.payload_json,'$.report_ref')
+         WHERE t.task_id=?1 AND t.state='EXECUTING' AND e.type='REVIEW_OUTCOMES_OUTSIDE_PLAN'
+           AND json_extract(e.payload_json,'$.revision')=t.revision
+           AND (?2 IS NULL OR json_extract(e.payload_json,'$.obstacle')=?2)
+           AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
+             AND type IN ('PLAN_ACCEPTED','PLAN_AMENDED','TASK_REOPENED')),0)
+           AND NOT EXISTS(SELECT 1 FROM pending_questions q WHERE q.task_id=?1
+             AND q.dedup_key='obstacle:'||json_extract(e.payload_json,'$.obstacle'))
+           AND NOT EXISTS(SELECT 1 FROM runtime_events a WHERE a.task_id=?1 AND a.type='REVIEW_OUTCOMES_FOR_PLANNING'
+             AND json_extract(a.payload_json,'$.obstacle')=json_extract(e.payload_json,'$.obstacle'))
+           AND NOT EXISTS(SELECT 1 FROM task_stopped WHERE task_id=?1)
+         ORDER BY e.id DESC LIMIT 1",
+        (task, obstacle),
+        |row| Ok(DecisionTrigger {
+            review_outcomes: true,
+            detail: row.get(0)?,
+            assignment: row.get(1)?,
+            node: row.get(2)?,
+            objective: row.get(3)?,
+            obstacle: row.get(4)?,
+            started: row.get(5)?,
         }),
     ).optional()?)
 }
@@ -1653,6 +1697,17 @@ pub fn fallback_decision_tx(
     let Some(trigger) = decision_trigger(db, task, Some(obstacle))? else {
         return Ok(false);
     };
+    if trigger.review_outcomes {
+        event_tx(
+            db,
+            task,
+            "REVIEW_OUTCOMES_FOR_PLANNING",
+            json!({
+                "obstacle":trigger.obstacle,"review":trigger.node,"reason":reason
+            }),
+        )?;
+        return Ok(true);
+    }
     let (question, options) = if domain::task_language_tx(db, task)? == "ru" {
         (
             format!(
@@ -1703,7 +1758,12 @@ pub(crate) fn node_question_is_current(
         JOIN runtime_nodes n ON n.task_id=q.task_id AND n.assignment_ref=q.assignment_ref
         JOIN runtime_tasks t ON t.task_id=n.task_id AND t.revision=n.revision
         WHERE q.task_id=? AND q.id=? AND q.dedup_key LIKE 'obstacle:%'
-        AND q.status='open' AND n.status='failed' AND t.state IN ('EXECUTING','PAUSED','RECOVERING'))",
+        AND q.status='open' AND (n.status='failed' OR (n.status='completed' AND n.stage='review'
+          AND EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=t.task_id AND e.type='REVIEW_OUTCOMES_OUTSIDE_PLAN'
+          AND json_extract(e.payload_json,'$.revision')=t.revision AND json_extract(e.payload_json,'$.review')=n.node_id
+          AND q.dedup_key='obstacle:'||json_extract(e.payload_json,'$.obstacle')
+          AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=t.task_id
+             AND type IN ('PLAN_ACCEPTED','PLAN_AMENDED','TASK_REOPENED')),0)))) AND t.state IN ('EXECUTING','PAUSED','RECOVERING'))",
         (task, question), |r| r.get(0))?)
 }
 
@@ -2102,6 +2162,9 @@ pub fn coordinator_retry_decision_tx(
         arguments,
         || {
             let trigger = decision_for_channel(db, task, channel)?;
+            if trigger.review_outcomes {
+                return refuse("owner_decision_has_no_failed_assignment");
+            }
             if arguments["obstacle"] != trigger.obstacle.as_str() {
                 return refuse("owner_decision_not_current");
             }

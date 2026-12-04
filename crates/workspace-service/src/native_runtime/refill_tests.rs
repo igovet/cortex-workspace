@@ -3093,3 +3093,67 @@ async fn deferred_read_only_baseline_requires_review_before_native_verification(
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn reviewed_outcomes_offer_a_parallel_coordinator_turn_and_resume_planning() {
+    use cortex_core::lifecycle::{event_tx, obstacles, review};
+    let (runtime, owner, task, root) = fixture_with_routes(Arc::new(CapacityPeer)).await;
+    runtime.host.executor.write(|db| {
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'review1','worker-code-reviewer','Review','[]','[]','review','completed','review-asg',?)",
+            [json!({"verdict":"REQUEST_CHANGES","report_ref":"review-report"}).to_string()])?;
+        event_tx(db, "t","REVIEW_OUTCOMES_OUTSIDE_PLAN",json!({
+            "obstacle":"review:1:review1","revision":1,"review":"review1","report_ref":"review-report",
+            "outcomes":[{"id":"search","statement":"Complete searches","deferred":"Operations window"}]
+        }))?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    let (trigger, prompt) = runtime
+        .host
+        .owner_decision_turn(&task, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(trigger.review_outcomes);
+    assert!(prompt.unwrap().contains("review-report"));
+    let step = runtime
+        .host
+        .advance(task.clone(), owner.clone())
+        .await
+        .unwrap();
+    assert_eq!(step["assignments"][0]["node"], "next");
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            assert!(obstacles::fallback_decision_tx(
+                db,
+                "t",
+                "review:1:review1",
+                "no_decision"
+            )?);
+            assert!(!obstacles::fallback_decision_tx(
+                db,
+                "t",
+                "review:1:review1",
+                "no_decision"
+            )?);
+            assert_eq!(
+                review::outside_plan_decision(db, "t")?,
+                Some(review::OutsidePlanDecision::Settled)
+            );
+            let questions: i64 = db.query_row(
+                "SELECT count(*) FROM pending_questions WHERE task_id='t'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(questions, 0);
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}

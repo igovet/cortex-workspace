@@ -482,6 +482,9 @@ impl NativeHost {
                                     }
                                 }
                                 else if !unfinished&&!active{
+                                    if review::outside_plan_decision(db, &t)?.is_some_and(|d| d != review::OutsidePlanDecision::Settled) {
+                                        return Ok(json!({"state":state,"assignments":[],"obstacleWait":true}));
+                                    }
                                     if scheduler::policy::review_writer_tx(db,&t)?.is_some(){return Ok(json!({"state":state,"assignments":[],"writeConflict":true}));}
                                     if !observe_execution {
                                         return Ok(json!({"observeExecution":true}));

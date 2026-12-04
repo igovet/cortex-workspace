@@ -1015,6 +1015,19 @@ fn schedule_review_tx(
     if nodes.is_empty() || nodes.iter().any(|n| n.2 != "completed") {
         return refuse("execution_incomplete");
     }
+    if !after_drift {
+        if let Some(decision) = super::review::outside_plan_decision(db, task)? {
+            // Hosts with a live decision channel settle it before replanning.
+            // A host without that channel can still hand the review to its coordinator.
+            if decision == super::review::OutsidePlanDecision::Waiting {
+                return refuse("review_outcome_decision_pending");
+            }
+            if !domain::return_to_coordinator_tx(db, task, "review_outcomes_outside_plan")? {
+                domain::stop_tx(db, task, "review_outcomes_outside_plan")?;
+            }
+            return Ok(());
+        }
+    }
     let observed = digest(snapshot).ok();
     let mut waiver = None;
     let typed_outputs = crate::deliverables::runtime_contract(db, task)?.is_some_and(|contract| {

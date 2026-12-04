@@ -638,7 +638,9 @@ pub fn finding_scope_errors(
         }
         if evidence_finding(finding) {
             if plan_keys.is_some() {
-                errors.references.push(format!("{label}: execution evidence must name a node in the current review packet"));
+                errors.references.push(format!(
+                    "{label}: execution evidence must name a node in the current review packet"
+                ));
                 continue;
             }
             if finding["files"]
@@ -1990,7 +1992,7 @@ pub fn owed_goal_commands(db: &rusqlite::Connection, task: &str) -> CoreResult<V
     let owed: Option<String> = db
         .query_row(
             "SELECT json_extract(payload_json,'$.verification') FROM runtime_events WHERE task_id=?1
-             AND type='REVIEW_GOAL_NOT_MET'
+             AND type IN ('REVIEW_GOAL_NOT_MET','REVIEW_OUTCOMES_OUTSIDE_PLAN')
              AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='PLAN_ACCEPTED'),0)
              ORDER BY id DESC LIMIT 1",
             [task],
@@ -2187,6 +2189,88 @@ fn blocked_publication(
     Ok(Some(
         json!({"source":owner,"prior_report":prior,"prior_digest":digest,"output":output,"repair":repair}),
     ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutsidePlanDecision {
+    Available,
+    Waiting,
+    Settled,
+}
+
+/// The decision belongs to one reviewed revision and expires on a changed plan.
+pub fn outside_plan_decision(
+    db: &rusqlite::Connection,
+    task: &str,
+) -> CoreResult<Option<OutsidePlanDecision>> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pending_questions q WHERE q.task_id=?1
+             AND q.dedup_key='obstacle:'||json_extract(e.payload_json,'$.obstacle') AND q.status IN ('answered','cancelled'))
+           OR EXISTS(SELECT 1 FROM runtime_events a WHERE a.task_id=?1 AND a.type='REVIEW_OUTCOMES_FOR_PLANNING'
+             AND json_extract(a.payload_json,'$.obstacle')=json_extract(e.payload_json,'$.obstacle')),
+           EXISTS(SELECT 1 FROM runtime_events c WHERE c.task_id=?1 AND c.type='OWNER_DECISION_COORDINATOR_STARTED'
+             AND json_extract(c.payload_json,'$.obstacle')=json_extract(e.payload_json,'$.obstacle'))
+         FROM runtime_events e JOIN runtime_tasks t USING(task_id)
+         WHERE e.task_id=?1 AND e.type='REVIEW_OUTCOMES_OUTSIDE_PLAN'
+           AND json_extract(e.payload_json,'$.revision')=t.revision
+           AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
+             AND type IN ('PLAN_ACCEPTED','PLAN_AMENDED','TASK_REOPENED')),0)
+         ORDER BY e.id DESC LIMIT 1", [task], |row| {
+            Ok(if row.get::<_,bool>(0)? {
+                OutsidePlanDecision::Settled
+            } else if row.get::<_,bool>(1)? {
+                OutsidePlanDecision::Waiting
+            } else {
+                OutsidePlanDecision::Available
+            })
+         }
+    ).optional()?)
+}
+
+fn record_outside_plan_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    review: &str,
+    plan: &Value,
+    result: &Value,
+) -> CoreResult<()> {
+    let undelivered = super::completion::undelivered_outcomes(db, task, result)?;
+    let legacy = super::plan::legacy_deferred_after_review(db, task, revision, plan, &undelivered)?;
+    let outcomes: Vec<_> = plan["outcomes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|o| {
+            o["deferred"].as_str().is_some_and(|s| !s.trim().is_empty())
+                && o["after_verification"] != true
+                && !legacy.iter().any(|d| d["id"] == o["id"])
+                && result["goal_coverage"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|g| g["id"] == o["id"] && g["delivered"] == false)
+                && !plan["tasks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|t| t["delivers"].as_array().into_iter().flatten())
+                    .any(|id| id == &o["id"])
+        })
+        .collect();
+    if !outcomes.is_empty() {
+        let obstacle = format!("review:{revision}:{review}");
+        event_tx(
+            db,
+            task,
+            "REVIEW_OUTCOMES_OUTSIDE_PLAN",
+            json!({
+                "obstacle":obstacle,"revision":revision,"review":review,"report_ref":result["report_ref"],
+                "outcomes":outcomes,"verification":plan["verification"]
+            }),
+        )?;
+    }
+    Ok(())
 }
 
 /// Select the latest review's outcome. Approval enables final verification;
@@ -2483,7 +2567,11 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             domain::stop_tx(db, task, "review_incomplete")?;
             return Ok(());
         }
-        Some("REQUEST_CHANGES") => {}
+        Some("REQUEST_CHANGES") => {
+            if !plan_review {
+                record_outside_plan_tx(db, task, revision, &review, &plan, &result)?;
+            }
+        }
         _ => return refuse("review_verdict_required"),
     }
     // A fix and review round continues only on real progress. When the files did not

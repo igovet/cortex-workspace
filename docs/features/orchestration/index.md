@@ -11,6 +11,8 @@ results. The runtime chooses what executes and whether the task can complete.
 See [verification status](../../project/verification.md) for retained test evidence
 and its automated evidence limits.
 
+On a request for changes, the runtime compares the reviewer’s outcome IDs with the accepted plan. A deferred outcome explicitly marked undelivered and assigned to no execution node goes to the coordinator with the review report. Outcomes scheduled after verification keep their existing order. The coordinator can ask for an owner decision while independent repairs run. If ordinary planning suffices, the turn can end without a question. Once repairs and any open question settle, the coordinator receives the outcome IDs and completed work before another full review.
+
 For defect work the coordinator carries the observed failure and expected behavior into the assignment. Investigators trace the cause, implementers repair the responsible component, and independent reviewers check whether the original trigger can recur and whether neighboring valid behavior is preserved. A temporary mitigation is reported as such. An unsuccessful attempt supplies evidence for the next diagnosis.
 
 ## Adaptive orchestration

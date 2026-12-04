@@ -2922,3 +2922,93 @@ fn verification_outcome_dependencies_reject_deferred_audio_but_allow_preflight()
         "invalid_verification_outcomes"
     );
 }
+
+#[test]
+fn reviewed_outside_plan_decision_runs_alongside_independent_repair() {
+    for answer_during_repair in [false, true] {
+        reviewed_outside_plan_decision(answer_during_repair);
+    }
+}
+
+fn reviewed_outside_plan_decision(answer_during_repair: bool) {
+    let (_project, store, owner) = setup();
+    let mut snapshot = evidence('b');
+    finish_execution(&store, &mut snapshot);
+    snapshot.artifacts.insert("review".into(), "e".repeat(64));
+    let question = store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id='t'", [json!({
+            "tasks":[{"id":"n","delivers":["local"]}],
+            "outcomes":[{"id":"local","statement":"Local repair"},
+                {"id":"remote","statement":"Remote searches","deferred":"Owner selects the execution window"},
+                {"id":"publish","statement":"Publish","deferred":"After verification","after_verification":true}],
+            "verification_requires_outcomes":[],"verification":[["cargo","test"]]
+        }).to_string()])?;
+        add_review_tx(db, "t", &snapshot)?;
+        bind(db, "_review_1", "ar", "xr", "cr")?;
+        start_review_tx(db, "t", "ar", &snapshot)?;
+        publish(db, "ar", "review")?;
+        record_result_tx(db, "t", "ar", &json!({"report_ref":"review","summary":"Correct local evidence",
+            "checks":[],"verdict":"REQUEST_CHANGES","goal_coverage":[
+                {"id":"local","delivered":false,"note":"Repair in scope"},
+                {"id":"remote","delivered":false,"note":"Searches remain queued"},
+                {"id":"publish","delivered":false,"note":"After checks"}],
+            "findings":[{"node":"n","files":["src/file.rs"],"fix":"Correct the local analysis"}]}), &snapshot)?;
+        review::advance_tx(db,"t")?;
+        let trigger = obstacles::decision_trigger(db,"t",None)?.unwrap();
+        assert!(trigger.review_outcomes);
+        let data: Value = serde_json::from_str(&trigger.detail)?;
+        assert_eq!(data["report_ref"],"review");
+        assert_eq!(data["outcomes"].as_array().unwrap().len(),1);
+        assert_eq!(data["outcomes"][0]["id"],"remote");
+        bind(db, "_fix_1_n","af","xf","cf")?;
+        let channel = cortex_core::channels::issue_tx(db,"t",&owner,
+            cortex_core::channels::Principal::OwnerDecision{obstacle:&trigger.obstacle})?;
+        let args = json!({"question":"When should the remote searches run?",
+            "options":["Keep them pending","Choose another window"],"recommended":1});
+        let receipt = obstacles::ask_decision_tx(db,"t",&channel.channel_id,"ask",&args)?;
+        assert_eq!(obstacles::ask_decision_tx(db,"t",&channel.channel_id,"ask",&args)?,receipt);
+        Ok(receipt["question_id"].as_str().unwrap().to_owned())
+    }).unwrap();
+    snapshot.artifacts.insert("repair".into(), "d".repeat(64));
+    store.write(|db| {
+        if answer_during_repair {
+            assert!(answer_tx(db,"t",&question,"Keep them pending","text",None)?);
+            assert_eq!(add_review_tx(db,"t",&snapshot).unwrap_err().code(),"execution_incomplete");
+        }
+        publish(db,"af","repair")?;
+        record_result_tx(db,"t","af",&json!({"report_ref":"repair","summary":"Corrected local analysis","checks":[]}),&snapshot)?;
+        if !answer_during_repair {
+            assert_eq!(add_review_tx(db,"t",&snapshot).unwrap_err().code(),"review_outcome_decision_pending");
+            assert!(answer_tx(db,"t",&question,"Keep them pending","text",None)?);
+        }
+        assert!(!answer_tx(db,"t",&question,"Keep them pending","text",None)?);
+        add_review_tx(db,"t",&snapshot)?;
+        assert!(add_review_tx(db,"t",&snapshot).is_err());
+        let refs:(i64,i64,i64) = db.query_row("SELECT
+            (SELECT count(*) FROM runtime_nodes WHERE stage='review'),
+            (SELECT count(*) FROM runtime_nodes WHERE assignment_ref='af' AND status='completed' AND json_extract(result_json,'$.report_ref')='repair'),
+            (SELECT count(*) FROM runtime_events WHERE type='RETURNED_TO_COORDINATOR')",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+        assert_eq!(refs,(1,1,1));
+        Ok(())
+    }).unwrap();
+    assert_eq!(state(&store), "RECOVERING");
+    store.write(|db| {
+        settle_recovery_tx(db, "t", TaskState::Planning)?;
+        let next = support::with_goal(&json!({
+            "tasks":[{"id":"status","role":"general","objective":"Document the selected window",
+                "scope":["docs"],"dependencies":[],"delivers":["window"]}],
+            "verification":[["cargo","test"]],"verification_requires_outcomes":[],
+            "outcomes":[{"id":"window","statement":"Record the selected window"},
+                {"id":"local","deferred":"Already repaired in the previous revision"},
+                {"id":"remote","deferred":"Owner kept the searches pending"},
+                {"id":"publish","deferred":"After verification","after_verification":true}]
+        }));
+        let receipt = plan::accept_tx(db,"t","coordinator","next-plan",&next)?;
+        assert_eq!(plan::accept_tx(db,"t","coordinator","next-plan",&next)?, receipt);
+        assert!(review::outside_plan_decision(db,"t")?.is_none());
+        let nodes: String = db.query_row("SELECT group_concat(node_id) FROM runtime_nodes WHERE task_id='t' AND revision=2",
+            [],|row|row.get(0))?;
+        assert_eq!(nodes,"status");
+        Ok(())
+    }).unwrap();
+}

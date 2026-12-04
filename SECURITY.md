@@ -12,6 +12,8 @@ the route for that composer submission. A result question stays in the isolated
 side-chat channel and is bound to the displayed task result; it cannot change
 the task or replace the retained conversation result.
 
+A coordinator question about an undelivered review outcome binds to the current revision, completed reviewer assignment and report. Answering records the owner’s decision for planning. Operational commands retain their existing permission checks.
+
 Decisions carried into worker briefs preserve the existing command and access checks. Verification uses an already permitted checkout target or private scratch for Cargo output. A verification run holds a task-local lease and the scheduler preserves checkout writer exclusion. Before recording an outcome, the runtime checks the active owner, plan revision, review or owner decision and checkout binding again.
 
 A recorded terminal worker report, including a failed report, can keep its
