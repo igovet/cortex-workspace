@@ -1,5 +1,5 @@
 import { bindSheetGesture, outsideSheet } from "./sheet-gesture";
-import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, splitProps, useContext, type Accessor, type JSX } from "solid-js";
+import { createContext, createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, splitProps, useContext, type Accessor, type JSX } from "solid-js";
 import type { WorkspaceCommand } from "@cortex/workspace-domain";
 import { useWs, WsContext } from "./ctx";
 import { ScreenActive } from "./freshness";
@@ -73,9 +73,12 @@ export function Keyed<T>(props: { each: readonly T[]; by: (item: T) => string; c
   }}</For>;
 }
 
+export const BeforeLinkNavigation = createContext<() => void>();
+
 /** History link: a plain left click stays in the app, modified clicks keep their browser meaning. */
 export function A(props: { to: Route | string } & JSX.AnchorHTMLAttributes<HTMLAnchorElement>) {
   const ws = useWs();
+  const beforeNavigate = useContext(BeforeLinkNavigation);
   const [own, rest] = splitProps(props, ["to", "onClick"]);
   const href = () => typeof own.to === "string" ? own.to : hrefOf(own.to);
   return <a {...rest} href={href()} draggable={false} onClick={e => {
@@ -83,6 +86,7 @@ export function A(props: { to: Route | string } & JSX.AnchorHTMLAttributes<HTMLA
     if (typeof own.onClick === "function") (own.onClick as (ev: typeof e) => void)(e);
     if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button !== 0) return;
     e.preventDefault();
+    beforeNavigate?.();
     ws.go(own.to);
   }} />;
 }

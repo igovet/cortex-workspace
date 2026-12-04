@@ -294,9 +294,7 @@ export function SprintBar(props: { summary: ProjectSummary; sprintId: string; re
     const reason = createUniqueId();
     const queue = createQueueStrip(sprint, reason);
     const notices = projectNotices(() => props.summary, () => true);
-    return <section aria-label="Sprint queue" class="board-queue-panel" onClick={e => {
-      if ((e.target as Element).closest("a[href]") && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) ws.panels.setRightPanel(false);
-    }}>
+    return <section aria-label="Sprint queue" class="board-queue-panel">
       <header class="ins-sec board-queue-heading"><h2>Sprint queue</h2><button class="btn btn-sm" onClick={() => ws.panels.setRightPanel(false)}>Close</button></header>
       <div class="ins-sec">
         <h3>Run mode</h3><RunMode sprint={sprint()} describedBy={reason} />

@@ -13,7 +13,7 @@ import { machineLine, machineRefusal } from "./phone-words";
 import { Confirmed } from "./freshness";
 import { CodePanel } from "./code";
 import { GitPanel } from "./git";
-import { A, closePop, FactLine, I, Keyed, MenuItem, navigateMenu, OverviewShown, Pop, useWantOverview } from "./kit";
+import { A, BeforeLinkNavigation, closePop, FactLine, I, Keyed, MenuItem, navigateMenu, OverviewShown, Pop, useWantOverview } from "./kit";
 import { revealCutIn, Strip } from "./layout";
 import { SIDEBAR_DEFAULT, SIDEBAR_MAX, SIDEBAR_MIN } from "./prefs";
 import { APP_SECTIONS, MACHINE_SECTIONS, ORCHESTRATION_LABELS, ORCHESTRATION_SECTIONS, orchestrationSection, type OrchestrationSection, type Route, type SettingsSection } from "./router";
@@ -575,7 +575,10 @@ export function Inspector(props: { taskWorkspaceDock?: (element: HTMLElement) =>
   const Details = () =>
     <Switch fallback={<MachinePanel />}>
       <Match when={selected()}>{v => <><TaskPanel view={v()} heading="Selected task" /><Open v={v()} /></>}</Match>
-      <Match when={ws.compactControls?.() && boardQueueId(route(), ctx.summary())}>{id => <SprintBar panel summary={ctx.summary()!} sprintId={id()} />}</Match>
+      <Match when={ws.compactControls?.() && boardQueueId(route(), ctx.summary())}>{id =>
+        <BeforeLinkNavigation.Provider value={() => ws.panels.setRightPanel(false)}>
+          <SprintBar panel summary={ctx.summary()!} sprintId={id()} />
+        </BeforeLinkNavigation.Provider>}</Match>
       <Match when={repoArea() && ctx.summary()}>{s => {
         const repo = () => repoOf(ws.store.state(), s().project.id)!;
         const r = () => route() as Extract<Route, { name: "project" }>;

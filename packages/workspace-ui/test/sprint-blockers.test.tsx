@@ -192,6 +192,12 @@ it.each(["board", "list"] as const)("keeps the phone %s visible and exposes queu
   mode.click(); await settled();
   expect(harness.commands.at(-1)?.payload).toMatchObject({ type: "set_run_mode", runMode: "manual", sprintId: "sp" });
   const blocker = [...sheet.querySelectorAll("a")].find(link => link.textContent === "Open task")!;
+  sheet.click();
+  const modified = new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: true });
+  blocker.dispatchEvent(modified);
+  expect(modified.defaultPrevented).toBe(false);
+  await settled();
+  expect(root.querySelector(".board-queue-panel")).toBe(sheet);
   blocker.click(); await settled();
   expect(location.pathname).toContain("/t/free");
   expect(document.querySelector(".inspector .board-queue-panel")).toBeNull();
