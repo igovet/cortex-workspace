@@ -3,7 +3,6 @@
 set -Eeuo pipefail
 umask 022
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-caller_tmp=${TMPDIR:-/tmp}
 . "$root/scripts/build-storage.sh"
 isolated=no
 if [[ ${1:-} == --worktree ]]; then isolated=yes; shift; fi
@@ -89,8 +88,12 @@ if [[ $isolated == yes ]]; then
     cd "$run/work"
 elif [[ ${1##*/} == cargo && ${2:-} == test ]]; then
     # Share compiler artifacts, not the fsync-heavy fixture databases. Keep
-    # direct Cargo tests in private scratch under the caller's temporary root.
-    test_tmp=$(mktemp -d -- "${caller_tmp%/}/ct.XXXXXXXX")
+    # direct Cargo tests in private scratch outside the build mount.
+    # Test fixtures use temp_dir() for private homes and project roots. Keep
+    # that tree outside a configured build mount: a mount may itself contain a
+    # .cortex marker and must remain rejected by owner_root's ancestry guard.
+    test_tmp=$(mktemp -d -- "/tmp/cortex-test.XXXXXXXX")
+    chmod 700 -- "$test_tmp"
     export TMPDIR="$test_tmp"
 fi
 echo "Build evidence: $CORTEX_BUILD_EVIDENCE" >&2
