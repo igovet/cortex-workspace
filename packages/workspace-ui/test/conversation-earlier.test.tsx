@@ -1033,13 +1033,16 @@ it("counts plumbing folds only when the Conversation tool view displays them", a
     svc.add("tool", STEP_PREFIX + JSON.stringify({ title: "mcp__cortex__read_skill", callId: `tool-${i}`, status: "completed" }), "completed");
   }
   for (let i = 0; i < 100; i++) svc.add("user", `Held message ${i}`);
-  const { root, inner, resize, historyHeight, reachEarlier } = await openPage(svc);
+  const { root, inner, resize, reachEarlier } = await openPage(svc);
   resize();
-  const before = historyHeight();
+  expect(svc.reads.map(r => r.cursor)).toEqual([null]);
   root.querySelector<HTMLButtonElement>(".ws-earlier button")!.click();
-  await vi.waitFor(() => expect(historyHeight()).toBeGreaterThan(before));
+  await vi.waitFor(() => {
+    expect(svc.reads.map(r => r.cursor)).toEqual([null, "np1.100.201"]);
+    expect(root.querySelector(".ws-earlier button")?.textContent).toBe("Show earlier");
+  });
   reachEarlier();
-  expect(inner.textContent).toContain("Worked ");
+  expect(inner.querySelector("button.fold")?.textContent).toContain("Worked ");
   expect(svc.reads.map(r => r.cursor)).toEqual([null, "np1.100.201"]);
   expect(inner.textContent).not.toContain("Older message ");
 });
