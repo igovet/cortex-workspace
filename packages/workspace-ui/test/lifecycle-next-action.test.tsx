@@ -286,7 +286,11 @@ it("Work details and Changes stay reachable when the machine offers no Git opera
 
 it("a stalled automatic queue names its reason beside the sprint with a way to the blocking task", async () => {
   await mount(world({ status: "review", sprintId: "sp" }, {}, [sprint({ runMode: "automatic", taskIds: ["t"], queueState:"paused", automaticQueue:{kind:"settlement_blocked",taskId:"t",code:"checks_not_passed",reason:"Checks did not pass",needsOwner:false} })]), `/m/${LOCAL_MACHINE_ID}/p/p/s/sp/planning`);
-  const blocker = document.querySelector('aside[aria-label="Sprint details"] [role="status"]');
+  const toggle = document.querySelector<HTMLButtonElement>('.titlebar button[aria-label="Work panel"]')!;
+  if (toggle.getAttribute("aria-pressed") !== "true") toggle.click();
+  await settle();
+  document.querySelector<HTMLButtonElement>('.work-dock-tab[aria-label="Queue"]')!.click(); await settle();
+  const blocker = document.querySelector('.work-dock [role="status"]');
   expect(blocker?.textContent).toContain("Checks did not pass");
   const link = blocker!.querySelector<HTMLAnchorElement>("a")!;
   expect(link.textContent).toBe("Open task");

@@ -51,13 +51,16 @@ async function mount(path: string, state = world(), draftNamespace?: readonly st
   await settle(); p.emit(projection("1", state)); await settle();
   return p;
 }
-const tabs = () => all('[role="tablist"][aria-label="Sprint views"] [role="tab"]').map(t => t.textContent?.trim());
+const toggleDock = () => $('.titlebar button[aria-label="Work panel"]')!;
+const openDock = async () => { if (toggleDock().getAttribute("aria-pressed") !== "true") { toggleDock().click(); await settle(); } };
+const tabs = () => all(".work-dock-tab").map(t => t.getAttribute("aria-label"));
+const names = ["Workers", "Plan", "Board", "Summary", "Queue"];
 const conversation = () => $('section.task-panel[aria-label="Conversation"]');
 
 describe("a sprint planned by a runtime task", () => {
   it("shows the planning task's conversation as an ordinary task's, under the sprint's description", async () => {
     await mount(`/m/${M}/p/p/s/sp/planning`);
-    expect(tabs()).toEqual(["Conversation", "Workers", "Plan", "Board", "Summary"]);
+    await openDock(); expect(tabs()).toEqual(names);
     expect(conversation()).not.toBeNull();
     expect(all('section[aria-label="Conversation"]')).toEqual([conversation()]);
     // The sprint's own words head it, never the planning task's instructions.
@@ -68,21 +71,22 @@ describe("a sprint planned by a runtime task", () => {
     // The question stays in the conversation while planning workers have their own panel.
     expect(conversation()!.querySelector(".dc-q")?.textContent).toBe("Who is the landing page for?");
     expect(conversation()!.querySelector(".ws-team")).toBeNull();
-    expect($(".sp-details")?.textContent).toContain("Explorer");
+    expect($(".work-dock")?.textContent).toContain("Explorer");
     expect($(".l-lane")).toBeNull();
   });
 
   it("keeps the conversation mounted when sprint details closes and reopens", async () => {
     await mount(`/m/${M}/p/p/s/sp/planning`);
     const main = conversation();
-    $('button[aria-label="Close sprint details"]')!.click(); await settle();
-    expect($(".sp-details")).toBeNull();
+    await openDock(); toggleDock().click(); await settle();
+    expect($(".work-dock:not([hidden])")).toBeNull();
     expect(conversation()).toBe(main);
-    $(".sp-details-toggle")!.click(); await settle();
-    expect($(".sp-details .wlist")).not.toBeNull();
-    expect(conversation()).toBe(main);
-    for (const tab of ["Plan", "Summary"]) {
-      all<HTMLAnchorElement>('[role="tab"]').find(link => link.textContent === tab)!.click(); await settle();
+    await openDock();
+    expect($(".work-dock .wlist")).not.toBeNull();
+    for (const tab of names) {
+      all(".work-dock-tab").find(el => el.getAttribute("aria-label") === tab)!.click(); await settle();
+      expect(conversation()).toBe(main);
+      expect(location.pathname.endsWith("/planning")).toBe(true);
       expect($(".sp-page .l-lane")).toBeNull();
     }
   });
@@ -170,10 +174,8 @@ describe("a sprint planned by a runtime task", () => {
 
   it("has a Workers tab with the task page's workers view", async () => {
     await mount(`/m/${M}/p/p/s/sp/planning`);
-    all<HTMLAnchorElement>('[role="tab"]').find(t => t.textContent?.trim() === "Workers")!.click(); await settle();
-    expect(location.pathname).toBe(`/m/${M}/p/p/s/sp/workers`);
-    expect($('section[aria-label="Workers"] .wlist')?.textContent).toContain("Explorer");
-    expect($(".livepane")).not.toBeNull();
+    await openDock();
+    expect($(".work-dock .wlist")?.textContent).toContain("Explorer");
     // A worker opens on the sprint, never on a page of the planning task.
     $<HTMLAnchorElement>('.wlist .wcard[href$="/workers/w1"]')!.click(); await settle();
     expect(location.pathname).toBe(`/m/${M}/p/p/s/sp/workers/w1`);
@@ -308,7 +310,7 @@ describe("a sprint planned by a runtime task", () => {
       { kind: "question", text: "What about the examples?" },
     ] } });
     const p = await mount(`/m/${M}/p/p/s/sp/planning`, state);
-    expect(tabs()).toEqual(["Conversation", "Plan", "Board", "Summary"]);
+    await openDock(); expect(tabs()).toEqual(names);
     expect(conversation()?.textContent).toContain("Here is the plan I propose.");
     expect(conversation()?.textContent).toContain("Use the docs too.");
     expect(conversation()?.textContent).toContain("What about the examples?");
@@ -325,7 +327,7 @@ describe("a sprint planned by a runtime task", () => {
     const p = await mount(`/m/${M}/p/p/s/sp/planning`, initial, ["split-read-fixture"]);
     const panel = conversation()!, feed = panel.querySelector(".timeline");
     const field = panel.querySelector<HTMLTextAreaElement>(".dock textarea")!;
-    expect(tabs()).toEqual(["Conversation", "Plan", "Board", "Summary"]);
+    await openDock(); expect(tabs()).toEqual(names);
     expect(feed?.textContent).toContain("Coffee landing page");
     expect(feed?.textContent).toContain("Planning is starting");
     field.value = "Keep this draft";
@@ -346,7 +348,7 @@ describe("a sprint planned by a runtime task", () => {
     expect(feed?.textContent).toContain(order === "row first" ? "Planning is starting" : "Loading the planning conversation");
     expect($(".sidebar")?.textContent).not.toContain("Sprint planning task");
     expect($(".sidebar")?.textContent).toContain("Standalone fix");
-    expect(tabs()).not.toContain("Workers");
+    expect($(".work-dock .wcard")).toBeNull();
 
     live.sessions[0].timeline.push({ id: "mirrored-note", kind: "cortex", text: savedNote });
     const loading = { ...live, sessions: [{ ...live.sessions[0], historyRead: { state: "loading" as const } }] };
@@ -367,7 +369,7 @@ describe("a sprint planned by a runtime task", () => {
     expect(panel.querySelector(".dock .ws-att")?.textContent).toContain("brief.txt");
     expect([...feed!.querySelectorAll(".ai")].filter(row => row.textContent === savedNote)).toHaveLength(1);
     expect(feed?.textContent).toContain("I am studying the project");
-    expect(tabs()).toEqual(["Conversation", "Workers", "Plan", "Board", "Summary"]);
+    await openDock(); expect(tabs()).toEqual(names);
     expect($(".sidebar")?.textContent).not.toContain("Sprint planning task");
     const replacement = structuredClone(live);
     replacement.tasks[0].executionId = "new-planner-attempt";

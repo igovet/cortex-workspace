@@ -42,7 +42,7 @@ import { createPress } from "./press";
 import { acceptNeedsTick } from "./review-model";
 import { parseRoute, type Route, type Router } from "./router";
 import { TaskPage } from "./session";
-import { hasTaskPanelDestination } from "./work-dock";
+import { hasTaskPanelDestination, isSprintConversation } from "./work-dock";
 import { reworkBinding, routeLabel, sessionModel, stopTaskBlocked } from "./session-model";
 import { SettingsPage } from "./settings";
 import { createSettingsState } from "./settings-state";
@@ -460,9 +460,10 @@ export function Workspace(props: WorkspaceProps) {
   };
   const visibleTaskDock = () => taskWorkspaceVisible() ? taskWorkspaceDock() : undefined;
   const route = () => router.route();
-  const rightPanelOpen = () => route().name === "task" ? panels.rightPanelVisible() : inspectable() && panels.inspectorVisible();
+  const workPanelRoute = () => route().name === "task" || isSprintConversation(route());
+  const rightPanelOpen = () => workPanelRoute() ? panels.rightPanelVisible() : inspectable() && panels.inspectorVisible();
 
-  const inspectorDrawer = () => ws.compactControls?.() && route().name !== "task" && rightPanelOpen();
+  const inspectorDrawer = () => ws.compactControls?.() && !workPanelRoute() && rightPanelOpen();
   const rightDrawer = () => ws.compactControls?.() && rightPanelOpen();
   createEffect(on(rightDrawer, (open, wasOpen) => {
     queueMicrotask(() => {
@@ -548,7 +549,7 @@ export function Workspace(props: WorkspaceProps) {
     if (e.altKey && !ctrl && !e.shiftKey && e.key === "ArrowRight") return act(() => { if (router.canForward()) router.forward(); });
     if (ctrl && e.altKey && e.code === "KeyB") return act(() => {
       const r = route();
-      if (r.name === "task") panels.setRightPanel(!panels.rightPanelVisible());
+      if (r.name === "task" || isSprintConversation(r)) panels.setRightPanel(!panels.rightPanelVisible());
       else if (inspectable()) panels.toggleInspector();
     });
     if (ctrl && !e.altKey && !e.shiftKey && key === "b") return act(panels.toggleSidebar);

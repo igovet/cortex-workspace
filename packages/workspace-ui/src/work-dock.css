@@ -310,3 +310,17 @@ html[data-shell="phone"] .work-dock-head .work-dock-tab > .i { width: 15px; heig
   .composer.mc.mc-chat .worker-delivery { width: var(--ctl-h); padding: 0; justify-content: center; }
   .composer.mc.mc-chat .worker-delivery > :is(.sel-t, .i-chevron-down) { display: none; }
 }
+
+.sp-body[data-sprint-chat] { position: relative; container: sprint-conversation / inline-size; }
+.sprint-chat-column { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.sprint-chat-column[hidden] { display: none; }
+.sprint-chat-column > section { flex: 1; min-height: 0; }
+.sprint-dock-workers { display: flex; flex: 1; min-height: 0; flex-direction: column; }
+.sprint-dock-workers .task-body.live { display: flex; flex-direction: column; }
+.sprint-dock-queue, .sprint-dock-plan { padding-block-start: 12px; }
+.sprint-dock-plan ol { padding-inline-start: 20px; }
+.sprint-dock-plan li { padding-block: 4px; overflow-wrap: anywhere; }
+.sprint-dock-board { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.sprint-dock-board > .lnk { align-self: start; margin: 8px 12px; }
+.sprint-dock-board .board-wrap { flex: 1; min-height: 0; }
+.ws-app:is([data-shell="phone"], [data-compact-web]) .sp-body > .work-dock { width: 90%; }

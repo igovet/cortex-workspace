@@ -52,14 +52,30 @@ export function hasTaskPanelDestination(route: TaskRoute, chatAvailable: boolean
   return (route.tab === "workers" && route.worker !== "cortex") || route.tab === "changes" || route.tab === "code" || route.tab === "chat" && chatAvailable;
 }
 
-export function TaskWorkToggle(props: { route: TaskRoute }) {
+type SprintRoute = Extract<Route, { name: "sprint" }>;
+export function isSprintConversation(route: Route): route is SprintRoute {
+  return route.name === "sprint" && (route.tab === "planning" || route.tab === "workers");
+}
+export const sprintDockId = (id: string) => `sprint-work-panel-${id}`;
+export function WorkPanelToggle(props: { id: string; toggleId: string; label?: string }) {
   const ws = useWs();
   const open = ws.panels.rightPanelVisible;
-  return <button id={`task-work-toggle-${props.route.task}`} class="ib panel-t right-panel-toggle" type="button" aria-label="Work panel"
-    aria-controls={workDockId(props.route.task)} aria-pressed={open()}
-    data-tooltip="Work panel" onClick={() => ws.panels.setRightPanel(!open())}>
+  return <button id={props.toggleId} class="ib panel-t right-panel-toggle" type="button" aria-label={props.label ?? "Work panel"}
+    aria-controls={props.id} aria-pressed={open()} data-tooltip={props.label ?? "Work panel"} onClick={() => ws.panels.setRightPanel(!open())}>
     <I n="panel-right" />
   </button>;
+}
+export function TaskWorkToggle(props: { route: TaskRoute }) {
+  return <WorkPanelToggle id={workDockId(props.route.task)} toggleId={`task-work-toggle-${props.route.task}`} />;
+}
+export function SprintWorkToggle() {
+  const ws = useWs();
+  const sprint = () => {
+    const route = ws.router.route();
+    if (!isSprintConversation(route)) return null;
+    return ws.store.state().sprints.find(s => s.id === route.sprint && !s.archivedAt)?.id;
+  };
+  return <Show when={sprint()}>{id => <WorkPanelToggle id={sprintDockId(id())} toggleId={`sprint-work-toggle-${id()}`} />}</Show>;
 }
 
 export function WorkDock(props: {
@@ -71,6 +87,24 @@ export function WorkDock(props: {
 }) {
   const areas = useWorkAreas();
   const ws = useWs();
+  const title = () => AREAS.find(a => a.id === props.route.tab)?.label ?? "Terminal";
+  return <WorkDockFrame id={workDockId(props.route.task)} toggleId={`task-work-toggle-${props.route.task}`} open={props.open} close={props.close}
+    header={<header class="work-dock-head">
+      <nav aria-label="Work panel views"><For each={areas()}>{area =>
+        <A class="btn work-dock-tab" to={taskAt(props.route, area.id)} aria-current={props.route.tab === area.id ? "page" : undefined}
+          aria-label={area.id === "changes" && props.changes ? `Changes, ${props.changes} files` : area.label}
+          data-tooltip={area.label} onClick={e => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && props.route.tab === area.id) e.preventDefault(); }}>
+          <I n={area.icon} s={14} /><span class="work-dock-tab-label">{area.label}</span>
+          <Show when={ws.store.index().byId.get(props.route.task)?.project.hasGit !== false && area.id === "changes" && props.changes}><span class="tnum">{props.changes}</span></Show>
+        </A>
+      }</For></nav>
+      <span class="work-dock-title trunc" aria-hidden="true">{title()}</span>
+
+    </header>}>{props.children}</WorkDockFrame>;
+}
+
+export function WorkDockFrame(props: { id: string; toggleId: string; open: boolean; close: () => void; header: JSX.Element; children: JSX.Element }) {
+  const ws = useWs();
   const { rightWidth: width, setRightWidth: setWidth } = ws.panels;
   const [height, setHeight] = createSignal<number>();
   const shown = useContext(ScreenActive);
@@ -79,19 +113,17 @@ export function WorkDock(props: {
   createEffect(() => {
     if (shown() && props.open) dock?.closest<HTMLElement>(".main")?.style.setProperty("--work-dock-width", `${width()}px`);
   });
-  const noGit = () => ws.store.index().byId.get(props.route.task)?.project.hasGit === false;
-  const title = () => AREAS.find(a => a.id === props.route.tab)?.label ?? "Terminal";
   const resizeHeight = (next: number) => setHeight(Math.round(Math.max(160, Math.min(640, next))));
   const closer = () => {
     props.close();
     queueMicrotask(() => {
-      document.getElementById(`task-work-toggle-${props.route.task}`)?.focus({ preventScroll: true });
+      document.getElementById(props.toggleId)?.focus({ preventScroll: true });
     });
   };
   const heightGrip = () => {
     let drag: { pointer: number; pos: number; from: number } | undefined;
     return <div class="work-dock-grip work-dock-grip-y" role="separator" tabindex="0"
-      aria-label="Resize work panel" aria-controls={workDockId(props.route.task)}
+      aria-label="Resize work panel" aria-controls={props.id}
       aria-orientation="horizontal"
       aria-valuemin={160} aria-valuemax={640} aria-valuenow={height() ?? 340}
       onPointerDown={e => {
@@ -118,7 +150,7 @@ export function WorkDock(props: {
         e.preventDefault();
       }} />;
   };
-  return <aside ref={dock} id={workDockId(props.route.task)} class="work-dock" aria-label="Work panel" hidden={!props.open}
+  return <aside ref={dock} id={props.id} class="work-dock" aria-label="Work panel" hidden={!props.open}
     style={{ "--work-dock-width": `${width()}px`, "--work-dock-height": height() === undefined ? undefined : `${height()}px` }}
     onKeyDown={e => {
       if (e.key === "Escape" && !e.defaultPrevented && !document.querySelector('[popover="auto"]:popover-open') && !(e.target as HTMLElement).closest("dialog,[popover]")) {
@@ -127,19 +159,8 @@ export function WorkDock(props: {
         closer();
       }
     }}>
-    <Show when={shown() && props.open}><PanelWidthGrip side="right" class="work-dock-grip work-dock-grip-x" label="Resize work panel" controls={workDockId(props.route.task)} width={width()} min={260} max={720} initial={340} save={setWidth} />{heightGrip()}
-    <header class="work-dock-head">
-      <nav aria-label="Work panel views"><For each={areas()}>{area =>
-        <A class="btn work-dock-tab" to={taskAt(props.route, area.id)} aria-current={props.route.tab === area.id ? "page" : undefined}
-          aria-label={area.id === "changes" && props.changes ? `Changes, ${props.changes} files` : area.label}
-          data-tooltip={area.label} onClick={e => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && props.route.tab === area.id) e.preventDefault(); }}>
-          <I n={area.icon} s={14} /><span class="work-dock-tab-label">{area.label}</span>
-          <Show when={!noGit() && area.id === "changes" && props.changes}><span class="tnum">{props.changes}</span></Show>
-        </A>
-      }</For></nav>
-      <span class="work-dock-title trunc" aria-hidden="true">{title()}</span>
-
-    </header></Show>
+    <Show when={shown() && props.open}><PanelWidthGrip side="right" class="work-dock-grip work-dock-grip-x" label="Resize work panel" controls={props.id} width={width()} min={260} max={720} initial={340} save={setWidth} />{heightGrip()}
+    {props.header}</Show>
     <div class="work-dock-content" ref={revealCutIn}>{props.children}</div>
   </aside>;
 }

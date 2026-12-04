@@ -177,8 +177,17 @@ it.each([false, true])("selects Project folder when worktrees are unsupported (G
   }
 });
 
+async function openQueue() {
+  const panel = document.querySelector<HTMLButtonElement>('[aria-label="Work panel"]')!;
+  if (panel.getAttribute("aria-pressed") !== "true") panel.click();
+  await settle();
+  document.querySelector<HTMLButtonElement>('.work-dock-tab[aria-label="Queue"]')!.click();
+  await settle();
+}
+
 it.each(["planning", "summary"] as const)("shows the saved choice on the sprint %s page and keeps legacy mode unknown", async tab => {
   const { p, world } = await mount(`p/p/s/sp/${tab}`);
+  if (tab === "planning") await openQueue();
   expect(document.querySelector('[aria-label="Sprint checkout"]')?.textContent).toBe("Tasks: Separate worktree per task");
   const updated = structuredClone(world);
   updated.sprints[0].checkout = { kind: "main" };
@@ -229,8 +238,9 @@ it("offers the one sprint branch merge once every task of a shared worktree spri
 
 it.each(["planning", "summary"])("omits Git controls and keeps sprint navigation in a plain folder on %s", async tab => {
   await mount(`p/p/s/sp/${tab}`, false);
+  if (tab === "planning") await openQueue();
   expect(document.querySelector('[aria-label="Sprint checkout"]')).toBeNull();
   expect(document.querySelector('[aria-label^="Target branch"]')).toBeNull();
   expect(document.querySelector(".summary-branch")).toBeNull();
-  expect([...document.querySelectorAll('[role="tab"]')].some(el => el.textContent === "Summary")).toBe(true);
+  expect([...document.querySelectorAll('[role="tab"], .work-dock-tab')].some(el => el.textContent === "Summary" || el.getAttribute("aria-label") === "Summary")).toBe(true);
 });

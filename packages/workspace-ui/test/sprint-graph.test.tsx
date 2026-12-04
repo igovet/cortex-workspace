@@ -375,7 +375,7 @@ describe("the sprint's tabs", () => {
     expect($(".tabs [aria-selected=true]")?.textContent).toBe("Plan");
     expect($(".sp-plan-h [aria-label='Planning conversation']")).toBeNull();
     all<HTMLAnchorElement>(".tabs [role=tab]")[0].click(); await settled();
-    expect($(".sp-details [aria-selected=true]")?.textContent).toBe("Conversation");
+    expect($('.titlebar button[aria-label="Work panel"]')).not.toBeNull();
     expect($<HTMLElement>(".sp-conv")!.hidden).toBe(false);
     expect($<HTMLElement>(".sp-plan")!.hidden).toBe(true);
     expect($(".sp-body")?.getAttribute("style")).toContain("grid-template-columns: minmax(0, 1fr)");

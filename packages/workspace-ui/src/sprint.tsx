@@ -1,7 +1,9 @@
 import { CopyObjectId } from "./object-id";
 import { ProjectCommit, ProjectMenuDetails } from "./git-actions";
+import { Board } from "./board";
+import { sprintDockId, WorkDockFrame } from "./work-dock";
 import { TaskBranch } from "./task-branch";
-import { batch, createEffect, createMemo, createSignal, createUniqueId, For, Match, on, onCleanup, onMount, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
+import { batch, createEffect, createMemo, createSignal, createUniqueId, For, Match, on, onCleanup, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
 import { automaticQueueOf, COMPLEXITY_LABELS, dependencyProblem, isOpen, openPlanningQuestion, queueDrivenMode, runBlocker, sprintCloseBlockers, SPRINT_RUN_MODES, type AttachmentInput, type PlanItem, type Sprint, type SprintGraphEdit, type WorkspaceState } from "@cortex/workspace-domain";
 import { attachmentName } from "./attachments";
 import { dependentWhy, editNotice, linkProblem, linkWords, liveModel, placeWords, watchLiveGraphs, type LiveModel } from "./live-graph";
@@ -893,27 +895,28 @@ function PlanningTab(props: { route: SprintRoute; sprint: Sprint; summary: Proje
   };
   document.addEventListener("keydown", onKey);
   onCleanup(() => document.removeEventListener("keydown", onKey));
-  const [drawer, setDrawer] = createSignal(false);
-  const [bodyWidth, setBodyWidth] = createSignal(0);
-  const [collapsed, setCollapsed] = createSignal(false);
-  let detailsToggle: HTMLButtonElement | undefined;
-  const closeDetails = () => {
-    if (narrow()) setDrawer(false);
-    else { setCollapsed(true); queueMicrotask(() => detailsToggle?.focus()); }
-  };
-  onMount(() => {
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(([entry]) => setBodyWidth(entry.contentRect.width));
-    observer.observe(body);
-    onCleanup(() => observer.disconnect());
-  });
-  const narrow = () => (bodyWidth() || winW()) < 900;
-  const showSide = () => !narrow() && !collapsed();
-  createEffect(on(() => [props.route.tab, props.route.worker] as const, ([tab]) => { setDrawer(tab === "workers"); if (tab === "workers") setCollapsed(false); }));
+  const sections = [
+    { id: "workers", label: "Workers", icon: "users" }, { id: "plan", label: "Plan", icon: "list" },
+    { id: "board", label: "Board", icon: "board" }, { id: "summary", label: "Summary", icon: "layers" },
+    { id: "queue", label: "Queue", icon: "play" },
+  ] as const;
+  const [section, setSection] = createSignal<(typeof sections)[number]["id"]>("workers");
+  const open = panels.rightPanelVisible;
+  const toggleId = () => `sprint-work-toggle-${s().id}`;
+  const focusToggle = () => document.getElementById(toggleId())?.focus({ preventScroll: true });
+  const closeDetails = () => { panels.setRightPanel(false); queueMicrotask(focusToggle); };
+  createEffect(on(() => [props.route.tab, props.route.worker] as const, ([tab]) => {
+    if (shown() && tab === "workers") { setSection("workers"); panels.setRightPanel(true); }
+  }));
+  createEffect(on(() => shown() && chatTab() && open(), (visible, was) => {
+    if (visible && ws.compactControls?.()) queueMicrotask(() => body?.querySelector<HTMLElement>('.work-dock-tab[aria-current="page"]')?.focus({ preventScroll: true }));
+    if (!visible && was && shown() && chatTab()) queueMicrotask(focusToggle);
+  }));
+  const boardRoute = (): Route => ({ name: "project", machine: props.route.machine, project: props.route.project, view: "board", scope: { kind: "sprint", id: s().id } });
   const columns = () => {
     const sp = space();
-    if (chatTab() && showSide()) return "minmax(0, 1fr) var(--inspector-w)";
-    if (chatTab() || sp.swap) return "minmax(0, 1fr)";
+    if (chatTab()) return open() && !ws.compactControls?.() ? "minmax(0, 1fr) auto" : "minmax(0, 1fr)";
+    if (sp.swap) return "minmax(0, 1fr)";
     return [sp.replaced && details() ? "" : "minmax(0, 1fr)", details() ? (sp.replaced ? "minmax(0, 1fr)" : "var(--inspector-w)") : ""].filter(Boolean).join(" ");
   };
   const createButton = () => <button class="btn btn-primary" aria-disabled={createBlocked() ? "true" : undefined} data-why={createBlocked()} aria-describedby={createBlocked() ? why : undefined} {...ws.needs("materialize_plan")} onClick={create} aria-label={s().plan ? createLabel(n(), s().plan!.version) : undefined}>{s().plan ? <>{createLabel(n(), s().plan!.version).replace(/ from Plan v\d+$/, "")}<span class="l-tight-hide">from Plan v{s().plan!.version}</span></> : "Create tasks"}</button>;
@@ -927,12 +930,36 @@ function PlanningTab(props: { route: SprintRoute; sprint: Sprint; summary: Proje
     <Show when={created()}><CreatedLine sprint={s()} /></Show>
     <Show when={queueStrip()}>{item => <div id={queueWhy} role={item().role}>{item().text} {item().action}</div>}</Show>
   </>;
-  const side = () => <><header class="work-dock-head"><h2>Sprint details</h2>
-    <button class="ib ws-ib" aria-label="Close sprint details" onClick={closeDetails}><I n="x" s={14} /></button></header>
-    <Tabs inDetails route={props.route} sprint={s()} />{controls()}
-    <h3>Workers</h3><Show when={planningTask()} keyed fallback={<p class="cap muted">No planning workers yet.</p>}>{task =>
-      <PlanningTaskWorkers activity={props.route.tab === "workers"} sprint={s()} taskId={task} worker={props.route.worker} />
-    }</Show></>;
+  const header = () => <header class="work-dock-head"><nav aria-label="Work panel views"><For each={sections}>{area =>
+    <button class="btn work-dock-tab" type="button" aria-label={area.label} data-tooltip={area.label}
+      aria-current={section() === area.id ? "page" : undefined} onClick={() => setSection(area.id)}>
+      <I n={area.icon} s={14} /><span class="work-dock-tab-label">{area.label}</span>
+    </button>
+  }</For></nav><span class="work-dock-title trunc" aria-hidden="true">{sections.find(area => area.id === section())?.label}</span></header>;
+  const dock = () => <WorkDockFrame id={sprintDockId(s().id)} toggleId={toggleId()} open={open()} close={closeDetails} header={header()}>
+    <Show when={shown() && open()}><Switch>
+      <Match when={section() === "workers"}><div class="sprint-dock-workers"><Show when={planningTask()} keyed fallback={<p class="dock-empty">No planning workers yet.</p>}>{task =>
+        <PlanningTaskWorkers activity={props.route.tab === "workers"} sprint={s()} taskId={task} worker={props.route.worker} />
+      }</Show></div></Match>
+      <Match when={section() === "plan"}><div class="work-dock-overview sprint-dock-plan">
+        <A class="lnk" to={at("plan")}>Open full plan</A>
+        <Show when={s().plan?.items.length} fallback={<p class="muted">No plan yet.</p>}>
+          <ol><For each={s().plan?.items}>{item => <li><details><summary>{itemTitle(item)}</summary>
+            <Show when={item.description !== itemTitle(item)}><p>{item.description}</p></Show>
+            <Show when={item.acceptance}><p>{item.acceptance}</p></Show>
+          </details></li>}</For></ol>
+        </Show>
+      </div></Match>
+      <Match when={section() === "board"}><div class="sprint-dock-board"><A class="lnk" to={boardRoute()}>Open full board</A>
+        <Board positionKey={JSON.stringify(["sprint-panel", s().id])} machine={props.route.machine} summary={props.summary} sprint
+          views={props.summary.views.filter(v => v.sprint?.id === s().id)} />
+      </div></Match>
+      <Match when={section() === "summary"}><SummaryTab embedded route={props.route} sprint={s()} /></Match>
+      <Match when={section() === "queue"}><div class="work-dock-overview sprint-dock-queue">
+        <Show when={props.summary.project.hasGit !== false && s().checkout}><SprintCheckout sprint={s()} /></Show>{controls()}
+      </div></Match>
+    </Switch></Show>
+  </WorkDockFrame>;
   return <Page class="l-work sp-page" scroll="none"
     head={<Show when={!fullOn() && !chatTab()}><Tabs route={props.route} sprint={s()} /></Show>}>
     <Modal open={!!requestEdit()} onClose={closeRequest} label="Edit original request">
@@ -950,15 +977,12 @@ function PlanningTab(props: { route: SprintRoute; sprint: Sprint; summary: Proje
         <button class="btn btn-primary" disabled={savingRequest() || !!requestWhy()} onClick={() => void saveRequest()}>Save and retry</button>
       </ActionBar>
     </Modal>
-    <div ref={body} class="sp-body" data-reading={details() ? "true" : undefined} data-full={fullOn() ? "" : undefined} style={{ "grid-template-columns": columns() }}>
-      <Show when={chatTab() && !showSide()}><button ref={detailsToggle} class="btn btn-sm sp-details-toggle" aria-haspopup={narrow() ? "dialog" : undefined} aria-expanded={narrow() && drawer()} onClick={() => narrow() ? setDrawer(true) : setCollapsed(false)}>Sprint details</button></Show>
-      <SprintConversation sprint={s()} taskId={planningTask()} hidden={!chatTab()} changingRequest={changingRequest}
-        onUnsent={setUnsent} onOpenPlan={() => ws.go(at("plan"))} actions={<Show when={chatTab()}>{actions()}</Show>} />
-      <Show when={chatTab()}><Show when={!narrow()} fallback={
-        <Modal open={drawer()} onClose={() => setDrawer(false)} label="Sprint details" class="sp-drawer">
-          <Show when={drawer()}>{side()}</Show>
-        </Modal>
-      }><Show when={showSide()}><aside class="sp-details" aria-label="Sprint details">{side()}</aside></Show></Show></Show>
+    <div ref={body} class="sp-body" data-sprint-chat={chatTab() ? "" : undefined} data-reading={details() ? "true" : undefined} data-full={fullOn() ? "" : undefined} style={{ "grid-template-columns": columns() }}>
+      <div class="sprint-chat-column" hidden={!chatTab()} inert={chatTab() && open() && ws.compactControls?.()}>
+        <SprintConversation sprint={s()} taskId={planningTask()} hidden={!chatTab()} changingRequest={changingRequest}
+          onUnsent={setUnsent} onOpenPlan={() => ws.go(at("plan"))} actions={<Show when={chatTab()}>{actions()}</Show>} />
+      </div>
+      <Show when={chatTab()}><Show when={open() && ws.compactControls?.()}><button type="button" class="ws-right-backdrop" tabindex="-1" aria-label="Dismiss work panel" onClick={closeDetails} /></Show>{dock()}</Show>
       <Plan actions={<Show when={!chatTab()}>{actions()}<Show when={!fullOn()}>{controls()}</Show></Show>} sprint={s()} draft={draft()} setDraft={setDraft} reading={reading()} onRead={key => { if (key) setOpened("details"); setReading(key); }} rows={setRows}
         hidden={chatTab() || (space().replaced && details())} full={fullOn()} setFull={setFull} conv={conv}
         request={request} memory={memory} active={shown} api={setApi} live={live} surface={surface()} setSurface={setSurface} editor={editor} />
@@ -967,7 +991,7 @@ function PlanningTab(props: { route: SprintRoute; sprint: Sprint; summary: Proje
   </Page>;
 }
 
-function SummaryTab(props: { route: SprintRoute; sprint: Sprint }) {
+function SummaryTab(props: { route: SprintRoute; sprint: Sprint; embedded?: boolean }) {
   const ws = useWs();
   // The revision history comes with the live graph.
   watchLiveGraphs(ws.store, () => [props.sprint]);
@@ -988,7 +1012,7 @@ function SummaryTab(props: { route: SprintRoute; sprint: Sprint }) {
   const deleting: StripItem = { id: "deletion", tone: "warn", role: "status", icon: <I n="hourglass" s={14} class="st-warn" />, get text() { return sprintView(ws.store.index(), props.sprint).state; } };
   const deletion = (): StripItem[] => props.sprint.deletion ? [deleting] : [];
   const status = createMemo<StripItem[]>(() => [...deletion(), ...(data().rows.length > 0 && gapStrip() ? [gapStrip()!] : []), ...(queueStrip() && !props.sprint.deletion ? [queueStrip()!] : [])]);
-  return <Page class="l-work sp-page" scroll="none" head={<Tabs route={props.route} sprint={props.sprint} />}>
+  return <Page class="l-work sp-page" scroll="none" head={<Show when={!props.embedded}><Tabs route={props.route} sprint={props.sprint} /></Show>}>
     <div class="page"><div class="page-in">
       <div class="sum-grid">
         <div><div class="v">{data().ready}</div><div class="l">Ready to finish</div></div>
