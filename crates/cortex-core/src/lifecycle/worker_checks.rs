@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{CoreError, CoreResult};
 use rusqlite::{Connection, OptionalExtension};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
 pub struct Run {
@@ -874,11 +874,19 @@ fn program(run: &Run) -> String {
 }
 fn gap_hint(gap: &str) -> &'static str {
     match gap {
-        "revision_mismatch" => "it observed neither the submitted checkout nor an unchanged work set (this assignment's scope and written files changed during or after the run, or the run has no work-set record): cite a run bound to the current revision. Reconcile external effects before repeating it. If repeating is unsafe, retain the failure with its blocker",
-        "call_incomplete" => "it has no complete result or its retained output is not intact: inspect it with command_status. Retain the failure if its effects cannot be reconciled",
-        "trivial_command" => "a read, search or no-op cannot verify or close this check; run the real check directly for separate evidence, and retain the original failure if it cannot be closed",
+        "revision_mismatch" => {
+            "it observed neither the submitted checkout nor an unchanged work set (this assignment's scope and written files changed during or after the run, or the run has no work-set record): cite a run bound to the current revision. Reconcile external effects before repeating it. If repeating is unsafe, retain the failure with its blocker"
+        }
+        "call_incomplete" => {
+            "it has no complete result or its retained output is not intact: inspect it with command_status. Retain the failure if its effects cannot be reconciled"
+        }
+        "trivial_command" => {
+            "a read, search or no-op cannot verify or close this check; run the real check directly for separate evidence, and retain the original failure if it cannot be closed"
+        }
         "later_run_failed" => "a later run of the same command failed",
-        "later_run_unresolved" => "a later run of the same command has no result yet: inspect it with command_status",
+        "later_run_unresolved" => {
+            "a later run of the same command has no result yet: inspect it with command_status"
+        }
         _ => "it is not a verified pass",
     }
 }
@@ -896,12 +904,45 @@ pub fn open_items(evaluated: &[Value], runs: &[Run]) -> Vec<String> {
     };
     let mut items = Vec::new();
     for check in evaluated {
-        if check["outcome"] != "failed" || resolved(check) {
+        if !matches!(check["outcome"].as_str(), Some("failed" | "unverified")) || resolved(check) {
             continue;
         }
         let reference = check["tool_call_ref"].as_str().unwrap_or("");
         let label = format!("{} [{}]", name(check), reference);
         if check["claimed_outcome"] == "passed" {
+            if check["evidence_gap"] == "revision_mismatch" {
+                let scope = check["scope"]
+                    .as_array()
+                    .map(|paths| {
+                        paths
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .filter(|paths| !paths.is_empty())
+                    .or_else(|| {
+                        runs.iter()
+                            .find(|r| r.reference() == reference)
+                            .and_then(|r| r.work_set.as_ref())
+                            .and_then(|binding| binding["work_set"].as_array())
+                            .map(|paths| {
+                                paths
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .filter(|paths| !paths.is_empty())
+                    })
+                    .unwrap_or_else(|| {
+                        "no work-set scope was recorded for this receipt".to_owned()
+                    });
+                items.push(format!(
+                    "{label}: revision_mismatch: the receipt does not bind to the current checkout or work set. Observed scope: {scope}. Do not rerun the same command merely to obtain a new receipt; retain this check as unverified unless a safe, newly scoped run is authorized."
+                ));
+                continue;
+            }
             if runs
                 .iter()
                 .any(|r| r.reference() == reference && r.is_unproved_inline_shell())
@@ -1608,17 +1649,49 @@ mod tests {
     }
     #[test]
     fn argparse_supersession_is_only_a_startup_error() {
-        for (output,code,allowed) in [
-            ("usage: check.py [-h] action\ncheck.py: error: unrecognized arguments: --check\n",2,true),
-            ("usage: check.py [-h] action\ncheck.py: error: the following arguments are required: action\n",2,true),
-            ("project test failed\nusage: check.py\ncheck.py: error: unrecognized arguments: --check\n",2,false),
-            ("usage: check.py\ncheck.py: error: unrecognized arguments: --check\n",1,false),
+        for (output, code, allowed) in [
+            (
+                "usage: check.py [-h] action\ncheck.py: error: unrecognized arguments: --check\n",
+                2,
+                true,
+            ),
+            (
+                "usage: check.py [-h] action\ncheck.py: error: the following arguments are required: action\n",
+                2,
+                true,
+            ),
+            (
+                "project test failed\nusage: check.py\ncheck.py: error: unrecognized arguments: --check\n",
+                2,
+                false,
+            ),
+            (
+                "usage: check.py\ncheck.py: error: unrecognized arguments: --check\n",
+                1,
+                false,
+            ),
         ] {
-            let runs=vec![run("bad",1,code,json!(["python3","-B","check.py","--check"]),output),run("good",2,0,json!(["python3","-B","check.py","check"]),"")];
+            let runs = vec![
+                run(
+                    "bad",
+                    1,
+                    code,
+                    json!(["python3", "-B", "check.py", "--check"]),
+                    output,
+                ),
+                run(
+                    "good",
+                    2,
+                    0,
+                    json!(["python3", "-B", "check.py", "check"]),
+                    "",
+                ),
+            ];
             let mut checks = vec![check("failed", "bad"), check("passed", "good")];
-            checks[0]["command_correction"]=json!({"corrected_by":"good","reason":"argument typo"});
-            let out=evaluate_pair(&checks,&runs);
-            assert_eq!(out.is_ok(),allowed,"{output}");
+            checks[0]["command_correction"] =
+                json!({"corrected_by":"good","reason":"argument typo"});
+            let out = evaluate_pair(&checks, &runs);
+            assert_eq!(out.is_ok(), allowed, "{output}");
         }
     }
 
@@ -1671,15 +1744,19 @@ mod tests {
             open_items(&evaluate_pair(checks, runs).unwrap(), runs)
         };
         let failed = check("failed", "bad");
-        assert!(items(&[failed.clone()], &[bad.clone()])[0]
-            .starts_with("check [bad]: no_passing_rerun: no later run of the same npm argv"));
+        assert!(
+            items(&[failed.clone()], &[bad.clone()])[0]
+                .starts_with("check [bad]: no_passing_rerun: no later run of the same npm argv")
+        );
         // An uncited exact rerun the runtime observed closes the failure itself (flaky);
         // one that did not observe the submitted checkout still has to be cited.
         assert!(items(&[failed.clone()], &[bad.clone(), good.clone()]).is_empty());
         let mut inexact = good.clone();
         inexact.receipt["revision_digest"] = json!("b".repeat(64));
-        assert!(items(&[failed.clone()], &[bad.clone(), inexact])[0]
-            .starts_with("check [bad]: rerun_not_cited: the latest rerun [good] passed"));
+        assert!(
+            items(&[failed.clone()], &[bad.clone(), inexact])[0]
+                .starts_with("check [bad]: rerun_not_cited: the latest rerun [good] passed")
+        );
         let mut other = check("passed", "good");
         other["name"] = json!("other");
         // The exact passing rerun closes the failure whatever name cites it.
@@ -1691,6 +1768,20 @@ mod tests {
         );
         assert!(mismatch[0].starts_with("check [bad]: rerun_revision_mismatch: the passing rerun [good] does not verify: it observed neither"), "{mismatch:?}");
         assert!(!mismatch[0].contains("no later run"));
+        let mut stale_claim = check("passed", "good");
+        stale_claim["name"] = json!("stale scope");
+        let mut scoped = good.clone();
+        scoped.receipt["revision_digest"] = json!("b".repeat(64));
+        stale_claim["scope"] = json!(["packages/ui/**", "src/app.ts"]);
+        let scoped_items = items(&[stale_claim], &[scoped]);
+        assert!(
+            scoped_items[0].contains("Observed scope: packages/ui/**, src/app.ts"),
+            "{scoped_items:?}"
+        );
+        assert!(
+            scoped_items[0].contains("Do not rerun the same command"),
+            "{scoped_items:?}"
+        );
         let mut late = run("late", 3, 1, json!(["npm", "test"]), "again");
         late.receipt["tool_call_ref"] = json!("late");
         assert!(
@@ -1698,15 +1789,21 @@ mod tests {
                 .contains("later_run_failed: the latest rerun [late] failed too")
         );
         // A passed claim of a nonzero run is an open failure with its own item.
-        assert!(items(&[check("passed", "bad")], &[bad.clone()])[0]
-            .starts_with("check [bad]: nonzero_exit:"));
+        assert!(
+            items(&[check("passed", "bad")], &[bad.clone()])[0]
+                .starts_with("check [bad]: nonzero_exit:")
+        );
         // A closed failure names nothing.
         let ok = run("ok", 2, 0, json!(["npm", "test"]), "passed");
         assert!(items(&[failed, check("passed", "ok")], &[bad, ok]).is_empty());
     }
     #[test]
     fn worker_rerun_and_diagnostic_exit_keep_distinct_evidence() {
-        let argv = json!(["bash", "-c", "umask 022; export PATH=\"$HOME/bin:$PATH\"; exec npm --prefix packages/workspace-ui run test"]);
+        let argv = json!([
+            "bash",
+            "-c",
+            "umask 022; export PATH=\"$HOME/bin:$PATH\"; exec npm --prefix packages/workspace-ui run test"
+        ]);
         let failed = run("failed", 1, 1, argv.clone(), "failed");
         let passed = run("passed", 2, 0, argv, "");
         let result = evaluate_pair(
