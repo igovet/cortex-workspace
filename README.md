@@ -727,6 +727,7 @@ To smoke-test a Dev archive in your real environment (real HOME, keyring and log
 Workspace can also be reached from an Android phone. Remote access is off by default; when the owner turns
 it on in Settings, Remote access, the desktop service pairs a phone with a single-use link (QR code, 5
 minutes, explicit Allow on the computer) and then serves it only through a closed allowlist of requests.
+For launch diagnostics on a selected phone or emulator, use the [Android launch check](docs/project/verification.md#android-launch-diagnostics).
 The Android app (`apps/cortex-workspace-android`) is the same interface in a phone shell: it has no local
 machine, shows Code read-only and has no terminal. On the phone, side drawers occupy 90% of the available width and chat titles fit on one line. Long reports scroll below a fixed heading inside the system bars. In project and task Code, selecting a file opens it across the pane. Browse files returns to the tree or search results. Its startup logo stays centered while the phone reads its saved machines and connects to the selected workspace. `./scripts/build-local.sh [desktop|apk|all]` builds the
 desktop package and the APK (`scripts/build-android-apk.sh`, which needs the Android SDK, an NDK and JDK

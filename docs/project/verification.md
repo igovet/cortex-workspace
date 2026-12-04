@@ -1406,6 +1406,23 @@ timeout --kill-after=5s 900s "$HOME/.cargo/bin/cargo" test --locked --offline -p
 timeout --kill-after=5s 900s "$HOME/.cargo/bin/cargo" test --locked --offline -p cortex-core --features test-observations --test deferred_latency -- --ignored --nocapture
 ```
 
+### Android launch diagnostics
+
+Select the phone or emulator by its ADB serial. Run the launch check for the
+installed application with only the tags relevant to the check.
+
+```sh
+adb devices -l
+scripts/check-android-launch.sh SERIAL dev.cortex.workspace/.MainActivity ActivityTaskManager:I AndroidRuntime:E
+```
+
+The check records epoch time from the selected device before starting the
+activity, then reads matching log messages from that timestamp. To verify
+log preservation, write a unique diagnostic marker on the selected device before
+running the check and include the marker's tag in the invocation. The launch
+window should contain the new activity log, and a separate read of the same
+buffer should still find the earlier marker.
+
 ### Additional Workspace checks
 
 Remote access and the Android app add these no-paid targeted checks (loopback only: no relay, no device, no emulator):

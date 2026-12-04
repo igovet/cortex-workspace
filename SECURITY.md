@@ -26,6 +26,8 @@ incomplete.
 
 The checkout-only [web test loop](docs/project/verification.md#fast-workspace-web-loop) uses a private HOME, Dev state and disposable project. Its loopback development bridge requires a per-run capability and rejects foreign origins and engine actions; it is not the shipped native transport or a sandbox for hostile code. Do not publish the capability or use owner projects with it.
 
+The checkout [Android launch check](docs/project/verification.md#android-launch-diagnostics) preserves shared log buffers. It scopes ADB to the supplied device serial and reads the requested tags from the device timestamp recorded before launch.
+
 Use the [current ACP boundary](#current-acp-boundary-106) and [Workspace service boundary](#cortex-workspace-local-service-in-development) for the Rust product. The notes before the current ACP boundary include pre-cutover observations. Descriptions of a retained provider, legacy launcher or pending Python-to-Rust cutover apply only to that earlier implementation. The former runtime was removed on 2026-11-16.
 
 Reading automatic adapter setup status observes the engine’s setup lock and saved phase in the current channel. Opening the desktop or its Connections screen to inspect an interruption grants no installation or login authority.
