@@ -1776,6 +1776,15 @@ impl Git {
         command.extend(revisions.iter().cloned());
         command.extend(args(&["--", "."]));
         let output = self.run(path, command, true, None).await?.text;
+        let mut status_command = vec!["diff".into(), "--no-renames".into(), "--name-status".into(), "-z".into()];
+        status_command.extend(revisions.iter().cloned());
+        status_command.extend(args(&["--", "."]));
+        let status_text = self.run(path, status_command, true, None).await?.text;
+        let statuses = status_text
+            .split('\0').filter(|v| !v.is_empty()).collect::<Vec<_>>();
+        let status_for = |name: &str| statuses.chunks(2).find_map(|pair| {
+            (pair.get(1).copied() == Some(name)).then(|| pair[0].to_owned())
+        }).unwrap_or_else(|| "M".to_owned());
         let fields = output
             .split('\0')
             .filter(|v| !v.is_empty())
@@ -1783,9 +1792,9 @@ impl Git {
         Ok(fields.iter().filter_map(|entry| {
             let stats = entry.split('\t').collect::<Vec<_>>();
             let name = (*stats.get(2)?).to_owned();
-            let added = stats.first()?.parse::<u64>().ok()?;
-            let removed = stats.get(1)?.parse::<u64>().ok()?;
-            Some(json!({"path":name,"status":"M","additions":added,"deletions":removed,"hunks":[]}))
+            let added = stats.first().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let removed = stats.get(1).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            Some(json!({"path":name,"status":status_for(&name),"add":added,"del":removed,"hunks":[]}))
         }).collect())
     }
 
@@ -2128,12 +2137,6 @@ impl Git {
                 .filter(|s| valid_sha(s))
                 .or_else(|| record["baseRevision"].as_str())
             else {
-                let checkout = record["checkout"]["path"]
-                    .as_str()
-                    .map(Path::new)
-                    .unwrap_or(root);
-                let files = statuses.get(checkout).cloned().unwrap_or_default();
-                snapshot["taskDiffs"][task] = json!({"files":files,"reason":"Live checkout files; no retained task base is available.","source":"checkout"});
                 continue;
             };
             let removed = record["integration"]["worktreeCleanup"] == "removed"
