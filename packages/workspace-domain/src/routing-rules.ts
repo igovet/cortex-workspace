@@ -351,7 +351,10 @@ export function previewRoute(input: PreviewInput, ctx: PreviewContext): RoutePre
   const allKnown = inTier.every(c => c.usage !== null);
   const order = (c: Candidate) => [preferred(c) ? 0 : 1, hot(c) ? 1 : 0, c.engine === lean ? 0 : 1, allKnown ? c.usage! : 0, ENGINE_KEYS.indexOf(c.engine)];
   const ranked = inTier.map((c, i) => ({ c, key: [...order(c), i] })).sort((a, b) => { for (let i = 0; i < a.key.length; i++) if (a.key[i] !== b.key[i]) return a.key[i] - b.key[i]; return 0; }).map(x => x.c);
-  const effortOf = (c: Candidate) => tierEffort(c.policy, c.efforts, served, input);
+  const effortOf = (c: Candidate) => {
+    const category = served === "standard" && !c.tiers.includes("standard") ? "light" : served;
+    return tierEffort(c.policy, c.efforts, category, input);
+  };
   const decided = (c: Candidate) => hot(c) ? "Hot plan" : preferred(c) ? "Preferred" : lean && c.engine === lean ? `Lean to ${engineLabel(lean)}` : allKnown && inTier.length > 1 ? "Lower usage" : "Engine order";
   const rows = ranked.map((c): PreviewRow => ({ engine: c.engine, model: c.model, label: c.label, tier: served, effort: effortOf(c), usage: c.usage, decidedBy: decided(c) }));
   for (const c of usable) {

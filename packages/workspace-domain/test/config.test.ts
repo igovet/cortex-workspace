@@ -156,6 +156,18 @@ describe("tier effort ranges and the coordinator profile", () => {
     r.pins["*"].effort = "high";
     expect(efforts()).toEqual(["high", "high", "high"]);
   });
+  it("uses a light model's own range when it serves standard work", () => {
+    const { c, r } = world();
+    r.providers = [claude];
+    const engine = r.engines[claude];
+    engine.auto = ["sonnet"];
+    engine.tiers = { sonnet: ["light"] };
+    engine.policy.sonnet = { ...NEUTRAL_POLICY, alsoStandardFor: ["testing"], effortLadder: ["low", "medium"],
+      tierEfforts: { light: { min: "high", max: "xhigh" } } };
+    const result = previewRoute({ role: "worker-general", kind: "testing", complexity: "normal", attempt: "first" },
+      { rules: r, ceiling: c.surfaces.user_defaults.ceiling, catalogue: c.catalogue });
+    expect(result.rows[0]).toMatchObject({ model: "sonnet", tier: "standard", effort: "high" });
+  });
   it("indexes a light ladder by complexity and retry, preferring an explicit range", () => {
     const policy = { ...NEUTRAL_POLICY, effortLadder: ["medium", "high", "max"] };
     const input = { role: "worker-general", kind: "implementation", complexity: "normal", attempt: "first" } as const;
