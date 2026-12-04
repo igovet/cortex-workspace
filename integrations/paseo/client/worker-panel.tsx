@@ -170,7 +170,7 @@ function Badge({ theme, icon, label, summary, expanded, onToggle, onOpenFile, lo
   return <View style={{ marginBottom: 4 }} onPointerEnter={() => setHovered(true)} onPointerLeave={() => setHovered(false)}>
     <Pressable disabled={!onToggle} onPress={onToggle} accessibilityRole={onToggle ? "button" : undefined}
       accessibilityState={onToggle ? { expanded } : undefined}
-      accessibilityLabel={statusLabel ? [label, summary, statusLabel].filter(Boolean).join(", ") : undefined}
+      accessibilityLabel={[label, summary, statusLabel].filter(Boolean).join(", ")}
       style={{ borderRadius: 8, borderWidth: 1, borderColor: expanded && !borderless ? theme.colors.border : "transparent",
         paddingHorizontal: 8, paddingVertical: 4, overflow: "hidden",
         ...(expanded ? { backgroundColor: theme.colors.surface1 } : {}),
@@ -178,8 +178,7 @@ function Badge({ theme, icon, label, summary, expanded, onToggle, onOpenFile, lo
       <View style={{ flexDirection: "row", alignItems: "center" }}>
         <View style={{ width: 22, height: 22, borderRadius: 11, alignItems: "center", justifyContent: "center", marginRight: 4 }}>{glyph}</View>
         <View style={{ flex: 1, flexDirection: "row", alignItems: "center", overflow: "hidden" }}>
-          <Text numberOfLines={1} style={{ color, fontSize: 14, flexShrink: 0, opacity: loading ? 0.72 : 1 }}>{label}</Text>
-          {summary ? <Text numberOfLines={1} style={{ color: active ? theme.colors.foreground : theme.colors.foregroundMuted, fontSize: 14, marginLeft: 8, flexShrink: 1, minWidth: 0 }}>{summary}</Text> : null}
+          <Text numberOfLines={1} style={{ color, fontSize: 14, flexShrink: 1, minWidth: 0, opacity: loading ? 0.72 : 1 }}>{summary || label}</Text>
           {onOpenFile && hovered ? <Pressable onPress={onOpenFile} onHoverIn={() => setOpenHovered(true)} onHoverOut={() => setOpenHovered(false)}
             accessibilityRole="button" accessibilityLabel="Open file" hitSlop={6} style={{ marginLeft: 4, padding: 4, borderRadius: 6, flexShrink: 0 }}>
             <Icon name="FileSymlink" size={14} color={openHovered ? theme.colors.foreground : theme.colors.foregroundMuted} />

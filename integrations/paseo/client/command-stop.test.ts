@@ -352,12 +352,27 @@ async function row(event: Record<string, unknown>) {
   return view;
 }
 
+test("compact tool rows show the target and announce the action even without a status", async () => {
+  for (const [title, tool_kind, raw_input, action, target] of [
+    ["Read", "read", { file_path: "docs/a.md" }, "Read", "docs/a.md"],
+    ["Edit", "edit", { path: "docs/b.md" }, "Edit", "docs/b.md"],
+    ["mcp.cortex.read_report", "other", { report_id: "r_d01234567890" }, "Read report", "r_d01234567890"],
+  ] as const) {
+    const view = await row(toolEvent({ title, tool_kind, raw_input }));
+    try {
+      assert.ok(view.texts().includes(target));
+      assert.ok(!view.texts().includes(action));
+      assert.ok(view.runtime.elements().some(el => el.props?.accessibilityLabel === `${action}, ${target}`));
+    } finally { view.runtime.unmountAll(); }
+  }
+});
+
 test("a stopped command keeps its action and command and reveals the reason when opened", async () => {
   const receipt = { tool_call_ref: REF, failure: "stopped_by_user", outcome: "stopped_by_user", complete: true,
     stop_reason: "Installing packages is not approved.", exit_code: -9, argv: ["npm", "install"] };
   const view = await row(toolEvent({ status: "failed", title: "Stopped by user: Installing packages is not approved.", raw_output: receipt, error: receipt }));
   const texts = view.texts();
-  assert.ok(texts.includes("Shell"));
+  assert.ok(!texts.includes("Shell"));
   assert.ok(texts.includes("npm install"));
   assert.ok(!texts.some(text => text.includes("Stopped by user") || text.includes("not approved")));
   assert.ok(view.runtime.elements().some(el => el.type === "Icon" && el.props.name === "CircleSlash"));

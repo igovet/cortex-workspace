@@ -124,5 +124,5 @@ export function nativeRow(event: WorkerEvent): { label: string; summary?: string
     const command = stringField(input, ["command", "cmd"]) ?? semantics.target ?? undefined;
     return { label: "Shell", ...(command ? { summary: command } : {}) };
   }
-  return { label: semantics.label || semantics.action || event.title || "Tool call" };
+  return { label: semantics.action || event.title || "Tool call", ...(semantics.target ? { summary: semantics.target } : {}) };
 }
