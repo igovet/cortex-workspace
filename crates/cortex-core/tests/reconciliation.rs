@@ -28,6 +28,8 @@ fn setup_with_baseline(
         db.execute("UPDATE runtime_tasks SET state='PLAN_READY',revision=1,plan_json=? WHERE task_id='t'",
             [json!({"verification":[["true"]],"tasks":[]}).to_string()])?;
         if let Some(prior) = prior {
+            db.execute("INSERT INTO runtime_requests VALUES ('t','prior-draft','old-channel','draft_write','digest',?)", [json!({"status":"pending"}).to_string()])?;
+            lifecycle::automatic::settle_unknown_effects_tx(db,"t")?;
             execution_baseline_tx(db, "t", prior)?;
             lifecycle::event_tx(db, "t", "TASK_REOPENED", json!({}))?;
             db.execute("UPDATE runtime_tasks SET state='PLAN_READY',revision=2 WHERE task_id='t'", [])?;
@@ -221,6 +223,11 @@ fn synthesis_disclosures_conflicts_and_certified_completion() {
     }).unwrap();
     assert_eq!(
         s.write(|db| complete_tx(db, "t", &e)).unwrap_err().code(),
+        "completion_effect_unsettled"
+    );
+    s.write(|db| lifecycle::automatic::settle_unknown_effects_tx(db,"t")).unwrap();
+    assert_eq!(
+        s.write(|db| complete_tx(db,"t",&e)).unwrap_err().code(),
         "completion_effect_unsettled"
     );
     s.write(|db| {

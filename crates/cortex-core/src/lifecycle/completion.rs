@@ -5116,6 +5116,25 @@ pub fn complete_tx(
                 .ok_or(CoreError::Refused("completion_review_missing"))?,
             binding.digest.as_str(),
         );
+        // Acknowledging a write of unknown outcome settles recovery. A pre-existing
+        // review cannot certify through it. A newly reviewed result still has the
+        // normal route to verification without ever treating that write as successful.
+        if binding.owner_close.is_none() {
+            let stale: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_requests q JOIN runtime_events basis
+                    ON basis.task_id=q.task_id AND basis.id=?2
+                 WHERE q.task_id=?1 AND q.operation='draft_write'
+                    AND json_extract(q.result_json,'$.settled')=1
+                    AND (json_extract(q.result_json,'$.outcome_unknown')=1 OR json_extract(q.result_json,'$.outcome')='unknown')
+                    AND (coalesce(json_extract(q.result_json,'$.settled_at'),json_extract(q.result_json,'$.settledAt')) IS NULL
+                        OR coalesce(json_extract(q.result_json,'$.settled_at'),json_extract(q.result_json,'$.settledAt')) >= basis.created_at))",
+                (task, basis),
+                |row| row.get(0),
+            )?;
+            if stale {
+                return refuse("completion_effect_unsettled");
+            }
+        }
         let latest: Option<(i64, String, String, String)> = db
             .query_row(
                 "SELECT id,type,actor,payload_json FROM runtime_events WHERE task_id=?
