@@ -422,7 +422,16 @@ export function ChangesPanel(props: { requestChanges?: () => void; m: SessionMod
     if (!c || !file) return undefined;
     return { stage: i => ws.run({ type: "git_stage", checkoutId: c.id, path, staged: !file.hunks[i]?.staged, hunk: i }), revert: i => ws.open({ kind: "revert", checkoutId: c.id, path, hunk: i }), staged: i => !!file.hunks[i]?.staged };
   };
-  const pick = (path: string) => { setCurrent(path); document.getElementById(`diff-${path}`)?.scrollIntoView?.({ block: "start" }); };
+  let diffPane: HTMLDivElement | undefined;
+  const pick = (path: string) => {
+    setCurrent(path);
+    queueMicrotask(() => {
+      const row = diffPane?.children.namedItem(`diff-${path}`);
+      if (row && diffPane && path === current()) {
+        diffPane.scrollTop += row.getBoundingClientRect().top - diffPane.getBoundingClientRect().top;
+      }
+    });
+  };
   const blockedMerge = () => t().checkout.kind === "worktree" && !checkout() ? ws.t("worktreeUnavailable") : mergeBlocked(t());
   const noGit = () => props.m.view.project.hasGit === false;
   const bounded = createMemo(() => !noGit() && files().length > 0);
@@ -478,7 +487,7 @@ export function ChangesPanel(props: { requestChanges?: () => void; m: SessionMod
         <div class="chg-body">
           <div class="flist" role="region" aria-label="Changed files" tabIndex={0} ref={rememberScroll("list")}><Keyed each={files()} by={f => f.path}>{f => <FileContext path={f().path} source={() => ({ projectId: t().projectId, taskId: t().id, checkoutId: checkout()?.id })}><button class="fitem" aria-current={current() === f().path ? "true" : undefined} onClick={() => pick(f().path)}><GitLetter status={f().status} /><span class="trunc">{f().path}</span><span class="r"><Counts add={f().add} del={f().del} /></span></button></FileContext>}</Keyed></div>
           {/* Keyed by path: a background read that changes one file's diff redraws only that diff, and a comment being written stays. */}
-          <div class="dview" role="region" aria-label="File differences" tabIndex={0} ref={rememberScroll("diff")}><Keyed each={files()} by={f => f.path}>{f => <div id={`diff-${f().path}`}>
+          <div class="dview" role="region" aria-label="File differences" tabIndex={0} ref={el => { diffPane = el; rememberScroll("diff")(el); }}><Keyed each={files()} by={f => f.path}>{f => <div id={`diff-${f().path}`}>
             <FileHead file={f()} working={working(f().path)} onOpen={() => go(f())} onStage={() => { const c = checkout(), w = working(f().path); if (c && w) ws.run({ type: "git_stage", checkoutId: c.id, path: f().path, staged: w.stage !== "staged" }); }} onRevert={() => { const c = checkout(); if (c) ws.open({ kind: "revert", checkoutId: c.id, path: f().path }); }} />
             <Show when={f().hunks.length || !ws.store.readTaskFileDiff || review()?.sha} fallback={
               <Show when={current() === f().path} fallback={<button class="btn btn-sm" onClick={() => pick(f().path)}>Load file diff</button>}>
