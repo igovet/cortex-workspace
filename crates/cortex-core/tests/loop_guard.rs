@@ -1090,13 +1090,20 @@ fn repeated_unobservable_project_replans_require_owner_input() {
             "NATIVE_DRIVER_STOPPED",
             json!({"reason":"project_unobservable_too_many_paths"}),
         )?;
-        assert_eq!(domain::stop_tx(db, &task, "project_unobservable_too_many_paths")?, TaskState::WaitingUser);
+        assert_eq!(
+            domain::stop_tx(db, &task, "project_unobservable_too_many_paths")?,
+            TaskState::WaitingUser
+        );
         let (question, text): (String, String) = db.query_row(
             "SELECT id,text FROM pending_questions WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
             [&task],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        assert!(text.contains("Confirmed driver stops: 1") || text.contains("Подтверждённых остановок драйвера: 1"), "{text}");
+        assert!(
+            text.contains("Confirmed driver stops: 1")
+                || text.contains("Подтверждённых остановок драйвера: 1"),
+            "{text}"
+        );
         assert!(!text.contains("2"), "{text}");
         assert!(!question.is_empty());
         Ok(())
@@ -1111,11 +1118,119 @@ fn repeated_unobservable_project_replans_require_owner_input() {
             )?)
         })
         .unwrap();
-    let owed = answer(&s, &task, &question, "Retry now: continue on the current approach");
+    let owed = answer(
+        &s,
+        &task,
+        &question,
+        "Retry now: re-check the current project folder once",
+    );
+    s.write(|db| {
+        let _resumed = automatic::resume_tx(db, &task, owed.event)?.unwrap();
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::PlanReady);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn unobservable_project_other_approach_returns_to_planning_with_direction() {
+    let (_p, s, task) = start();
+    s.write(|db| {
+        plan::accept_tx(
+            db,
+            &task,
+            "coordinator",
+            "path-plan",
+            &support::with_goal(&test_plan()),
+        )?;
+        lifecycle::event_tx(
+            db,
+            &task,
+            "NATIVE_DRIVER_STOPPED",
+            json!({"reason":"project_unobservable_too_many_paths"}),
+        )?;
+        assert_eq!(
+            domain::stop_tx(db, &task, "project_unobservable_too_many_paths")?,
+            TaskState::WaitingUser
+        );
+        Ok(())
+    })
+    .unwrap();
+    let question: String = s
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT id FROM pending_questions WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
+                [&task],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let owed = answer(
+        &s,
+        &task,
+        &question,
+        "Another approach: describe in your answer what to do differently\n\nUse a focused folder",
+    );
+    assert_eq!(owed.evidence["owner_choice"], "other_approach");
     s.write(|db| {
         let resumed = automatic::resume_tx(db, &task, owed.event)?.unwrap();
-        assert_eq!(resumed["resume"], "plan_ready");
-        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::PlanReady);
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Planning);
+        assert_eq!(resumed["owner_choice"], "other_approach");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn unobservable_project_accept_unverified_does_not_retry_observation() {
+    let (_p, s, task) = start();
+    s.write(|db| {
+        plan::accept_tx(
+            db,
+            &task,
+            "coordinator",
+            "path-plan",
+            &support::with_goal(&test_plan()),
+        )?;
+        lifecycle::event_tx(
+            db,
+            &task,
+            "NATIVE_DRIVER_STOPPED",
+            json!({"reason":"project_unobservable_too_many_paths"}),
+        )?;
+        assert_eq!(
+            domain::stop_tx(db, &task, "project_unobservable_too_many_paths")?,
+            TaskState::WaitingUser
+        );
+        Ok(())
+    })
+    .unwrap();
+    let question: String = s
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT id FROM pending_questions WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
+                [&task],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let owed = answer(
+        &s,
+        &task,
+        &question,
+        "Accept unverified: record this as not verified and finish the task",
+    );
+    assert_eq!(owed.evidence["owner_choice"], "accept_unverified");
+    s.write(|db| {
+        let resumed = automatic::resume_tx(db, &task, owed.event)?.unwrap();
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Planning);
+        assert_eq!(resumed["owner_choice"], "accept_unverified");
+        let broken: i64 = db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='LOOP_BROKEN'",
+            [&task],
+            |r| r.get(0),
+        )?;
+        assert_eq!(broken, 2);
         Ok(())
     })
     .unwrap();

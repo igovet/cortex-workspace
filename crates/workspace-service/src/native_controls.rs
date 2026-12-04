@@ -3773,7 +3773,7 @@ impl Runtime {
         if owed.evidence["pause_kind"] == automatic::OBSTACLE_PAUSE
             && matches!(
                 owed.evidence["resume_state"].as_str(),
-                Some("EXECUTING") | Some("PLAN_READY") | Some("REVIEWING") | Some("VERIFYING")
+                Some("EXECUTING") | Some("PLAN_READY") | Some("ANSWER_READY") | Some("REVIEWING") | Some("VERIFYING") | Some("RECONCILING")
             )
         {
             let (t, o, event) = (task.to_owned(), owner.clone(), owed.event);
@@ -3795,8 +3795,8 @@ impl Runtime {
                     // continues with the retry instruction instead.
                     let route = if matches!(
                         evidence["resume"].as_str(),
-                        Some("execution") | Some("plan_ready") | Some("reviewing") | Some("verifying")
-                    ) && evidence["owner_choice"] != "other_approach" {
+                        Some("execution") | Some("plan_ready") | Some("answer_ready") | Some("reviewing") | Some("verifying") | Some("reconciling")
+                    ) {
                         None
                     } else {
                         self.coordinator_route(task, None).await.ok()

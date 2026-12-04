@@ -1110,9 +1110,7 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
         return Ok(TaskState::Recovering);
     }
     let (state, revision) = domain::task_tx(db, task)?;
-    if state == TaskState::WaitingUser
-        || waits::holds_automatic_continuation(db, task)?
-    {
+    if state == TaskState::WaitingUser || waits::holds_automatic_continuation(db, task)? {
         // A real user/access decision is already pending. Preserve its exact wait.
         return Ok(state);
     }
@@ -1149,7 +1147,9 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
             reason,
             json!({"stop":reason,"observed":observed}),
             false,
-            |_| Verdict::Break { action: "ask_owner" },
+            |_| Verdict::Break {
+                action: "ask_owner",
+            },
         )?;
         let ru = domain::task_language_tx(db, task)? == "ru";
         let name = task_name(db, task)?;
@@ -1165,7 +1165,16 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
         details["resume_state"] = json!(state.as_str());
         details["revision"] = json!(revision);
         return runtime_question_tx(
-            db, task, revision, reason, &history, &[], details, &text, attempt, ru,
+            db,
+            task,
+            revision,
+            reason,
+            &history,
+            &[],
+            details,
+            &text,
+            attempt,
+            ru,
         );
     }
     let unknown = reason.ends_with("outcome_unknown") || reason.ends_with("unconfirmed");
@@ -1584,14 +1593,23 @@ const INTERRUPTION_OPTIONS_RU: [&str; 3] = [
 ];
 const GOAL_OPTIONS_EN: [&str; 3] = [LOOP_OPTIONS_EN[0], LOOP_OPTIONS_EN[1], LOOP_OPTIONS_EN[3]];
 const GOAL_OPTIONS_RU: [&str; 3] = [LOOP_OPTIONS_RU[0], LOOP_OPTIONS_RU[1], LOOP_OPTIONS_RU[3]];
-const PATH_OPTIONS: [&str; 4] = ["retry_now", "other_approach", "accept_unverified", "retry_later"];
+const PATH_OPTIONS: [&str; 4] = [
+    "retry_now",
+    "other_approach",
+    "accept_unverified",
+    "retry_later",
+];
 const PATH_OPTIONS_EN: [&str; 4] = [
     "Retry now: re-check the current project folder once",
-    LOOP_OPTIONS_EN[1], LOOP_OPTIONS_EN[2], LOOP_OPTIONS_EN[3],
+    LOOP_OPTIONS_EN[1],
+    LOOP_OPTIONS_EN[2],
+    LOOP_OPTIONS_EN[3],
 ];
 const PATH_OPTIONS_RU: [&str; 4] = [
     "Повторить сейчас: один раз перепроверить текущую папку проекта",
-    LOOP_OPTIONS_RU[1], LOOP_OPTIONS_RU[2], LOOP_OPTIONS_RU[3],
+    LOOP_OPTIONS_RU[1],
+    LOOP_OPTIONS_RU[2],
+    LOOP_OPTIONS_RU[3],
 ];
 
 fn question_options(
@@ -1943,7 +1961,11 @@ pub(crate) fn runtime_question_tx(
     let path_question = details["path_observation"].is_object();
     let retry_only = interruption || details["initial_planning"] == true;
     let (option_ids, options) = if path_question {
-        if ru { (&PATH_OPTIONS[..], &PATH_OPTIONS_RU[..]) } else { (&PATH_OPTIONS[..], &PATH_OPTIONS_EN[..]) }
+        if ru {
+            (&PATH_OPTIONS[..], &PATH_OPTIONS_RU[..])
+        } else {
+            (&PATH_OPTIONS[..], &PATH_OPTIONS_EN[..])
+        }
     } else {
         question_options(retry_only, reason == "goal_not_met", ru)
     };
@@ -2010,7 +2032,12 @@ pub(crate) fn runtime_question_tx(
 
 /// The answer to a loop question: its option id and the owner's own words. An answer
 /// that names no option is the owner's direction (`other_approach`).
-fn loop_choice(answer: &str, retry_only: bool, goal_not_met: bool, path_question: bool) -> (&'static str, String) {
+fn loop_choice(
+    answer: &str,
+    retry_only: bool,
+    goal_not_met: bool,
+    path_question: bool,
+) -> (&'static str, String) {
     let first = answer.lines().next().unwrap_or("").trim();
     let rest = answer
         .split_once("\n\n")
@@ -2411,7 +2438,16 @@ pub fn resume_tx(db: &Transaction<'_>, task: &str, event: i64) -> CoreResult<Opt
     if evidence["pause_kind"] == OBSTACLE_PAUSE
         && matches!(
             evidence["resume_state"].as_str(),
-            Some("EXECUTING") | Some("PLAN_READY") | Some("REVIEWING") | Some("VERIFYING")
+            Some("EXECUTING")
+                | Some("PLAN_READY")
+                | Some("ANSWER_READY")
+                | Some("REVIEWING")
+                | Some("VERIFYING")
+                | Some("RECONCILING")
+        )
+        && matches!(
+            evidence["owner_choice"].as_str(),
+            None | Some("retry_now") | Some("retry_later")
         )
         && evidence["revision"] == revision
         && uncertainty.is_empty()
@@ -2442,6 +2478,14 @@ pub fn resume_tx(db: &Transaction<'_>, task: &str, event: i64) -> CoreResult<Opt
                 Some("VERIFYING") => {
                     domain::settle_recovery_tx(db, task, TaskState::Verifying)?;
                     evidence["resume"] = json!("verifying");
+                }
+                Some("ANSWER_READY") => {
+                    domain::settle_recovery_tx(db, task, TaskState::AnswerReady)?;
+                    evidence["resume"] = json!("answer_ready");
+                }
+                Some("RECONCILING") => {
+                    domain::settle_recovery_tx(db, task, TaskState::Reconciling)?;
+                    evidence["resume"] = json!("reconciling");
                 }
                 _ => {
                     domain::settle_recovery_tx(db, task, TaskState::Executing)?;
