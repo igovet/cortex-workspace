@@ -855,17 +855,20 @@ it("automatically fills a short following feed, anchors its tail, and stops once
   expect(svc.reads.length).toBeGreaterThan(4);
   expect(held.isConnected).toBe(true);
   expect(held.getBoundingClientRect().top).toBe(y);
-  // Measuring estimated rows may reveal another short page. Wait for the
-  // current read to install and the measured boundary to stay out of reach.
-  await vi.waitFor(async () => {
+  // The row observer applies sizes in the next frame. Measuring a new page
+  // can bring the marker back within reach and legitimately start another read.
+  const measureFrame = async () => {
     resize();
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
     await flush();
+  };
+  await vi.waitFor(async () => {
+    await measureFrame();
     expect(marker()?.textContent).not.toContain("Loading earlier…");
     expect(marker()?.getBoundingClientRect().bottom).toBeLessThanOrEqual(-edgeReach(box.clientHeight));
   }, { timeout: 4000 });
   const settled = svc.reads.length;
-  resize();
-  await flush();
+  await measureFrame();
   expect(svc.reads).toHaveLength(settled);
   expect(root.querySelector(".ws-earlier button")?.textContent ?? "Reached the beginning").toMatch(/Show earlier|Reached the beginning/);
   expect(root.textContent).not.toMatch(/\d+ new/);
