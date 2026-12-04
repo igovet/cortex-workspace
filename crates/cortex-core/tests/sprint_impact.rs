@@ -133,6 +133,7 @@ fn revise(s: &Store, key: &str, trigger: i64) -> serde_json::Value {
         started_affected: vec![],
         context: json!([]),
         review_projection: json!([]),
+        review_complexity: "normal".into(),
     };
     let args = json!({"request_key":key,"trigger":trigger,"verdict":"revise","reason":"Changed"});
     s.write(|db| sprint_impact::submit_tx(db, "t", "c", key, &args, Some(checked)))
