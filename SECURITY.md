@@ -94,7 +94,7 @@ They describe authorized paths and current observations without recording file
 reads. Historical paths without a current file version and partial pages cannot
 establish complete coverage.
 
-Execution baselines record the project checkout’s resolved Git HEAD, or null for an unborn branch or a plain folder. Ignored-file evidence is a separate metadata comparison, not a content check. If its bounded listing or metadata pass cannot finish, the ignored digest is absent and cannot support a review waiver; a complete deliverable manifest is still usable. An incomplete deliverable observation does not become complete as a result.
+For an entirely read-only execution graph, the initial baseline records `deferred_read_only` and `incomplete` with no digest. The scheduler requires an observed baseline before dispatching a writing repair in that revision. An approved outside command can write using the owner's host permissions, so its release also requires an observation. A deferred receipt supplies no evidence for a no-change waiver. Observed execution baselines record the project checkout’s resolved Git HEAD, or null for an unborn branch or a plain folder. Ignored-file evidence is a separate metadata comparison, not a content check. If its bounded listing or metadata pass cannot finish, the ignored digest is absent and cannot support a review waiver; a complete deliverable manifest is still usable. An incomplete deliverable observation does not become complete as a result.
 
 Named sprint output evidence binds the authenticated execution channel, its
 accepted report, the exact immutable bytes and publication metadata, and the
