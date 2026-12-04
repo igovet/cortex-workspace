@@ -465,6 +465,8 @@ fn resolve(
         return blocked("deliverable_unverified", Some(input));
     }
     let completed = completion_keeps_deliverable(db, &runtime, since, verification_id, completing)?;
+    let owner_close_receipt =
+        owner_close_receipt_after_verification(db, &runtime, since, verification_id)?;
     let independent: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_events e
          JOIN runtime_nodes n ON n.task_id=e.task_id AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref')
@@ -532,14 +534,25 @@ fn resolve(
     if !read_by_reviewer {
         return blocked("deliverable_unreviewed", Some(input));
     }
-    Ok(Ok((
-        json!({"requirement":input,"execution_id":execution,"runtime_id":runtime,"revision":revision,
+    let mut binding = json!({"requirement":input,"execution_id":execution,"runtime_id":runtime,"revision":revision,
         "report_id":report,"sha256":sha256,"verification_event":verification_id,"review_event":review_event,
         "publication":{"assignment":assignment,"attempt":attempt,"request":request,
             "event":publication,"accepted_result_event":result},
-        "artifact_sha256":crate::digest(entry.to_string().as_bytes())}),
-        entry,
-    )))
+        "artifact_sha256":crate::digest(entry.to_string().as_bytes())});
+    if let Some((owner_event, unknown_effects_event)) = owner_close_receipt {
+        binding["provenance"] = json!({
+            "status":"previously_verified_before_owner_close",
+            "source_task":input.from,
+            "verification_event":verification_id,
+            "owner_close_event":owner_event,
+            "unknown_effects_event":unknown_effects_event,
+            "limitations":[
+                "Only the immutable report and artifact verified before the owner close are reusable.",
+                "The owner acknowledged an unknown general outcome; this handoff is not a new verification and does not certify later work or side effects."
+            ]
+        });
+    }
+    Ok(Ok((binding, entry)))
 }
 
 struct Publication {
@@ -713,7 +726,20 @@ fn completion_keeps_deliverable(
          SELECT (?4 OR completion.id IS NOT NULL) AND NOT EXISTS(
              SELECT 1 FROM runtime_events e WHERE e.task_id=?1 AND e.id>?3
                AND (e.type='USER_FORCE_FINISHED' OR (
-                   e.type='OWNER_TASK_RESOLVED' AND (
+                   e.type='OWNER_TASK_RESOLVED'
+                   AND NOT (
+                       e.id>?5
+                       AND json_extract(e.payload_json,'$.certified') IS 0
+                       AND json_type(e.payload_json,'$.processes_unconfirmed') IS NULL
+                       AND EXISTS (
+                           SELECT 1 FROM runtime_events ack
+                           WHERE ack.task_id=e.task_id AND ack.id>?5
+                             AND ack.type='OWNER_ACKNOWLEDGED_UNKNOWN_EFFECTS'
+                             AND json_extract(ack.payload_json,'$.request') IS 'close_as_is'
+                             AND json_type(ack.payload_json,'$.count') IS 'integer'
+                       )
+                   )
+                   AND (
                        completion.id IS NULL OR e.id<=completion.id
                        OR json_type(e.payload_json,'$.certified') IS NOT 'true'
                        OR json_type(e.payload_json,'$.processes_unconfirmed') IS NOT NULL
@@ -721,9 +747,37 @@ fn completion_keeps_deliverable(
                    )
                ))
          ) FROM completion",
-        (runtime, verification_id, since, completing),
+        (runtime, verification_id, since, completing, verification_id),
         |r| r.get(0),
     )?)
+}
+
+/// A producer's exact result may be reused after a recorded owner-close receipt
+/// only when the immutable result was independently verified first. The receipt
+/// does not certify unknown effects or claim that the owner accepted this artifact.
+fn owner_close_receipt_after_verification(
+    db: &Connection,
+    runtime: &str,
+    since: i64,
+    verification_id: i64,
+) -> CoreResult<Option<(i64, i64)>> {
+    Ok(db
+        .query_row(
+            "SELECT owner.id,ack.id FROM runtime_events owner
+             JOIN runtime_events ack ON ack.task_id=owner.task_id
+               AND ack.type='OWNER_ACKNOWLEDGED_UNKNOWN_EFFECTS'
+               AND ack.id>?3
+               AND json_extract(ack.payload_json,'$.request') IS 'close_as_is'
+               AND json_type(ack.payload_json,'$.count') IS 'integer'
+             WHERE owner.task_id=?1 AND owner.id>?2 AND owner.id>?3
+               AND owner.type='OWNER_TASK_RESOLVED'
+               AND json_extract(owner.payload_json,'$.certified') IS 0
+               AND json_type(owner.payload_json,'$.processes_unconfirmed') IS NULL
+             ORDER BY owner.id DESC,ack.id DESC LIMIT 1",
+            (runtime, since, verification_id),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
 }
 
 /// Review and verification require every declared output in the current
@@ -1044,6 +1098,59 @@ mod completion_gate_tests {
         assert!(ready(12, 13, true));
         add(14, "TASK_STATE_CHANGED", json!({"state":"COMPLETED"}));
         assert!(ready(12, 13, false));
+    }
+
+    #[test]
+    fn owner_close_as_is_after_verified_result_preserves_only_that_handoff() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY, task_id TEXT, type TEXT, payload_json TEXT)",
+        )
+        .unwrap();
+        let add = |id, kind: &str, payload: Value| {
+            db.execute(
+                "INSERT INTO runtime_events VALUES(?,'producer',?,?)",
+                (id, kind, payload.to_string()),
+            )
+            .unwrap();
+        };
+        add(10, "VERIFICATION_PASSED", json!({}));
+        add(11, "TASK_STATE_CHANGED", json!({"state":"COMPLETED"}));
+        add(
+            12,
+            "OWNER_ACKNOWLEDGED_UNKNOWN_EFFECTS",
+            json!({"count":1,"request":"close_as_is"}),
+        );
+        add(13, "OWNER_TASK_RESOLVED", json!({"certified":false}));
+        assert!(completion_keeps_deliverable(&db, "producer", 1, 10, false).unwrap());
+
+        // The same owner decision is not a waiver when it precedes the verified result.
+        db.execute("DELETE FROM runtime_events WHERE id IN (10,11,12,13)", [])
+            .unwrap();
+        add(
+            10,
+            "OWNER_ACKNOWLEDGED_UNKNOWN_EFFECTS",
+            json!({"count":1,"request":"close_as_is"}),
+        );
+        add(11, "VERIFICATION_PASSED", json!({}));
+        add(12, "TASK_STATE_CHANGED", json!({"state":"COMPLETED"}));
+        add(13, "OWNER_TASK_RESOLVED", json!({"certified":false}));
+        assert!(!completion_keeps_deliverable(&db, "producer", 1, 11, false).unwrap());
+
+        // An unconfirmed process keeps the exact artifact blocked.
+        db.execute("DELETE FROM runtime_events WHERE id IN (10,11,12,13)", [])
+            .unwrap();
+        add(
+            10,
+            "OWNER_ACKNOWLEDGED_UNKNOWN_EFFECTS",
+            json!({"count":1,"request":"close_as_is"}),
+        );
+        add(
+            13,
+            "OWNER_TASK_RESOLVED",
+            json!({"certified":false,"processes_unconfirmed":true}),
+        );
+        assert!(!completion_keeps_deliverable(&db, "producer", 1, 11, false).unwrap());
     }
 }
 
