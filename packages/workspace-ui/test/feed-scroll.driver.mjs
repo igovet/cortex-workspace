@@ -399,11 +399,21 @@ await main(async () => {
       await sleep(.2);
       await capture(name + "-open-1440");
       const rows = await js("return [...document.querySelectorAll('.step-row')].map(e=>e.textContent);");
-      // Of the six calls, the runtime's own bookkeeping (Read skill, Submit result) is hidden unless "Show every tool call" is on
-      // (timeline-visibility.ts, test/all-tools-setting.test.tsx); the four that are work each read by their person-facing name,
-      // never the engine's raw tool name.
-      assert.ok(rows.length === 4 && !rows.some(r => r.includes("mcp__")) && !rows.some(r => r.includes("Read skill") || r.includes("Submit result")) && rows.some(r => r.startsWith("Shell")), JSON.stringify(rows));
-      results[name] = {rows};
+      assert.equal(rows.length, 4, JSON.stringify(rows));
+      assert.ok(rows.every(text => !/mcp__|Read skill|Submit result/.test(text)), JSON.stringify(rows));
+      const command = "printf 'ready'";
+      const opened = await host.call(target => {
+        const row = [...document.querySelectorAll("button.step-row")].find(button => button.querySelector(".step-t")?.textContent === target);
+        const object = row?.querySelector(".step-t"), action = row?.querySelector(".step-l");
+        if (!row || !object?.checkVisibility() || !action?.checkVisibility() || action.closest("[aria-hidden=true]") || row.getAttribute("aria-expanded") !== "false") return null;
+        const verb = action.textContent;
+        row.click();
+        const detail = document.getElementById(row.getAttribute("aria-controls"));
+        return {verb, expanded: row.getAttribute("aria-expanded"), input: detail?.querySelector('[role=region][aria-label="Input"]')?.innerText.trim(),
+          output: detail?.querySelector('[role=region][aria-label="Command output"]')?.innerText.trim()};
+      }, command);
+      assert.deepEqual(opened, {verb: "Ran", expanded: "true", input: command, output: "ready"});
+      results[name] = {rows, opened};
     }
     await load("conversation", 1440, 1000, 2400);
     await wait("document.querySelectorAll('.timeline .ai').length===2400");
