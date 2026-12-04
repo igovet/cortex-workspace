@@ -150,7 +150,7 @@ export function ResultChat(props: { target: Accessor<ResultChatTarget>; model: A
       <MessageComposer group="Result question composer" label={label()} placeholder={label()}
         text={text()} onText={write} files={files} mic={mic} inputRef={el => { input = el; }}
         attachOff="Questions about a result accept text only."
-        route={<div class="c-route c-route-combined"><span class="sel mc-fixed" role="note" title="Result questions use the task’s route."><span class="sel-t">{ws.route(props.model().view.task.settings) || "Task route"}</span></span></div>}
+        route={<div class="c-route c-route-combined"><span class="sel mc-fixed" role="note" aria-description="Result questions use the task’s route."><span class="sel-t">{ws.route(props.model().view.task.settings) || "Task route"}</span></span></div>}
         send={{ label: "Ask", why: !available() ? ws.t("resultQuestionsUnavailable") : q.pending() ? "Sending…" : tooLong() ? ws.t("resultQuestionLimit") : !text().trim() ? "Write a question first" : undefined, go: () => void send() }} />
     </form>
   </section>;

@@ -186,10 +186,10 @@ describe("production workspace", () => {
 
   it("leaves model, effort, access and language unavailable until a session offers them", async () => {
     await mount(scriptedPort().port, `/m/${LOCAL_MACHINE_ID}/new`);
-    // Model and effort, then one Settings control for access and language.
-    const selects = all(".c-route :is(.sel, .c-set)");
-    expect(selects).toHaveLength(3);
-    for (const select of selects) expect(select.getAttribute("aria-disabled")).toBe("true");
+    const selects = all(".c-route-combined > button");
+    expect(selects).toHaveLength(1);
+    expect(selects[0].getAttribute("aria-disabled")).toBe("true");
+    expect(selects[0].hasAttribute("popovertarget")).toBe(false);
   });
 
   it("keeps Voice in its place but unusable, with its reason, where it cannot be delivered", async () => {

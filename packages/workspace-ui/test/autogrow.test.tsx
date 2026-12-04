@@ -185,7 +185,7 @@ describe("the fields that grow", () => {
     expect(editable.length).toBeGreaterThan(5);
     expect(editable.filter(f => !f.tag.includes("autoGrow(el,") && !fixed.has(f.name)).map(f => `${f.name}: ${f.tag.slice(0, 60)}`)).toEqual([]);
     const users = readdirSync(src).filter(name => name.endsWith(".tsx") && /<MessageComposer\b/.test(readFileSync(join(src, name), "utf8")));
-    expect(users.sort()).toEqual(["composer.tsx", "dialogs.tsx", "diff.tsx", "newtask.tsx", "questions.tsx", "task-edit.tsx", "worker.tsx"]);
+    expect(users.sort()).toEqual(["composer.tsx", "dialogs.tsx", "diff.tsx", "newtask.tsx", "questions.tsx", "result-questions.tsx", "side-chat.tsx", "task-edit.tsx", "worker.tsx"]);
   });
 
   it("applies to the shared composer: Shift+Enter breaks the line, Enter sends", async () => {
