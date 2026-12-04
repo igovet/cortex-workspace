@@ -666,7 +666,7 @@ html[data-shell="phone"] .task-conversation .dc-answer .mc-tools > .ib { width: 
   overflow-wrap: anywhere;
 }
 
-.task-conversation .rcard .l-sect {
+.task-conversation .rcard :is(.l-sect, .rv-verification-note) {
   padding-inline: 0;
 }
 

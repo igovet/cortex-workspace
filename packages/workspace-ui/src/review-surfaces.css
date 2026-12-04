@@ -165,7 +165,7 @@
 .rv-checks .l-row .l-row-end { font: 500 13px/1.5 var(--font); }
 .rv-checks .l-row { padding-block: 9px; }
 .rv-checks .l-row:not(.l-row-line) > .l-row-lead { height: calc(var(--t-row-title) * 1.5); }
-.rv-checks .rv-verification-note { margin: 4px 0 10px; }
+.rv-checks .rv-verification-note { margin-block: 4px 10px; padding-inline: var(--inset); }
 .rv-checks { container-type: inline-size; }
 .rv-checks .l-row .l-row-d { display: block; grid-column: 2 / -1; }
 @container (max-width: 520px) {
