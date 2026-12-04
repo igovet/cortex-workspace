@@ -99,6 +99,28 @@ it.each(cases)("$name stays open pending/refused, then closes and returns focus 
   if (c.name === "profile") expect(h.ws.settings.draftsOn(h.state.machines[0].id)).toBe(0);
 });
 
+it("keeps the finish target selectable after choosing the source branch", async () => {
+  const h = mount();
+  h.open({ kind: "merge", taskId: "t", how: "squash" });
+  expect(button("Merge into main")).toBeTruthy();
+  const updated = structuredClone(h.state);
+  updated.tasks[0].targetBranch = "dev";
+  h.script.emit(projection("2", updated));
+  await settle();
+  expect(button("Target branch dev")).toBeTruthy();
+  expect(button("Confirm commit to dev").getAttribute("aria-disabled")).toBe("true");
+  expect(active()!.querySelector(".pre:empty")).toBeNull();
+  expect(active()!.textContent).not.toContain("Commit message");
+  const main = [...active()!.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(item => item.querySelector(".mono")?.textContent === "main")!;
+  main.click();
+  expect(h.script.commands.at(-1)?.payload).toMatchObject({ type: "set_target", branch: null });
+  h.script.receipt(true);
+  h.script.emit(projection("3", h.state));
+  await settle();
+  expect(button("Confirm merge into main")).toBeTruthy();
+  expect(h.script.commands.some(command => command.operation === "integrate")).toBe(false);
+});
+
 it("shows the push reason and next action in the open dialog", async () => {
   const h = mount();
   h.open({ kind: "push", checkoutId: "p:main" });

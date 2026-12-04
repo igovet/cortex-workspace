@@ -9,7 +9,7 @@ import { useWs } from "./ctx";
 import { createRequestFeedback, REQUESTING, RequestStatus } from "./request-feedback";
 import { I, MenuItem, Modal, Pop, useWantOverview } from "./kit";
 import { ActionBar, Row, Whole } from "./layout";
-import { behindTarget, checksLine, conflictFacts, fileName, mergeControls, finishBlocked, needsOverride, repoOf, targetOptions, taskCheckout, worktreeWork } from "./review-model";
+import { behindTarget, checksLine, conflictFacts, fileName, mergeControls, finishBlocked, noCommitReason, needsOverride, repoOf, targetOptions, taskCheckout, worktreeWork } from "./review-model";
 import { automaticFinishTarget, automaticFinishOffer, clock, ownerHold, sameBranch } from "./selectors";
 import { same as sameData } from "./stable";
 import { acceptBlocked } from "./review-model";
@@ -150,11 +150,14 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
   const [draft, setDraft] = createSignal(false);
   const target = () => view().target;
   const same = () => sameBranch(t(), target());
+  const canCommit = () => t().integrationFacts?.targetBranch === target() && t().integrationFacts?.commitAvailable === true;
+  const showDraft = () => !same() || canCommit();
   // The machine writes these texts from the task's real changes, in the background. Text the owner typed is never replaced.
   const edited = new Set<"message" | "title" | "body">();
   const [written, setWritten] = createSignal("");
   const asked = new Map<string, ReturnType<typeof ws.store.draftIntegrationText>>();
-  createEffect(on(() => [same() ? "commit" as const : how(), target()] as const, ([method, branch]) => {
+  createEffect(on(() => [same() ? "commit" as const : how(), target(), showDraft()] as const, ([method, branch, enabled]) => {
+    if (!enabled) return;
     const key = `${method}:${branch}`;
     let active = true;
     onCleanup(() => { active = false; });
@@ -193,7 +196,7 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
   const overrides = () => pending() && (t().reviewActions?.acknowledgeOpenChecks ?? needsOverride(t().result?.checks ?? []));
   const why = () => (isBound() && !checkout() ? ws.t("worktreeUnavailable") : undefined)
     ?? finishBlocked(t())
-    ?? (same() && !t().integrationFacts?.commitAvailable ? t().integrationFacts?.reason ?? "Refresh the task before committing." : null)
+    ?? (same() && !canCommit() ? noCommitReason(t()) : null)
     ?? (!same() && how() === "pr" && t().integration?.method === "pr" ? "A pull request is already open for this version" : null)
     ?? (overrides() && !sure() ? "Tick the box about the open checks first" : null);
   // The target is the one part of the label that can be long, so only it shortens; the whole label stays the button's name.
@@ -241,14 +244,12 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
   return <>
     <Head title={<>Finish “{t().title}”</>} close="Cancel" onClose={props.onClose} />
     <div class="dlg-b">
-      <Show when={same()}><div class="w500">Commit to {target()}</div><p>Only this task’s recorded pending files will be committed locally.</p><div class="pre"><For each={t().integrationFacts?.pendingPaths}>{path => <div class="mono">{path}</div>}</For></div><Show when={t().integrationFacts?.otherUncommitted}><p>Other tasks have uncommitted files in this shared checkout. They will not be included.</p></Show></Show>
-      <Show when={!same()}>
       <div class="two">
-        <div class="fld"><span class="lab">From</span><span class="pick mono ws-static"><I n="branch" s={14} class="faint" /><Whole text={t().checkout.branch} /></span></div>
-        <div class="fld"><span class="lab">Merge into <Show when={target() === def()}><span class="faint">Git default branch</span></Show></span>
-          <button class="pick wide mono" popovertarget="m-merge-target" aria-label={`Merge into ${target()}`}><I n="branch" s={14} class="faint" /><span class="l-whole">{target()}</span><I n="chevron-down" s={12} /></button>
-          <Pop id="m-merge-target" class="pop-anchor" align="left" label="Merge into" style={{ width: "300px" }}>
-            <div class="mi-h">Merge into</div>
+        <div class="fld"><span class="lab">{same() ? "Source branch" : "From"}</span><span class="pick mono ws-static"><I n="branch" s={14} class="faint" /><Whole text={t().checkout.branch} /></span></div>
+        <div class="fld"><span class="lab">{same() ? "Target branch" : "Merge into"} <Show when={target() === def()}><span class="faint">Git default branch</span></Show></span>
+          <button class="pick wide mono" popovertarget="m-merge-target" aria-label={`${same() ? "Target branch" : "Merge into"} ${target()}`}><I n="branch" s={14} class="faint" /><span class="l-whole">{target()}</span><I n="chevron-down" s={12} /></button>
+          <Pop id="m-merge-target" class="pop-anchor" align="left" label={same() ? "Target branch" : "Merge into"} style={{ width: "300px" }}>
+            <div class="mi-h">{same() ? "Target branch" : "Merge into"}</div>
             <For each={targets()}>{o => <MenuItem option label={<span class="mono">{o.name}</span>} sub={o.sub} check={o.name === target()} needs="set_target" onSelect={() => setTarget(o.name)} />}</For>
             <div class="mi-sep"></div>
             <MenuItem label="Other branch…" onSelect={() => setOther("")} />
@@ -257,6 +258,14 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
             onKeyDown={e => { if (e.key === "Enter" && other()!.trim()) { e.preventDefault(); void setTarget(other()!).then(r => { if (r.ok) setOther(null); }); } else if (e.key === "Escape") { e.stopPropagation(); setOther(null); } }} /></div></Show>
         </div>
       </div>
+      <Show when={same()}>
+        <Show when={canCommit()} fallback={<p>{t().integrationFacts?.reason ?? noCommitReason(t())}</p>}>
+          <div class="w500">Commit to {target()}</div><p>Only this task’s recorded pending files will be committed locally.</p>
+          <Show when={t().integrationFacts?.pendingPaths?.length}><div class="pre"><For each={t().integrationFacts?.pendingPaths}>{path => <div class="mono">{path}</div>}</For></div></Show>
+          <Show when={t().integrationFacts?.otherUncommitted}><p>Other tasks have uncommitted files in this shared checkout. They will not be included.</p></Show>
+        </Show>
+      </Show>
+      <Show when={!same()}>
       <div class="two">
         <label class="rc"><input type="radio" name="merge-how" checked={how() === "squash"} onChange={() => setHow("squash")} /><span><span class="t">Squash merge locally</span><span class="d">One commit on <span class="mono">{target()}</span>, in this repository.</span></span></label>
         <Show when={remote()}><label class="rc"><input type="radio" name="merge-how" disabled={gh() === "no"} checked={how() === "pr"} onChange={() => setHow("pr")} /><span><span class="t">Create a pull request</span><span class="d">{ws.store.mode === "demo" ? <>Pushes <span class="mono">{t().checkout.branch}</span> to <span class="mono">{repoOf(state(), t().projectId)?.remote ?? "origin"}</span> and opens a PR.</> : <>Uses GitHub CLI. Push the branch yourself first in <button class="lnk" onClick={() => { props.onClose(); ws.go({ name: "project", machine: view().machine.id, project: t().projectId, view: "git", scope: { kind: "all" } }); }}>Git</button>; this action never pushes.</>}<Show when={gh() === "no"}> <span class="st-warn">Install and sign in to GitHub CLI (gh) first.</span></Show><Show when={gh() === "checking"}> <span class="muted" role="status">{ghWait()}</span></Show></span></span></label></Show>
@@ -282,6 +291,7 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
         <div class="pre ws-rows"><For each={t().result?.checks.filter(c => c.outcome === "not_run")}>{c => <ReviewCheckRow check={c} />}</For></div>
       </Show>
       <Show when={overrides()}><label class="ck"><input type="checkbox" checked={sure()} onChange={e => setSure(e.currentTarget.checked)} /><span>I accept v{t().result?.version} knowing these checks did not pass<span class="hint ws-block">{checksLine(t().result?.checks ?? [], { includeManualSkips: true })}. They stay on the record.</span></span></label></Show>
+      <Show when={showDraft()}>
       <p class="cap muted" role="status">{written()}</p>
       <Show when={same() || how() === "squash"} fallback={<div class="ws-fields">
         <label class="fld"><span class="lab">Title</span><input class="inp" value={title()} onInput={e => { edited.add("title"); setTitle(e.currentTarget.value); }} /></label>
@@ -292,6 +302,7 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
           <label class="fld"><span class="lab">Commit message</span><textarea class="inp" rows="3" ref={el => autoGrow(el, message)} value={message()} onInput={e => { edited.add("message"); setMessage(e.currentTarget.value); }} /></label>
           <Show when={isWorktree() && !same()}><label class="ck"><input type="checkbox" checked={removeFolder()} disabled={!!cleanupOff()} aria-labelledby={`${cleanupReasonId}-label`} aria-describedby={cleanupReasonId} onChange={e => setDrop(e.currentTarget.checked)} /><span><span id={`${cleanupReasonId}-label`}>{ws.t("deleteWorktreeFolder")}</span><span id={cleanupReasonId} class="hint ws-block">{cleanupOff() ?? "Removes the clean folder and keeps its branch."}</span></span></label></Show>
         </div>
+      </Show>
       </Show>
     </div>
     <Show when={stale()}><div class="dlg-b ws-stale" role="group" aria-label="Result out of date"><span>The result changed after it was accepted. Rerun the checks, then accept the new result here.</span> <button class="btn btn-line btn-sm" data-action="rerun-checks" {...ws.needs("rerun_check")} onClick={recheck}>{rerunnable().length ? "Rerun checks" : "Review the new result"}</button></div></Show>
