@@ -54,7 +54,7 @@ pub(super) fn superseding_status<'a>(
     checks: &[Value],
 ) -> Option<&'a str> {
     let id = malformed_query(&bad.receipt["argv"])?;
-    if bad.receipt["required_workflow_query"] == true
+    if bad.receipt["required_plan_check"] == true
         || bad.receipt["exit_code"] != 1
         || body(bad, runs)?.lines().next()? != "Unknown JSON field: \"runNumber\""
     {

@@ -22,13 +22,21 @@ pub struct Run {
     /// that observation) sets it; never a model argument.
     pub work_set: Option<Value>,
 }
+fn python_or_curl(argv: &Value) -> bool {
+    argv[0]
+        .as_str()
+        .and_then(|s| s.rsplit('/').next())
+        .is_some_and(|s| matches!(s, "python" | "python3" | "curl"))
+}
+
 impl Run {
     /// Tie the complete inline stdout/stderr to the independently verified artifact.
     pub fn bind_output_body(&mut self, hash: &str) {
         use sha2::{Digest, Sha256};
         let argv = &self.receipt["argv"];
         if !((argv[0] == "gh" && (argv[1] == "workflow" || argv[1] == "run"))
-            || (argv[0] == "git" && argv[1] == "push"))
+            || (argv[0] == "git" && argv[1] == "push")
+            || python_or_curl(argv))
         {
             return;
         }
@@ -200,12 +208,23 @@ pub fn load_runs(db: &Connection, task: &str, channel: &str) -> CoreResult<Vec<R
             } else {
                 saved
             };
-            if workflow_query::malformed_query(&receipt["argv"]).is_some() {
+            if workflow_query::malformed_query(&receipt["argv"]).is_some() || python_or_curl(&receipt["argv"]) {
                 let required: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM runtime_tasks t, json_each(t.plan_json,'$.verification') v
                      WHERE t.task_id=? AND json(v.value)=json(?))",
                     (task, receipt["argv"].to_string()), |r| r.get(0))?;
-                receipt["required_workflow_query"] = json!(required);
+                receipt["required_plan_check"] = json!(required);
+                if receipt["argv"].as_array().and_then(|a| a.last()).and_then(Value::as_str)
+                    .is_some_and(|source| source.contains("subprocess") && source.contains("assert")) {
+                    let unchanged: bool = db.query_row(
+                        "SELECT count(*)=1 AND coalesce(min(
+                            json_extract(payload_json,'$.receipt.observation.changed_paths_complete')=1
+                            AND json_extract(payload_json,'$.receipt.observation.changed_paths')='[]'),0)
+                         FROM runtime_events WHERE task_id=? AND type='NATIVE_COMMAND_FINISHED'
+                         AND actor='runtime' AND json_extract(payload_json,'$.receipt.tool_call_ref')=?",
+                        (task,receipt["tool_call_ref"].as_str()),|r|r.get(0))?;
+                    receipt["probe_checkout_unchanged"]=json!(unchanged);
+                }
             }
             Ok(Run {
                 operation,
@@ -587,6 +606,42 @@ fn assess(check: &Value, runs: &[Run], digest: Option<&str>, duplicate: bool) ->
 /// Recompute, including all uncited later runs. Retain failed history and derive
 /// closure/retraction links; never accept a link supplied by the model.
 pub fn evaluate(checks: &[Value], runs: &[Run], digest: Option<&str>) -> CoreResult<Vec<Value>> {
+    evaluate_with_review(checks, runs, digest, false)
+}
+
+/// Re-evaluate the reported successful invocation behind an unverified revised expectation.
+pub fn reevaluate_recorded(
+    checks: &[Value],
+    runs: &[Run],
+    digest: Option<&str>,
+    reviewer: bool,
+) -> CoreResult<Vec<Value>> {
+    if !reviewer || !checks.iter().any(|c| c["diagnostic_for"].is_string()) {
+        return evaluate_with_review(checks, runs, digest, reviewer);
+    }
+    let mut claims = checks.to_vec();
+    for check in &mut claims {
+        if check["outcome"] == "unverified"
+            && check["diagnostic_for"].as_str().is_some_and(|failed| {
+                checks.iter().any(|c| {
+                    c["tool_call_ref"] == failed
+                        && c["retracted_by"] == check["tool_call_ref"]
+                        && c["invocation_error"]["corrected_by"] == check["tool_call_ref"]
+                })
+            })
+        {
+            check["outcome"] = json!("passed");
+        }
+    }
+    evaluate_with_review(&claims, runs, digest, reviewer)
+}
+
+pub fn evaluate_with_review(
+    checks: &[Value],
+    runs: &[Run],
+    digest: Option<&str>,
+    reviewer: bool,
+) -> CoreResult<Vec<Value>> {
     let mut cited = std::collections::BTreeSet::new();
     let assessments: Vec<_> = checks
         .iter()
@@ -602,6 +657,7 @@ pub fn evaluate(checks: &[Value], runs: &[Run], digest: Option<&str>) -> CoreRes
         let mut c = check.clone();
         for field in [
             "closed_by",
+            "diagnostic_for",
             "retracted_by",
             "superseded_by",
             "current_outcome",
@@ -740,6 +796,21 @@ pub fn evaluate(checks: &[Value], runs: &[Run], digest: Option<&str>) -> CoreRes
             .is_some_and(|s| !s.trim().is_empty())
             && check["outcome"] == "failed"
             && a.strength == "verified"
+            && a.run.is_some_and(|idx| {
+                let r = &runs[idx];
+                r.receipt["required_plan_check"] != true
+                    && r.receipt["runtime_verification"].is_null()
+                    && r.receipt["verified_output_body"] == true
+                    && serde_json::from_value::<Vec<String>>(r.receipt["argv"].clone()).is_ok_and(
+                        |argv| {
+                            probe_correction::standalone_withdrawal(
+                                &argv,
+                                r.receipt["output"].as_str().unwrap_or(""),
+                                r.receipt["exit_code"].as_i64().unwrap_or(0),
+                            )
+                        },
+                    )
+            })
             && out[index]["closed_by"].is_null()
         {
             out[index]["retracted_by"] = json!("probe_withdrawn");
@@ -844,7 +915,7 @@ pub fn evaluate(checks: &[Value], runs: &[Run], digest: Option<&str>) -> CoreRes
                 .flat_map(|c| ["invocation_error", "command_correction"].map(move |f| &c[f]))
                 .filter(|r| r.is_object() && r["corrected_by"] == request["corrected_by"])
                 .count();
-            let eligible = || -> Option<&str> {
+            let eligible = || -> Option<(&str, Option<usize>)> {
                 if check["outcome"] != "failed"
                     || a.strength != "verified"
                     || target.len() != 1
@@ -883,18 +954,51 @@ pub fn evaluate(checks: &[Value], runs: &[Run], digest: Option<&str>) -> CoreRes
                 if bad.receipt["byte_count"].as_u64() != Some(output.len() as u64) {
                     return None;
                 }
-                if !probe_correction::eligible(
-                    &argv,
-                    &corrected,
-                    output,
-                    bad.receipt["exit_code"].as_i64()?,
-                    field == "command_correction",
-                ) {
+                let observed_fixture = reviewer
+                    && field == "invocation_error"
+                    && [bad, good].iter().all(|r| {
+                        r.receipt["verified_output_body"] == true
+                            && r.receipt["probe_checkout_unchanged"] == true
+                            && r.exact(digest)
+                    })
+                    && bad.receipt["exit_code"] == 1
+                    && !runs.iter().any(|r| {
+                        r.order > bad.order && r.same(bad) || r.order > good.order && r.same(good)
+                    })
+                    && probe_correction::fixture_observation(
+                        &argv,
+                        &corrected,
+                        output,
+                        good.receipt["output"].as_str()?,
+                    );
+                if bad.receipt["required_plan_check"] == true
+                    || good.receipt["required_plan_check"] == true
+                {
                     return None;
                 }
-                Some(good.reference())
+                if !observed_fixture
+                    && !probe_correction::eligible(
+                        &argv,
+                        &corrected,
+                        output,
+                        bad.receipt["exit_code"].as_i64()?,
+                        field == "command_correction",
+                    )
+                {
+                    return None;
+                }
+                Some((good.reference(), observed_fixture.then_some(t)))
             };
-            let reference = eligible().ok_or(CoreError::Refused(code))?;
+            let (reference, diagnostic) = eligible().ok_or(CoreError::Refused(code))?;
+            if let Some(t) = diagnostic {
+                out[t]["diagnostic_for"] = check["tool_call_ref"].clone();
+                out[t]["outcome"] = json!("unverified");
+                out[t]["evidence_strength"] = json!("none");
+                out[t]["blocker"] = json!(
+                    "The repeated diagnostic observed the same output. Its revised expectation needs independent contract or fixture evidence."
+                );
+                out[t].as_object_mut().unwrap().remove("revision_binding");
+            }
             for key in ["closed_by", "retracted_by", "superseded_by"] {
                 out[index].as_object_mut().unwrap().remove(key);
             }
@@ -1329,7 +1433,7 @@ mod tests {
                 "conclusion" => output["conclusion"] = json!("failure"),
                 "cwd" => runs[4].receipt["cwd"] = json!("/other"),
                 "truncated" => runs[3].receipt["output_truncated"] = json!(true),
-                "mandatory" => runs[2].receipt["required_workflow_query"] = json!(true),
+                "mandatory" => runs[2].receipt["required_plan_check"] = json!(true),
                 "runtime" => runs[2].receipt["runtime_verification"] = json!(true),
                 "digest" => runs[4].receipt["revision_digest"] = Value::Null,
                 "unverified_dispatch" => runs[1].output_verified = false,
@@ -1566,17 +1670,22 @@ mod tests {
             ("incomplete", false),
             ("zero_exit", false),
             ("empty", false),
+            ("project_test", false),
+            ("mandatory", false),
         ] {
             let mut runs = vec![run(
                 "one",
                 1,
-                1,
+                22,
                 json!(["curl", "--fail", "https://invalid.test"]),
-                "404",
+                "curl: (22) The requested URL returned error: 404",
             )];
             let mut c = check("failed", "one");
+            runs[0].receipt["verified_output_body"] = json!(true);
             c["probe_withdrawn"] = json!("Expected exploratory 404");
             match case {
+                "project_test" => runs[0].receipt["argv"] = json!(["npm", "test"]),
+                "mandatory" => runs[0].receipt["required_plan_check"] = json!(true),
                 "unknown" => runs.clear(),
                 "incomplete" => runs[0].output_verified = false,
                 "zero_exit" => runs[0].receipt["exit_code"] = json!(0),
@@ -1596,6 +1705,75 @@ mod tests {
     const GOOD: &str = "import re; re.search('subject', 'subject')";
     const ERROR: &str =
         "Traceback:\n  File \"<string>\", line 1\nre.error: missing ), unterminated subpattern\n";
+    #[test]
+    fn reviewer_fixture_correction_preserves_history_without_verifying_the_new_expectation() {
+        let assertion = "    assert value == (('a', 1) if label else ('b', 2))";
+        let source = format!(
+            "import subprocess\nfor label in [1, 0]:\n    child = subprocess.run(['fixture-cli'], check=True)\n    value = child.returncode\n    print(label, value)\n{assertion}"
+        );
+        let corrected = source.replace("('b', 2)", "('c', 3)");
+        let observed = "first a 1\nsecond c 3\n";
+        let error = format!(
+            "Traceback (most recent call last):\n  File \"<string>\", line 6, in <module>\n{assertion}\nAssertionError\n{observed}"
+        );
+        for case in [
+            "valid",
+            "mandatory",
+            "changed_output",
+            "changed_project",
+            "missing_output",
+            "execution",
+            "changed_command",
+        ] {
+            let mut runs = vec![
+                run("bad", 1, 1, python(&source), &error),
+                run("good", 2, 0, python(&corrected), observed),
+                run("mandatory", 3, 0, json!(["npm", "test"]), "pass"),
+            ];
+            for r in &mut runs {
+                r.receipt["verified_output_body"] = json!(true);
+                r.receipt["probe_checkout_unchanged"] = json!(true);
+            }
+            match case {
+                "mandatory" => runs[0].receipt["required_plan_check"] = json!(true),
+                "changed_output" => runs[1].receipt["output"] = json!("other"),
+                "changed_project" => runs[1].receipt["probe_checkout_unchanged"] = json!(false),
+                "missing_output" => runs[1].receipt["verified_output_body"] = json!(false),
+                "changed_command" => {
+                    runs[1].receipt["argv"] =
+                        python(&corrected.replace("fixture-cli", "another-cli"))
+                }
+                _ => (),
+            }
+            let mut checks = vec![
+                check("failed", "bad"),
+                check("passed", "good"),
+                check("passed", "mandatory"),
+            ];
+            checks[2]["name"] = json!("project contract");
+            checks[0]["invocation_error"] =
+                json!({"corrected_by":"good","reason":"Exploratory expectation was unsupported"});
+            let result = evaluate_with_review(&checks, &runs, Some(DIGEST), case != "execution");
+            if case == "valid" {
+                let out = result.unwrap();
+                assert_eq!(out[0]["outcome"], "failed");
+                assert_eq!(out[0]["retracted_by"], "good");
+                assert_eq!(out[1]["outcome"], "unverified");
+                assert_eq!(out[2]["evidence_strength"], "verified");
+                let restored = reevaluate_recorded(&out, &runs, Some(DIGEST), true).unwrap();
+                assert_eq!(restored[1]["diagnostic_for"], "bad");
+                runs[1].output_verified = false;
+                assert!(reevaluate_recorded(&out, &runs, Some(DIGEST), true).is_err());
+            } else {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    "invalid_check_retraction",
+                    "{case}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn supported_correction_shapes_table() {
         for (bad, good, output) in [

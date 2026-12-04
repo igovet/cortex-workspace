@@ -1704,6 +1704,8 @@ for exact paths, artifact-test limits and the next upstream-fix decision.
 
 ## Current ACP boundary (1.0.6)
 
+Withdrawing an exploratory reviewer assertion requires bound runtime observations. A changed fixture expectation supplies no independent evidence that the checked behavior meets its contract.
+
 The public preset ships portable routing and auxiliary model identities.
 Startup seeds auxiliary choices on a fresh install. Apply preset creates a
 missing auxiliary file and preserves existing owner bytes. Each model call

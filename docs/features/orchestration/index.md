@@ -1373,6 +1373,8 @@ outcome and the overall outcome of the earlier assignment remain distinct.
   it equals the closing ref derived again from the runtime's own receipts, so a
   retained result without it, or with a forged one, still fails. A stored `retracted_by` is accepted the same way, only when it equals the retraction derived from the receipts.
 
+A reviewer may cite a failed fixture comparison and its later corrected invocation together. When the checkout and observed output match and only the final expected pair changed, the runtime retains the original assertion failure and records the revised expectation as unverified. Mandatory checks retain their own receipts.
+
 Runtime verification follows the same rule: completion requires the *latest*
 `VERIFICATION_PASSED`/`VERIFICATION_FAILED` event to be a pass for the current
 revision. A failed verification recorded after an earlier pass is the current

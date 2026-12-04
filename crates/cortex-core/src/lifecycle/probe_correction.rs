@@ -614,6 +614,139 @@ fn script_correction(bad: &[String], good: &[String], output: &str, exit: i64) -
                 .is_some_and(|s| !s.is_empty())
         })
 }
+/// A diagnostic wrapper can observe project code, so changing its expected
+/// value can only withdraw the interpretation. It cannot certify the new value.
+pub(super) fn fixture_observation(
+    bad: &[String],
+    good: &[String],
+    failure: &str,
+    observed: &str,
+) -> bool {
+    let (Some(before), Some(after)) = (probe_source(bad), probe_source(good)) else {
+        return false;
+    };
+    if bad[..bad.len() - 1] != good[..good.len() - 1]
+        || before == after
+        || observed.trim().is_empty()
+        || !failure.starts_with("Traceback (most recent call last):\n")
+        || failure.matches("  File ").count() != 1
+    {
+        return false;
+    }
+    let Some((trace, repeated)) = failure.split_once("\nAssertionError\n") else {
+        return false;
+    };
+    if observed != repeated {
+        return false;
+    }
+    let (Ok((mut original, old)), Ok((corrected, new))) = (parse(before), parse(after)) else {
+        return false;
+    };
+    if old.test_import || new.test_import || old.nodes > 768 || new.nodes > 768 {
+        return false;
+    }
+    fn expectation(tree: &mut Tree) -> Option<&mut ast::Expr<()>> {
+        let ast::Stmt::For(rows) = tree.last_mut()? else {
+            return None;
+        };
+        let [
+            ast::Stmt::Assign(call),
+            ast::Stmt::Assign(_),
+            ast::Stmt::Expr(print),
+            ast::Stmt::Assert(assertion),
+        ] = rows.body.as_mut_slice()
+        else {
+            return None;
+        };
+        if !rows.orelse.is_empty() || assertion.msg.is_some() {
+            return None;
+        }
+        let ast::Expr::Call(call) = &*call.value else {
+            return None;
+        };
+        if !matches!(&*call.func,ast::Expr::Attribute(a) if a.attr.as_str()=="run" && matches!(&*a.value,ast::Expr::Name(n) if n.id.as_str()=="subprocess"))
+            || !call.keywords.iter().any(|k| k.arg.as_ref().is_some_and(|s|s.as_str()=="check") && matches!(&k.value,ast::Expr::Constant(c) if c.value==ast::Constant::Bool(true))) {return None;}
+        if !matches!(&*print.value,ast::Expr::Call(c) if matches!(&*c.func,ast::Expr::Name(n) if n.id.as_str()=="print"))
+        {
+            return None;
+        }
+        let ast::Expr::Compare(c) = &mut *assertion.test else {
+            return None;
+        };
+        if c.ops != [ast::CmpOp::Eq] || c.comparators.len() != 1 {
+            return None;
+        }
+        let ast::Expr::IfExp(branch) = c.comparators.first_mut()? else {
+            return None;
+        };
+        let ast::Expr::Tuple(tuple) = &*branch.orelse else {
+            return None;
+        };
+        if tuple.elts.len()!=2 || !tuple.elts.iter().all(|e|matches!(e,ast::Expr::Constant(c) if matches!(&c.value,ast::Constant::Str(_) | ast::Constant::Int(_)))) {return None;}
+        Some(&mut branch.orelse)
+    }
+    let mut other = corrected.clone();
+    let (Some(old), Some(new)) = (expectation(&mut original), expectation(&mut other)) else {
+        return false;
+    };
+    if old == new {
+        return false;
+    }
+    *old = new.clone();
+    let Some((line, source)) = before
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .last()
+    else {
+        return false;
+    };
+    original == corrected
+        && trace.lines().nth(1)
+            == Some(format!("  File \"<string>\", line {}, in <module>", line + 1).as_str())
+        && trace
+            .lines()
+            .nth(2)
+            .is_some_and(|l| l.trim() == source.trim())
+}
+
+pub(super) fn standalone_withdrawal(argv: &[String], output: &str, code: i64) -> bool {
+    if let [cmd, flag, url] = argv {
+        if cmd == "curl" && flag == "--fail" && url.starts_with("https://") {
+            return code == 22
+                && output
+                    .trim_end()
+                    .ends_with("The requested URL returned error: 404");
+        }
+    }
+    let Some(source) = probe_source(argv) else {
+        return false;
+    };
+    let Ok((tree, _)) = parse(source) else {
+        return false;
+    };
+    let [ast::Stmt::Import(import), ast::Stmt::Expr(expr)] = tree.as_slice() else {
+        return false;
+    };
+    let ast::Expr::Call(call) = &*expr.value else {
+        return false;
+    };
+    code == 1
+        && import.names.len() == 1
+        && import.names[0].name.as_str() == "re"
+        && import.names[0].asname.is_none()
+        && matches!(&*call.func,ast::Expr::Attribute(a) if matches!(&*a.value,ast::Expr::Name(n) if n.id.as_str()=="re") && matches!(a.attr.as_str(),"search"|"compile"|"match"|"fullmatch"))
+        && call.keywords.is_empty()
+        && call
+            .args
+            .iter()
+            .all(|a| matches!(a,ast::Expr::Constant(c) if matches!(&c.value,ast::Constant::Str(_))))
+        && output
+            .lines()
+            .last()
+            .is_some_and(|l| l.starts_with("re.error: ") || l.starts_with("re.PatternError: "))
+}
+
 pub(super) fn eligible(
     bad: &[String],
     good: &[String],

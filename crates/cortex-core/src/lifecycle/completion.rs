@@ -4933,8 +4933,8 @@ pub fn complete_tx(
             return refuse("completion_answer_missing");
         }
     } else {
-        let mut nodes=db.prepare("SELECT status,result_json,assignment_ref,node_id FROM runtime_nodes WHERE task_id=? AND revision=? ORDER BY rowid")?
-            .query_map((task,revision),|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?)))?.collect::<Result<Vec<_>,_>>()?;
+        let mut nodes=db.prepare("SELECT status,result_json,assignment_ref,node_id,stage FROM runtime_nodes WHERE task_id=? AND revision=? ORDER BY rowid")?
+            .query_map((task,revision),|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)))?.collect::<Result<Vec<_>,_>>()?;
         // A plan is judged by its newest review: every earlier plan review was
         // superseded by the revision that followed it, so its node and checks no
         // longer decide completion.
@@ -4951,7 +4951,7 @@ pub fn complete_tx(
         if nodes.is_empty()
             || nodes
                 .iter()
-                .any(|(s, r, _, _)| s != "completed" || r.is_none())
+                .any(|(s, r, _, _, _)| s != "completed" || r.is_none())
         {
             return refuse("completion_nodes_incomplete");
         }
@@ -4967,13 +4967,13 @@ pub fn complete_tx(
             }
         }
         let mut reviewed_replacement = false;
-        for (_, r, assignment, _) in nodes {
+        for (_, r, assignment, _, stage) in nodes {
             let v: Value = serde_json::from_str(&r.unwrap())?;
             if let Some(checks) = v["checks"].as_array() {
                 let mut runs = assignment_runs(db, task, assignment.as_deref(), snapshot)?;
                 super::worker_checks::accept_recorded_bindings(db, task, checks, &mut runs)?;
                 let mut current =
-                    super::worker_checks::evaluate(checks, &runs, v["project_digest"].as_str())?;
+                    super::worker_checks::reevaluate_recorded(checks, &runs, v["project_digest"].as_str(), stage == "review")?;
                 if let Some(a) = assignment.as_deref() {
                     super::worker_checks::attribute_foreign(db, task, a, &mut current, &runs)?;
                 }
@@ -5021,6 +5021,12 @@ pub fn complete_tx(
                         {
                             return refuse("completion_unresolved_worker_check");
                         }
+                        continue;
+                    }
+                    if stage == "review" && check["outcome"] == "unverified"
+                        && check["diagnostic_for"].is_string() && check["diagnostic_for"] == now["diagnostic_for"]
+                        && now["outcome"] == "unverified"
+                    {
                         continue;
                     }
                     if matches!(check["outcome"].as_str(), Some("not_run" | "unverified")) {

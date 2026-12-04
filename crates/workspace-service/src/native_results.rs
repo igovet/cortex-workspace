@@ -348,7 +348,9 @@ fn validate_result_with(
         && args["blocker"]["detail"]
             .as_str()
             .is_some_and(|detail| !detail.trim().is_empty());
-    let mut checks = match worker_checks::evaluate(&all, &runs, checkout_digest) {
+    let mut checks = match worker_checks::evaluate_with_review(
+        &all, &runs, checkout_digest, i.stage.as_deref() == Some("review"),
+    ) {
         Ok(checks) => checks,
         Err(error)
             if matches!(
@@ -3044,6 +3046,100 @@ mod refusal_limit_tests {
             session: None,
         };
         (root, store, c, i)
+    }
+
+    #[tokio::test]
+    async fn reviewer_submission_keeps_a_revised_fixture_expectation_unverified() {
+        use std::io::Write;
+        let (root, store, _, _) = fixture("review");
+        let owner = cortex_core::ownership::OwnerEpoch {
+            owner: "owner".into(),
+            epoch: 1,
+        };
+        let c = store.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='REVIEWING', revision=1, plan_json='{}' WHERE task_id='t'", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'review','worker-code-reviewer','Review','[]','[]','review','running','a',NULL)", [])?;
+            channels::issue_tx(db,"t",&owner,channels::Principal::Worker {assignment:"a"})
+        }).unwrap();
+        store
+            .write(|db| channels::bind_session_tx(db, &c, "review-fixture"))
+            .unwrap();
+        let identity = store
+            .read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))
+            .unwrap();
+        let probe = "import subprocess\nfor label in [1, 0]:\n    child = subprocess.run(['true'], check=True)\n    value = ('a', label)\n    print(label, value)\n    assert value == (('a', 1) if label else ('b', 0))";
+        let evidence = crate::native_effects::observe(root.clone()).await.unwrap();
+        let out = store.key().directory().join("t/.native-output");
+        cortex_core::store::locks::private_directory(out.parent().unwrap(), true).unwrap();
+        cortex_core::store::locks::private_directory(&out, true).unwrap();
+        let mut checks = vec![];
+        for (id, source) in [
+            ("bad", probe.to_owned()),
+            ("good", probe.replace("('b', 0)", "('a', 0)")),
+        ] {
+            let argv = ["python3", "-c", &source];
+            let run = std::process::Command::new(argv[0])
+                .args(&argv[1..])
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            let exit = run.status.code().unwrap();
+            assert_eq!(exit, if id == "bad" { 1 } else { 0 });
+            let body = String::from_utf8([run.stderr, run.stdout].concat()).unwrap();
+            let reference = format!("native-command:{id}");
+            let receipt = json!({"tool_call_ref":reference,"argv":argv,"cwd":root,"profile":"development",
+                "complete":true,"settled":true,"exit_code":exit,"failure":null,"large_output_id":id,
+                "output":body,"byte_count":body.len(),"revision_digest":evidence.project_digest});
+            let filename = format!("{id}.bin");
+            cortex_core::store::locks::open_private(&out.join(&filename), true, false)
+                .unwrap()
+                .write_all(body.as_bytes())
+                .unwrap();
+            store.write(|db| {
+                db.execute("INSERT INTO large_outputs VALUES (?,'t',?,'terminal',?,?,?,0,?,NULL,NULL,'fixture')",
+                    (id,&c.channel_id,crate::native_project::digest(body.as_bytes()), filename,body.len() as i64,exit))?;
+                db.execute("INSERT INTO runtime_requests VALUES ('t',?,?,'command_run','bound',?)",
+                    (id,&c.channel_id,receipt.to_string()))?;
+                db.execute("INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+                    VALUES('t','NATIVE_COMMAND_FINISHED','runtime',?,'now')",
+                    [json!({"receipt":{"tool_call_ref":reference,"observation":{"changed_paths_complete":true,"changed_paths":[]}}}).to_string()])?;
+                Ok(())
+            }).unwrap();
+            checks.push(
+                json!({"name":"ad hoc fixture comparison","tool_call_ref":reference,
+                "outcome":if exit == 0 {"passed"} else {"failed"}}),
+            );
+        }
+        checks[0]["invocation_error"] = json!({"corrected_by":"native-command:good","reason":"The original diagnostic expectation lacked independent support."});
+        let args = json!({"report":"# Independent review\n\nFixture observations are attached.","summary":"Fixture observations.",
+            "checks":checks,"verdict":"APPROVE","goal_coverage":[]});
+        let normalized = validate_result(&store, &c, &identity, &args, &evidence).unwrap();
+        assert_eq!(normalized[0]["retracted_by"], "native-command:good");
+        assert_eq!(normalized[1]["outcome"], "unverified");
+        let mut changes = args.clone();
+        changes["verdict"] = json!("REQUEST_CHANGES");
+        assert_eq!(
+            validate_result(&store, &c, &identity, &changes, &evidence).unwrap()[0]
+                ["current_outcome"],
+            "retracted"
+        );
+        store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET plan_json=? WHERE task_id='t'",
+                    [json!({"verification":[["python3","-c",probe]]}).to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            validate_result(&store, &c, &identity, &args, &evidence)
+                .unwrap_err()
+                .code(),
+            "invalid_check_retraction"
+        );
+        drop(store);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test]

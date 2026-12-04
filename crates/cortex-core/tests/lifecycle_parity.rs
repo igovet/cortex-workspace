@@ -2008,14 +2008,15 @@ fn resolved_check_history_is_rederived_at_completion() {
             s.write(|db| {
                 for (reference,code,source) in [("bad",1,bad_source),("good",0,if kind=="closed" {bad_source} else {good_source})] {
                     let body=if code==1 {output} else {""};
+                    let hash = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(body.as_bytes()));
                     let receipt=json!({"tool_call_ref":reference,"argv":["python3","-B","-c",source],
                         "cwd":"/fixture","profile":"development","complete":true,"exit_code":code,
                         "failure":null,"revision_digest":"a".repeat(64),"large_output_id":reference,
                         "output":body,"byte_count":body.len()});
                     db.execute("INSERT INTO runtime_requests VALUES ('t',?,'c','command_run','bound',?)",(reference,receipt.to_string()))?;
                     db.execute("INSERT INTO large_outputs VALUES (?,'t','c','terminal',?,'fixture',?,0,?,NULL,NULL,'now')",
-                        (reference,"b".repeat(64),body.len() as i64,code))?;
-                    e.artifacts.insert(reference.into(),"b".repeat(64));
+                        (reference,&hash,body.len() as i64,code))?;
+                    e.artifacts.insert(reference.into(),hash);
                 }
                 Ok(())
             }).unwrap();
