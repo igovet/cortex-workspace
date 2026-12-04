@@ -77,20 +77,31 @@ await main(async () => {
       await sleep(.3);
       results.pressReleased = await measure(selector);
     }
-    // Real XTEST input grabs the scrollbar, rather than calling its handlers.
-    assert.ok(have("xdotool"), "XTEST pointer driver unavailable");
-    const xy = await js("const r=b.getBoundingClientRect();return [Math.round(r.right-5),Math.round(r.bottom-80)];");
-    xdotool("mousemove", xy[0], xy[1], "mousedown", "1");
-    await sleep(.1);
-    const dragTop = await js("return b.scrollTop;");
-    await js("fixture.stream();fixture.append();");
-    await sleep(.15);
-    results.dragAppendDelta = (await js("return b.scrollTop;")) - dragTop;
-    xdotool("mousemove", xy[0], xy[1] - 120);
-    await sleep(.15);
-    const moved = await js("return b.scrollTop;");
-    xdotool("mouseup", "1");
-    results.dragMoved = Math.abs(moved - dragTop);
+    // At the end, the thumb is at the bottom of the track. A WebKit overlay
+    // can expose no gutter here; use the wheel and check the same incoming rows.
+    const [x, y, gutter] = await js("const r=b.getBoundingClientRect(),width=b.offsetWidth-b.clientWidth;return [Math.round(r.right-width/2),Math.round(r.bottom-12),width];");
+    if (gutter > 0) {
+      xdotool("mousemove", ox + x, oy + y, "mousedown", "1");
+      try {
+        await sleep(.1);
+        const dragTop = await js("return b.scrollTop;");
+        await js("fixture.stream();fixture.append();");
+        await sleep(.15);
+        results.dragAppendDelta = (await js("return b.scrollTop;")) - dragTop;
+        xdotool("mousemove", ox + x, oy + y - 120);
+        await sleep(.15);
+        results.dragMoved = Math.abs((await js("return b.scrollTop;")) - dragTop);
+      } finally { xdotool("mouseup", "1"); }
+    } else {
+      const prior = await js("return b.scrollTop;");
+      xdotool("mousemove", ox + at[0], oy + at[1], "click", "--repeat", "5", "--delay", "40", "4");
+      await sleep(.6);
+      const reading = await js("return b.scrollTop;");
+      results.wheelMoved = prior - reading;
+      await js("fixture.stream();fixture.append();");
+      await sleep(.2);
+      results.wheelAppendDelta = (await js("return b.scrollTop;")) - reading;
+    }
     // Frame intervals while content grows; no timing claim inferred from exit code.
     await js("window.frames=null;const intervals=[];let i=0,last=performance.now();const tick=t=>{intervals.push(t-last);last=t;if(i%20===0)fixture.stream();if(++i<120)requestAnimationFrame(tick);else frames=intervals;};requestAnimationFrame(tick);");
     await wait("Array.isArray(window.frames)");
@@ -105,7 +116,8 @@ await main(async () => {
       assert.ok(Math.abs(results.reading.topDelta) <= 1 && Math.abs(results.reading.anchorDelta) <= 1, text);
       assert.ok(Math.abs(results.expand.anchorDelta) <= 1, text);
       assert.ok(results.resumed.bottom <= 1, text);
-      assert.ok(Math.abs(results.dragAppendDelta) <= 1 && results.dragMoved > 5, text);
+      if (gutter > 0) assert.ok(Math.abs(results.dragAppendDelta) <= 1 && results.dragMoved > 5, text);
+      else assert.ok(Math.abs(results.wheelAppendDelta) <= 1 && results.wheelMoved > 5, text);
       assert.ok(results.pressPinned && results.pressPinned.bottom <= 1 && results.pressReleased.bottom <= 1 && results.pressReleased.following, "press in the text: " + text);
       assert.ok(geometryOk(results.geometryEnd) && geometryOk(results.geometryReading) && results.geometryEnd.bottom <= 1 && !results.geometryEnd.pill && results.geometryReading.pill, "feed and dock: " + text);
     }
