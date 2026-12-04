@@ -5202,7 +5202,9 @@ async fn binary_journey(scenario: &str) {
     }
     let wrapper = f.0.join("bin/fixture-engine");
     let peer = std::env::current_exe().unwrap();
-    let restart_peer = if delayed_exit || matches!(scenario, "hold" | "hold-ambiguous") {
+    let restart_peer = if delayed_exit
+        || matches!(scenario, "question" | "question-term" | "hold" | "hold-ambiguous")
+    {
         " codex-acp-fixture-restart"
     } else {
         ""
