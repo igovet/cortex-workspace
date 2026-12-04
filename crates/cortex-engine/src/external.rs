@@ -7,6 +7,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::os::unix::process::CommandExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -16,7 +17,6 @@ use std::{
     },
     time::Duration,
 };
-use std::os::unix::process::CommandExt;
 use tokio::{
     io::{AsyncReadExt, BufReader},
     process::{ChildStdin, ChildStdout, Command},
@@ -320,29 +320,38 @@ impl ExternalProxy {
         // inside that sandbox, where its user-manager/D-Bus connection may be
         // unavailable, and would not constrain the eventual payload. The
         // uncontained registry route is the one eligible for the host scope.
-        let (mut command, scoped) = if containment.is_some() {
-            (std::process::Command::new(&spec.executable), false)
-        } else {
-            crate::process_scope::launcher_for_environment(
-                &spec.executable,
-                spec.environment.contains_key("XDG_RUNTIME_DIR")
-                    && spec.environment.contains_key("DBUS_SESSION_BUS_ADDRESS"),
-            )
-        };
-        let contained = containment.is_some();
-        if let Some(containment) = containment {
+        let mut command = if let Some(containment) = containment {
+            let mut command = std::process::Command::new(&spec.executable);
+            command.env_clear().envs(&spec.environment);
             unsafe {
                 command.pre_exec(move || containment.enter());
             }
-        }
-        command
-            .args(&spec.args)
-            .current_dir(&spec.cwd)
-            .env_clear()
-            .envs(&spec.environment);
-        if !contained {
-            crate::process_scope::apply_launcher_transport_env(&mut command, scoped);
-        }
+            command
+        } else if spec.environment.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "HOME"
+                    | "PATH"
+                    | "LANG"
+                    | "LC_ALL"
+                    | "LC_CTYPE"
+                    | "TZ"
+                    | "TMPDIR"
+                    | "USER"
+                    | "LOGNAME"
+                    | "DBUS_SESSION_BUS_ADDRESS"
+                    | "XDG_RUNTIME_DIR"
+            ) || (known_server && key == "CBM_ALLOWED_ROOT")
+        }) {
+            crate::process_scope::launcher_for_environment(&spec.executable, &spec.environment)
+        } else {
+            // A registry server can specify an arbitrary environment. Such
+            // values may alter the launcher itself; pass them only to the server.
+            let mut command = std::process::Command::new(&spec.executable);
+            command.env_clear().envs(&spec.environment);
+            command
+        };
+        command.args(&spec.args).current_dir(&spec.cwd);
         let mut command = Command::from(command);
         let mut child = command
             .stdin(std::process::Stdio::piped())

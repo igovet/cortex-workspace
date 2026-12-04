@@ -58,6 +58,143 @@ async fn launch(mode: &str) -> Engine {
     .await
     .unwrap()
 }
+/// Run explicitly on a host with a user manager. The ordinary suite also
+/// exercises the direct fallback when that manager is unavailable.
+#[tokio::test]
+#[ignore = "requires a live user systemd with delegated memory controller"]
+async fn real_engine_scope_preserves_payload_and_stops_one_process_group() {
+    use std::{fs, path::Path};
+    const LITERAL: &str = "${DBUS_SESSION_BUS_ADDRESS+x}:$HOME";
+    let cgroup = |pid| fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    let coordinator = cgroup(std::process::id());
+    let mut launch_spec = spec("scope-group-fixture", EngineKind::Codex);
+    launch_spec.args.push(LITERAL.into());
+    launch_spec
+        .base_environment
+        .insert("LANG".into(), "C".into());
+    launch_spec
+        .base_environment
+        .insert("PATH".into(), "/usr/bin:/bin".into());
+    let expected = launch_spec.launch_environment().unwrap();
+    let policy = Arc::new(Policy {
+        calls: AtomicUsize::new(0),
+        option: "yes",
+    });
+    let first = Engine::launch(launch_spec.clone(), policy.clone())
+        .await
+        .unwrap();
+    let second = Engine::launch(launch_spec, policy).await.unwrap();
+    first.initialize(D).await.unwrap();
+    second.initialize(D).await.unwrap();
+    let first_scope = cgroup(first.pid());
+    let second_scope = cgroup(second.pid());
+    assert_ne!(first_scope, second_scope);
+    assert_ne!(first_scope, coordinator);
+    assert_ne!(second_scope, coordinator);
+    for (peer, path) in [(&first, &first_scope), (&second, &second_scope)] {
+        let pid = peer.pid();
+        assert_eq!(
+            fs::read_link(format!("/proc/{pid}/exe")).unwrap(),
+            Path::new(env!("CARGO_BIN_EXE_fake-engine"))
+                .canonicalize()
+                .unwrap()
+        );
+        assert_eq!(unsafe { libc::getpgid(pid as i32) }, pid as i32);
+        let scope = path.trim().strip_prefix("0::/").unwrap();
+        assert!(scope.ends_with(".scope"), "{scope}");
+        if let Some(unit) = coordinator
+            .trim()
+            .rsplit('/')
+            .next()
+            .filter(|s| s.ends_with(".service"))
+        {
+            let properties = std::process::Command::new("systemctl")
+                .args([
+                    "--user",
+                    "show",
+                    "-p",
+                    "BindsTo",
+                    "-p",
+                    "After",
+                    scope.rsplit('/').next().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(properties.status.success());
+            let text = std::str::from_utf8(&properties.stdout).unwrap();
+            for property in ["BindsTo=", "After="] {
+                assert!(text
+                    .lines()
+                    .filter_map(|line| line.strip_prefix(property))
+                    .any(|v| v.split_whitespace().any(|name| name == unit)));
+            }
+        }
+        let dir = Path::new("/sys/fs/cgroup").join(scope);
+        let high = fs::read_to_string(dir.join("memory.high"))
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap();
+        let max = fs::read_to_string(dir.join("memory.max"))
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap();
+        assert!(0 < high && high < max);
+        let argv = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        assert!(argv.split(|&b| b == 0).any(|s| s == LITERAL.as_bytes()));
+        let raw = fs::read(format!("/proc/{pid}/environ")).unwrap();
+        let actual: BTreeMap<String, String> = raw
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let (k, v) = std::str::from_utf8(s).unwrap().split_once('=').unwrap();
+                (k.to_owned(), v.to_owned())
+            })
+            .collect();
+        assert!(
+            actual == expected,
+            "unexpected payload environment keys: {:?}",
+            actual.keys()
+        );
+        println!("peer={pid} pgid={pid} cgroup={scope} memory.high={high} memory.max={max} env_keys={:?} argv_literal=true",actual.keys());
+    }
+    let descendant = fs::read_to_string(format!(
+        "/proc/{}/task/{}/children",
+        first.pid(),
+        first.pid()
+    ))
+    .unwrap();
+    let descendant = descendant.trim().parse::<i32>().unwrap();
+    assert_eq!(unsafe { libc::getpgid(descendant) }, first.pid() as i32);
+    let first_pid = first.pid();
+    first.shutdown().await.unwrap();
+    assert!(!Path::new(&format!("/proc/{first_pid}")).exists());
+    tokio::time::timeout(D, async {
+        while fs::read_to_string(format!("/proc/{descendant}/stat"))
+            .is_ok_and(|s| !s.rsplit_once(") ").unwrap().1.starts_with('Z'))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let session = second
+        .start_session(&std::env::current_dir().unwrap(), vec![], D)
+        .await
+        .unwrap();
+    assert_eq!(
+        second.prompt(&session, "after peer exit").await.unwrap()["stopReason"],
+        "end_turn"
+    );
+    assert_eq!(cgroup(std::process::id()), coordinator);
+    println!(
+        "coordinator={} first_group_stopped=true second_acp_prompt=end_turn",
+        coordinator.trim()
+    );
+    second.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn sessions_configure_stream_and_cancel_without_replay() {
     let e = launch("").await;

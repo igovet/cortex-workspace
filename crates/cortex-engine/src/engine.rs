@@ -624,20 +624,20 @@ impl Engine {
             config["model_instructions_file"] = json!(path);
             env.insert(crate::environment::CODEX_CONFIG.into(), config.to_string());
         }
-        let (mut command, scoped) = match &confinement {
-            Some(view) => (view.command(&spec.executable, &spec.args), false),
+        let mut command = match &confinement {
+            Some(view) => {
+                let mut command = view.command(&spec.executable, &spec.args);
+                command.env_clear().envs(&env);
+                command
+            }
             None => {
-                let (mut command, scoped) = crate::process_scope::launcher_for_environment(
-                    &spec.executable,
-                    env.contains_key("XDG_RUNTIME_DIR")
-                        && env.contains_key("DBUS_SESSION_BUS_ADDRESS"),
-                );
+                let mut command =
+                    crate::process_scope::launcher_for_environment(&spec.executable, &env);
                 command.args(&spec.args);
-                (command, scoped)
+                command
             }
         };
-        command.current_dir(&spec.cwd).env_clear().envs(env);
-        crate::process_scope::apply_launcher_transport_env(&mut command, scoped);
+        command.current_dir(&spec.cwd);
         let mut command = Command::from(command);
         let mut child = command
             .stdin(std::process::Stdio::piped())

@@ -5,7 +5,7 @@
 //! stop the coordinator unit with it.  The capability probe uses the complete
 //! property set; a partial `systemd-run --scope` probe is not sufficient.
 
-use std::{path::Path, process::Command, sync::OnceLock};
+use std::{collections::BTreeMap, path::Path, process::Command, sync::OnceLock};
 
 const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
 
@@ -35,6 +35,7 @@ fn args(total: u64, unit: Option<&str>) -> Vec<String> {
         "--scope".into(),
         "--collect".into(),
         "--quiet".into(),
+        "--expand-environment=no".into(),
         "-p".into(),
         "OOMPolicy=continue".into(),
         "-p".into(),
@@ -76,45 +77,91 @@ fn available() -> bool {
     })
 }
 
-/// Select the scope only when the environment that will actually be passed to
-/// the child can reach the current user's manager. `Command::env_clear()` is
-/// applied by callers after this function returns, so probing the parent
-/// process alone is not sufficient.
+/// Keep the current user manager's transport on the scope client. The
+/// payload receives exactly its requested transport keys. A custom endpoint
+/// must neither select another manager nor appear in command-line arguments.
 pub(crate) fn launcher_for_environment(
     executable: &Path,
-    preserve_payload_transport: bool,
-) -> (Command, bool) {
-    if available() {
+    payload: &BTreeMap<String, String>,
+) -> Command {
+    let transport =
+        ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"].map(|key| (key, std::env::var_os(key)));
+    let custom = transport.iter().any(|(key, host)| {
+        payload
+            .get(*key)
+            .is_some_and(|value| Some(std::ffi::OsStr::new(value)) != host.as_deref())
+    });
+    if !custom && !payload.contains_key("INVOCATION_ID") && available() {
         let mut command = Command::new(SYSTEMD_RUN);
         command.args(args(mem_total().unwrap_or(0), service_unit().as_deref()));
-        command.arg("--").arg("/usr/bin/env");
-        if !preserve_payload_transport {
-            command.args(["-u", "DBUS_SESSION_BUS_ADDRESS", "-u", "XDG_RUNTIME_DIR"]);
+        command.args(["--", "/usr/bin/env", "-u", "INVOCATION_ID"]);
+        command.env_clear().envs(payload);
+        for (key, host) in transport {
+            if !payload.contains_key(key) {
+                if let Some(value) = host {
+                    command.env(key, value);
+                    command.args(["-u", key]);
+                }
+            }
         }
         command.arg(executable);
-        (command, true)
+        command
     } else {
-        (Command::new(executable), false)
-    }
-}
-
-/// `env_clear()` is intentionally applied by callers to the payload allowlist.
-/// Restore the two transport variables only on the systemd-run client itself;
-/// they are not placed in the payload environment or in argv.
-pub(crate) fn apply_launcher_transport_env(command: &mut Command, scoped: bool) {
-    if !scoped {
-        return;
-    }
-    for key in ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"] {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
-        }
+        let mut command = Command::new(executable);
+        command.env_clear().envs(payload);
+        command
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payload_receives_each_requested_transport_key_and_value_privately() {
+        let keys = ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"];
+        for custom in [false, true] {
+            for mask in 0..4 {
+                let mut payload = BTreeMap::new();
+                for (i, key) in keys.iter().enumerate() {
+                    if mask & (1 << i) != 0 {
+                        if custom {
+                            payload.insert((*key).to_owned(), format!("custom-{i}-private"));
+                        } else if let Ok(value) = std::env::var(key) {
+                            payload.insert((*key).to_owned(), value);
+                        }
+                    }
+                }
+                let exe = Path::new("/usr/bin/env");
+                let mut command = launcher_for_environment(exe, &payload);
+                let direct = custom && mask != 0;
+                if direct {
+                    assert_eq!(command.get_program(), exe);
+                } else if available() {
+                    assert_eq!(command.get_program(), SYSTEMD_RUN);
+                }
+                assert!(command.get_args().all(|arg| payload
+                    .values()
+                    .all(|v| arg.to_str().is_none_or(|a| !a.contains(v.as_str())))));
+                let out = command.arg("-0").output().unwrap();
+                assert!(out.status.success());
+                let expected: std::collections::BTreeSet<_> = payload
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}").into_bytes())
+                    .collect();
+                let actual: std::collections::BTreeSet<_> = out
+                    .stdout
+                    .split(|b| *b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(<[u8]>::to_vec)
+                    .collect();
+                assert!(
+                    actual == expected,
+                    "transport mismatch for mask {mask}, custom={custom}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn full_scope_contains_resource_and_lifetime_guards() {

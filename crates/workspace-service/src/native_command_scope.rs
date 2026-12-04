@@ -34,6 +34,7 @@ pub(crate) fn scope_args(mem_total: u64, service_unit: Option<&str>) -> Vec<Stri
         "--scope",
         "--collect",
         "--quiet",
+        "--expand-environment=no",
         // The supervisor must survive its payload being OOM-killed to report it.
         "-p",
         "OOMPolicy=continue",
@@ -175,6 +176,7 @@ mod tests {
     fn scope_limits_are_generous_and_bound_to_the_service() {
         let args = scope_args(100_000_000_000, Some("cortex-workspace.service")).join(" ");
         assert!(args.contains("--user --scope --collect"));
+        assert!(args.contains("--expand-environment=no"));
         assert!(args.contains("MemoryHigh=60000000000"));
         assert!(args.contains("MemoryMax=75000000000"));
         assert!(args.contains("OOMPolicy=continue"));

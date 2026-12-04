@@ -712,6 +712,8 @@ pub async fn main() {
             .unwrap();
         return;
     }
+    let _scope_descendant = (mode == "scope-group-fixture").then(||
+        std::process::Command::new("/bin/sleep").arg("120").spawn().unwrap());
     let mut servers = HashMap::new();
     let mut external_entries = HashMap::new();
     // Each session's `session/new` `_meta`, checked by the `session-meta:` prompts.

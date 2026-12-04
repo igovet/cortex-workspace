@@ -79,6 +79,11 @@ finishes. A queued task rechecks about once a second and revalidates authority
 before launch. Short-text helpers return a retryable resource refusal when
 admission is unavailable.
 
+Where the user systemd manager supports the resource and lifetime properties,
+ordinary engine processes start in separate scopes bound to the service. Their
+Codex App Server and helpers inherit that engine scope. Launch arguments keep
+literal dollar signs, and each payload retains its prepared environment.
+
 The budget limits start concurrency. Running commands retain their existing
 allocation and can continue under pressure. Arbitrary scripts can hide what they will
 run, and programs outside the runtime's launch paths are not controlled.

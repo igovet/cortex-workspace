@@ -185,7 +185,7 @@ fn coerced_locale() -> Option<&'static str> {
 async fn checked(binary: &OsString, args: &[String]) -> io::Result<String> {
     // Python subprocess.run inherits the launcher environment/cwd and stdin,
     // captures both streams, restores SIGPIPE/SIGXFSZ, and kills/reaps on timeout.
-    let mut c = Command::from(crate::native_command_scope::launcher(Path::new(binary)));
+    let mut c = Command::new(binary);
     c.env_remove(CODEX_MCP_SERVERS);
     if let Some(locale) = coerced_locale() {
         c.env("LC_CTYPE", locale);
@@ -502,10 +502,8 @@ pub fn run(args: Vec<OsString>) -> i32 {
         eprintln!("{FAILURE}");
         return 65;
     };
-    // Keep the long-lived App Server in its own transient scope.  A model engine
-    // may allocate heavily or be OOM-killed; that must not take the coordinator
-    // cgroup (or unrelated workers) with it.
-    let mut command = crate::native_command_scope::launcher(Path::new(&binary));
+    // The adapter and its App Server share the engine launcher's resource scope.
+    let mut command = std::process::Command::new(binary);
     // The relays are now App Server config layers; no model-run command inherits them.
     command.args(argv).env_remove(CODEX_MCP_SERVERS);
     if let Some(locale) = coerced_locale() {

@@ -4090,6 +4090,8 @@ dialog program is available, nothing is added. `sudo` never works inside the
 command sandbox: Landlock requires no_new_privs, which setuid programs refuse. A
 writing worker's command that needs root runs on the host instead (next section).
 
+Unconfined ACP engine launches use a transient user scope when the full property set is supported. A confined engine or MCP server keeps its existing confinement launcher. For uncontained MCP servers, a custom D-Bus or runtime endpoint or arbitrary registry environment uses the direct route. The scope client uses the owner’s manager connection, removes unrequested transport keys and its generated invocation identifier before exec, and disables systemd argument expansion.
+
 Each supervised command also runs in its own transient systemd user scope (`systemd-run --user --scope`, bound to the service unit), a sibling of the service cgroup, with `MemoryHigh` at 60% and `MemoryMax` at 75% of RAM and `OOMPolicy=continue`. A runaway command is throttled or OOM-killed alone and cannot stall the service; the command settles as a normal failed command (`failure: out_of_memory`, with an "out of memory (N GB)" line in its output) and the task continues. The Landlock ruleset is unchanged. Without a usable `systemd-run` (no user bus) commands launch directly in the service cgroup as before.
 
 <a id="owner-password-for-sudo-askpass-and-host-rerouting"></a>
