@@ -599,8 +599,20 @@ fn reconciliation_fixture(mode: &str, scenario: &str, context: &Value) -> Option
             .as_str()
             .unwrap()
             .contains("Never lose constraint α"));
+        let revised = context["retained_user_messages"]
+            .as_array()
+            .is_some_and(|messages| {
+                messages
+                    .iter()
+                    .any(|message| message["text"] == "Owner review feedback")
+            });
+        let text = if revised {
+            "Owner review feedback addressed."
+        } else {
+            "Owner decision explained."
+        };
         return Some(
-            json!({"name":"answer_submit","arguments":{"text":"Owner decision explained.","not_verified":gap,"request_key":"released-answer"}}),
+            json!({"name":"answer_submit","arguments":{"text":text,"not_verified":gap,"request_key":"released-answer"}}),
         );
     }
     if context["state"] == "PLANNING" && has("VERIFICATION_FAILED") && !has("VERIFICATION_REVISED")

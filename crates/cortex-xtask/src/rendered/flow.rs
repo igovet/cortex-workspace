@@ -65,17 +65,22 @@ impl J {
     }
 
     fn review_feedback_history(&mut self, project: &std::path::Path) -> Res<()> {
-        let before_head =
-            self.js("return document.querySelector('.rcard-h')?.textContent ?? '';")?;
+        let version = "return document.querySelector('.rcard-title')?.textContent.trim() ?? '';";
+        let before_head = self.js(version)?;
         let before_body =
             self.js("return document.querySelector('.rcard .rcard-b')?.textContent.trim() ?? '';")?;
+        require(
+            before_head == "Result v1",
+            "initial result heading is not Result v1",
+        )?;
         require(!before_body.is_empty(), "first result has no visible text")?;
-        self.click_pointer("Request changes…")?;
+        self.click_named_document_control(".rcard .rv-card-f button", "Request changes…")?;
         self.wait_js(
             "review_composer_focused",
             15,
             r#"return document.activeElement?.matches('.dock .composer textarea[aria-label="What should change"]') && !document.querySelector('dialog[open], [inert]') ? 'yes' : '';"#,
         )?;
+        self.step("review_composer_focused_by_pointer", vec![]);
         self.fill("What should change", "Owner review feedback")?;
         let submitted = std::time::Instant::now();
         self.click_document_control(r#".dock .composer button[aria-label="Send and reopen"]"#)?;
@@ -90,16 +95,15 @@ impl J {
         );
         let before = before_head;
         self.wait("review_returns_to_cortex", 90, |j| {
-            let head = j.js("return document.querySelector('.rcard-h')?.textContent ?? '';")?;
-            Ok(j.task_state(project)?.as_deref() == Some("COMPLETED")
-                && head.starts_with("Result v")
-                && head != before)
+            let head = j.js(version)?;
+            Ok(j.task_state(project)?.as_deref() == Some("COMPLETED") && head == "Result v2")
         })?;
-        let now = self.js("return document.querySelector('.rcard-h')?.textContent ?? '';")?;
+        let now = self.js(version)?;
         self.step(
             "review_feedback_and_second_result",
             vec![("previous", s(before)), ("now", s(now))],
         );
+        self.scroll_conversation_up()?;
         let prior_toggle = r#".ws-prev-result[data-result-version="1"] .fold"#;
         self.wait_js(
             "previous_result_v1_starts_collapsed",
@@ -189,17 +193,7 @@ impl J {
             30,
             &format!("const rows = [...document.querySelectorAll('.task-conversation .conversation-attempt[data-worker-id]')]; return rows.map(el => el.dataset.workerId).join(',') === {id_list} ? 'yes' : '';"),
         )?;
-        self.document_control_point(".task-conversation .timeline")?;
-        let scroll = capture(
-            std::process::Command::new("xdotool")
-                .args(["click", "--repeat", "7", "--delay", "45", "4"]),
-            std::time::Duration::from_secs(8),
-        )?;
-        require(
-            scroll.code == 0,
-            "could not scroll the native conversation up",
-        )?;
-        sleep_ms(500);
+        self.scroll_conversation_up()?;
         self.conversation_edited_path(first, &task_path)?;
         for id in [first, second] {
             let key = crate::json::quote(id, true);
@@ -220,6 +214,21 @@ impl J {
         );
         self.streaming_preference()?;
         self.close_window()
+    }
+
+    fn scroll_conversation_up(&mut self) -> Res<()> {
+        self.document_control_point(".task-conversation .timeline")?;
+        let scroll = capture(
+            std::process::Command::new("xdotool")
+                .args(["click", "--repeat", "7", "--delay", "45", "4"]),
+            std::time::Duration::from_secs(8),
+        )?;
+        require(
+            scroll.code == 0,
+            "could not scroll the native conversation up",
+        )?;
+        sleep_ms(500);
+        Ok(())
     }
 
     fn streaming_preference(&mut self) -> Res<()> {

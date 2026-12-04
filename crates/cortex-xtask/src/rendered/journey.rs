@@ -830,8 +830,27 @@ impl J {
     }
 
     pub(super) fn document_control_point(&mut self, selector: &str) -> Res<(f64, f64)> {
+        self.document_control_point_matching(selector, None)
+    }
+
+    fn document_control_point_matching(
+        &mut self,
+        selector: &str,
+        name: Option<&str>,
+    ) -> Res<(f64, f64)> {
         let quoted = crate::json::quote(selector, true);
-        let point = self.q(&format!("const matches = document.querySelectorAll({quoted}); if (matches.length !== 1) return 'null'; const target = matches[0]; target.scrollIntoView({{block: 'center'}}); const r = target.getBoundingClientRect(); const x = Math.round(r.x+r.width/2), y = Math.round(r.y+r.height/2); return JSON.stringify(target.contains(document.elementFromPoint(x,y)) ? {{x,y}} : null);"))?;
+        let query = match name {
+            Some(name) => {
+                let name = crate::json::quote(name, true);
+                format!("[...document.querySelectorAll({quoted})].filter(e => (e.getAttribute('aria-label') ?? e.textContent).trim() === {name})")
+            }
+            None => format!("document.querySelectorAll({quoted})"),
+        };
+        let point = self.q(&format!("const matches = {query}; if (matches.length !== 1) return 'null'; const target = matches[0]; target.scrollIntoView({{block: 'center'}}); const r = target.getBoundingClientRect(); const x = Math.round(r.x+r.width/2), y = Math.round(r.y+r.height/2); return JSON.stringify({{x,y,hit:target.contains(document.elementFromPoint(x,y)),rect:r.toJSON(),viewport:[innerWidth,innerHeight]}});"))?;
+        let label = name.unwrap_or(selector);
+        if point.get("hit") != Some(&Value::Bool(true)) {
+            return Err(format!("no visible document control {label}: {point:?}"));
+        }
         let x = point
             .get("x")
             .and_then(Value::as_i64)
@@ -847,16 +866,22 @@ impl J {
             .input
             .as_ref()
             .ok_or("no pointer")?
-            .move_to(px, py)?;
-        if self.wait_js("physical pointer reaches the exact document control", 3, &format!("const p = window.__cwMove; const target = document.querySelector({quoted}); return p && target?.contains(document.elementFromPoint(p[0],p[1])) ? 'yes' : '';")).is_err() {
-            let observed = self.js(&format!("const p = window.__cwMove; const target = document.querySelector({quoted}); const r = target?.getBoundingClientRect(); const hit = p && document.elementFromPoint(p[0],p[1]); return JSON.stringify({{observed:p,rect:r?.toJSON(),hit:hit?.outerHTML.slice(0,200)}});"))?;
-            return Err(format!("physical pointer misses {selector}: document=({x},{y}) screen=({px},{py}) {observed}"));
+            .move_to(px, py)
+            .map_err(|error| format!("{error} for {label}: screen=({px},{py}) page={point:?}"))?;
+        if self.wait_js("physical pointer reaches the exact document control", 3, &format!("const p = window.__cwMove; const matches = {query}; const target = matches.length === 1 ? matches[0] : null; return p && target?.contains(document.elementFromPoint(p[0],p[1])) ? 'yes' : '';")).is_err() {
+            let observed = self.js(&format!("const p = window.__cwMove; const target = ({query})[0]; const r = target?.getBoundingClientRect(); const hit = p && document.elementFromPoint(p[0],p[1]); return JSON.stringify({{observed:p,rect:r?.toJSON(),hit:hit?.outerHTML.slice(0,200)}});"))?;
+            return Err(format!("physical pointer misses {label}: document=({x},{y}) screen=({px},{py}) {observed}"));
         }
         Ok((px, py))
     }
 
     pub fn click_document_control(&mut self, selector: &str) -> Res<()> {
         let (px, py) = self.document_control_point(selector)?;
+        self.st.input.as_ref().ok_or("no pointer")?.click_at(px, py)
+    }
+
+    pub fn click_named_document_control(&mut self, selector: &str, name: &str) -> Res<()> {
+        let (px, py) = self.document_control_point_matching(selector, Some(name))?;
         self.st.input.as_ref().ok_or("no pointer")?.click_at(px, py)
     }
 
