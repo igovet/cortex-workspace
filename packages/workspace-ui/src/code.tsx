@@ -353,7 +353,7 @@ export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; fil
       </aside>
       <section class="ed" aria-label="Editor" ref={revealCutIn}>
         <div class="etabs">
-          <Show when={ws.shell.kind === "phone"}><button class="ib" aria-label="Browse files" onClick={() => ws.go(props.at())}><I n="chevron-left" /></button></Show>
+          <Show when={ws.shell.kind === "phone"}><button class="ib" aria-label="Browse files" onClick={() => ws.go(props.at())}><I n="arrow-left" /></button></Show>
           <div class="etab-list" role="tablist" aria-label="Open files"><For each={tabs()}>{t => { const unsaved = () => { const b = bufferOf(t.path); return !!b && hasUnsaved(b); }; return <FileContext path={t.path} source={() => ({ projectId: props.repo.projectId, taskId: props.checkout.taskId ?? undefined, checkoutId: props.checkout.id, projectCode: !props.checkout.taskId })}><span class="etab" role="tab" aria-label={unsaved() ? `${fileName(t.path)}, unsaved` : fileName(t.path)} aria-selected={open() === t.path ? "true" : "false"} tabindex="0" onClick={() => show(t.path)} onDblClick={() => ensure(t.path, false)} onKeyDown={e => { if (e.key === "Enter") show(t.path); }}>
             <span class="trunc" data-whole={t.path}><Show when={t.preview} fallback={fileName(t.path)}><em>{fileName(t.path)}</em></Show></span>
             <button class="x" classList={{ "ws-dirty": unsaved() }} aria-label={`Close ${fileName(t.path)}`} onClick={e => { e.stopPropagation(); close(t.path); }}><I n="x" s={12} /></button></span></FileContext>; }}</For></div>
