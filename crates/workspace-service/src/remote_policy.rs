@@ -71,6 +71,7 @@ const MACHINE_OPERATIONS: &[&str] = &[
     "project.config.save",
     // Code and Git reads.
     "repo.snapshot",
+    "task.diff",
     "repo.context",
     "repo.file",
     "repo.list",
@@ -509,6 +510,7 @@ mod tests {
             "config.read",
             "config.save",
             "repo.snapshot",
+            "task.diff",
             "repo.file",
             "repo.list",
             "product.read",

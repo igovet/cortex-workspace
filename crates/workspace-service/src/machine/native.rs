@@ -365,6 +365,7 @@ pub fn supported(op: &str) -> bool {
             | "product.board"
             | "repo.context"
             | "repo.snapshot"
+            | "task.diff"
             | "repo.locate"
             | "repo.list"
             | "repo.skills"
@@ -682,6 +683,41 @@ pub async fn run(
                     .map_err(|_| {
                         refuse("git_timeout", "Git took too long to read this checkout.")
                     })?
+                }
+                "task.diff" => {
+                    let task_id = string(params, "taskId")?;
+                    let path = string(params, "path")?;
+                    if task_id.is_empty()
+                        || task_id.len() > 200
+                        || path.is_empty()
+                        || path.len() > 4096
+                        || path.starts_with('/')
+                        || path
+                            .split('/')
+                            .any(|part| part.is_empty() || part == "." || part == "..")
+                        || path.contains(['\\', '\0', '\n', '\r'])
+                    {
+                        return Err(refuse("invalid_path", "Invalid task diff path."));
+                    }
+                    let full = match repository_context {
+                        Some(value) => value.clone(),
+                        None => context::product(root, state, project, &mut git).await?,
+                    };
+                    let task = full["tasks"]
+                        .get(&task_id)
+                        .cloned()
+                        .ok_or_else(|| refuse("unknown_task", "Unknown task."))?;
+                    let result = tokio::time::timeout(
+                        std::time::Duration::from_secs(60),
+                        git.task_diff_file(root, &task, &path),
+                    )
+                    .await
+                    .map_err(|_| {
+                        refuse("git_timeout", "Git took too long to read this task diff.")
+                    })??;
+                    Ok(
+                        json!({"taskId":task_id,"path":path,"file":result["file"].clone(),"reason":result["reason"].clone()}),
+                    )
                 }
                 "git" | "git_init" => {
                     let p = if op == "git_init" {

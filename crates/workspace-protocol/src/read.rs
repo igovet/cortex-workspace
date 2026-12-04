@@ -303,6 +303,7 @@ pub fn owner_read_op(op: &str, params: &serde_json::Value) -> bool {
             | "project.config.read"
             | "config.read"
             | "repo.snapshot"
+            | "task.diff"
             | "repo.context"
             | "repo.file"
             | "repo.file.lease.status"

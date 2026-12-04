@@ -56,6 +56,7 @@ const MACHINE_OPERATIONS: &[&str] = &[
     "project.config.read",
     "project.config.save",
     "repo.snapshot",
+    "task.diff",
     "repo.file",
     "repo.file.save",
     "project.paste_file",

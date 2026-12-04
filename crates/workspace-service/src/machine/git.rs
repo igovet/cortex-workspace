@@ -1636,6 +1636,105 @@ impl Git {
         Ok(value)
     }
 
+    /// Read one retained task file without materialising the task's complete diff.
+    ///
+    /// The Changes view may contain a task whose aggregate patch is larger than the
+    /// display budget.  That must not make every individual file unreadable: Git can
+    /// apply the same retained base/worktree identity to one path at a time.
+    pub async fn task_diff_file(
+        &mut self,
+        root: &Path,
+        record: &Value,
+        requested: &str,
+    ) -> Result<Value> {
+        if !self.is_repo(root).await? {
+            return Ok(
+                json!({"file":null,"reason":"This folder has no Git history. Review files in Code; result acceptance is still available."}),
+            );
+        }
+        let Some(base) = record["changesBaseRevision"]
+            .as_str()
+            .filter(|s| valid_sha(s))
+            .or_else(|| record["baseRevision"].as_str().filter(|s| valid_sha(s)))
+        else {
+            return Ok(json!({"file":null,"reason":"The task has no retained base revision."}));
+        };
+        let removed = record["integration"]["worktreeCleanup"] == "removed"
+            && record["checkout"]["path"]
+                .as_str()
+                .is_some_and(|p| !Path::new(p).exists());
+        if !removed && record["checkout"]["unavailable"] == true {
+            return Ok(
+                json!({"file":null,"reason":"The task's original worktree is unavailable."}),
+            );
+        }
+        let mut path = root;
+        if !removed && record["checkout"]["kind"] == "worktree" {
+            let candidate = record["checkout"]["path"].as_str().unwrap_or("");
+            path = Path::new(candidate);
+            let branch = self.out(path, &["branch", "--show-current"]).await?;
+            if !path.join(".git").exists()
+                || record["checkout"]["branch"].as_str().unwrap_or("") != branch.trim()
+            {
+                return Ok(
+                    json!({"file":null,"reason":"The task worktree is missing or its branch changed."}),
+                );
+            }
+        }
+        let mut revisions = vec![base.to_owned()];
+        if removed {
+            let Some(source) = record["integration"]["sourceHead"]
+                .as_str()
+                .filter(|s| valid_sha(s))
+            else {
+                return Ok(
+                    json!({"file":null,"reason":"The removed worktree has no retained source revision."}),
+                );
+            };
+            revisions.push(source.to_owned());
+        }
+        for revision in &revisions {
+            if !self
+                .success(path, &["cat-file", "-e", &format!("{revision}^{{commit}}")])
+                .await?
+            {
+                return Ok(
+                    json!({"file":null,"reason":"The task's recorded base revision is no longer in this repository, so its diff cannot be shown. Review the checkout in Git."}),
+                );
+            }
+        }
+        let mut command = vec!["diff".into(), "--unified=3".into()];
+        command.extend(revisions);
+        let filters = self.filters(path, &[requested.to_owned()]).await?;
+        command.extend(args(&["--", requested]));
+        command.extend(filters.keys().map(|name| format!(":(literal,exclude){name}")));
+        let Some(diff) = self
+            .run_bounded(path, command, true, None, MAX_DIFF)
+            .await?
+            .map(|out| out.text)
+        else {
+            return Ok(
+                json!({"file":null,"reason":"The requested file diff exceeds the display limit; review it in Git."}),
+            );
+        };
+        if let Some((name, mut file)) = parse_diff(&diff, false).into_iter().next() {
+            file["path"] = json!(name);
+            file["status"] = json!("M");
+            return Ok(json!({"file":file,"reason":null}));
+        }
+        // A newly created untracked file is not emitted by `git diff`; retain the
+        // task's path scope and expose its status entry instead.
+        if !removed {
+            for mut file in self.status(path).await? {
+                if file["path"] == requested && file["stage"] == "untracked" {
+                    file.as_object_mut().unwrap().remove("stage");
+                    return Ok(json!({"file":file,"reason":null}));
+                }
+            }
+        }
+        Ok(json!({"file":null,"reason":"No diff is available for this file."}))
+    }
+
     async fn project_pull_status(
         &mut self,
         root: &Path,
@@ -2135,6 +2234,11 @@ impl Git {
             > FRAME_BUDGET
         {
             let mut removed = false;
+            // A repository snapshot can contain the same patch twice: once for the
+            // live checkout and once as a retained task diff.  The Changes view is
+            // driven by taskDiffs, so discard the live checkout hunks first.  The
+            // old order discarded both sets together and left every task file with
+            // counts but no renderable patch when the envelope was large.
             for c in snapshot["checkouts"].as_array_mut().unwrap() {
                 for f in c["files"].as_array_mut().unwrap() {
                     if f["hunks"].as_array().is_some_and(|h| !h.is_empty()) {
@@ -2143,14 +2247,16 @@ impl Git {
                     }
                 }
             }
-            for diff in snapshot["taskDiffs"].as_object_mut().unwrap().values_mut() {
-                for file in diff["files"].as_array_mut().unwrap() {
-                    if file["hunks"]
-                        .as_array()
-                        .is_some_and(|hunks| !hunks.is_empty())
-                    {
-                        file["hunks"] = json!([]);
-                        removed = true;
+            if !removed {
+                for diff in snapshot["taskDiffs"].as_object_mut().unwrap().values_mut() {
+                    for file in diff["files"].as_array_mut().unwrap() {
+                        if file["hunks"]
+                            .as_array()
+                            .is_some_and(|hunks| !hunks.is_empty())
+                        {
+                            file["hunks"] = json!([]);
+                            removed = true;
+                        }
                     }
                 }
             }

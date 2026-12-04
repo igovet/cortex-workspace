@@ -231,6 +231,7 @@ const PROJECT_OPERATIONS: &[&str] = &[
     "project.config.read",
     "project.config.save",
     "repo.snapshot",
+    "task.diff",
     "repo.context",
     "repo.file",
     "repo.file.save",
@@ -1078,7 +1079,7 @@ impl crate::Service {
             _ if owner_accept => self.helper.owner_accepts.clone(),
             _ if probe => self.helper.marketplace_slots.clone(),
             "overview" | "project.config.read" | "config.read" => self.helper.settings.clone(),
-            "repo.snapshot" => self.helper.inspections.clone(),
+            "repo.snapshot" | "task.diff" => self.helper.inspections.clone(),
             "product.sprint" if call.params["action"] == "live_graph" => self.helper.reads.clone(),
             "engine.connection" if call.params["action"] == "login_command" => {
                 self.helper.inspections.clone()
