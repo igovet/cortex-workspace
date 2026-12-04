@@ -361,7 +361,9 @@ mod tests {
 
     #[test]
     fn concurrent_grants_are_fenced_by_the_exact_dispatch_and_unknown_run_stays_unknown() {
-        let db = Connection::open_in_memory().unwrap();
+        let path =
+            std::env::temp_dir().join(format!("workflow-{}.sqlite", crate::identity().unwrap()));
+        let db = Connection::open(&path).unwrap();
         db.execute_batch("CREATE TABLE runtime_events(id INTEGER PRIMARY KEY,task_id TEXT,type TEXT,payload_json TEXT);").unwrap();
         let argv = json!([
             "gh",
@@ -398,11 +400,31 @@ mod tests {
         assert!(require_current(&db, "t", &argv, Some(&unknown)).is_err());
         let approved = previous(&db, "t", &target).unwrap().unwrap();
         assert!(approved.accepted && approved.run.is_none() && approved.status.is_none());
-        require_current(&db, "t", &argv, Some(&approved)).unwrap();
-        event(
-            "NATIVE_COMMAND_STARTED",
-            json!({"argv":argv,"ref":"second","channel_id":"worker-2"}),
-        );
+        drop(db);
+        // No in-process fence survives. Two writers reopened from the same
+        // persisted owner decision compete for the next command start.
+        let barrier = std::sync::Barrier::new(2);
+        let launches = std::thread::scope(|scope| {
+            let launch = || {
+                let mut db = Connection::open(&path).unwrap();
+                barrier.wait();
+                let tx = db
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .unwrap();
+                if require_current(&tx, "t", &argv, Some(&approved)).is_err() {
+                    return 0;
+                }
+                tx.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','NATIVE_COMMAND_STARTED',?)",
+                    [json!({"argv":argv,"ref":"second","channel_id":"worker-2"}).to_string()]).unwrap();
+                tx.commit().unwrap();
+                1
+            };
+            let first = scope.spawn(launch);
+            let second = scope.spawn(launch);
+            first.join().unwrap() + second.join().unwrap()
+        });
+        assert_eq!(launches, 1);
+        let db = Connection::open(&path).unwrap();
         assert!(require_current(&db, "t", &argv, Some(&approved)).is_err());
         for independent in [
             json!(["gh", "run", "view", "42"]),
@@ -412,5 +434,7 @@ mod tests {
         ] {
             require_current(&db, "t", &independent, None).unwrap();
         }
+        drop(db);
+        std::fs::remove_file(path).unwrap();
     }
 }
