@@ -4583,6 +4583,7 @@ async fn worker_route() {
 }
 async fn checkpoint_recovery(stage: usize, legacy: bool) {
     use workspace_service::native_sessions::{NativeHost, SessionRole};
+    const RESTART_ANSWER: &str = "Detailed\n\nRestart delivery proof";
     let f = Fixture::new();
     let service = Service::bind_native(f.config(), Arc::new(Routes))
         .await
@@ -4671,9 +4672,6 @@ async fn checkpoint_recovery(stage: usize, legacy: bool) {
         }
     }
     let store = f.store();
-    if stage == 6 {
-        std::fs::remove_file(f.0.join("project/scenario.txt")).unwrap();
-    }
     if stage == 3 {
         store
             .write(|db| cortex_core::lifecycle::review::advance_tx(db, "checkpoint"))
@@ -4748,17 +4746,20 @@ async fn checkpoint_recovery(stage: usize, legacy: bool) {
             .unwrap();
     }
     if stage == 6 {
-        store
-            .write(|db| {
-                let w = cortex_core::lifecycle::waits::projection_tx(db, "checkpoint")?
-                    .pop()
-                    .unwrap();
-                assert_eq!(w["status"], "open");
-                assert!(cortex_core::lifecycle::waits::valid_tx(db, &w)?);
-
-                Ok(())
-            })
-            .unwrap();
+        store.read(|db| {
+            let waits = cortex_core::lifecycle::waits::projection_tx(db, "checkpoint")?;
+            assert_eq!(waits.len(), 1);
+            let wait = &waits[0];
+            assert_eq!(wait["status"], "orphaned");
+            assert_eq!(wait["reason"], "native_session_lost");
+            assert_eq!(wait["continuation_required"], true);
+            assert_eq!(wait["owner_epoch"], owner.epoch + i64::from(legacy));
+            assert!(cortex_core::lifecycle::waits::restart_question_current(db, wait)?);
+            if legacy {
+                assert!(cortex_core::lifecycle::waits::preserved_tx(db, wait)?);
+            }
+            Ok(())
+        }).unwrap();
     }
     if stage == 5 || stage == 6 {
         let page = service
@@ -4771,6 +4772,11 @@ async fn checkpoint_recovery(stage: usize, legacy: bool) {
         let d = &page["items"][0];
         assert_eq!(d["status"], "pending");
         assert_eq!(d["ownerEpoch"], (owner.epoch + 1).to_string());
+        let text = if stage == 6 {
+            RESTART_ANSWER
+        } else {
+            ""
+        };
         let mut answer = command(
             id,
             "decisions.answer",
@@ -4778,7 +4784,7 @@ async fn checkpoint_recovery(stage: usize, legacy: bool) {
             "answer",
             json!({"executionId":"we-legacy","acpSessionId":"as-legacy","batchId":null,"answers":[{
                 "decisionId":d["decisionId"],"questionId":d["questionId"],"expectedVersion":d["version"],
-                "optionId":d["options"][0]["optionId"],"text":"","attachments":[]}]}),
+                "optionId":d["options"][0]["optionId"],"text":text,"attachments":[]}]}),
         );
         answer["expectedVersion"] = d["version"].clone();
         answer["ownerEpoch"] = d["ownerEpoch"].clone();
@@ -4797,7 +4803,22 @@ async fn checkpoint_recovery(stage: usize, legacy: bool) {
                 if stage == 6 {4} else {3}
             );
             if stage == 6 {
-                assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='WORKER_WAIT_CONTINUATION_SCHEDULED')",[],|r|r.get::<_,bool>(0))?);
+                let waits = cortex_core::lifecycle::waits::projection_tx(db, "checkpoint")?;
+                let answer: String = db.query_row(
+                    "SELECT answer_text FROM pending_questions WHERE task_id='checkpoint' AND status='answered'",
+                    [], |row| row.get(0),
+                )?;
+                assert_eq!(answer, RESTART_ANSWER);
+                let received = std::fs::read_to_string(
+                    f.0.join("project/worker-question-answer-received"),
+                ).unwrap_or_else(|e| panic!("missing replacement worker receipt: {e}; waits={waits:?}"));
+                let sessions: Vec<_> = received.lines().collect();
+                assert_eq!(sessions.len(), 1);
+                assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='checkpoint'
+                    AND type='WORKER_CONTINUATION_STARTED' AND json_extract(payload_json,'$.engine_session_ref')=?1
+                    AND json_extract(payload_json,'$.question_id') IN (SELECT id FROM pending_questions
+                        WHERE task_id='checkpoint' AND status='answered' AND answer_text=?2)",
+                    [sessions[0], RESTART_ANSWER], |row| row.get::<_,i64>(0))?, 1);
             }
             assert_eq!(
                 db.query_row(
@@ -8063,6 +8084,13 @@ fn main() {
         if mode.is_empty() {
             service_regressions::verification().await;
         }
+        if mode == "legacy-recovery-probe" {
+            for stage in 0..7 {
+                checkpoint_recovery(stage, true).await;
+            }
+            println!("Legacy-owned checkpoints: planning, execution, review, verification and owner-question recovery passed");
+            return;
+        }
         if mode == "waiting-worker-probe" {
             for variant in ["guidance", "preempt"] {
                 tokio::time::timeout(Duration::from_secs(30), waiting_worker(variant))
@@ -8123,11 +8151,6 @@ fn main() {
             .expect("worker route journey timeout");
         if mode == "worker-route-probe" {
             println!("worker routes: each worker session configured and shown on its own routed engine and model");
-            return;
-        }
-        if mode == "legacy-recovery-probe" {
-            for stage in 0..7 { checkpoint_recovery(stage, true).await; }
-            println!("Legacy-owned checkpoints: planning, execution, review, verification and owner-question recovery passed");
             return;
         }
         if mode == "managed-command-stop" {

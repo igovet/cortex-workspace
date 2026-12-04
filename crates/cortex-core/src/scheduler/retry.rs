@@ -438,7 +438,7 @@ pub fn retry_lost_tx(
             db,
             task,
             Some(assignment),
-            if class == "runtime_restart" {
+            if restart_question || class == "runtime_restart" {
                 "runtime_restart"
             } else {
                 "recovered_replacement"

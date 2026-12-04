@@ -4583,6 +4583,7 @@ impl GatewayCore for CorePolicy {
             "read_skill"
                 | "list_project_skills"
                 | "read_batch"
+                | "audit_predecessor_check"
                 | "ask_question"
                 | "user_question_request"
                 | "owner_decision_retry"

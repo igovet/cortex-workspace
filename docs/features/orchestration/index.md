@@ -1620,6 +1620,11 @@ selection. Stop, cancellation, replan, ownership changes or loss of the owning
 session can cancel or orphan a wait; a lost process may require replacement
 rather than seamless continuation.
 
+On restart or adoption from an earlier host, the runtime preserves the current
+worker question across retry. When the replacement for the same node asks the
+same question with the same options, it receives the recorded answer even if
+the owner answered before that worker started.
+
 A recovered, current-epoch worker channel can lack retained engine-session
 metadata. Ordinary tools remain available under their normal authority checks.
 Its question then uses the existing task-global `WAITING_USER` fallback and

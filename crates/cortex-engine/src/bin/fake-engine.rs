@@ -2877,6 +2877,7 @@ pub async fn main() {
                                 "write_report",
                                 "list_reports",
                                 "read_report",
+                                "audit_predecessor_check",
                                 "read_workspace_item",
                                 "release_verification_set",
                                 "workspace_task_create_propose",

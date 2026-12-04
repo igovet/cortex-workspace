@@ -8202,6 +8202,20 @@ async fn native_review_fixes_leave_independent_branches(local: bool) -> bool {
     };
     let (o, finished, first_review, review) =
         xbranch_to_first_review(&p, &h, "xbranch", json!([argv])).await;
+    if local {
+        let report: String = p.store().read(|db| {
+            Ok(db.query_row(
+                "SELECT json_extract(result_json,'$.report_ref') FROM runtime_nodes
+                 WHERE task_id='xbranch' AND assignment_ref=?",
+                [&finished["a"]], |row| row.get(0),
+            )?)
+        }).unwrap();
+        review.prompt(&format!("call:{}", json!({
+            "name":"audit_predecessor_check","arguments":{"report_id":report},
+            "__fixture_expect":{"/result/structuredContent/report_id":report,
+                "/result/structuredContent/check_references":[], "/result/structuredContent/partial":false}
+        }))).await.unwrap();
+    }
     let reports = || {
         p.store()
             .read(
