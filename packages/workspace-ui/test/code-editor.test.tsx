@@ -76,13 +76,17 @@ afterEach(() => { vi.useRealTimers(); dispose?.(); dispose = undefined; document
 
 const CODE = (file = "a.txt") => `/m/${LOCAL_MACHINE_ID}/p/p/code?file=${file}`;
 const settled = async () => { for (let i = 0; i < 14; i++) await flush(); };
-async function open(d: ReturnType<typeof disk>, path = CODE(), chrome?: WindowChrome, localCode = true) {
+async function openWorkspace(d: ReturnType<typeof disk>, path: string, chrome?: WindowChrome, localCode = true) {
   history.replaceState(null, "", path);
   const root = document.createElement("div");
   document.body.append(root);
   dispose = render(() => <Workspace chrome={chrome} port={createRealPort({ transport: d.transport, actorId: "owner", registry: true, localCode })} />, root);
-  for (let i = 0; i < 40 && !document.querySelector(".cm-content"); i++) await settled();
   await settled();
+}
+async function open(d: ReturnType<typeof disk>, path = CODE(), chrome?: WindowChrome) {
+  await openWorkspace(d, path, chrome);
+  // The local editor mounts after the checkout read and a lazy module import.
+  await vi.waitFor(() => expect(document.querySelector(".cm-content")).not.toBeNull(), { timeout: 10_000 });
 }
 const $ = <T extends Element = HTMLElement>(selector: string) => document.querySelector<T>(selector);
 const all = <T extends Element = HTMLElement>(selector: string) => [...document.querySelectorAll<T>(selector)];
@@ -399,7 +403,8 @@ describe("while Cortex works in the checkout", () => {
 
   it("keeps a nonlocal shell read-only without lease or language requests", async () => {
     const d = disk();
-    await open(d, CODE(), undefined, false);
+    await openWorkspace(d, CODE(), undefined, false);
+    await vi.waitFor(() => expect($(".ecrumb")).not.toBeNull());
     expect(button("Edit")).toBeUndefined();
     expect(button("Save a.txt")).toBeUndefined();
     expect(d.calls.some(c => /repo\.(lsp|file\.lease)\./.test(String((c.message as { op?: string })?.op)))).toBe(false);
@@ -715,11 +720,11 @@ describe("opening things elsewhere", () => {
   });
   it("Open logs says why it is off, and works where an opener exists", async () => {
     const off = disk();
-    await open(off, `/settings/machine/${LOCAL_MACHINE_ID}/diagnostics`);
+    await openWorkspace(off, `/settings/machine/${LOCAL_MACHINE_ID}/diagnostics`);
     expect(button("Open logs")!.dataset.why).toContain("No folder opener was found");
     dispose?.(); dispose = undefined; document.body.innerHTML = "";
     const on = disk(undefined, ["native.open_logs"]);
-    await open(on, `/settings/machine/${LOCAL_MACHINE_ID}/diagnostics`);
+    await openWorkspace(on, `/settings/machine/${LOCAL_MACHINE_ID}/diagnostics`);
     expect(button("Open logs")!.getAttribute("aria-disabled")).toBeNull();
     await click("Open logs");
     expect(on.calls.some(c => c.operation === "native.open_logs")).toBe(true);
