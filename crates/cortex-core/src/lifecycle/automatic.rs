@@ -1573,17 +1573,26 @@ const LOOP_OPTIONS_RU: [&str; 4] = [
 ];
 const INTERRUPTION_OPTIONS: [&str; 3] = ["retry_now", "other_approach", "retry_later"];
 const INTERRUPTION_OPTIONS_EN: [&str; 3] = [
-    "Retry now: re-check the current project folder once",
+    "Retry now: continue on the current approach",
     LOOP_OPTIONS_EN[1],
     LOOP_OPTIONS_EN[3],
 ];
 const INTERRUPTION_OPTIONS_RU: [&str; 3] = [
-    "Повторить сейчас: один раз перепроверить текущую папку проекта",
+    "Повторить сейчас: продолжить с текущим подходом",
     LOOP_OPTIONS_RU[1],
     LOOP_OPTIONS_RU[3],
 ];
 const GOAL_OPTIONS_EN: [&str; 3] = [LOOP_OPTIONS_EN[0], LOOP_OPTIONS_EN[1], LOOP_OPTIONS_EN[3]];
 const GOAL_OPTIONS_RU: [&str; 3] = [LOOP_OPTIONS_RU[0], LOOP_OPTIONS_RU[1], LOOP_OPTIONS_RU[3]];
+const PATH_OPTIONS: [&str; 4] = ["retry_now", "other_approach", "accept_unverified", "retry_later"];
+const PATH_OPTIONS_EN: [&str; 4] = [
+    "Retry now: re-check the current project folder once",
+    LOOP_OPTIONS_EN[1], LOOP_OPTIONS_EN[2], LOOP_OPTIONS_EN[3],
+];
+const PATH_OPTIONS_RU: [&str; 4] = [
+    "Повторить сейчас: один раз перепроверить текущую папку проекта",
+    LOOP_OPTIONS_RU[1], LOOP_OPTIONS_RU[2], LOOP_OPTIONS_RU[3],
+];
 
 fn question_options(
     retry_only: bool,
@@ -1619,9 +1628,7 @@ fn recommended_question_options(interruption: bool, options: &[&str]) -> Vec<Val
 }
 
 fn interruption_question(details: &Value) -> bool {
-    (details["reason"] == COORDINATOR_TURN_INTERRUPTED
-        && details["loop"]["kind"] == "infrastructure")
-        || details["path_observation"].is_object()
+    details["reason"] == COORDINATOR_TURN_INTERRUPTED && details["loop"]["kind"] == "infrastructure"
 }
 
 fn question_attempt(db: &Connection, task: &str, key: &str) -> CoreResult<i64> {
@@ -1933,8 +1940,13 @@ pub(crate) fn runtime_question_tx(
     ru: bool,
 ) -> CoreResult<TaskState> {
     let interruption = interruption_question(&details);
+    let path_question = details["path_observation"].is_object();
     let retry_only = interruption || details["initial_planning"] == true;
-    let (option_ids, options) = question_options(retry_only, reason == "goal_not_met", ru);
+    let (option_ids, options) = if path_question {
+        if ru { (&PATH_OPTIONS[..], &PATH_OPTIONS_RU[..]) } else { (&PATH_OPTIONS[..], &PATH_OPTIONS_EN[..]) }
+    } else {
+        question_options(retry_only, reason == "goal_not_met", ru)
+    };
     let stored = recommended_question_options(retry_only, options);
     let question = format!("pq_{}", uuid::Uuid::new_v4().simple());
     // A runtime transition can be retried after the question transaction has
@@ -1998,14 +2010,22 @@ pub(crate) fn runtime_question_tx(
 
 /// The answer to a loop question: its option id and the owner's own words. An answer
 /// that names no option is the owner's direction (`other_approach`).
-fn loop_choice(answer: &str, retry_only: bool, goal_not_met: bool) -> (&'static str, String) {
+fn loop_choice(answer: &str, retry_only: bool, goal_not_met: bool, path_question: bool) -> (&'static str, String) {
     let first = answer.lines().next().unwrap_or("").trim();
     let rest = answer
         .split_once("\n\n")
         .map(|(_, r)| r.trim().to_owned())
         .unwrap_or_default();
-    let (ids, en) = question_options(retry_only, goal_not_met, false);
-    let (_, ru) = question_options(retry_only, goal_not_met, true);
+    let (ids, en): (&[&str], &[&str]) = if path_question {
+        (&PATH_OPTIONS, &PATH_OPTIONS_EN)
+    } else {
+        question_options(retry_only, goal_not_met, false)
+    };
+    let ru: &[&str] = if path_question {
+        &PATH_OPTIONS_RU
+    } else {
+        question_options(retry_only, goal_not_met, true).1
+    };
     for (i, id) in ids.iter().enumerate() {
         let number = (i + 1).to_string();
         if first == en[i] || first == ru[i] || first == *id || first == number {
@@ -2084,6 +2104,7 @@ fn loop_answered(
 /// wait before the runtime continues.
 fn apply_loop_answer(evidence: &mut Value, answer: Option<(String, i64)>) -> Vec<Value> {
     let interruption = interruption_question(evidence);
+    let path_question = evidence["path_observation"].is_object();
     let initial_planning = evidence["initial_planning"] == true;
     let (choice, words, at) = match answer {
         Some((text, at)) => {
@@ -2091,6 +2112,7 @@ fn apply_loop_answer(evidence: &mut Value, answer: Option<(String, i64)>) -> Vec
                 &text,
                 interruption || initial_planning,
                 evidence["reason"] == "goal_not_met",
+                path_question,
             );
             (choice, words, at)
         }

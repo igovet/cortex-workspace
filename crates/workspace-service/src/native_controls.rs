@@ -1881,6 +1881,8 @@ mod resume_tests {
         close(root, runtime).await;
     }
 
+    include!("native_runtime/path_limit_recovery_tests.rs");
+
     #[tokio::test(flavor = "multi_thread")]
     async fn workspace_answer_relaunches_ordinary_coordinator_question_once() {
         let (root, runtime, execution, task) = seeded(Routes {
@@ -3794,7 +3796,7 @@ impl Runtime {
                     let route = if matches!(
                         evidence["resume"].as_str(),
                         Some("execution") | Some("plan_ready") | Some("reviewing") | Some("verifying")
-                    ) {
+                    ) && evidence["owner_choice"] != "other_approach" {
                         None
                     } else {
                         self.coordinator_route(task, None).await.ok()
