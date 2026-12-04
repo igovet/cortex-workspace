@@ -945,6 +945,11 @@ fn owner_answers_to_unrelated_or_mixed_questions_cannot_waive_review() {
             json!(["Прогнать только быструю проверку, без ревью", "Продолжить"]),
             "Прогнать только быструю проверку, без ревью",
         ),
+        (
+            "Закрыть задачу?",
+            json!(["Закрыть задачу", "Продолжить"]),
+            "Закрыть задачу\n\nПередумал, продолжай работу.",
+        ),
     ] {
         let (p, s, _, mut e) = approved_for_owner_close();
         let q = s.write(|db| skill_proposals::request(db, &p.0, "t", "coordinator", "q",

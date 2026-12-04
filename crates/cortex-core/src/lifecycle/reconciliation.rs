@@ -1850,7 +1850,7 @@ fn owner_finish_decision(
         .filter_map(Value::as_str)
         .map(norm)
         .collect::<Vec<_>>();
-    let answer = norm(&saved_answer);
+    let answer_choice = norm(&saved_answer);
     let binary_confirmation = asks_to_close
         && (options == ["yes", "no"]
             || options == ["no", "yes"]
@@ -1858,16 +1858,16 @@ fn owner_finish_decision(
             || options == ["нет", "да"]);
     let explicit_confirmation = asks_to_close
         && matches!(
-            answer.as_str(),
+            answer_choice.as_str(),
             "да, закрыть" | "да закрыть" | "yes, close it"
         );
-    let explicitly_chose_close = close_choice(&answer)
-        && (asks_to_close || options.contains(&answer))
-        || close_as_is_choice(&answer) && options.contains(&answer)
-        || asks_to_close && short(&answer)
+    let explicitly_chose_close = close_choice(&answer_choice)
+        && (asks_to_close || options.contains(&answer_choice))
+        || close_as_is_choice(&answer_choice) && options.contains(&answer_choice)
+        || asks_to_close && short(&answer_choice)
         || binary_confirmation
-            && matches!(answer.as_str(), "yes" | "да")
-            && options.contains(&answer)
+            && matches!(answer_choice.as_str(), "yes" | "да")
+            && options.contains(&answer_choice)
         || explicit_confirmation;
     Ok(explicitly_chose_close.then_some(event))
 }
