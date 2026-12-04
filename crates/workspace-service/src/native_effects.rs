@@ -1039,6 +1039,7 @@ pub(super) async fn observe(root: PathBuf) -> CoreResult<EvidenceSnapshot> {
 #[cfg(test)]
 tokio::task_local! {
     pub(super) static DIGEST_OBSERVATION_FAILURE: &'static str;
+    pub(super) static PLAIN_WALK_LIMIT: usize;
     pub(super) static MANIFEST_OBSERVATIONS: std::cell::Cell<usize>;
 }
 /// `observe`'s project digest alone, for presentation reads that compare a result with
@@ -1209,7 +1210,10 @@ async fn observe_checkout_with_git(
         Some(listing) => listing,
         None => {
             let r = root.clone();
-            tokio::task::spawn_blocking(move || plain_listing(&r, with_ignored))
+            let limit = WALK_LIMIT;
+            #[cfg(test)]
+            let limit = PLAIN_WALK_LIMIT.try_with(|limit| *limit).unwrap_or(limit);
+            tokio::task::spawn_blocking(move || plain_listing(&r, with_ignored, limit))
                 .await
                 .map_err(|_| refused())??
         }
@@ -1276,7 +1280,7 @@ pub(crate) fn plain_listing_excludes(name: &[u8], top: bool, is_dir: bool) -> bo
 /// The NUL-separated deliverable paths of a plain project folder (`plain_listing`),
 /// for the per-command change record (`native_change_set`).
 pub(crate) fn plain_paths(root: &Path) -> CoreResult<Vec<u8>> {
-    Ok(plain_listing(root, false)?.paths)
+    Ok(plain_listing(root, false, WALK_LIMIT)?.paths)
 }
 /// The listing of a plain project folder, in no Git repository: every entry that is
 /// not a directory (regular files, symlinks by their target, special files) is a
@@ -1287,7 +1291,7 @@ pub(crate) fn plain_paths(root: &Path) -> CoreResult<Vec<u8>> {
 /// depth are skipped, as the empty-directory walk skips them. An unreadable directory
 /// is a refusal, never a partial listing; more than `WALK_LIMIT` entries is refused.
 /// Order does not matter: the digest sorts the names.
-fn plain_listing(root: &Path, with_ignored: bool) -> CoreResult<Listing> {
+fn plain_listing(root: &Path, with_ignored: bool, limit: usize) -> CoreResult<Listing> {
     use std::os::unix::ffi::OsStrExt;
     let mut paths = Vec::new();
     let mut seen = 0usize;
@@ -1296,7 +1300,7 @@ fn plain_listing(root: &Path, with_ignored: bool) -> CoreResult<Listing> {
         for entry in std::fs::read_dir(&dir).map_err(|_| unreadable())? {
             let entry = entry.map_err(|_| unreadable())?;
             seen += 1;
-            if seen > WALK_LIMIT {
+            if seen > limit {
                 return Err(CoreError::Refused("project_unobservable_too_many_paths"));
             }
             let name = entry.file_name();

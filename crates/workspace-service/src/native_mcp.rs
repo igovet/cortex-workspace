@@ -514,7 +514,7 @@ impl Registry {
     /// `core` builds the proxies' authority from the exact registry snapshot this
     /// attachment reads, so a server the owner added after the host opened is both
     /// launched and authorized from the same entry (never a stale start-up copy).
-    pub(crate) async fn attach(
+    pub(crate) async fn attach<F: std::future::Future<Output = CoreResult<()>>>(
         &self,
         channel: &Channel,
         engine: EngineKind,
@@ -524,6 +524,7 @@ impl Registry {
         relay: &Path,
         credentials: impl Fn() -> Result<Credentials, Error>,
         core: impl FnOnce(&Registry) -> Arc<dyn ExternalCore>,
+        before_uncontained: impl Fn() -> F,
         result: &mut Vec<Attachment>,
         withheld: &mut Vec<Withheld>,
     ) -> Result<(), Error> {
@@ -553,6 +554,7 @@ impl Registry {
             }
         };
         let core = core(this);
+        let mut uncontained_ready = None;
         for server in &this.servers {
             if server
                 .roles
@@ -579,6 +581,24 @@ impl Registry {
                     .any(|p| !p.exists())
             {
                 continue;
+            }
+            if server.containment == Mode::Uncontained {
+                let ready = match uncontained_ready {
+                    Some(result) => result,
+                    None => {
+                        let result = before_uncontained().await.map_err(|error| error.code());
+                        uncontained_ready = Some(result);
+                        result
+                    }
+                };
+                if let Err(reason) = ready {
+                    withheld.push(Withheld {
+                        server: server.name.clone(),
+                        reason,
+                        detail: None,
+                    });
+                    continue;
+                }
             }
             let before = result.len();
             let launched = this

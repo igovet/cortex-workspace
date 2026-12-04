@@ -81,6 +81,46 @@ fn actor_for_command(
         Err(e) => Err(e),
     }
 }
+/// An unsandboxed host process can write to the checkout on a read-only channel.
+/// Capture its first pre-write observation before allowing the process to launch.
+pub(super) async fn observe_before_outside_effect(
+    executor: &StoreExecutor,
+    credential: &Credential,
+    root: &Path,
+    session_bound: bool,
+) -> CoreResult<()> {
+    let c = credential.clone();
+    let pending = recv(executor.read(move |db| {
+        let i = channels::authenticate(db, &c.channel_id, c.secret(), session_bound)?;
+        let (_, revision) = lifecycle::domain::task_tx(db, &i.task)?;
+        Ok(
+            lifecycle::completion::has_deferred_baseline(db, &i.task, revision)?
+                .then_some((i.task, revision)),
+        )
+    })?)
+    .await?;
+    let Some((task, revision)) = pending else {
+        return Ok(());
+    };
+    let mut snapshot = crate::native_effects::observe(root.to_owned()).await?;
+    let root = root.to_owned();
+    let c = credential.clone();
+    recv(executor.write(move |db| {
+        let i = channels::authenticate(db, &c.channel_id, c.secret(), session_bound)?;
+        if i.task != task || lifecycle::domain::task_tx(db, &task)?.1 != revision {
+            return Err(CoreError::Refused("native_state_changed"));
+        }
+        if lifecycle::completion::has_deferred_baseline(db, &task, revision)? {
+            let mut receipt = json!({"cwd":root});
+            cortex_core::workspace::worktrees::bind_outside_receipt(db, &task, &mut receipt)?;
+            snapshot.checkout_evidence = receipt.get("checkout").is_some().then_some(receipt);
+            lifecycle::completion::record_write_baseline_tx(db, &task, &snapshot)?;
+        }
+        Ok(())
+    })?)
+    .await
+}
+
 pub(super) fn still_confirmed(
     db: &rusqlite::Transaction<'_>,
     credential: &Credential,
@@ -593,6 +633,7 @@ async fn execute_as(
         let expected = mode.clone();
         recv(executor.write(move |db| still_confirmed(db, &c, &expected))?)
         .await?;
+        observe_before_outside_effect(&executor, &credential, &root, true).await?;
         if write {
             let root = root.clone();
             let data = args["content"]

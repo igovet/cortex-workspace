@@ -829,8 +829,8 @@ The host defers the initial inventory when all execution nodes in the current re
 have read-only authority. The baseline records `kind: deferred_read_only` and
 `incomplete: true` without a revision digest. An authenticated read-only worker can
 read its inputs and publish a report. A newly added writing assignment waits for an
-observed baseline before dispatch. An approved outside command also obtains a baseline
-before launch because it runs with the owner's host permissions. The deferred receipt
+observed baseline before dispatch. Approved outside commands and explicitly uncontained MCP servers also require an
+observation before launch because they run with the owner's host permissions. The deferred receipt
 remains in history and cannot establish a no-change waiver. If the checkout remains
 unobservable because the bounded path limit is reached, the runtime asks the owner
 for a disposition before accepting any automatic replan.

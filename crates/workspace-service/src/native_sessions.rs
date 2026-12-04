@@ -1328,6 +1328,7 @@ impl NativeHost {
                         &route.relay,
                         credentials,
                         &external_core,
+                        || crate::native_access::observe_before_outside_effect(&self.executor, &credential, &self.root, false),
                         &mut external,
                         &mut withheld,
                     )

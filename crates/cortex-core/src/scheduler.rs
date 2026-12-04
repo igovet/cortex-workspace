@@ -320,6 +320,11 @@ pub fn claim_ready_batch_tx(
     if stage == "execution" && crate::lifecycle::domain::coordinator_stop_pending(db, task)? {
         return Ok(ClaimBatch::default());
     }
+    if stage == "execution"
+        && crate::lifecycle::completion::needs_write_baseline(db, task, revision)?
+    {
+        return Ok(ClaimBatch::default());
+    }
     let nodes = revision_nodes(db, task, revision)?;
     let used:i64=db.query_row("SELECT COUNT(*) FROM (
             SELECT coalesce(assignment_ref,'node:'||node_id) FROM runtime_nodes WHERE task_id=? AND revision=? AND status='running'

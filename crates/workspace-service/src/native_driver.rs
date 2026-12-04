@@ -355,6 +355,10 @@ impl NativeHost {
                     Ok((
                         state,
                         revision,
+                        state == TaskState::PlanReady
+                            && lifecycle::reconciliation::investigation_only(db, &t)?,
+                        state == TaskState::Executing
+                            && completion::needs_write_baseline(db, &t, revision)?,
                         lifecycle::automatic::held(db, &t)?,
                         waiting,
                         peer_hold,
@@ -363,7 +367,16 @@ impl NativeHost {
                 })
             })?)
             .await?;
-            let (state, revision, automatic_hold, waiting, peer_hold, peer_task_wait) = state;
+            let (
+                state,
+                revision,
+                defer_read_only,
+                write_baseline,
+                automatic_hold,
+                waiting,
+                peer_hold,
+                peer_task_wait,
+            ) = state;
             if peer_task_wait {
                 return Ok(
                     json!({"state":state,"revision":revision,"assignments":[],"peerTaskWait":true}),
@@ -393,7 +406,9 @@ impl NativeHost {
                         }
                     }
                     let checkout = self.execution_checkout(&task, &owner).await?;
-                    let (mut e, baseline_manifest) = if state == TaskState::PlanReady
+                    let (mut e, baseline_manifest) = if (state == TaskState::PlanReady
+                        && !defer_read_only)
+                        || write_baseline
                         || (state == TaskState::Executing && observe_execution)
                     {
                         native_effects::observe_manifest(checkout.path().to_owned()).await?
@@ -406,7 +421,7 @@ impl NativeHost {
                     let scheduling = WorkspaceScheduling(self.workspace_state.is_some());
                     let step=recv(self.executor.publication(move |store| store.write(|db| {
                         ownership::check_tx(db,&t,&o)?;
-                        if domain::task_tx(db,&t)?.0!=state{return Err(CoreError::Refused("native_state_changed"));}
+                        if domain::task_tx(db,&t)?!=(state,revision){return Err(CoreError::Refused("native_state_changed"));}
                         scheduler::policy::peer_yield::reconcile_tx(db, &t)?;
                         scheduler::policy::peer_task_wait::reconcile_tx(db, &t)?;
                         if state == TaskState::Executing && scheduler::policy::peer_task_wait::held(db, &t)? {
@@ -423,10 +438,17 @@ impl NativeHost {
                                 // An owner message that arrived during the planning turn applies
                                 // before the plan starts: back to the coordinator with it.
                                 if lifecycle::steering::apply_pending_tx(db,&t)? {return Ok(json!({"continue":true}));}
-                                completion::execution_baseline_tx(db,&t,&e)?;
+                                if defer_read_only {
+                                    completion::defer_read_only_baseline_tx(db,&t,&e)?;
+                                } else {
+                                    completion::execution_baseline_tx(db,&t,&e)?;
+                                }
                                 if let (Some(digest),Some(manifest))=(e.project_digest.as_deref(),baseline_manifest.as_ref()){lifecycle::reconciliation::record_baseline_manifest_tx(db,&t,digest,manifest)?;}
                             },
                             TaskState::Executing=>{
+                                if write_baseline && completion::needs_write_baseline(db,&t,revision)? {
+                                    completion::record_write_baseline_tx(db,&t,&e)?;
+                                }
                                 // Each failed node is classified once. Access, an outage or an
                                 // owner decision parks it (its dependents wait, siblings run); a
                                 // resolved access action or ended outage retries it at once. Only

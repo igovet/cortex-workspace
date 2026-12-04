@@ -848,6 +848,59 @@ fn latest(db: &rusqlite::Connection, task: &str, kind: &str) -> CoreResult<Optio
     row.map(|(id, s)| Ok((id, serde_json::from_str(&s)?)))
         .transpose()
 }
+/// A read-only execution can collect reports before the checkout is observable.
+/// This receipt has no project digest and cannot certify a review waiver.
+pub fn defer_read_only_baseline_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    snapshot: &EvidenceSnapshot,
+) -> CoreResult<()> {
+    let (state, revision) = domain::task_tx(db, task)?;
+    if state != TaskState::PlanReady || !super::reconciliation::investigation_only(db, task)? {
+        return refuse("execution_not_expected");
+    }
+    require_checkout(db, task, snapshot)?;
+    event_tx(
+        db,
+        task,
+        "EXECUTION_BASELINE",
+        tag_checkout(
+            json!({"revision":revision,"kind":"deferred_read_only","incomplete":true}),
+            snapshot,
+        ),
+    )?;
+    domain::state_tx(db, task, TaskState::Executing, None)
+}
+
+/// A writer added to a read-only revision needs a fresh pre-write observation.
+/// The initial incomplete baseline remains part of the task history.
+pub fn has_deferred_baseline(db: &Connection, task: &str, revision: i64) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT json_extract(payload_json,'$.kind')='deferred_read_only'
+         FROM runtime_events WHERE task_id=? AND type='EXECUTION_BASELINE'
+         AND json_extract(payload_json,'$.revision')=? ORDER BY id DESC LIMIT 1),0)",
+        (task, revision),
+        |r| r.get(0),
+    )?)
+}
+pub fn needs_write_baseline(db: &Connection, task: &str, revision: i64) -> CoreResult<bool> {
+    Ok(has_deferred_baseline(db, task, revision)?
+        && !super::reconciliation::investigation_only(db, task)?)
+}
+
+pub fn record_write_baseline_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    snapshot: &EvidenceSnapshot,
+) -> CoreResult<()> {
+    let (_, revision) = domain::task_tx(db, task)?;
+    if !has_deferred_baseline(db, task, revision)? {
+        return refuse("execution_not_expected");
+    }
+    require_checkout(db, task, snapshot)?;
+    record_execution_baseline_tx(db, task, revision, snapshot)
+}
+
 pub fn execution_baseline_tx(
     db: &Transaction<'_>,
     task: &str,
@@ -858,6 +911,15 @@ pub fn execution_baseline_tx(
         return refuse("execution_not_expected");
     }
     require_checkout(db, task, snapshot)?;
+    record_execution_baseline_tx(db, task, revision, snapshot)?;
+    domain::state_tx(db, task, TaskState::Executing, None)
+}
+fn record_execution_baseline_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    snapshot: &EvidenceSnapshot,
+) -> CoreResult<()> {
     let d = digest(snapshot)?;
     event_tx(
         db,
@@ -870,7 +932,7 @@ pub fn execution_baseline_tx(
             snapshot,
         ),
     )?;
-    domain::state_tx(db, task, TaskState::Executing, None)
+    Ok(())
 }
 /// First baseline since reopen, not latest baseline, prevents a replan hiding
 /// earlier unreviewed work. A fix cycle that already has a reviewer is re-reviewed.

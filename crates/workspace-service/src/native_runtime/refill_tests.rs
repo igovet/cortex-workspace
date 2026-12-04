@@ -2906,3 +2906,188 @@ async fn refill_does_not_claim_while_steering_is_pending() {
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_only_starts_on_oversized_checkout_and_writer_requires_observation() {
+    let (runtime, owner, task, root) = fixture().await;
+    std::fs::write(root.join("observations.txt"), "known input").unwrap();
+    // Exercise the real non-Git walker with its refusal bound reduced for the fixture.
+    crate::native_effects::PLAIN_WALK_LIMIT.scope(0, async {
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='PLAN_READY' WHERE task_id='t'",
+                [],
+            )?;
+            cortex_core::lifecycle::event_tx(
+                db,
+                "t",
+                "PLAN_ACCEPTED",
+                json!({"revision":1,"plan":{"tasks":[{"id":"next","read_only":true}]}}),
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    let dispatch = runtime
+        .host
+        .advance(task.clone(), owner.clone())
+        .await
+        .unwrap();
+    assert_eq!(dispatch["assignments"][0]["node"], "next");
+    let assignment = dispatch["assignments"][0]["assignment_ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let owner_for_channel = owner.clone();
+    let channel = runtime.host.executor.write(move |db| {
+        use cortex_core::channels::{self,Principal};
+        let raw: String = db.query_row("SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='EXECUTION_BASELINE'", [], |r|r.get(0))?;
+        let baseline: Value = serde_json::from_str(&raw)?;
+        assert_eq!(baseline["kind"],"deferred_read_only");
+        assert!(baseline["revision_digest"].is_null() && baseline["incomplete"] == true);
+        let c = channels::issue_tx(db,"t",&owner_for_channel,Principal::Worker{assignment:&assignment})?;
+        channels::bind_session_tx(db,&c,"reader-session")?;
+        let i = channels::authenticate(db,&c.channel_id,c.secret(),true)?;
+        assert!(crate::native_engine_policy::read_only(&i));
+        Ok(c)
+    }).unwrap().await.unwrap().unwrap();
+    let error = crate::native_access::observe_before_outside_effect(
+        &runtime.host.executor,
+        &channel,
+        &root,true,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), "project_unobservable_too_many_paths");
+    runtime.host.executor.write(|db| {
+        db.execute("UPDATE runtime_nodes SET status='completed',result_json='{}' WHERE node_id='next'", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'fix','worker-backend-dev','Correct the file','[\"next\"]','[\"src\"]','execution','pending',NULL,NULL)", [])?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    let refill = runtime
+        .host
+        .refill_execution(task.clone(), owner.clone(), 1)
+        .await
+        .unwrap();
+    assert!(refill.is_empty());
+    assert_eq!(
+        runtime
+            .host
+            .advance(task.clone(), owner.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        "project_unobservable_too_many_paths"
+    );
+    }).await;
+    let dispatch = runtime.host.advance(task, owner).await.unwrap();
+    assert_eq!(dispatch["assignments"][0]["node"], "fix");
+    runtime.host.executor.read(|db| {
+        let (kind, sha): (String,String) = db.query_row(
+            "SELECT json_extract(payload_json,'$.kind'),json_extract(payload_json,'$.revision_digest') FROM runtime_events WHERE task_id='t' AND type='EXECUTION_BASELINE' ORDER BY id DESC LIMIT 1", [],
+            |r| Ok((r.get(0)?,r.get(1)?)))?;
+        assert_eq!(kind,"observed");
+        assert_eq!(sha.len(),64);
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_read_only_baseline_requires_review_before_native_verification() {
+    use cortex_core::{
+        channels,
+        lifecycle::completion,
+        store::documents::{Publication, Publisher},
+    };
+    let (runtime, owner, task, root) = fixture().await;
+    std::fs::write(root.join("input.txt"), "observed\n").unwrap();
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            let plan = json!({"tasks":[{"id":"next","role":"worker-explorer"}],
+            "verification":[["/usr/bin/test","-s","input.txt"]]});
+            db.execute(
+                "UPDATE runtime_tasks SET state='PLAN_READY',plan_json=? WHERE task_id='t'",
+                [plan.to_string()],
+            )?;
+            db.execute(
+                "UPDATE runtime_nodes SET role='worker-explorer' WHERE node_id='next'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    for stage in ["execution", "review"] {
+        let step = runtime
+            .host
+            .advance(task.clone(), owner.clone())
+            .await
+            .unwrap();
+        let assignment = &step["assignments"][0];
+        assert_eq!(assignment["stage"], stage, "{step}");
+        let assignment = assignment["assignment_ref"].as_str().unwrap().to_owned();
+        let owner = owner.clone();
+        let mut snapshot = crate::native_effects::observe(root.clone()).await.unwrap();
+        runtime.host.executor.publication(move|store|{
+            let c = store.write(|db|{
+                let channel = channels::issue_tx(db,"t",&owner,channels::Principal::Worker{assignment:&assignment})?;
+                channels::bind_session_tx(db,&channel,&assignment)?;
+                Ok(channel)
+            })?;
+            let publisher = Publisher::new(store);
+            let draft = publisher.create_draft("t",&assignment,"general","fixture-draft")?;
+            let body = format!("{}\n\n# Findings\n\ninput.txt is present.",draft.markdown.lines().next().unwrap());
+            publisher.write_draft("t",&assignment,&draft.draft_id,&body)?;
+            let report = publisher.publish("t",&assignment,&draft.draft_id,"fixture-report",Publication{
+                title:"Findings",summary:"Reviewed the input",author:"Test peer",source_revision:0,artifacts:json!([])
+            })?;
+            snapshot.artifacts.insert(report.report_id.clone(),report.sha256);
+            store.write(|db|{
+                let result = json!({"report_ref":report.report_id,"summary":"Inspected the input","checks":[],"verdict":"APPROVE"});
+                db.execute("INSERT INTO task_events(task_id,event_type,assignment_ref,dedup_key,payload_json,origin,created_at)
+                    VALUES ('t','worker_result',?,?,?,'native-runtime','now')",
+                    (&assignment,format!("fixture-{assignment}"),result.to_string()))?;
+                completion::record_result_tx(db,"t",&assignment,&result,&snapshot)?;
+                db.execute("UPDATE trusted_channels SET revoked_at='now' WHERE channel_id=?",[c.channel_id])?;
+                Ok(())
+            })
+        }).unwrap().await.unwrap().unwrap();
+    }
+    let step = runtime.host.advance_step(task, owner, true).await.unwrap();
+    assert_eq!(step["recheck"], true, "{step}");
+    runtime
+        .host
+        .executor
+        .read(|db| {
+            let count = |kind: &str| {
+                db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type=?",
+                    [kind],
+                    |r| r.get::<_, i64>(0),
+                )
+            };
+            assert_eq!(count("REVIEW_NOT_REQUIRED")?, 0);
+            assert_eq!(count("REVIEW_STARTED")?, 1);
+            assert_eq!(count("VERIFICATION_PASSED")?, 1);
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}

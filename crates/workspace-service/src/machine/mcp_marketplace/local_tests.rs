@@ -339,6 +339,7 @@ async fn marketplace_install_appends_exactly_one_and_attaches_explicit_role_gran
                     )
                 },
                 |_: &Registry| Arc::new(ObserveOnlyCore(channel.clone())) as Arc<dyn ExternalCore>,
+                || async { Ok(()) },
                 &mut attached,
                 &mut withheld,
             )
@@ -418,6 +419,41 @@ async fn marketplace_install_appends_exactly_one_and_attaches_explicit_role_gran
         profile: None,
         stage: None,
     };
+    // An explicitly uncontained process can mutate the checkout at startup,
+    // before its tool list is used. A missing baseline withholds this server.
+    let mut uncontained = data.clone();
+    uncontained["servers"]["fixture"]["containment"] = json!("none");
+    fs::write(&f.registry, serde_json::to_vec(&uncontained).unwrap()).unwrap();
+    let mut blocked = Vec::new();
+    let mut withheld = Vec::new();
+    Registry::load(&env)
+        .unwrap()
+        .attach(
+            &channel,
+            EngineKind::Codex,
+            &root,
+            &[],
+            &f.base,
+            &f.launcher,
+            || unreachable!("no relay before the pre-write observation"),
+            |_: &Registry| Arc::new(ObserveOnlyCore(channel.clone())) as Arc<dyn ExternalCore>,
+            || async {
+                Err(cortex_core::CoreError::Refused(
+                    "project_unobservable_too_many_paths",
+                ))
+            },
+            &mut blocked,
+            &mut withheld,
+        )
+        .await
+        .unwrap();
+    assert!(blocked.is_empty());
+    assert!(withheld
+        .iter()
+        .any(|entry| entry.server == "fixture"
+            && entry.reason == "project_unobservable_too_many_paths"));
+    fs::write(&f.registry, serde_json::to_vec(&data).unwrap()).unwrap();
+
     let mut attached = vec![];
     loaded
         .attach(
@@ -435,6 +471,7 @@ async fn marketplace_install_appends_exactly_one_and_attaches_explicit_role_gran
                 )
             },
             |_: &Registry| Arc::new(ObserveOnlyCore(channel.clone())) as Arc<dyn ExternalCore>,
+            || async { Ok(()) },
             &mut attached,
             &mut vec![],
         )
@@ -577,6 +614,7 @@ exec {} {} --offline --package={} "$1" "$2" "$3" "$4" "$5" "$6" fixture"#,
                 )
             },
             |_: &Registry| Arc::new(ObserveOnlyCore(channel.clone())) as Arc<dyn ExternalCore>,
+            || async { Ok(()) },
             &mut attached,
             &mut withheld,
         )
@@ -797,6 +835,7 @@ async fn marketplace_real_npx_cold_filesystem_probe_save_attach_and_read() {
                 )
             },
             |_: &Registry| core.clone(),
+            || async { Ok(()) },
             &mut attached,
             &mut withheld,
         )
@@ -1114,6 +1153,7 @@ read -r line
                     )
                 },
                 |_: &Registry| Arc::new(ObserveOnlyCore(channel.clone())) as Arc<dyn ExternalCore>,
+                || async { Ok(()) },
                 &mut attached,
                 &mut withheld,
             )
