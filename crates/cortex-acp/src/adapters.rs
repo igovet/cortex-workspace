@@ -532,6 +532,23 @@ pub fn follow_approved_adapters(folder: &Path, host: &AdapterHost) -> CoreResult
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn test_root(prefix: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "{prefix}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return path,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("cannot create test root {}: {error}", path.display()),
+            }
+        }
+    }
 
     fn private(path: &Path) {
         fs::create_dir_all(path).unwrap();
@@ -568,7 +585,7 @@ mod tests {
 
     #[test]
     fn concurrent_change_refuses_without_backup_or_rewrite() {
-        let root = std::env::temp_dir().join(format!("cortex-follow-{}", std::process::id()));
+        let root = test_root("cortex-follow");
         let folder = root.join("cortex");
         private(&folder);
         write_private(&folder.join("connections.json"), b"changed");
@@ -587,7 +604,7 @@ mod tests {
 
     #[test]
     fn unsafe_backup_refuses_before_registry_replacement() {
-        let root = std::env::temp_dir().join(format!("cortex-follow-link-{}", std::process::id()));
+        let root = test_root("cortex-follow-link");
         let folder = root.join("cortex");
         private(&folder);
         write_private(&folder.join("connections.json"), b"planned");
@@ -607,8 +624,7 @@ mod tests {
 
     #[test]
     fn packaged_bundle_is_detected_and_checkout_is_not() {
-        let root =
-            std::env::temp_dir().join(format!("cortex-follow-bundle-{}", std::process::id()));
+        let root = test_root("cortex-follow-bundle");
         let runtime = root.join("cortex-workspace/runtime");
         fs::create_dir_all(&runtime).unwrap();
         assert_eq!(bundled_root(&runtime), None);
@@ -623,9 +639,7 @@ mod tests {
 
     #[test]
     fn bundled_discovery_requires_the_verified_install_shape() {
-        let root = resolve(
-            &std::env::temp_dir().join(format!("cortex-bundle-verify-{}", std::process::id())),
-        );
+        let root = resolve(&test_root("cortex-bundle-verify"));
         let engines = root.join("cortex-workspace/engines");
         let node = engines.join("node/bin/node");
         fs::create_dir_all(node.parent().unwrap()).unwrap();
