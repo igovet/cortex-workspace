@@ -320,9 +320,10 @@ function ToolDetail(props: { view: StepView; taskId: string; args?: string; outp
   const rawInput = () => step()?.input ?? (!displayStep(props.args) ? props.args : undefined);
   const parsedInput = createMemo(() => structuredText(rawInput()));
   const script = () => { const v = parsedInput()?.value as Record<string, unknown> | undefined; return typeof v?.code === "string" ? v.code : typeof v?.script === "string" ? v.script : undefined; };
-  const inputSummary = createMemo(() => inputFacts(parsedInput()?.value));
   const report = () => reportArgument(step());
-  const plainInput = () => command() ?? (!structuredText(rawInput()) ? rawInput() : undefined);
+  const plainInput = () => command() ?? (!parsedInput() ? rawInput() : undefined)
+    ?? (!report() && !step()?.path ? props.view.target || undefined : undefined);
+  const inputSummary = createMemo(() => inputFacts(parsedInput()?.value).filter(([, value]) => value !== plainInput()?.slice(0, 200)));
   const batch = () => isBatch(step()?.title) || isBatch(props.view.source);
   return <>
     <Show when={!batch() && step()}>{d => <StepDetail step={d()} taskId={props.taskId} metadataOnly />}</Show>
@@ -454,7 +455,7 @@ export function StepRow(props: { view: StepView; taskId: string; outcome?: ToolO
     <Show when={outcome()} fallback={<I n={props.view.icon} s={14} class="faint" />}>{state =>
       <OutcomeIcon state={state()} size={14} icon={state().tone === "st-ok" ? props.view.icon : state().icon} />
     }</Show>
-    <span class="step-l"><ToolWords text={label()} taskId={props.taskId} inert /></span>
+    <span class="step-l ws-sr"><ToolWords text={label()} taskId={props.taskId} inert /></span>
     <Show when={report()}>{id => <span class="step-t"><ToolReport id={id()} taskId={props.taskId} inert /></span>}</Show>
     <Show when={props.view.target && props.view.target !== report()}>
       <Show when={linked()} fallback={<span class="step-t"><ToolWords text={props.view.target} taskId={props.taskId} inert /></span>}>
@@ -475,6 +476,7 @@ export function StepRow(props: { view: StepView; taskId: string; outcome?: ToolO
   const body = () => {
     if (props.content) return props.content();
     if (showRecordedEdit()) return <div class="ws-step-detail">
+      <Show when={editPath()}>{path => <RecordedText raw full label="Input" text={maskSecrets(path())} missing="" />}</Show>
       <Show when={failureText()}>{reason => <div class="ws-step-failure st-bad"><ToolWords text={reason()} taskId={props.taskId} /></div>}</Show>
       <Show when={detail()?.notice}>{notice => <div class="cap"><ToolWords text={notice()} taskId={props.taskId} /></div>}</Show>
       <Show when={lines()?.length} fallback={<HistoricalEdit taskId={props.taskId} path={editPath()!} reference={props.editRef ?? (detail()?.callId && !detailFailed(detail()) ? { callId: detail()!.callId! } : undefined)} />}>
@@ -493,6 +495,7 @@ export function StepRow(props: { view: StepView; taskId: string; outcome?: ToolO
       }</Show>
     </Show>
     <Show when={open() && expandable()}><div class="step-sub" id={detailId}>
+      <div class="cap muted"><ToolWords text={label()} taskId={props.taskId} inert /></div>
       {body()}
       {props.extra}
     </div></Show>

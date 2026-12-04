@@ -17,6 +17,12 @@ it.each(["mcp__cortex__steer_plan", "mcp.cortex.steer_plan"])("names %s as a pla
   expect(view.kind).toBe("other");
   expect(presentToolSemantics({name:title,toolKind:"execute"}).kind).toBe("governance");
 });
+it.each([
+  ["Edited src/main.rs", "src/main.rs"], ["Edit failed src/main.rs", "src/main.rs"], ["Ran pwd", "pwd"],
+  ["Wait for command", ""], ["Read failed", ""], ["custom_unknown_tool", ""],
+])("keeps the compact argument separate from the historical tool label in %s", (title, target) => {
+  expect(viewOfText(title).target).toBe(target);
+});
 it("filters the actual operation, not just a friendly title, before rows, totals and failed counts",()=>{
   const hidden = {sequence:1,kind:"tool",text:"mcp__cortex__wait_agent",at:1,error:true,args:JSON.stringify({title:"Wait",kind:"read"})};
   const codeName = {...hidden,sequence:2,text:"Tool activity",code:"mcp__cortex__usage_update"};
@@ -88,5 +94,5 @@ it("renders Claude and Codex native/gateway inputs through the real service sele
   const details=[{title:"printf 'ready'",callId:"",kind:"execute",command:"printf 'ready'",output:""},{title:"Read",callId:"",kind:"read",path:"src/a.py"},{title:"mcp__cortex__command_run",callId:"",kind:"execute",command:"python3 -B check.py",output:""},{title:"mcp.cortex.project_read",callId:"",kind:"other",path:"src/b.py"},{title:"mcp__cortex__read_report",callId:"",kind:"other",ref:"r_0123456789ab"}];
   const views=details.map((d:any)=>viewOfText(STEP_PREFIX+JSON.stringify(d)));
   expect(views.map((v:any)=>v.label)).toEqual(["Shell","Read","Shell","Read","Read report: r_0123456789ab"]);
-  expect(views.map((v:any)=>v.target)).toEqual(["printf 'ready'","src/a.py","python3 -B check.py","src/b.py",""]);
+  expect(views.map((v:any)=>v.target)).toEqual(["printf 'ready'","src/a.py","python3 -B check.py","src/b.py","r_0123456789ab"]);
 });

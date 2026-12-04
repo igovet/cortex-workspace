@@ -116,17 +116,21 @@ export function viewOfDetail(d: DisplayStep): StepView {
     const count = requestedReads(d.input);
     return { ...view("other", "Read batch", count ? `${count} requested` : "", d), icon: "eye", event };
   }
-  const target = row.summary ?? (kind === "search" ? d.query : undefined) ?? (row.label.includes(": ") ? "" : toolTarget(d.input)) ?? "";
+  const argumentAt = row.label.indexOf(": ");
+  const target = row.summary ?? d.query ?? d.command ?? d.path ?? d.ref ?? toolTarget(d.input) ??
+    (argumentAt >= 0 ? row.label.slice(argumentAt + 2) : operation(d.title ?? "")?.rest) ?? "";
   return { ...view(kind, row.label, kind === "read" && isProjectRoot(target) ? PROJECT_ROOT : target, d), event };
 }
 /** A step named in words: its first word still tells a read from an edit. */
 function named(text: string, detail: DisplayStep | null = null): StepView {
   const label = plainName(text);
-  const first = /^(Read|Edit|Search|Shell)\b\s*(.*)$/s.exec(label);
+  const first = /^(Read|Edit failed|Edited|Edit|Search|Ran|Shell)\b\s*(.*)$/s.exec(label);
   if (!first || detail) return view("other", label, "", detail);
-  const kind = first[1] === "Read" ? "read" : first[1] === "Edit" ? "edit" : first[1] === "Search" ? "search" : "shell";
+  const kind = first[1] === "Read" ? "read" : first[1].startsWith("Edit") ? "edit" : first[1] === "Search" ? "search" : "shell";
   // "Read src/a.py" splits at the path; "Read failed" stays whole as a sentence.
-  return /[./\\_-]/.test(first[2]) ? view(kind, first[1], first[2], detail) : view(kind, label, "", detail);
+  const argument = first[2];
+  const hasArgument = argument && (/[./\\_-]/.test(argument) || (kind === "shell" && !/^(failed|completed|pending|running)$/i.test(argument)));
+  return hasArgument ? view(kind, first[1], argument, detail) : view(kind, label, "", detail);
 }
 /** A Conversation step: a recorded detail or a name already in words. */
 export function viewOfText(text: string): StepView {
@@ -174,7 +178,11 @@ function activityView(a: Step, detail: DisplayStep | null, text: string): StepVi
   if (raw) return viewOfDetail({title:raw});
   if (a.command) return view("shell", ["passed", "failed"].includes(a.command.state) ? "Ran" : "Shell", a.text);
   // Preserve an explicit recorded outcome when a historical edit has no display-step payload.
-  if (a.kind === "edit") return view("edit", !a.error && a.text === "Edited" ? "Edited" : "Edit", a.code ?? a.text, a.code ? { path: a.code } : null);
+  if (a.kind === "edit") {
+    const parsed = named(text);
+    const path = a.code ?? (parsed.kind === "edit" ? parsed.target : text);
+    return view("edit", !a.error && parsed.label === "Edited" ? "Edited" : "Edit", path, a.code ? { path: a.code } : null);
+  }
   const step = named(text);
   return { ...step, target: a.code && !IDENTIFIER.test(a.code.trim()) ? a.code : step.target };
 }
