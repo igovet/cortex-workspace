@@ -194,7 +194,14 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
   const pending = () => !t().acceptance;
   const [sure, setSure] = createSignal(false);
   const overrides = () => pending() && (t().reviewActions?.acknowledgeOpenChecks ?? needsOverride(t().result?.checks ?? []));
-  const why = () => (isBound() && !checkout() ? ws.t("worktreeUnavailable") : undefined)
+  const [refusal, setRefusal] = createSignal<{ outcome: string; message: string; digest: string; version: number; target: string }>();
+  const currentRefusal = () => {
+    const r = refusal(), result = t().result;
+    return r && r.digest === result?.digest && r.version === result.version && r.target === target() ? r : undefined;
+  };
+  const needsReview = () => currentRefusal()?.outcome === "review_required" ||
+    (t().reviewActions?.accept === false && t().reviewActions?.unblockAction === "request_changes");
+  const why = () => currentRefusal()?.message ?? (isBound() && !checkout() ? ws.t("worktreeUnavailable") : undefined)
     ?? finishBlocked(t())
     ?? (same() && !canCommit() ? noCommitReason(t()) : null)
     ?? (!same() && how() === "pr" && t().integration?.method === "pr" ? "A pull request is already open for this version" : null)
@@ -204,14 +211,15 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
   const noGh = () => !same() && how() === "pr" && gh() !== "yes";
   const blocked = () => noGh() ? (gh() === "no" ? "GitHub CLI (gh) is unavailable." : ghWait()) : why();
   // The task's own result moved on after acceptance: the way forward is offered here, not only described.
-  const [stale, setStale] = createSignal(false);
+  let mounted = true;
+  onCleanup(() => { mounted = false; });
   const rerunnable = () => (t().result?.checks ?? []).filter(c => c.kind !== "manual" && c.kind !== "policy" && c.rerunnable === true && !!c.command?.length && !c.running);
   const recheck = (e: MouseEvent) => {
     const r = t().result, todo = rerunnable();
     if (!r || !todo.length) { seeChecks(); return; }
     void ws.busy((async () => {
       for (const c of todo) { const sent = await ws.run({ type: "rerun_check", taskId: t().id, digest: r.digest, checkIndex: r.checks.indexOf(c) }); if (!sent.ok) return; }
-      setStale(false);
+      if (mounted) seeChecks();
     })(), e.currentTarget as HTMLElement);
   };
   let working = false;
@@ -219,6 +227,7 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
     if (working || why()) return;
     const control = e.currentTarget as HTMLElement;
     working = true;
+    const result = t().result!;
     const destination = target(), method = same() ? "commit" : how();
     const fields: Pick<Extract<WorkspaceCommand, { type: "integrate" }>, "method" | "title" | "message" | "draft" | "deleteWorktree"> = method === "pr" ? { method, title: title(), message: body(), draft: draft() }
       : { method, message: message(), deleteWorktree: isWorktree() && !same() && removeFolder() };
@@ -227,12 +236,16 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
       if (!digest) {
         const r = t().result!;
         const accepted = await ws.run({ type: "accept_result", taskId: t().id, digest: r.digest, sourceVersion: r.sourceVersion, ...(overrides() ? { openChecks: true } : {}), now: ws.store.clock() });
-        if (!accepted.ok) return;
+        if (!accepted.ok || !mounted) return;
         digest = r.digest;
       }
       const common = { type: "integrate" as const, taskId: t().id, confirmed: true, digest, targetBranch: destination, now: ws.store.clock() };
       const done = await ws.run({ ...common, ...fields });
-      setStale(!done.ok && (done.outcome === "workspace_drift" || done.outcome === "stale_result"));
+      if (!mounted) return;
+      if (!done.ok && ["review_required", "workspace_drift", "stale_result"].includes(done.outcome)) {
+        setRefusal({ outcome: done.outcome, message: done.message, digest: result.digest, version: result.version, target: destination });
+        if (ws.store.receipt()?.requestId === done.requestId) ws.store.clearReceipt();
+      }
       if (done.ok) props.onClose();
     })().finally(() => { working = false; }), control);
   };
@@ -285,7 +298,7 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
           <div class="chk"><I n={files() ? "alert" : "check-circle"} s={14} class={files() ? "st-warn" : "st-ok"} /><span>{isWorktree() ? "Worktree" : "Project folder"} {files() ? `has ${files()} uncommitted file${files() === 1 ? "" : "s"}` : "is clean"}</span><span class="src">{files() ? (ws.store.mode === "demo" ? "Not part of this merge" : isBound() ? "Commit the worktree changes before merging" : "Will be committed after confirmation") : "No uncommitted files"}</span></div>
         </Show>
         </Show>
-        <div class="chk"><I n={openCheck().icon} s={14} class={openCheck().tone} /><span>Checks: {checksLine(t().result?.checks ?? [], { includeManualSkips: true })}</span><span class="src"><button class="lnk" onClick={seeChecks}>See checks</button></span></div>
+        <div class="chk"><I n={openCheck().icon} s={14} class={openCheck().tone} /><span>{needsReview() ? `Recorded checks for v${t().result?.version}` : "Checks"}: {checksLine(t().result?.checks ?? [], { includeManualSkips: true })}</span><span class="src"><button class="lnk" onClick={seeChecks}>See checks</button></span></div>
       </div>
       <Show when={t().result?.checks.some(c => c.outcome === "not_run")}>
         <div class="pre ws-rows"><For each={t().result?.checks.filter(c => c.outcome === "not_run")}>{c => <ReviewCheckRow check={c} />}</For></div>
@@ -305,7 +318,11 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
       </Show>
       </Show>
     </div>
-    <Show when={stale()}><div class="dlg-b ws-stale" role="group" aria-label="Result out of date"><span>The result changed after it was accepted. Rerun the checks, then accept the new result here.</span> <button class="btn btn-line btn-sm" data-action="rerun-checks" {...ws.needs("rerun_check")} onClick={recheck}>{rerunnable().length ? "Rerun checks" : "Review the new result"}</button></div></Show>
+    <Show when={currentRefusal() || needsReview()}><div class="dlg-b ws-stale" role="group" aria-label="Review required">
+      <span role="alert">{currentRefusal()?.message ?? t().reviewActions?.reason}</span>
+      <Show when={!needsReview() && rerunnable().length > 0}><button class="btn btn-line btn-sm" data-action="rerun-checks" {...ws.needs("rerun_check")} onClick={recheck}>Rerun checks</button></Show>
+      <button class="btn btn-line btn-sm" onClick={seeChecks}>Review changes and checks</button>
+    </div></Show>
     <RequestStatus text={ws.store.pendingTask("accept_result", props.d.taskId) ? REQUESTING.accept_result : undefined} />
     <ActionBar place="dialog" hint={same() ? "Nothing is committed until you confirm." : pending() ? "Nothing is accepted or merged until you confirm." : "Nothing happens until you confirm."}>
       <button class="btn btn-line btn-lg" data-autofocus onClick={() => props.onClose()}>Cancel</button>

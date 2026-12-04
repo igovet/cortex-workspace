@@ -345,3 +345,48 @@ it("a stale-result refusal offers Rerun checks inside the finish dialog and send
   await settle();
   expect(h.script.commands.at(-1)?.payload).toMatchObject({ type: "rerun_check", taskId: "t", digest: "digest", checkIndex: 0 });
 });
+
+it("keeps a successful push separate from a Finish refusal requiring review of the updated branch", async () => {
+  const h = mount(true, "origin", [
+    { name: "Unit", outcome: "passed", detail: "" }, { name: "Build", outcome: "passed", detail: "" },
+  ]);
+  h.open({ kind: "push", checkoutId: "p:main" });
+  button("Push").click();
+  h.script.receipt(true);
+  await settle();
+  h.open({ kind: "merge", taskId: "t", how: "squash" });
+  expect(active()?.querySelector('[role="alert"]')).toBeNull();
+  const confirm = button("Confirm merge into main");
+  expect(confirm.hasAttribute("aria-disabled")).toBe(false);
+  confirm.click();
+  const reads = vi.spyOn(h.script.port, "query");
+  const message = "The task branch was updated from the target. Rerun checks and review it before merging.";
+  h.script.receipt(false, undefined, "review_required", message);
+  await settle();
+  expect(active()?.querySelector('[role="alert"]')?.textContent).toBe(message);
+  expect(h.ws.store.receipt()).toBeNull();
+  expect(reads).toHaveBeenCalledWith("project.facts", expect.objectContaining({ projectId: "p", taskId: "t", fresh: true, git: true }));
+  expect(active()?.textContent).toContain("Recorded checks for v1");
+  expect(confirm.getAttribute("aria-disabled")).toBe("true");
+  confirm.click();
+  expect(h.script.commands.filter(c => c.operation === "integrate")).toHaveLength(1);
+  button("Review changes and checks").click();
+  expect(h.ws.go).toHaveBeenCalledWith(expect.objectContaining({ task: "t", tab: "changes", sub: "diff" }));
+  expect(active()).toBeNull();
+});
+
+it("shows the recorded review requirement when Finish opens again and follows the fresh result", async () => {
+  const h = mount(false, "origin", [{ name: "Build", outcome: "passed", detail: "" }], {
+    accept: false, unblockAction: "request_changes", reason: "Request fresh checks and review.",
+  });
+  h.open({ kind: "merge", taskId: "t", how: "squash" });
+  expect(button("Review changes and checks")).toBeTruthy();
+  expect(active()?.textContent).toContain("Recorded checks for v1");
+  const updated = structuredClone(h.state);
+  updated.tasks[0].result!.version = 2;
+  updated.tasks[0].reviewActions = { accept: true, reason: null, unblockAction: null };
+  h.script.emit(projection("2", updated));
+  await settle();
+  expect(active()?.querySelector('[role="alert"]')).toBeNull();
+  expect(button("Review changes and checks")).toBeUndefined();
+});

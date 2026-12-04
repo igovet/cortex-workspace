@@ -1015,7 +1015,12 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
           const registryChange = ["add_project","activate_project","rename_project","remove_project"].includes(command.type);
           void refresh(registryChange ? undefined : projectId || undefined, true);
           // A refusal that says the displayed state is stale is followed at once by a fresh read of the project's facts.
-          if (!result.ok && projectId && STALE_STATE_REFUSALS.has(result.outcome)) void self.refreshProjectFacts(projectId, false);
+          if (!result.ok && projectId) {
+            if (command.type === "integrate" && result.outcome === "review_required") {
+              // Integration can merge the target into the source before requiring review.
+              void self.refreshProjectFacts(projectId, true, command.taskId);
+            } else if (STALE_STATE_REFUSALS.has(result.outcome)) void self.refreshProjectFacts(projectId, false);
+          }
         }
         sends.settle(id, result);
         return settle(result);
