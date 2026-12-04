@@ -286,9 +286,9 @@ function WorkerComposer(props: { model: Accessor<SessionModel>; w: Worker; onSen
     attachOff={textOnly() ? moveNotice : undefined} onTextOnlyPaste={() => { if (textOnly()) setUnattachedPaste(true); }}
     extra={<Show when={needsTaskMessage(text())}><span class="cap st-warn" role="status">{moveNotice}</span><button type="button" class="btn btn-line btn-sm" onClick={move}>Move text to task message</button></Show>}
     effect={stop() ? stopEffect() : direct() ? `To ${workerLabel(props.w)}, this attempt only. It does not widen scope or access.` : `To the coordinator about ${workerLabel(props.w)}. It decides how to pass it on and does not widen scope or access.`}
-    route={<div class="c-route"><Show when={route()}>{r => <span class="sel mc-fixed" role="note" aria-label={`Recorded model: ${r()}`}><I n="cpu" s={14} /><span class="sel-t">{r()}</span></span>}</Show></div>}
+    route={<div class="c-route c-route-combined"><Show when={route()}>{r => <span class="sel mc-fixed" role="note" data-tooltip={r()} aria-label={`Recorded model: ${r()}`}><span class="sel-t">{r()}</span></span>}</Show></div>}
     delivery={<Show when={direct()}>
-      <button type="button" class="sel" popovertarget={`m-delivery-${idBase()}`} aria-label="Delivery: Next step"><I n="clock" s={14} /><span class="sel-t">Next step</span><I n="chevron-down" s={12} /></button>
+      <button type="button" class="sel worker-delivery" data-tooltip="Delivery: Next step" popovertarget={`m-delivery-${idBase()}`} aria-label="Delivery: Next step"><I n="clock" s={14} /><span class="sel-t">Next step</span><I n="chevron-down" s={12} /></button>
       <Pop id={`m-delivery-${idBase()}`} class="pop-up" align="up" label="Delivery to this worker" style={{ width: "300px" }}>
         <div class="mi-h">Delivery to this worker</div>
         <MenuItem label="Next step" sub="Delivered at the worker's next tool call" check />

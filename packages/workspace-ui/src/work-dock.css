@@ -283,3 +283,9 @@ html[data-shell="phone"] .work-dock-head .work-dock-tab > .i { width: 15px; heig
   white-space: normal;
   overflow: visible;
 }
+
+.dock-worker-detail .dock-w { padding-inline: 8px; }
+@container mc (max-width: 300px) {
+  .composer.mc.mc-chat .worker-delivery { width: var(--ctl-h); padding: 0; justify-content: center; }
+  .composer.mc.mc-chat .worker-delivery > :is(.sel-t, .i-chevron-down) { display: none; }
+}
