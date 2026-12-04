@@ -1729,3 +1729,27 @@ html[data-shell="phone"] :is(details > summary, .fold-h > .fold, .step-row.ev-to
 .project-menu-path { max-inline-size: min(32rem, calc(100vw - 3rem)); overflow-wrap: anywhere; }
 .ws-phonebar .project-band-commit { inline-size: 32px; justify-content: center; padding-inline: 0; }
 .ws-phonebar .project-band-commit > span { display: none; }
+
+/* The merge panel can be narrow even on a desktop-sized window. */
+.ready-in { grid-template-columns: minmax(0, 1fr); }
+.ready .rv-card-f.l-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-height: var(--bar-h-card);
+  height: auto;
+  padding-block: 6px;
+}
+.ready .rv-card-f > :is(.l-bar-start, .l-bar-actions) {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+.ready .rv-card-f .l-bar-actions { margin-inline-start: auto; }
+.ready .rv-card-f .l-bar-start:empty,
+.ready .rv-card-f .l-reason:empty { display: none; }
+.ready .rv-card-f .l-reason:not(:empty) {
+  flex-basis: 100%;
+  order: 1;
+  white-space: normal;
+  text-align: start;
+}
