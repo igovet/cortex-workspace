@@ -15,7 +15,7 @@ it("loads only the selected summaries from a large Changes list, including a del
   const files: FileDiff[] = Array.from({length: 68}, (_, i) => ({
     path: `src/file-${i}.ts`, status: i === 67 ? "D" : "M", add: i === 67 ? 0 : 1, del: 1, hunks: [],
   }));
-  state.reviews = [{ taskId: "t", sha: "", files, scopes: [], comments: [] }];
+  state.reviews = [{ taskId: "t", sha: "", source: "checkout", files, scopes: [], comments: [] }];
   const p = scriptedPort();
   let resolveFirst!: (reply: {file: FileDiff}) => void;
   const read = vi.fn<NonNullable<WorkspacePort["readTaskFileDiff"]>>(async (_project, _task, path) => {
@@ -30,6 +30,7 @@ it("loads only the selected summaries from a large Changes list, including a del
   dispose = render(() => <Workspace port={p.port} />, document.body);
   await settle(); p.emit(projection("1", state)); await settle();
   const pick = (index: number) => document.querySelectorAll<HTMLButtonElement>(".flist .fitem")[index].click();
+  expect(document.querySelector(".chg-tools")?.textContent).toContain("Current checkout");
   expect(read.mock.calls).toEqual([["p", "t", files[0].path]]);
   expect(document.getElementById("diff-" + files[0].path)?.textContent).toContain("Loading file diff");
   pick(67); await settle();

@@ -569,7 +569,7 @@ export type ProjectRepo = { projectId: string; hasGit?: boolean; remote: string;
 export type ChangeScope = { id: string; label: string; sub?: string; paths: string[] };
 export type ReviewComment = { attachments?: AttachmentInput[]; id: string; path: string; line: number; text: string; sent: boolean; mock?: true };
 /** What one task changed, as the Changes tab reviews it. */
-export type TaskChanges = { taskId: string; sha: string; unavailableReason?: string; files: FileDiff[]; scopes: ChangeScope[]; comments: ReviewComment[]; mock?: true };
+export type TaskChanges = { taskId: string; sha: string; source?: "checkout"; unavailableReason?: string; files: FileDiff[]; scopes: ChangeScope[]; comments: ReviewComment[]; mock?: true };
 /** One reported plan window. Claude names its weekly windows `seven_day` (all models) and `seven_day_<model>` (for example `seven_day_fable`). */
 export type UsageWindow = { name: string; usedPercent: number | null; resetAt: string | null; observedAt: string | null };
 export type EngineUsageInput = {

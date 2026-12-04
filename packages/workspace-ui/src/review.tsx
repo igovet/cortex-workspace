@@ -387,7 +387,7 @@ export function ChangesPanel(props: { requestChanges?: () => void; m: SessionMod
     onCleanup(() => { view[key] = el.scrollTop; });
   };
   const resultLabel = () => t().result ? `Result v${t().result!.version}` : "All changes";
-  const scopes = createMemo(() => [{ id: "result", label: resultLabel(), sub: "The exact version you accept", paths: review()?.files.map(f => f.path) ?? [] }, ...(review()?.scopes ?? [])]);
+  const scopes = createMemo(() => [{ id: "result", label: resultLabel(), sub: review()?.source === "checkout" ? "Current checkout changes" : t().result ? "Changes for this result" : "Changes for this task", paths: review()?.files.map(f => f.path) ?? [] }, ...(review()?.scopes ?? [])]);
   const active = () => scopes().find(s => s.id === scope()) ?? scopes()[0];
   const files = createMemo(() => { const shown = new Set(active().paths); return (review()?.files ?? []).filter(f => shown.has(f.path)); });
   const totals = () => files().reduce((n, f) => ({ add: n.add + f.add, del: n.del + f.del }), { add: 0, del: 0 });
@@ -454,6 +454,7 @@ export function ChangesPanel(props: { requestChanges?: () => void; m: SessionMod
     <label class="sw-l"><span class="sw"><input type="checkbox" aria-label="Hide whitespace changes" checked={hideSpace()} onChange={e => setHideSpace(e.currentTarget.checked)} /><i></i></span><span>Hide whitespace</span></label>
   </>} end={<>
     <span class="tnum">{files().length} file{files().length === 1 ? "" : "s"}, <Counts add={totals().add} del={totals().del} /></span>
+    <Show when={review()?.source === "checkout"}><span class="faint">Current checkout</span></Show>
     <Show when={review()?.sha}><span class="faint l-compact-hide">Pinned result version</span></Show>
   </>} />;
   return <section class="task-panel rv-panel" aria-label={noGit() ? "Result" : "Changes"} onKeyDown={e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } }}>

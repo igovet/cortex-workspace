@@ -887,7 +887,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     const reviewed = (taskId: string) => product.tasks[taskId]?.status !== "done" || (product.tasks[taskId]?.closedAs === "as_is" && (!!repo?.taskDiffs?.[taskId] || recorded(taskId).size > 0));
     const reviewIssue = repository?.read.status === "error" ? repository.read.message :
       !repo ? "Repository details are updating or unavailable. Refresh Code or inspect Git before reviewing changes." : undefined;
-    const reviews: TaskChanges[] = started.filter(reviewed).map(taskId => ({ taskId, sha: "", unavailableReason: repo?.taskDiffs?.[taskId]?.reason ?? reviewIssue, files: repo?.taskDiffs?.[taskId]?.files ?? (product.tasks[taskId]?.status === "done" ? keptFiles(taskId) : changesOf(repo, taskId, product.tasks[taskId])), scopes: [], comments: product.comments?.[taskId] ?? [] }));
+    const reviews: TaskChanges[] = started.filter(reviewed).map(taskId => ({ taskId, sha: "", source: repo && !repo.taskDiffs?.[taskId] ? "checkout" : undefined, unavailableReason: repo?.taskDiffs?.[taskId]?.reason ?? reviewIssue, files: repo?.taskDiffs?.[taskId]?.files ?? (product.tasks[taskId]?.status === "done" ? keptFiles(taskId) : changesOf(repo, taskId, product.tasks[taskId])), scopes: [], comments: product.comments?.[taskId] ?? [] }));
     // After this read is published: a settling read of the same project follows it (`settleFacts`).
     if (unsettledRead) queueMicrotask(() => settleFacts(project, only));
     const withSelected = <T extends {taskId: string}>(previous: T[] | undefined, current: T[]) =>
