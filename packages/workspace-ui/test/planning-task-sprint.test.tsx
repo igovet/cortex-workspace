@@ -2,6 +2,7 @@ import { render } from "solid-js/web";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, overlayTask, type Decision, type Sprint, type Task, type Worker, type WorkspaceState } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
+import type { PhoneFrame, PhoneWorkspace } from "../src/ctx";
 import { targetPlace } from "../src/notification-target";
 import { buildIndex, inboxItems } from "../src/selectors";
 import { draftTask, flush, projection, scriptedPort } from "./support";
@@ -43,11 +44,11 @@ function world(options: { sprint?: Partial<Sprint>; asking?: boolean; legacy?: b
   return s;
 }
 
-async function mount(path: string, state = world(), draftNamespace?: readonly string[]) {
+async function mount(path: string, state = world(), draftNamespace?: readonly string[], shell?: PhoneFrame) {
   const p = scriptedPort({ capabilities: { everything: true, operations: [] } });
   history.replaceState(null, "", path);
   const root = document.createElement("div"); document.body.append(root);
-  dispose = render(() => <Workspace port={p.port} draftNamespace={draftNamespace} />, root);
+  dispose = render(() => <Workspace port={p.port} shell={shell} draftNamespace={draftNamespace} />, root);
   await settle(); p.emit(projection("1", state)); await settle();
   return p;
 }
@@ -89,6 +90,21 @@ describe("a sprint planned by a runtime task", () => {
       expect(location.pathname.endsWith("/planning")).toBe(true);
       expect($(".sp-page .l-lane")).toBeNull();
     }
+  });
+
+  it("closes the right panel on phone Back before leaving sprint chat", async () => {
+    let api: PhoneWorkspace | null = null;
+    const frame: PhoneFrame = { kind: "phone", machine: () => ({ name: "Desktop", state: "connected", path: "direct", lastConnectedAt: null }),
+      openMachines() {}, openSettings() {}, retry() {}, attach(value) { api = value; } };
+    const path = `/m/${M}/p/p/s/sp/planning`;
+    await mount(path, world(), undefined, frame);
+    const main = conversation();
+    await openDock();
+    expect(api!.back()).toBe(true);
+    await settle();
+    expect($(".work-dock:not([hidden])")).toBeNull();
+    expect(location.pathname).toBe(path);
+    expect(conversation()).toBe(main);
   });
 
   it("answers its question through the sprint's planning", async () => {
