@@ -189,7 +189,7 @@ function Row(props: { item: Activity; w: Worker; message: (id: string) => Messag
     <Match when={a().kind === "note"}>{(() => {
       const prefix = () => a().text.match(/^.*?\[(worker message|final response)\] /);
       const text = () => a().text.slice(prefix()?.[0].length ?? 0);
-      return <><div class="ev-note"><div class="tx ai"><ResultText breaks={prefix()?.[1] === "worker message"} text={text()} /></div></div><MessageTools text={text()} /></>;
+      return <div class="worker-note"><div class="ev-note"><div class="tx ai"><ResultText breaks={prefix()?.[1] === "worker message"} text={text()} /></div></div><MessageTools text={text()} /></div>;
     })()}</Match>
     <Match when={a().kind === "divider"}><div class="divide">{a().text}</div></Match>
     <Match when={message()}>{m => <MessageBubble m={m} item={a()} workerActive={props.w.status === "working"} attempt={props.w.attempt?.n ?? null} />}</Match>

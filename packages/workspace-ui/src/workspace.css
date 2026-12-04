@@ -1122,6 +1122,13 @@ button.step-t { text-align: left; font: inherit; }
 /* Reverse flex changes the scroll origin as streamed content grows in WebKitGTK. */
 .timeline, .stream { display: block; overflow-anchor: none; }
 .stream-in { max-width: 808px; padding: 16px 24px; gap: 14px; }
+.worker-note > .ws-msg-tools { margin: 6px 0 8px; }
+.worker-note .ws-msg-tools .ws-copy-btn { min-height: 28px; margin-block: 0; }
+.worker-note:hover .ws-copy-btn { opacity: 1; }
+@media (pointer: coarse) {
+  .worker-note .ws-msg-tools .ws-copy-btn { min-height: 44px; opacity: 1; }
+}
+[data-shell="phone"] .worker-note .ws-msg-tools .ws-copy-btn { min-height: 44px; opacity: 1; }
 .ev-note .tx { font-size: var(--t-content); line-height: 22px; }
 .ws-cf-err { padding: 8px 14px; }
 

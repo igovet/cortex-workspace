@@ -176,7 +176,7 @@ it("copies a worker's note, the owner's message to it and its result from the wo
   const finalNote = all(".stream-in .ev-note").find(row => row.textContent?.includes("wrapped first"))!;
   expect(finalNote.querySelector("p")?.textContent).toBe("wrapped first wrapped second");
   expect(finalNote.querySelector("br")).toBeNull();
-  (note.nextElementSibling as HTMLElement).querySelector<HTMLButtonElement>(".ws-copy-btn")!.click(); await settle();
+  note.closest(".worker-note")!.querySelector<HTMLButtonElement>(".ws-copy-btn")!.click(); await settle();
   $<HTMLButtonElement>(".stream-in .me .ms .ws-copy-btn")!.click(); await settle();
   const result = $<HTMLButtonElement>(".ws-worker-result .rcard-h .ws-copy-btn")!;
   expect(result.getAttribute("aria-label")).toBe("Copy the worker result as Markdown");
