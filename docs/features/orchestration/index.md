@@ -1832,6 +1832,14 @@ current independent approval and verification. The independent reviewer
 assesses whether the content satisfies the objective. The consumer's
 coordinator can retrieve the exact declaration through `sprint_task_result`.
 
+An evidence review finding can use an explicit `republish` array when collecting
+observations also requires a corrected typed artifact. The named execution node
+must already own every listed output. Cortex keeps the evidence collector
+report-only, then schedules a separate publisher that reads both the collector
+report and the current producer report and receives ownership only for those
+exact outputs. An evidence finding without `republish` creates no typed
+publisher, and a repair finding cannot use `republish`.
+
 A typed prerequisite with missing, ambiguous, altered or stale evidence holds
 the consumer. A manual close cannot supply this evidence. Reopening or
 replanning the producer invalidates earlier evidence until the producer

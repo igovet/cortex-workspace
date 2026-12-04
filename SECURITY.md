@@ -3017,7 +3017,7 @@ Gateway writes and edits of the root `.gitignore` add the active channel's rule 
 
 ## Cortex Workspace local service (in development)
 
-Work details opens the existing decision form for owner actions. Reading a worker report or opening a check summary does not answer a question, approve an operation or change the recorded outcome.
+Work details opens the existing decision form for owner actions. Tool status icons describe recorded activity. Expand the row to inspect available command results and exit codes. Reading a worker report or opening a check summary does not answer a question, approve an operation or change the recorded outcome.
 
 The Cortex Workspace desktop slice has a user-level machine service that owns the Cortex ACP child. It is not released, and its design lives in [Cortex Workspace](docs/cortex-workspace/index.md).
 
@@ -3255,7 +3255,7 @@ The Cortex Workspace desktop slice has a user-level machine service that owns th
   See [short model texts](docs/cortex-workspace/local-task-execution.md#short-model-texts).
 - A result question opened in the Workspace side chat is bound to the exact current
   result. The answer uses a separate read-only session and carries no authority
-  to mutate project files, reopen the work or change acceptance. The ordinary
+  to mutate project files, reopen the work or change acceptance. The Latest control scrolls the selected chat locally. The ordinary
   task composer sends follow-up instructions to the owning execution. Acceptance
   still requires current verification. See
   [questions about results](docs/cortex-workspace/local-task-execution.md#questions-about-results).
@@ -4641,6 +4641,13 @@ A typed peer task wait requires an authenticated active steering channel and
 the exact owner message handed to it. The wait affects only the caller and
 records an exact authorized peer target. Terminal observations release only
 that scheduling hold. Manual pause and command evidence remain independent.
+
+Typed deliverable repairs are ownership-scoped. The runtime binds a repair to
+the exact output named by its finding and the original producer before dispatch;
+an unqualified repair cannot inherit every producer right. Evidence-only repair
+nodes may publish an authenticated observation report, but cannot publish or
+replace a typed artifact owned by another node. A corrected typed report replaces
+the previous body only through that bound repair publication.
 
 An external job wait observes a bounded status file in the assignment's bound
 checkout. The observer checks the exact run identifier and refuses protected

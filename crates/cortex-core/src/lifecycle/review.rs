@@ -212,6 +212,30 @@ mod replacement_decision_tests {
     }
 }
 
+#[cfg(test)]
+mod typed_output_repair_tests {
+    use super::{base_node, repair_output_binding_target, repair_rebinds_output};
+
+    #[test]
+    fn producer_repair_names_keep_the_original_output_owner() {
+        assert_eq!(repair_output_binding_target("_fix_1_map"), Some("map"));
+        assert_eq!(
+            repair_output_binding_target("_evidence_2_scouting-skill"),
+            Some("scouting-skill")
+        );
+        assert_eq!(repair_output_binding_target("worker"), None);
+        assert!(repair_rebinds_output("_fix_2_map", "map"));
+        assert!(repair_rebinds_output(
+            "_fix_2_close_evidence_gaps_and_publish",
+            "close_evidence_gaps_and_publish"
+        ));
+        assert!(!repair_rebinds_output("_evidence_2_map", "map"));
+        // A second review cycle receives the previous repair node in the
+        // durable binding; matching must still resolve to the original node.
+        assert_eq!(base_node("_fix_1_map"), "map");
+    }
+}
+
 pub mod private_handoff;
 
 pub fn escalate_for_observed_risk_tx(
@@ -413,6 +437,30 @@ fn evidence_finding(finding: &Value) -> bool {
     finding["type"] == "evidence"
 }
 
+fn finding_outputs(finding: &Value) -> Vec<&Value> {
+    let key = if evidence_finding(finding) {
+        "republish"
+    } else {
+        "outputs"
+    };
+    finding[key]
+        .as_array()
+        .map(|items| items.iter().collect())
+        .unwrap_or_default()
+}
+
+fn binding_matches(binding: &Value, output: &crate::deliverables::Output) -> bool {
+    binding["name"] == output.name
+        && binding["version"] == output.version
+        && binding["kind"] == serde_json::to_value(&output.kind).unwrap_or(Value::Null)
+}
+
+fn value_matches_binding(value: &Value, binding: &Value) -> bool {
+    value["name"] == binding["name"]
+        && value["version"] == binding["version"]
+        && value["kind"] == binding["kind"]
+}
+
 fn evidence_requests(findings: &[&Value]) -> String {
     let mut text = String::new();
     for finding in findings {
@@ -545,6 +593,46 @@ pub fn finding_scope_errors(
                 errors.references.push(format!("{label} ({node}): describe the missing observations in fix, with files=[] and cross_cutting=false"));
                 continue;
             }
+            if finding.get("outputs").is_some() {
+                errors.references.push(format!(
+                    "{label} ({node}): evidence findings cannot request typed output ownership"
+                ));
+                continue;
+            }
+            if let Some(republish) = finding.get("republish") {
+                let values: Vec<crate::deliverables::Output> = republish
+                    .as_array()
+                    .filter(|items| {
+                        !items.is_empty() && items.len() <= crate::deliverables::MAX_ITEMS
+                    })
+                    .ok_or_else(|| CoreError::Refused("review_finding_republish"))
+                    .and_then(|_| {
+                        serde_json::from_value(republish.clone()).map_err(CoreError::from)
+                    })?;
+                let raw: String = db.query_row(
+                    "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
+                    [task],
+                    |row| row.get(0),
+                )?;
+                let plan: Value = serde_json::from_str(&raw)?;
+                let bindings = plan["typed_output_bindings"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                for output in values {
+                    let owned = bindings.iter().any(|binding| {
+                        binding_matches(binding, &output)
+                            && binding["node"]
+                                .as_str()
+                                .is_some_and(|owner| owner == node || base_node(owner) == node)
+                    });
+                    if !owned {
+                        errors.references.push(format!(
+                            "{label} ({node}): republish outputs must be owned by the named execution node"
+                        ));
+                    }
+                }
+            }
             let raw: Option<String> = db
                 .query_row(
                     "SELECT result_json FROM runtime_nodes WHERE task_id=? AND revision=?
@@ -617,6 +705,42 @@ pub fn finding_scope_errors(
                 Some(base)
             }
         };
+        if finding.get("republish").is_some() {
+            errors.references.push(format!(
+                "{label} ({node}): republish is only allowed on evidence findings"
+            ));
+            continue;
+        }
+        if let Some(selected) = finding.get("outputs") {
+            let values: Vec<crate::deliverables::Output> = selected
+                .as_array()
+                .filter(|items| !items.is_empty() && items.len() <= crate::deliverables::MAX_ITEMS)
+                .ok_or_else(|| CoreError::Refused("review_finding_outputs"))
+                .and_then(|_| serde_json::from_value(selected.clone()).map_err(CoreError::from))?;
+            let raw: String = db.query_row(
+                "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
+                [task],
+                |row| row.get(0),
+            )?;
+            let plan: Value = serde_json::from_str(&raw)?;
+            let bindings = plan["typed_output_bindings"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            for output in values {
+                let owned = bindings.iter().any(|binding| {
+                    binding_matches(binding, &output)
+                        && binding["node"]
+                            .as_str()
+                            .is_some_and(|owner| owner == node || base_node(owner) == node)
+                });
+                if !owned {
+                    errors.references.push(format!(
+                        "{label} ({node}): outputs must be owned by the named execution node"
+                    ));
+                }
+            }
+        }
         let required = if execution_base.is_some() {
             "a non-empty array"
         } else {
@@ -1092,6 +1216,16 @@ fn base_node(node: &str) -> &str {
         base = rest.split_once('_').map_or(rest, |(_, r)| r);
     }
     base
+}
+
+fn repair_output_binding_target(node: &str) -> Option<&str> {
+    node.strip_prefix("_fix_")
+        .or_else(|| node.strip_prefix("_evidence_"))
+        .and_then(|rest| rest.split_once('_').map(|(_, base)| base))
+}
+
+fn repair_rebinds_output(node: &str, original: &str) -> bool {
+    node.starts_with("_fix_") && repair_output_binding_target(node) == Some(original)
 }
 /// Lowercased text with whitespace collapsed.
 pub(crate) fn normalize_text(text: &str) -> String {
@@ -2284,7 +2418,7 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     if plan_review {
         return super::sprint_planning::return_for_revision_tx(db, task, &review, &result);
     }
-    let (plan, rows) = repair_rows(db, task, revision)?;
+    let (mut plan, rows) = repair_rows(db, task, revision)?;
     if rows.is_empty() {
         return refuse("execution_nodes_missing");
     }
@@ -2440,7 +2574,7 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     };
     let mut fixes = Vec::new();
     let mut evidence_groups: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
-    let mut evidence_destinations = BTreeMap::new();
+    let mut evidence_destinations: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for finding in findings
         .into_iter()
         .flatten()
@@ -2469,8 +2603,15 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         } else {
             format!("_evidence_{cycle}_{destination}")
         };
+        let republish = items
+            .iter()
+            .filter_map(|finding| finding["republish"].as_array())
+            .flatten()
+            .collect::<Vec<_>>();
         for finding in items {
-            evidence_destinations.insert(finding["node"].as_str().unwrap(), id.clone());
+            let source = finding["node"].as_str().unwrap();
+            let destinations = evidence_destinations.entry(source).or_default();
+            destinations.push(id.clone());
         }
         if writing {
             continue;
@@ -2479,11 +2620,34 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             "SELECT scope_json FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=? AND stage='execution'",
             (task, revision, destination), |row| row.get(0),
         )?;
-        let objective = format!("Collect the missing execution evidence and publish the observations in your report.\n{}", evidence_requests(items));
+        let objective = if republish.is_empty() {
+            format!("Collect the missing execution evidence and publish the observations in your report.\n{}", evidence_requests(items))
+        } else {
+            format!("Collect the missing execution evidence and publish only the observations in your report. A separate authorized publisher will republish the explicitly requested typed output after reading this report; do not publish that artifact from this collector.\n{}", evidence_requests(items))
+        };
         db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
             VALUES (?,?,?,'worker-explorer',?,?,?,'execution','pending')",
-            (task, revision, &id, objective, json!([review, destination]).to_string(), scope))?;
-        fixes.push(id);
+            (task, revision, &id, objective, json!([review, destination]).to_string(), scope.clone()))?;
+        fixes.push(id.clone());
+        if !republish.is_empty() {
+            let publisher = format!("_fix_{cycle}_{destination}");
+            let publisher_objective = format!(
+                "Republish only the explicitly requested typed output after reading the evidence collector report. Read the prior producer report and the collector report, then publish the corrected artifact through the normal typed-output contract. Do not publish any other output.\n{}",
+                evidence_requests(items)
+            );
+            db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
+                VALUES (?,?,?,'worker-general',?,?,?,'execution','pending')",
+                (task, revision, &publisher, publisher_objective,
+                 json!([review, destination, id]).to_string(), scope))?;
+            for finding in items {
+                let source = finding["node"].as_str().unwrap();
+                evidence_destinations
+                    .entry(source)
+                    .or_default()
+                    .push(publisher.clone());
+            }
+            fixes.push(publisher);
+        }
     }
     for (id, role, _, _, _) in &rows {
         if fallback.is_none() && !grouped.contains_key(id) {
@@ -2521,6 +2685,54 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             "worker-backend-dev"
         };
         let mut deps = vec![review.clone()];
+        // A typed-output correction must receive the previous accepted body
+        // from the exact current producer. This is a report dependency, not a
+        // permission grant: evidence-only findings never add it or acquire the
+        // producer's output ownership.
+        let typed_repair = findings.into_iter().flatten().any(|finding| {
+            finding["node"]
+                .as_str()
+                .is_some_and(|node| base_node(node) == id)
+                && !finding_outputs(finding).is_empty()
+        });
+        if typed_repair {
+            deps.push(id.clone());
+            // On a later review cycle the binding may already point at the
+            // previous repair node (for example `_fix_1_map`). Keep that
+            // report in the new worker's predecessor set before the binding
+            // is moved to this cycle's repair node. This is report lineage,
+            // not an additional publication permission.
+            let requested = findings
+                .into_iter()
+                .flatten()
+                .filter(|finding| !finding_outputs(finding).is_empty())
+                .filter(|finding| {
+                    finding["node"]
+                        .as_str()
+                        .is_some_and(|node| base_node(node) == id)
+                })
+                .flat_map(finding_outputs)
+                .collect::<Vec<_>>();
+            for binding in plan["typed_output_bindings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let Some(owner) = binding["node"].as_str() else {
+                    continue;
+                };
+                if owner == id
+                    || !requested
+                        .iter()
+                        .any(|output| value_matches_binding(output, binding))
+                {
+                    continue;
+                }
+                if !deps.contains(&owner.to_owned()) {
+                    deps.push(owner.to_owned());
+                }
+            }
+        }
         let mut ancestors = BTreeSet::new();
         let mut pending = parents.get(id).cloned().unwrap_or_default();
         while let Some(p) = pending.pop() {
@@ -2576,6 +2788,74 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         super::plan::record_node_routing_tx(db, task, &fix, &inherited)?;
         fixes.push(fix);
     }
+    // A repair/evidence node is the publisher for the same typed output as its
+    // original execution node. Move the durable binding before the next
+    // assignment is issued; leaving it on the completed producer makes the new
+    // node look foreign to write_report even though it is the runtime-selected
+    // continuation of that producer.
+    let selected_outputs = |source: &str, binding: &Value| {
+        let requested: Vec<&Value> = findings
+            .into_iter()
+            .flatten()
+            .filter(|finding| !finding_outputs(finding).is_empty())
+            .filter(|finding| {
+                finding["node"]
+                    .as_str()
+                    .is_some_and(|node| base_node(node) == source)
+            })
+            .flat_map(finding_outputs)
+            .collect();
+        // A repair without an explicit typed output claim must not acquire
+        // every producer permission. Rebind only the exact output named by
+        // this finding; unrelated outputs remain with their original owner.
+        requested
+            .iter()
+            .any(|output| value_matches_binding(output, binding))
+    };
+    let rebound = if let Some(bindings) = plan
+        .get_mut("typed_output_bindings")
+        .and_then(Value::as_array_mut)
+    {
+        let mut changed = false;
+        for binding in bindings {
+            let Some(original) = binding["node"].as_str().map(base_node).map(str::to_owned) else {
+                continue;
+            };
+            if !selected_outputs(&original, binding) {
+                continue;
+            }
+            // Evidence collectors only publish their observation report. They
+            // do not become the producer of a typed artifact unless a writing
+            // repair node was explicitly scheduled for that producer.
+            let replacement = fixes
+                .iter()
+                .find(|candidate| repair_rebinds_output(candidate, &original));
+            if let Some(replacement) = replacement {
+                binding["node"] = json!(replacement);
+                changed = true;
+            }
+        }
+        changed
+    } else {
+        false
+    };
+    if rebound {
+        // record_node_routing_tx above writes routing into plan_json. Re-read
+        // that current value before changing bindings so the ownership update
+        // cannot overwrite newly recorded route/competency metadata.
+        let raw: String = db.query_row(
+            "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
+            [task],
+            |row| row.get(0),
+        )?;
+        let mut current: Value = serde_json::from_str(&raw)?;
+        current["typed_output_bindings"] = plan["typed_output_bindings"].clone();
+        let updated = current.to_string();
+        db.execute(
+            "UPDATE runtime_tasks SET plan_json=? WHERE task_id=?",
+            (&updated, task),
+        )?;
+    }
     let mut routes = finding_routes(
         db,
         task,
@@ -2587,8 +2867,8 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         if route["evidence_only"] == true {
             route["repair_nodes"] = json!(evidence_destinations
                 .get(route["source_node"].as_str().unwrap_or_default())
-                .into_iter()
-                .collect::<Vec<_>>());
+                .cloned()
+                .unwrap_or_default());
             continue;
         }
         let scheduled: Vec<String> = if fallback.is_none() {

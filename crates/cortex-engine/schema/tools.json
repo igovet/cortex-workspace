@@ -6342,6 +6342,38 @@
                   "minLength": 1,
                   "type": "string"
                 },
+                "outputs": {
+                  "description": "Optional subset of typed sprint outputs that this repair must republish. Each entry must already be owned by the named execution node. A repair that omits this field receives no typed-output publication ownership.",
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {"enum": ["markdown", "json"], "type": "string"},
+                      "name": {"maxLength": 64, "minLength": 1, "type": "string"},
+                      "version": {"maxLength": 32, "minLength": 1, "type": "string"}
+                    },
+                    "required": ["name", "version", "kind"],
+                    "type": "object"
+                  },
+                  "maxItems": 16,
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "republish": {
+                  "description": "Evidence finding only: an explicit subset of typed outputs that an authorized follow-up publisher must republish after reading the collector report. The evidence collector never receives ownership; every entry must already be owned by the named execution node.",
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {"enum": ["markdown", "json"], "type": "string"},
+                      "name": {"maxLength": 64, "minLength": 1, "type": "string"},
+                      "version": {"maxLength": 32, "minLength": 1, "type": "string"}
+                    },
+                    "required": ["name", "version", "kind"],
+                    "type": "object"
+                  },
+                  "maxItems": 16,
+                  "minItems": 1,
+                  "type": "array"
+                },
                 "role": {
                   "description": "Optional: general for a writing repair. The runtime picks the repair competencies from the affected files and original work. The repair stays within the assigned scope.",
                   "enum": [

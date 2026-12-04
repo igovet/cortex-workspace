@@ -1339,3 +1339,7 @@ mod required_read_tests {
         std::fs::remove_dir_all(tmp).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/typed_repair_publication.rs"]
+mod typed_repair_publication;

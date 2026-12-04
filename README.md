@@ -85,7 +85,7 @@ surface, while model and effort changes remain in the composer and do not send
 the current draft. On narrow screens the composer keeps the same controls in a
 bottom sheet, and result questions retain the selected result version.
 
-In a Workspace task, **Side chat** (or Ctrl+Shift+J) opens a floating window for your own questions about the task. It knows the task (description, state, reports, recent messages, its diff and its files through read-only tools) but never enters the task's conversation, never reaches its coordinator and never changes the task. Drag it by its header, resize it from its corner, collapse it with Esc to a pill or close it; on a phone it is a bottom sheet. It starts on the task's model and effort, and you can pick another for the chat only. Its history is kept per task in the machine's private state. See [task side chat](docs/features/side-chat/index.md).
+In a Workspace task, **Side chat** (or Ctrl+Shift+J) opens a floating window for your own questions about the task. It knows the task (description, state, reports, recent messages, its diff and its files through read-only tools) but never enters the task's conversation, never reaches its coordinator and never changes the task. Drag it by its header, resize it from its corner, collapse it with Esc to a pill or close it; on a phone it is a bottom sheet. It starts on the task's model and effort, and you can pick another for the chat only. Its history is kept per task in the machine's private state. In both the task side chat and questions about a saved result, scrolling up pauses following. Press **Latest** to return to the newest exchange. See [task side chat](docs/features/side-chat/index.md).
 
 Workspace reserves room for saving task drafts and active-task model or effort changes while a sprint is running. If a new draft is saved but joining the sprint is not confirmed, refresh the project and check for the existing draft before retrying. See [Workspace project actions](docs/features/workspaces-and-integration/index.md).
 
@@ -99,7 +99,7 @@ can put away any retained task on a reachable machine without deleting its work.
 Unfinished tasks ask first. A note shows if stopping could not be confirmed, even for a Done task.
 Restore does not start or resume work.
 
-A Workspace task waiting for another task’s files links to the holder in its conversation. Work details opens beside the conversation on desktop and below it on narrow screens. It shows the current phase, owner decisions and active workers. Open the plan, worker directory, checks, checkout or run details for the supporting records. Questions and results remain in the conversation. Long chats automatically read earlier pages when the initial page contains only fragments of a coordinator reply or filtered worker activity.
+A Workspace task waiting for another task’s files links to the holder in its conversation. Work details opens beside the conversation on desktop and below it on narrow screens. Tool rows show a single status-aware icon beside the action and its command or file path. It shows the current phase, owner decisions and active workers. Open the plan, worker directory, checks, checkout or run details for the supporting records. Questions and results remain in the conversation. Long chats automatically read earlier pages when the initial page contains only fragments of a coordinator reply or filtered worker activity.
 
 Workspace desktop shows [selective tooltips](docs/cortex-workspace/SCREENS.md#desktop-tooltip-inventory) after hover or keyboard focus. Press Esc to dismiss them.
 
@@ -990,6 +990,12 @@ findings are sent to every affected branch. Durable waits retain their reason,
 next actor and resume condition across service restart; unknown effects remain
 held and are not replayed.
 
+An evidence finding may explicitly name `republish` outputs. The collector then
+publishes only its observation report; Cortex schedules a separate authorized
+publisher with the collector report and the current producer report as
+predecessors. The publisher receives ownership only for those exact outputs;
+an evidence finding without `republish` never creates a typed publisher.
+
 An existing Workspace task and its conversation can be continued after installing
 the updated Dev service. Loading a saved session replays its recorded history;
 the next owner message or settled checkpoint uses the new runtime rules. Accepted
@@ -1767,3 +1773,9 @@ tab switch, files and uploads stay with their original editor. After relaunch,
 reattach files before sending. See [Workspace screens](docs/cortex-workspace/SCREENS.md#unsent-conversation-input).
 
 Local builders can share compiler and package caches on a dedicated filesystem across linked checkouts. See [local build storage](docs/project/packaging.md#local-build-storage).
+
+Review repairs keep typed-output ownership explicit. A repair receives publication
+authority only for outputs named by its finding and bound to the original producer;
+evidence-only repairs publish observations without taking ownership of a typed
+artifact. A later corrected typed report supersedes the earlier body through the
+runtime's bound repair node.

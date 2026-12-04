@@ -536,15 +536,27 @@ fn accepted_publication(
     input: &Input,
 ) -> Readiness<Publication> {
     let mut stmt = db.prepare(
-        "SELECT n.assignment_ref, r.id,e.digest,a.value,p.artifacts,n.node_id
+        "WITH candidates AS (
+         SELECT n.assignment_ref, r.id,e.digest,a.value,p.artifacts,n.node_id,
+                CASE WHEN json_type(t.plan_json,'$.typed_output_bindings') IS NULL THEN 1
+                     WHEN EXISTS (
+                       SELECT 1 FROM json_each(json_extract(t.plan_json,'$.typed_output_bindings')) b
+                        WHERE json_extract(b.value,'$.node')=n.node_id
+                          AND json_extract(b.value,'$.name')=?3
+                          AND json_extract(b.value,'$.version')=?4
+                          AND json_extract(b.value,'$.kind')=json_extract(a.value,'$.kind')
+                     ) THEN 1 ELSE 0 END AS current_owner
          FROM runtime_nodes n
+         JOIN runtime_tasks t ON t.task_id=n.task_id AND t.revision=n.revision
          JOIN reports r ON r.task_id=n.task_id AND r.kind='report' AND r.id=json_extract(n.result_json,'$.report_ref')
          JOIN editions e ON e.report_id=r.id AND e.digest=json_extract(n.result_json,'$.report_digest')
          JOIN report_provenance p ON p.edition_sequence=e.sequence
          JOIN json_each(p.artifacts) a
          WHERE n.task_id=?1 AND n.revision=?2 AND n.stage='execution' AND n.status='completed'
           AND json_extract(a.value,'$.name')=?3 AND json_extract(a.value,'$.version')=?4
-         LIMIT 2",
+        )
+        SELECT assignment_ref,id,digest,value,artifacts,node_id FROM candidates
+         WHERE current_owner=1 LIMIT 2",
     )?;
     let candidates = stmt
         .query_map((runtime, revision, &input.name, &input.version), |r| {
@@ -561,15 +573,26 @@ fn accepted_publication(
     if candidates.len() > 1 {
         return blocked("deliverable_ambiguous", Some(input));
     }
-    let Some((assignment, report, sha256, entry, artifacts, node)) = candidates.into_iter().next()
+    let Some((assignment, report, sha256, entry, artifacts, _node)) = candidates.into_iter().next()
     else {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM runtime_nodes n
+                JOIN reports r ON r.task_id=n.task_id AND r.kind='report' AND r.id=json_extract(n.result_json,'$.report_ref')
+                JOIN editions e ON e.report_id=r.id AND e.digest=json_extract(n.result_json,'$.report_digest')
+                JOIN report_provenance p ON p.edition_sequence=e.sequence
+                JOIN json_each(p.artifacts) a
+                WHERE n.task_id=?1 AND n.revision=?2 AND n.stage='execution' AND n.status='completed'
+                  AND json_extract(a.value,'$.name')=?3 AND json_extract(a.value,'$.version')=?4
+             )",
+            (runtime, revision, &input.name, &input.version),
+            |row| row.get(0),
+        )?;
+        if exists {
+            return blocked("deliverable_output_wrong_node", Some(input));
+        }
         return blocked("deliverable_missing", Some(input));
     };
-    if assigned_outputs(db, runtime, revision, &node)?
-        .is_some_and(|owned| !owned.contains(&input.output()))
-    {
-        return blocked("deliverable_output_wrong_node", Some(input));
-    }
     let entry: Value = serde_json::from_str(&entry)?;
     if artifact(&entry) != Some(input.output()) {
         return blocked("deliverable_invalid_evidence", Some(input));
