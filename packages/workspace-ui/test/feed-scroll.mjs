@@ -9,9 +9,9 @@ import {createHash} from "node:crypto";
 import {capabilities} from "../../workspace-contract/index.js";
 const root=fileURLToPath(new URL("../../../",import.meta.url));
 const label=process.argv[2]??"after", only=process.argv[3];
-if(only!==undefined&&only!=="finished"&&only!=="feeds"&&only!=="latest")throw Error("Run all, finished, feeds or latest");
+if(only!==undefined&&!["finished","feeds","latest","resize"].includes(only))throw Error("Run all, finished, feeds, latest or resize");
 if(!/^(before|after|final)$/.test(label))throw Error("Use before, after or final");
-const out=root+".workspace-build/feed-scroll-ui/"+label+(only==="latest"?"-latest":"");
+const out=root+".workspace-build/feed-scroll-ui/"+label+(only==="latest"||only==="resize"?"-"+only:"");
 await mkdir(out,{recursive:true});
 const sources={};
 for(const path of ["src/store.ts","src/port/real.ts","src/follow.ts","src/session.tsx","src/tool-names.ts","src/workspace.css","src/mockup-styles.css","src/side-chat.tsx","src/result-questions.tsx","src/side-chat.css","src/work-dock.css"])

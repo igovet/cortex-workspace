@@ -16,6 +16,13 @@ in either order. Run `node packages/workspace-ui/test/feed-scroll.mjs after late
 to check wheel input, pointer hit testing and the return to the bottom in task,
 sprint and worker feeds, task side chat and questions about a saved result.
 
+The virtual history measures its rows in a ResizeObserver and applies their
+heights in the next animation frame. A synchronous update changes the observed
+feed container during the same delivery and WebKit reports undelivered
+notifications while a worker streams text. Run
+`node packages/workspace-ui/test/feed-scroll.mjs after resize` to check the
+error count and bottom position in both the conversation and worker feeds.
+
 ## Final disclosure ownership
 
 Only structured `not_verified` supplies the runtime's gap section. Matching just

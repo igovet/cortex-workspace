@@ -149,22 +149,33 @@ export function createHistoryWindow(ids: Accessor<string[]>, scroller: () => HTM
   const Feed = (props: { children: (id: string) => JSX.Element; onMeasure: () => void }) => {
     onMount(() => {
       if (typeof ResizeObserver === "undefined") return;
-      observer = new ResizeObserver(entries => {
+      const measured = new Map<HTMLDivElement, number>();
+      let frame = 0;
+      const applyMeasurements = () => {
+        frame = 0;
         let resized = false;
         const index = layout();
-        for (const { target, borderBoxSize } of entries ?? []) {
-          const element = target as HTMLDivElement;
-          const height = borderBoxSize?.[0]?.blockSize ?? element.getBoundingClientRect().height;
+        for (const [element, height] of measured) {
           if (setHeight(index, element, height)) resized = true;
         }
+        measured.clear();
         if (resized) {
           changed(n => n + 1);
           // The follow anchor must see the row positions after Solid applies them.
           queueMicrotask(() => { if (list?.isConnected) props.onMeasure(); });
         }
+      };
+      observer = new ResizeObserver(entries => {
+        for (const { target, borderBoxSize } of entries ?? []) {
+          const element = target as HTMLDivElement;
+          measured.set(element, borderBoxSize?.[0]?.blockSize ?? element.getBoundingClientRect().height);
+        }
+        // Updating the virtual list also resizes its observed scroll container.
+        // Apply the latest row sizes together after observer delivery finishes.
+        if (measured.size && !frame) frame = requestAnimationFrame(applyMeasurements);
       });
       for (const el of elements.values()) observer.observe(el);
-      onCleanup(() => observer?.disconnect());
+      onCleanup(() => { observer?.disconnect(); if (frame) cancelAnimationFrame(frame); });
     });
     const mount = (id: string, el: HTMLDivElement) => {
       elements.set(id, el);

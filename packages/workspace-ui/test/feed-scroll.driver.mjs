@@ -6,7 +6,12 @@ const base = process.argv[2], label = process.argv[3], evidence = "/evidence";
 
 await main(async () => {
   const display = await startXvfb();
-  const host = await Host.start({width: 1440, height: 1000, env: engineEnv(display)});
+  const host = await Host.start({width: 1440, height: 1000, env: engineEnv(display), script: `
+    window.historyResizeErrors = 0;
+    window.addEventListener("error", event => {
+      if (event.message?.startsWith("ResizeObserver loop")) window.historyResizeErrors++;
+    });
+  `});
   const js = code => host.js(code), wait = code => host.wait(code, 180);
   const load = async (name, width = 1440, height = 1000, length = 240, more = "") => {
     await host.resize(width, height);
@@ -91,9 +96,11 @@ await main(async () => {
     await wait("Array.isArray(window.frames)");
     const values = sorted(await js("return frames;"));
     results.frames = {p95: p95(values), max: Math.max(...values), count: values.length};
+    results.resizeObserverErrors = await js("return window.historyResizeErrors;");
     await capture(name + "-bottom-1440");
     if (label !== "before") {
       const text = JSON.stringify(results);
+      assert.equal(results.resizeObserverErrors, 0, text);
       assert.ok(results.pinned.bottom <= 1, text);
       assert.ok(Math.abs(results.reading.topDelta) <= 1 && Math.abs(results.reading.anchorDelta) <= 1, text);
       assert.ok(Math.abs(results.expand.anchorDelta) <= 1, text);
@@ -246,6 +253,23 @@ await main(async () => {
   const wrong = c => c.includes("Planning fixture") || c.includes("Archived fixture");
   const results = {engine: "WebKitGTK", version: host.version, label};
   let exit = 0;
+  if (process.argv[4] === "resize") {
+    for (const [view, selector] of [["conversation", ".timeline"], ["worker", ".stream"]]) {
+      await load(view);
+      for (let n = 0; n < 8; n++) {
+        await js(n % 2 ? "fixture.stream();" : "fixture.append();");
+        await sleep(.12);
+      }
+      const state = await measure(selector);
+      const errors = await js("return window.historyResizeErrors;");
+      results[view] = {errors, ...state};
+      assert.equal(errors, 0, JSON.stringify(results));
+      assert.ok(state.height > state.client && state.following && state.bottom <= 1, JSON.stringify(results));
+    }
+    writeJson(join(evidence, "metrics.json"), results, 2);
+    console.log(JSON.stringify(results));
+    return 0;
+  }
   if (process.argv[4] === "latest") {
     const check = async (view, feed, dock) => {
       await wait("document.querySelector(" + JSON.stringify(feed) + ")");
