@@ -367,6 +367,28 @@ test("compact tool rows show the target and announce the action even without a s
   }
 });
 
+test("a targetless call exposes its accessible name on the icon row", async () => {
+  const view = await row(toolEvent({ title: "mcp.cortex.read_report", tool_kind: "other", raw_input: {}, status: "completed" }));
+  try {
+    assert.ok(!view.texts().includes("Read report"));
+    assert.ok(view.runtime.elements().some(el => el.type === "Icon"));
+    await view.press("Read report, Completed");
+    assert.ok(view.texts().includes("Input"));
+  } finally { view.runtime.unmountAll(); }
+});
+
+test("expanding a multiline command keeps its single-line preview and the complete input", async () => {
+  const command = "pwd\nprintf done";
+  const view = await row(toolEvent({ title: "Shell", raw_input: { command }, status: "completed" }));
+  const header = () => view.runtime.elements().find(el => el.type === "Text" && el.props.children === "pwd…");
+  try {
+    assert.equal(header()?.props.numberOfLines, 1);
+    await view.press(`Shell, ${command}, Completed`);
+    assert.equal(header()?.props.ellipsizeMode, "tail");
+    assert.ok(view.texts().some(text => text.includes(JSON.stringify(command))));
+  } finally { view.runtime.unmountAll(); }
+});
+
 test("a stopped command keeps its action and command and reveals the reason when opened", async () => {
   const receipt = { tool_call_ref: REF, failure: "stopped_by_user", outcome: "stopped_by_user", complete: true,
     stop_reason: "Installing packages is not approved.", exit_code: -9, argv: ["npm", "install"] };

@@ -155,12 +155,14 @@ function cleanEventText(event: WorkerEvent): string {
 /** Paseo's ExpandableBadge, as the main chat draws every tool row and group:
  * 22px icon slot, 14px muted label that brightens on hover/expand, a chevron
  * in place of the icon while toggleable, details attached underneath. */
-function Badge({ theme, icon, label, summary, expanded, onToggle, onOpenFile, loading, failed, statusLabel, borderless, children }: {
-  theme: Theme; icon: string; label: string; summary?: string; expanded: boolean; onToggle?: () => void;
+function Badge({ theme, icon, label, text, expanded, onToggle, onOpenFile, loading, failed, statusLabel, borderless, children }: {
+  theme: Theme; icon: string; label: string; text?: string; expanded: boolean; onToggle?: () => void;
   onOpenFile?: () => void; loading?: boolean; failed?: boolean; statusLabel?: string; borderless?: boolean; children?: React.ReactNode;
 }) {
   const [hovered, setHovered] = useState(false);
   const [openHovered, setOpenHovered] = useState(false);
+  const firstLine = text?.split(/[\r\n\u2028\u2029]/, 1)[0];
+  const heading = firstLine !== text ? `${firstLine}…` : text;
   const active = hovered || expanded;
   const color = loading || active ? theme.colors.foreground : theme.colors.foregroundMuted;
   const glyph = onToggle && active && (!statusLabel || statusLabel === "Completed")
@@ -170,7 +172,7 @@ function Badge({ theme, icon, label, summary, expanded, onToggle, onOpenFile, lo
   return <View style={{ marginBottom: 4 }} onPointerEnter={() => setHovered(true)} onPointerLeave={() => setHovered(false)}>
     <Pressable disabled={!onToggle} onPress={onToggle} accessibilityRole={onToggle ? "button" : undefined}
       accessibilityState={onToggle ? { expanded } : undefined}
-      accessibilityLabel={[label, summary, statusLabel].filter(Boolean).join(", ")}
+      accessibilityLabel={label}
       style={{ borderRadius: 8, borderWidth: 1, borderColor: expanded && !borderless ? theme.colors.border : "transparent",
         paddingHorizontal: 8, paddingVertical: 4, overflow: "hidden",
         ...(expanded ? { backgroundColor: theme.colors.surface1 } : {}),
@@ -178,7 +180,7 @@ function Badge({ theme, icon, label, summary, expanded, onToggle, onOpenFile, lo
       <View style={{ flexDirection: "row", alignItems: "center" }}>
         <View style={{ width: 22, height: 22, borderRadius: 11, alignItems: "center", justifyContent: "center", marginRight: 4 }}>{glyph}</View>
         <View style={{ flex: 1, flexDirection: "row", alignItems: "center", overflow: "hidden" }}>
-          <Text numberOfLines={1} style={{ color, fontSize: 14, flexShrink: 1, minWidth: 0, opacity: loading ? 0.72 : 1 }}>{summary || label}</Text>
+          {heading ? <Text numberOfLines={1} ellipsizeMode="tail" style={{ color, fontSize: 14, flexShrink: 1, minWidth: 0, opacity: loading ? 0.72 : 1 }}>{heading}</Text> : null}
           {onOpenFile && hovered ? <Pressable onPress={onOpenFile} onHoverIn={() => setOpenHovered(true)} onHoverOut={() => setOpenHovered(false)}
             accessibilityRole="button" accessibilityLabel="Open file" hitSlop={6} style={{ marginLeft: 4, padding: 4, borderRadius: 6, flexShrink: 0 }}>
             <Icon name="FileSymlink" size={14} color={openHovered ? theme.colors.foreground : theme.colors.foregroundMuted} />
@@ -226,8 +228,9 @@ export function TranscriptEvent({ event, expanded, onToggle, onOpenFile, theme, 
   const canExpand = !!stopped || (semantics.action !== "" && (showDetails ? semantics.expandable : hasEdit));
   const statusLabel = stopped ? "Stopped by user" : failure ? "Failed" : running ? (event.status === "pending" ? "Pending" : "Running") : event.status === "completed" ? "Completed" : undefined;
   const icon = stopped ? "CircleSlash" : running ? "Loader2" : chatToolIcon(event);
-  const badge = <Badge theme={theme} icon={icon} label={stopped ? "Shell" : row.label} statusLabel={statusLabel}
-    summary={stopped ? shellCommand ?? stopped.command ?? row.summary : row.summary} expanded={expanded && canExpand}
+  const target = stopped ? shellCommand ?? stopped.command ?? row.summary : row.summary;
+  const badge = <Badge theme={theme} icon={icon} label={[stopped ? "Shell" : row.label, target, statusLabel].filter(Boolean).join(", ")}
+    text={target} statusLabel={statusLabel} expanded={expanded && canExpand}
     onToggle={canExpand ? onToggle : undefined} loading={running} failed={failure && !stopped}
     onOpenFile={onOpenFile && row.summary && (row.label === "Read" || row.label === "Edit") ? () => onOpenFile(row.summary!) : undefined}>
     {/* As in the chat, an edit's diff fills the detail edge to edge; the
@@ -280,7 +283,7 @@ function ToolGroup({ group, expanded, onToggle, expandedEvent, onToggleEvent, on
   expandedEvent: number | null; onToggleEvent: (id: number) => void; onOpenFile?: (path: string) => void; offsets: ScrollOffsets; theme: Theme;
 }) {
   const scroll = useKeptScroll(offsets, `group:${group.id}`);
-  return <Badge theme={theme} icon="Wrench" label={group.summary} expanded={expanded} onToggle={onToggle} loading={group.loading} borderless>
+  return <Badge theme={theme} icon="Wrench" label={group.summary} text={group.summary} expanded={expanded} onToggle={onToggle} loading={group.loading} borderless>
     <ScrollView {...scroll} style={{ maxHeight: 400 }} contentContainerStyle={{ paddingTop: 4, paddingHorizontal: 13 }} nestedScrollEnabled>
       {group.entries.map(({ event, updates }) => <TranscriptEvent key={event.id} event={event} updates={updates} active={active}
         expanded={expandedEvent === event.id} onToggle={() => onToggleEvent(event.id)} onOpenFile={onOpenFile} theme={theme} />)}
