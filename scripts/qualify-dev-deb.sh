@@ -955,9 +955,19 @@ if [[ $mode == smoke || $mode == drive ]]; then
         esac
     fi
     if [[ $mode == drive && $readiness_rc == 0 ]]; then
+        # A fresh private registry gets its own connection ID. The service includes
+        # that ID in xr_*, so compare the validated engine, model and effort across runs.
+        readiness_identity() {
+            sed -nE '
+                s/^(effective catalogue=observed route=[a-z-]+\/[A-Za-z0-9._-]+) id=xr_[0-9a-f]{24}$/\1/p
+                /^portable coordinator default=matches effort=[a-z0-9_-]+$/p
+            ' "$1"
+        }
         owned_file "$smoke_evidence/readiness.out" &&
-            cmp -s <(grep -E '^(effective catalogue|portable coordinator default)=' "$smoke_evidence/readiness.out") \
-                <(grep -E '^(effective catalogue|portable coordinator default)=' "$evidence/readiness.out") ||
+            smoke_identity=$(readiness_identity "$smoke_evidence/readiness.out") &&
+            drive_identity=$(readiness_identity "$evidence/readiness.out") &&
+            [[ $smoke_identity == "$drive_identity" &&
+                $drive_identity == "effective catalogue=observed route=$light_engine/$light_model"$'\n'"portable coordinator default=matches effort=$light_effort" ]] ||
             die 'Drive observed a different coordinator route than the smoke.'
     fi
 fi
