@@ -1140,7 +1140,7 @@ it.each([false, true])("reopens a historical bookmark in a 10,000-row chat with 
 });
 
 it("refreshes a waiting batch with coordinator context before its forms without an answer", async () => {
-  const cards = [1, 2, 3].map(n => wireDecision({ decisionId: `q${n}`, questionId: `q${n}`, batchId: "batch", executionId: "execution",
+  const cards = [1, 2, 3].map(n => wireDecision({ kind: "question_batch", decisionId: `q${n}`, questionId: `q${n}`, batchId: "batch", executionId: "execution",
     prompt: `Question ${n}?`, conversationSequence: "1", conversationTieBreaker: `0${n}` }));
   const svc = service({ decisions: cards, decisionRevision: "a".repeat(64) });
   svc.add("user", "Index the repository");
@@ -1194,7 +1194,7 @@ it("does not bind context by a frontier shared by independent question groups", 
 
 it("keeps all pre-answer replies above a settled batch with partially attested context", async () => {
   const ids = Array.from({ length: 8 }, (_, i) => "batch-q" + i);
-  const cards = [...ids].reverse().map(id => wireDecision({ decisionId: id, questionId: id, batchId: "batch",
+  const cards = [...ids].reverse().map(id => wireDecision({ kind: "question_batch", decisionId: id, questionId: id, batchId: "batch",
     executionId: "execution", conversationSequence: "501", conversationTieBreaker: id }));
   const svc = service({ decisions: cards, decisionRevision: "a".repeat(64) });
   for (let i = 0; i < 500; i++) svc.add("user", "Earlier " + i);
@@ -1227,4 +1227,29 @@ it("keeps all pre-answer replies above a settled batch with partially attested c
   reopened.store.loadEarlierHistory("task-1");
   await vi.waitFor(() => expect(reopened.texts().filter(t => t.startsWith("Earlier ")).length).toBeGreaterThan(200));
   expect(visible(reopened)).toEqual(expected);
+});
+
+it("joins fourteen fragments at position 64 and places the reply before eight cards at anchor 61", async () => {
+  const ids = Array.from({ length: 8 }, (_, i) => "question-" + i);
+  const cards = [...ids].reverse().map(id => wireDecision({ kind: "question_batch", decisionId: id, questionId: id, batchId: "batch",
+    executionId: "execution", conversationSequence: "61", conversationTieBreaker: id, status: "answered",
+    answeredAt: "2026-11-17T10:01:17.000Z", answerText: id, allowedOperations: [] }));
+  const svc = service({ decisions: cards, decisionRevision: "e".repeat(64) });
+  for (let i = 0; i < 61; i++) svc.add("user", "Earlier " + i);
+  svc.add("system", "Display update: question opened");
+  svc.add("system", "Display update: question ready");
+  const parts = Array.from({ length: 14 }, (_, i) => "[" + i + "]");
+  for (const part of parts) {
+    svc.add("assistant", part);
+    svc.rows.at(-1)!.questionContextSequence = "61";
+  }
+  for (const id of ids) svc.add("user", id);
+  svc.add("assistant", "Subsequent reply.");
+  const fragments = svc.rows.slice(63, 77) as Parameters<typeof conversationOf>[0];
+  const joined = conversationOf(fragments, { description: "", answers: [] });
+  expect(joined).toHaveLength(1);
+  expect(joined[0]).toMatchObject({ sequence: "64", questionContextSequence: "61", entry: { kind: "cortex", text: parts.join("") } });
+  const stream = open(svc.s, PAGE_SCREEN);
+  await vi.waitFor(() => expect(stream.timeline().flatMap(e => e.kind === "decision" ? [e.decisionId] : e.kind === "cortex" ? [e.text] : []))
+    .toEqual([parts.join(""), ...ids, "Subsequent reply."]));
 });

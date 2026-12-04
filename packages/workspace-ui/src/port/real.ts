@@ -131,6 +131,8 @@ function orderedHistory(rows: HistoryRow[]) {
   return rows;
 }
 
+const isWireQuestion = (d: WireDecision) => d.kind === "question" || d.kind === "question_batch";
+
 /** Use the same conversation and decision projection for display and for measuring prepend progress. */
 function projectedConversation(rows: HistoryRow[], description: string, decisions: WireDecision[], partial: boolean, ordered: boolean, pinned?: ReadonlySet<string>) {
   const first = partial ? rows[0]?.sequence : undefined;
@@ -147,7 +149,7 @@ function projectedConversation(rows: HistoryRow[], description: string, decision
     || (a.contextOriginalSequence && b.contextOriginalSequence ? sequenceOrder(a.contextOriginalSequence, b.contextOriginalSequence) : 0)
     || ordinal(a.orderId, b.orderId) || ordinal(a.entry.id, b.entry.id) : (a: Dated, b: Dated) => a.at.localeCompare(b.at);
   cardEntries.sort(order);
-  const entries = conversationOf(rows, { description, partial, noteCutReply: true, hasQuestion: cards.some(d => d.kind === "question"),
+  const entries = conversationOf(rows, { description, partial, noteCutReply: true, hasQuestion: cards.some(isWireQuestion),
     answers: decisions.flatMap(d => typeof d.answerText === "string" && !before(d.answeredAt ?? d.createdAt) ? [d.answerText.trim()] : []),
     ...(ordered ? { breaks: cardEntries.map(d => d.sequence!).filter(pos => first === undefined || sequenceOrder(pos, first) >= 0) } : {}) });
   // Ordered peers already deliver rows in conversation order. Only older
@@ -156,7 +158,7 @@ function projectedConversation(rows: HistoryRow[], description: string, decision
   // paging and all unrelated rows; if the card is outside this window, retain the recorded position.
   const groupsAtAnchor = new Map<string, Set<string>>();
   for (const card of cards) {
-    if (card.kind !== "question" || card.conversationSequence === undefined) continue;
+    if (!isWireQuestion(card) || card.conversationSequence === undefined) continue;
     const groups = groupsAtAnchor.get(card.conversationSequence) ?? new Set<string>();
     groups.add(card.batchId === null ? `question:${card.decisionId}` : `batch:${card.batchId}`);
     groupsAtAnchor.set(card.conversationSequence, groups);
@@ -169,7 +171,7 @@ function projectedConversation(rows: HistoryRow[], description: string, decision
   const adjustedCards = ordered ? cardEntries.map(card => {
     const decision = card.entry.kind === "decision" ? decisionsById.get(card.entry.decisionId) : undefined;
     const answerAt = typeof decision?.answeredAt === "string" ? Date.parse(decision.answeredAt) : NaN;
-    if (decision?.kind !== "question" || decision.status !== "answered" || !card.sequence || !Number.isFinite(answerAt)) return card;
+    if (!decision || !isWireQuestion(decision) || decision.status !== "answered" || !card.sequence || !Number.isFinite(answerAt)) return card;
     let last: string | undefined, reply = false;
     for (const entry of entries) {
       if (!entry.sequence || sequenceOrder(entry.sequence, card.sequence) <= 0) continue;
