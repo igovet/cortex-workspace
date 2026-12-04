@@ -92,7 +92,6 @@ html[data-shell="phone"] .sidebar-e .task-row-actions > .ib { width: 44px; heigh
 html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row { height: auto; min-height: 44px; padding-block: 6px; padding-right: 48px; }
 html[data-shell="phone"] .sidebar-e .task-row:has(> .sb-row-title) { grid-template-rows: auto; }
 html[data-shell="phone"] .sidebar-e .task-row:has(> .sb-row-title > .task-branch) { grid-template-rows: auto 15px; }
-html[data-shell="phone"] .sidebar-e .sb-row-title > .trunc { white-space: normal; overflow-wrap: anywhere; }
 html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row[aria-current="page"] { color: var(--fg); }
 html[data-shell="phone"] .sidebar-e .sb-foot .btn { height: 44px; }
 html[data-shell="phone"] .sidebar-e :is(.nav, .proj) { font-size: 14px; gap: 10px; }
@@ -106,7 +105,7 @@ html[data-shell="phone"] .work-phone-title > .cap { font-size: 12px; line-height
 html[data-shell="phone"] .sidebar-e .sb-view-head > .ib { width: 44px; height: 44px; }
 /* Android mounts the same Workspace inside a phone shell; its drawer follows the
    reference width and leaves the rest of the viewport as a dismissible scrim. */
-html[data-shell="phone"] .ws-drawer-layer > .ws-drawer { width: min(86vw, 320px); border-right: 1px solid var(--line); }
+html[data-shell="phone"] .ws-drawer-layer > .ws-drawer { width: var(--phone-drawer-width); border-right: 1px solid var(--line); }
 html[data-shell="phone"] .ws-drawer-h { height: 44px; padding: 0 8px 0 6px; gap: 2px; }
 html[data-shell="phone"] .ws-drawer-h > .ib { width: 44px; height: 44px; }
 html[data-shell="phone"] .ws-drawer .ws-machine-m { height: 100%; gap: 8px; padding: 0 8px; font-size: 14px; line-height: 21px; }

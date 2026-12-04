@@ -269,6 +269,7 @@ html[data-shell="phone"] .work-dock-head .work-dock-tab > .i { width: 15px; heig
 .ws-app:is([data-shell="phone"], [data-compact-web]) {
   --right-drawer-width: min(86vw, 320px);
 }
+.ws-app[data-shell="phone"] { --right-drawer-width: var(--phone-drawer-width); }
 .ws-app:is([data-shell="phone"], [data-compact-web]) .workspace,
 .ws-app:is([data-shell="phone"], [data-compact-web]) .task-conversation-layout { position: relative; }
 .ws-right-backdrop {

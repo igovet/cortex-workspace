@@ -2,7 +2,7 @@
    Phone sizes: buttons 40 px; icon buttons, rows, menu items, and inputs 44 px. */
 
 /* The page is as tall as what the on-screen keyboard leaves (--ws-vh from visualViewport), inside the system bars. */
-html[data-shell="phone"] { --titlebar-h: 56px; --ctl-h: 40px; --ctl-h-dlg: 40px; --toolbar-h: 52px; --toolbar-h-sm: 44px; --bar-h: 56px; --bar-h-dlg: 60px; --bar-h-card: 48px; --section-h: 40px; --strip-min: 44px; }
+html[data-shell="phone"] { --phone-drawer-width: 90%; --titlebar-h: 56px; --ctl-h: 40px; --ctl-h-dlg: 40px; --toolbar-h: 52px; --toolbar-h-sm: 44px; --bar-h: 56px; --bar-h-dlg: 60px; --bar-h-card: 48px; --section-h: 40px; --strip-min: 44px; }
 html[data-shell="phone"], html[data-shell="phone"] body { height: var(--ws-vh, 100%); }
 html[data-shell="phone"] body { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); box-sizing: border-box; overscroll-behavior: none; }
 html[data-shell="phone"] #root { height: 100%; }
