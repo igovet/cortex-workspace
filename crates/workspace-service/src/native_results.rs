@@ -267,7 +267,6 @@ fn validate_result_with(
         if !(cited || inline_reruns.contains(reference))
             || exact
             || reference.is_empty()
-            || run.operation != "command_run"
         {
             continue;
         }
@@ -939,6 +938,19 @@ mod evidence_tests {
             .as_str()
             .unwrap()
             .contains("unknown external effects"));
+        let reply = refusal_reply_with(
+            "project_revision_unavailable",
+            Some(vec![
+                "tests [native-command:check]: the receipt does not bind to scope ui/".into(),
+            ]),
+        );
+        let hint = reply["structuredContent"]["hint"].as_str().unwrap();
+        assert!(hint.contains("do not rerun the same command"), "{hint}");
+        assert!(hint.contains("exact project-relative scope"), "{hint}");
+        assert_eq!(
+            reply["structuredContent"]["missing"][0],
+            "tests [native-command:check]: the receipt does not bind to scope ui/"
+        );
         // A structural refusal names exactly the missing headings and is correctable.
         let reply = refusal_reply_with("report_sections_missing", Some(vec!["## Changes".into()]));
         assert_eq!(reply["structuredContent"]["missing"], json!(["## Changes"]));
@@ -1637,6 +1649,19 @@ mod evidence_tests {
         let scoped = validate_result(&store, &c, &i, &args, &unavailable).unwrap();
         assert_eq!(scoped[0]["outcome"], "passed");
         assert_eq!(scoped[0]["revision_binding"]["kind"], "work_set");
+        let mut outside_receipt = receipt.clone();
+        outside_receipt["profile"] = json!("outside_confirmed");
+        store.write(|db| {
+            db.execute("UPDATE runtime_requests SET operation='outside_command',result_json=? WHERE request_key='command'",
+                [json!({"reply":{"structuredContent":outside_receipt}}).to_string()])?;
+            Ok(())
+        }).unwrap();
+        let outside = validate_result(&store, &c, &i, &args, &unavailable).unwrap();
+        assert_eq!(outside[0]["revision_binding"]["kind"], "work_set");
+        store.write(|db| {
+            db.execute("UPDATE runtime_requests SET operation='command_run',result_json=? WHERE request_key='command'", [receipt.to_string()])?;
+            Ok(())
+        }).unwrap();
         let mut forged = args.clone();
         forged["checks"][0]["tool_call_ref"] = json!("native-command:missing");
         for has_real_pass in [false, true] {
@@ -1915,7 +1940,7 @@ pub(super) fn refusal_reply_with(code: &str, missing: Option<Vec<String>>) -> Va
         "deliverable_output_duplicate" => "Keep one artifact for each assigned name and version and retry publication on this assignment.",
         "deliverable_output_wrong_node" => "Publish only this node's assigned outputs. Compare each artifact name, version and kind with sprint_deliverables.produces in the assignment.",
         "command_not_settled" => "The listed commands have no final receipt. For a supervised command still running, use command_wait with its reference and end the turn. Inspect its terminal receipt before claiming success. If its outcome cannot be established safely within your authority, submit assignment_outcome failed with blocker.kind and a concrete blocker.detail.",
-        "project_revision_unavailable" => "The listed checks lack an exact current checkout or work-set binding. Inspect their receipts and rerun only if authorized and safe. If no safe repair exists, submit assignment_outcome failed with the concrete blocker. For partial work, add objective_status partial and list the unfinished parts in remaining.",
+        "project_revision_unavailable" => "The listed checks lack an exact current checkout or work-set binding. The missing entries name the real checks and their retained scope; do not rerun the same command merely to obtain a new receipt. Keep the original receipt, cite the affected check as unverified, and name its exact project-relative scope. If no safe scoped repair exists, submit assignment_outcome failed with the concrete blocker. For partial work, add objective_status partial and list the unfinished parts in remaining.",
         "draft_guidance_remaining" => "The report still contains a report template's guidance comment line (<!-- ... -->). Replace it with the content it asks for.",
         "report_sections_missing" => "The report lacks required sections of its template (listed in missing). Add each as a level-two heading with its exact English text, keep the rest, and submit again; the request_key may stay the same.",
         "review_project_revision_changed" => "The project changed while you reviewed it; the review is now bound to the current state. Re-read what changed, then submit with a fresh request_key.",
