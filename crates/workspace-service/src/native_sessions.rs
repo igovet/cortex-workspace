@@ -5212,6 +5212,25 @@ impl CorePolicy {
             if !self.supports(name) || !self.supports_channel(channel, name) {
                 return Err(Error::Refused("tool_not_offered"));
             }
+            if matches!(name, "command_run" | "outside_command") {
+                let argv: Vec<String> = serde_json::from_value(arguments["argv"].clone())
+                    .map_err(|_| Error::Refused("invalid_arguments"))?;
+                let executable = argv
+                    .first()
+                    .and_then(|value| std::path::Path::new(value).file_name())
+                    .and_then(|value| value.to_str());
+                if matches!(executable, Some("curl" | "git")) {
+                    let root = self.root.clone();
+                    let admitted = tokio::task::spawn_blocking(move || {
+                        crate::native_command_credential::admit(&root, &argv)
+                    })
+                    .await
+                    .map_err(|_| Error::Refused("command_credential_unavailable"))?;
+                    if let Err(error) = admitted {
+                        return crate::native_tool_errors::outcome(Err(error));
+                    }
+                }
+            }
             if crate::native_publication_language::guarded(name) {
                 let (credential, expected) = (self.credential.clone(), channel.clone());
                 let (operation, args) = (name.to_owned(), arguments.clone());

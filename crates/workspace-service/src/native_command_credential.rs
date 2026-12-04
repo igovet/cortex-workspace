@@ -77,10 +77,7 @@ fn config() -> CoreResult<PathBuf> {
     }
     Ok(base)
 }
-fn location(base: &Path, project: &Path, id: &str, create: bool) -> CoreResult<PathBuf> {
-    if !alias(id) {
-        return unavailable();
-    }
+fn registry(base: &Path, project: &Path, create: bool) -> CoreResult<PathBuf> {
     let channel = workspace_protocol::channel::current();
     let key = ProjectKey::new(
         project,
@@ -99,11 +96,18 @@ fn location(base: &Path, project: &Path, id: &str, create: bool) -> CoreResult<P
         "command-credentials",
         &channel.name,
         &key.identity(),
-        id,
     ] {
         path.push(component);
-        locks::private_directory(&path, create).map_err(|_| CoreError::Refused(INVALID))?;
+        locks::private_directory(&path, create)?;
     }
+    Ok(path)
+}
+fn location(base: &Path, project: &Path, id: &str, create: bool) -> CoreResult<PathBuf> {
+    if !alias(id) {
+        return unavailable();
+    }
+    let path = registry(base, project, create)?.join(id);
+    locks::private_directory(&path, create)?;
     Ok(path.join(".netrc"))
 }
 pub(crate) fn open(project: &Path, cwd: &Path, id: &str) -> CoreResult<File> {
@@ -113,6 +117,203 @@ pub(crate) fn open(project: &Path, cwd: &Path, id: &str) -> CoreResult<File> {
     let path = location(&config()?, project, id, false)?;
     locks::open_private(&path, false, true).map_err(|_| CoreError::Refused(INVALID))
 }
+const RAW: &str = "credential_in_command_arguments";
+
+fn pair_values(pair: &str) -> Vec<String> {
+    let Some((_, pass)) = pair.split_once(':') else {
+        return Vec::new();
+    };
+    let mut values = vec![pair.to_owned(), STANDARD.encode(pair), pass.to_owned()];
+    values.retain(|v| !v.is_empty());
+    values
+}
+
+// One atomically replaced file binds the key and all its tags. A crash before
+// rename leaves the last complete generation usable. Serialize registration and
+// admission across processes so concurrent additions cannot overwrite one another.
+fn tags(base: &Path, project: &Path, values: &[String], add: bool) -> CoreResult<bool> {
+    use ring::hmac;
+    use std::{io::ErrorKind, time::Duration};
+    let missing = |e: &CoreError| matches!(e,CoreError::Io(e) if e.kind()==ErrorKind::NotFound);
+    let dir = match registry(base, project, add) {
+        Err(e) if !add && missing(&e) => return Ok(false),
+        path => path?,
+    };
+    let _lock =
+        locks::AccessLock::acquire(&dir.join(".tags-lock"), true, true, Duration::from_secs(15))?;
+    let path = dir.join(".tags");
+    const LIMIT: usize = 32 * (1 + 65536);
+    let mut data = Vec::new();
+    match locks::open_private(&path, false, true) {
+        Ok(f) => {
+            f.take((LIMIT + 1) as u64).read_to_end(&mut data)?;
+            if data.len() < 32 || data.len() > LIMIT || data.len() % 32 != 0 {
+                return unavailable();
+            }
+        }
+        Err(e) if missing(&e) && add => {
+            data.resize(32, 0);
+            File::open("/dev/urandom")?.read_exact(&mut data)?;
+        }
+        Err(e) if missing(&e) => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &data[..32]);
+    let original = data.len();
+    let mut found = false;
+    for value in values {
+        let tag = hmac::sign(&key, value.as_bytes());
+        if data[32..]
+            .chunks_exact(32)
+            .any(|saved| saved == tag.as_ref())
+        {
+            found = true;
+        } else if add {
+            data.extend_from_slice(tag.as_ref());
+        }
+    }
+    if data.len() > LIMIT {
+        return unavailable();
+    }
+    if data.len() != original {
+        let temp = dir.join(format!(".new-tags-{}", crate::identity()?));
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temp)?;
+        let result = (|| -> CoreResult<()> {
+            f.write_all(&data)?;
+            f.sync_all()?;
+            std::fs::rename(&temp, &path)?;
+            File::open(&dir)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(temp);
+        }
+        result?;
+    }
+    Ok(found)
+}
+fn remember(base: &Path, project: &Path, values: &[String]) -> CoreResult<()> {
+    tags(base, project, values, true).map(|_| ())
+}
+
+fn curl_credentials(argv: &[String]) -> Option<Vec<String>> {
+    let mut found = false;
+    let mut values = Vec::new();
+    for (i, arg) in argv.iter().enumerate().skip(1) {
+        let next = argv.get(i + 1).map(String::as_str);
+        // Curl accepts bundled boolean flags before short options with values.
+        let short = arg
+            .strip_prefix('-')
+            .unwrap_or("")
+            .trim_start_matches(|c| "sSLvIkqfNglO#46".contains(c));
+        let pair =
+            if matches!(arg.as_str(), "--user" | "--proxy-user") || matches!(short, "u" | "U") {
+                found = true;
+                next
+            } else {
+                arg.strip_prefix("--user=")
+                    .or_else(|| arg.strip_prefix("--proxy-user="))
+                    .or_else(|| short.strip_prefix('u'))
+                    .or_else(|| short.strip_prefix('U'))
+                    .or_else(|| {
+                        arg.split_once("://")?
+                            .1
+                            .split(['/', '?', '#'])
+                            .next()?
+                            .rsplit_once('@')
+                            .map(|v| v.0)
+                    })
+            };
+        if let Some(pair) = pair {
+            found = true;
+            values.extend(pair_values(pair));
+        }
+        let header = arg
+            .strip_prefix("--header=")
+            .or_else(|| short.strip_prefix('H'))
+            .unwrap_or(arg);
+        if let Some((k, v)) = header.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("authorization")
+                || k.trim().eq_ignore_ascii_case("proxy-authorization")
+            {
+                if let Some((scheme, token)) = v.trim().split_once(char::is_whitespace) {
+                    if scheme.eq_ignore_ascii_case("basic") {
+                        found = true;
+                        let token = token.trim();
+                        values.push(token.to_owned());
+                        if let Ok(bytes) = STANDARD.decode(token) {
+                            if let Ok(pair) = std::str::from_utf8(&bytes) {
+                                values.extend(pair_values(pair));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found.then_some(values)
+}
+
+pub(crate) fn admit(project: &Path, argv: &[String]) -> CoreResult<()> {
+    let program = argv
+        .first()
+        .and_then(|v| Path::new(v).file_name())
+        .and_then(|n| n.to_str());
+    match program {
+        Some("curl") => {
+            if let Some(values) = curl_credentials(argv) {
+                if !values.is_empty() {
+                    remember(&config()?, project, &values)?;
+                }
+                return Err(CoreError::Refused(RAW));
+            }
+        }
+        Some("git") => {
+            if let Some(i) = argv.iter().position(|v| v == "grep") {
+                let mut values = Vec::new();
+                for arg in &argv[i + 1..] {
+                    values.push(arg.clone());
+                    if let Some(pattern) = arg
+                        .strip_prefix("-e")
+                        .or_else(|| arg.strip_prefix("--regexp="))
+                    {
+                        values.push(pattern.to_owned());
+                    }
+                }
+                // Searches for credential fields can print matching lines even when
+                // the pattern itself contains no password. Keep this existing
+                // refusal independent of exact-value detection.
+                let asks_for_credentials = values.iter().any(|value| {
+                    let value = value.to_ascii_lowercase();
+                    [
+                        "authorization",
+                        "basic ",
+                        "password",
+                        "passwd",
+                        "api_key",
+                        "api-key",
+                        "token",
+                        "secret",
+                        "credential",
+                    ]
+                    .iter()
+                    .any(|word| value.contains(word))
+                });
+                if asks_for_credentials || tags(&config()?, project, &values, false)? {
+                    return Err(CoreError::Refused(RAW));
+                }
+            }
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
 fn atom(s: &str) -> bool {
     (1..=512).contains(&s.len())
         && s.bytes()
@@ -131,6 +332,7 @@ fn save(
         return unavailable();
     }
     let path = location(base, project, id, true)?;
+    remember(base, project, &pair_values(&format!("{user}:{password}")))?;
     let parent = path.parent().unwrap();
     let temp = parent.join(format!(".new-{}", crate::identity()?));
     let mut file = OpenOptions::new()
@@ -421,6 +623,57 @@ mod tests {
             &["cortex-credential", "http-status", "staging", "--location"].map(str::to_owned)
         )
         .is_err());
+    }
+
+    #[test]
+    fn registration_and_concurrent_detection_share_a_durable_private_key() {
+        let scratch = Scratch::new();
+        let base = scratch.0.join("config");
+        let project = scratch.0.join("project");
+        fs::create_dir(&base).unwrap();
+        fs::create_dir(&project).unwrap();
+        save(
+            &base,
+            &project,
+            "staging",
+            "https://fixture.invalid",
+            "fixture",
+            "private-first",
+        )
+        .unwrap();
+        assert!(tags(&base, &project, &["private-first".into()], false).unwrap());
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let (base, project) = (&base, &project);
+                scope.spawn(move || remember(base, project, &[format!("private-{n}")]).unwrap());
+            }
+        });
+        for n in 0..8 {
+            assert!(tags(&base, &project, &[format!("private-{n}")], false).unwrap());
+        }
+        let state = registry(&base, &project, false).unwrap().join(".tags");
+        fs::remove_file(&state).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &state).unwrap();
+        assert!(tags(&base, &project, &["ordinary".into()], false).is_err());
+    }
+
+    #[test]
+    fn curl_options_preserve_actual_password_for_exact_search_detection() {
+        let pair = "sample:Opaque-P4ss";
+        let encoded = STANDARD.encode(pair);
+        for words in [
+            vec!["curl", "--user", pair],
+            vec!["curl", &format!("-u{pair}")],
+            vec!["curl", &format!("-sSu{pair}")],
+            vec!["curl", &format!("--user={pair}")],
+            vec!["curl", "-H", &format!("Authorization: Basic {encoded}")],
+            vec!["curl", &format!("https://{pair}@fixture.invalid")],
+        ] {
+            let args = words.into_iter().map(str::to_string).collect::<Vec<_>>();
+            let values = curl_credentials(&args).unwrap();
+            assert!(values.iter().any(|v| v == "Opaque-P4ss"));
+            assert!(values.contains(&encoded));
+        }
     }
 
     #[test]

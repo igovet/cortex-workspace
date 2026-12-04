@@ -4422,6 +4422,77 @@ async fn trusted_credential_check() {
         .dispatch("t".into(), owner, SessionRole::Coordinator, project.route())
         .await
         .unwrap();
+    let worker_owner = host
+        .create("w".into(), "Check admission".into(), "owner".into())
+        .await
+        .unwrap();
+    project.store().write(|db|{
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='w'",[])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('w',1,'n','worker-backend-dev','Check','[]','[]','execution','running','a',NULL)",[])?;
+        cortex_core::access::switch_tx(db,"w","auto","fixture","acp_set_mode")
+    }).unwrap();
+    let worker = host
+        .dispatch(
+            "w".into(),
+            worker_owner,
+            SessionRole::Worker {
+                assignment: "a".into(),
+            },
+            project.legacy_route(),
+        )
+        .await
+        .unwrap();
+    let opaque = "FxT0-X6aeD2x";
+    for (tool, args, request_key) in [
+        (
+            "command_run",
+            vec!["curl".into(), format!("-udemo:{opaque}")],
+            "reject-curl",
+        ),
+        (
+            "outside_command",
+            vec!["git".into(), "grep".into(), opaque.into()],
+            "reject-git",
+        ),
+        (
+            "outside_command",
+            vec!["curl".into(), "--user".into(), format!("demo:{opaque}")],
+            "reject-outside",
+        ),
+        (
+            "command_run",
+            vec!["git".into(), "grep".into(), "-F".into(), opaque.into()],
+            "reject-fixed",
+        ),
+    ] {
+        let prompt = format!(
+            "call:{}",
+            json!({"name":tool,"arguments":{"argv":args,"request_key":request_key},"__fixture_expect":{"/result/isError":true,"/result/structuredContent/code":"credential_in_command_arguments"}})
+        );
+        let sender = if tool == "command_run" {
+            &worker
+        } else {
+            &driver
+        };
+        assert_eq!(
+            sender.prompt(&prompt).await.unwrap().stop_reason,
+            "end_turn"
+        );
+    }
+    worker.shutdown().await.unwrap();
+    project
+        .store()
+        .read(|db| {
+            let n: i64 = db.query_row(
+                "SELECT count(*) FROM runtime_requests WHERE request_key LIKE 'reject-%'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(n, 0);
+            Ok(())
+        })
+        .unwrap();
+    assert_no_credential_in_store(&project.key().directory(), opaque);
     for (key, body, code, output) in [
         (
             "clean",
@@ -4464,6 +4535,69 @@ async fn trusted_credential_check() {
         "credential fixture: two settled Store receipts, private descriptor, cgroup {}",
         observed.trim()
     );
+    driver.shutdown().await.unwrap();
+    close(host).await;
+    let restarted = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("credential-restart-child")
+        .arg(&project.0)
+        .status()
+        .unwrap();
+    assert!(restarted.success());
+    assert_no_credential_in_store(&project.key().directory(), opaque);
+}
+
+async fn credential_restart_child() {
+    // The parent owns this fixture and removes it after the restarted host exits.
+    let project =
+        std::mem::ManuallyDrop::new(Project(PathBuf::from(std::env::args_os().nth(2).unwrap())));
+    let host = project.host().await;
+    let owner = host
+        .create(
+            "again".into(),
+            "Check admission after restart".into(),
+            "owner".into(),
+        )
+        .await
+        .unwrap();
+    project
+        .store()
+        .write(|db| cortex_core::access::switch_tx(db, "again", "auto", "fixture", "acp_set_mode"))
+        .unwrap();
+    let driver = host
+        .dispatch(
+            "again".into(),
+            owner,
+            SessionRole::Coordinator,
+            project.route(),
+        )
+        .await
+        .unwrap();
+    for (key, argv, expected) in [
+        (
+            "blocked",
+            vec!["git", "grep", "FxT0-X6aeD2x"],
+            json!({"/result/isError":true,"/result/structuredContent/code":"credential_in_command_arguments"}),
+        ),
+        (
+            "permitted",
+            vec!["git", "grep", "-F", "ordinary-test-word"],
+            json!({"/result/structuredContent/launched":true,"/result/structuredContent/exit_code":1}),
+        ),
+        (
+            "regex",
+            vec!["git", "grep", "ordinary.*word"],
+            json!({"/result/structuredContent/launched":true,"/result/structuredContent/exit_code":1}),
+        ),
+    ] {
+        let prompt = format!(
+            "call:{}",
+            json!({"name":"outside_command","arguments":{"argv":argv,"request_key":key},"__fixture_expect":expected})
+        );
+        assert_eq!(
+            driver.prompt(&prompt).await.unwrap().stop_reason,
+            "end_turn"
+        );
+    }
     driver.shutdown().await.unwrap();
     close(host).await;
 }
@@ -13728,6 +13862,11 @@ fn main() {
             println!("outside restart: pre-launch no effect and completed exit/output survived two restarts");
             return;
         }
+        if mode == "credential-restart-child" {
+            credential_restart_child().await;
+            println!("restarted host refused the credential and accepted ordinary fixed and regex searches");
+            return;
+        }
         if mode == "trusted-credential" {
             tokio::time::timeout(Duration::from_secs(60), trusted_credential_check())
                 .await
@@ -14189,6 +14328,7 @@ fn main() {
     });
     if ![
         "trusted-credential",
+        "credential-restart-child",
         "prompt-usage",
         "recovery-project-operations",
         "answer-replan",

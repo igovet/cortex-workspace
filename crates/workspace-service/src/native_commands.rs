@@ -77,69 +77,6 @@ pub(super) const OUTSIDE_LAUNCH_PROTOCOL: &str = "host_supervisor_v1";
 /// enter a request row, event, or launch receipt.  Credential references are
 /// deliberately not matched here: the trusted credential route uses opaque
 /// references and resolves the secret inside the supervisor.
-fn raw_credential_argv(argv: &[String]) -> bool {
-    let lower = |value: &str| value.to_ascii_lowercase();
-    let executable = argv
-        .first()
-        .and_then(|value| Path::new(value).file_name())
-        .and_then(|value| value.to_str())
-        .map(|value| lower(value));
-
-    if executable.as_deref() == Some("curl") {
-        for (index, value) in argv.iter().enumerate() {
-            let value_lower = lower(value);
-            if matches!(value_lower.as_str(), "-u" | "--user")
-                || value_lower.starts_with("--user=")
-                || (value_lower.starts_with("-u") && value_lower.contains(':'))
-                || (value_lower == "-h" || value_lower == "--header")
-                    && argv
-                        .get(index + 1)
-                        .map(|next| {
-                            let next = lower(next);
-                            next.starts_with("authorization:") && next.contains("basic ")
-                        })
-                        .unwrap_or(false)
-            {
-                return true;
-            }
-            if (value_lower.starts_with("authorization:") && value_lower.contains("basic "))
-                || (value_lower.contains("://") && value_lower.contains('@'))
-            {
-                return true;
-            }
-        }
-    }
-
-    // A raw `git grep` is useful, but a grep for credential material must not
-    // be allowed to create a durable command/output record.  The safe
-    // credential-reference tools are separate and do not pass through here.
-    let is_git_grep = executable.as_deref() == Some("git")
-        && argv.iter().any(|value| value == "grep");
-    is_git_grep
-        && argv.iter().any(|value| {
-            let value = lower(value);
-            [
-                "authorization",
-                "basic ",
-                "password",
-                "passwd",
-                "api_key",
-                "api-key",
-                "token",
-                "secret",
-                "credential",
-            ]
-            .iter()
-            .any(|needle| value.contains(needle))
-        })
-}
-
-fn reject_raw_credential_argv(argv: &[String]) -> CoreResult<()> {
-    if raw_credential_argv(argv) {
-        return Err(CoreError::Refused("credential_in_command_arguments"));
-    }
-    Ok(())
-}
 
 /// Settles a `command_run`/`outside_command` receipt whose outcome was never
 /// recorded: `settled:true` with `complete:false` and the failure, never a success.
@@ -792,7 +729,7 @@ pub(super) async fn outside_capture(
     })?)
     .await?;
     let argv: Vec<String> = serde_json::from_value(args["argv"].clone())?;
-    reject_raw_credential_argv(&argv)?;
+
     let secret_file = crate::native_command_credential::request(&argv)?
         .map(|id| crate::native_command_credential::open(&project_root, &root, id))
         .transpose()?;
@@ -2653,7 +2590,6 @@ pub(super) async fn execute(
     } else {
         serde_json::from_value(args["argv"].clone())?
     };
-    reject_raw_credential_argv(&argv)?;
     if crate::native_command_credential::request(&argv)?.is_some() {
         return Err(CoreError::Refused("command_credential_requires_outside"));
     }
@@ -3259,44 +3195,6 @@ mod reroute_tests {
         assert_eq!(note["from"], "command_run");
         assert_eq!(note["reason"], "privilege");
         assert_eq!(note["request_key"], "k1");
-    }
-}
-
-#[cfg(test)]
-mod credential_admission_tests {
-    use super::{raw_credential_argv, reject_raw_credential_argv};
-
-    fn argv(words: &[&str]) -> Vec<String> {
-        words.iter().map(|word| (*word).to_owned()).collect()
-    }
-
-    #[test]
-    fn curl_basic_auth_is_rejected_without_echoing_arguments() {
-        let cases = [
-            argv(&["curl", "-H", "Authorization: Basic synthetic-value", "https://example.test"]),
-            argv(&["curl", "--user", "synthetic-user:synthetic-password", "https://example.test"]),
-            argv(&["curl", "https://synthetic-user:synthetic-password@example.test"]),
-        ];
-        for command in cases {
-            assert!(raw_credential_argv(&command));
-            assert_eq!(
-                reject_raw_credential_argv(&command).unwrap_err().to_string(),
-                "credential_in_command_arguments"
-            );
-        }
-    }
-
-    #[test]
-    fn git_grep_credential_search_is_rejected_but_project_search_is_not() {
-        let sensitive = argv(&["/usr/bin/git", "grep", "-n", "Authorization", "--", "."]);
-        let ordinary = argv(&["/usr/bin/git", "grep", "-n", "Business-sell-data", "--", "."]);
-        let unlabeled = argv(&["/usr/bin/git", "grep", "-n", "synthetic-random-value-9381", "--", "."]);
-        assert!(raw_credential_argv(&sensitive));
-        assert!(!raw_credential_argv(&ordinary));
-        assert!(!raw_credential_argv(&unlabeled));
-        assert!(reject_raw_credential_argv(&sensitive).is_err());
-        assert!(reject_raw_credential_argv(&ordinary).is_ok());
-        assert!(reject_raw_credential_argv(&unlabeled).is_ok());
     }
 }
 

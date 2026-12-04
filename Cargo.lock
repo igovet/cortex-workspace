@@ -7275,6 +7275,7 @@ dependencies = [
  "png",
  "portable-pty",
  "regex",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
