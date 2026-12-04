@@ -1175,6 +1175,43 @@ fn queue_step_in_order<'a>(
         &facts,
     ))
 }
+
+/// Find work that is independent of a task held on an unavailable deliverable.
+/// The held task remains unresolved (and therefore is never treated as settled),
+/// but it must not freeze unrelated ready members of the automatic sprint.
+fn has_independent_ready_step(
+    held_task: &str,
+    snapshot: &Snapshot,
+    disposition: &Disposition,
+    hybrid: bool,
+) -> bool {
+    // Reuse the normal queue selector so revisionPending, conflicts, isolated
+    // capacity, and stale priority entries retain exactly their normal meaning.
+    let members: Vec<String> = snapshot
+        .roster
+        .iter()
+        .filter(|id| id.as_str() != held_task)
+        .cloned()
+        .collect();
+    let priority: Vec<String> = snapshot
+        .priority
+        .iter()
+        .filter(|id| members.iter().any(|member| member == *id))
+        .cloned()
+        .collect();
+    matches!(
+        queue_step_in_order(
+            &members,
+            &priority,
+            &snapshot.tasks,
+            &snapshot.records,
+            disposition,
+            hybrid,
+            isolated_slots(snapshot, disposition, 1),
+        ),
+        QueueStep::Start(_)
+    )
+}
 fn queue_disposition(snapshot: &Snapshot) -> Disposition {
     snapshot
         .roster
@@ -2811,6 +2848,18 @@ impl Service {
                 {
                     // A typed-input hold belongs to a draft that has no result
                     // to settle. Re-evaluate it using the same rule that saved it.
+                    // A missing/unverified output blocks only its consumers. If
+                    // another member is already ready and independent, release
+                    // the automatic system hold so the next pass can start it;
+                    // the consumer itself remains held and is never certified.
+                    if deliverable_hold(code) {
+                        if let Some(id) = task {
+                            if has_independent_ready_step(id, observed, disposition, false) {
+                                self.observed_pause(project, observed, Value::Null).await?;
+                                return Ok(true);
+                            }
+                        }
+                    }
                     let hold = members
                         .iter()
                         .filter(|id| !settled(id))

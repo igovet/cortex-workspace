@@ -717,6 +717,9 @@ fn completion_keeps_deliverable(
     verification_id: i64,
     completing: bool,
 ) -> CoreResult<bool> {
+    let owner_close_event =
+        owner_close_receipt_after_verification(db, runtime, since, verification_id)?
+            .map(|(owner, _)| owner);
     Ok(db.query_row(
         "WITH completion AS (
              SELECT min(id) AS id FROM runtime_events
@@ -725,20 +728,9 @@ fn completion_keeps_deliverable(
          )
          SELECT (?4 OR completion.id IS NOT NULL) AND NOT EXISTS(
              SELECT 1 FROM runtime_events e WHERE e.task_id=?1 AND e.id>?3
+               AND (?5 IS NULL OR e.id != ?5)
                AND (e.type='USER_FORCE_FINISHED' OR (
                    e.type='OWNER_TASK_RESOLVED'
-                   AND NOT (
-                       e.id>?5
-                       AND json_extract(e.payload_json,'$.certified') IS 0
-                       AND json_type(e.payload_json,'$.processes_unconfirmed') IS NULL
-                       AND EXISTS (
-                           SELECT 1 FROM runtime_events ack
-                           WHERE ack.task_id=e.task_id AND ack.id>?5
-                             AND ack.type='OWNER_ACKNOWLEDGED_UNKNOWN_EFFECTS'
-                             AND json_extract(ack.payload_json,'$.request') IS 'close_as_is'
-                             AND json_type(ack.payload_json,'$.count') IS 'integer'
-                       )
-                   )
                    AND (
                        completion.id IS NULL OR e.id<=completion.id
                        OR json_type(e.payload_json,'$.certified') IS NOT 'true'
@@ -747,7 +739,13 @@ fn completion_keeps_deliverable(
                    )
                ))
          ) FROM completion",
-        (runtime, verification_id, since, completing, verification_id),
+        (
+            runtime,
+            verification_id,
+            since,
+            completing,
+            owner_close_event,
+        ),
         |r| r.get(0),
     )?)
 }
@@ -761,23 +759,34 @@ fn owner_close_receipt_after_verification(
     since: i64,
     verification_id: i64,
 ) -> CoreResult<Option<(i64, i64)>> {
-    Ok(db
-        .query_row(
-            "SELECT owner.id,ack.id FROM runtime_events owner
+    let mut statement = db.prepare(
+        "WITH completion AS (
+                 SELECT min(id) AS id FROM runtime_events
+                  WHERE task_id=?1 AND type='TASK_STATE_CHANGED'
+                    AND json_extract(payload_json,'$.state')='COMPLETED'
+             )
+             SELECT owner.id,ack.id FROM runtime_events owner
              JOIN runtime_events ack ON ack.task_id=owner.task_id
                AND ack.type='OWNER_ACKNOWLEDGED_UNKNOWN_EFFECTS'
-               AND ack.id>?3
+               AND ack.id>?3 AND ack.id<owner.id
                AND json_extract(ack.payload_json,'$.request') IS 'close_as_is'
                AND json_type(ack.payload_json,'$.count') IS 'integer'
+               AND json_extract(ack.payload_json,'$.count')>0
              WHERE owner.task_id=?1 AND owner.id>?2 AND owner.id>?3
+               AND owner.id>(SELECT coalesce(id,0) FROM completion)
                AND owner.type='OWNER_TASK_RESOLVED'
                AND json_extract(owner.payload_json,'$.certified') IS 0
+               AND json_type(owner.payload_json,'$.certified') IS 'false'
+               AND json_type(owner.payload_json,'$.disposition') IS NULL
                AND json_type(owner.payload_json,'$.processes_unconfirmed') IS NULL
-             ORDER BY owner.id DESC,ack.id DESC LIMIT 1",
-            (runtime, since, verification_id),
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?)
+             ORDER BY owner.id DESC,ack.id DESC LIMIT 2",
+    )?;
+    let pairs = statement
+        .query_map((runtime, since, verification_id), |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<Result<Vec<(i64, i64)>, _>>()?;
+    Ok((pairs.len() == 1).then(|| pairs[0]))
 }
 
 /// Review and verification require every declared output in the current

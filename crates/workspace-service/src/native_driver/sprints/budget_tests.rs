@@ -4697,6 +4697,136 @@ async fn automatic_sprint_keeps_typed_output_hold_on_an_unstarted_consumer() {
 }
 
 #[tokio::test]
+async fn automatic_sprint_runs_independent_work_while_consumer_waits_for_unverified_output() {
+    let (_scratch, _folder, service, runtime, project, _, _) =
+        automatic_fixture("dev", "main", "main").await;
+    let card = task_sprint(
+        &service,
+        &project,
+        json!({
+            "action":"create","description":"Independent deliverable hold","runMode":"automatic",
+            "targetBranch":"dev","checkout":{"kind":"main"}
+        }),
+    )
+    .await;
+    let plan = json!({"version":1,"items":[
+        {"key":"producer","title":"Produce","description":"Publish a verified artifact.","dependsOn":[],
+         "produces":[{"name":"decision","version":"1","kind":"markdown"}]},
+        {"key":"consumer","title":"Consume","description":"Use the verified artifact.","dependsOn":["producer"],
+         "consumes":[{"from":"producer","name":"decision","version":"1","kind":"markdown"}]},
+        {"key":"independent","title":"Independent","description":"Work without the artifact.","dependsOn":[]}
+    ]});
+    call(&service, "product.sprint", &project, json!({
+        "action":"patch","sprintId":card,"patch":{"planning":"ready","plan":plan,"history":[plan]}
+    })).await;
+    let members = call(
+        &service,
+        "product.sprint",
+        &project,
+        json!({
+            "action":"materialize","sprintId":card,"planVersion":1
+        }),
+    )
+    .await["taskIds"]
+        .clone();
+    let producer = members[0].as_str().unwrap();
+    let consumer = members[1].as_str().unwrap();
+    let independent = members[2].as_str().unwrap();
+    call(
+        &service,
+        "product.sprint",
+        &project,
+        json!({
+            "action":"patch","sprintId":card,"patch":{"queueState":"running"}
+        }),
+    )
+    .await;
+    let initial = sprint(&service, &project, &card).await;
+    service
+        .queue_pass(&project, &runtime, &initial)
+        .await
+        .unwrap();
+    let producer_runtime = settled(&runtime, producer).await;
+    complete(&runtime, &producer_runtime, None).await;
+    let closed = call(
+        &service,
+        "product.task",
+        &project,
+        json!({
+            "action":"close","choice":"as_is","confirmed":true,"taskId":producer
+        }),
+    )
+    .await;
+    assert_eq!(closed["done"], true, "{closed}");
+
+    let running = sprint(&service, &project, &card).await;
+    service
+        .queue_pass(&project, &runtime, &running)
+        .await
+        .unwrap();
+    let after_release = sprint(&service, &project, &card).await;
+    assert_eq!(after_release["queueState"], "running", "{after_release}");
+    assert_eq!(
+        after_release["automaticQueue"],
+        Value::Null,
+        "{after_release}"
+    );
+    service
+        .queue_pass(&project, &runtime, &after_release)
+        .await
+        .unwrap();
+    let native = service.native_tasks(&project).await.unwrap();
+    assert!(native[independent]["executionId"].is_string(), "{native:?}");
+    assert!(native[consumer]["executionId"].is_null(), "{native:?}");
+    let graph = call(
+        &service,
+        "product.sprint",
+        &project,
+        json!({
+            "action":"live_graph","sprintId":card
+        }),
+    )
+    .await;
+    assert!(
+        graph["order"]["notStarted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| {
+                entry["taskId"] == consumer && entry["reason"] == "deliverable_unverified"
+            }),
+        "{graph}"
+    );
+    let independent_runtime = settled(&runtime, independent).await;
+    complete(&runtime, &independent_runtime, None).await;
+    let closed = call(
+        &service,
+        "product.task",
+        &project,
+        json!({
+            "action":"close","choice":"as_is","confirmed":true,"taskId":independent
+        }),
+    )
+    .await;
+    assert_eq!(closed["done"], true, "{closed}");
+    let after_independent = sprint(&service, &project, &card).await;
+    service
+        .queue_pass(&project, &runtime, &after_independent)
+        .await
+        .unwrap();
+    let protected = sprint(&service, &project, &card).await;
+    assert_eq!(protected["queueState"], "paused", "{protected}");
+    assert_eq!(
+        protected["automaticQueue"]["code"],
+        "deliverable_unverified"
+    );
+    assert_eq!(protected["automaticQueue"]["taskId"], consumer);
+    assert!(protected["automaticQueue"]["holdId"].is_string());
+    assert!(service.native_tasks(&project).await.unwrap()[consumer]["executionId"].is_null());
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn automatic_rechecks_old_content_hold_with_exact_reviewed_outside_command() {
     let (_scratch, folder, service, runtime, project, id, tasks) =
         automatic_fixture("dev", "main", "main").await;
