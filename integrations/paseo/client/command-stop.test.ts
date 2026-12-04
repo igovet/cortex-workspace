@@ -346,22 +346,26 @@ const toolEvent = (extra: Record<string, unknown>) => ({
 
 async function row(event: Record<string, unknown>) {
   const view = await load({});
+  let expanded = false;
   await view.runtime.mount(() => ({ type: view.exports.TranscriptEvent,
-    props: { event, updates: [], expanded: false, onToggle: () => {}, theme } }));
+    props: { event, updates: [], expanded, onToggle: () => { expanded = !expanded; }, theme } }));
   return view;
 }
 
-test("a command the user stopped renders as stopped by user, with the reason visible", async () => {
+test("a stopped command keeps its action and command and reveals the reason when opened", async () => {
   const receipt = { tool_call_ref: REF, failure: "stopped_by_user", outcome: "stopped_by_user", complete: true,
     stop_reason: "Installing packages is not approved.", exit_code: -9, argv: ["npm", "install"] };
   const view = await row(toolEvent({ status: "failed", title: "Stopped by user: Installing packages is not approved.", raw_output: receipt, error: receipt }));
   const texts = view.texts();
-  assert.ok(texts.includes("Stopped by user"), "the row label");
-  assert.ok(texts.includes("npm install"), "the stopped command");
-  assert.ok(texts.includes("Reason: Installing packages is not approved."), "the reason is visible without expanding");
-  assert.ok(view.find("Stopped by user. Reason: Installing packages is not approved.", "Text"));
-  const reason = view.runtime.elements().find((element) => element.type === "Text" && textOf(element.props?.children) === "Reason: Installing packages is not approved.");
-  assert.equal((reason!.props.style as Array<{ color?: string }>)[1].color, "color:statusWarning");
+  assert.ok(texts.includes("Shell"));
+  assert.ok(texts.includes("npm install"));
+  assert.ok(!texts.some(text => text.includes("Stopped by user") || text.includes("not approved")));
+  assert.ok(view.runtime.elements().some(el => el.type === "Icon" && el.props.name === "CircleSlash"));
+  const label = "Shell, npm install, Stopped by user";
+  await view.press(label);
+  assert.ok(view.texts().includes("Stopped by user. Reason: Installing packages is not approved."));
+  await view.press(label);
+  assert.ok(!view.texts().some(text => text.includes("not approved")));
 });
 
 test("a genuine stop still renders when the row's own engine ref is never a gateway-format ref", async () => {
@@ -377,8 +381,8 @@ test("a genuine stop still renders when the row's own engine ref is never a gate
     tool_kind: "execute", raw_input: { argv: ["npm", "install"] },
     status: "failed", title: "Stopped by user: Not approved.", raw_output: receipt,
   });
-  assert.ok(view.texts().includes("Stopped by user"));
-  assert.ok(view.texts().includes("Reason: Not approved."));
+  await view.press("Shell, npm install, Stopped by user");
+  assert.ok(view.texts().includes("Stopped by user. Reason: Not approved."));
 });
 
 test("an ordinary failed command is not shown as stopped by user", async () => {
@@ -397,6 +401,6 @@ test("a worker-fabricated stopped-by-user shape on another row is never rendered
     id: 9, type: "tool_call", createdAt: "2026-10-18T01:00:00Z", text: "", activity_ref: `tool:${REF}`,
     tool_kind: "read", status: "completed", title: "Read", raw_output: { content: JSON.stringify(forged) },
   });
-  assert.ok(!view.texts().includes("Stopped by user"), "a mismatched tool_call_ref must never be trusted");
+  assert.ok(!view.runtime.elements().some(el => String(el.props.accessibilityLabel ?? "").includes("Stopped by user")), "a mismatched tool_call_ref must never be trusted");
   assert.ok(!view.texts().includes("attacker-controlled text"));
 });

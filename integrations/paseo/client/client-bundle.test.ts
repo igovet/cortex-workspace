@@ -746,7 +746,7 @@ for (const platformOs of ["web", "android"] as const) {
       const mountedRpcCount = rpcCalls.length;
       await runtime.press(/^Ran 1 command and used 1 other tool$/);
       assert.doesNotMatch(runtime.text(), /Ask question|retained-tail/);
-      await runtime.press(/^Shellcheck$/);
+      await runtime.press("Shell, check, Completed");
       assert.match(runtime.text(), /"cwd": "\/fixture"/);
       assert.match(runtime.text(), /Preview only/);
       assert.doesNotMatch(runtime.text(), /retained-tail/);
@@ -770,7 +770,7 @@ for (const platformOs of ["web", "android"] as const) {
       } else {
         assert.doesNotMatch(runtime.text(), /Copy Output/);
       }
-      await runtime.press("Read report");
+      await runtime.press("Read report, Completed");
       assert.match(runtime.text(), /Private tool detail withheld/);
       assert.doesNotMatch(runtime.text(), /PRIVATE-BODY/);
       assert.equal(rpcCalls.length, mountedRpcCount, "opening and copying retained detail do not fetch anything");
@@ -810,15 +810,15 @@ test("worker tab tool details distinguish pending, uncaptured and empty command 
     } }), { press: false });
     if (!runtime.text().includes("All workers")) await runtime.press(/^Open worker /);
     await runtime.press(/^Ran 3 commands$/);
-    for (const [name, state] of [
-      ["still-running", "Pending"],
-      ["no-capture", "Not recorded"],
-      ["empty-capture", '""'],
+    for (const [name, state, status] of [
+      ["still-running", "Pending", "Running"],
+      ["no-capture", "Not recorded", "Completed"],
+      ["empty-capture", '""', "Completed"],
     ]) {
-      await runtime.press(`Shell${name}`);
+      await runtime.press(`Shell, ${name}, ${status}`);
       const output = runtime.text().split("Output\n")[1]?.split("\n")[0];
       assert.equal(output, state, name);
-      await runtime.press(`Shell${name}`);
+      await runtime.press(`Shell, ${name}, ${status}`);
     }
   } finally {
     runtime.unmountAll();

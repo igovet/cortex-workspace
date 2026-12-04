@@ -155,21 +155,22 @@ function cleanEventText(event: WorkerEvent): string {
 /** Paseo's ExpandableBadge, as the main chat draws every tool row and group:
  * 22px icon slot, 14px muted label that brightens on hover/expand, a chevron
  * in place of the icon while toggleable, details attached underneath. */
-function Badge({ theme, icon, label, summary, expanded, onToggle, onOpenFile, loading, failed, borderless, children }: {
+function Badge({ theme, icon, label, summary, expanded, onToggle, onOpenFile, loading, failed, statusLabel, borderless, children }: {
   theme: Theme; icon: string; label: string; summary?: string; expanded: boolean; onToggle?: () => void;
-  onOpenFile?: () => void; loading?: boolean; failed?: boolean; borderless?: boolean; children?: React.ReactNode;
+  onOpenFile?: () => void; loading?: boolean; failed?: boolean; statusLabel?: string; borderless?: boolean; children?: React.ReactNode;
 }) {
   const [hovered, setHovered] = useState(false);
   const [openHovered, setOpenHovered] = useState(false);
   const active = hovered || expanded;
   const color = loading || active ? theme.colors.foreground : theme.colors.foregroundMuted;
-  const glyph = onToggle && active
+  const glyph = onToggle && active && (!statusLabel || statusLabel === "Completed")
     ? <View style={{ marginLeft: -4, transform: [{ scale: 1.3 }, { rotate: expanded ? "90deg" : "0deg" }] }}><Icon name="ChevronRight" size={12} color={theme.colors.foreground} /></View>
     : failed ? <Icon name="CircleAlert" size={12} color={theme.colors.statusDanger} />
     : <Icon name={icon} size={12} color={active ? theme.colors.foreground : theme.colors.foregroundMuted} />;
   return <View style={{ marginBottom: 4 }} onPointerEnter={() => setHovered(true)} onPointerLeave={() => setHovered(false)}>
     <Pressable disabled={!onToggle} onPress={onToggle} accessibilityRole={onToggle ? "button" : undefined}
       accessibilityState={onToggle ? { expanded } : undefined}
+      accessibilityLabel={statusLabel ? [label, summary, statusLabel].filter(Boolean).join(", ") : undefined}
       style={{ borderRadius: 8, borderWidth: 1, borderColor: expanded && !borderless ? theme.colors.border : "transparent",
         paddingHorizontal: 8, paddingVertical: 4, overflow: "hidden",
         ...(expanded ? { backgroundColor: theme.colors.surface1 } : {}),
@@ -214,7 +215,6 @@ export function TranscriptEvent({ event, expanded, onToggle, onOpenFile, theme, 
   const shellCommand = presentation.kind === "shell" ? presentation.command : null;
   const shownError = failure && !privateDetail && event.error !== output ? event.error : null;
   const running = active && (event.status === "in_progress" || event.status === "pending" || event.status === "running");
-  const canExpand = semantics.action !== "" && (showDetails ? semantics.expandable : hasEdit);
   const unavailable = privateDetail ? "Private tool detail withheld" : preview ? "Full activity unavailable here" : "Not recorded";
   // A command the user stopped: Cortex's own status/title say so, set
   // only once the server has confirmed a genuine stop for this exact row
@@ -224,9 +224,12 @@ export function TranscriptEvent({ event, expanded, onToggle, onOpenFile, theme, 
   // that shape in its own tool output (never for the reason itself).
   const stopped = stoppedCommand(event.status, event.title, event.raw_output ?? event.output)
     ?? stoppedCommand(event.status, event.title, event.error);
-  const badge = <Badge theme={theme} icon={chatToolIcon(event)} label={stopped ? "Stopped by user" : row.label}
+  const canExpand = !!stopped || (semantics.action !== "" && (showDetails ? semantics.expandable : hasEdit));
+  const statusLabel = stopped ? "Stopped by user" : failure ? "Failed" : running ? (event.status === "pending" ? "Pending" : "Running") : event.status === "completed" ? "Completed" : undefined;
+  const icon = stopped ? "CircleSlash" : running ? "Loader2" : chatToolIcon(event);
+  const badge = <Badge theme={theme} icon={icon} label={stopped ? "Shell" : row.label} statusLabel={statusLabel}
     summary={stopped ? shellCommand ?? stopped.command ?? row.summary : row.summary} expanded={expanded && canExpand}
-    onToggle={canExpand ? onToggle : undefined} loading={running} failed={failure}
+    onToggle={canExpand ? onToggle : undefined} loading={running} failed={failure && !stopped}
     onOpenFile={onOpenFile && row.summary && (row.label === "Read" || row.label === "Edit") ? () => onOpenFile(row.summary!) : undefined}>
     {/* As in the chat, an edit's diff fills the detail edge to edge; the
         path is already the row's summary. */}
@@ -235,6 +238,7 @@ export function TranscriptEvent({ event, expanded, onToggle, onOpenFile, theme, 
       <DiffView rows={diffLines(diff.oldText, diff.newText)} theme={theme} />
     </View>)}
     {hasEdit && diffs.length === 0 && <DiffView rows={diffLines(presentation.oldText, presentation.newText)} theme={theme} />}
+    {stopped && <Text selectable style={[styles.muted, { color: theme.colors.statusWarning, paddingHorizontal: 12, paddingVertical: 6 }]}>Stopped by user. Reason: {stopped.reason}</Text>}
     {showDetails && <>
       <DetailSection title="Input" value={privateDetail ? null : event.raw_input ?? event.input} unavailable={unavailable} theme={theme} />
       <DetailSection title="Output" value={privateDetail ? null : output}
@@ -242,18 +246,11 @@ export function TranscriptEvent({ event, expanded, onToggle, onOpenFile, theme, 
     </>}
     {shownError != null && <DetailSection title="Error" value={shownError} unavailable="Not recorded" theme={theme} />}
   </Badge>;
-  const annotatedBadge = preview ? <View>
+  return preview ? <View>
     {badge}
     <Text selectable style={[styles.muted, { color: theme.colors.foregroundMuted, paddingLeft: 38 }]}>{preview}</Text>
   </View> : badge;
-  if (!stopped) return annotatedBadge;
-  return <View>
-    {annotatedBadge}
-    <Text selectable accessibilityLabel={`Stopped by user. Reason: ${stopped.reason}`}
-      style={[styles.muted, { color: theme.colors.statusWarning, paddingLeft: 38, paddingRight: 8, marginTop: -2, marginBottom: 6 }]}>
-      {`Reason: ${stopped.reason}`}
-    </Text>
-  </View>;
+
 }
 
 type ScrollOffsets = React.MutableRefObject<Record<string, number>>;

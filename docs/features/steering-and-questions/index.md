@@ -179,7 +179,7 @@ In Paseo Desktop, open the **Workers** panel, select the worker, then use
 **Running commands → Stop** on the command. Enter a reason and confirm; the
 control remains in the worker panel, not on a native chat tool card. The panel
 shows sending, requested, refused or unconfirmed states and the terminal command
-row displays **Stopped by user** with its reason. Rendered Desktop behavior has
+row shows the command with a stop icon. Open the row to read the recorded reason. Rendered Desktop behavior has
 not been live-qualified for this change.
 
 For a local owner CLI, inspect or stop commands without launching a model:
