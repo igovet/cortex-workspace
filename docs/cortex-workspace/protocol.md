@@ -47,7 +47,7 @@ dispatches. A dispatch carries the exact worker and attempt identities in
 `workerDispatch` on a system row at its retained sequence and recorded time.
 The first unowned command start of a runtime verification run carries its run
 identity in `verificationStart` at that command's recorded time.
-A coordinator message can carry `questionContextSequence` when the service can bind its complete text to a question on the same recorded turn. The client presents that context before the question. Paging and replay use the original row sequence.
+A coordinator message can carry `questionContextSequence` when the service can bind its complete text to a question on the same recorded turn. The client presents that context before the question. A settled card displays the owner’s answer after coordinator messages already recorded before that answer, including messages read before the service could associate a turn with the question. Paging and replay use the original row sequence.
 The same row returns through forward, backward and replay reads. Older history
 without a retained dispatch row is still readable. Worker details are read
 separately by their assignment, with bounded activity pages, reported checks

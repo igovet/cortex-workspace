@@ -1191,3 +1191,40 @@ it("does not bind context by a frontier shared by independent question groups", 
   await vi.waitFor(() => expect(opened.timeline().filter(e => e.kind === "cortex" || e.kind === "decision").map(e => e.kind === "decision" ? e.decisionId : e.text))
     .toEqual(["Pre-answer context.", "first", "second", "Later independent reply."]));
 });
+
+it("keeps all pre-answer replies above a settled batch with partially attested context", async () => {
+  const ids = Array.from({ length: 8 }, (_, i) => "batch-q" + i);
+  const cards = [...ids].reverse().map(id => wireDecision({ decisionId: id, questionId: id, batchId: "batch",
+    executionId: "execution", conversationSequence: "501", conversationTieBreaker: id }));
+  const svc = service({ decisions: cards, decisionRevision: "a".repeat(64) });
+  for (let i = 0; i < 500; i++) svc.add("user", "Earlier " + i);
+  svc.add("user", "Index the repository");
+  svc.add("assistant", "First coordinator message.");
+  svc.add("assistant", "Coordinator context for the batch.");
+  svc.rows.at(-1)!.questionContextSequence = "501";
+  svc.add("assistant", "Remaining coordinator message.");
+
+  const visible = (stream: ReturnType<typeof open>) => stream.timeline().flatMap(e =>
+    e.kind === "decision" ? [e.decisionId] : e.kind === "cortex" ? [e.text] : []);
+  const stream = open(svc.s, PAGE_SCREEN);
+  await vi.waitFor(() => expect(visible(stream)).toContain("Remaining coordinator message."));
+  expect(stream.session()?.historyEarlier?.state).toBe("available");
+  expect(stream.session()?.decisions.filter(d => !d.answer)).toHaveLength(8);
+  expect(visible(stream).indexOf("Coordinator context for the batch.")).toBeLessThan(visible(stream).indexOf(ids[0]));
+
+  for (const card of cards) Object.assign(card, { status: "answered", answerText: card.decisionId, answeredAt: svc.at(504), allowedOperations: [] });
+  svc.revisions.decisions = svc.revisions.history = "b".repeat(64);
+  svc.add("user", ids[0]);
+  svc.add("assistant", "Reply after the answers.");
+  // Even when the clock ties the answer, this subsequent message retains its recorded order.
+  svc.rows.at(-1)!.recordedAt = svc.at(504);
+  svc.changed();
+  const expected = ["First coordinator message.", "Coordinator context for the batch.", "Remaining coordinator message.", ...ids, "Reply after the answers."];
+  await vi.waitFor(() => expect(visible(stream)).toEqual(expected));
+  dispose?.();
+  const reopened = open(svc.s, PAGE_SCREEN);
+  await vi.waitFor(() => expect(visible(reopened)).toEqual(expected));
+  reopened.store.loadEarlierHistory("task-1");
+  await vi.waitFor(() => expect(reopened.texts().filter(t => t.startsWith("Earlier ")).length).toBeGreaterThan(200));
+  expect(visible(reopened)).toEqual(expected);
+});

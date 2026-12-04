@@ -163,23 +163,37 @@ function projectedConversation(rows: HistoryRow[], description: string, decision
   }
   // Two independent openings can share a frontier; their sequence alone cannot identify which one owns the text.
   const anchors = new Set([...groupsAtAnchor].filter(([, groups]) => groups.size === 1).map(([sequence]) => sequence));
-  const contextOrder = (d: Dated) => d.entry.kind === "cortex" && d.questionContextSequence && anchors.has(d.questionContextSequence)
-    ? { ...d, sequence: d.questionContextSequence, contextOriginalSequence: d.sequence } : d;
-  const adjusted = ordered ? entries.map(contextOrder) : entries;
-  // A streaming row can have been read before the turn settled, before its association could be attested. In that case
-  // keep every confirmed pre-answer row ahead of the answer card, without labelling any of them as its context. Strict
-  // timestamp bounds leave ambiguous/equal timestamps and genuinely subsequent replies in their recorded order.
+  // The card displays its settled answer. A reply already read before attestation still belongs above
+  // that answer, even when a different row in the same batch carries attested context.
+  const decisionsById = new Map(cards.map(d => [d.decisionId, d]));
   const adjustedCards = ordered ? cardEntries.map(card => {
-    const decision = cards.find(d => d.decisionId === (card.entry.kind === "decision" ? card.entry.decisionId : ""));
+    const decision = card.entry.kind === "decision" ? decisionsById.get(card.entry.decisionId) : undefined;
     const answerAt = typeof decision?.answeredAt === "string" ? Date.parse(decision.answeredAt) : NaN;
-    if (decision?.kind !== "question" || decision.status !== "answered" || !card.sequence || !Number.isFinite(answerAt)
-      || (anchors.has(card.sequence) && adjusted.some(entry => entry.questionContextSequence === card.sequence))) return card;
-    const afterQuestion = entries.filter(entry => entry.sequence && sequenceOrder(entry.sequence, card.sequence!) > 0
-      && Number.isFinite(Date.parse(entry.at)) && Date.parse(entry.at) < answerAt);
-    if (!afterQuestion.some(entry => entry.entry.kind === "cortex")) return card;
-    const last = afterQuestion.at(-1);
-    return last?.sequence ? { ...card, sequence: last.sequence } : card;
+    if (decision?.kind !== "question" || decision.status !== "answered" || !card.sequence || !Number.isFinite(answerAt)) return card;
+    let last: string | undefined, reply = false;
+    for (const entry of entries) {
+      if (!entry.sequence || sequenceOrder(entry.sequence, card.sequence) <= 0) continue;
+      // Do not move an answer past a later reply or an ambiguous timestamp.
+      if (!(Date.parse(entry.at) < answerAt)) break;
+      last = entry.sequence;
+      if (entry.entry.kind === "cortex" && (!anchors.has(card.sequence) || entry.questionContextSequence !== card.sequence)) reply = true;
+    }
+    return reply && last ? { ...card, sequence: last } : card;
   }) : cardEntries;
+  // Place attested context before the first displayed card of its group. If it already precedes
+  // that card, keep its recorded order relative to the other coordinator replies.
+  const firstCard = new Map<string, string>();
+  cardEntries.forEach((card, i) => {
+    const anchor = card.sequence, position = adjustedCards[i].sequence;
+    if (!anchor || !position || !anchors.has(anchor)) return;
+    const prior = firstCard.get(anchor);
+    if (!prior || sequenceOrder(position, prior) < 0) firstCard.set(anchor, position);
+  });
+  const adjusted = ordered ? entries.map(entry => {
+    const position = entry.questionContextSequence && firstCard.get(entry.questionContextSequence);
+    return entry.entry.kind === "cortex" && position && entry.sequence && (position === entry.questionContextSequence || sequenceOrder(entry.sequence, position) > 0)
+      ? { ...entry, sequence: position, contextOriginalSequence: entry.sequence } : entry;
+  }) : entries;
   const repositioned = adjusted.some((entry, i) => entry !== entries[i]) || adjustedCards.some((entry, i) => entry !== cardEntries[i]);
   const dated = repositioned || (!ordered && entries.some((entry, i) => i > 0 && order(entries[i - 1], entry) > 0))
     ? [...adjusted, ...adjustedCards].sort(order) : mergeOrdered(entries, cardEntries, order);
