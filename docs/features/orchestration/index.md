@@ -877,7 +877,7 @@ each names a plan task (`node`), the `files` the fix changes, the `fix` itself
 and whether the problem is `cross_cutting`. The field is offered and accepted
 only on a review assignment (`reviewer_only_findings` otherwise) and is ignored
 with any other verdict. Ordinary implementation findings require files within
-the task's current effective scope. A finding may reference an original plan
+the task's current effective scope. The review packet lists the effective repair scopes for the current plan. When a path falls outside the named scope, the refusal identifies a matching node if the scope has a unique owner. Shared paths can belong to several nodes. A reviewer can cite supporting paths in `evidence_files`. Those references stay with the finding and grant no write access. A finding may reference an original plan
 task or a recorded fix that maps to its current original branch. A historical
 task reference without a current node is usable only when the listed files map
 to one unique current scope; otherwise it follows the ordinary conservative

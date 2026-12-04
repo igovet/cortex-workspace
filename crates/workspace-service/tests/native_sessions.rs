@@ -8212,7 +8212,7 @@ async fn native_review_fixes_leave_independent_branches(local: bool) -> bool {
     let reports_before = reports();
     let finding = |node: &str| {
         if local {
-            json!([{"node":node,"cross_cutting":false,"files":["a.txt"],"fix":"Write the expected value to a.txt."}])
+            json!([{"node":node,"cross_cutting":false,"files":["a.txt"],"evidence_files":["b.txt"],"fix":"Write the expected value to a.txt."}])
         } else {
             json!([{"node":node,"cross_cutting":true,"files":["a.txt","b.txt"],"fix":"Keep a.txt and b.txt aligned."}])
         }
@@ -8380,7 +8380,14 @@ async fn native_review_fixes_leave_independent_branches(local: bool) -> bool {
     if local {
         use sha2::{Digest, Sha256};
         let packet = &current["assignments"][0]["review_packet"];
+        assert_eq!(packet["repair_scopes"]["a"], json!(["a.txt"]));
+        assert_eq!(packet["repair_scopes"]["b"], json!(["b.txt"]));
+        assert!(packet["repair_scopes"].get("_fix_1_a").is_none());
         assert_eq!(packet["previous_review"]["assignment_ref"], first_review);
+        assert_eq!(
+            packet["previous_review"]["findings"][0]["evidence_files"],
+            json!(["b.txt"])
+        );
         assert!(packet["previous_review"]["report_id"].is_string());
         assert_eq!(
             packet["previous_review"]["redo"],

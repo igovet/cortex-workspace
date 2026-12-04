@@ -428,15 +428,11 @@ pub fn finding_scope_errors(
         });
     }
     let plan_keys = plan_finding_keys(db, task, &review)?;
-    let mut scopes = BTreeMap::new();
-    if plan_keys.is_none() {
-        for (node, _, scope, _, assignment) in repair_rows(db, task, revision)?.1 {
-            scopes.insert(
-                node,
-                effective_scope_tx(db, task, assignment.as_deref(), &scope)?,
-            );
-        }
-    }
+    let scopes = if plan_keys.is_none() {
+        effective_repair_scopes(db, task, revision)?
+    } else {
+        BTreeMap::new()
+    };
     let packet: Option<String> = db.query_row(
         "SELECT json_extract(payload_json,'$.packet') FROM runtime_events
          WHERE task_id=? AND type='REVIEW_PACKET' AND json_extract(payload_json,'$.assignment_ref')=?
@@ -518,6 +514,17 @@ pub fn finding_scope_errors(
                 .push(format!("{label} ({node}): files must be {required}"));
             continue;
         };
+        if let Some(evidence) = finding.get("evidence_files") {
+            if !evidence.as_array().is_some_and(|paths| {
+                paths
+                    .iter()
+                    .all(|value| value.as_str().is_some_and(safe_finding_path))
+            }) {
+                errors.references.push(format!(
+                    "{label} ({node}): evidence_files must list safe project-relative paths"
+                ));
+            }
+        }
         if plan_keys.is_some()
             && finding["fix"]
                 .as_str()
@@ -544,14 +551,26 @@ pub fn finding_scope_errors(
                 ));
                 continue;
             };
-            if let Some(scope) = scope {
-                if !cross_cutting && !scope.iter().any(|allowed| matches(path, allowed)) {
-                    errors.files.push(format!(
-                        "{label} ({node}): {path} is outside the effective scope [{}]",
-                        scope.join(", ")
-                    ));
-                }
+            if execution_base.is_none()
+                || cross_cutting
+                || scope.is_some_and(|scope| scope.iter().any(|entry| matches(path, entry)))
+            {
+                continue;
             }
+            let candidates: Vec<_> = scopes
+                .iter()
+                .filter(|(_, paths)| paths.iter().any(|entry| matches(path, entry)))
+                .map(|(id, _)| id.as_str())
+                .collect();
+            let hint = match candidates.as_slice() {
+                [] => "no current repair node covers this path".to_owned(),
+                [id] => format!("matching current repair node: {id}"),
+                _ => format!("matching current repair nodes: {}", candidates.join(", ")),
+            };
+            errors.files.push(format!(
+                "{label} ({node}): {path} is outside the effective scope [{}] ({hint})",
+                scope.map(|paths| paths.join(", ")).unwrap_or_default()
+            ));
         }
     }
     Ok(errors)
@@ -595,15 +614,11 @@ pub(super) fn packet_finding_references(
     task: &str,
     revision: i64,
     packet: &Value,
+    active: &BTreeMap<String, Vec<String>>,
 ) -> CoreResult<BTreeSet<String>> {
-    let active = repair_rows(db, task, revision)?
-        .1
-        .into_iter()
-        .map(|(node, ..)| (node, Vec::new()))
-        .collect::<BTreeMap<_, _>>();
     let mut ids = active.keys().cloned().collect::<BTreeSet<_>>();
     for node in packet_reference_ids(packet) {
-        if repair_base(db, task, revision, &node, &active)?.is_some() {
+        if repair_base(db, task, revision, &node, active)?.is_some() {
             ids.insert(node);
         }
     }
@@ -727,13 +742,7 @@ pub(super) fn finding_routes(
     current_revision: i64,
     findings: &[Value],
 ) -> CoreResult<Vec<Value>> {
-    let mut scopes = BTreeMap::new();
-    for (node, _, scope, _, assignment) in repair_rows(db, task, current_revision)?.1 {
-        scopes.insert(
-            node,
-            effective_scope_tx(db, task, assignment.as_deref(), &scope)?,
-        );
-    }
+    let scopes = effective_repair_scopes(db, task, current_revision)?;
     let mut routes = Vec::new();
     for (index, finding) in findings.iter().enumerate() {
         let Some(node) = finding["node"].as_str() else {
@@ -793,6 +802,24 @@ pub(super) fn finding_routes(
 }
 
 type RepairRow = (String, String, String, String, Option<String>);
+
+/// Effective scopes of the concrete execution nodes that can receive a
+/// review repair. This is the single source used by packets, validation and
+/// route projection; proposal/consultation nodes are intentionally excluded.
+pub(super) fn effective_repair_scopes(
+    db: &rusqlite::Connection,
+    task: &str,
+    revision: i64,
+) -> CoreResult<BTreeMap<String, Vec<String>>> {
+    let mut scopes = BTreeMap::new();
+    for (node, _, scope, _, assignment) in repair_rows(db, task, revision)?.1 {
+        scopes.insert(
+            node,
+            effective_scope_tx(db, task, assignment.as_deref(), &scope)?,
+        );
+    }
+    Ok(scopes)
+}
 
 fn repair_rows(
     db: &rusqlite::Connection,

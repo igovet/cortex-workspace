@@ -1299,10 +1299,10 @@ pub fn review_packet_tx(
                 .any(|s| crate::scheduler::policy::overlaps(s, p))
         })
         .collect();
+    let (_, revision) = super::domain::task_tx(db, task)?;
     let mut packet = json!({"changed_files":changed,"change_boundary":boundary,"predecessor_reports":reports,"read_scope":scope,
         "read_scope_covers_change":outside.is_empty(),"outside_read_scope":outside,"review_binding":binding,
         "goal":review_goal(db, task)?});
-    let (_, revision) = super::domain::task_tx(db, task)?;
     let previous: Option<(i64, String, String, Option<String>)> = db.query_row(
         "SELECT n.revision,n.node_id,n.result_json,n.assignment_ref FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
          WHERE n.task_id=? AND n.revision<=t.revision AND n.stage='review'
@@ -1354,9 +1354,11 @@ pub fn review_packet_tx(
         }
     }
     if !super::sprint_planning::is_plan_review(review_node) {
+        let scopes = super::review::effective_repair_scopes(db, task, revision)?;
         packet["finding_references"] = json!(super::review::packet_finding_references(
-            db, task, revision, &packet
+            db, task, revision, &packet, &scopes
         )?);
+        packet["repair_scopes"] = json!(scopes);
     }
     if let Some(plan) = super::plan::plan_in_force(db, task)? {
         let mut decisions = super::plan::plan_competency_decisions(&plan);

@@ -1928,7 +1928,7 @@ pub(super) fn refusal_reply_with(code: &str, missing: Option<Vec<String>>) -> Va
         "review_block_findings_required" => "A BLOCK must name each confirmed problem in findings. Name them, or finish the review and choose the verdict your evidence supports.",
         "review_findings_reference" => "Correct the listed finding details and submit again in this review session. Use an exact execution node, recorded repair, or key or member id from the sprint proposal being reviewed. Use safe project-relative file paths for any paths listed.",
         "sprint_review_findings_required" => "A sprint proposal review requesting changes needs at least one finding. Name the affected plan key or revision member id and describe the concrete fix. Use an empty files list for a finding about the proposal alone. If you found no problem requiring changes, use the verdict your evidence supports.",
-        "review_findings_scope" => "Use safe project-relative file paths. A finding about executed work needs at least one path within the named node's scope, unless it is cross-cutting. A finding about a sprint proposal may leave the list empty.",
+        "review_findings_scope" => "Use safe project-relative file paths. List repair targets in files and supporting paths in evidence_files. Consult repair_scopes in the review packet and the current matches in this refusal. Each local repair target must belong to the named node. A proposal-only finding may leave files empty.",
         "review_not_covered_required" => "not_covered goes with verdict INCOMPLETE only, and INCOMPLETE needs at least one not_covered part with its blocker.",
         "review_private_handoff_check_invalid" => "Use check_id only once, for the matching private_handoff_review ID in the review packet. Use its ID as item and tool_unavailable as blocker. Report every unread file separately.",
         "assignment_blocker_required" => "A failed assignment needs blocker: the dead end (kind and concrete detail) you cannot clear within your role and permissions. If you can still finish the work, finish it and submit the completed result instead.",
@@ -3246,6 +3246,48 @@ mod refusal_limit_tests {
         assert_eq!(refusal(&args), "review_findings_reference");
         drop(store);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn review_finding_evidence_does_not_widen_repair_scope() {
+        let (root, store, _, _) = fixture("review");
+        store.write(|db| {
+            for (node, scope) in [
+                ("inventory_doc", json!(["README.md","docs/SOUND-INVENTORY.md"])),
+                ("mix_demo", json!(["episodes/sound-demo/**","package.json"])),
+                ("sfx_library", json!(["database/**","package.json"])),
+            ] {
+                db.execute(
+                    "INSERT INTO runtime_nodes SELECT task_id,revision,?1,'worker-general','Work','[]',?2,'execution','completed',NULL,NULL
+                     FROM runtime_tasks WHERE task_id='t'",
+                    (node, scope.to_string()),
+                )?;
+            }
+            db.execute("INSERT INTO runtime_nodes SELECT task_id,revision,'_review_1','worker-code-reviewer','Review','[]','[]','review','running','a',NULL
+                         FROM runtime_tasks WHERE task_id='t'", [])?;
+            let validate = |node: &str, files: &[&str], evidence: Value| {
+                lifecycle::review::finding_scope_errors(db,"t","a",&[
+                    json!({"node":node,"files":files,"evidence_files":evidence,"fix":"repair","cross_cutting":false})
+                ],true)
+            };
+            let demo = validate("inventory_doc", &["episodes/sound-demo/dialogue-manifest.json", "episodes/sound-demo/checks.json","series/voice-casting/lock-v1.md"], json!([]))?;
+            assert_eq!(demo.files.len(),3);
+            assert!(demo.files[..2].iter().all(|item| item.ends_with("(matching current repair node: mix_demo)")));
+            assert!(demo.files[2].ends_with("(no current repair node covers this path)"));
+            let inventory = validate("sfx_library",&["docs/SOUND-INVENTORY.md"],json!([]))?;
+            assert!(inventory.files[0].ends_with("(matching current repair node: inventory_doc)"));
+            let packages = validate("inventory_doc",&["package.json","database/package.json"],json!([]))?;
+            assert!(packages.files[0].ends_with("(matching current repair nodes: mix_demo, sfx_library)"));
+            assert!(packages.files[1].ends_with("(matching current repair node: sfx_library)"));
+            let allowed = validate("inventory_doc",&["docs/SOUND-INVENTORY.md"],json!(["database/package.json"]))?;
+            assert!(allowed.files.is_empty() && allowed.references.is_empty());
+            for invalid in [json!(["../unsafe"]),json!([42]),json!("invalid")] {
+                assert!(!validate("inventory_doc",&["README.md"],invalid)?.references.is_empty());
+            }
+            Ok(())
+        }).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Owner stores (audit 2026-11-22): `review_coverage_unfinished`,
