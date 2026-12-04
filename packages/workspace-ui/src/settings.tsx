@@ -27,7 +27,7 @@ import { NotificationKinds } from "./notifications";
 /** A settings page: its title and lead, its sections, and its save bar pinned under it. Only the page scrolls. */
 const Page = (props: { title: string; lead: string; children: unknown; bar?: unknown }) => <Frame class="l-work set-page" scroll="none" foot={props.bar as never}>
   <div class="set-main" ref={revealCutIn}><div class="set-in">
-    <div><h1 class="set-title">{props.title}</h1><p class="set-lead">{props.lead}</p></div>
+    <header class="page-h"><div><h1 class="set-title">{props.title}</h1><p class="set-lead">{props.lead}</p></div></header>
     {props.children as never}
   </div></div>
 </Frame>;

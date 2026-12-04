@@ -243,7 +243,7 @@ export const Shell = (props: { section?: OrchestrationSection; wide?: boolean; t
   return <Page class="l-work set-page" scroll="none" head={<><Context section={section()} scopeId={scopeId} /><ProfileBar offId={offId} /></>} status={<StatusLane items={status()} />} foot={props.bar}>
     <div class="set-main" ref={revealCutIn}><div class={`set-in${props.wide ? " wide" : ""}`}>
       <Show when={props.back}>{b => <Back to={b().to} label={b().label} />}</Show>
-      <div class="ws-title-row"><div><h1 class="set-title" tabIndex={-1} ref={title}>{props.title}</h1><p class="set-lead">{props.lead}</p></div>{props.head}</div>
+      <div class="page-h ws-title-row"><div><h1 class="set-title" tabIndex={-1} ref={title}>{props.title}</h1><p class="set-lead">{props.lead}</p></div>{props.head}</div>
       {props.children}
     </div></div>
   </Page>;

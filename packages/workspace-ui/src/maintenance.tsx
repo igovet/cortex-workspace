@@ -65,10 +65,10 @@ export function Updates() {
     void job.start({kind:rollback ? "rollback" : "install", source:from, confirmed:true});
   };
   return <div class="set-main"><div class="set-in">
-    <div>
+    <header class="page-h"><div>
       <h1 class="set-title">Updates</h1>
       <p class="set-lead">Release packages update only after your consent and the system privilege prompt. Dev builds are separate.</p>
-    </div>
+    </div></header>
     <div class="surface">
       <Srow t="Channel" d={channel().message ?? <LoadingBar label="Reading installed channel…" />}><span>{channel().phase === "dev" ? "Dev" : channel().phase ? "Release" : ""}</span></Srow>
       <Show when={channel().current}><Srow t="Installed version" d="Reported by the Debian package manager."><span class="mono">{channel().current}</span></Srow></Show>
