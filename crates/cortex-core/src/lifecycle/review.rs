@@ -539,11 +539,6 @@ pub fn finding_scope_errors(
             repair_target(base, &scopes, files.iter().filter_map(Value::as_str))
                 .and_then(|target| scopes.get(target))
         });
-        if execution_base.is_some() && scope.is_none() && !cross_cutting {
-            errors.files.push(format!(
-                "{label} ({node}): its files do not identify a unique current plan scope"
-            ));
-        }
         for file in files {
             let Some(path) = file.as_str().filter(|path| safe_finding_path(path)) else {
                 errors.references.push(format!(
@@ -567,10 +562,11 @@ pub fn finding_scope_errors(
                 [id] => format!("matching current repair node: {id}"),
                 _ => format!("matching current repair nodes: {}", candidates.join(", ")),
             };
-            errors.files.push(format!(
-                "{label} ({node}): {path} is outside the effective scope [{}] ({hint})",
-                scope.map(|paths| paths.join(", ")).unwrap_or_default()
-            ));
+            let detail = match scope {
+                Some(paths) => format!("is outside the effective scope [{}]", paths.join(", ")),
+                None => "does not identify a unique current plan scope".to_owned(),
+            };
+            errors.files.push(format!("{label} ({node}): {path} {detail} ({hint})"));
         }
     }
     Ok(errors)
