@@ -19,21 +19,14 @@ service="${CARGO_TARGET_DIR:-$root/target}/debug/workspace-service"
 [[ -x $service ]] || { echo "Service binary not found: $service" >&2; exit 1; }
 scratch=$(mktemp -d "/tmp/cortex-web-dev.XXXXXXXX")
 chmod 700 "$scratch"
+. "$root/scripts/owned-test-process.sh"
+service_slot=service-initial
 service_pid= web_pid=
 cleanup() {
   local rc=$?
   trap - EXIT HUP INT TERM
-  [[ -z $web_pid ]] || kill -- "-$web_pid" 2>/dev/null || :
-  [[ -z $service_pid ]] || kill -- "-$service_pid" 2>/dev/null || :
-  for ((i=0;i<50;i++)); do
-    { [[ -z $web_pid ]] || ! kill -0 -- "-$web_pid" 2>/dev/null; } &&
-    { [[ -z $service_pid ]] || ! kill -0 -- "-$service_pid" 2>/dev/null; } && break
-    sleep .1
-  done
-  [[ -z $web_pid ]] || kill -KILL -- "-$web_pid" 2>/dev/null || :
-  [[ -z $service_pid ]] || kill -KILL -- "-$service_pid" 2>/dev/null || :
-  [[ -z $web_pid ]] || wait "$web_pid" 2>/dev/null || :
-  [[ -z $service_pid ]] || wait "$service_pid" 2>/dev/null || :
+  stop_owned_test web || :
+  stop_owned_test "$service_slot" || :
   rm -rf --one-file-system -- "$scratch"
   exit "$rc"
 }
@@ -41,6 +34,7 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+cc -std=c11 -O2 -Wall -Wextra -Werror "$root/scripts/owned-test-process.c" -o "$scratch/owned-test-process"
 mkdir -m 700 "$scratch"/{home,run,config,state,cache,data,projects}
 mkdir -m 700 "$scratch/projects/example"
 env HOME="$scratch/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$scratch/projects/example" init -q --template=
@@ -48,8 +42,8 @@ export HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch/run" XDG_CONFIG_HOME="$scr
 export WEBDEV_SCRATCH="$scratch" WEBDEV_SOCKET="$scratch/run/cortex-workspace-dev/service.sock" TMPDIR="$scratch"
 unset CORTEX_ROUTING CORTEX_WORKSPACE_DEV_EXTRACTED_PREFIX DBUS_SESSION_BUS_ADDRESS
 start_service() {
-  setsid env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" LANG="${LANG:-C.UTF-8}" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" "$service" "$scratch/projects" "$root" >"$scratch/service.out" 2>"$scratch/service.err" &
-  service_pid=$!
+  start_owned_test "$service_slot" "$scratch/service.out" "$scratch/service.err" env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" LANG="${LANG:-C.UTF-8}" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" "$service" "$scratch/projects" "$root"
+  service_pid=${owned_test_pid[$service_slot]}
   for ((i=0;i<600;i++)); do
     [[ -S $WEBDEV_SOCKET ]] && break
     kill -0 "$service_pid" 2>/dev/null || { echo 'Service exited during startup' >&2; cat "$scratch/service.err" >&2; exit 1; }
@@ -60,15 +54,15 @@ start_service() {
 start_service
 if ((seed)); then
   node "$root/scripts/web-dev-seed.mjs" register
-  kill -- "-$service_pid"
-  wait "$service_pid" || :
+  stop_owned_test "$service_slot"
+  service_slot=service-seeded
   service_pid=
   rm -f -- "$WEBDEV_SOCKET"
   node "$root/scripts/web-dev-seed.mjs" store
   start_service
 fi
-setsid env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" WEBDEV_SCRATCH="$WEBDEV_SCRATCH" WEBDEV_SOCKET="$WEBDEV_SOCKET" node "$root/scripts/web-dev-server.mjs" >"$scratch/web.out" 2>"$scratch/web.err" &
-web_pid=$!
+start_owned_test web "$scratch/web.out" "$scratch/web.err" env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" WEBDEV_SCRATCH="$WEBDEV_SCRATCH" WEBDEV_SOCKET="$WEBDEV_SOCKET" node "$root/scripts/web-dev-server.mjs"
+web_pid=${owned_test_pid[web]}
 for ((i=0;i<300;i++)); do
   [[ -s $scratch/url ]] && break
   kill -0 "$web_pid" 2>/dev/null || { echo 'Web server exited during startup' >&2; cat "$scratch/web.err" >&2; exit 1; }
