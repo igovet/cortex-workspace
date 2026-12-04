@@ -2,7 +2,7 @@ import { LoadingBar } from "./skeleton";
 import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, Show } from "solid-js";
 import type { CortexSkill, ProjectSkill } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
-import { I, keepInside, place } from "./kit";
+import { I, keepInside, place, popupZoom } from "./kit";
 import { same } from "./stable";
 const SEARCHING = "Searching project files…";
 
@@ -297,10 +297,17 @@ export function SuggestList(props: { s: Suggest; field: () => HTMLTextAreaElemen
     const top = pop as HTMLDivElement & { showPopover?: () => void; matches(s: string): boolean };
     try { if (!top.matches(":popover-open")) top.showPopover?.(); } catch { /* a window with no top layer shows it in place */ }
     place(pop, field, "left");
-    pop.style.minWidth = `${Math.min(field.getBoundingClientRect().width, 520)}px`;
+    pop.style.minWidth = `${Math.min(field.getBoundingClientRect().width / popupZoom(pop), 520)}px`;
     keepInside(pop);
   });
-  const show = (el: HTMLDivElement) => { pop = el; fit(); };
+  const show = (el: HTMLDivElement) => {
+    pop = el;
+    const follow = (event: Event) => { if (!(event.target instanceof Node && el.contains(event.target))) fit(); };
+    window.addEventListener("scroll", follow, true);
+    window.addEventListener("resize", follow);
+    onCleanup(() => { window.removeEventListener("scroll", follow, true); window.removeEventListener("resize", follow); });
+    fit();
+  };
   createEffect(() => { props.s.options(); props.s.notice(); fit(); });
   const heading = (o: Option, i: number) => {
     const list = props.s.options();

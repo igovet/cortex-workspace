@@ -88,17 +88,36 @@ export function A(props: { to: Route | string } & JSX.AnchorHTMLAttributes<HTMLA
 
 type Align = "left" | "right" | "up";
 /** The mockups anchor menus with CSS anchor positioning; placing from the trigger's box behaves the same in any engine. */
+export function popupZoom(pop: HTMLElement) {
+  if (pop.currentCSSZoom > 0) return pop.currentCSSZoom;
+  // WebKitGTK exposes each element's CSS zoom but does not expose the cumulative value.
+  let zoom = 1;
+  for (let node: HTMLElement | null = pop; node; node = node.parentElement) {
+    const value = getComputedStyle(node).zoom;
+    const factor = value?.endsWith("%") ? parseFloat(value) / 100 : Number(value);
+    if (factor > 0) zoom *= factor;
+  }
+  return zoom;
+}
+const requestedAnchor = new WeakMap<HTMLElement, { trigger: HTMLElement; align: Align }>();
+export function showAt(pop: HTMLElement, trigger: HTMLElement, align: Align) {
+  requestedAnchor.set(pop, { trigger, align });
+  try {
+    place(pop, trigger, align);
+    pop.showPopover?.();
+  } finally { requestedAnchor.delete(pop); }
+}
 export function place(pop: HTMLElement, trigger: HTMLElement, align: Align) {
   const box = trigger.getBoundingClientRect(), s = pop.style;
-  applyPlacement(s, box, align, align === "up" || box.bottom > innerHeight * .7);
+  applyPlacement(s, box, align, align === "up" || box.bottom > innerHeight * .7, popupZoom(pop));
 }
-function applyPlacement(s: CSSStyleDeclaration, box: DOMRect, align: Align, above: boolean) {
+function applyPlacement(s: CSSStyleDeclaration, box: DOMRect, align: Align, above: boolean, zoom: number) {
   s.inset = "auto";
   s.setProperty("position-area", "none");
   s.margin = "0";
   // A trigger low in the window opens its menu upward, so the last items are never cut off.
-  if (above) s.bottom = `${innerHeight - box.top + 4}px`; else s.top = `${box.bottom + 4}px`;
-  if (align === "right") s.right = `${innerWidth - box.right}px`; else s.left = `${box.left}px`;
+  if (above) s.bottom = `${(innerHeight - box.top + 4) / zoom}px`; else s.top = `${(box.bottom + 4) / zoom}px`;
+  if (align === "right") s.right = `${(innerWidth - box.right) / zoom}px`; else s.left = `${box.left / zoom}px`;
 }
 export const closePop = (el: Element | null) => (el?.closest("[popover]") as HTMLElement | null)?.hidePopover?.();
 /**
@@ -110,12 +129,13 @@ export function keepInside(pop: HTMLElement, margin = 8) {
   pop.style.translate = "";
   if (pop.hasAttribute("data-fit")) { pop.style.maxHeight = ""; pop.style.overflowY = ""; pop.removeAttribute("data-fit"); }
   const r = pop.getBoundingClientRect();
+  const zoom = popupZoom(pop);
   if (!r.width || !r.height) return;
-  if (r.height > innerHeight - 2 * margin) { pop.style.maxHeight = `${innerHeight - 2 * margin}px`; pop.style.overflowY = "auto"; pop.setAttribute("data-fit", ""); }
+  if (r.height > innerHeight - 2 * margin) { pop.style.maxHeight = `${(innerHeight - 2 * margin) / zoom}px`; pop.style.overflowY = "auto"; pop.setAttribute("data-fit", ""); }
   const h = Math.min(r.height, innerHeight - 2 * margin), w = Math.min(r.width, innerWidth - 2 * margin);
   const dx = r.left + w > innerWidth - margin ? innerWidth - margin - w - r.left : r.left < margin ? margin - r.left : 0;
   const dy = r.top + h > innerHeight - margin ? innerHeight - margin - h - r.top : r.top < margin ? margin - r.top : 0;
-  if (dx || dy) pop.style.translate = `${Math.round(dx)}px ${Math.round(dy)}px`;
+  if (dx || dy) pop.style.translate = `${Math.round(dx) / zoom}px ${Math.round(dy) / zoom}px`;
 }
 
 /**
@@ -142,20 +162,22 @@ export function Pop(props: { id: string; manual?: boolean; class?: string; align
   let el!: HTMLDivElement;
   const name = () => { if (!props.role) el.setAttribute("role", el.querySelector("[role='menuitem']") ? "menu" : "dialog"); };
   let trigger: HTMLElement | null = null;
+  let align: Align | undefined;
   let frame = 0;
   const position = () => {
     frame = 0;
-    if (!trigger || !props.align) { keepInside(el); return; }
+    if (!trigger || !align) { keepInside(el); return; }
     if (document.documentElement.dataset.shell === "phone") return;
     const box = trigger.getBoundingClientRect();
     const above = Math.max(0, box.top - 12), below = Math.max(0, innerHeight - box.bottom - 12);
     el.style.maxHeight = "";
     const height = el.getBoundingClientRect().height;
-    const preferAbove = props.align === "up" || box.bottom > innerHeight * .7;
+    const preferAbove = align === "up" || box.bottom > innerHeight * .7;
     const up = preferAbove ? height <= above || above >= below : height > below && above > below;
-    applyPlacement(el.style, box, props.align, up);
+    const zoom = popupZoom(el);
+    applyPlacement(el.style, box, align, up, zoom);
     const room = up ? above : below;
-    if (height > room) el.style.maxHeight = `${room}px`;
+    if (height > room) el.style.maxHeight = `${room / zoom}px`;
     keepInside(el);
   };
   const follow = (e: Event) => {
@@ -173,11 +195,17 @@ export function Pop(props: { id: string; manual?: boolean; class?: string; align
     stop();
     if ((e as ToggleEvent).newState !== "open") return;
     name();
-    if (!props.align) return;
+    const requested = requestedAnchor.get(el);
+    align = requested?.align ?? props.align;
+    trigger = null;
+    if (!align) return;
     const source = (e as ToggleEvent).source;
-    trigger = source instanceof HTMLElement ? source
-      : (el.closest(".ws-pane") ?? document).querySelector<HTMLElement>(`[popovertarget="${props.id}"]`);
-    if (trigger) place(el, trigger, props.align);
+    const focused = document.activeElement;
+    const scope = el.closest(".ws-pane") ?? document;
+    trigger = requested?.trigger ?? (source instanceof HTMLElement ? source
+      : focused instanceof HTMLElement && focused.getAttribute("popovertarget") === props.id && scope.contains(focused) ? focused
+      : [...scope.querySelectorAll<HTMLElement>("[popovertarget]")].find(button => button.getAttribute("popovertarget") === props.id && !button.closest("[hidden],[inert],[data-parked]") && button.getBoundingClientRect().width > 0) ?? null);
+    if (trigger) place(el, trigger, align);
   };
   const onToggle = (e: Event) => {
     if ((e as ToggleEvent).newState !== "open") return;

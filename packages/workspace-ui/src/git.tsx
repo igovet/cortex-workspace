@@ -6,7 +6,7 @@ import { GitLetter } from "./diff";
 import type { CheckoutOperation, Commit, GitFile, ProjectRepo, RepoCheckout } from "@cortex/workspace-domain";
 import { DIRTY, operationWord, pullResolving, STOPPED, stoppedPull, trackedChanges, updateBlocked } from "./git-actions-model";
 import { useWs } from "./ctx";
-import { A, Count, I, Keyed, MenuItem, Modal, place, Pop, useWantOverview } from "./kit";
+import { A, Count, I, Keyed, MenuItem, Modal, showAt, Pop, useWantOverview } from "./kit";
 import { ActionBar, revealCutIn, SectionHead, Toolbar } from "./layout";
 import { conflictFacts, dirName, fileName, fileResolved, inConflict, mergeControls, worktreeRows, worktreeState, type WorktreeRow } from "./review-model";
 import type { Route } from "./router";
@@ -175,7 +175,7 @@ function Worktrees(props: { repo: ProjectRepo | null; summary: ProjectSummary; p
   });
   const [menuKey, setMenuKey] = createSignal<string | null>(null);
   let pop: HTMLDivElement | undefined;
-  const open = (row: WorktreeRow, trigger: HTMLElement) => { setMenuKey(row.key); if (pop) { place(pop, trigger, "right"); pop.showPopover?.(); } };
+  const open = (row: WorktreeRow, trigger: HTMLElement) => { setMenuKey(row.key); if (pop) { showAt(pop, trigger, "right"); } };
   // The rows are rebuilt on every read; the open menu follows its row by key, so it acts on what the row holds now.
   const row = () => rows().find(r => r.key === menuKey());
   createEffect(() => { if (menuKey() && !row()) { pop?.hidePopover?.(); setMenuKey(null); } });

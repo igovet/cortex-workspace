@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { render } from "solid-js/web";
 import { afterEach, expect, it } from "vitest";
 import { WsContext, type Ws } from "../src/ctx";
-import { briefReason, MenuItem, Pop, REASON_HINT_MAX } from "../src/kit";
+import { briefReason, MenuItem, Pop, REASON_HINT_MAX, showAt } from "../src/kit";
 
 let dispose: (() => void) | undefined;
 afterEach(() => { dispose?.(); dispose = undefined; document.body.replaceChildren(); });
@@ -30,6 +30,7 @@ it("shows a short hint for a long disabled reason and keeps the whole reason in 
 it("anchors a right-aligned menu under its trigger and keeps it in the window", () => {
   Object.defineProperties(window, { innerWidth: { value: 1000, configurable: true }, innerHeight: { value: 800, configurable: true } });
   dispose = render(() => <WsContext.Provider value={ws}>
+    <button hidden popovertarget="m-x">parked trigger</button>
     <button popovertarget="m-x" id="t">more</button>
     <Pop id="m-x" align="right"><MenuItem label="One" /></Pop>
   </WsContext.Provider>, document.body);
@@ -46,4 +47,15 @@ it("anchors a right-aligned menu under its trigger and keeps it in the window", 
   pop.getBoundingClientRect = () => new DOMRect(990, 72, 356, 60);
   pop.dispatchEvent(Object.assign(new Event("toggle"), { newState: "open" }));
   expect(pop.style.translate).toBe("-354px 0px");
+});
+
+it("uses the actual opener for a programmatic menu even when another control targets it", () => {
+  dispose = render(() => <><button popovertarget="m-program">default</button><button id="invoker">More</button><Pop id="m-program" align="right">Presets</Pop></>, document.body);
+  const pop = document.getElementById("m-program")!, trigger = document.getElementById("invoker")!;
+  trigger.getBoundingClientRect = () => new DOMRect(100, 140, 50, 30);
+  Object.defineProperty(pop, "currentCSSZoom", { value: 1.25 });
+  pop.showPopover = () => pop.dispatchEvent(Object.assign(new Event("beforetoggle"), { newState: "open" }));
+  showAt(pop, trigger, "left");
+  expect(pop.style.left).toBe("80px");
+  expect(pop.style.top).toBe("139.2px");
 });

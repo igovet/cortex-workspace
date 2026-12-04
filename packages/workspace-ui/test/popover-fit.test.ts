@@ -41,3 +41,11 @@ it("lifts a menu that runs under the bottom edge and lets one taller than the wi
   expect(tall.style.overflowY).toBe("auto");
   expect(tall.style.translate).toBe("8px -32px");
 });
+
+it("converts viewport overflow to the menu's CSS units at 125 percent scale", () => {
+  view(1000, 800);
+  const el = pop(900, 600, 300, 240);
+  Object.defineProperty(el, "currentCSSZoom", { value: 1.25 });
+  keepInside(el);
+  expect(el.style.translate).toBe("-166.4px -38.4px");
+});

@@ -421,9 +421,10 @@ export function ChangesPanel(props: { requestChanges?: () => void; m: SessionMod
     <Show when={t().result}><ResultSummary m={props.m} /></Show>
     <Show when={t().result && checks().length > 0}><Evidence m={props.m} onAsk={askFix} /></Show>
   </>;
+  const scopeMenu = `m-diff-scope-${createUniqueId()}`;
   const tools = () => <Toolbar small class="chg-tools" label="Diff view" start={<>
-    <button class="pick ws-pick" popovertarget="m-diff-scope"><span class="faint">Show</span>{active().label}<I n="chevron-down" s={12} /></button>
-    <Pop id="m-diff-scope" class="pop-anchor" align="left" label="Which changes to show" style={{ width: "240px" }}>
+    <button class="pick ws-pick" popovertarget={scopeMenu}><span class="faint">Show</span>{active().label}<I n="chevron-down" s={12} /></button>
+    <Pop id={scopeMenu} class="pop-anchor" align="left" label="Which changes to show" style={{ width: "240px" }}>
       {/* Kept by id: the first view is rebuilt on every read, and an open menu must not redraw its rows. */}
       <Keyed each={scopes()} by={s => s.id}>{s => <MenuItem label={s().label} sub={s().sub} check={s().id === active().id} onSelect={() => setScope(s().id)} />}</Keyed>
     </Pop>

@@ -4,7 +4,7 @@ import { previewPurge } from "@cortex/workspace-domain";
 import { archiveRow, archiveView, daysLeft, nextCleanup, NO_FILTER, OUTCOME_FILTERS, sizeText, type ArchiveFilter, type ArchiveRow } from "./archive-model";
 import { useWs } from "./ctx";
 import { createRequestFeedback, RequestStatus } from "./request-feedback";
-import { A, I, Keyed, MenuItem, Modal, OverviewShown, Pop, useOverviewWait, useWantOverview } from "./kit";
+import { A, I, Keyed, MenuItem, Modal, OverviewShown, Pop, showAt, useOverviewWait, useWantOverview } from "./kit";
 import { EmptyUntilRead, projectsPending, Skeleton } from "./skeleton";
 import { ActionBar, SectionHead, Toolbar } from "./layout";
 import { sprintTitle } from "./selectors";
@@ -114,10 +114,7 @@ export function Archive() {
   const openMenu = (id: string, el: HTMLElement) => {
     setMenu(id);
     if (!menuEl) return;
-    const box = el.getBoundingClientRect();
-    menuEl.style.inset = "auto"; menuEl.style.right = `${innerWidth - box.right}px`;
-    if (box.bottom > innerHeight * .7) menuEl.style.bottom = `${innerHeight - box.top + 4}px`; else menuEl.style.top = `${box.bottom + 4}px`;
-    menuEl.showPopover?.();
+    showAt(menuEl, el, "right");
   };
   // Rows are read through an accessor and keyed by task, so a background read updates them in place: the section, its rows and
   // an opened menu or checked box stay as they were.

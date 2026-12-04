@@ -20,7 +20,7 @@ import { CompactWebActions, FrameMenus, Inspector, Nav, PhoneBar, PhoneConnectio
 import { onScreen, ScreenActive, TabRetention, UnsentRegistry } from "./freshness";
 import { Home } from "./home";
 import { archiveBlocked } from "./git-actions-model";
-import { I, keepInside, place } from "./kit";
+import { I, keepInside, popupZoom, showAt } from "./kit";
 import { ReasonTip, Strip } from "./layout";
 import { Tooltip } from "./tooltip";
 import { StartupScreen } from "./startup";
@@ -443,9 +443,11 @@ export function Workspace(props: WorkspaceProps) {
     rowTrigger = trigger;
     press.invokedBy(taskMenu, trigger);
     trigger.focus({ preventScroll: true });
-    place(taskMenu, trigger, "right");
-    if (point) Object.assign(taskMenu.style, { inset: "auto", left: `${point.x}px`, top: `${point.y}px` });
-    taskMenu.showPopover?.();
+    if (point) {
+      const zoom = popupZoom(taskMenu);
+      Object.assign(taskMenu.style, { inset: "auto", left: `${point.x / zoom}px`, top: `${point.y / zoom}px` });
+      taskMenu.showPopover?.();
+    } else showAt(taskMenu, trigger, "right");
     keepInside(taskMenu);
     taskMenu.scrollTop = 0;
     taskMenu.querySelector<HTMLElement>("[role=menuitem]")?.focus({ preventScroll: true });

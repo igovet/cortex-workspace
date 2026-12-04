@@ -3,7 +3,7 @@ import type { PlanItem } from "@cortex/workspace-domain";
 import { shortcutKey } from "./markdown-field";
 import { useWs } from "./ctx";
 import { REQUESTING, RequestLabel } from "./request-feedback";
-import { A, I, Keyed, MenuItem, place, Pop } from "./kit";
+import { A, I, Keyed, MenuItem, showAt, Pop } from "./kit";
 import { ActionBar, Toolbar } from "./layout";
 import {
   adjacency, boundsOf, clampZoom, detailLevel, finishedLayers, fitZoom, GRAPH, graphCounts, graphLabel, graphMatches, graphTitle, layerHeading,
@@ -637,7 +637,7 @@ export function GraphView(props: GraphViewProps) {
   const ids = { status: `${uid}-status`, layers: `${uid}-layers`, zoom: `${uid}-zoom`, more: `${uid}-more` };
   const openFrom = (id: string, trigger: HTMLElement | null) => {
     const pop = document.getElementById(id) as HTMLElement | null; if (!pop || !trigger) return;
-    pop.showPopover?.(); place(pop, trigger, "left");
+    showAt(pop, trigger, "left");
     pop.querySelector<HTMLElement>("input, button")?.focus({ preventScroll: true });
   };
   const moreButton = () => root.querySelector<HTMLElement>(".t-more");

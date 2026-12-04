@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
 import { acceptedVersionSuffix, capabilityOf, type RepoCheckout, type Sprint } from "@cortex/workspace-domain";
 import { useWs, type Ws } from "./ctx";
-import { A, I, Keyed, MenuItem, place, Pop } from "./kit";
+import { A, I, Keyed, MenuItem, showAt, Pop } from "./kit";
 import { draftNotice, WRITING_CHANGES } from "./copy";
 import { CopySource } from "./message-copy";
 import { autoGrow } from "./autogrow";
@@ -100,7 +100,7 @@ export function GitButton(props: Scope & { menu?: boolean; compact?: boolean; wh
   const counts = createMemo(() => syncCounts({ repo: s.repo(), checkout: s.checkout() }));
   const fail = (message: string, retry?: () => void) => {
     setFailure({ message, retry });
-    queueMicrotask(() => { if (failPop) { const anchor = split ?? document.querySelector<HTMLElement>('[aria-label="Sprint actions"], [aria-label="Project actions"]'); if (anchor) place(failPop, anchor, "right"); failPop.showPopover?.(); } });
+    queueMicrotask(() => { if (failPop) { const anchor = split ?? document.querySelector<HTMLElement>('[aria-label="Sprint actions"], [aria-label="Project actions"]'); if (anchor) showAt(failPop, anchor, "right"); else failPop.showPopover?.(); } });
   };
   // One action at a time from here. The service refuses at once, with its reason, when another Git action of the project runs.
   const step = async (id: GitItemId, run: () => Promise<boolean>) => {
@@ -165,7 +165,7 @@ export function GitButton(props: Scope & { menu?: boolean; compact?: boolean; wh
     const p = primary();
     if (running() || off()) return;
     if (p.id && !p.why) return act(p.id);
-    if (visibleItems().length && menu) { place(menu, e.currentTarget as HTMLElement, "right"); menu.showPopover?.(); }
+    if (visibleItems().length && menu) { showAt(menu, e.currentTarget as HTMLElement, "right"); }
   };
   const dirty = () => { const files = counts()?.files; return files ? `${files} uncommitted file${files === 1 ? "" : "s"}` : ""; };
   const sync = () => { const n = counts(); if (!n) return ""; return [n.ahead ? `${n.ahead} ahead` : "", n.behind ? `${n.behind} behind` : "", props.hasChangesCount ? "" : dirty()].filter(Boolean).join(", "); };
