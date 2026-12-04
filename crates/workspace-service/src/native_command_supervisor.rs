@@ -72,6 +72,8 @@ pub(crate) struct Spec {
 }
 #[derive(Serialize, Deserialize)]
 pub(crate) struct OutsideSpec {
+    #[serde(default)]
+    pub work_set: Option<Vec<String>>,
     pub wait_supported: bool,
     pub late: PathBuf,
     pub scratch: Option<PathBuf>,

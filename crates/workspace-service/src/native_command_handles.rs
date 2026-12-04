@@ -606,6 +606,17 @@ pub(super) fn settle(
                 "allowed":true,"rule":h["rule"],"decider":h["decider"]}))?;
         }
         if current && value["complete"] == true {
+            // The durable handle owns the assignment and scope. The matching
+            // supervisor status carries only its two measured digests.
+            let outside_scope: Option<(String, Vec<String>)> = if outside {
+                serde_json::from_value(h["work_set"].clone())?
+            } else { None };
+            let measured: Option<[String; 2]> = serde_json::from_value(status["work_set_observation"].clone())?;
+            let work_set = work_set.or_else(|| {
+                let (assignment, paths) = outside_scope.as_ref()?;
+                let [start, end] = measured.as_ref()?;
+                Some((assignment.as_str(), paths.as_slice(), start.as_str(), end.as_str()))
+            });
             if let Some((assignment, paths, start, end)) = work_set {
                 lifecycle::worker_checks::record_work_set_tx(
                     db, task, h["reference"].as_str().unwrap(), assignment, paths, start, end,
@@ -2749,6 +2760,98 @@ mod resettle_tests {
             .unwrap()
             .contains("cannot run privileged"));
         assert!(privilege_hint("development", &[b"sudo apt install make"]).is_none());
+    }
+
+    #[test]
+    fn recovered_outside_work_set_uses_only_original_observations() {
+        let root = std::env::temp_dir().join(format!(
+            "outside-check-recover-{}",
+            crate::native_effects::identity().unwrap()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let store = Store::open(
+            ProjectKey::new(&root, StoreChannel::Dev).unwrap(),
+            OpenMode::Initialize,
+        )
+        .unwrap();
+        TaskMachine::new(&store)
+            .create("t", "recover outside check", "owner")
+            .unwrap();
+        let dir = directory(&store, "t");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        let paths = vec!["input".to_owned()];
+        std::fs::write(root.join("input"), "original").unwrap();
+        let original = crate::native_work_set::digest(&root, &paths).unwrap();
+        for (index, evidence) in [
+            json!([original, original]),
+            serde_json::Value::Null,
+            json!([original, "a".repeat(64)]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let reference = format!("native-command:outside{index}");
+            let key = format!("outside{index}");
+            let filename = format!("{key}.bin");
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.join(&filename))
+                .unwrap();
+            let (hash, size) = native_commands::fingerprint(&mut file).unwrap();
+            let handle = json!({"reference":reference,"identity":{"pid":123},"status":format!("{key}.status"),
+                "stop":"never.stop","output":filename,"id":key,"argv":["npm","test"],"cwd":root,
+                "profile":"outside_confirmed","mode":"auto","late":"unused.late","work_set":["assigned",paths]});
+            let status = json!({"ref":reference,"supervisor":handle["identity"],"state":"finished",
+                "launched":true,"output_complete":true,"exit_code":0,"signal":null,"failure":null,
+                "hash":hash,"byte_count":size,"work_set_observation":evidence});
+            supervisor::publish(&dir.join(handle["status"].as_str().unwrap()), &status).unwrap();
+            store
+                .write(|db| {
+                    row(
+                        db,
+                        "outside_command",
+                        &key,
+                        json!({"complete":false,"tool_call_ref":reference,"handle":handle}),
+                    )?;
+                    lifecycle::event_tx(
+                        db,
+                        "t",
+                        "NATIVE_COMMAND_STARTED",
+                        json!({"ref":reference}),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(matches!(
+                resettle_row(&store, "t", "gone-channel", &key, true).unwrap(),
+                Resettled::Settled
+            ));
+            let binding = || {
+                crate::native_work_set::binding_at_submission(
+                    &store,
+                    "t",
+                    "assigned",
+                    &reference,
+                    &mut Default::default(),
+                )
+                .unwrap()
+            };
+            assert_eq!(binding().is_some(), index == 0);
+            std::fs::write(root.join("input"), "new").unwrap();
+            assert!(binding().is_none());
+        }
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

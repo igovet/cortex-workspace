@@ -762,7 +762,10 @@ pub(super) async fn outside_capture(
         .to_owned();
     let (intent_key, mode, c) = (key.clone(), confirmed_mode.to_owned(), credential.clone());
     let _flight = Flight::new(&reference);
-    recv(executor.write(move |db| {
+    let assignment = identity.assignment.clone();
+    let bind_work =
+        root.starts_with(&project_root) && lifecycle::completion::observes_check_revision(&argv);
+    let work_set = recv(executor.write(move |db| {
         crate::native_access::still_confirmed(db, &c, &mode)?;
         let bound = db.execute("UPDATE runtime_requests SET result_json=json_set(result_json,
               '$.tool_call_ref',?,'$.argv',json(?),'$.wait_supported',json(?),
@@ -775,7 +778,13 @@ pub(super) async fn outside_capture(
         }
         lifecycle::event_tx(db, &t, "NATIVE_COMMAND_STARTED", json!({"ref":r,"argv":a,"channel_id":actor}))?;
         crate::owner_command_output::coordinator_marker(db, &t, &actor, &r, "in_progress")?;
-        Ok(())
+        let Some(assignment) = assignment.filter(|_| bind_work) else { return Ok(None); };
+        let raw: Option<String> = db.query_row("SELECT scope_json FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
+            (&t, &assignment), |r| r.get(0)).optional()?;
+        let Some(raw) = raw else { return Ok(None); };
+        let scopes = policy::effective_scope_tx(db, &t, Some(&assignment), &raw)?;
+        Ok(lifecycle::worker_checks::work_set_tx(db, &t, Some(&assignment), &scopes)?
+            .map(|paths| (assignment, paths)))
     })?).await?;
     let launch = crate::native_change_set::Launch::default();
     let before = {
@@ -835,6 +844,7 @@ pub(super) async fn outside_capture(
         reference: reference.clone(),
         timeout: args["timeout_seconds"].as_u64().unwrap_or(600),
         outside: Some(crate::native_command_supervisor::OutsideSpec {
+            work_set: work_set.as_ref().map(|(_, paths)| paths.clone()),
             wait_supported,
             late: dir.join(&late_filename),
             scratch,
@@ -894,6 +904,7 @@ pub(super) async fn outside_capture(
     let handle = json!({"reference":reference,"identity":message["ready"],"status":status_file,
         "stop":stop_file,"output":filename,"id":id,"argv":argv,"cwd":root,"profile":"outside_confirmed",
         "mode":confirmed_mode,"denied":denials,"wait_supported":wait_supported,"late":late_filename,
+        "work_set":work_set,
         "late_id":late_id,"rerouted":rerouted,"rule":waiting.rule,"decider":waiting.decider});
     let (bound, c, t, k, mode) = (
         handle.clone(),
@@ -1168,6 +1179,8 @@ pub(super) fn supervise_outside(
             "cause":"scratch_create_failed","output_complete":false}),
         Ok(()) => tokio::runtime::Builder::new_current_thread().enable_all().build()?
             .block_on(async {
+                let work_start = outside.work_set.as_ref().and_then(|paths|
+                    crate::native_work_set::digest(&spec.root, paths));
                 let program = spec.argv.first().ok_or_else(|| std::io::Error::other("invalid_outside_command"))?;
                 let mut cmd = std::process::Command::new(program);
                 cmd.args(&spec.argv[1..]).current_dir(&spec.cwd).stdin(Stdio::null())
@@ -1281,6 +1294,11 @@ pub(super) fn supervise_outside(
                 if signal.is_some() && failure.is_none() { failure = Some("process_signalled"); }
                 let mut outcome = json!({"launched":true,"exit_code":status.and_then(|s| s.code()),
                     "signal":signal,"failure":failure,"output_complete":output_complete});
+                if let (Some(paths), Some(start)) = (&outside.work_set, work_start) {
+                    if let Some(end) = crate::native_work_set::digest(&spec.root, paths) {
+                        outcome["work_set_observation"] = json!([start, end]);
+                    }
+                }
                 if let Some(complete) = late_complete {
                     late.file.lock().await.sync_all()?;
                     let (hash, count) = fingerprint(&mut open(&outside.late)?)
@@ -1308,6 +1326,67 @@ mod output_tests {
     use super::{create_command_output, process_is_running, ProcessTree};
     use cortex_core::CoreError;
     use std::{path::Path, time::Duration};
+
+    #[test]
+    fn outside_supervisor_records_complete_plain_file_set_across_payload() {
+        use super::{supervise_outside, ScratchDir};
+        use crate::native_command_supervisor::{OutsideSpec, Spec};
+        use std::{fs, io::Cursor};
+        let project = ScratchDir::create(&std::env::temp_dir()).unwrap();
+        let root = &project.0;
+        fs::write(root.join("input"), "original").unwrap();
+        for (index, (script, files, stable)) in [
+            ("printf x > sibling", vec!["input"], Some(true)),
+            ("printf modified > input", vec!["input"], Some(false)),
+            ("true", vec!["input", "missing"], None),
+            ("true", vec!["input", "dir/**"], None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let paths: Vec<String> = files.into_iter().map(String::from).collect();
+            let outside = OutsideSpec {
+                work_set: Some(paths.clone()),
+                wait_supported: true,
+                late: root.join(format!("late{index}")),
+                scratch: None,
+            };
+            let output = format!("output{index}");
+            create_command_output(root, &output).unwrap();
+            create_command_output(root, &format!("late{index}")).unwrap();
+            let spec = Spec {
+                root: root.clone(),
+                cwd: root.clone(),
+                argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+                profile: "outside_confirmed".into(),
+                auto: true,
+                checkout: None,
+                writes: vec![],
+                protected: vec![],
+                secrets: None,
+                output: root.join(output),
+                status: root.join(format!("status{index}")),
+                stop: root.join("stop"),
+                reference: format!("cmd{index}"),
+                timeout: 10,
+                outside: None,
+            };
+            supervise_outside(&spec, &outside, &mut Cursor::new(b"go\n")).unwrap();
+            let status: serde_json::Value =
+                serde_json::from_slice(&fs::read(&spec.status).unwrap()).unwrap();
+            assert_eq!(status["exit_code"], 0);
+            let record = &status["work_set_observation"];
+            if let Some(stable) = stable {
+                assert_eq!(record[0] == record[1], stable);
+                assert_eq!(
+                    Some(record[1].as_str().unwrap().to_owned()),
+                    crate::native_work_set::digest(root, &paths)
+                );
+            } else {
+                assert!(record.is_null());
+            }
+        }
+    }
 
     #[test]
     fn replacement_reads_only_its_recovered_command_output() {

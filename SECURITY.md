@@ -274,12 +274,14 @@ Output from before native command receipts retains status and encoding and carri
 no native integrity certification. Ordinary passed worker checks require an
 exact successful ordinary or confirmed outside-command receipt, intact native
 retained output and either an unchanged before/after project digest matching
-submission, or, for `command_run`, an unchanged before/after digest of the run's
+submission, or an unchanged before/after digest of the run's
 work set (its assignment's declared scope plus the paths its own tools wrote before
 the run) that still matches at submission, with no later write of that assignment
 outside the set. The runtime observes the bounded work set before releasing the
 command payload and commits its post-run observation in the same transaction as
-the command's final receipt. A failed or partial checkout observation cannot
+the command's final receipt. A confirmed outside command run inside the project
+retains both observations in its supervisor status. Plain folders support sets
+consisting entirely of named regular files. A failed or partial checkout observation cannot
 supply a whole-checkout binding. Every claimed pass must then match an
 independent, complete work-set receipt before publication. A node declared read-only follows the engine and
 checkout command restrictions even in Auto. It cannot use outside commands or

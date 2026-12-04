@@ -1247,7 +1247,7 @@ check's `revision_binding` says which guarantee holds:
   tracked or untracked, not Git-ignored) was the same before launch and after
   exit (`revision_digest` on the receipt) and equals the digest observed at
   submission. The check ran against exactly the submitted project.
-- `{"kind": "work_set", "work_set": [...], "digest": ...}` (`command_run` only):
+- `{"kind": "work_set", "work_set": [...], "digest": ...}` (ordinary commands and confirmed outside commands run inside the project):
   the checkout changed during or after the run, but the run's **work set** did
   not. The work set is taken in the transaction that records the command's start:
   the assignment's declared scope entries plus every path that assignment's own
@@ -1280,9 +1280,12 @@ work set either; a change inside it that was reverted to identical bytes within
 the run is invisible, as it is for the checkout digest, and Git-ignored files are
 outside both digests. No work set is recorded for a scope of the whole project
 (`.`, `**`, an entry with no literal directory such as `*.md`), more than 256
-entries, a folder outside a Git repository, a nested checkout in the set, or more
+entries, a nested checkout in the set, or more
 than 20,000 files or 256 MiB; such a run binds only to the whole checkout, as
-before. `outside_command` receipts bind only to the whole checkout. None of this
+before. In a plain folder every entry must be an existing named regular file.
+A directory, pattern, missing file or unreadable entry prevents binding the set.
+The outside supervisor retains both digests before publishing its terminal status,
+so a background settler can import the original observations after restart. None of this
 weakens what is accepted later: the independent review binds the task's own files
 (or the whole checkout when there are too many of them), and final runtime
 verification runs the plan's commands against the real checkout while that binding

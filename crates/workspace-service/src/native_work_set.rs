@@ -4,7 +4,8 @@
 //! A run's work set (`worker_checks::work_set_tx`) is its assignment's declared
 //! scope plus every path that assignment's own tools wrote before the run started.
 //! The host hashes the deliverable files of that set (Git-listed tracked and
-//! untracked, not ignored, files under it, plus each literal entry) before launch
+//! untracked, not ignored, files under it, plus each literal entry, or every named
+//! regular file of a supported plain-folder set) before launch
 //! and again after the process ended and its receipt settled, and retains both
 //! (`NATIVE_CHECK_WORK_SET`). At submission it hashes the set again: a stable record
 //! with an unchanged digest, and no later write of that assignment outside the set,
@@ -165,8 +166,33 @@ pub(crate) fn state(root: &Path, path: &str, budget: &mut u64) -> Option<String>
         hasher.finalize()
     ))
 }
+/// A plain project's supported set consists entirely of named regular files.
+fn plain_literal_digest(root: &Path, work_set: &[String]) -> Option<String> {
+    if work_set.is_empty() || work_set.len() > FILE_LIMIT {
+        return None;
+    }
+    let mut budget = BYTE_LIMIT;
+    let mut states = BTreeMap::new();
+    for entry in work_set {
+        crate::native_project::safe(entry).ok()?;
+        if entry == "." || entry.contains(['*', '?', '[']) {
+            return None;
+        }
+        let parent = root.join(entry).parent()?.to_owned();
+        if !crate::native_effects::no_checkout_marker(&parent) {
+            return None;
+        }
+        let fingerprint = state(root, entry, &mut budget)?;
+        if !fingerprint.starts_with("file:") {
+            return None;
+        }
+        states.insert(entry.clone(), fingerprint);
+    }
+    Some(digest_states(work_set, &states))
+}
+
 /// The digest of a work set's current deliverable files, or `None` when the set
-/// cannot be bound (the whole project, no Git listing, a nested checkout, past the
+/// cannot be bound (the whole project, an unsupported plain scope, nested checkout, past the
 /// file or byte bound). Blocking: call it off the async runtime.
 pub(crate) fn digest(root: &Path, work_set: &[String]) -> Option<String> {
     let mut roots = BTreeSet::new();
@@ -177,7 +203,29 @@ pub(crate) fn digest(root: &Path, work_set: &[String]) -> Option<String> {
             literal.insert(policy::canonical(entry));
         }
     }
-    let mut paths: BTreeSet<String> = listed(root, &roots)?
+    let listing = match listed(root, &roots) {
+        Some(listing) => listing,
+        None if crate::native_effects::no_checkout_marker(root) => {
+            let probe = std::process::Command::new("/usr/bin/git")
+                .arg("rev-parse")
+                .arg("--is-inside-work-tree")
+                .current_dir(root)
+                .env_clear()
+                .env("LC_ALL", "C")
+                .output();
+            match probe {
+                Ok(out)
+                    if out.status.code() == Some(128)
+                        && String::from_utf8_lossy(&out.stderr)
+                            .starts_with("fatal: not a git repository") => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return None,
+            }
+            return plain_literal_digest(root, work_set);
+        }
+        None => return None,
+    };
+    let mut paths: BTreeSet<String> = listing
         .into_iter()
         .filter(|p| worker_checks::in_work_set(p, work_set))
         .collect();

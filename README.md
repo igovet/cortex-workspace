@@ -386,7 +386,7 @@ its task on every restart. Recovered output and exit status never
 invent a project-revision binding or certify a passed check.
 New native command logs use block hashes for bounded readback through `read_large_output`.
 Worker results derive evidence strength and check retained output, project-digest
-or work-set bindings (a `command_run` pass whose own scope and written files were
+or work-set bindings (an ordinary or confirmed outside command whose own scope and written files were
 unchanged across the run and at submission verifies even when another task changed
 other files of the shared checkout), duplicate references and trivial commands,
 including confirmed outside-command receipts. If the checkout observation
