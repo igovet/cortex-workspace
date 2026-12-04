@@ -239,7 +239,7 @@ export function SideChatPanel(props: SideChatProps) {
     }>
       {/* Focusable itself, so a press anywhere in the panel keeps focus inside it and Esc collapses it from there too. */}
       <section ref={box} tabindex="-1" class="sidechat" classList={{ "sidechat-sheet": !!props.phone && !props.docked, "sidechat-docked": !!props.docked }} role={props.docked ? "region" : "dialog"} aria-modal={props.docked ? undefined : "false"} aria-label={props.title} style={props.docked ? undefined : style()}
-        onKeyDown={e => { if (!props.docked && e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); collapse(); } }}>
+        onKeyDown={e => { if (!props.docked && e.key === "Escape" && !e.defaultPrevented && !document.querySelector('[popover="auto"]:popover-open')) { e.preventDefault(); e.stopPropagation(); collapse(); } }}>
         <header class="sidechat-head" onPointerDown={props.docked ? undefined : pointer("move")}>
           <I n="message" s={14} />
           <span class="sidechat-title">{props.title}</span>

@@ -539,6 +539,7 @@ export function Workspace(props: WorkspaceProps) {
   const onKey = (e: KeyboardEvent) => {
     if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.getModifierState("AltGraph")) return;
     if (nativeHistoryKey(e) || !store.ready() || document.querySelector("dialog[open]")) return;
+    if (e.key === "Escape" && document.querySelector('[popover="auto"]:popover-open')) return;
     const ctrl = e.ctrlKey || e.metaKey, key = shortcutKey(e);
     const act = (run: () => void) => { e.preventDefault(); run(); };
     if (e.altKey && !ctrl && !e.shiftKey && e.key === "ArrowLeft") return act(() => { if (router.canBack()) router.back(); });

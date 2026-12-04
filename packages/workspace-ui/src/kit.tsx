@@ -145,7 +145,6 @@ export function Pop(props: { id: string; manual?: boolean; class?: string; align
   let frame = 0;
   const position = () => {
     frame = 0;
-    if (!el.matches(":popover-open")) return;
     if (!trigger || !props.align) { keepInside(el); return; }
     if (document.documentElement.dataset.shell === "phone") return;
     const box = trigger.getBoundingClientRect();

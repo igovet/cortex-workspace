@@ -121,7 +121,7 @@ export function WorkDock(props: {
   return <aside ref={dock} id={workDockId(props.route.task)} class="work-dock" aria-label="Work panel" hidden={!props.open}
     style={{ "--work-dock-width": `${width()}px`, "--work-dock-height": height() === undefined ? undefined : `${height()}px` }}
     onKeyDown={e => {
-      if (e.key === "Escape" && !e.defaultPrevented && !(e.target as HTMLElement).closest("dialog,[popover]")) {
+      if (e.key === "Escape" && !e.defaultPrevented && !document.querySelector('[popover="auto"]:popover-open') && !(e.target as HTMLElement).closest("dialog,[popover]")) {
         e.preventDefault();
         e.stopPropagation();
         closer();
