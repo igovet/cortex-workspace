@@ -77,14 +77,14 @@ fn available() -> bool {
         Path::new(SYSTEMD_RUN).exists()
             && std::env::var_os("XDG_RUNTIME_DIR").is_some()
             && Command::new(SYSTEMD_RUN)
-                .args([
-                    "--user",
-                    "--scope",
-                    "--collect",
-                    "--quiet",
-                    "--",
-                    "/bin/true",
-                ])
+                // Probe the exact property set used by `launcher`. A minimal
+                // scope probe can pass while a memory or lifetime property is
+                // rejected, causing an unsafe unscoped fallback.
+                .args(scope_args(
+                    mem_total().unwrap_or(0),
+                    service_unit().as_deref(),
+                ))
+                .args(["--", "/bin/true"])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

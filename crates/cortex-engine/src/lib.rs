@@ -7,6 +7,7 @@ pub mod external;
 pub mod filesystem_view;
 pub mod gateway;
 pub mod permission;
+mod process_scope;
 pub mod schema;
 pub mod wire;
 

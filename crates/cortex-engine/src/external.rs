@@ -16,6 +16,7 @@ use std::{
     },
     time::Duration,
 };
+use std::os::unix::process::CommandExt;
 use tokio::{
     io::{AsyncReadExt, BufReader},
     process::{ChildStdin, ChildStdout, Command},
@@ -314,17 +315,36 @@ impl ExternalProxy {
             && (spec.args.is_empty()
                 || matches!(spec.args.as_slice(),
                 [profile] if matches!(profile.as_str(), "--tool-profile=analysis" | "--tool-profile=scout")));
-        let mut command = Command::new(&spec.executable);
+        // A contained launch must enter the requested sandbox in the payload
+        // child itself. Wrapping `systemd-run` first would run the launcher
+        // inside that sandbox, where its user-manager/D-Bus connection may be
+        // unavailable, and would not constrain the eventual payload. The
+        // uncontained registry route is the one eligible for the host scope.
+        let (mut command, scoped) = if containment.is_some() {
+            (std::process::Command::new(&spec.executable), false)
+        } else {
+            crate::process_scope::launcher_for_environment(
+                &spec.executable,
+                spec.environment.contains_key("XDG_RUNTIME_DIR")
+                    && spec.environment.contains_key("DBUS_SESSION_BUS_ADDRESS"),
+            )
+        };
+        let contained = containment.is_some();
         if let Some(containment) = containment {
             unsafe {
                 command.pre_exec(move || containment.enter());
             }
         }
-        let mut child = command
+        command
             .args(&spec.args)
             .current_dir(&spec.cwd)
             .env_clear()
-            .envs(spec.environment)
+            .envs(&spec.environment);
+        if !contained {
+            crate::process_scope::apply_launcher_transport_env(&mut command, scoped);
+        }
+        let mut command = Command::from(command);
+        let mut child = command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
