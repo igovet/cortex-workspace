@@ -628,7 +628,7 @@ owner="$prefix/config/$package/cortex"
 owned_file "$portable/routing.json" && owned_file "$portable/defaults.json" ||
     die 'Expected owner-owned portable routing and defaults.'
 sha256sum -- "$portable/routing.json" "$portable/defaults.json" >"$evidence/portable-inputs.sha256"
-mkdir -m 0700 -- "$owner"
+(umask 077; mkdir -p -- "$owner") || die 'Could not create the private portable settings directory.'
 (
     umask 077
     jq -e 'with_entries(select(.key as $key | [
