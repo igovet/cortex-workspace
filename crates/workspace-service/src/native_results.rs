@@ -1938,6 +1938,10 @@ fn report_structure(store: &Store, i: &Identity, args: &Value) -> CoreResult<Opt
 /// Nothing was recorded or published; the channel stays active.
 /// `missing` names the exact missing sections for `report_sections_missing`.
 pub(super) fn refusal_reply_with(code: &str, missing: Option<Vec<String>>) -> Value {
+    submission_refusal(code, missing, false)
+}
+
+pub(super) fn submission_refusal(code: &str, missing: Option<Vec<String>>, reviewer: bool) -> Value {
     let hint = match code {
         "deliverable_output_missing" => "Publish every output assigned to this node in one write_report call, then submit that report_id. See sprint_deliverables.produces in the assignment. If publication is genuinely blocked, submit an inline failed result with its blocker.",
         "deliverable_output_duplicate" => "Keep one artifact for each assigned name and version and retry publication on this assignment.",
@@ -1971,6 +1975,7 @@ pub(super) fn refusal_reply_with(code: &str, missing: Option<Vec<String>>) -> Va
         "native_inline_report_required" => "The report must be the complete Markdown report, or the exact report_id of a report published by this attempt.",
         "native_summary_required" => "The summary must not be empty.",
         "invalid_publication" => "The report title must be 1 to 200 characters.",
+        "invalid_check_retraction" if reviewer => "Remove invocation_error. For REQUEST_CHANGES, retain the original failed check with its own tool_call_ref and list the corrected invocation as a separate check with a distinct name and its own receipt. A passed outcome requires verified evidence for that invocation. Explain the changed expectation and keep each actionable finding in findings. The original remains failed. Required checks and any claim about expected behavior need their own supporting evidence.",
         "invalid_check_retraction" | "invalid_check_supersession" => "The cited correction is not eligible. It applies only to a failed check whose run is a mistaken invocation of your own (a standalone python/python3 -c probe for invocation_error, or a mistyped command line for command_correction), when corrected_by is the tool_call_ref of a passed check with exactly the same name, cited by no other correction, whose run is the same operation, cwd and profile, came later in this attempt and whose argv is a recognised correction of the failed one, with no other later unresolved or failed run of the failed command. A genuine nonzero observation is a real failed check: retain its receipt. Repeat it only when its effects are known and safe; otherwise submit assignment_outcome \"failed\" with a concrete blocker. A separate replacement never passes the original check.",
         "result_report_not_owned" => "The report_id must name a report this attempt published.",
         "request_key_reused" => "Use a new request_key.",
@@ -3138,6 +3143,65 @@ mod refusal_limit_tests {
                 .code(),
             "invalid_check_retraction"
         );
+        let reply = submission_refusal("invalid_check_retraction", None, true);
+        assert!(reply["structuredContent"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Remove invocation_error"));
+        store.write(|db| {
+            db.execute(r#"INSERT INTO runtime_nodes VALUES ('t',1,'producer','worker-backend-dev','Implement','[]','["source.txt"]','execution','completed','p','{}')"#, [])?;
+            completion::start_review_tx(db, "t", "a", &evidence)
+        }).unwrap();
+        changes["checks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("invocation_error");
+        changes["checks"][1]["name"] = json!("separate fixture observation");
+        changes["findings"] = json!([{"node":"producer","cross_cutting":false,"files":["source.txt"],"fix":"Handle the second fixture."}]);
+        changes["request_key"] = json!("separate-observations");
+        let mut report = String::from("# Review\n");
+        for section in cortex_core::assignment_brief::skeleton("worker-code-reviewer", "review")
+            ["sections"]
+            .as_array()
+            .unwrap()
+        {
+            report.push_str(&format!(
+                "\n{}\n\nRetained fixture observations.\n",
+                section["heading"].as_str().unwrap()
+            ));
+        }
+        changes["report"] = json!(report);
+        submit(
+            &store,
+            &c,
+            &identity,
+            &changes,
+            copy_evidence(&evidence),
+            &[],
+        )
+        .unwrap();
+        store
+            .read(|db| {
+                let raw: String = db.query_row(
+                    "SELECT result_json FROM runtime_nodes WHERE assignment_ref='a'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let saved: Value = serde_json::from_str(&raw)?;
+                assert_eq!(saved["verdict"], "REQUEST_CHANGES");
+                assert_eq!(saved["findings"], changes["findings"]);
+                assert_eq!(saved["checks"][0]["outcome"], "failed");
+                assert_eq!(saved["checks"][0]["tool_call_ref"], "native-command:bad");
+                assert!(
+                    saved["checks"][0]["closed_by"].is_null()
+                        && saved["checks"][0]["retracted_by"].is_null()
+                );
+                assert_eq!(saved["checks"][1]["outcome"], "passed");
+                assert_eq!(saved["checks"][1]["evidence_strength"], "verified");
+                assert_eq!(saved["checks"][1]["tool_call_ref"], "native-command:good");
+                Ok(())
+            })
+            .unwrap();
         drop(store);
         std::fs::remove_dir_all(&root).unwrap();
     }

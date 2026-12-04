@@ -6051,6 +6051,7 @@ impl CorePolicy {
                     .flatten()
                     .filter_map(|check| check["tool_call_ref"].as_str().map(str::to_owned))
                     .collect();
+                let submitting_reviewer = expected.stage.as_deref() == Some("review");
                 let cleanup_channel = c.channel_id.clone();
                 let commands = self.commands.clone();
                 let superseded_commands = commands
@@ -6154,7 +6155,7 @@ impl CorePolicy {
                     // and correction, so it can submit again in the same turn.
                     Err(error) if crate::native_results::correctable(error.code()) => {
                         let reply =
-                            crate::native_results::refusal_reply_with(error.code(), missing);
+                            crate::native_results::submission_refusal(error.code(), missing, submitting_reviewer);
                         Ok(match inline {
                             Some(delivery) => {
                                 crate::native_review_delivery::attach(reply, delivery)
