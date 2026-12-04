@@ -239,6 +239,8 @@ the selected, isolated state root. Disposable tests never migrate the owner's st
 reports, one newest-first `pipeline.md` per task, edition/provenance metadata,
 thread-scoped request receipts, bounded catalogue/content pages and durable
 publication-intent recovery. Templates are compiled into the Rust library.
+The draft-write receipt records a missing ID marker as a settled refusal. A replay checks the original operation and argument digest. On startup, an active task can recover the same refusal from a matching attempt’s complete retained input and the original request digest. A clipped input or an ambiguous file replacement leaves the receipt unresolved.
+
 Report bodies stay in Markdown files, not SQL request receipts.
 `cortex_core::pipeline::sync` publishes generated editions directly under
 the `runtime` principal, with the edition, provenance and receipt in one

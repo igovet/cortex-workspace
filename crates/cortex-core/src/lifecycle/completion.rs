@@ -4832,6 +4832,9 @@ pub fn complete_tx(
     if !matches!(state, TaskState::Reconciling | TaskState::AnswerReady) {
         return refuse("completion_not_expected");
     }
+    if !super::automatic::unknown_effects(db, task)?.is_empty() {
+        return refuse("completion_effect_unsettled");
+    }
     if !super::peer_verification::outstanding(db, task)?.is_empty() {
         return refuse("completion_dropped_failed_check");
     }

@@ -4444,6 +4444,7 @@ report publication. A report submitted inline with `result_submit` is published
 through the same owned-draft and `write_report` checks under delivery keys derived
 from the channel and the result's request key, before any result is recorded; it
 grants no other authority. Delivery keys retain exact receipts; conflicting reuse fails.
+A pending draft replacement with an unknown outcome blocks task certification. An invalid draft marker proves refusal before replacement when bound to the exact original request.
 Native plan admission rechecks project file evidence through the confined checkout
 descriptor. It checks only the coordinator's retained observations for the
 current checkout and returns changed paths to the authenticated channel. Those

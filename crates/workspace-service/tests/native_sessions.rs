@@ -1227,6 +1227,40 @@ async fn document_tools_through_engine_and_relay() {
         "Cortex draft ID: `{draft}`\n\n# Report\n\n{}",
         "évidence ".repeat(700)
     );
+    let malformed =
+        |key: &str| json!({"draft_id":draft,"content":"Missing original marker","request_key":key});
+    let ambiguous = json!({"draft_id":draft,"content":body,"request_key":"legacy-ambiguous"});
+    s.write(|db| {
+        let channel:String=db.query_row("SELECT actor FROM runtime_requests WHERE request_key='draft' AND operation='create_draft'",[],|r|r.get(0))?;
+        for arguments in [malformed("legacy-refusal"),ambiguous.clone()] {
+            cortex_core::lifecycle::request_tx(db,"t",&channel,arguments["request_key"].as_str().unwrap(),"draft_write",&arguments,||Ok(json!({"status":"pending"})))?;
+        }
+        Ok(())
+    }).unwrap();
+    for key in ["new-refusal", "legacy-refusal", "legacy-refusal"] {
+        checked(
+            &d,
+            "draft_write",
+            malformed(key),
+            json!({"/result/isError":true,"/result/structuredContent/code":"draft_marker_missing"}),
+            "end_turn",
+        )
+        .await;
+    }
+    for _ in 0..2 {
+        checked(&d,"draft_write",json!({"draft_id":"d_ffffffffffff","request_key":"missing-refusal","content":"Cortex draft ID: `d_ffffffffffff`\n\nBody"}),
+            json!({"/result/isError":true,"/result/structuredContent/code":"draft_not_found"}),"end_turn").await;
+    }
+    checked(&d,"draft_write",ambiguous,json!({"/result/isError":true,"/result/structuredContent/code":"native_draft_write_outcome_unknown"}),"end_turn").await;
+    s.read(|db| {
+        let n:i64=db.query_row("SELECT count(*) FROM runtime_requests WHERE operation='draft_write' AND json_extract(result_json,'$.outcome')='not_started' AND json_extract(result_json,'$.settled')=1",[],|r|r.get(0))?;
+        assert_eq!(n,3);
+        let events:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE type='DRAFT_WRITE_REFUSED'",[],|r|r.get(0))?;
+        assert_eq!(events,3);
+        let pending=cortex_core::lifecycle::automatic::unknown_effects(db,"t")?;
+        assert_eq!(pending,vec![json!({"request":"legacy-ambiguous","operation":"draft_write"})]);
+        Ok(())
+    }).unwrap();
     let write = json!({"draft_id":draft,"content":body,"request_key":"write"});
     checked(
         &d,
@@ -14269,6 +14303,11 @@ fn main() {
             return;
         }
         // `plain-folder`: only the lifecycle of a task in a folder without Git.
+        if mode == "document-tools" {
+            tokio::time::timeout(Duration::from_secs(90), document_tools_through_engine_and_relay()).await.expect("document tools exceeded deadline");
+            println!("document tools passed");
+            return;
+        }
         if mode == "plain-folder" {
             tokio::time::timeout(
                 Duration::from_secs(60),

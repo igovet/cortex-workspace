@@ -215,6 +215,18 @@ fn synthesis_disclosures_conflicts_and_certified_completion() {
             .code(),
         "completion_artifact_changed_or_missing"
     );
+    s.write(|db| {
+        db.execute("INSERT INTO runtime_requests VALUES ('t','ambiguous','channel','draft_write','digest',?)", [json!({"status":"pending"}).to_string()])?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        s.write(|db| complete_tx(db, "t", &e)).unwrap_err().code(),
+        "completion_effect_unsettled"
+    );
+    s.write(|db| {
+        db.execute("UPDATE runtime_requests SET result_json=? WHERE request_key='ambiguous'",[json!({"status":"refused","settled":true,"launched":false,"outcome":"not_started","failure":"draft_marker_missing"}).to_string()])?;
+        Ok(())
+    }).unwrap();
     s.write(|db| complete_tx(db, "t", &e)).unwrap();
 }
 /// A verification receipt kept only `complete` and `exit_code`, so a timed-out or

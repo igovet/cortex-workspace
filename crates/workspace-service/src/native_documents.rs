@@ -746,19 +746,45 @@ pub(super) fn execute(
                     }
                 }
             }
-            lifecycle::request_tx(db, &i.task, &c.channel_id, key, name, args, || {
-                fresh = true;
-                let revision: i64 = db.query_row(
-                    "SELECT coalesce(max(revision),0)
+            let intent =
+                lifecycle::request_tx(db, &i.task, &c.channel_id, key, name, args, || {
+                    fresh = true;
+                    let revision: i64 = db.query_row(
+                        "SELECT coalesce(max(revision),0)
                 FROM source_revisions WHERE task_id=?",
-                    [&i.task],
-                    |r| r.get(0),
-                )?;
-                Ok(json!({"status":"pending","source_revision":revision}))
-            })
-            .map(Some)
+                        [&i.task],
+                        |r| r.get(0),
+                    )?;
+                    Ok(json!({"status":"pending","source_revision":revision}))
+                })?;
+            if name == "draft_write"
+                && intent["status"] == "pending"
+                && intent["settled"] != true
+                && !cortex_core::store::documents::draft_marker_matches(
+                    text(args, "draft_id")?,
+                    text(args, "content")?,
+                )
+            {
+                // request_tx matched the entire original payload on replay. Its marker
+                // could never have passed Publisher's check, even on the older runtime.
+                return reject_draft_write_tx(
+                    db,
+                    &i.task,
+                    &c.channel_id,
+                    key,
+                    intent,
+                    "draft_marker_missing",
+                )
+                .map(Some);
+            }
+            Ok(Some(intent))
         })?
         .ok_or(CoreError::Refused("deliverable_output_wrong_node"))?;
+    if name == "draft_write" && intent["status"] == "refused" {
+        if let Some(code) = draft_prewrite_refusal(intent["failure"].as_str().unwrap_or_default()) {
+            return Err(CoreError::Refused(code));
+        }
+    }
     if intent["status"] == "complete" {
         let mut result = intent["result"].clone();
         if result.get("replayed").is_some() {
@@ -792,12 +818,19 @@ pub(super) fn execute(
                 "replayed":!fresh})
         }
         "draft_write" => {
-            publisher.write_draft(
+            if let Err(error) = publisher.write_draft(
                 &i.task,
                 &i.principal,
                 text(args, "draft_id")?,
                 text(args, "content")?,
-            )?;
+            ) {
+                if let Some(code) = draft_prewrite_refusal(error.code()) {
+                    store.write(|db| {
+                        reject_draft_write_tx(db, &i.task, &c.channel_id, key, intent, code)
+                    })?;
+                }
+                return Err(error);
+            }
             json!({"draft_id":args["draft_id"],"outcome":"written"})
         }
         "write_report" => {
@@ -848,6 +881,102 @@ pub(super) fn execute(
         Ok(())
     })?;
     Ok(result)
+}
+
+/// A stored request digest binds the complete input even when its channel has since
+/// been revoked. Incomplete display updates cannot supply this proof.
+pub(super) fn reconcile_legacy_draft_writes(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+) -> CoreResult<()> {
+    let mut rows = db.prepare(
+        "SELECT q.actor,q.request_key,q.digest,q.result_json,u.update_json
+         FROM runtime_requests q JOIN trusted_channels c ON c.channel_id=q.actor AND c.task_id=q.task_id
+         JOIN acp_host_sessions s ON s.task_id=q.task_id
+         JOIN host_updates u ON u.session_id=s.session_id AND json_valid(u.update_json)
+            AND json_extract(u.update_json,'$.toolCallId') >= c.attempt_id||':'
+            AND json_extract(u.update_json,'$.toolCallId') < c.attempt_id||';'
+         WHERE q.task_id=? AND q.operation='draft_write' AND json_extract(q.result_json,'$.status')='pending'
+            AND json_extract(q.result_json,'$.settled') IS NOT 1
+            AND json_extract(u.update_json,'$.rawInput.request_key')=q.request_key
+            AND json_type(u.update_json,'$.rawInput.content')='text'")?;
+    let mut proved = std::collections::BTreeMap::new();
+    for row in rows.query_map([task], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })? {
+        let (channel, key, expected, intent, raw) = row?;
+        let update: Value = serde_json::from_str(&raw)?;
+        let args = &update["rawInput"];
+        let (Some(id), Some(content)) = (args["draft_id"].as_str(), args["content"].as_str())
+        else {
+            continue;
+        };
+        if !cortex_core::store::documents::draft_marker_matches(id, content)
+            && lifecycle::request_digest("draft_write", args)? == expected
+        {
+            proved.insert((channel, key), intent);
+        }
+    }
+    drop(rows);
+    for ((channel, key), intent) in proved {
+        reject_draft_write_tx(
+            db,
+            task,
+            &channel,
+            &key,
+            serde_json::from_str(&intent)?,
+            "draft_marker_missing",
+        )?;
+    }
+    Ok(())
+}
+
+// Publisher checks ownership, publication state and the marker before opening its
+// replacement file. Filesystem and database failures can follow rename.
+fn draft_prewrite_refusal(code: &str) -> Option<&'static str> {
+    [
+        "draft_marker_missing",
+        "draft_not_found",
+        "draft_not_owned",
+        "draft_published",
+        "invalid_draft_path",
+    ]
+    .into_iter()
+    .find(|candidate| *candidate == code)
+}
+
+fn reject_draft_write_tx(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+    channel: &str,
+    key: &str,
+    mut intent: Value,
+    code: &str,
+) -> CoreResult<Value> {
+    intent["status"] = json!("refused");
+    intent["settled"] = json!(true);
+    intent["failure"] = json!(code);
+    intent["outcome"] = json!("not_started");
+    intent["launched"] = json!(false);
+    let changed = db.execute("UPDATE runtime_requests SET result_json=? WHERE task_id=? AND actor=? AND request_key=? AND operation='draft_write'
+        AND json_extract(result_json,'$.status')='pending' AND json_extract(result_json,'$.settled') IS NOT 1",
+        (intent.to_string(),task,channel,key))?;
+    if changed == 0 {
+        return Err(CoreError::Refused("native_draft_write_outcome_unknown"));
+    }
+    lifecycle::event_tx(
+        db,
+        task,
+        "DRAFT_WRITE_REFUSED",
+        json!({"channel_id":channel,"request_key":key,"code":code}),
+    )?;
+    Ok(intent)
 }
 
 pub(super) fn execute_read(

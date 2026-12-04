@@ -1297,6 +1297,7 @@ fn recover_task_tx(
     } else {
         OwnerEpoch { owner, epoch }
     };
+    crate::native_documents::reconcile_legacy_draft_writes(db, task)?;
     // Resolve a bound legacy owner close before touching any stale wait
     // projection. This is intentionally the first recovery decision so a
     // restart cannot create a replacement question ahead of the terminal
@@ -2698,6 +2699,37 @@ mod restart_tests {
             .unwrap()
     }
 
+    #[test]
+    fn legacy_draft_recovery_requires_exact_payload_attempt_and_impossible_write() {
+        let (root, store) = store();
+        store.write(|db| {
+            db.execute("INSERT INTO acp_host_sessions VALUES ('h','fixture','t','{}','{}','[]','now',NULL)",[])?;
+            for (seq,key,call,content) in [
+                (0,"invalid","x1:0","wrong marker"),
+                (1,"clipped","x1:1","wrong marker"),
+                (2,"other-attempt","x2:2","wrong marker"),
+                (3,"possible-write","x1:3","Cortex draft ID: `d`\n\nMaybe replaced"),
+            ] {
+                let mut args=json!({"draft_id":"d","content":content,"request_key":key});
+                lifecycle::request_tx(db,"t","c1",key,"draft_write",&args,||Ok(json!({"status":"pending","source_revision":2})))?;
+                if key=="clipped" {args["content"]=json!("wrong [Content clipped]");}
+                db.execute("INSERT INTO host_updates VALUES ('h',?,?,'now')",
+                    (seq,json!({"toolCallId":call,"rawInput":args}).to_string()))?;
+            }
+            crate::native_documents::reconcile_legacy_draft_writes(db,"t")?;
+            crate::native_documents::reconcile_legacy_draft_writes(db,"t")?;
+            let proof:String=db.query_row("SELECT result_json FROM runtime_requests WHERE request_key='invalid'",[],|r|r.get(0))?;
+            let proof:Value=serde_json::from_str(&proof)?;
+            assert_eq!(proof["outcome"],"not_started");
+            assert_eq!(proof["source_revision"],2);
+            let remaining:i64=db.query_row("SELECT count(*) FROM runtime_requests WHERE operation='draft_write' AND json_extract(result_json,'$.status')='pending'",[],|r|r.get(0))?;
+            assert_eq!(remaining,3);
+            Ok(())
+        }).unwrap();
+        assert_eq!(count(&store, "DRAFT_WRITE_REFUSED"), 1);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn recovering_applies_only_typed_owner_close_and_is_idempotent() {
         for typed in [true, false] {

@@ -278,6 +278,12 @@ impl<'a> TaskMachine<'a> {
         })
     }
 }
+/// Digest of the exact operation and arguments retained by a runtime request.
+pub fn request_digest(operation: &str, payload: &Value) -> CoreResult<String> {
+    Ok(crate::digest(&serde_json::to_vec(
+        &json!({"operation":operation,"payload":payload}),
+    )?))
+}
 /// Receipt, state and event share the SAME caller-owned transaction. Canonical
 /// serde maps are sorted; identity includes operation, actor, task and owner fence.
 pub fn request_tx(
@@ -292,9 +298,7 @@ pub fn request_tx(
     if key.is_empty() || key.chars().count() > 128 {
         return refuse("invalid_request_key");
     }
-    let digest = crate::digest(&serde_json::to_vec(
-        &json!({"operation":operation,"payload":payload}),
-    )?);
+    let digest = request_digest(operation, payload)?;
     let old:Option<(String,String)>=db.query_row("SELECT digest,result_json FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?",
         (task,actor,key),|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     if let Some((old, result)) = old {

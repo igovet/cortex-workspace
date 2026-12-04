@@ -82,6 +82,10 @@ fn safe(s: &str) -> CoreResult<()> {
 fn marker(id: &str) -> String {
     format!("Cortex draft ID: `{id}`\n\n")
 }
+/// The immutable request bytes alone can prove this write was refused before replacement.
+pub fn draft_marker_matches(id: &str, markdown: &str) -> bool {
+    markdown.starts_with(&marker(id))
+}
 fn template(name: &str) -> CoreResult<&'static str> {
     Ok(match name {
         "general" => include_str!("../../../../report-templates/general.md"),
@@ -666,7 +670,7 @@ impl<'a> Publisher<'a> {
     pub fn write_draft(&self, task: &str, owner: &str, id: &str, markdown: &str) -> CoreResult<()> {
         let _lock = self.lock(true)?;
         let (path, _, _) = self.draft(task, owner, id, false)?;
-        if !markdown.starts_with(&marker(id)) {
+        if !draft_marker_matches(id, markdown) {
             return refuse("draft_marker_missing");
         }
         let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
