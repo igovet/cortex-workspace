@@ -340,7 +340,18 @@ pub(super) fn published_report_value(
     content: ContentPage,
     sequence: i64,
 ) -> CoreResult<Value> {
+    let total = content.total_characters as u64;
+    let end = content.next_cursor.as_deref()
+        .map(cortex_core::store::documents::report_cursor_offset)
+        .transpose()?
+        .unwrap_or(total);
+    let start = end.checked_sub(content.markdown.chars().count() as u64)
+        .ok_or(CoreError::Refused("invalid_cursor"))?;
+    let remaining = total.checked_sub(end).ok_or(CoreError::Refused("invalid_cursor"))?;
     let mut value = page("report_id", id, content);
+    value["start_character"] = json!(start);
+    value["end_character"] = json!(end);
+    value["remaining_characters"] = json!(remaining);
     let metadata = store.read(|db| {
         Ok(db.query_row(
             "SELECT e.title,e.summary,e.author,r.kind,e.size_bytes,
@@ -623,16 +634,6 @@ pub(super) fn read_tool(
     if required && serde_json::to_vec(&value)?.len() > 32768 {
         return Err(CoreError::Refused("required_report_page_too_large"));
     }
-    let start = if name == "read_report" {
-        args["cursor"]
-            .as_str()
-            .map(cortex_core::store::documents::report_cursor_offset)
-            .transpose()?
-            .or(args["start"].as_u64())
-            .unwrap_or(0)
-    } else {
-        0
-    };
     let receipt = (name == "read_report" && !report_id.is_empty() && !external_report).then(|| {
         let mut payload = json!({
             "channel_id": c.channel_id,
@@ -642,8 +643,8 @@ pub(super) fn read_tool(
             "cursor": args["cursor"],
             "next_cursor": value["next_cursor"],
             "sha256": value["sha256"],
-            "start_character": start,
-            "end_character": start + value["markdown"].as_str().unwrap_or_default().chars().count() as u64,
+            "start_character": value["start_character"],
+            "end_character": value["end_character"],
             "required_inline": required,
             "total_characters": value["total_characters"]
         });
