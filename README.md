@@ -495,6 +495,7 @@ Confirmed draft renames retain their committed task version, so Start does not
 wait for a background board refresh or reuse an older version. A task's title
 stays renamable after Start (it is presentation only); its saved request and
 settings do not.
+Repeating a direct GitHub workflow dispatch for the same task and target asks for a fresh one-shot decision. The owner sees the earlier dispatch receipt and any matching workflow observation.
 A separate native session-host API now composes Rust ACP sessions with durable
 channel authentication, capacity reservations and a restricted MCP gateway.
 A worker whose engine connection is full waits (`waiting_for_engine_capacity`) and

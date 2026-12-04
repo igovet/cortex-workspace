@@ -4863,6 +4863,40 @@ async fn host_access_requires_owner_only_when_mode_requires_it() {
                 "{mode}: unexpected card after settlement"
             );
         }
+        if mode == "auto" && coordinator {
+            let gh = outside.0.join("gh");
+            std::fs::write(&gh, r#"#!/bin/sh
+case "$1/$2" in
+workflow/run) printf x >> dispatch-count; echo https://github.com/example/fixture/actions/runs/42 ;;
+run/watch) printf 'Run 42\nJOBS\n  ✓ Completed step\n  X Failed step\n'; exit 1 ;;
+*) exit 42 ;;
+esac
+"#).unwrap();
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let dispatch = |key| call("outside_command", json!({"argv":[gh,"workflow","run","deploy-production.yml","--ref","main"],
+                "cwd":outside_path,"request_key":key}));
+            driver.prompt(&dispatch("first-dispatch")).await.unwrap();
+            let dispatched = outside.0.join("dispatch-count");
+            assert_eq!(std::fs::read(&dispatched).unwrap(),b"x");
+            let watch = call("outside_command", json!({"argv":[gh,"run","watch","42","--repo","example/fixture","--exit-status"],
+                "cwd":outside_path,"request_key":"watch-dispatch"}));
+            driver.prompt(&watch).await.unwrap();
+            let retry = dispatch("second-dispatch");
+            let answer = async {
+                let card = tokio::time::timeout(Duration::from_secs(8),cards.recv()).await.unwrap().unwrap();
+                let prompt = card["toolCall"]["title"].as_str().unwrap();
+                assert!(prompt.contains("accepted (exit 0)") && prompt.contains("example/fixture/actions/runs/42"),"{prompt}");
+                assert!(prompt.contains("exit 1") && prompt.contains("1 succeeded, 1 failed"),"{prompt}");
+                assert_eq!(std::fs::read(&dispatched).unwrap(),b"x");
+                let allow = card["options"].as_array().unwrap().iter().find(|o|o["kind"]=="allow_once").unwrap();
+                sender.send(allow["optionId"].as_str().unwrap().to_string()).await.unwrap();
+            };
+            let (turn,()) = tokio::join!(driver.prompt(&retry),answer);
+            assert_eq!(turn.unwrap().stop_reason,"end_turn");
+            driver.prompt(&retry).await.unwrap();
+            assert_eq!(std::fs::read(&dispatched).unwrap(),b"xx");
+            assert!(cards.try_recv().is_err());
+        }
         println!(
             "host access: {mode} {} passed",
             if coordinator { "coordinator" } else { "worker" }

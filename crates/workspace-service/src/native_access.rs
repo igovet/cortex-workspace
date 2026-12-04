@@ -536,6 +536,12 @@ async fn execute_as(
     if let Some(saved) = saved {
         return Ok(saved);
     }
+    let repeat = if let Some(dispatch) = crate::native_workflow_dispatch::dispatch(&args["argv"]) {
+        let task = task.clone();
+        recv(executor.read(move |db| crate::native_workflow_dispatch::previous(db, &task, &dispatch))?).await?
+    } else {
+        None
+    };
     let cause = rerouted.as_ref().and_then(|n| n["reason"].as_str());
     // Record the administrative classification for Auto host commands,
     // including direct outside calls and command_run reroutes.
@@ -595,8 +601,8 @@ async fn execute_as(
             || crate::native_store_policy::in_home_store(&std::env::vars_os().collect(), &path));
     let (approved, decider) = if sealed_write {
         (false, "runtime".to_owned())
-    } else if mode == "auto" {
-        // Auto approves every outside effect itself: deletions and administrative
+    } else if mode == "auto" && repeat.is_none() {
+        // Auto approves eligible outside effects: deletions and administrative
         // commands included.
         (true, format!("mode:{mode}"))
     } else {
@@ -607,7 +613,12 @@ async fn execute_as(
             let separator = if ru { " " } else { ". " };
             card["toolCall"]["title"] = json!(format!("{prompt}{separator}{title}."));
         }
-        let details = crate::native_owner_decisions::details(&request, &who, rule, &mode, false);
+        let mut details = crate::native_owner_decisions::details(&request, &who, rule, &mode, false);
+        if let Some(prior) = &repeat {
+            let prompt = prior.message(ru);
+            card["toolCall"]["title"] = json!(prompt);
+            details["why"] = json!(prompt);
+        }
         match crate::native_owner_decisions::ask(
             &executor,
             &credential,
@@ -656,7 +667,7 @@ async fn execute_as(
         } else if worker && args["allow_wait"] == true {
             let (started, mut launch) = tokio::sync::watch::channel(None);
             let waiting = crate::native_commands::OutsideWait {
-                started: Some(started), rule: rule.to_owned(), decider: decider.clone(),
+                dispatch_approval: repeat.clone(), started: Some(started), rule: rule.to_owned(), decider: decider.clone(),
             };
             let pending_reroute = rerouted.clone();
             let mut job = tokio::spawn(monitor_outside_command(
@@ -691,7 +702,7 @@ async fn execute_as(
             }
         } else {
             let waiting = crate::native_commands::OutsideWait {
-                started: None, rule: rule.to_owned(), decider: decider.clone(),
+                dispatch_approval: repeat.clone(), started: None, rule: rule.to_owned(), decider: decider.clone(),
             };
             let mut job = tokio::spawn(monitor_outside_command(
                 executor.clone(), credential.clone(), running, path, args.clone(), mode.clone(),

@@ -264,6 +264,7 @@ fn hint(code: &str) -> &'static str {
         "cortex_live_store" => "Cortex refused access to a protected store file. Changes outside the runtime can corrupt the database or its sidecars. Leave the file unchanged.",
         "protected_path_not_confirmed" => "This path is Cortex private state, a Git control file or a credential file: the owner did not allow this access, or no one could answer the card. Nothing changed. Do not repeat it; report it as not done with this blocker.",
         "rule_file_protected" => "The owner denied writes to this path (`deny-write:`). Leave it unchanged; the owner lifts the denial with `allow-write: <path>`.",
+        "workflow_dispatch_requires_new_owner_decision" => "A prior dispatch of this workflow may already have reached GitHub. Inspect its retained receipt and run status. A new dispatch requires a fresh owner decision for the observed prior attempt through outside_command. Read-only gh run view and watch remain available.",
         "outside_action_not_confirmed" => "The host action did not run. The owner declined, the decision was withdrawn, or no client could answer. Respect that decision and continue with other authorized work.",
         "native_verification_sandbox_unavailable" =>"The verification sandbox could not run the probe; this does not show that the program is missing.",
         "skill_link_name_invalid" => "Use the exact skill directory name under .agents/skills: 1-64 lowercase letters, digits and single hyphens.",

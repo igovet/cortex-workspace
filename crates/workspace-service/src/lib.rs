@@ -31,6 +31,7 @@ pub async fn maintenance_worker(state: &Path, id: &str) -> io::Result<()> {
 }
 mod external_job_artifact;
 mod native_access;
+mod native_workflow_dispatch;
 #[cfg(test)]
 mod native_account_fixture;
 mod native_activity;

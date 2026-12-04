@@ -13,6 +13,8 @@ and its automated evidence limits.
 
 On a request for changes, the runtime compares the reviewer’s outcome IDs with the accepted plan. A deferred outcome explicitly marked undelivered and assigned to no execution node goes to the coordinator with the review report. Outcomes scheduled after verification keep their existing order. The coordinator can ask for an owner decision while independent repairs run. If ordinary planning suffices, the turn can end without a question. Once repairs and any open question settle, the coordinator receives the outcome IDs and completed work before another full review.
 
+A successful GitHub dispatch records a submission. The workflow’s remote result is a separate observation. For a repeat of the same direct dispatch, the owner sees the earlier receipt and a run ID when the complete, hash-bound output identifies it. A matching watch receipt can also show the exit status and observed step counts. A missing run ID stays unknown. Status reads remain available while deciding whether to dispatch again.
+
 For defect work the coordinator carries the observed failure and expected behavior into the assignment. Investigators trace the cause, implementers repair the responsible component, and independent reviewers check whether the original trigger can recur and whether neighboring valid behavior is preserved. A temporary mitigation is reported as such. An unsuccessful attempt supplies evidence for the next diagnosis.
 
 ## Adaptive orchestration

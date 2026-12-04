@@ -641,6 +641,7 @@ fn seals_live_store(argv: &[String]) -> bool {
         }) || deletion(argv))
 }
 pub(super) struct OutsideWait {
+    pub dispatch_approval: Option<crate::native_workflow_dispatch::Previous>,
     pub started: Option<watch::Sender<Option<String>>>,
     pub rule: String,
     pub decider: String,
@@ -775,8 +776,11 @@ pub(super) async fn outside_capture(
     let assignment = identity.assignment.clone();
     let bind_work =
         root.starts_with(&project_root) && lifecycle::completion::observes_check_revision(&argv);
+    let dispatch_args = args["argv"].clone();
+    let dispatch_approval = waiting.dispatch_approval.clone();
     let work_set = recv(executor.write(move |db| {
         crate::native_access::still_confirmed(db, &c, &mode)?;
+        crate::native_workflow_dispatch::require_current(db, &t, &dispatch_args, dispatch_approval.as_ref())?;
         let bound = db.execute("UPDATE runtime_requests SET result_json=json_set(result_json,
               '$.tool_call_ref',?,'$.argv',json(?),'$.wait_supported',json(?),
               '$.launch_protocol',?,'$.launch_phase','preparing')
@@ -1779,6 +1783,7 @@ mod recovery_tests {
                 None,
                 false,
                 OutsideWait {
+                    dispatch_approval: None,
                     started: None,
                     rule: "outside_command".into(),
                     decider: "mode:auto".into(),
@@ -2866,6 +2871,7 @@ pub(super) async fn execute(
         } else if n == "command_run" && !readonly {
             writable(db, &i, None)?;
         }
+        crate::native_workflow_dispatch::require_current(db, &i.task, &a["argv"], None)?;
         let mut intent = json!({"complete":false,"tool_call_ref":r,"argv":a["argv"]});
         if let Some(binding) = &started_checkout {
             intent["checkout"] = binding.clone();

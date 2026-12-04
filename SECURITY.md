@@ -14,6 +14,8 @@ the task or replace the retained conversation result.
 
 A coordinator question about an undelivered review outcome binds to the current revision, completed reviewer assignment and report. Answering records the owner’s decision for planning. Operational commands retain their existing permission checks.
 
+Native command admission checks direct `gh workflow run` requests against the task’s earlier dispatches. A failed remote job may have completed production steps. Repeating the dispatch requires a fresh owner decision, including in Auto. The command writer rechecks the reviewed receipt before recording the new launch. Shell programs, alternate API clients and independently executed host operations are outside this direct-command check.
+
 Decisions carried into worker briefs preserve the existing command and access checks. Verification uses an already permitted checkout target or private scratch for Cargo output. A verification run holds a task-local lease and the scheduler preserves checkout writer exclusion. Before recording an outcome, the runtime checks the active owner, plan revision, review or owner decision and checkout binding again.
 
 A recorded terminal worker report, including a failed report, can keep its
