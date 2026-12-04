@@ -1652,13 +1652,11 @@ impl Git {
                 json!({"file":null,"reason":"This folder has no Git history. Review files in Code; result acceptance is still available."}),
             );
         }
-        let Some(base) = record["changesBaseRevision"]
+        let base = record["changesBaseRevision"]
             .as_str()
             .filter(|s| valid_sha(s))
             .or_else(|| record["baseRevision"].as_str().filter(|s| valid_sha(s)))
-        else {
-            return Ok(json!({"file":null,"reason":"The task has no retained base revision."}));
-        };
+            .map(str::to_owned);
         let removed = record["integration"]["worktreeCleanup"] == "removed"
             && record["checkout"]["path"]
                 .as_str()
@@ -1681,7 +1679,36 @@ impl Git {
                 );
             }
         }
-        let mut revisions = vec![base.to_owned()];
+        // A task created before a retained base exists can still inspect the
+        // current checkout. Mark this explicitly as live checkout evidence; it
+        // must never be presented as a frozen task result.
+        let Some(base) = base else {
+            let command = args(&["diff", "--unified=3", "HEAD", "--", requested]);
+            let diff = self
+                .run_bounded(path, command, true, None, MAX_DIFF)
+                .await?
+                .map(|out| out.text)
+                .unwrap_or_default();
+            if let Some((name, mut file)) = parse_diff(&diff, false).into_iter().next() {
+                file["path"] = json!(name);
+                file["status"] = json!("M");
+                return Ok(
+                    json!({"file":file,"reason":"Live checkout diff; no retained task base is available.","source":"checkout"}),
+                );
+            }
+            for mut file in self.status(path).await? {
+                if file["path"] == requested {
+                    file.as_object_mut().unwrap().remove("stage");
+                    return Ok(
+                        json!({"file":file,"reason":"Live checkout file; no retained task base is available.","source":"checkout"}),
+                    );
+                }
+            }
+            return Ok(
+                json!({"file":null,"reason":"No diff is available for this checkout file.","source":"checkout"}),
+            );
+        };
+        let mut revisions = vec![base];
         if removed {
             let Some(source) = record["integration"]["sourceHead"]
                 .as_str()
@@ -1707,7 +1734,11 @@ impl Git {
         command.extend(revisions);
         let filters = self.filters(path, &[requested.to_owned()]).await?;
         command.extend(args(&["--", requested]));
-        command.extend(filters.keys().map(|name| format!(":(literal,exclude){name}")));
+        command.extend(
+            filters
+                .keys()
+                .map(|name| format!(":(literal,exclude){name}")),
+        );
         let Some(diff) = self
             .run_bounded(path, command, true, None, MAX_DIFF)
             .await?
@@ -1733,6 +1764,29 @@ impl Git {
             }
         }
         Ok(json!({"file":null,"reason":"No diff is available for this file."}))
+    }
+
+    async fn task_diff_summary(&mut self, path: &Path, revisions: &[String]) -> Result<Vec<Value>> {
+        let mut command = vec![
+            "diff".into(),
+            "--no-renames".into(),
+            "--numstat".into(),
+            "-z".into(),
+        ];
+        command.extend(revisions.iter().cloned());
+        command.extend(args(&["--", "."]));
+        let output = self.run(path, command, true, None).await?.text;
+        let fields = output
+            .split('\0')
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>();
+        Ok(fields.iter().filter_map(|entry| {
+            let stats = entry.split('\t').collect::<Vec<_>>();
+            let name = (*stats.get(2)?).to_owned();
+            let added = stats.first()?.parse::<u64>().ok()?;
+            let removed = stats.get(1)?.parse::<u64>().ok()?;
+            Some(json!({"path":name,"status":"M","additions":added,"deletions":removed,"hunks":[]}))
+        }).collect())
     }
 
     async fn project_pull_status(
@@ -2074,6 +2128,12 @@ impl Git {
                 .filter(|s| valid_sha(s))
                 .or_else(|| record["baseRevision"].as_str())
             else {
+                let checkout = record["checkout"]["path"]
+                    .as_str()
+                    .map(Path::new)
+                    .unwrap_or(root);
+                let files = statuses.get(checkout).cloned().unwrap_or_default();
+                snapshot["taskDiffs"][task] = json!({"files":files,"reason":"Live checkout files; no retained task base is available.","source":"checkout"});
                 continue;
             };
             let removed = record["integration"]["worktreeCleanup"] == "removed"
@@ -2134,7 +2194,7 @@ impl Git {
                 continue;
             }
             if self.diff_certainly_over(path, &revisions).await? {
-                let value = json!({"files":[],"reason":"The task diff exceeds the display limit; review it in Git."});
+                let value = json!({"files":self.task_diff_summary(path, &revisions).await?,"reason":"The task diff exceeds the display limit; select a file to load its bounded diff.","source":"task"});
                 snapshot["taskDiffs"][task] = value.clone();
                 task_diffs.insert(key, value);
                 continue;
@@ -2142,7 +2202,7 @@ impl Git {
             let mut a = vec!["diff".into(), "--unified=3".into()];
             a.extend(revisions.clone());
             let mut names_args = args(&["diff", "--name-only", "-z"]);
-            names_args.extend(revisions);
+            names_args.extend(revisions.clone());
             let names = self.run(path, names_args, true, None).await?.text;
             let filters = self
                 .filters(
@@ -2161,7 +2221,7 @@ impl Git {
                 .await?
                 .map(|o| o.text)
             else {
-                let value = json!({"files":[],"reason":"The task diff exceeds the display limit; review it in Git."});
+                let value = json!({"files":self.task_diff_summary(path, &revisions).await?,"reason":"The task diff exceeds the display limit; select a file to load its bounded diff.","source":"task"});
                 snapshot["taskDiffs"][task] = value.clone();
                 task_diffs.insert(key, value);
                 continue;

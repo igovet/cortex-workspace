@@ -716,7 +716,7 @@ pub async fn run(
                         refuse("git_timeout", "Git took too long to read this task diff.")
                     })??;
                     Ok(
-                        json!({"taskId":task_id,"path":path,"file":result["file"].clone(),"reason":result["reason"].clone()}),
+                        json!({"taskId":task_id,"path":path,"file":result["file"].clone(),"reason":result["reason"].clone(),"source":result["source"].clone()}),
                     )
                 }
                 "git" | "git_init" => {
