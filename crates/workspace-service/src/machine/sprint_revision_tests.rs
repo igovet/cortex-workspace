@@ -939,4 +939,46 @@ fn stale_or_legacy_typed_review_requires_a_fresh_proposal() {
             4
         );
     }
+
+    #[test]
+    fn revision_review_complexity_uses_live_task_complexity_and_defaults_missing() {
+        let candidate = Candidate {
+            changes: vec![
+                Change::Add {
+                    id: "new".to_owned(),
+                    key: "new",
+                    title: "new",
+                    description: "new",
+                    complexity: "low",
+                    corrects: None,
+                },
+                Change::Update {
+                    member: "existing",
+                    version: "v1",
+                    title: None,
+                    description: None,
+                    depends: None,
+                },
+            ],
+            links: HashMap::new(),
+            started_affected: Vec::new(),
+            rebound_inputs: HashMap::new(),
+        };
+        let tasks = json!({"existing":{"sprintRoute":{"complexity":"high"}}});
+        assert_eq!(candidate_review_complexity(&candidate, &tasks), "high");
+        let low_only = Candidate {
+            changes: vec![Change::Add {
+                id: "new".to_owned(),
+                key: "new",
+                title: "new",
+                description: "new",
+                complexity: "low",
+                corrects: None,
+            }],
+            links: HashMap::new(),
+            started_affected: Vec::new(),
+            rebound_inputs: HashMap::new(),
+        };
+        assert_eq!(candidate_review_complexity(&low_only, &json!({})), "low");
+    }
 }

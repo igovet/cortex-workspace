@@ -368,6 +368,9 @@ pub struct Checked {
     /// Canonical runtime-derived artifact bindings if the proposal is applied.
     pub review_projection: Value,
     pub started_affected: Vec<String>,
+    /// Highest complexity among the affected sprint tasks, resolved by the
+    /// service from the live graph (not inferred from review text).
+    pub review_complexity: String,
 }
 
 const REVIEW_OBJECTIVE: &str = "Independently review the proposed revision of this sprint's remaining unstarted tasks \
@@ -487,7 +490,7 @@ Current saved state of the changed tasks (JSON data):\n{}\nDownstream tasks with
             db,
             task,
             &node,
-            &json!({"work_kind":"review","complexity":"normal"}),
+            &json!({"work_kind":"review","complexity":checked.review_complexity}),
         )?;
         event_tx(
             db,

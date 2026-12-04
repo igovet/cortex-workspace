@@ -342,6 +342,30 @@ struct Candidate<'a> {
     rebound_inputs: HashMap<String, Value>,
 }
 
+fn candidate_review_complexity(candidate: &Candidate<'_>, product_tasks: &Value) -> String {
+    let rank = |value: &str| match value {
+        "low" => 0,
+        "normal" => 1,
+        "high" => 2,
+        _ => 1,
+    };
+    let mut best = 0;
+    let mut saw_change = false;
+    for change in &candidate.changes {
+        saw_change = true;
+        let value = match change {
+            Change::Add { complexity, .. } => Some(*complexity),
+            Change::Update { member, .. } | Change::Cancel { member } => product_tasks[*member]
+                ["sprintRoute"]["complexity"]
+                .as_str()
+                .or_else(|| product_tasks[*member]["complexity"].as_str())
+                .or(Some("normal")),
+        };
+        best = best.max(value.map(rank).unwrap_or(1));
+    }
+    ["low", "normal", "high"][if saw_change { best } else { 1 }].to_owned()
+}
+
 /// Validate `changes` against the live graph: only drafts with no execution
 /// identity, at their expected versions; no unknown, cross-sprint, self or cyclic
 /// link and no new link to a cancelled or otherwise unavailable prerequisite.
@@ -897,6 +921,7 @@ pub(crate) fn submit(
                 "consumes":m.product["tasks"][id]["consumes"],"produces":m.product["tasks"][id]["produces"]}))
             .collect();
         let projection = review_projection(&candidate, &m.product["tasks"])?;
+        let review_complexity = candidate_review_complexity(&candidate, &m.product["tasks"]);
         Ok(Checked {
             revision_id,
             sprint_id: m.sprint.clone(),
@@ -907,6 +932,7 @@ pub(crate) fn submit(
             context: json!(context),
             review_projection: projection,
             started_affected: candidate.started_affected,
+            review_complexity,
         })
     })();
     match outcome {

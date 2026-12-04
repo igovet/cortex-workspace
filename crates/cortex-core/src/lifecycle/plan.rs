@@ -12,6 +12,27 @@ const CONSULTATION: &str = "_consultation";
 const RESERVED_ROLES: [&str; 3] = ["code-reviewer", "build-verification", "senior-consultant"];
 pub const PLANNABLE_ROLES: [&str; 2] = ["explorer", "general"];
 
+/// Complexity used for a runtime-created review of a submitted sprint plan.
+/// Reviews inherit the most demanding task in the plan; missing or malformed
+/// values deliberately keep the normal default used by the public schema.
+pub(crate) fn review_complexity(tasks: &Value) -> &'static str {
+    let rank = |value: &str| match value {
+        "low" => 0,
+        "normal" => 1,
+        "high" => 2,
+        _ => 1,
+    };
+    let best = tasks
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|task| task["complexity"].as_str().unwrap_or("normal"))
+        .map(rank)
+        .max()
+        .unwrap_or(1);
+    ["low", "normal", "high"][best]
+}
+
 /// Retained role identities keep their original tool catalogue, routing and
 /// access checks. Only instruction assembly resolves a role to a base profile.
 pub fn legacy_profile(role: &str) -> Option<(&'static str, &'static [&'static str])> {
@@ -693,6 +714,23 @@ fn legacy_verification_order_inherits_accepted_provenance_across_unmarked_amendm
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn review_complexity_preserves_highest_plan_task() {
+    assert_eq!(
+        review_complexity(&json!([{"complexity":"low"},{"complexity":"high"}])),
+        "high"
+    );
+    assert_eq!(
+        review_complexity(&json!([{"complexity":"low"},{"complexity":"normal"}])),
+        "normal"
+    );
+    assert_eq!(
+        review_complexity(&json!([{"complexity":"low"},{}])),
+        "normal"
+    );
+    assert_eq!(review_complexity(&json!([])), "normal");
 }
 /// The ids of `plan`'s outcome entries that carry no statement and name no outcome
 /// of the plan in force (`plan_outcome_statement_required`).

@@ -233,7 +233,7 @@ pub fn submit_tx(
             db,
             task,
             &node,
-            &json!({"work_kind":"review","complexity":"normal"}),
+            &json!({"work_kind":"review","complexity":super::plan::review_complexity(tasks)}),
         )?;
         db.execute(
             "UPDATE runtime_tasks SET review_cycle=? WHERE task_id=?",
