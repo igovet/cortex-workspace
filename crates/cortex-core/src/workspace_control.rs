@@ -999,6 +999,140 @@ pub fn owner_resolution_current(db: &Connection, task: &str) -> CoreResult<bool>
     )?)
 }
 
+/// Apply an already answered legacy coordinator "close as is" question during
+/// startup recovery.  This is deliberately stricter than the normal
+/// post-verification close detector: only the latest question at the current
+/// revision, an exact offered close-as-is label, and the matching answer are
+/// trusted.  A comment, later steering, another answer, or a reopen invalidates
+/// the binding.
+pub fn recover_owner_close_as_is_tx(
+    db: &Transaction<'_>,
+    task: &str,
+) -> CoreResult<bool> {
+    let row: Option<(i64, String, i64, String, i64)> = db
+        .query_row(
+            "SELECT q.id,q.payload_json,a.id,a.answer_text,e.id
+             FROM runtime_events q
+             JOIN pending_questions a ON a.task_id=q.task_id
+                AND a.id=json_extract(q.payload_json,'$.question_id')
+             JOIN runtime_events e ON e.task_id=q.task_id
+                AND e.type='USER_ANSWER_RECEIVED' AND e.actor='runtime'
+                AND json_extract(e.payload_json,'$.question_id')=a.id
+                AND json_extract(e.payload_json,'$.answer_source')=a.answer_source
+             WHERE q.task_id=?1 AND q.type='USER_QUESTION_REQUESTED' AND q.actor='runtime'
+               AND q.id=(SELECT max(id) FROM runtime_events
+                        WHERE task_id=?1 AND type='USER_QUESTION_REQUESTED')
+               AND json_extract(q.payload_json,'$.revision')=
+                   (SELECT revision FROM runtime_tasks WHERE task_id=?1)
+               AND a.status='answered' AND a.answer_source IN ('text','elicitation')
+               AND e.id=(SELECT max(e2.id) FROM runtime_events e2
+                         WHERE e2.task_id=e.task_id AND e2.type='USER_ANSWER_RECEIVED'
+                           AND json_extract(e2.payload_json,'$.question_id')=a.id)
+               AND NOT EXISTS(SELECT 1 FROM runtime_events newer
+                 WHERE newer.task_id=e.task_id AND newer.id>e.id AND newer.type IN
+                   ('USER_STEERING','TASK_REOPENED','PLAN_ACCEPTED','PLAN_AMENDED',
+                    'VERIFICATION_REVISED','REPLAN_REQUEST_ACCEPTED','ASSIGNMENT_CREATED',
+                    'USER_ANSWER_RECEIVED','ANSWER_SUBMITTED'))",
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((question_event, raw_question, question_id, answer, answer_event)) = row else {
+        return Ok(false);
+    };
+    let question: Value = serde_json::from_str(&raw_question)?;
+    let normalize = |text: &str| {
+        text.trim()
+            .trim_end_matches(['.', '!', '?'])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let answer = normalize(&answer);
+    let offered = question["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|option| {
+            let label = option.as_str().or_else(|| option["label"].as_str())?;
+            let label = normalize(label);
+            let as_is = matches!(
+                label.as_str(),
+                "close as is"
+                    | "close task as is"
+                    | "close the task as is"
+                    | "закрыть как есть"
+                    | "закрыть задачу как есть"
+            );
+            as_is.then_some(label)
+        })
+        .collect::<Vec<_>>();
+    let coordinator_question = question["coordinator"] == true
+        && question["asked_by"] == "coordinator";
+    // Legacy answers with an exact offered label are valid.  Any explanatory
+    // paragraph intentionally fails this equality and must not close a task.
+    if !coordinator_question
+        || offered.is_empty()
+        || !offered.iter().any(|label| label == &answer)
+    {
+        return Ok(false);
+    }
+    let already_closed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events r
+             WHERE r.task_id=? AND r.type='OWNER_TASK_RESOLVED'
+               AND json_extract(r.payload_json,'$.disposition')='owner_close_as_is'
+               AND r.id>coalesce((SELECT max(id) FROM runtime_events
+                                  WHERE task_id=? AND type='TASK_REOPENED'),0))",
+        (task, task),
+        |r| r.get(0),
+    )?;
+    if already_closed {
+        return Ok(true);
+    }
+    let processes_unconfirmed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM delegation_provisioning WHERE task_id=? AND status!='terminated')
+         OR EXISTS(SELECT 1 FROM capacity_reservations WHERE task_id=? AND state!='released')",
+        (task, task),
+        |r| r.get(0),
+    )?;
+    // The legacy question is already answered, so the ordinary cancellation
+    // helper rejects its stale wait projection with `question_state`. Reconcile
+    // the same terminal effects directly while preserving that durable answer.
+    domain::cancel_nodes_tx(db, task, "owner_resolved_without_certification")?;
+    domain::revoke_tx(db, task, None)?;
+    db.execute(
+        "UPDATE pending_questions SET status='cancelled',answered_at=?
+         WHERE task_id=? AND status='open'",
+        (crate::now(), task),
+    )?;
+    domain::state_tx(
+        db,
+        task,
+        TaskState::Cancelled,
+        Some("owner_resolved_without_certification"),
+    )?;
+    let receipt = json!({
+        "certified": false,
+        "disposition": "owner_close_as_is",
+        "source": "startup_recovery",
+        "question_event": question_event,
+        "question_id": question_id,
+        "answer_event": answer_event,
+        "revision": question["revision"],
+        "processes_unconfirmed": processes_unconfirmed,
+        "limitations": ["closed from the recorded owner decision; startup did not recheck the project tree"]
+    });
+    lifecycle::event_tx(db, task, "OWNER_TASK_RESOLVED", receipt)?;
+    lifecycle::event_tx(
+        db,
+        task,
+        "OWNER_SELECTED_CLOSE_TASK",
+        json!({"question_id": question_id, "answer_event": answer_event, "source": "startup_recovery"}),
+    )?;
+    Ok(true)
+}
+
 pub fn rework_allowed(db: &Connection, task: &str, closed: bool, archived: bool) -> CoreResult<()> {
     if archived {
         return refuse("task_archived");

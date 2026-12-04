@@ -1297,6 +1297,16 @@ fn recover_task_tx(
     } else {
         OwnerEpoch { owner, epoch }
     };
+    // Resolve a bound legacy owner close before touching any stale wait
+    // projection. This is intentionally the first recovery decision so a
+    // restart cannot create a replacement question ahead of the terminal
+    // receipt.
+    if state == TaskState::Recovering
+        && !archive_fenced
+        && cortex_core::workspace::control::recover_owner_close_as_is_tx(db, task)?
+    {
+        return Ok(None);
+    }
     // Even a committed result does not establish that its process exited.
     // Keep reservations occupied until a real process observation settles them.
     let unknown: bool = db.query_row(
@@ -1415,6 +1425,10 @@ fn recover_task_tx(
     if archive_fenced {
         return Ok(None);
     }
+    // A legacy build could leave an answered close-as-is card in RECOVERING.
+    // Apply that exact, still-current owner decision before any tree re-check or
+    // recovery stop can create another question. The helper is transactional and
+    // idempotent; conflicting steering, comments, and reopened tasks do not bind.
     let outside_unknown:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=?
             AND operation IN ('outside_command','outside_write','command_run','project_write','project_edit','project_mkdir','project_delete','project_skill_link','draft_write','external_call') AND json_extract(result_json,'$.complete') IS NOT 1 AND json_extract(result_json,'$.status') IS NOT 'complete' AND json_extract(result_json,'$.settled') IS NOT 1)",
             [&task],|r|r.get(0))?;
@@ -2683,6 +2697,7 @@ mod restart_tests {
             })
             .unwrap()
     }
+
     /// Owner store 2026-11-26 (t_1a47c7660a94): a completed node with an empty
     /// `result_json` made recovery fail with `storage_unavailable` on every start.
     #[test]
