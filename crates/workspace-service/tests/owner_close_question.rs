@@ -229,12 +229,31 @@ async fn run_close_case(normal_post_verification: bool, planning: bool, stale: b
                 |row| row.get(0),
             )?;
             assert_eq!(questions, 1);
-            let replans: i64 = db.query_row(
-                "SELECT count(*) FROM runtime_events WHERE task_id='r1' AND type IN ('TASK_REOPENED','PLAN_CREATED','REVIEW_STARTED','REPLAN_REQUEST_ACCEPTED')",
-                [],
-                |row| row.get(0),
+            let answer: i64 = db.query_row(
+                "SELECT id FROM runtime_events WHERE task_id='r1' AND type='USER_ANSWER_RECEIVED'",
+                [], |row| row.get(0),
             )?;
-            assert_eq!(replans, 0);
+            let restarted_work: Vec<String> = db.prepare(
+                "SELECT type FROM runtime_events WHERE task_id='r1' AND id>? AND type IN (
+                    'TASK_REOPENED','PLAN_CREATED','PLAN_ACCEPTED','PLAN_AMENDED','REPLAN_REQUEST_ACCEPTED',
+                    'REVIEW_STARTED','VERIFICATION_STARTED','VERIFICATION_PASSED','VERIFICATION_FAILED',
+                    'ASSIGNMENT_CREATED','SYNTHESIS_SUBMITTED','SYNTHESIS_RUNTIME_COMPOSED',
+                    'RETURNED_TO_COORDINATOR','USER_QUESTION_REQUESTED') ORDER BY id"
+            )?.query_map([answer], |row| row.get(0))?.collect::<Result<_, _>>()?;
+            assert!(restarted_work.is_empty(), "unexpected work after the owner closed the task: {restarted_work:?}");
+            if normal_post_verification {
+                let retained: (String, String) = db.query_row(
+                    "SELECT v.payload_json,p.payload_json FROM runtime_events p JOIN runtime_events v
+                     ON v.id=json_extract(p.payload_json,'$.verification_event') AND v.task_id=p.task_id
+                     WHERE p.task_id='r1' AND p.type='VERIFIED_OUTCOMES_PENDING'
+                       AND v.type='VERIFICATION_PASSED' AND v.id<p.id AND p.id<?",
+                    [answer], |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let verified: serde_json::Value = serde_json::from_str(&retained.0)?;
+                let deferred: serde_json::Value = serde_json::from_str(&retained.1)?;
+                assert_eq!(verified, json!({"revision":26,"revision_digest":"a".repeat(64)}));
+                assert_eq!(deferred["outcomes"], json!([{"id":"cleanup","status":"deferred"}]));
+            }
             let nodes: i64 = db.query_row(
                 "SELECT count(*) FROM runtime_nodes WHERE task_id='r1'",
                 [],
