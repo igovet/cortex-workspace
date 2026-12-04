@@ -434,7 +434,7 @@ export function StepRow(props: { view: StepView; taskId: string; tone?: string; 
     <Show when={report()}>{id => <span class="step-t"><ToolReport id={id()} taskId={props.taskId} inert /></span>}</Show>
     <Show when={props.view.target && props.view.target !== report()}>
       <Show when={linked()} fallback={<span class="step-t"><ToolWords text={props.view.target} taskId={props.taskId} inert /></span>}>
-        <FileContext path={detail()!.path!} source={file.source}><button class="lnk step-t" onClick={() => void file.open(detail()?.path)} aria-label={`Open ${props.view.target} in Code`}>{maskSecrets(props.view.target)}</button></FileContext>
+        <FileContext path={detail()!.path!} source={file.source}><button class="lnk step-t" onClick={() => void file.open(detail()?.path)} aria-label={`Open ${maskSecrets(props.view.target)} in Code`}>{maskSecrets(props.view.target)}</button></FileContext>
       </Show>
     </Show>
     <Show when={detail()?.batchNotice && !detailFailed(detail())}><span class="step-r">More to read</span></Show>
@@ -465,8 +465,8 @@ export function StepRow(props: { view: StepView; taskId: string; tone?: string; 
         active={props.active} pending={props.pending} commandRef={props.commandRef} fallbackCommand={props.fallbackCommand} />
     </Show>;
   };
-  return <div class="step tool-step" classList={{ "command-step": props.view.kind === "shell" }}>
-    <Show when={expandable()} fallback={<><div class="step-row">{row()}</div><Show when={file.error()}><div class="step-sub" role="alert">{file.error()}</div></Show></>}>
+  return <div class="step tool-step">
+    <Show when={expandable()} fallback={<><div class="step-row" tabIndex={linked() ? undefined : 0}>{row()}</div><Show when={file.error()}><div class="step-sub" role="alert">{file.error()}</div></Show></>}>
       <Show when={editPath()} fallback={toggle()}>{path =>
         <FileContext path={path()} source={file.source}>{toggle()}</FileContext>
       }</Show>

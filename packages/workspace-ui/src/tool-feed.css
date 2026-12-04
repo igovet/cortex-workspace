@@ -4,12 +4,11 @@
 .fold-block > .steps { margin-inline-start: 6px; padding: 2px 0 2px 16px; border-inline-start: 1px solid var(--line); max-height: none; overflow: visible; }
 .step.tool-step > .step-row, .step.tool-step > [data-link-actions] > .step-row { align-items: baseline; gap: 10px; min-height: 28px; padding: 4px 8px; margin-inline-start: -8px; line-height: 1.5; }
 .tool-step .step-row .i { flex: none; align-self: center; }
-.tool-step .step-l { flex: none; max-width: 35%; overflow-wrap: anywhere; color: var(--fg-2); }
-.tool-step .step-row .step-t { color: var(--fg); font: 12.5px/1.5 var(--mono); white-space: normal; overflow-wrap: anywhere; }
-.tool-step .step-row[aria-expanded="false"] .step-l { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.tool-step .step-row[aria-expanded="false"] .step-t, .tool-step.command-step .step-row .step-t { flex: 1 1 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tool-step .step-row[aria-expanded="false"] .step-r, .tool-step.command-step .step-row .step-r { flex: none; white-space: nowrap; }
-.tool-step .step-r { color: var(--fg-3); flex: 0 1 auto; min-width: min-content; overflow-wrap: break-word; }
+.tool-step .step-l, .tool-step .step-row .step-t { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tool-step .step-l { flex: 0 1 auto; max-width: 35%; color: var(--fg-2); }
+.tool-step .step-row .step-t { flex: 1 1 0; color: var(--fg); font: 12.5px/1.5 var(--mono); }
+.tool-step .step-row:is([aria-expanded="true"], :not([aria-expanded]):focus-within) :is(.step-l, .step-t), .fold-block .fold[aria-expanded="true"] .fold-t { white-space: normal; overflow-wrap: anywhere; }
+.tool-step .step-r { color: var(--fg-3); flex: none; white-space: nowrap; }
 .tool-step .step-r:empty { display: none; }
 .tool-step .ws-step-detail { border: 0; padding: 2px 0; gap: 6px; }
 .tool-step .step-sub { padding-inline-start: 14px; }
