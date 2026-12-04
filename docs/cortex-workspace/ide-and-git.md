@@ -38,7 +38,7 @@ Any project that is a Git checkout, linked worktrees included, is detected autom
 
 In the Git checkout menu, choose a local branch under **Other branches** to inspect its committed history and files. The preview shows the latest 100 commits, directories with up to 500 entries, and regular UTF-8 files up to 256 KiB. It reads the selected commit and leaves the current working tree and index untouched. If the branch moves while the preview is open, reopen it to read the new commit.
 
-A missing historical worktree or retained source revision is reported in the affected task’s Changes view. When diff previews exceed the reply size limit, Workspace drops the hunks and keeps the file names and change counts.
+A missing historical worktree or retained source revision is reported in the affected task’s Changes view. When the aggregate diff exceeds the reply size limit, Workspace drops the hunks while keeping file names and change counts. Opening one of those files requests its retained diff on demand through `task.diff`; the response is shown only when the task’s base revision and checkout identity still match. If that read is unavailable or still too large, the Changes view keeps the explicit reason and directs the owner to Git.
 
 The file list and diff in **Changes** scroll independently. Use the wheel over the list to browse files or over the diff to read more lines. In **Split**, horizontal scrolling lets you read the end of a long line. The scrollbars are hidden in the standard theme and use the system appearance in high-contrast mode.
 

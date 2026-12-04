@@ -374,6 +374,15 @@ sprints, unsent queue and review comments) live in the service's private state a
 adapter rows through journaled cleanup and attempts SQLite space reclamation. Active or unknown executions
 are protected; unmerged work requires the owner decision. See [task execution](local-task-execution.md).
 
+`task.diff` is an owner read for one retained task path. It accepts a registered
+`taskId` and checkout-relative `path`, validates the path, and reuses the task's
+recorded base and worktree identity. It returns one bounded file diff or an
+explicit reason when Git, the task checkout, or the recorded revision cannot be
+confirmed, or when that file still exceeds the display limit. It never
+materializes the complete task diff or changes the checkout. The Changes view
+can therefore show names and counts first and read one file only when the owner
+opens it.
+
 **Local Git and review facts.** `repo.snapshot` and `product.read` expose `hasGit`. A non-Git snapshot still contains the project file tree and its main-folder checkout; Git-only controls must not be inferred from a non-null snapshot. Initialize explicitly through `machine.call {op:"git", projectId, params:{action:"git_init"}}`; the service also accepts the project-scoped `op:"git_init"` alias. This only runs `git init`, refuses an existing repository and returns `{done:true, hasGit:true}`. A native bridge with a closed operation list must allow the alias before using it; the existing `git` route avoids needing that extra bridge operation. No commit, remote, account configuration or task start is implied. `product.read.tasks[taskId].reviewActions` exposes the owner review gate; see [review behavior](local-task-execution.md#integration-and-conflicts). These helper facts are reread independently of runtime projection versions.
 
 **Mutation envelope.** `{protocol:{major,minor}, requestId, projectId, actorId, operation, target, expectedVersion, ownerEpoch, payload}`. `expectedVersion` is 0 for creation and a positive per-entity version afterwards. `ownerEpoch` is required for execution and decision authority and is null before ownership exists. The service derives the actor from the authenticated local peer, so client JSON cannot choose another actor. Public sequence numbers, versions and epochs are decimal strings. Result Accept sends `results.get.version` (the UI's `sourceVersion`) with the reviewed digest to `product.task`; the displayed result sequence is not that source version. The persisted acceptance retains the source version. Board and detail reads keep the saved `acceptance.version` and `acceptance.digest` unchanged and can add `acceptance.displayVersion`, the task-local result ordinal used by labels only. Consent to Automatic finish after manual acceptance still binds the exact result version and digest. A rerun that records a technical blocker still changes evidence: refresh the source version before accepting. Control replies with a refusal outcome and message are not successful no-ops.
