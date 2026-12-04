@@ -328,10 +328,9 @@ pub fn run(channel: &Channel, backend: &str, phase: &str, close_cycles: u32) -> 
         let click = |name: &str, expect: &str, roles: &[&str], contains: bool| -> Res<()> {
             input.click(name, roles, contains)?;
             wait(&format!("response to {name}"), || {
-                if name == "Inbox" {
-                    input.has("Inbox", &["heading"])
-                } else {
-                    input.seen(expect)
+                match name {
+                    "Inbox" | "Profiles" => input.has(expect, &["heading"]),
+                    _ => input.seen(expect),
                 }
             })?;
             emit(
@@ -348,7 +347,7 @@ pub fn run(channel: &Channel, backend: &str, phase: &str, close_cycles: u32) -> 
         if phase == "cold-start" || phase == "incident" {
             click("Settings", "Back to workspace", &["link"], false)?;
             click("Orchestration", "Coordinator", &["link"], false)?;
-            click("Profiles", "SAVED PROFILES", &["link"], false)?;
+            click("Profiles", "Saved profiles", &["link"], false)?;
             wait("six profiles with default active in Settings", || {
                 Ok(profiles_visible(&input.nodes()?))
             })?;
@@ -1064,7 +1063,7 @@ fn journey_phase(
         ("Voice input", "Voice input"),
         ("Shortcuts", "Shortcuts"),
         ("All machines", "Machines"),
-        ("Overview", "OPEN MACHINE SETTINGS"),
+        ("Overview", "Open machine settings"),
         // The bare Orchestration link intentionally opens the Defaults page.
         ("Orchestration", "Defaults"),
         ("Defaults", "Defaults"),
