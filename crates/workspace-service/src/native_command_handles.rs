@@ -502,10 +502,14 @@ pub(super) fn settle(
     } else {
         Some("worktree_binding_invalid".to_owned())
     };
-    let mut value = json!({"tool_call_ref":h["reference"],"argv":h["argv"],"cwd":h["cwd"],
+    let safe_argv = h["argv"].as_array().map(|argv| Value::Array(argv.iter().map(|arg|
+        arg.as_str().map_or_else(|| arg.clone(), |text| json!(crate::machine::redact_display_text(text)))
+    ).collect())).unwrap_or_else(|| h["argv"].clone());
+    let safe_output = crate::machine::redact_display_text(&String::from_utf8_lossy(&prefix));
+    let mut value = json!({"tool_call_ref":h["reference"],"argv":safe_argv,"cwd":h["cwd"],
         "profile":h["profile"],"access_mode":h["mode"],"revision_digest":revision,
         "exit_code":code,"signal":signal,"failure":failure,"settled":true,
-        "complete":failure.is_none()&&code.is_some(),"output":String::from_utf8_lossy(&prefix),
+        "complete":failure.is_none()&&code.is_some(),"output":safe_output,
         "output_truncated":size>65536,"byte_count":size,"large_output_id":h["id"]});
     let outside = h["profile"] == "outside_confirmed";
     let late = if outside {
@@ -599,7 +603,7 @@ pub(super) fn settle(
             else {crate::native_change_set::incomplete("settled_without_listing")});
         crate::native_change_set::add(&mut observation,&changes);
         lifecycle::event_tx(db,task,"NATIVE_COMMAND_FINISHED",json!({"receipt":{
-            "tool_call_ref":h["reference"],"argv":h["argv"],"observation":observation}}))?;
+            "tool_call_ref":h["reference"],"argv":value["argv"],"observation":observation}}))?;
         if outside {
             lifecycle::event_tx(db,task,"NATIVE_OUTSIDE_SETTLED",json!({"channel_id":actor,
                 "operation":"outside_command","request_key":key,"mode":h["mode"],
