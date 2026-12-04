@@ -1135,6 +1135,39 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
     }
     let mut details = evidence(db, task, revision, reason)?;
     let count = count(db, task)?;
+    if reason == "project_unobservable_too_many_paths" {
+        // A path-cap refusal is a deterministic observation blocker. Ask the
+        // owner before planning can create another revision. An owner retry
+        // re-enters the same native probe once, and a second identical refusal
+        // returns here with a fresh factual count.
+        waits::cancel_tx(db, task, None, "automatic_stop", "cancelled")?;
+        domain::cancel_nodes_tx(db, task, "automatic_stop")?;
+        domain::revoke_tx(db, task, None)?;
+        let observed = native_driver_stopped_count(db, task, reason)?;
+        let (history, _, _) = guard::observe_tx(
+            db,
+            task,
+            "stop",
+            "",
+            reason,
+            json!({"stop":reason,"observed":observed}),
+            false,
+            |_| Verdict::Break { action: "ask_owner" },
+        )?;
+        let ru = domain::task_language_tx(db, task)? == "ru";
+        let name = task_name(db, task)?;
+        let text = if ru {
+            format!("Задача «{name}» остановлена: наблюдение проекта превысило лимит путей. Подтверждённых остановок драйвера: {observed}. Уточните область проекта или выберите повторную проверку.")
+        } else {
+            format!("Task \"{name}\" stopped because project observation exceeded the path limit. Confirmed driver stops: {observed}. Narrow the project scope or choose a single retry.")
+        };
+        let attempt = question_attempt(db, task, &history.key)?;
+        details["path_observation"] = json!({"reason":reason,"driver_stops":observed});
+        details["switch_coordinator"] = json!(false);
+        return runtime_question_tx(
+            db, task, revision, reason, &history, &[], details, &text, attempt, ru,
+        );
+    }
     let unknown = reason.ends_with("outcome_unknown") || reason.ends_with("unconfirmed");
     if unknown {
         // Recorded for the coordinator; the effects are settled for re-verification
@@ -1830,29 +1863,6 @@ pub(crate) fn replan_limit_question_tx(
     revision: i64,
     observed: i64,
 ) -> CoreResult<Value> {
-    // For project observation failures, disclose the number of concrete native
-    // driver stops in this execution. The caller's replan budget is an internal
-    // guard and must not be presented as evidence (for example, 8 stops must
-    // remain 8 rather than becoming the estimated ninth attempt).
-    let project_observation_failed: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_tasks WHERE task_id=?
-             AND blocker='project_unobservable_too_many_paths')
-         OR EXISTS(SELECT 1 FROM runtime_events
-             WHERE task_id=? AND (json_extract(payload_json,'$.blocker')=?
-               OR json_extract(payload_json,'$.reason')=?))",
-        (
-            task,
-            task,
-            "project_unobservable_too_many_paths",
-            "project_unobservable_too_many_paths",
-        ),
-        |row| row.get(0),
-    )?;
-    let observed = if project_observation_failed {
-        native_driver_stopped_count(db, task, "project_unobservable_too_many_paths")?
-    } else {
-        observed
-    };
     let key = super::loop_guard::key("replan_no_forward_progress", "", "handoff");
     let history = super::loop_guard::history(db, task, &key, false)?;
     let ru = domain::task_language_tx(db, task)? == "ru";

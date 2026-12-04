@@ -727,7 +727,8 @@ pub fn owner_pause_tx(
                     [task],
                     |r| r.get(0),
                 )
-                .optional()?;
+                .optional()?
+                .flatten();
             if bound_epoch.is_some_and(|epoch| epoch != owner.epoch) {
                 return refuse("stale_epoch");
             }
