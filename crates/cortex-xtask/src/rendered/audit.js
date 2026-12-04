@@ -50,7 +50,15 @@ for (const el of document.querySelectorAll("body, body *")) {
   if (el.matches("input, textarea, select, button") && !(el.type === "checkbox" || el.type === "radio")) {
     if (["outset", "inset"].includes(s.borderTopStyle) || (el.matches("select") && s.appearance !== "none") || s.appearance === "button" || s.appearance === "push-button") native.push(`${name(el)} ${s.appearance} ${s.borderTopStyle}`);
   }
-  for (const m of s.boxShadow.matchAll(/(?:rgba?\([^)]*\)|color\([^)]*\))\s+(-?[\d.]+)px\s+(-?[\d.]+)px\s+([\d.]+)px/g)) { const blur = +m[3]; if (blur > 0) shadows.push(blur); }
+  const recordShadow = (style, pseudo = "") => {
+    if (style.boxShadow !== "none" || style.textShadow !== "none" || style.filter.includes("drop-shadow(")) shadows.push(name(el) + pseudo);
+  };
+  recordShadow(s);
+  for (const pseudo of ["::before", "::after"]) {
+    const style = getComputedStyle(el, pseudo);
+    if (style.content !== "none" && style.content !== "normal") recordShadow(style, pseudo);
+  }
+  if (el.matches("dialog[open], [popover]:popover-open")) recordShadow(getComputedStyle(el, "::backdrop"), "::backdrop");
   if (el.matches("a, button, [role=tab], [role=menuitem]") && /theme/i.test(`${el.title} ${el.getAttribute("aria-label") ?? ""} ${el.textContent}`)) themed.push(name(el));
   if (el.matches(".btn, .nav, .chip, .snav") && el.scrollWidth > el.clientWidth + 1 && !el.querySelector(".trunc") && !el.classList.contains("trunc")) clipped.push(name(el));
 }
@@ -77,4 +85,4 @@ const ui = {
   strips: [...document.querySelectorAll(".main .strip")].filter(seen).map(el => [name(el), box(el).y, box(el).h]),
   icons: icons.length, plainIcons, plainIconDetail, userSelect: css(document.body).webkitUserSelect,
 };
-return JSON.stringify({ page, chrome, fonts, ui, unknown: [...unknown].slice(0, 30), light: light.slice(0, 12), native: native.slice(0, 12), maxShadow: Math.max(0, ...shadows), themed: themed.slice(0, 8), dashes: dashes.slice(0, 12), clipped: clipped.slice(0, 12) });
+return JSON.stringify({ page, chrome, fonts, ui, unknown: [...unknown].slice(0, 30), light: light.slice(0, 12), native: native.slice(0, 12), shadows: shadows.slice(0, 12), themed: themed.slice(0, 8), dashes: dashes.slice(0, 12), clipped: clipped.slice(0, 12) });

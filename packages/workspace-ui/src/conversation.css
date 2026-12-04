@@ -709,7 +709,7 @@ html[data-shell="phone"] .task-conversation .dock .qrow[data-q] { flex-wrap: now
 html[data-shell="phone"] .task-conversation [data-question-form] .dc-answer > .mc-effect { min-height: 44px; }
 html[data-shell="phone"] .composer.mc.mc-chat .mc-send:not(.mc-send-text) {
   background: transparent;
-  box-shadow: none;
+  border: 0;
   position: relative;
   isolation: isolate;
 }

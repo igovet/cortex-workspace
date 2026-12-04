@@ -157,7 +157,6 @@ html[data-shell="phone"] .ws-drawer .sb-h { height: auto; min-height: 44px; padd
   border-radius: var(--r-ctl);
   color: var(--fg);
   background: var(--bg-raised);
-  box-shadow: var(--shadow-menu);
 }
 .compact-web-actions::backdrop { background: transparent; }
 .compact-tab-row { display: flex; gap: 4px; }

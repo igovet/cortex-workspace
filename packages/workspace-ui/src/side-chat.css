@@ -1,5 +1,5 @@
 /* The task side chat: a floating panel above the work, never a modal, so the task stays usable beside it. */
-.sidechat { position: fixed; z-index: 44; display: flex; flex-direction: column; min-width: 0; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--bg-raised); box-shadow: var(--shadow-menu); overflow: hidden; }
+.sidechat { position: fixed; z-index: 44; display: flex; flex-direction: column; min-width: 0; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--bg-raised); overflow: hidden; }
 .sidechat-head { display: flex; align-items: center; gap: 6px; flex: none; height: 38px; padding: 0 6px 0 12px; border-bottom: 1px solid var(--line); cursor: grab; user-select: none; touch-action: none; }
 .sidechat-head:active { cursor: grabbing; }
 .sidechat-title { font-weight: 500; font-size: var(--t-sec); white-space: nowrap; }
@@ -21,7 +21,7 @@
 .sidechat-form textarea.inp { width: 100%; min-height: 52px; max-height: 140px; }
 .sidechat-actions { display: flex; justify-content: flex-end; gap: 6px; }
 .sidechat-grip { position: absolute; right: 0; bottom: 0; width: 16px; height: 16px; cursor: nwse-resize; touch-action: none; background: linear-gradient(135deg, transparent 50%, var(--line-ctl) 50%, var(--line-ctl) 60%, transparent 60%, transparent 75%, var(--line-ctl) 75%, var(--line-ctl) 85%, transparent 85%); }
-.sidechat-pill { position: fixed; right: 16px; bottom: 16px; z-index: 44; display: flex; align-items: center; gap: 2px; padding: 2px; border-radius: 10px; background: var(--bg-raised); box-shadow: var(--shadow-menu); }
+.sidechat-pill { position: fixed; right: 16px; bottom: 16px; z-index: 44; display: flex; align-items: center; gap: 2px; padding: 2px; border-radius: 10px; background: var(--bg-raised); border: 1px solid var(--line-strong); }
 .sidechat-pill-open { gap: 6px; }
 /* On a phone the chat is a bottom sheet: the whole width, no drag or resize. */
 .sidechat.sidechat-sheet { left: 0; right: 0; bottom: 0; top: auto; width: auto; height: min(70vh, 560px); border-radius: 12px 12px 0 0; padding-bottom: env(safe-area-inset-bottom); }

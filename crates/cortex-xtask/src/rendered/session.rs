@@ -17,7 +17,6 @@ pub(super) const WAYLAND_NAME: &str = "cw-full-wayland";
 // The accepted stylesheet's values, read again from the app itself on every audit.
 const TITLEBAR_H: f64 = 44.0;
 const CHEVRON_MAX: f64 = 34.0;
-const SHADOW_BLUR_MAX: f64 = 8.0;
 /// The first system face in the interface stack of Concept E.
 pub const DESIGN_FONT: &str = "Inter";
 // What a dying process leaves on stderr, counted by name. Message bodies are never retained.
@@ -165,8 +164,11 @@ pub fn judge(report: &Value) -> Vec<String> {
             wrong.push(name.into());
         }
     }
-    if num(report, "maxShadow") > SHADOW_BLUR_MAX {
-        wrong.push("strong_shadow".into());
+    if !at(report, "shadows")
+        .and_then(Value::as_arr)
+        .is_some_and(|items| items.is_empty())
+    {
+        wrong.push("workspace_shadows".into());
     }
     if num(report, "ui.plainIcons") > 0.0 {
         wrong.push("icon_lost_its_mask".into());
@@ -888,7 +890,7 @@ pub(super) fn audit(run_: &mut Run, st: &mut Stack, label: &str, theme: &str) ->
                 ("win_buttons", g("chrome.winButtons")),
                 ("faces", g("fonts.faces")),
                 ("loaded", g("fonts.loaded")),
-                ("shadow_blur_max", g("maxShadow")),
+                ("shadows", g("shadows")),
                 ("strips", g("ui.strips")),
                 ("main", g("ui.mainText")),
                 ("classes_without_a_rule", g("unknown")),
@@ -1597,7 +1599,7 @@ mod tests {
             r#"{{"page":{{"theme":"dark","surface":"{theme_surface}","viewport":[1440,900],"html":"{theme_surface}","body":"{theme_surface}","root":"{theme_surface}","rootBox":{{"x":0,"y":0,"w":1440,"h":900}},"htmlBox":{{"x":0,"y":0,"w":1440,"h":900}},"bodyBox":{{"x":0,"y":0,"w":1440,"h":900}},"bodyMargin":"0px","scroll":[1440,900]}},
             "chrome":{{"barBox":{{"x":0,"y":0,"w":1440,"h":44}},"outside":[],"overlaps":[],"controls":8,"winGroups":1,"winButtons":3,"winHidden":false,"split":null}},
             "fonts":{{"stack":"{font}","faces":{{"{font}":12}},"metrics":{{"bundledValid":true,"sansLatin":{{"valid":true}},"sansCyrillic":{{"valid":true}},"serifLatin":{{"valid":true}},"serifCyrillic":{{"valid":true}},"monoLatin":{{"valid":true}},"monoCyrillic":{{"valid":true}}}}}},
-            "ui":{{"plainIcons":0,"userSelect":"text"}},"light":[],"native":[],"dashes":[],"clipped":[],"maxShadow":4}}"#
+            "ui":{{"plainIcons":0,"userSelect":"text"}},"light":[],"native":[],"dashes":[],"clipped":[],"shadows":[]}}"#
         ))
         .unwrap()
     }
@@ -1611,11 +1613,11 @@ mod tests {
                 && wrong.contains(&"text_in_a_fallback_face".to_string())
         );
         let mut broken = report("Inter", "rgb(27, 26, 24)");
-        broken.set("maxShadow", n(12));
+        broken.set("shadows", arr(vec![s("button")]));
         broken.set("dashes", arr(vec![s("span.x")]));
         let wrong = judge(&broken);
         assert!(
-            wrong.contains(&"strong_shadow".to_string())
+            wrong.contains(&"workspace_shadows".to_string())
                 && wrong.contains(&"dash_stands_for_missing_data".to_string())
         );
     }

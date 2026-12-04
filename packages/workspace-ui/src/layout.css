@@ -63,7 +63,7 @@
   [data-whole][role="button"] { cursor: pointer; }
   /* Everywhere, not only in a bar: a control that cannot be used still looks like a control. A busy one keeps its own fill. */
   .btn:is([aria-disabled="true"], [disabled]):not([data-busy]) { opacity: 1 !important; color: var(--fg-3) !important; }
-  :is(.btn-primary, .btn-danger):is([aria-disabled="true"], [disabled]):not([data-busy]) { background: var(--bg-input) !important; box-shadow: inset 0 0 0 1px var(--line-ctl) !important; }
+  :is(.btn-primary, .btn-danger):is([aria-disabled="true"], [disabled]):not([data-busy]) { background: var(--bg-input) !important; border: 1px solid var(--line-ctl) !important; }
 
   /* 5. ReasonSlot: one per bar, at most two lines, which always fit inside the bar. */
   .l-reason { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; min-width: 0; text-align: end; font-size: var(--t-cap); line-height: 16px; color: var(--fg-2); overflow-wrap: anywhere; }

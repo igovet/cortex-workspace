@@ -44,6 +44,11 @@ html:not([data-keyboard]) [data-placed-focus] { --focus-line: 1px solid var(--fg
 .ws-terminal { height: clamp(176px, 28vh, 360px); overflow: hidden; }
 .terminal-screen { flex: 1 1 auto; min-height: 0; min-width: 0; padding: 6px 10px; overflow: hidden; }
 .terminal-screen .xterm.terminal { display: block; flex: none; height: 100%; border: 0; background: transparent; }
+/* xterm draws its own scroll shadows and generates a box-shadow for its bar cursor. */
+.terminal-screen .xterm-scrollable-element > .shadow { box-shadow: none !important; }
+.terminal-screen .xterm-cursor.xterm-cursor-bar { box-shadow: none !important; border-inline-start: 1px solid var(--fg); }
+@keyframes ws-terminal-bar-blink { 50% { border-inline-start-color: transparent; } }
+.terminal-screen .xterm-rows.xterm-focus .xterm-cursor-bar.xterm-cursor-blink { animation-name: ws-terminal-bar-blink !important; }
 .terminal-error { flex: none; padding: 2px 10px; font-size: 12px; color: var(--warn); }
 .terminal-status { flex: none; font-size: 12px; }
 
@@ -103,7 +108,7 @@ html:not([data-keyboard]) [data-placed-focus] { --focus-line: 1px solid var(--fg
 .col-b, .ws-list { position: relative; }
 .v-inner { position: relative; flex: none; display: flex; flex-direction: column; }
 .ws-list { display: block; flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; padding: 0 12px; }
-.ws-list .lrow { border-top: 0; box-shadow: inset 0 1px 0 var(--line); }
+.ws-list .lrow { border-top: 1px solid var(--line); border-inline-start: 2px solid transparent; }
 .lrow-shell { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
 .lrow[aria-current="true"] { background: var(--bg-selected); }
 .ws-list-h { display: flex; align-items: center; gap: 8px; height: 42px; margin: 0; padding-top: 14px; font-size: var(--t-sec); font-weight: 500; }
@@ -152,7 +157,7 @@ dialog.ws-picker { height: min(460px, 64vh); border: 1px solid var(--line-strong
 .ws-keys { grid-template-columns: 150px minmax(0, 1fr); }
 
 /* Rejected actions float above the layout, so nothing moves, and they never take focus. */
-.ws-receipt { position: fixed; left: 50%; bottom: 20px; z-index: 40; transform: translateX(-50%); max-width: min(560px, calc(100vw - 48px)); padding: 8px 12px; border-radius: var(--r-menu); background: var(--bg-raised); box-shadow: var(--shadow-menu); font-size: var(--t-sec); line-height: 18px; color: var(--fg); }
+.ws-receipt { position: fixed; left: 50%; bottom: 20px; z-index: 40; transform: translateX(-50%); max-width: min(560px, calc(100vw - 48px)); padding: 8px 12px; border-radius: var(--r-menu); background: var(--bg-raised); border: 1px solid var(--line-strong); font-size: var(--t-sec); line-height: 18px; color: var(--fg); }
 .ws-live, .ws-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* Task session. The mockups keep state in body data attributes; the app sets the same ones, so their layout rules apply as is. */
@@ -239,7 +244,7 @@ input.chk { display: inline-block; min-height: 0; }
 /* The team bar: one opaque strip pinned in the dock directly above the composer, never part of the scrolling feed. The worker at
    work leads it; the whole list opens as a top-layer menu, so opening it moves neither the feed nor the composer. */
 .ws-team { container: team / inline-size; display: flex; align-items: center; gap: 8px; min-width: 0; height: 36px; margin-bottom: 6px; padding: 0 4px 0 6px;
-  border: 1px solid var(--line-strong); border-radius: var(--r-card); background: var(--bg-raised); box-shadow: var(--shadow-float); font-size: var(--t-sec); }
+  border: 1px solid var(--line-strong); border-radius: var(--r-card); background: var(--bg-raised); font-size: var(--t-sec); }
 .ws-team-lead { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; height: 28px; padding: 0 6px; border-radius: var(--r-ctl); text-align: left; }
 .ws-team-lead:hover { background: var(--bg-hover); }
 .ws-team-role { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; white-space: nowrap; }
@@ -260,7 +265,7 @@ input.chk { display: inline-block; min-height: 0; }
 @media (max-width: 1200px) { .ws-team-pop .wrow { grid-template-columns: 18px minmax(0, 1fr) max-content max-content; } .ws-team-pop .wrow > .route { display: none; } }
 /* The follow pill floats over the feed. In the dark theme a light primary pill would be the one bright block on the screen, so it
    takes the raised control surface like every other control there; the light theme keeps the approved primary pill. */
-:root:not([data-theme="light"]) .new-pill { background: var(--bg-input); color: var(--fg); box-shadow: var(--shadow-float), 0 0 0 1px var(--line-ctl); }
+:root:not([data-theme="light"]) .new-pill { background: var(--bg-input); color: var(--fg); border: 1px solid var(--line-ctl); }
 :root:not([data-theme="light"]) .new-pill:hover { background: color-mix(in srgb, var(--bg-input) 88%, var(--fg)); }
 .composer textarea:disabled { cursor: default; }
 /* The tallest a growing field gets, as a share of the window so a short one keeps its controls and conversation. */
@@ -533,9 +538,6 @@ dialog.ws-attachment-overlay {
 .ws-steps-row { gap: 6px; }
 .ws-step-line { width: 18px; height: 1px; }
 
-/* The owner asked for shadows that can barely be seen. Surfaces keep their edge from the line, not from a shadow. */
-:root, [data-theme="dark"], [data-theme="light"] { --shadow-float: 0 1px 2px rgba(0, 0, 0, .06); --shadow-menu: 0 2px 6px rgba(0, 0, 0, .08), 0 0 0 1px var(--line-strong); }
-
 /* New task */
 .ws-inline { grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px; }
 .ws-other { grid-column: 2; }
@@ -592,9 +594,9 @@ html[data-shell="phone"] .set-prof { --prof-h: 32px; }
 .ws-errline:not(:has(.ws-err)) { display: none; }
 .ws-num { width: 110px; }
 /* A help button always has a fill and an edge, as its neighbours do, so its "?" never reads as a stray character. */
-.ws-hint { position: relative; display: inline-flex; align-items: center; justify-content: center; flex: none; width: 16px; height: 16px; margin-left: 5px; border-radius: 50%; background: var(--bg-input); box-shadow: inset 0 0 0 1px var(--line-ctl); font-size: 11px; font-weight: 500; line-height: 1; color: var(--fg-2); }
+.ws-hint { position: relative; display: inline-flex; align-items: center; justify-content: center; flex: none; width: 16px; height: 16px; margin-left: 5px; border-radius: 50%; background: var(--bg-input); border: 1px solid var(--line-ctl); font-size: 11px; font-weight: 500; line-height: 1; color: var(--fg-2); }
 /* In a bar or a control row it is a control of the row's own size, beside the run mode switch or a choice. */
-:is(.l-toolbar, .l-bar) .ws-hint { width: var(--ctl-h, 28px); height: var(--ctl-h, 28px); margin: 0; border-radius: var(--r-ctl); box-shadow: none; font-size: var(--t-sec); }
+:is(.l-toolbar, .l-bar) .ws-hint { width: var(--ctl-h, 28px); height: var(--ctl-h, 28px); margin: 0; border-radius: var(--r-ctl); border: 0; font-size: var(--t-sec); }
 :is(.l-toolbar, .l-bar) .ws-hint::before { inset: 0; border-radius: inherit; }
 /* The circle and its box stay 16 px, so nothing beside it moves; a press lands anywhere in the 24 px circle around it. */
 .ws-hint::before { content: ""; position: absolute; inset: -4px; border-radius: 50%; }
@@ -736,7 +738,7 @@ a[href]:not([role="tab"]), input, textarea, [contenteditable="true"] { -webkit-u
 .task-row.in-sprint { padding-inline-start: 30px; }
 .sb-view-head { height: auto; min-height: 36px; padding-bottom: 4px; gap: 8px; }
 .sb-view-head .seg { white-space: nowrap; }
-.sb-view-head .seg > [aria-pressed="true"] { background: var(--bg-canvas); color: var(--fg); box-shadow: 0 0 0 1px var(--line-strong); }
+.sb-view-head .seg > [aria-pressed="true"] { background: var(--bg-canvas); color: var(--fg); border-color: var(--line-strong); }
 .task-row .sig { max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-row .sb-sprint-progress { max-width: 65%; }
 /* The sidebar never scrolls sideways: a long title or status is cut with an ellipsis inside its row. */
@@ -1424,12 +1426,12 @@ button.step-t { text-align: left; font: inherit; }
 /* Queue beside the plane: lit while messages are queued. What it does is read from a small label while a pointer rests on it
    or the keyboard reaches it; a touch screen has neither and shows the queue itself. */
 .mc-delivery { position: relative; display: inline-flex; flex: none; }
-.mc .c-bar .mc-delivery > .ib[aria-pressed="true"] { background: var(--bg-selected); color: var(--fg); box-shadow: inset 0 0 0 1px var(--line-strong); }
+.mc .c-bar .mc-delivery > .ib[aria-pressed="true"] { background: var(--bg-selected); color: var(--fg); border: 1px solid var(--line-strong); }
 .ws-tooltip-host { display: contents; }
 .ws-tooltip[popover] {
   position: fixed; inset: auto; z-index: 60; margin: 0; box-sizing: border-box;
   width: max-content; min-width: 0; max-width: min(320px, calc(100vw - 16px)); padding: 4px 8px;
-  border-radius: var(--r-ctl); background: var(--bg-raised); color: var(--fg); box-shadow: var(--shadow-menu);
+  border-radius: var(--r-ctl); background: var(--bg-raised); color: var(--fg);
   font-size: 12px; line-height: 16px; overflow-wrap: anywhere; pointer-events: none;
 }
 .ws-tooltip[hidden], html[data-shell="phone"] .ws-tooltip { display: none; }
@@ -1476,10 +1478,10 @@ button.step-t { text-align: left; font: inherit; }
 .mc-mirror .md-code-span { border-radius: 4px; background: var(--md-chip); }
 .mc-mirror .md-link { color: var(--primary); text-decoration: underline; text-underline-offset: 2px; }
 .mc-mirror .md-hr { background: linear-gradient(var(--md-line), var(--md-line)) center / 100% 1px no-repeat; }
-.mc-mirror .md-box-quote { margin-inline: -6px; padding-inline: 6px; --md-edge: inset 1px 0 0 var(--md-line), inset -1px 0 0 var(--md-line); box-shadow: var(--md-edge); }
-.mc-mirror .md-box-quote.md-first { border-top-left-radius: var(--r-ctl); border-top-right-radius: var(--r-ctl); box-shadow: var(--md-edge), inset 0 1px 0 var(--md-line); }
-.mc-mirror .md-box-quote.md-last { border-bottom-left-radius: var(--r-ctl); border-bottom-right-radius: var(--r-ctl); box-shadow: var(--md-edge), inset 0 -1px 0 var(--md-line); }
-.mc-mirror .md-box-quote.md-first.md-last { box-shadow: var(--md-edge), inset 0 1px 0 var(--md-line), inset 0 -1px 0 var(--md-line); }
+.mc-mirror .md-box-quote { position: relative; margin-inline: -6px; padding-inline: 6px; }
+.mc-mirror .md-box-quote::after { content: ""; position: absolute; inset: 0; border-inline: 1px solid var(--md-line); pointer-events: none; }
+.mc-mirror .md-box-quote.md-first::after { border-top: 1px solid var(--md-line); border-radius: var(--r-ctl) var(--r-ctl) 0 0; }
+.mc-mirror .md-box-quote.md-last::after { border-bottom: 1px solid var(--md-line); border-end-start-radius: var(--r-ctl); border-end-end-radius: var(--r-ctl); }
 /* Draw around the native line boxes. Insets on the decoration leave the mirror's
    line widths and baselines identical to the textarea, including on soft wraps. */
 .mc-mirror .md-box-code { position: relative; isolation: isolate; }
@@ -1510,10 +1512,10 @@ button.step-t { text-align: left; font: inherit; }
 .mc .c-bar .i:not(.s12):not(.s14) { width: 16px; height: 16px; }
 .mc .c-bar .seg { padding: 2px; }
 .mc .c-bar .seg > * { height: 100%; padding: 0 10px; font-size: var(--t-sec); font-weight: 500; }
-.mc .c-bar .seg > [aria-pressed="true"] { background: var(--bg-canvas); color: var(--fg); box-shadow: 0 0 0 1px var(--line-strong); }
+.mc .c-bar .seg > [aria-pressed="true"] { background: var(--bg-canvas); color: var(--fg); border-color: var(--line-strong); }
 .mc .mc-send { margin: 0; border-radius: var(--r-ctl); background: var(--primary); color: var(--primary-fg); }
 .mc .mc-send:hover { background: var(--primary); color: var(--primary-fg); opacity: .9; }
-.mc .mc-send[aria-disabled="true"]:not([data-busy]) { background: var(--bg-input); color: var(--fg-3); box-shadow: inset 0 0 0 1px var(--line-ctl); opacity: 1; }
+.mc .mc-send[aria-disabled="true"]:not([data-busy]) { background: var(--bg-input); color: var(--fg-3); border: 1px solid var(--line-ctl); opacity: 1; }
 .mc .mc-fixed, .mc .mc-fixed:hover { background: none; color: var(--fg-2); cursor: default; }
 .mc .c-bar .ib[aria-disabled="true"]:not(.mc-send) { color: var(--fg-3); }
 .mc-inline { box-shadow: none; }
@@ -1526,7 +1528,7 @@ button.step-t { text-align: left; font: inherit; }
 .dc-answer > .mc-effect { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .opt[aria-checked="true"], .opt.ws-ask-selected { border-color: var(--warn-line); background: var(--bg-raised); }
 .mc-fold { display: flex; justify-content: center; }
-.mc-fold .btn { height: 32px; background: var(--bg-raised); box-shadow: var(--shadow-float); }
+.mc-fold .btn { height: 32px; background: var(--bg-raised); }
 /* A narrow pane keeps every control, on two deliberate rows: model, effort and Settings, then the tools and the plane. */
 @container mc (max-width: 520px) {
   .mc .c-bar > .c-route { order: -1; flex: 1 0 100%; flex-wrap: wrap; row-gap: 8px; }
@@ -1618,7 +1620,7 @@ button.step-t { text-align: left; font: inherit; }
 .fv-acts { display: inline-flex; gap: 8px; margin-top: 8px; }
 /* A message on its way reads as the owner's, slightly quieter; one that did not arrive is outlined, and its line says why. */
 .mine[data-sent="sending"] { opacity: .85; }
-.mine.ws-sent-bad { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 40%, transparent); background: var(--danger-tint); }
+.mine.ws-sent-bad { border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent); background: var(--danger-tint); }
 .ws-sent-meta .act { display: inline-flex; gap: 8px; }
 .qrow[data-sent] .qrow-end .cap { white-space: nowrap; }
 
@@ -1658,7 +1660,7 @@ button.step-t { text-align: left; font: inherit; }
 
 .ws-object-id { display: inline-flex; flex: none; }
 .ws-object-id [aria-live] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.ws-object-id-manual { position: fixed; top: 54px; left: 50%; transform: translateX(-50%); z-index: 45; width: min(340px, calc(100vw - 32px)); padding: 12px; display: grid; gap: 8px; border: 1px solid var(--line); border-radius: var(--r-menu); background: var(--bg-raised); box-shadow: var(--shadow-menu); color: var(--fg); }
+.ws-object-id-manual { position: fixed; top: 54px; left: 50%; transform: translateX(-50%); z-index: 45; width: min(340px, calc(100vw - 32px)); padding: 12px; display: grid; gap: 8px; border: 1px solid var(--line); border-radius: var(--r-menu); background: var(--bg-raised); color: var(--fg); }
 .ws-revision-request { padding: 10px 12px; }
 .ws-revision-request summary { cursor: pointer; }
 .ws-revision-request .lnk { display: block; width: fit-content; margin-block: 6px; }

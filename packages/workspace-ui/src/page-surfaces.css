@@ -79,7 +79,7 @@
   background: var(--bg-input);
 }
 .board-wrap .quick:hover { color: var(--fg); background: var(--bg-hover); }
-.ws-list .lrow.need-you { background: transparent; box-shadow: inset 2px 0 var(--accent), inset 0 1px var(--line); }
+.ws-list .lrow.need-you { background: transparent; border-inline-start-color: var(--accent); }
 .ws-list .lrow.need-you:hover { background: var(--bg-hover); }
 .ws-list .lrow[aria-current="true"] { background: var(--bg-selected); }
 .ws-list .ws-list-h { font-size: 14px; }
