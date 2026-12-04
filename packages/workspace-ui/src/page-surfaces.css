@@ -101,6 +101,7 @@
   font: 500 var(--t-reading)/1.4 var(--serif);
 }
 
+.create[data-kind="sprint"] { padding-block-end: 24px; }
 .create-in { max-inline-size: 44rem; gap: 16px; }
 .create-in .rc {
   --choice-text-size: 15px;

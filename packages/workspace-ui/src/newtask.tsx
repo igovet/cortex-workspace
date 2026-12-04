@@ -266,7 +266,7 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
     target={mergeInto()} existingBranch={existingBranch()} checkoutControls={<Show when={!noGit()}><TaskCheckout panel /></Show>} targetControls={<Target hint={taskTargetHint()} />} />;
   const docked = () => shown() ? dock() : undefined;
 
-  return <div class="create"><div class="create-in">
+  return <div class="create" data-kind={kind()}><div class="create-in">
     <Toolbar class="create-top" label="What to create and where" start={<>
       <div class="seg tall" role="group" aria-label="What to create">
         <button aria-current={kind() === "task" ? "true" : "false"} onClick={() => swap("task")}>Task</button>
