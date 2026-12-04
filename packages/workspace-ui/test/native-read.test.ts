@@ -29,6 +29,62 @@ function fixture() {
   return { s, p: createRealPort({ transport: s.transport, actorId: "native", registry: true }) };
 }
 describe("native read path", () => {
+  it("keeps decisions on a confirmed draft-only insertion and rereads them after a missed change", async () => {
+    const {s,p} = fixture();
+    const rows = [0,1,2].map(n => wireTask({taskId:"started-" + n,executionId:"exec-" + n,phase:"execution",executionState:"running",runtimeState:"EXECUTING"}));
+    let watermark = 3, refreshes = 0;
+    s.answers["service.capabilities"] = () => ({methods:["native.query","native.board","native.board.snapshot"],machine:true,nativeTaskDeltas:true});
+    s.answers["capabilities.get"] = () => capabilitiesWire(["capabilities.get","project.snapshot","history.page","decisions.list"],12);
+    s.answers["native.board.snapshot"] = () => ({
+      projection:{protocol:{major:2,mapping:2},projectId:"p",generation:"generation",version:String(watermark),highWatermark:String(watermark),
+        data:{type:"board",value:{items:[...rows],nextCursor:null,highWatermark:String(watermark)}}},
+      boardProduct:{tasks:{},sprints:[]},
+    });
+    let question = false;
+    s.answers["decisions.list"] = raw => ({
+      items:question && (raw as {target:string}).target === "exec-0"
+        ? [wireDecision({executionId:"exec-0",conversationSequence:"1",conversationTieBreaker:"01"})] : [],
+      nextCursor:null,highWatermark:"0",decisionRevision:"5".repeat(64),
+    });
+    s.answers["machine.call"] = () => ({ok:true,result:{tasks:{},sprints:[]}});
+    p.declareConversationViews();
+    const updates: PortUpdate[] = [], stop = p.subscribe(update => {
+      updates.push(update);
+      if (update.kind === "refresh") refreshes++;
+    });
+    const readCount = () => s.calls.filter(c => c.operation === "decisions.list").length;
+    try {
+      await p.query("capabilities.get",{});
+      await p.query("project.snapshot",{});
+      await vi.waitFor(() => expect(readCount()).toBe(3));
+      const initial = readCount();
+      const initialBoards = s.calls.filter(c => c.operation === "native.board.snapshot").length;
+      for (let i = 0; i <= 32; i++) {
+        const draft = wireTask({taskId:"draft-" + i});
+        rows.push(draft);
+        const sequence = String(++watermark);
+        s.send({type:"native_delta",projectId:"p",
+          taskChanges:[{taskId:draft.taskId,history:false,card:true,decisions:false,result:false}],
+          batch:{generation:"generation",streamKey:{scope:"project",project_id:"p"},fromSequence:sequence,throughSequence:sequence,
+            changes:[{kind:"task",id:draft.taskId,baseVersion:"0",newVersion:"1",operation:{type:"upsert",data:{kind:"task_projection",data:draft}}}]}});
+        await vi.waitFor(() => expect(refreshes).toBe(i + 1), { interval: 2 });
+        if (i === 32) {
+          expect(readCount() - initial).toBe(0);
+          expect(s.calls.filter(c => c.operation === "native.board.snapshot").length - initialBoards).toBe(32);
+          // The atomic board can already include a decision event whose delta
+          // has not arrived. Its newer watermark must trigger full hydration.
+          watermark++;
+          question = true;
+        }
+        const [board] = await p.query("project.snapshot",{projectId:"p"});
+        expect(board).toMatchObject({scope:"project",slice:{tasks:expect.arrayContaining([expect.objectContaining({id:draft.taskId})])}});
+      }
+      await vi.waitFor(() => expect(readCount()).toBe(initial + 3));
+      await vi.waitFor(() => expect(updates.some(update => update.kind === "enrichment" && update.update.scope === "project"
+        && update.update.slice.tasks.some(t => t.id === "started-0" && t.issue === "Which?"))).toBe(true));
+    } finally { stop(); }
+  });
+
   it.each([true, false])("reads detailed results only for an opened or changed task (typed deltas: %s)", async typed => {
     const {s,p} = fixture();
     const resultTask = (taskId: string, version = "1") => wireTask({

@@ -23,6 +23,15 @@ notifications while a worker streams text. Run
 `node packages/workspace-ui/test/feed-scroll.mjs after resize` to check the
 error count and bottom position in both the conversation and worker feeds.
 
+## New drafts and existing owner questions
+
+The client confirms a new draft's saved board membership before showing it.
+When a contiguous sequence of changes only adds drafts without executions, the
+client keeps the owner questions it has already read for existing executions.
+The confirming board must match the generation and sequence reached by those
+changes. A newer board, an incomplete initial read or a stream gap requires a
+fresh read of the questions.
+
 ## Final disclosure ownership
 
 Only structured `not_verified` supplies the runtime's gap section. Matching just

@@ -419,6 +419,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   const nativeBoardProducts = new WeakMap<NativeTaskSnapshot, {product: Product; readOrder: number}>();
   const boardTasks = new Map<string, Set<string>>();
   const unconfirmedMembership = new Set<string>();
+  const draftInsertions = new WeakSet<NativeTaskSnapshot>();
   const nativeWork = new Map<string, { pending: NativeTaskDelta[]; epoch: number }>();
   const nativeEpoch = new Map<string, number>();
   const wireDecisions = new Map<string, Map<string, WireDecision[]>>();
@@ -1089,6 +1090,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
           nativeBoardProducts.set(snapshot, {product, readOrder});
         }
         if (nativeEpoch.get(project.projectId) !== epoch) throw new BoardPending();
+        if (product && held && unconfirmedMembership.has(project.projectId) && draftInsertions.has(held)
+          && held.generation === snapshot.generation && held.highWatermark === snapshot.highWatermark) {
+          draftInsertions.add(snapshot);
+        }
         nativeSnapshots.set(project.projectId,snapshot);
         return {version:reply.highWatermark,watermark:reply.highWatermark,eventCursor:null,items};
       }
@@ -2597,11 +2602,12 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       slice:{project:card, tasks:mappedTasks, sessions} };
   }
 
-  const bootDetails = new Map<string, NativeTaskSnapshot>();
+  const bootDetails = new Map<string, { snapshot: NativeTaskSnapshot; complete: boolean }>();
   function queueInitialDetails(project: ProjectLocator, snapshot: NativeTaskSnapshot) {
     const id = project.projectId;
-    if (bootDetails.get(id) === snapshot) return;
-    bootDetails.set(id, snapshot);
+    if (bootDetails.get(id)?.snapshot === snapshot) return;
+    const boot = { snapshot, complete: false };
+    bootDetails.set(id, boot);
     const epoch = nativeEpoch.get(id), owner = commandEpoch;
     // Board questions must appear even if their conversations are closed. Results
     // are fetched only for visible executions during initial board presentation.
@@ -2610,18 +2616,21 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     // notifications, so queue them for every started task; result payloads
     // remain heavyweight task-detail work and are limited to visible tasks.
     const queued = snapshot.items.filter(task => task.executionId !== null);
-    let at = 0;
+    let at = 0, skipped = false;
     async function readNext() {
-      while (at < queued.length && observers.size && epoch === nativeEpoch.get(id) && owner === commandEpoch && bootDetails.get(id) === snapshot) {
+      while (at < queued.length && observers.size && epoch === nativeEpoch.get(id) && owner === commandEpoch && bootDetails.get(id) === boot) {
         const taskId = queued[at++].taskId;
         const latest = nativeSnapshots.get(id);
         const task = latest && nativeTask(latest, taskId);
-        if (!task?.executionId || latest?.generation !== snapshot.generation || detailWork.has(taskId)) continue;
+        if (!task?.executionId || latest?.generation !== snapshot.generation || detailWork.has(taskId)) { skipped = true; continue; }
         await queueTaskDetails(project, latest, {taskId, history:false, card:false, decisions:true,
           result:task.phase === "result" && shownTasks.get(id)?.has(taskId) === true});
       }
     }
-    void Promise.all(Array.from({length: Math.min(4, queued.length)}, readNext));
+    void Promise.all(Array.from({length: Math.min(4, queued.length)}, readNext)).then(() => {
+      boot.complete = !skipped && at === queued.length && epoch === nativeEpoch.get(id) && owner === commandEpoch
+        && !projectReadIssues.get(id)?.has("details");
+    });
   }
 
   function queueResultDetails(project: ProjectLocator, snapshot: NativeTaskSnapshot, task: WireTask, refresh = false) {
@@ -2826,6 +2835,15 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
               const confirmed = boardTasks.get(id);
               if (machineOn && (unconfirmedMembership.has(id)
                 || [...scopes.keys()].some(taskId => nativeTask(next, taskId) && !confirmed?.has(taskId)))) {
+                const installed = installedBoards.get(id);
+                // A contiguous insertion can change board membership without touching any execution's questions.
+                const fromInstalled = installed?.generation === snapshot.generation && installed.version === snapshot.highWatermark;
+                if ((draftInsertions.has(snapshot) || fromInstalled) && [...scopes.keys()].every(taskId => {
+                  const task = nativeTask(next, taskId);
+                  return task?.phase === "not_started" && task.executionId === null && !nativeTask(snapshot, taskId);
+                })) {
+                  draftInsertions.add(next);
+                }
                 unconfirmedMembership.add(id);
                 refresh();
                 continue;
@@ -3710,7 +3728,8 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
             if (native?.highWatermark === update.version) {
               installedBoards.set(p.projectId,{generation:native.generation,version:update.version});
               unconfirmedMembership.delete(p.projectId);
-              if (typedTaskDeltas && perTaskHistory() && orderedConversations && observers.size) queueInitialDetails(p, native);
+              const retainDetails = draftInsertions.has(native) && bootDetails.get(p.projectId)?.complete && !projectReadIssues.get(p.projectId)?.has("details");
+              if (typedTaskDeltas && perTaskHistory() && orderedConversations && observers.size && !retainDetails) queueInitialDetails(p, native);
             }
           }
           queueEnrichment(p);
