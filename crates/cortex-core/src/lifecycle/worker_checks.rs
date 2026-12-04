@@ -8,6 +8,8 @@ use crate::{CoreError, CoreResult};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 
+mod workflow_query;
+
 #[derive(Clone, Debug)]
 pub struct Run {
     pub operation: String,
@@ -21,6 +23,21 @@ pub struct Run {
     pub work_set: Option<Value>,
 }
 impl Run {
+    /// Tie the complete inline stdout/stderr to the independently verified artifact.
+    pub fn bind_output_body(&mut self, hash: &str) {
+        use sha2::{Digest, Sha256};
+        let argv = &self.receipt["argv"];
+        if !((argv[0] == "gh" && (argv[1] == "workflow" || argv[1] == "run"))
+            || (argv[0] == "git" && argv[1] == "push"))
+        {
+            return;
+        }
+        let matches = self.receipt["output"].as_str().is_some_and(|body| {
+            self.receipt["byte_count"].as_u64() == Some(body.len() as u64)
+                && format!("{:x}", Sha256::digest(body.as_bytes())) == hash
+        });
+        self.receipt["verified_output_body"] = json!(matches);
+    }
     fn reference(&self) -> &str {
         self.receipt["tool_call_ref"].as_str().unwrap_or("")
     }
@@ -176,13 +193,20 @@ pub fn load_runs(db: &Connection, task: &str, channel: &str) -> CoreResult<Vec<R
         .into_iter()
         .map(|(operation, raw, order)| {
             let saved: Value = serde_json::from_str(&raw)?;
-            let receipt = if operation == "outside_command" {
+            let mut receipt = if operation == "outside_command" {
                 let mut receipt = saved["reply"]["structuredContent"].clone();
                 crate::workspace::worktrees::bind_outside_receipt(db, task, &mut receipt)?;
                 receipt
             } else {
                 saved
             };
+            if workflow_query::malformed_query(&receipt["argv"]).is_some() {
+                let required: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runtime_tasks t, json_each(t.plan_json,'$.verification') v
+                     WHERE t.task_id=? AND json(v.value)=json(?))",
+                    (task, receipt["argv"].to_string()), |r| r.get(0))?;
+                receipt["required_workflow_query"] = json!(required);
+            }
             Ok(Run {
                 operation,
                 receipt,
@@ -432,7 +456,12 @@ pub fn relevant_references(checks: &[Value], runs: &[Run]) -> std::collections::
         .filter(|r| cited.contains(r.reference()))
         .collect();
     runs.iter()
-        .filter(|r| cited.contains(r.reference()) || identities.iter().any(|c| r.same(c)))
+        .filter(|r| {
+            cited.contains(r.reference())
+                || identities
+                    .iter()
+                    .any(|c| r.same(c) || workflow_query::related(c, r))
+        })
         .map(|r| r.reference().to_owned())
         .collect()
 }
@@ -479,6 +508,9 @@ pub fn observe_outputs(
                 && run.receipt["byte_count"].as_i64() == Some(count)
                 && run.receipt["exit_code"].as_i64() == code
                 && run.receipt["failure"] == json!(failure);
+            if run.output_verified {
+                run.bind_output_body(&hash);
+            }
         }
     }
     Ok(())
@@ -689,6 +721,17 @@ pub fn evaluate(checks: &[Value], runs: &[Run], digest: Option<&str>) -> CoreRes
             }
         }
         out.push(c);
+    }
+    for (index, assessment) in assessments.iter().enumerate() {
+        if out[index]["outcome"] == "failed" && assessment.strength == "verified" {
+            if let Some(target) = assessment
+                .run
+                .and_then(|idx| workflow_query::superseding_status(&runs[idx], runs, &out))
+            {
+                out[index]["superseded_by"] = json!(target);
+                out[index]["current_outcome"] = json!("superseded");
+            }
+        }
     }
     for (index, check) in checks.iter().enumerate() {
         let a = &assessments[index];
@@ -1201,6 +1244,124 @@ mod tests {
     fn evaluate_pair(checks: &[Value], runs: &[Run]) -> CoreResult<Vec<Value>> {
         evaluate(checks, runs, Some(DIGEST))
     }
+    #[test]
+    fn only_a_bound_terminal_workflow_status_supersedes_an_optional_field_error() {
+        use sha2::{Digest, Sha256};
+        let prefix = "1234567";
+        let sha = format!("{prefix}{}", "a".repeat(33));
+        let url = "https://github.com/acme/mobile/actions/runs/42";
+        let push = run(
+            "push",
+            1,
+            0,
+            json!(["git", "push", "origin", "dev"]),
+            "To github.com:acme/mobile.git\n   4433221..1234567  dev -> dev\n",
+        );
+        let dispatch = run(
+            "dispatch",
+            2,
+            0,
+            json!(["gh", "workflow", "run", "ios.yml", "--ref", "dev"]),
+            url,
+        );
+        let invalid = "databaseId,headSha,headBranch,runNumber,status,conclusion,url";
+        let valid = invalid.replace("runNumber", "number");
+        let query = |fields: &str| json!(["gh", "run", "view", "42", "--json", fields]);
+        let bad = run(
+            "bad",
+            3,
+            1,
+            query(invalid),
+            "Unknown JSON field: \"runNumber\"\nAvailable fields:\n  number\n",
+        );
+        let metadata = json!({"databaseId":42,"headSha":sha,"headBranch":"dev","number":49,
+            "status":"in_progress","conclusion":"","url":url});
+        let first = run("first", 4, 0, query(&valid), &metadata.to_string());
+        let mut final_status = metadata;
+        final_status["status"] = json!("completed");
+        final_status["conclusion"] = json!("success");
+        let good = run("good", 5, 0, query(&valid), &final_status.to_string());
+        let checks = [check("failed", "bad"), check("passed", "good")];
+        for case in [
+            "ok",
+            "repeated_error",
+            "repo",
+            "run",
+            "sha",
+            "push",
+            "status",
+            "conclusion",
+            "cwd",
+            "truncated",
+            "mandatory",
+            "runtime",
+            "digest",
+            "unverified_dispatch",
+            "no_anchor",
+            "side_effect",
+            "wrong_fields",
+        ] {
+            let mut runs = vec![
+                push.clone(),
+                dispatch.clone(),
+                bad.clone(),
+                first.clone(),
+                good.clone(),
+            ];
+            let mut output = final_status.clone();
+            match case {
+                "ok" => {}
+                "repeated_error" => {
+                    let mut second = bad.clone();
+                    second.order = 6;
+                    second.receipt["tool_call_ref"] = json!("bad2");
+                    runs.push(second);
+                    runs[4].order = 7;
+                }
+                "repo" => output["url"] = json!("https://github.com/other/mobile/actions/runs/42"),
+                "run" => output["databaseId"] = json!(43),
+                "sha" => output["headSha"] = json!(format!("{prefix}{}", "b".repeat(33))),
+                "push" => {
+                    runs[0].receipt["output"] =
+                        json!("To github.com:acme/mobile.git\n   0abcdef..7654321  dev -> dev\n")
+                }
+                "status" => output["status"] = json!("in_progress"),
+                "conclusion" => output["conclusion"] = json!("failure"),
+                "cwd" => runs[4].receipt["cwd"] = json!("/other"),
+                "truncated" => runs[3].receipt["output_truncated"] = json!(true),
+                "mandatory" => runs[2].receipt["required_workflow_query"] = json!(true),
+                "runtime" => runs[2].receipt["runtime_verification"] = json!(true),
+                "digest" => runs[4].receipt["revision_digest"] = Value::Null,
+                "unverified_dispatch" => runs[1].output_verified = false,
+                "no_anchor" => runs[3].receipt["argv"] = json!(["gh", "version"]),
+                "side_effect" => {
+                    runs[2].receipt["argv"] =
+                        json!(["gh", "workflow", "run", "ios.yml", "--ref", "dev"])
+                }
+                "wrong_fields" => runs[4].receipt["argv"][5] = json!("number,url"),
+                _ => unreachable!(),
+            }
+            runs[4].receipt["output"] = json!(output.to_string());
+            for r in &mut runs {
+                let body = r.receipt["output"].as_str().unwrap();
+                let hash = format!("{:x}", Sha256::digest(body.as_bytes()));
+                r.receipt["byte_count"] = json!(body.len());
+                r.bind_output_body(&hash);
+            }
+            let relevant = relevant_references(&checks, &runs);
+            for r in &mut runs {
+                r.output_verified &= relevant.contains(r.reference());
+            }
+            let evaluated = evaluate_pair(&checks, &runs).unwrap();
+            assert_eq!(evaluated[0]["outcome"], "failed", "{case}");
+            assert_eq!(
+                evaluated[0]["superseded_by"] == "good",
+                matches!(case, "ok" | "repeated_error"),
+                "{case}"
+            );
+        }
+    }
+
     #[test]
     fn unrelated_output_is_not_hashed_but_matching_uncited_history_is() {
         let runs = vec![

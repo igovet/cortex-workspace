@@ -241,6 +241,7 @@ fn validate_result_with(
                 if run.output_verified {
                     if let Some(digest) = v["source_ref"].as_str() {
                         evidence.artifacts.insert(id.to_owned(), digest.to_owned());
+                        run.bind_output_body(digest);
                     }
                 }
             }

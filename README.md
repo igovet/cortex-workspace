@@ -389,7 +389,9 @@ Worker results derive evidence strength and check retained output, project-diges
 or work-set bindings (an ordinary or confirmed outside command whose own scope and written files were
 unchanged across the run and at submission verifies even when another task changed
 other files of the shared checkout), duplicate references and trivial commands,
-including confirmed outside-command receipts. If the checkout observation
+including confirmed outside-command receipts. A corrected GitHub Actions status query can
+supersede an optional metadata field error when retained output identifies the pushed
+commit and successful dispatched run. If the checkout observation
 is incomplete, every claimed pass needs independent work-set evidence. A plan can declare an observation or
 test-only node read-only. Its scope names the inputs of its checks, and the node can
 run alongside checkout writers without a write reservation. Plan acceptance reports

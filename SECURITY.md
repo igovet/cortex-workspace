@@ -283,7 +283,10 @@ the command's final receipt. A confirmed outside command run inside the project
 retains both observations in its supervisor status. Plain folders support sets
 consisting entirely of named regular files. A failed or partial checkout observation cannot
 supply a whole-checkout binding. Every claimed pass must then match an
-independent, complete work-set receipt before publication. A node declared read-only follows the engine and
+independent, complete work-set receipt before publication. Superseding an optional
+GitHub Actions metadata field error requires hash-verified output from the push,
+dispatch and status queries, all in the same execution context. Runtime verification
+and exact plan verification commands remain mandatory. A node declared read-only follows the engine and
 checkout command restrictions even in Auto. It cannot use outside commands or
 attach external MCP servers. The work-set binding proves only that the worker's own declared
 work is what the check ran against: files outside the set, including other tasks'
