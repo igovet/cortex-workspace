@@ -2,7 +2,7 @@
 .fold-block .fold-h > .fold { flex: 0 1 auto; min-height: 30px; padding: 0 8px; margin-inline-start: -8px; font-size: 13px; line-height: 1.5; background: transparent; gap: 6px; color: var(--fg-3); }
 .fold-block .fold-h > .fold:hover { color: var(--fg); background: var(--bg-hover); }
 .fold-block > .steps { margin-inline-start: 6px; padding: 2px 0 2px 16px; border-inline-start: 1px solid var(--line); max-height: none; overflow: visible; }
-.step.tool-step > .step-row, .step.tool-step > [data-link-actions] > .step-row { align-items: baseline; gap: 10px; min-height: 28px; padding: 4px 8px; margin-inline-start: -8px; line-height: 1.5; }
+.step.tool-step > .step-row, .step.tool-step > [data-link-actions] > .step-row { align-items: center; gap: 10px; min-height: 28px; padding: 4px 8px; margin-inline-start: -8px; line-height: 1.5; }
 .tool-step .step-outcome { display: inline-flex; align-self: center; flex: none; }
 .tool-step .step-row .i { flex: none; align-self: center; }
 .tool-step .step-row .step-t { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
