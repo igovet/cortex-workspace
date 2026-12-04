@@ -1683,17 +1683,23 @@ impl Git {
         // current checkout. Mark this explicitly as live checkout evidence; it
         // must never be presented as a frozen task result.
         let Some(base) = base else {
-            let command = args(&["diff", "--unified=3", "HEAD", "--", requested]);
+            let command = args(&["diff", "--unified=3", "HEAD", "--", &format!(":(literal){requested}")]);
             let diff = self
                 .run_bounded(path, command, true, None, MAX_DIFF)
                 .await?
                 .map(|out| out.text)
                 .unwrap_or_default();
+            let binary = self
+                .run(path, args(&["diff", "--numstat", "HEAD", "--", &format!(":(literal){requested}")]), true, None)
+                .await?
+                .text
+                .lines()
+                .any(|line| line.starts_with("-\t-\t"));
             if let Some((name, mut file)) = parse_diff(&diff, false).into_iter().next() {
                 file["path"] = json!(name);
                 file["status"] = json!("M");
                 return Ok(
-                    json!({"file":file,"reason":"Live checkout diff; no retained task base is available.","source":"checkout"}),
+                    json!({"file":file,"reason":if binary { "Binary file; no textual diff is available." } else { "Live checkout diff; no retained task base is available." },"source":"checkout"}),
                 );
             }
             for mut file in self.status(path).await? {
@@ -1731,9 +1737,9 @@ impl Git {
             }
         }
         let mut command = vec!["diff".into(), "--unified=3".into()];
-        command.extend(revisions);
+        command.extend(revisions.clone());
         let filters = self.filters(path, &[requested.to_owned()]).await?;
-        command.extend(args(&["--", requested]));
+        command.extend(args(&["--", &format!(":(literal){requested}")]));
         command.extend(
             filters
                 .keys()
@@ -1748,10 +1754,17 @@ impl Git {
                 json!({"file":null,"reason":"The requested file diff exceeds the display limit; review it in Git."}),
             );
         };
+        let binary = {
+            let mut probe = vec!["diff".into(), "--numstat".into()];
+            probe.extend(revisions.iter().cloned());
+            probe.extend(args(&["--", &format!(":(literal){requested}")]));
+            self.run(path, probe, true, None).await?.text
+                .split('\n').any(|line| line.starts_with("-\t-\t"))
+        };
         if let Some((name, mut file)) = parse_diff(&diff, false).into_iter().next() {
             file["path"] = json!(name);
             file["status"] = json!("M");
-            return Ok(json!({"file":file,"reason":null}));
+            return Ok(json!({"file":file,"reason":if binary { "Binary file; no textual diff is available." } else { "" }}));
         }
         // A newly created untracked file is not emitted by `git diff`; retain the
         // task's path scope and expose its status entry instead.
