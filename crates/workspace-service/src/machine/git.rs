@@ -1706,7 +1706,7 @@ impl Git {
                 if file["path"] == requested {
                     file.as_object_mut().unwrap().remove("stage");
                     return Ok(
-                        json!({"file":file,"reason":"Live checkout file; no retained task base is available.","source":"checkout"}),
+                        json!({"file":file,"reason":if binary { "Binary file; no textual diff is available." } else { "Live checkout file; no retained task base is available." },"source":"checkout"}),
                     );
                 }
             }
@@ -1770,9 +1770,9 @@ impl Git {
         // task's path scope and expose its status entry instead.
         if !removed {
             for mut file in self.status(path).await? {
-                if file["path"] == requested && file["stage"] == "untracked" {
+                if file["path"] == requested {
                     file.as_object_mut().unwrap().remove("stage");
-                    return Ok(json!({"file":file,"reason":null}));
+                    return Ok(json!({"file":file,"reason":if binary { "Binary file; no textual diff is available." } else { "" }}));
                 }
             }
         }
@@ -3965,7 +3965,7 @@ mod tests {
     fn task_on(base: &str) -> Value {
         json!({"tasks":{"t1":{"baseRevision":base,"checkout":{"kind":"main"}}}})
     }
-    const OVER: &str = "The task diff exceeds the display limit; review it in Git.";
+    const OVER: &str = "The task diff exceeds the display limit; select a file to load its bounded diff.";
     /// A task diff whose modified paths alone exceed the display limit is decided from
     /// that cheaper read, stopped at the bound: the full diff (with rename detection) is
     /// never run, and nothing is read past the bound.
@@ -3988,11 +3988,8 @@ mod tests {
             .snapshot(&root, "p", &state, Some(&task_on(&start)))
             .await
             .unwrap();
-        assert_eq!(
-            snapshot["taskDiffs"]["t1"],
-            json!({"files":[],"reason":OVER}),
-            "{snapshot}"
-        );
+        assert_eq!(snapshot["taskDiffs"]["t1"]["reason"], OVER, "{snapshot}");
+        assert_eq!(snapshot["taskDiffs"]["t1"]["files"][0]["path"], "big.txt");
         let reads = snapshot_reuse::reads(&root);
         let task_reads = |renames: bool| {
             reads
@@ -4026,11 +4023,8 @@ mod tests {
             .snapshot(&root, "p", &state, Some(&task_on(&start)))
             .await
             .unwrap();
-        assert_eq!(
-            snapshot["taskDiffs"]["t1"],
-            json!({"files":[],"reason":OVER}),
-            "{snapshot}"
-        );
+        assert_eq!(snapshot["taskDiffs"]["t1"]["reason"], OVER, "{snapshot}");
+        assert_eq!(snapshot["taskDiffs"]["t1"]["files"][0]["path"], "big.txt");
         let reads = snapshot_reuse::reads(&root);
         let full = reads
             .iter()
