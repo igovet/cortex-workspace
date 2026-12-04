@@ -1074,6 +1074,65 @@ fn repeated_replans_without_failure_evidence_do_not_escalate() {
 }
 
 #[test]
+fn repeated_unobservable_project_replans_require_owner_input() {
+    let (_p, s, task) = start();
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET blocker='project_unobservable_too_many_paths' WHERE task_id=?",
+            [&task],
+        )?;
+        lifecycle::event_tx(
+            db,
+            &task,
+            "NATIVE_RECOVERY_REQUIRED",
+            json!({"reason":"project_unobservable_too_many_paths"}),
+        )?;
+        // The owner-facing count must come from concrete stop evidence for this
+        // runtime execution, not from the replan guard's next-step estimate.
+        for _ in 0..8 {
+            lifecycle::event_tx(
+                db,
+                &task,
+                "NATIVE_DRIVER_STOPPED",
+                json!({"reason":"project_unobservable_too_many_paths"}),
+            )?;
+        }
+        for i in 0..3 {
+            let result = domain::propose_replan_tx(
+                db,
+                &task,
+                "coordinator",
+                &format!("unobservable-replan-{i}"),
+                "replan_request",
+                &json!({"reason":"The same project observation remains unavailable"}),
+            )?;
+            assert_eq!(result["decision"], "replan");
+            domain::settle_recovery_tx(db, &task, TaskState::Planning)?;
+            lifecycle::event_tx(db, &task, "AUTOMATIC_RESUMED", json!({"stop_event":0}))?;
+        }
+        let result = domain::propose_replan_tx(
+            db,
+            &task,
+            "coordinator",
+            "unobservable-fourth",
+            "replan_request",
+            &json!({"reason":"The same project observation remains unavailable"}),
+        )?;
+        assert_eq!(result["decision"], "owner_input_required");
+        assert_eq!(result["state"], "WAITING_USER");
+        let text: String = db.query_row(
+            "SELECT text FROM pending_questions WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
+            [&task],
+            |row| row.get(0),
+        )?;
+        assert!(text.contains("Observed 8") || text.contains("Наблюдалось 8"), "{text}");
+        assert!(!text.contains("Observed 9") && !text.contains("Наблюдалось 9"), "{text}");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn repeated_replans_for_one_handoff_require_new_evidence_or_owner_input() {
     let (_p, s, task) = start();
     s.write(|db| {

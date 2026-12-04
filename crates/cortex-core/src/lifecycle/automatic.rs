@@ -1830,6 +1830,29 @@ pub(crate) fn replan_limit_question_tx(
     revision: i64,
     observed: i64,
 ) -> CoreResult<Value> {
+    // For project observation failures, disclose the number of concrete native
+    // driver stops in this execution. The caller's replan budget is an internal
+    // guard and must not be presented as evidence (for example, 8 stops must
+    // remain 8 rather than becoming the estimated ninth attempt).
+    let project_observation_failed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_tasks WHERE task_id=?
+             AND blocker='project_unobservable_too_many_paths')
+         OR EXISTS(SELECT 1 FROM runtime_events
+             WHERE task_id=? AND (json_extract(payload_json,'$.blocker')=?
+               OR json_extract(payload_json,'$.reason')=?))",
+        (
+            task,
+            task,
+            "project_unobservable_too_many_paths",
+            "project_unobservable_too_many_paths",
+        ),
+        |row| row.get(0),
+    )?;
+    let observed = if project_observation_failed {
+        native_driver_stopped_count(db, task, "project_unobservable_too_many_paths")?
+    } else {
+        observed
+    };
     let key = super::loop_guard::key("replan_no_forward_progress", "", "handoff");
     let history = super::loop_guard::history(db, task, &key, false)?;
     let ru = domain::task_language_tx(db, task)? == "ru";
@@ -1857,6 +1880,26 @@ pub(crate) fn replan_limit_question_tx(
     )?;
     Ok(json!({"accepted":false,"state":state.as_str(),
         "decision":"owner_input_required","question_id":question_id}))
+}
+
+/// Count the concrete native driver stops for this runtime execution.
+///
+/// `task` is the runtime task id, which is the execution-bound identity used by
+/// `runtime_events`; counting by it avoids mixing stops from another execution
+/// of the same workspace task.  This value is evidence for the owner-facing
+/// question, so it must not be estimated from the replan budget.
+pub(crate) fn native_driver_stopped_count(
+    db: &Transaction<'_>,
+    task: &str,
+    reason: &str,
+) -> CoreResult<i64> {
+    Ok(db.query_row(
+        "SELECT count(*) FROM runtime_events
+         WHERE task_id=? AND type='NATIVE_DRIVER_STOPPED'
+           AND json_extract(payload_json,'$.reason')=?",
+        (task, reason),
+        |row| row.get(0),
+    )?)
 }
 
 /// Records the runtime's own loop question (`text`, already in the task's language)
