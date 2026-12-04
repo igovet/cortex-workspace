@@ -1381,10 +1381,19 @@ button.step-t { text-align: left; font: inherit; }
   .sp-plan .pt-row:not(.ws-plain) { grid-template-columns: 22px minmax(0, 1fr) 104px; }
   .sp-plan .pt-row > .ac, .sp-plan .pt-row.th:not(.ws-plain) > :nth-child(3) { display: none; }
 }
-/* Before the queue toolbar collapses, let its branch chip shorten further rather than leaving the running task a single letter. */
-@container page (width < 800px) {
-  .l-toolbar[aria-label="Sprint queue"] .l-branch { max-width: 8ch; }
+/* Keep queue status links in reading order below the controls. Both groups can wrap in a narrow pane. */
+.sprint-queue-controls.l-toolbar { height: auto; min-height: var(--toolbar-h); flex-wrap: wrap; gap: 4px 12px; padding-block: 4px; }
+.sprint-queue-controls .l-z-mid { display: none; }
+.sprint-queue-controls .l-z-end { margin-inline-start: auto; }
+@container page (max-width: 999px) {
+  .sprint-queue-controls .l-branch { max-width: 12ch; }
+  .sprint-queue-controls .sprint-blockers-trigger { width: var(--ctl-h); padding-inline: 0; }
+  .sprint-queue-controls .sprint-blockers-trigger > span { display: none; }
 }
+.sprint-queue-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; padding: 5px 12px; border-bottom: 1px solid var(--line); }
+.sprint-queue-facts:not(:has(> .l-fact)) { display: none; }
+.sprint-queue-facts a.l-fact { flex: 0 1 auto; max-width: min(100%, 48ch); }
+.sprint-queue-facts .task-branch { max-width: 35%; }
 
 /* New task: the choice row is a toolbar on the form's own edge, and the foot is the page's bar, pinned under the form. */
 .create-top.l-toolbar { border-bottom: 0; padding-inline: 0; }

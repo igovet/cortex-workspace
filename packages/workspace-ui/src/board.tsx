@@ -275,7 +275,7 @@ function List(props: { views: TaskView[]; grouped: boolean; machine: string; spr
 }
 
 /** A task the queue is on: its title shortens here, and the link leads to the whole of it. */
-const QueueFact = (props: { view: TaskView; label: string; class: string }) => <A class={`l-fact ${props.class}`} to={taskRoute(props.view)} aria-label={`${props.label}: ${props.view.task.title}`}><span class="lab">{props.label}</span><b>{props.view.task.title}</b><TaskBranch view={props.view} /></A>;
+const QueueFact = (props: { view: TaskView; label: string }) => <A class="l-fact" to={taskRoute(props.view)} aria-label={`${props.label}: ${props.view.task.title}`}><span class="lab">{props.label}</span><b>{props.view.task.title}</b><TaskBranch view={props.view} /></A>;
 
 /** The queue's toolbar. Its one disabled reason is said by the strip below it, named by `reason`, so nothing here can grow. */
 function SprintBar(props: { summary: ProjectSummary; sprintId: string; reason: string }) {
@@ -283,14 +283,8 @@ function SprintBar(props: { summary: ProjectSummary; sprintId: string; reason: s
   const sprint = () => ws.store.state().sprints.find(s => s.id === props.sprintId)!;
   const view = createMemo(() => sprintView(ws.store.index(), sprint()));
   const tab = (tab: "planning" | "summary"): Route => ({ name: "sprint", machine: props.summary.machine.id, project: props.summary.project.id, sprint: props.sprintId, tab });
-  return <Toolbar label="Sprint queue"
+  return <><Toolbar class="sprint-queue-controls" label="Sprint queue"
     start={<><RunMode sprint={sprint()} describedBy={props.reason} /><QueueHelp sprint={sprint()} /></>}
-    mid={<>
-      <Show when={view().now}>{v => <QueueFact view={v()} label="Now running" class="l-tight-hide" />}</Show>
-      {/* Next only when the service's order names one; a Manual sprint's order is a suggestion, never a promise. */}
-      <Show when={view().next ?? (sprint().runMode === "manual" ? view().suggested : null)}>{v => <QueueFact view={v()} label={view().next ? "Next" : "Suggested"} class={view().now ? "l-roomy-only" : "l-tight-hide"} />}</Show>
-      <Show when={view().blocked > 0}><span class="l-fact l-fact-n"><span class="lab">Blocked</span><b>{view().blocked}</b></span></Show>
-    </>}
     end={<>
       <Show when={props.summary.project.hasGit !== false}><SprintTarget sprint={sprint()} summary={props.summary} class="l-tight-hide" /></Show>
       <Show when={sprint().planning === "created" && !sprint().archivedAt && !sprint().deletion}><SprintBlockers sprint={sprint()} /></Show>
@@ -304,7 +298,14 @@ function SprintBar(props: { summary: ProjectSummary; sprintId: string; reason: s
         <Show when={props.summary.project.hasGit !== false}><TargetChoices sprint={sprint()} summary={props.summary} /></Show>
       </Pop>
       <QueueButton sprint={sprint()} line small steady describedBy={props.reason} />
-    </>} />;
+    </>} />
+    <div class="sprint-queue-facts">
+      <Show when={view().now}>{v => <QueueFact view={v()} label="Now running" />}</Show>
+      {/* Next only when the service's order names one; a Manual sprint's order is a suggestion, never a promise. */}
+      <Show when={view().next ?? (sprint().runMode === "manual" ? view().suggested : null)}>{v => <QueueFact view={v()} label={view().next ? "Next" : "Suggested"} />}</Show>
+      <Show when={view().blocked > 0}><span class="l-fact l-fact-n"><span class="lab">Blocked</span><b>{view().blocked}</b></span></Show>
+    </div>
+  </>;
 }
 
 function ScopeMenu(props: { summary: ProjectSummary; route: Extract<Route, { name: "project" }> }) {
