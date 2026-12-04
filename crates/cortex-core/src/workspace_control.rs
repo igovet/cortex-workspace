@@ -1009,7 +1009,7 @@ pub fn recover_owner_close_as_is_tx(
     db: &Transaction<'_>,
     task: &str,
 ) -> CoreResult<bool> {
-    let row: Option<(i64, String, i64, String, i64)> = db
+    let row: Option<(i64, String, i64, String, i64, Option<i64>)> = db
         .query_row(
             "SELECT q.id,q.payload_json,a.id,a.answer_text,e.id
              FROM runtime_events q
@@ -1034,10 +1034,10 @@ pub fn recover_owner_close_as_is_tx(
                     'VERIFICATION_REVISED','REPLAN_REQUEST_ACCEPTED','ASSIGNMENT_CREATED',
                     'USER_ANSWER_RECEIVED','ANSWER_SUBMITTED'))",
             [task],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?;
-    let Some((question_event, raw_question, question_id, answer, answer_event)) = row else {
+    let Some((question_event, raw_question, question_id, answer, answer_event, selected)) = row else {
         return Ok(false);
     };
     let question: Value = serde_json::from_str(&raw_question)?;
@@ -1070,10 +1070,16 @@ pub fn recover_owner_close_as_is_tx(
         .collect::<Vec<_>>();
     let coordinator_question = question["coordinator"] == true
         && question["asked_by"] == "coordinator";
-    // Legacy answers with an exact offered label are valid.  Any explanatory
-    // paragraph intentionally fails this equality and must not close a task.
-    if !coordinator_question
-        || offered.is_empty()
+    // Recovery may apply only a typed close decision. A matching phrase in an
+    // old free-form coordinator question is insufficient evidence, because it
+    // could have been an ordinary question that happened to offer that label.
+    let typed_close = question["owner_action"] == "close_as_is";
+    let selected_close = selected.and_then(|index| {
+        question["option_details"].as_array()?.get(index as usize)
+            .and_then(|option| option["action"].as_str())
+            .map(|action| action == "close_as_is" || action == "finish")
+    }) == Some(true);
+    if !coordinator_question || !typed_close || !selected_close || offered.is_empty()
         || !offered.iter().any(|label| label == &answer)
     {
         return Ok(false);
