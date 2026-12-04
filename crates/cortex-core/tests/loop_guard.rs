@@ -1077,6 +1077,13 @@ fn repeated_replans_without_failure_evidence_do_not_escalate() {
 fn repeated_unobservable_project_replans_require_owner_input() {
     let (_p, s, task) = start();
     s.write(|db| {
+        plan::accept_tx(
+            db,
+            &task,
+            "coordinator",
+            "path-limit-plan",
+            &support::with_goal(&test_plan()),
+        )?;
         lifecycle::event_tx(
             db,
             &task,
@@ -1107,8 +1114,8 @@ fn repeated_unobservable_project_replans_require_owner_input() {
     let owed = answer(&s, &task, &question, "Retry now: continue on the current approach");
     s.write(|db| {
         let resumed = automatic::resume_tx(db, &task, owed.event)?.unwrap();
-        assert_eq!(resumed["resume"], "execution");
-        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Executing);
+        assert_eq!(resumed["resume"], "plan_ready");
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::PlanReady);
         Ok(())
     })
     .unwrap();

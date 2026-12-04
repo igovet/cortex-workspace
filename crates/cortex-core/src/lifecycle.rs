@@ -67,7 +67,7 @@ pub fn allowed(source: TaskState, target: TaskState) -> bool {
         WaitingUser => matches!(target, Planning | Reconciling | Executing | Reviewing),
         Recovering => matches!(
             target,
-            Planning | Executing | Reviewing | Verifying | Reconciling
+            Planning | PlanReady | Executing | Reviewing | Verifying | Reconciling
         ),
         Blocked | Paused | Failed | Cancelled | Completed => false,
     }

@@ -1162,7 +1162,7 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
         details["path_observation"] = json!({"reason":reason,"driver_stops":observed});
         details["switch_coordinator"] = json!(false);
         details["pause_kind"] = json!(OBSTACLE_PAUSE);
-        details["resume_state"] = json!("EXECUTING");
+        details["resume_state"] = json!(state.as_str());
         details["revision"] = json!(revision);
         return runtime_question_tx(
             db, task, revision, reason, &history, &[], details, &text, attempt, ru,
@@ -2385,7 +2385,10 @@ pub fn resume_tx(db: &Transaction<'_>, task: &str, event: i64) -> CoreResult<Opt
     // outcome, or a plan that changed meanwhile, go back to the coordinator instead.
     let (_, revision) = domain::task_tx(db, task)?;
     if evidence["pause_kind"] == OBSTACLE_PAUSE
-        && evidence["resume_state"] == "EXECUTING"
+        && matches!(
+            evidence["resume_state"].as_str(),
+            Some("EXECUTING") | Some("PLAN_READY") | Some("REVIEWING") | Some("VERIFYING")
+        )
         && evidence["revision"] == revision
         && uncertainty.is_empty()
     {
@@ -2403,10 +2406,24 @@ pub fn resume_tx(db: &Transaction<'_>, task: &str, event: i64) -> CoreResult<Opt
                 evidence["strategy"] = json!("retry_unblocked");
                 evidence["instruction"] = json!(strategy_instruction("retry_unblocked"));
             }
-            None => {
-                domain::settle_recovery_tx(db, task, TaskState::Executing)?;
-                evidence["resume"] = json!("execution");
-            }
+            None => match evidence["resume_state"].as_str() {
+                Some("PLAN_READY") => {
+                    domain::settle_recovery_tx(db, task, TaskState::PlanReady)?;
+                    evidence["resume"] = json!("plan_ready");
+                }
+                Some("REVIEWING") => {
+                    domain::settle_recovery_tx(db, task, TaskState::Reviewing)?;
+                    evidence["resume"] = json!("reviewing");
+                }
+                Some("VERIFYING") => {
+                    domain::settle_recovery_tx(db, task, TaskState::Verifying)?;
+                    evidence["resume"] = json!("verifying");
+                }
+                _ => {
+                    domain::settle_recovery_tx(db, task, TaskState::Executing)?;
+                    evidence["resume"] = json!("execution");
+                }
+            },
         }
         evidence["retried"] = json!(retried);
     } else {
