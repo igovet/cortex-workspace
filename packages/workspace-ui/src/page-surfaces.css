@@ -1,13 +1,17 @@
 /* Reading titles share the conversation's Charter scale. Labels, actions and data stay in Inter. */
-:is(.page-h h1, .set-title, .create-in h1, .ph-body h1, .dlg-h h2, .home-in .l-sect-t, .ws-read .ws-read-t, .ws-app .d-title, .ws-app .rcard-title) {
-  font: 500 21px/1.3 var(--serif);
+:is(.page-h h1, .set-title, .create-in h1, .ph-body h1) {
+  font: 500 var(--t-page-title)/1.3 var(--serif);
+  letter-spacing: -.005em;
+}
+:is(.dlg-h h2, .home-in .l-sect-t, .ws-read .ws-read-t, .ws-app .d-title, .ws-app .rcard-title) {
+  font: 500 var(--t-subheading)/1.3 var(--serif);
   letter-spacing: -.005em;
 }
 :is(.page-h p, .set-lead, .ph-body.center > p) {
   max-inline-size: 68ch;
   margin-block-start: 4px;
   color: var(--fg-2);
-  font-size: var(--t-reading);
+  font-size: var(--t-detail);
   line-height: 1.5;
 }
 .home-in { row-gap: 24px; }
@@ -28,13 +32,13 @@
   padding: 12px 8px;
 }
 :is(.page-in, .set-in) .srow .t {
-  font-size: var(--t-reading);
+  font-size: var(--t-row-title);
   line-height: 1.45;
 }
 :is(.page-in, .set-in) .srow .d {
   max-inline-size: 70ch;
   margin-block-start: 3px;
-  font-size: var(--t-reading);
+  font-size: var(--t-detail);
   line-height: 1.45;
 }
 :is(.page-in, .set-in) .srow .ctl {
@@ -80,7 +84,7 @@
 .ws-list .lrow[aria-current="true"] { background: var(--bg-selected); }
 .ws-list .ws-list-h { font-size: 14px; }
 .ws-list .lrow .w500, .board-wrap .card-t, .home-in .need .ask, .sp-plan .pt-row .tt {
-  font: 500 17px/1.4 var(--serif);
+  font: 500 var(--t-reading)/1.4 var(--serif);
 }
 
 .create-in { max-inline-size: 44rem; gap: 16px; }
@@ -95,7 +99,7 @@
 }
 .create-in .rc:hover { background: var(--bg-hover); }
 .create-in .rc .t { font: 550 var(--choice-text-size)/1.5 var(--font); }
-.create-in .rc .d { margin-block-start: 1px; font: 400 var(--t-reading)/1.5 var(--font); }
+.create-in .rc .d { margin-block-start: 1px; font: 400 var(--t-detail)/1.5 var(--font); }
 .create-in .rc input {
   display: grid;
   place-items: center;
@@ -119,7 +123,7 @@
   background: transparent;
 }
 .sp-page .sum-grid > div { background: transparent; border: 0; }
-.sp-page .sum-grid .v { font: 500 21px/1.3 var(--font); font-variant-numeric: tabular-nums; }
+.sp-page .sum-grid .v { font: 500 var(--t-subheading)/1.3 var(--font); font-variant-numeric: tabular-nums; }
 .sp-page .sum-grid .l { white-space: normal; }
 .summary-checks-label { display: none; }
 @container page (max-width: 640px) {
@@ -231,12 +235,12 @@
 /* Use the reading face for authored content wherever its reader is mounted. */
 :is(.ws-read-d, .ws-report-reader .dlg-b, .sidechat-a, .worker-outcome-fact) > .ws-result-copy,
 .ws-app .rcard-b > .ws-result-copy {
-  font: 400 17px/1.62 var(--serif);
+  font: 400 var(--t-reading)/1.55 var(--serif);
 }
 .ws-app .d-title :is(.st, button) { font-family: var(--font); }
 
 .ws-app :is(.hint, .ws-empty, .l-strip-t, .l-startup-notice, .ph-note),
 .ph-screen .ph-row-t > :is(.muted, .cap) {
-  font-size: var(--t-reading);
+  font-size: var(--t-detail);
   line-height: 1.45;
 }

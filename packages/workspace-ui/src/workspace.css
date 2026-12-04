@@ -1045,10 +1045,10 @@ html[data-hidden] *, html[data-hidden] *::after { animation-play-state: paused !
 /* A view's first read (skeleton.tsx): one status line, then quiet shapes of what is coming. Percent widths only, so a phone's
    single pane never scrolls sideways; the shapes breathe as one layer through the shared `shimmer` loader, which pauses when
    nobody sees it, and hold still under reduced motion. */
-.ws-skel { display: flex; flex-direction: column; gap: 12px; width: 100%; min-width: 0; padding: 4px 0; }
+.ws-skel { display: flex; flex-direction: column; gap: 12px; width: 100%; min-width: 0; padding: 12px; }
 /* Words for screen readers only: while something loads, nothing but the skeleton is visible. */
 .ws-sr { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
-.ws-skel-strip { display: flex; flex-direction: column; width: 100%; min-width: 0; padding: 6px 0; }
+.ws-skel-strip { display: flex; flex-direction: column; width: 100%; min-width: 0; padding: 8px 12px; }
 /* A feed's edge line before its earlier part is read (EdgeStrip): the strip's still shapes. Show earlier is for the keyboard
    and screen readers, and shows itself only while focused. */
 .ws-edge-strip { position: relative; }
@@ -1058,7 +1058,7 @@ html[data-hidden] *, html[data-hidden] *::after { animation-play-state: paused !
    of its own: a reader who reaches it sees one small group of still skeleton shapes that stays at the top of the feed while
    they are in it. A background drawn down its whole height (thousands of pixels) made WebKit paint it again on every page. */
 .ws-reserve { flex: none; height: 0; margin-bottom: -14px; contain: layout style; pointer-events: none; }
-.ws-reserve > .ws-skel-rows { position: sticky; top: 0; padding-top: 8px; }
+.ws-reserve > .ws-skel-rows { position: sticky; top: 0; padding: 8px 12px; }
 .ws-skel-bar { display: inline-block; vertical-align: middle; width: 40%; min-width: 48px; height: 12px; border-radius: 4px; background: var(--bg-hover); }
 .ws-skel-rows, .ws-skel-rows.shimmer { display: grid; grid-auto-flow: row; gap: 12px; align-content: start; }
 .ws-skel-conversation > .ws-skel-rows, .ws-skel-activity > .ws-skel-rows, .ws-reserve > .ws-skel-rows { row-gap: 18px; }
@@ -1072,8 +1072,9 @@ html[data-hidden] *, html[data-hidden] *::after { animation-play-state: paused !
 .ws-skel-step { width: 52%; height: 16px; }
 .ws-skel-head { width: 34%; height: 18px; }
 .ws-skel-list .ws-skel-row { height: 40px; border-radius: var(--r-card); }
-.ws-skel-activity, .ws-skel-panel, .ws-skel-pane { padding: 12px; }
-@media (prefers-reduced-motion: reduce) { .ws-skel-rows.shimmer { will-change: auto; animation: none !important; } }
+.ws-skel-pane { padding: 12px; }
+.ws-skel-pane > .ws-skel { padding: 0; }
+@media (prefers-reduced-motion: reduce) { .ws-skel-rows.shimmer, .ws-skel-bar.shimmer { will-change: auto; animation: none !important; } }
 .ws-first-notice { margin: 0 0 6px; }
 .ws-first-notice .lnk { flex: none; }
 

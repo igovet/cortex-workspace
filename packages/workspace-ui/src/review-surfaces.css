@@ -20,7 +20,7 @@
 .task-conversation .timeline .rcard-b {
   padding: 0;
   margin: 0 0 16px;
-  font: 400 17px/1.6 var(--serif);
+  font: 400 var(--t-reading)/1.55 var(--serif);
 }
 .task-conversation .rv-card-f.l-bar {
   gap: 8px;
@@ -157,13 +157,13 @@
 
 }
 
-.rv-checks .l-sect .l-sect-t { font: 600 16px/1.45 var(--font); }
-.rv-checks .l-row .l-row-t { font: 550 16px/1.5 var(--font); white-space: normal; overflow-wrap: anywhere; }
+.rv-checks .l-sect .l-sect-t { font: 600 var(--t-row-title)/1.45 var(--font); }
+.rv-checks .l-row .l-row-t { font: 550 var(--t-row-title)/1.5 var(--font); white-space: normal; overflow-wrap: anywhere; }
 .rv-checks .l-row .l-row-d,
-.rv-checks .rv-verification-note { color: var(--fg-2); font: 400 16px/1.55 var(--font); overflow-wrap: anywhere; }
+.rv-checks .rv-verification-note { color: var(--fg-2); font: 400 var(--t-detail)/1.5 var(--font); overflow-wrap: anywhere; }
 .rv-checks .l-row .l-row-end { font: 500 13px/1.5 var(--font); }
 .rv-checks .l-row { padding-block: 9px; }
-.rv-checks .l-row:not(.l-row-line) > .l-row-lead { height: 24px; }
+.rv-checks .l-row:not(.l-row-line) > .l-row-lead { height: calc(var(--t-row-title) * 1.5); }
 .rv-checks .rv-verification-note { margin: 4px 0 10px; }
 .rv-checks { container-type: inline-size; }
 .rv-checks .l-row .l-row-d { display: block; grid-column: 2 / -1; }

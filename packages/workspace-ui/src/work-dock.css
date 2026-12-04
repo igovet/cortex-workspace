@@ -124,7 +124,7 @@
   display: flex;
   align-items: baseline;
   gap: 7px;
-  font-size: 17px;
+  font-size: var(--t-reading);
   font-weight: 600;
   line-height: 1.4;
   overflow-wrap: anywhere;
@@ -194,7 +194,7 @@ html[data-shell="phone"] .work-folds :is(.work-fold > summary, .work-fold-link) 
   color: var(--fg-2);
 }
 .dock-directory-heading { padding: 5px 16px 10px; border-bottom: 1px solid var(--line); }
-.dock-directory-heading h2 { margin: 0; font-size: 19px; font-weight: 600; }
+.dock-directory-heading h2 { margin: 0; font-size: var(--t-subheading); font-weight: 600; }
 .dock-directory-heading .tnum { font-weight: 400; color: var(--fg-3); }
 .dock-directory-heading p { margin: 2px 0 0; color: var(--fg-2); font-size: var(--t-cap); }
 .dock-worker-directory .wlist { overscroll-behavior: contain; }
@@ -276,7 +276,7 @@ html[data-shell="phone"] .work-dock-head .work-dock-tab > .i { width: 15px; heig
 .work-dock :is(.work-fold-label, .work-fold-body .kv, .work-fold-body .cap.faint,
   .work-dock-worker-goal, .dock-directory-heading p, .wcard .l2),
 .ws-worker-result :is(.worker-outcome-label, .worker-outcome-fact, .worker-evidence > summary, .worker-evidence .chk) {
-  font-size: var(--t-reading);
+  font-size: var(--t-detail);
   line-height: 1.45;
 }
 .ws-worker-result .worker-evidence .chk > span:not(.src) {

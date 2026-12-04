@@ -11,15 +11,15 @@
 .task-workspace {
   --task-workspace-gap: 12px;
   min-inline-size: 0;
-  font-size: var(--t-reading);
+  font-size: var(--t-detail);
   color: var(--fg);
 }
 .task-workspace__header,
 .task-workspace__section { padding: var(--task-workspace-gap) 14px; }
 .task-workspace__header { border-block-end: 1px solid var(--line); }
-.task-workspace__header h2 { margin: 0; font-size: 18px; }
+.task-workspace__header h2 { margin: 0; font-size: var(--t-subheading); }
 .task-workspace__section + .task-workspace__section { border-block-start: 1px solid var(--line); }
-.task-workspace__section h3 { margin: 0 0 6px; font-size: var(--t-reading); }
+.task-workspace__section h3 { margin: 0 0 6px; font-size: var(--t-row-title); }
 .task-workspace__section .two { grid-template-columns: minmax(0, 1fr); gap: 6px; }
 .task-workspace__section .rc { min-inline-size: 0; overflow-wrap: anywhere; }
 .task-workspace__facts {

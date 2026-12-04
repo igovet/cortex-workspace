@@ -100,7 +100,7 @@
 
 .task-conversation :is(.ai, .rcard-b) {
   color: var(--fg);
-  font: 17px/1.62 var(--serif);
+  font: var(--t-reading)/1.55 var(--serif);
 }
 
 .task-conversation .ws-result-copy :not(pre) > code {
@@ -199,7 +199,7 @@
 }
 
 .task-conversation [data-question-form] .dc-q {
-  font: 500 21px/1.3 var(--serif);
+  font: 500 var(--t-subheading)/1.3 var(--serif);
   margin-block: 6px 8px;
   padding: 0;
   letter-spacing: -.005em;
@@ -463,7 +463,7 @@ html[data-shell="phone"] .task-conversation .dc-answer .mc-tools > .ib { width: 
 
 .task-conversation .rcard-title {
   margin: 0;
-  font: 500 21px/1.3 var(--serif);
+  font: 500 var(--t-subheading)/1.3 var(--serif);
 }
 
 .ws-report-reader .dlg-h h2 {
@@ -475,7 +475,7 @@ html[data-shell="phone"] .task-conversation .dc-answer .mc-tools > .ib { width: 
 }
 
 .ws-report-reader .ws-result-copy {
-  font: 17px/1.62 var(--serif);
+  font: var(--t-reading)/1.55 var(--serif);
 }
 
 .task-conversation :is(.rcard-b, .rcard-note, .rv-outc) {
@@ -684,10 +684,10 @@ html[data-shell="phone"] .task-conversation .ws-dc-targets a {
 /* A message above a waiting form remains reachable when the form fills the feed. */
 .ws-latest-coordinator { min-height: 44px; text-align: left; }
 
-.task-conversation .ws-file-wait { align-items: flex-start; font-size: var(--t-reading); line-height: 1.5; }
+.task-conversation .ws-file-wait { align-items: flex-start; font-size: var(--t-detail); line-height: 1.5; }
 .ws-file-wait > .i { flex: none; margin-block-start: calc((1lh - 14px) / 2); }
 .ws-file-wait > div { min-width: 0; overflow-wrap: anywhere; }
-.ws-file-wait-heading { display: block; color: var(--fg); font-weight: 600; }
+.ws-file-wait-heading { display: block; font-size: var(--t-row-title); color: var(--fg); font-weight: 600; }
 .ws-file-wait-path summary { cursor: pointer; color: var(--fg-2); width: fit-content; }
 .ws-file-wait-path code { white-space: normal; overflow-wrap: anywhere; }
 .ws-file-wait-path { font-size: var(--t-sec); line-height: 1.5; margin-top: 4px; overflow-wrap: anywhere; }
