@@ -527,23 +527,6 @@ fn efforts(catalog: &Value, descriptions: &BTreeMap<String, Value>) -> CoreResul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn test_root(prefix: &str) -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let path = std::env::temp_dir().join(format!(
-                "{prefix}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match fs::create_dir(&path) {
-                Ok(()) => return path,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("cannot create test root {}: {error}", path.display()),
-            }
-        }
-    }
     #[test]
     fn timestamps_omit_a_zero_microsecond_like_python() {
         assert_eq!(
@@ -563,7 +546,7 @@ mod tests {
     #[test]
     fn owner_root_repairs_modes_like_ensure_private_dir() {
         use std::os::unix::fs::PermissionsExt;
-        let root = test_root("cortex-owner-root");
+        let root = std::env::temp_dir().join(format!("cortex-owner-root-{}", std::process::id()));
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         fs::create_dir_all(root.join("existing")).unwrap();
         fs::set_permissions(root.join("existing"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -597,7 +580,9 @@ mod tests {
                 let _ = fs::remove_dir_all(&self.0);
             }
         }
-        let path = test_root("cortex-startup-preset");
+        let path =
+            std::env::temp_dir().join(format!("cortex-startup-preset-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
         let scratch = Scratch(path);
         let environment = |scope: &str| RouteEnvironment {
             home: scratch.0.clone(),
