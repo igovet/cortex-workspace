@@ -371,6 +371,16 @@ export function Limit(props: { row: EngineLimit }) {
   </div>;
 }
 
+function SidebarShell(props: { label: string; children: JSX.Element }) {
+  const ws = useWs();
+  return <nav class="sidebar sidebar-e" aria-label={props.label}>
+    {props.children}
+    <SidebarUsage />
+    <SidebarFoot />
+    <Show when={ws.shell.kind !== "phone"}><PanelWidthGrip side="left" class="ws-resize" label="Sidebar width" width={ws.panels.sidebarWidth()} min={SIDEBAR_MIN} max={SIDEBAR_MAX} initial={SIDEBAR_DEFAULT} save={ws.panels.setSidebarWidth} /></Show>
+  </nav>;
+}
+
 function Sidebar() {
   const ws = useWs();
   const index = () => ws.store.index();
@@ -388,7 +398,7 @@ function Sidebar() {
   const firstLive = createMemo(() => shownProjects().find(s => sideRows(index(), s, ws.unseen?.keep).length > 0)?.project.id);
   const pinned = createMemo(() => ws.panels.pins().flatMap(id => { const v = index().byId.get(id); return v && v.machine.id === m() ? [v] : []; }));
   const settled = createMemo(() => ws.store.mode !== "real" || unreachable(ws) || (ws.store.ready() && projectsOn(index(), m()).every(s => ws.store.projectSettled(s.project))));
-  return <nav class="sidebar sidebar-e" aria-label="Workspace">
+  return <SidebarShell label="Workspace">
     <div class="sb-top">
       <A class="nav" to={{ name: "new", machine: m(), kind: "task", project: null }} aria-current={route().name === "new" ? "page" : undefined}><I n="plus" />New task<Show when={ws.keys("Ctrl+N")}>{k => <span class="kbd">{k()}</span>}</Show></A>
       <A class="nav" to={{ name: "inbox", machine: m() }} aria-current={route().name === "inbox" ? "page" : undefined}><I n="inbox" />Inbox<Show when={inbox() > 0}><span class="count" data-tooltip={`${inbox()} items need you`}>{inbox()}</span></Show></A>
@@ -425,10 +435,7 @@ function Sidebar() {
       </section>
       </Show>
     </div>
-    <SidebarUsage />
-    <SidebarFoot />
-    <Show when={ws.shell.kind !== "phone"}><PanelWidthGrip side="left" class="ws-resize" label="Sidebar width" width={ws.panels.sidebarWidth()} min={SIDEBAR_MIN} max={SIDEBAR_MAX} initial={SIDEBAR_DEFAULT} save={ws.panels.setSidebarWidth} /></Show>
-  </nav>;
+  </SidebarShell>;
 }
 
 const SECTION_LABEL: Record<SettingsSection, string> = {
@@ -446,25 +453,25 @@ function SettingsNav() {
   // A component, so each machine read leaves the links in place: a call with the machine's id redrew all of them
   // under a resting pointer whenever the machine's record moved.
   // These are page links, not tabs: the open one says so with aria-current, and Tab moves through them like any link.
-  const Item = (p: { section: SettingsSection; machine: string | null }) => <A class="snav" to={{ name: "settings", section: p.section, machine: p.machine }} aria-current={r()?.section === p.section && !r()?.page && p.section !== "orchestration" ? "page" : undefined}>
+  const Item = (p: { section: SettingsSection; machine: string | null }) => <A class="nav snav" to={{ name: "settings", section: p.section, machine: p.machine }} aria-current={r()?.section === p.section && !r()?.page && p.section !== "orchestration" ? "page" : undefined}>
     <I n={SECTION_ICON[p.section]} /><span class="trunc">{SECTION_LABEL[p.section]}</span>
-    <Show when={p.section === "machines"}><span class="r">{ws.store.state().machines.length}</span></Show>
+    <Show when={p.section === "machines"}><span class="count">{ws.store.state().machines.length}</span></Show>
   </A>;
   // The eight orchestration sections sit under Orchestration; a page a section opens (Route preview, Files and sources, an MCP
   // server) keeps that section selected. Connections is the machine's own connections route.
   const sectionOn = () => { const x = r(); return x ? orchestrationSection(x, ws.settings.scope()) : null; };
-  const page = (id: OrchestrationSection) => <A class="snav sub" to={id === "connections" ? { name: "settings", section: "connections", machine: ws.machine().id } : { name: "settings", section: "orchestration", machine: ws.machine().id, page: id }} aria-current={sectionOn() === id ? "page" : undefined}><span class="trunc">{ORCHESTRATION_LABELS[id]}</span></A>;
+  const page = (id: OrchestrationSection) => <A class="nav snav sub" to={id === "connections" ? { name: "settings", section: "connections", machine: ws.machine().id } : { name: "settings", section: "orchestration", machine: ws.machine().id, page: id }} aria-current={sectionOn() === id ? "page" : undefined}><span class="trunc">{ORCHESTRATION_LABELS[id]}</span></A>;
   const switchTo = (id: string) => { const x = r(); ws.go(x?.machine ? { ...x, machine: id } : { name: "settings", section: "overview", machine: id }); };
   const connection = (m: { connection: string; lastConfirmedAt: string | null; kind: string }) => m.connection === "connected" ? `${m.kind === "local" ? "Local" : "Remote"}, connected` : `Offline, read-only, last seen ${clock(m.lastConfirmedAt)}`;
-  return <nav class="sidebar" aria-label="Settings">
-    <div class="sb-top" style={{ "padding-bottom": "4px" }}><A class="nav" to={{ name: "home", machine: ws.machine().id }}><I n="arrow-left" />Back to workspace</A></div>
+  return <SidebarShell label="Settings">
+    <div class="sb-top"><A class="nav" to={{ name: "home", machine: ws.machine().id }}><I n="arrow-left" />Back to workspace</A></div>
     <div class="sb-scroll">
-      <Show when={ws.shell.kind !== "phone"} fallback={<div class="snav-h">{ws.machine().name}</div>}>
-      <div class="snav-h">App</div>
+      <Show when={ws.shell.kind !== "phone"} fallback={<div class="sb-h">{ws.machine().name}</div>}>
+      <div class="sb-h">App</div>
       <For each={APP_SECTIONS.filter(s => s !== "machines")}>{s => <Item section={s} machine={null} />}</For>
-      <div class="snav-h">Machines</div>
+      <div class="sb-h">Machines</div>
       <Item section="machines" machine={null} />
-      <button class="snav-h ws-set-machine" popovertarget="m-set-machine"><I n={ws.machine().kind === "local" ? "laptop" : "server"} s={14} />{ws.machine().name}<I n="chevrons-v" s={12} class="faint" />
+      <button class="nav ws-set-machine" popovertarget="m-set-machine"><I n={ws.machine().kind === "local" ? "laptop" : "server"} s={14} /><span class="trunc">{ws.machine().name}</span><I n="chevrons-v" s={12} class="faint" />
         <Show when={ws.machine().connection === "connected"} fallback={<span class="st st-idle ws-ml-auto">Offline</span>}><span class="st st-ok ws-ml-auto">Connected</span></Show></button>
       <Pop id="m-set-machine" class="pop-anchor" align="left" label="Settings for" style={{ width: "250px" }}>
         <div class="mi-h">Settings for</div>
@@ -474,9 +481,7 @@ function SettingsNav() {
       {/* A phone reaches this machine's remote access only from the computer itself. */}
       <For each={MACHINE_SECTIONS.filter(s => s !== "connections" && (ws.shell.kind !== "phone" || s !== "remote"))}>{s => <><Item section={s} machine={ws.machine().id} /><Show when={s === "orchestration"}><For each={ORCHESTRATION_SECTIONS}>{page}</For></Show></>}</For>
     </div>
-    <SidebarUsage />
-    <SidebarFoot />
-  </nav>;
+  </SidebarShell>;
 }
 export const Nav = () => {
   const ws = useWs();

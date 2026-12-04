@@ -2,10 +2,11 @@
 .sidebar-e .sb-top { padding: 8px 8px 0; border: 0; }
 .sidebar-e { --r-ctl: 7px; }
 .sidebar-e .nav { min-width: 0; font-size: 14px; line-height: 21px; height: 30px; padding: 0 10px; color: var(--fg-2); }
+.sidebar-e .nav.sub { padding-inline-start: 34px; }
 .sidebar-e .nav > .i { color: var(--fg-3); }
 .sidebar-e .nav :is(.count, .kbd) { padding-left: 8px; color: var(--fg-3); font: 400 12px/18px var(--font); }
-.sidebar-e .nav:first-child { color: var(--fg); font-weight: 600; }
-.sidebar-e .nav:first-child .i { color: var(--fg); }
+.sidebar-e .sb-top > .nav:first-child { color: var(--fg); font-weight: 600; }
+.sidebar-e .sb-top > .nav:first-child .i { color: var(--fg); }
 .sidebar-e .nav .kbd { visibility: hidden; opacity: 1; }
 .sidebar-e .nav:is(:hover, :focus-visible) .kbd { visibility: visible; }
 .sidebar-e .sb-scroll { padding: 0 8px 12px; }
