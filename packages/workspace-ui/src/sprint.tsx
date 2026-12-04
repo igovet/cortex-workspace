@@ -170,7 +170,7 @@ export function createQueueStrip(sprint: Accessor<Sprint | null | undefined>, do
 }
 
 /** What automatic running means, kept out of the way of the work and one press from it. */
-const queueHelp = (sprint: Sprint, hasGit: boolean) => `${describeSprintMode(sprint.runMode, hasGit)}${hasGit && sprint.runMode === "automatic" ? separateWorktrees(sprint) ? " Each task stays on its own branch; review and merge each branch yourself." : " Finishing on a different target branch still needs confirmation." : ""}${sprint.queueState === "running" ? " Pause queue stops new starts; the task already running keeps going." : ""}`;
+export const queueHelp = (sprint: Sprint, hasGit: boolean) => `${describeSprintMode(sprint.runMode, hasGit)}${hasGit && sprint.runMode === "automatic" ? separateWorktrees(sprint) ? " Each task stays on its own branch; review and merge each branch yourself." : " Finishing on a different target branch still needs confirmation." : ""}${sprint.queueState === "running" ? " Pause queue stops new starts; the task already running keeps going." : ""}`;
 export function QueueHelp(props: { sprint: Sprint }) {
   const hasGit = useSprintGit(() => props.sprint);
   return <Show when={queueDrivenMode(props.sprint.runMode)}><Hint text={queueHelp(props.sprint, hasGit())} label="the automatic queue" /></Show>;

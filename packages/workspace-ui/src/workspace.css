@@ -1789,3 +1789,39 @@ html[data-shell="phone"] :is(details > summary, .fold-h > .fold, .step-row.ev-to
 .sp-plan-actions:empty { display: none; }
 .sp-details-toggle { justify-self: end; }
 .sp-body:has(> .sp-details-toggle) { grid-template-rows: auto minmax(0, 1fr); }
+
+.board-queue-heading, .board-queue-actions { display: flex; align-items: center; gap: 8px; }
+.board-queue-heading { justify-content: space-between; }
+.board-queue-actions { flex-wrap: wrap; margin-block: 12px; }
+.board-queue-panel h3 { margin: 16px 0 8px; font-size: var(--t-ui); }
+.board-queue-panel h3:first-child { margin-top: 0; }
+.board-queue-panel .sprint-queue-facts { padding-inline: 0; border: 0; }
+
+.mobile-sprint-bar.l-toolbar { gap: 4px; padding-inline: 5px; }
+.mobile-sprint-bar :is(.l-z-mid, .l-z-end) { gap: 4px; }
+.mobile-sprint-bar .l-scope { min-width: 0; max-width: none; flex: 1 1 0 !important; padding-inline: 5px; }
+.mobile-sprint-bar .l-scope .i-layers, .mobile-sprint-bar .seg .i { display: none; }
+.mobile-sprint-bar .seg > a { padding-inline: 7px; }
+
+.board-queue-heading h2 { font-size: var(--t-content); margin: 0; }
+.ws-phonebar .board-queue-trigger { padding-inline: 8px; }
+@media (max-width: 430px) {
+  .ws-phonebar .board-queue-trigger > .i { display: none; }
+}
+@media (max-width: 360px) {
+  .ws-phonebar .board-queue-new span { display: none; }
+  html[data-shell="phone"] .ws-phonebar .board-queue-new { width: 40px; padding: 0; }
+}
+.board-queue-panel .sprint-blockers-trigger > span { display: inline; }
+html[data-shell="phone"] .board-queue-panel .sprint-blockers-trigger.btn,
+.board-queue-panel .sprint-blockers-trigger.btn { width: auto; padding-inline: 10px; }
+html:has(.ws-pane:not([data-parked]) .mobile-sprint-bar) { overscroll-behavior-x: contain; }
+.l-page:has(.mobile-sprint-bar) .ws-list .lrow {
+  grid-template-columns: 16px minmax(0, 1fr);
+  height: auto;
+  min-height: 48px;
+  padding-block: 4px;
+  gap: 2px 6px;
+}
+.l-page:has(.mobile-sprint-bar) .ws-list .lrow > .st { grid-column: 2; }
+.l-page:has(.mobile-sprint-bar) .ws-list .lrow > :is(:nth-child(3), :nth-child(5)) { display: none; }

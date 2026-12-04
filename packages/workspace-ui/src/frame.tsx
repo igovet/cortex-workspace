@@ -1,3 +1,4 @@
+import { SprintBar } from "./board";
 import { PanelWidthGrip } from "./panel-width-grip";
 import { TaskBranch, taskBranch } from "./task-branch";
 import { createMemo, For, Match, Show, Switch, type JSX } from "solid-js";
@@ -555,6 +556,12 @@ function SprintPanel(props: { sprintId: string }) {
   </>}</Show>;
 }
 
+function boardQueueId(route: Route, summary?: ProjectSummary | null) {
+  const id = route.name === "project" && route.scope.kind === "sprint" ? route.scope.id : null;
+  return id && route.name === "project" && (!route.view || route.view === "board" || route.view === "list")
+    && summary?.project.activated !== false && summary?.sprints.some(s => s.id === id) ? id : null;
+}
+
 export function Inspector(props: { taskWorkspaceDock?: (element: HTMLElement) => void; taskWorkspaceVisible?: boolean } = {}) {
   const ws = useWs();
   const ctx = useRouteContext();
@@ -568,6 +575,7 @@ export function Inspector(props: { taskWorkspaceDock?: (element: HTMLElement) =>
   const Details = () =>
     <Switch fallback={<MachinePanel />}>
       <Match when={selected()}>{v => <><TaskPanel view={v()} heading="Selected task" /><Open v={v()} /></>}</Match>
+      <Match when={ws.compactControls?.() && boardQueueId(route(), ctx.summary())}>{id => <SprintBar panel summary={ctx.summary()!} sprintId={id()} />}</Match>
       <Match when={repoArea() && ctx.summary()}>{s => {
         const repo = () => repoOf(ws.store.state(), s().project.id)!;
         const r = () => route() as Extract<Route, { name: "project" }>;
@@ -713,6 +721,7 @@ export function PhoneBar(props: { syncing: boolean; title: string; drawerOpen: b
   const ws = useWs();
   const ctx = useRouteContext();
   const route = () => ws.router.route();
+  const boardQueue = () => boardQueueId(route(), ctx.summary());
   const back = () => !props.webActions && !PHONE_TOP.has(route().name) && ws.router.canBack();
   const taskRoute = () => { const r = route(); return r.name === "task" && ctx.view() ? r : undefined; };
   const taskModel = createMemo(() => { const r = taskRoute(); return r && sessionModel(ws.store.index(), r.task); });
@@ -731,10 +740,14 @@ export function PhoneBar(props: { syncing: boolean; title: string; drawerOpen: b
     <span class="ws-phone-sync" role="status"><Show when={props.syncing}><I n="loader" s={14} class="spin" /><span class="ws-sr">Updating confirmed state…</span></Show></span>
     <div class="ws-phonebar-a">
       <Show when={taskRoute()}>{r => <TaskWorkToggle route={r()} />}</Show>
-      <Show when={!taskRoute() && ws.inspectable()}><button class="ib right-panel-toggle" aria-label="Details" aria-controls="workspace-inspector" aria-pressed={ws.panels.inspectorVisible()} onClick={() => ws.panels.toggleInspector()}><I n="panel-right" /></button></Show>
+      <Show when={!taskRoute() && ws.inspectable()}><Show when={boardQueue()} fallback={<button class="ib right-panel-toggle" aria-label="Details" aria-controls="workspace-inspector" aria-pressed={ws.panels.inspectorVisible()} onClick={() => ws.panels.toggleInspector()}><I n="panel-right" /></button>}>
+        <button class="btn btn-line right-panel-toggle board-queue-trigger" aria-label="Sprint queue" aria-controls="workspace-inspector" aria-pressed={ws.panels.inspectorVisible() && !ws.selected()} onClick={() => {
+          if (ws.selected()) { ws.select(null); ws.panels.setRightPanel(true); } else ws.panels.toggleInspector();
+        }}><I n="panel-right" s={14} />Queue</button>
+      </Show></Show>
       <Show when={route().name === "project" && ctx.summary()}>{summary => <>
         <Show when={ws.shell.kind !== "phone"}><ProjectCommit summary={summary()} /></Show>
-        <Show when={!area()}><button class="btn btn-primary" onClick={() => ws.newItem("task")}><I n="plus" s={14} />New task</button></Show>
+        <Show when={!area()}><button class="btn btn-primary" classList={{ "board-queue-new": !!boardQueue() }} aria-label="New task" onClick={() => ws.newItem("task")}><I n="plus" s={14} /><span>New task</span></button></Show>
       </>}</Show>
       <Show when={ctx.sprint()}>{sprint => <SprintActions sprint={sprint()} summary={ctx.summary() ?? undefined} tab={(route() as Extract<Route, { name: "sprint" }>).tab} compactMenu={props.webActions ? <WorkspaceMenuLink /> : undefined} />}</Show>
       <Show when={!props.webActions} fallback={props.webActions}>

@@ -166,3 +166,44 @@ it("renders the queue's named output refusal on the draft card and counts that d
   expect(dialog.textContent).not.toContain("No confirmed draft");
   expect(harness.commands).toEqual([]);
 });
+
+async function openPhoneBoard(view: "board" | "list") {
+  const harness = scriptedPort({ capabilities: { everything: true, operations: [] } });
+  history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/p/p/s/sp/${view}`);
+  const root = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <Workspace port={harness.port} shell={{ kind: "phone", machine: () => ({ name: "Phone", state: "connected", path: "direct", lastConnectedAt: null }), openMachines() {}, openSettings() {}, attach() {}, retry() {} }} />, root);
+  await settled();
+  return { harness, root };
+}
+
+it.each(["board", "list"] as const)("keeps the phone %s visible and exposes queue actions in the right panel", async view => {
+  const { harness, root } = await openPhoneBoard(view);
+  const reason = "The required output is missing.";
+  harness.emit(projection("1", state(sprint({ automaticQueue: { kind: "settlement_blocked", code: "deliverable_missing", reason, taskId: "free", needsOwner: false } }))));
+  await settled();
+  expect(root.querySelector(".l-lane, .sprint-queue-controls")).toBeNull();
+  expect(root.querySelector(view === "board" ? ".board-wrap" : ".ws-list")).not.toBeNull();
+  root.querySelector<HTMLButtonElement>('[aria-label="Sprint queue"]')!.click(); await settled();
+  const sheet = root.querySelector<HTMLElement>(".inspector .board-queue-panel")!;
+  expect(sheet.textContent).toContain(reason);
+  expect(sheet.querySelector('[aria-label="Sprint run mode"]')).not.toBeNull();
+  expect(sheet.querySelector('[aria-label^="Target branch"]')).not.toBeNull();
+  const mode = [...sheet.querySelectorAll<HTMLButtonElement>(".seg button")].find(button => button.textContent === "Manual")!;
+  mode.click(); await settled();
+  expect(harness.commands.at(-1)?.payload).toMatchObject({ type: "set_run_mode", runMode: "manual", sprintId: "sp" });
+  const blocker = [...sheet.querySelectorAll("a")].find(link => link.textContent === "Open task")!;
+  blocker.click(); await settled();
+  expect(location.pathname).toContain("/t/free");
+  expect(document.querySelector(".inspector .board-queue-panel")).toBeNull();
+});
+
+it.each([["running", "Pause queue", "pause_sprint"], ["paused", "Continue queue", "run_sprint"]] as const)("offers the action for a %s phone queue", async (queueState, label, command) => {
+  const { harness, root } = await openPhoneBoard("board");
+  harness.emit(projection("1", state(sprint({ queueState, taskIds: ["free"] }), [task("free", "Read the queue")])));
+  await settled();
+  root.querySelector<HTMLButtonElement>('[aria-label="Sprint queue"]')!.click(); await settled();
+  const buttons = [...root.querySelectorAll<HTMLButtonElement>(".board-queue-panel button")];
+  const action = buttons.find(button => button.textContent?.trim() === label)!;
+  action.click(); await settled();
+  expect(harness.commands.at(-1)?.payload).toMatchObject({ type: command, sprintId: "sp" });
+});

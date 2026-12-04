@@ -15,7 +15,7 @@ import { taskActionsFor, taskRoute, type TaskAction } from "./task-actions-model
 import { taskContextMenu, TaskMenuButton } from "./task-menu-trigger";
 import { resumeState } from "./session-model";
 import { KnowledgePage, ProjectSettingsPage } from "./project-pages";
-import { createQueueStrip, QueueButton, QueueHelp, RunMode, SprintTarget, SprintLifecycleItems, TargetChoices } from "./sprint";
+import { createQueueStrip, queueHelp, QueueButton, QueueHelp, RunMode, SprintTarget, SprintLifecycleItems, TargetChoices } from "./sprint";
 import { EmptyUntilRead, projectsPending } from "./skeleton";
 import { watchLiveGraphs } from "./live-graph";
 import { SprintBlockers } from "./sprint-blockers";
@@ -126,7 +126,7 @@ const SprintHead = (props: { row: Extract<GroupedRow, { kind: "sprint" }>; machi
 type BoardPosition = { left: number; lanes: Map<string, number> };
 const boardPositions = new WeakMap<object, Map<string, BoardPosition>>();
 
-function Board(props: { positionKey: string; summary?: ProjectSummary; views: TaskView[]; onQuick?: () => void; machine: string; grouped?: boolean; sprint?: boolean }) {
+export function Board(props: { positionKey: string; summary?: ProjectSummary; views: TaskView[]; onQuick?: () => void; machine: string; grouped?: boolean; sprint?: boolean }) {
   const ws = useWs();
   // Each sprint's tasks in the service's execution order, in the places they hold in their column.
   const columns = createMemo(() => columnsOf(props.views, ws.store.index()));
@@ -277,17 +277,43 @@ function List(props: { views: TaskView[]; grouped: boolean; machine: string; spr
 /** A task the queue is on: its title shortens here, and the link leads to the whole of it. */
 const QueueFact = (props: { view: TaskView; label: string }) => <A class="l-fact" to={taskRoute(props.view)} aria-label={`${props.label}: ${props.view.task.title}`}><span class="lab">{props.label}</span><b>{props.view.task.title}</b><TaskBranch view={props.view} /></A>;
 
-/** The queue's toolbar. Its one disabled reason is said by the strip below it, named by `reason`, so nothing here can grow. */
-function SprintBar(props: { summary: ProjectSummary; sprintId: string; reason: string }) {
+/** Desktop queue toolbar and its compact counterpart in the workspace inspector. */
+export function SprintBar(props: { summary: ProjectSummary; sprintId: string; reason?: string; panel?: boolean }) {
   const ws = useWs();
   const sprint = () => ws.store.state().sprints.find(s => s.id === props.sprintId)!;
   const view = createMemo(() => sprintView(ws.store.index(), sprint()));
   const tab = (tab: "planning" | "summary"): Route => ({ name: "sprint", machine: props.summary.machine.id, project: props.summary.project.id, sprint: props.sprintId, tab });
+  const facts = () => (<div class="sprint-queue-facts">
+      <Show when={view().now}>{v => <QueueFact view={v()} label="Now running" />}</Show>
+      {/* Next only when the service's order names one; a Manual sprint's order is a suggestion, never a promise. */}
+      <Show when={view().next ?? (sprint().runMode === "manual" ? view().suggested : null)}>{v => <QueueFact view={v()} label={view().next ? "Next" : "Suggested"} />}</Show>
+      <Show when={view().blocked > 0}><span class="l-fact l-fact-n"><span class="lab">Blocked</span><b>{view().blocked}</b></span></Show>
+    </div>);
+  const blockers = () => <Show when={sprint().planning === "created" && !sprint().archivedAt && !sprint().deletion}><SprintBlockers sprint={sprint()} /></Show>;
+  if (props.panel) {
+    const reason = createUniqueId();
+    const queue = createQueueStrip(sprint, reason);
+    const notices = projectNotices(() => props.summary, () => true);
+    return <section aria-label="Sprint queue" class="board-queue-panel" onClick={e => {
+      if ((e.target as Element).closest("a[href]") && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) ws.panels.setRightPanel(false);
+    }}>
+      <header class="ins-sec board-queue-heading"><h2>Sprint queue</h2><button class="btn btn-sm" onClick={() => ws.panels.setRightPanel(false)}>Close</button></header>
+      <div class="ins-sec">
+        <h3>Run mode</h3><RunMode sprint={sprint()} describedBy={reason} />
+        <p class="cap muted">{queueHelp(sprint(), props.summary.project.hasGit !== false)}</p>
+        <Show when={props.summary.project.hasGit !== false}><h3>Target branch</h3><SprintTarget sprint={sprint()} summary={props.summary} /></Show>
+        <h3>Queue</h3>{facts()}
+        <For each={[...notices(), ...(queue() ? [queue()!] : [])]}>{item => <div id={item.domId} role={item.role}>{item.text} {item.action}</div>}</For>
+        <div class="board-queue-actions"><QueueButton sprint={sprint()} describedBy={reason} />{blockers()}</div>
+        <nav class="board-queue-actions" aria-label="Sprint views"><A class="btn btn-line" to={tab("planning")}>Sprint planning</A><A class="btn btn-line" to={tab("summary")}>Sprint summary</A></nav>
+      </div>
+    </section>;
+  }
   return <><Toolbar class="sprint-queue-controls" label="Sprint queue"
     start={<><RunMode sprint={sprint()} describedBy={props.reason} /><QueueHelp sprint={sprint()} /></>}
     end={<>
       <Show when={props.summary.project.hasGit !== false}><SprintTarget sprint={sprint()} summary={props.summary} class="l-tight-hide" /></Show>
-      <Show when={sprint().planning === "created" && !sprint().archivedAt && !sprint().deletion}><SprintBlockers sprint={sprint()} /></Show>
+      {blockers()}
       <A data-tooltip="" class="ib l-tight-hide" to={tab("planning")} aria-label="Sprint planning"><I n="pencil" s={14} /></A>
       <A data-tooltip="" class="ib l-tight-hide" to={tab("summary")} aria-label="Sprint summary"><I n="list" s={14} /></A>
       <button data-tooltip="" class="ib l-tight-only" popovertarget="m-queue-more" aria-label="More queue options"><I n="more" s={14} /></button>
@@ -299,16 +325,11 @@ function SprintBar(props: { summary: ProjectSummary; sprintId: string; reason: s
       </Pop>
       <QueueButton sprint={sprint()} line small steady describedBy={props.reason} />
     </>} />
-    <div class="sprint-queue-facts">
-      <Show when={view().now}>{v => <QueueFact view={v()} label="Now running" />}</Show>
-      {/* Next only when the service's order names one; a Manual sprint's order is a suggestion, never a promise. */}
-      <Show when={view().next ?? (sprint().runMode === "manual" ? view().suggested : null)}>{v => <QueueFact view={v()} label={view().next ? "Next" : "Suggested"} />}</Show>
-      <Show when={view().blocked > 0}><span class="l-fact l-fact-n"><span class="lab">Blocked</span><b>{view().blocked}</b></span></Show>
-    </div>
+    {facts()}
   </>;
 }
 
-function ScopeMenu(props: { summary: ProjectSummary; route: Extract<Route, { name: "project" }> }) {
+function ScopeMenu(props: { summary: ProjectSummary; route: Extract<Route, { name: "project" }>; compactSprint?: boolean; areas?: typeof SECONDARY }) {
   const ws = useWs();
   const pick = (scope: Scope) => ws.go({ ...props.route, scope, view: props.route.view === "list" ? "list" : "board" });
   const standalone = () => props.summary.views.filter(v => !v.sprint).length;
@@ -320,7 +341,7 @@ function ScopeMenu(props: { summary: ProjectSummary; route: Extract<Route, { nam
     return sprint ? `Sprint: ${sprintTitle(sprint)}` : "Sprint";
   };
   return <>
-    <button class="scope-btn l-scope" popovertarget="m-scope" aria-label={`Board scope: ${label()}`}><I n="layers" s={14} class="faint" /><span class="trunc">{label()}</span><I n="chevron-down" s={14} /></button>
+    <button class="scope-btn l-scope" popovertarget="m-scope" aria-label={`Board scope: ${label()}`}><I n="layers" s={14} class="faint" /><span class="trunc">{props.compactSprint ? label().replace(/^Sprint: /, "") : label()}</span><I n="chevron-down" s={14} /></button>
     <Pop id="m-scope" class="pop-anchor" align="left" label="Board scope">
       <MenuItem icon="board" label="All work" count={String(props.summary.views.length)} onSelect={() => pick({ kind: "all" })} />
       <MenuItem icon="list" label="Standalone" count={String(standalone())} onSelect={() => pick({ kind: "standalone" })} />
@@ -331,8 +352,28 @@ function ScopeMenu(props: { summary: ProjectSummary; route: Extract<Route, { nam
       }}</For>
       <div class="mi-sep"></div>
       <MenuItem icon="plus" label="New sprint…" onSelect={() => ws.newItem("sprint", props.summary.project.id)} />
+      <Show when={props.compactSprint && props.areas?.length}><div class="mi-h">Project areas</div>
+        <For each={props.areas}>{area => <MenuItem label={area.label} onSelect={() => ws.go({ ...props.route, view: area.id })} />}</For>
+      </Show>
     </Pop>
   </>;
+}
+
+function projectNotices(summary: () => ProjectSummary, isWork: () => boolean) {
+  const ws = useWs();
+  const activate = () => ws.run({ type: "activate_project", projectId: summary().project.id });
+  // Each strip is one item for the life of the page, so a change of words never redraws the rest of the lane.
+  const notActivated: StripItem = { id: "activate", tone: "info", text: "This project is not activated. Activating lets tasks run in this folder; it starts no task and keeps everything already here.", action: <button class="btn btn-primary btn-sm" {...ws.needs("activate_project")} onClick={activate}>Activate</button> };
+  const issue: StripItem = { id: "issue", tone: "fail", role: "alert", icon: <I n="help" s={14} class="faint" />, get text() { const cause = summary().project.issueCause; return <>{summary().project.issue}{cause ? <span class="cap muted ws-block">Cause: {cause}</span> : null}</>; }, action: <button class="btn btn-sm" {...ws.needs("activate_project")} onClick={activate}>Try again</button> };
+  const moving: StripItem = { id: "moving-history", tone: "info", role: "status", text: "Moving project history…" };
+  const offline: StripItem = { id: "offline", tone: "info", icon: <I n="help" s={14} />, get text() { return `Last known state. ${summary().machine.name} is offline, last confirmed ${clock(summary().machine.lastConfirmedAt)}. Actions are unavailable until it reconnects.`; } };
+  return () => [
+    ...(ws.store.movingProjectHistory(summary().project.id) ? [moving] : [
+      ...(ws.store.mode === "real" && summary().project.activated === false ? [notActivated] : []),
+      ...(summary().project.issue ? [issue] : []),
+    ]),
+    ...(summary().offline && isWork() ? [offline] : []),
+  ];
 }
 
 /** One project: toolbars, status lane, then Board or List or a secondary area. */
@@ -375,14 +416,10 @@ export function ProjectPage(props: { summary: ProjectSummary; route: Extract<Rou
   // The order Board, List and the queue bar show comes from each shown sprint's live graph.
   watchLiveGraphs(ws.store, () => !isWork() || props.summary.project.activated === false ? []
     : sprintId() ? props.summary.sprints.filter(s => s.id === sprintId()) : props.summary.sprints);
+  const mobileQueue = () => !!queueSprint() && ws.compactControls?.();
   const queueReason = createUniqueId();
   const queueStrip = createQueueStrip(queueSprint, queueReason);
-  const activate = () => ws.run({ type: "activate_project", projectId: props.summary.project.id });
-  // Each strip is one item for the life of the page, so a change of words never redraws the rest of the lane.
-  const notActivated: StripItem = { id: "activate", tone: "info", text: "This project is not activated. Activating lets tasks run in this folder; it starts no task and keeps everything already here.", action: <button class="btn btn-primary btn-sm" {...ws.needs("activate_project")} onClick={activate}>Activate</button> };
-  const issue: StripItem = { id: "issue", tone: "fail", role: "alert", icon: <I n="help" s={14} class="faint" />, get text() { const cause = props.summary.project.issueCause; return <>{props.summary.project.issue}{cause ? <span class="cap muted ws-block">Cause: {cause}</span> : null}</>; }, action: <button class="btn btn-sm" {...ws.needs("activate_project")} onClick={activate}>Try again</button> };
-  const moving: StripItem = { id: "moving-history", tone: "info", role: "status", text: "Moving project history…" };
-  const offline: StripItem = { id: "offline", tone: "info", icon: <I n="help" s={14} />, get text() { return `Last known state. ${props.summary.machine.name} is offline, last confirmed ${clock(props.summary.machine.lastConfirmedAt)}. Actions are unavailable until it reconnects.`; } };
+  const notices = projectNotices(() => props.summary, isWork);
   const planning = mapArray(() => isWork() && props.route.scope.kind === "all" ? props.summary.sprints.filter(s => s.planning !== "created" && s.planning !== "cancelled") : [], (s): StripItem => ({
     id: `planning:${s.id}`, tone: "info", icon: <I n="layers" s={14} />,
     get text() { return `Sprint: ${sprintTitle(s)} · ${planningNeedsOwner(ws.store.state(), s) ? "Question waiting" : s.planning === "ready" ? "Plan ready" : "Planning"} · No tasks created yet`; },
@@ -395,22 +432,18 @@ export function ProjectPage(props: { summary: ProjectSummary; route: Extract<Rou
     action: <A class="lnk" to={sprintRoute(props.summary.machine.id, s)}>Open sprint</A>,
   }));
   const status = createMemo<StripItem[]>(() => [
-    ...(ws.store.movingProjectHistory(props.summary.project.id) ? [moving] : [
-      ...(ws.store.mode === "real" && props.summary.project.activated === false ? [notActivated] : []),
-      ...(props.summary.project.issue ? [issue] : []),
-    ]),
+    ...notices(),
     ...deleting(),
     ...planning(),
-    ...(props.summary.offline && isWork() ? [offline] : []),
     ...(queueStrip() ? [queueStrip()!] : []),
   ]);
   return <Page class="l-work" scroll="none"
     head={<>
-      <Toolbar class="pstrip"
+      <Toolbar class={mobileQueue() ? "pstrip mobile-sprint-bar" : "pstrip"}
         mid={<>
-          <Show when={hasGit() && isRepo() && repo() && checkout()} fallback={<ScopeMenu summary={props.summary} route={props.route} />}><CheckoutButton repo={repo()!} checkout={checkout()!} onPick={pickCheckout} /></Show>
+          <Show when={hasGit() && isRepo() && repo() && checkout()} fallback={<ScopeMenu summary={props.summary} route={props.route} compactSprint={mobileQueue()} areas={areas()} />}><CheckoutButton repo={repo()!} checkout={checkout()!} onPick={pickCheckout} /></Show>
           <WorkViewTabs view={view()} at={at} hidden={!isWork()} />
-          <div class="ptabs" role="tablist" aria-label="Project areas">
+          <Show when={!mobileQueue()}><div class="ptabs" role="tablist" aria-label="Project areas">
             <For each={areas()}>{t => <A class="ptab" classList={{ "l-compact-hide": folds(t.id) && view() !== t.id, "l-tight-hide": !folds(t.id) && view() !== t.id }} role="tab" to={at(t.id)} aria-selected={view() === t.id ? "true" : "false"}>{t.label}</A>}</For>
           </div>
           <Show when={areas().length > 0}>
@@ -422,12 +455,12 @@ export function ProjectPage(props: { summary: ProjectSummary; route: Extract<Rou
               </div>
               <For each={areas().filter(t => folds(t.id))}>{t => <MenuItem label={t.label} check={view() === t.id} onSelect={() => ws.go(at(t.id))} />}</For>
             </Pop>
-          </Show>
+          </Show></Show>
         </>}
         end={<Show when={isWork()}><WorkFilter value={filter()} onInput={setFilter} /></Show>} />
-      <Show when={queueSprint()?.id}>{id => <SprintBar summary={props.summary} sprintId={id()} reason={queueReason} />}</Show>
+      <Show when={!mobileQueue() && queueSprint()?.id}>{id => <SprintBar summary={props.summary} sprintId={id()} reason={queueReason} />}</Show>
     </>}
-    status={<StatusLane items={status()} />}>
+    status={<Show when={!mobileQueue() && status().length > 0}><StatusLane items={status()} /></Show>}>
     <Show when={isWork() && props.summary.project.activated !== false} fallback={<Show when={isRepo()} fallback={<Show when={view() === "knowledge"} fallback={<ProjectSettingsPage summary={props.summary} />}><KnowledgePage summary={props.summary} /></Show>}>
       <Show when={!missingCheckout()} fallback={<div class="note-panel" role="status"><span class="w500">Checkout unavailable</span><span>Restore the original checkout and refresh, or choose another checkout.</span><div class="row"><button class="btn btn-line btn-sm" onClick={() => void ws.store.reload()}>Refresh</button><A class="btn btn-line btn-sm" to={{ ...at(view()), checkout: undefined }}>Choose another checkout</A></div></div>}>
       <Show when={view() === "code"} fallback={<GitView summary={props.summary} repo={repo()} checkout={checkout()} right={view() === "worktrees" ? "branches" : "history"} onRight={right => ws.go(at(right === "branches" ? "worktrees" : "git"))} onPick={id => ws.go({ ...props.route, view: "git", checkout: id })} codeAt={path => ws.go(codeAt(path))} />}>
