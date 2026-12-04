@@ -126,8 +126,7 @@ another engine than that author's (`different_from_dominant_author`); else the
 authors' own review model in a fresh session (`same_model_fresh_session`, also
 recorded as the review independence `mode`). A rerun after an incomplete review
 prefers a model no earlier review of the revision used. Quota and usage still
-decide among equally good candidates. Review effort targets `high` (`xhigh` for
-high-complexity work, one step more per rerun), always within the model's floor
+decide among equally good candidates. Review effort starts at low, medium or high according to the work complexity and advances one step per rerun, always within the model's floor
 and maximum; plan nodes carry no effort hint. The rule, the authors, the dominant
 author, the kept routes and the effort target are recorded under
 `decision.review_route` on `NATIVE_ROUTE_SELECTED`, and the worker page shows why
@@ -366,8 +365,7 @@ it is placed in, for example `{"deep": {"min": "high", "max": "xhigh"},
 replaces `effort_floor`, `max_effort` and the light-only `max` rule; tiers
 without a range keep the legacy floor and maximum. Both bounds must be levels
 the route offers, otherwise the route is refused with
-`model_effort_policy_unsupported`. Automatic worker routing takes the tier
-target (light low, standard medium, deep and flagship high) moved into the
+`model_effort_policy_unsupported`. Automatic worker routing takes the target for the work complexity (low, normal and high target low, medium and high respectively) and moves it into the
 range, the lower level on a tie. Settings validates ranges as it saves (`min`
 not above `max`, only placed tiers) and the runtime refuses an invalid file
 with `invalid_routing_overrides`.
@@ -378,14 +376,14 @@ A sprint plan item may carry `complexity` (`low`, `normal` or `high`;
 omitted means normal), advertised in the `sprint_plan_submit` schema. When the
 owner chose no sprint model, creating the tasks from the plan picks each
 task's coordinator route in the runtime, never the model: complexity names a
-category (low: light then standard; normal: standard, deep, light; high:
+category (low: light, standard, deep; normal: standard, deep, light; high:
 flagship (Frontier), then deep when no Frontier model is usable). The models
 of that category come from `coordinator_models` (a profile without the list:
 the worker tiers). They are ranked by the same provider usage the worker
 ranking reads. A known usage reading below 95% comes first, lowest first,
 then unknown usage, then usable routes at 95% or more. Equal readings follow
 the coordinator list's order. Exhausted routes are skipped. The effort is the
-category target (light low, standard medium, deep and Frontier high) moved
+work complexity target (low, medium or high) moved
 into that model's range for the category.
 The task's draft settings receive the exact route id and effort, together
 with the sprint's mode and language, and the task record keeps

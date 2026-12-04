@@ -1320,7 +1320,7 @@ fn parity_flagship_hint_reason_never_grants_but_recorded_request_overrides_pin()
             .unwrap();
         assert_eq!(s.model(), "astra");
         assert_eq!(s.basis, "auto:user_request");
-        assert_eq!(s.parameters["thought_level"], "high");
+        assert_eq!(s.parameters["thought_level"], "medium");
         assert_eq!(
             s.decision["user_model_request"]["source_ref"],
             "t_fixture:goal"
@@ -2074,7 +2074,7 @@ fn a_reviewer_stays_on_review_preferred_models_and_independence_chooses_among_th
         "different_from_dominant_author"
     );
     assert_eq!(s.decision["review_route"]["dominant_author"]["node"], "ops");
-    assert_eq!(s.parameters["thought_level"], "high");
+    assert_eq!(s.parameters["thought_level"], "medium");
     // Equal shares: the first author in plan order dominates.
     let even = json!([{"engine":"claude-agent-acp","model":"sonnet","node":"a","changes":2},
                       {"engine":"codex-acp","model":"sol","node":"b","changes":2}]);
@@ -2082,20 +2082,20 @@ fn a_reviewer_stays_on_review_preferred_models_and_independence_chooses_among_th
         choose(json!({"work_kind":"review","avoid_routes":even})).model(),
         "sol"
     );
-    // A single author is avoided outright; high-complexity work is reviewed at xhigh.
+    // A single author is avoided outright; high-complexity work is reviewed at high.
     let single = json!([{"engine":"codex-acp","model":"sol","node":"b","changes":4}]);
     let s = choose(json!({"work_kind":"review","complexity":"high","avoid_routes":single}));
     assert_eq!(
         (s.model(), s.decision["review_route"]["rule"].as_str()),
         ("sonnet", Some("different_from_all_authors"))
     );
-    assert_eq!(s.parameters["thought_level"], "xhigh");
+    assert_eq!(s.parameters["thought_level"], "high");
     // A rerun raises effort one step and prefers a model no earlier review used.
     let s = choose(
         json!({"work_kind":"review","review_rerun":1,"previous_reviewers":[{"engine":"claude-agent-acp","model":"sonnet"}]}),
     );
     assert_eq!(s.model(), "sol");
-    assert_eq!(s.parameters["thought_level"], "xhigh");
+    assert_eq!(s.parameters["thought_level"], "high");
     assert_eq!(
         s.decision["review_route"]["avoided_previous_reviewer"],
         true
@@ -3346,4 +3346,34 @@ fn consultant_uses_consultation_list_and_falls_back_to_design() {
         architect.decision["work_kind_policy"]["work_kind"],
         "design"
     );
+}
+
+#[test]
+fn same_deep_model_uses_the_work_complexity_for_sprint_and_worker() {
+    let (f, mut rules) = profile_fixture();
+    let range = json!({"min":"low","max":"high"});
+    rules["coordinator_models"] = json!([
+        {"engine":"codex-acp","model":"sol","tiers":{"deep":range}}
+    ]);
+    rules["models"]["codex-acp"]["tiers"]["sol"] = json!(["deep"]);
+    rules["models"]["codex-acp"]["policy"]["sol"]["tier_efforts"] = json!({"deep":range});
+    rules["pin"] = json!({"backend-dev":"codex-acp/sol"});
+    f.write("config/cortex/routing.json", &rules);
+    let resolver = f.load().unwrap();
+    for (complexity, expected) in [("low", "low"), ("normal", "medium"), ("high", "high")] {
+        let sprint = resolver.sprint_route(complexity).unwrap().unwrap();
+        assert_eq!(sprint["tier"], "deep");
+        assert_eq!(sprint["effort"], expected);
+        let worker = resolver
+            .choose(
+                "worker-backend-dev",
+                &json!({"complexity":complexity}),
+                &Default::default(),
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(worker.model(), "sol");
+        assert_eq!(worker.parameters["thought_level"], expected);
+    }
 }

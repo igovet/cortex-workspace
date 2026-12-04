@@ -125,9 +125,17 @@ fn review_candidates<'a>(
         "effort_target": effort,
     })
 }
+fn complexity_effort_index(complexity: &str) -> usize {
+    match complexity {
+        "low" => 0,
+        "high" => 2,
+        _ => 1,
+    }
+}
+
 fn review_effort(node: &Value) -> (u64, &'static str) {
     let rerun = node["review_rerun"].as_u64().unwrap_or(0);
-    let base = if node["complexity"] == "high" { 3 } else { 2 };
+    let base = complexity_effort_index(node["complexity"].as_str().unwrap_or("normal"));
     (
         rerun,
         EFFORTS[base + rerun.min((EFFORTS.len() - 1 - base) as u64) as usize],
@@ -640,13 +648,13 @@ impl RouteResolver {
     /// that tier's coordinator models are ranked by provider usage (an
     /// exhausted route is skipped, a hot one goes last, and a known cool route
     /// outranks unknown usage. Equal readings follow configured order. The
-    /// effort is the tier target inside that
+    /// effort follows task complexity inside that
     /// tier's coordinator range. The models come from the coordinator list, or
     /// from the worker tiers for a legacy profile without one. `None` when no
     /// model of any of those tiers is usable.
     pub fn sprint_route(&self, complexity: &str) -> CoreResult<Option<Value>> {
         let order: &[&str] = match complexity {
-            "low" => &["light", "standard"],
+            "low" => &["light", "standard", "deep"],
             "high" => &["flagship", "deep"],
             _ => &["standard", "deep", "light"],
         };
@@ -690,11 +698,7 @@ impl RouteResolver {
                     })
             });
             if let Some((c, usage, efforts)) = options.into_iter().next() {
-                let target = match *tier {
-                    "light" => "low",
-                    "standard" => "medium",
-                    _ => "high",
-                };
+                let target = EFFORTS[complexity_effort_index(complexity)];
                 let effort = super::presentation::nearest_effort(&efforts, Some(target))
                     .unwrap_or(target)
                     .to_owned();
@@ -884,7 +888,10 @@ impl RouteResolver {
             let mut item = json!({"node":n["id"],"model":hint,"tier_now":tier,"work_kind":kind,
                 "preview_status":if hint=="auto"{"auto"}else{"pending_dispatch"}});
             if let Some(change) = changed {
-                item["project_instruction_note"]=json!(format!("{} changed after this task started, so its model requirement for this role's work does not apply to this task; it applies from the next task.",change["path"].as_str().unwrap_or("")));
+                item["project_instruction_note"] = json!(format!(
+                    "{} changed after this task started, so its model requirement for this role's work does not apply to this task; it applies from the next task.",
+                    change["path"].as_str().unwrap_or("")
+                ));
                 item["project_instruction"] = change;
             }
             if let Some(grant) = grant {
@@ -892,7 +899,9 @@ impl RouteResolver {
                     item["preview_status"] = json!("pending_dispatch:project_instruction");
                     item["project_instruction"] = json!({"route":grant["family"],"path":grant["path"],"line":grant["line"],"matched":grant["matched"]});
                     if hint != grant["family"].as_str().unwrap_or("") {
-                        item["preview_note"] = json!("The project's own instruction file requires this route for this role's work. It counts as the owner's request: dispatch uses it instead of this hint, ahead of pins, owner preferred models and usage, and refuses visibly rather than substituting when it cannot run.");
+                        item["preview_note"] = json!(
+                            "The project's own instruction file requires this route for this role's work. It counts as the owner's request: dispatch uses it instead of this hint, ahead of pins, owner preferred models and usage, and refuses visibly rather than substituting when it cannot run."
+                        );
                     }
                 } else {
                     item["preview_status"] = json!("pending_dispatch:user_request");
@@ -925,7 +934,9 @@ impl RouteResolver {
                     item["preview_status"] = json!("pending_dispatch");
                 }
                 if item["preview_status"] == "ignored:off_kind" {
-                    item["preview_note"] = json!("The hinted model is not listed for this kind of work. Dispatch will rank the eligible listed models.");
+                    item["preview_note"] = json!(
+                        "The hinted model is not listed for this kind of work. Dispatch will rank the eligible listed models."
+                    );
                 }
                 if item["preview_status"] == "ignored:owner_preferred" {
                     let mut preferred = chosen.decision["purpose"]["preferred"]
@@ -934,7 +945,9 @@ impl RouteResolver {
                         .unwrap_or_default();
                     preferred.sort_by_key(Value::to_string);
                     item["owner_preferred"] = json!(preferred);
-                    item["preview_note"]=json!("The owner's preferred models for this work outrank this hint, so dispatch will choose one of owner_preferred; that is a legitimate route, not a mismatch to block on. Only a recorded user request for this exact route changes it.");
+                    item["preview_note"] = json!(
+                        "The owner's preferred models for this work outrank this hint, so dispatch will choose one of owner_preferred; that is a legitimate route, not a mismatch to block on. Only a recorded user request for this exact route changes it."
+                    );
                 }
             }
             result.push(item);
@@ -1062,20 +1075,19 @@ impl RouteResolver {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        let target = if effort.is_some() {
-            effort.unwrap()
+        let complexity = decision["complexity"].as_str().unwrap_or("normal");
+        let index = complexity_effort_index(complexity);
+        let target = if let Some(effort) = effort {
+            effort
         } else if !ladder.is_empty()
+            && self.policy(c)["tier_efforts"][tier].is_null()
             && (tier == "light" || kind_in(&self.policy(c)["also_standard_for"], kind))
         {
-            ladder[(usize::from(tier != "light") + usize::from(escalated)).min(ladder.len() - 1)]
+            ladder[(index + usize::from(escalated)).min(ladder.len() - 1)]
                 .as_str()
                 .unwrap()
         } else {
-            match tier {
-                "light" => "low",
-                "standard" => "medium",
-                _ => "high",
-            }
+            EFFORTS[index]
         };
         // A review asks for at least its own effort target (`review_effort`), within
         // what the model permits (its floor up to its maximum).
@@ -1150,10 +1162,19 @@ impl RouteResolver {
         if !["low", "normal", "high"].contains(&complexity) {
             return refuse("invalid_complexity");
         }
+        let target_tier = node_tier(node, role, complexity, escalated);
+        let matching_tier = |c: &Candidate| {
+            let placed = self.placed(c);
+            tier_order(target_tier)
+                .iter()
+                .copied()
+                .find(|t| placed.contains(t))
+                .or_else(|| placed.first().copied())
+        };
         let hint = node["model"].as_str().unwrap_or("auto");
         let (grant, changed, revocation) = self.consent(role, kind, hint, evidence);
         let mut decision = json!({"role":role,"model_hint":hint,"model_hint_reason":node["model_reason"],
-            "role_tier":TIERS[node_tier(node,role,complexity,escalated)],"escalated":escalated});
+            "complexity":complexity,"role_tier":TIERS[node_tier(node,role,complexity,escalated)],"escalated":escalated});
         if let Some(changed) = changed {
             decision["project_instruction"] = changed;
         }
@@ -1190,10 +1211,8 @@ impl RouteResolver {
             let (c, _) = matches
                 .first()
                 .ok_or(CoreError::Refused("user_requested_route_unavailable"))?;
-            let placed = self.placed(c);
-            let tier = placed
-                .first()
-                .ok_or(CoreError::Refused("user_requested_route_unavailable"))?;
+            let tier =
+                matching_tier(c).ok_or(CoreError::Refused("user_requested_route_unavailable"))?;
             let source = if grant["source"] == "project_instruction" {
                 "project_instruction"
             } else {
@@ -1273,9 +1292,8 @@ impl RouteResolver {
             let (c, _) = candidates
                 .first()
                 .ok_or(CoreError::Refused("pinned_route_unavailable"))?;
-            let placed = self.placed(c);
-            let tier = placed.first().ok_or(CoreError::Refused("policy_missing"))?;
-            if *tier == "flagship" && !escalated {
+            let tier = matching_tier(c).ok_or(CoreError::Refused("policy_missing"))?;
+            if tier == "flagship" && !escalated {
                 return refuse("pinned_route_unavailable");
             }
             decision["basis"] = json!("pin");
@@ -1287,51 +1305,12 @@ impl RouteResolver {
             } else {
                 "ignored:pinned"
             });
-            let permitted = self.efforts_any(c)?;
-            let automatic_tier = TIERS[node_tier(node, role, complexity, escalated)];
-            let ladder = self.policy(c)["effort_ladder"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            let target = if !ladder.is_empty() && placed.contains(&"light") {
-                ladder[(usize::from(automatic_tier != "light") + usize::from(escalated))
-                    .min(ladder.len() - 1)]
-                .as_str()
-                .unwrap()
-            } else {
-                match automatic_tier {
-                    "light" => "low",
-                    "standard" => "medium",
-                    _ => "high",
-                }
-            };
-            let automatic = permitted
-                .iter()
-                .min_by_key(|e| {
-                    EFFORTS
-                        .iter()
-                        .position(|v| v == &e.as_str())
-                        .unwrap_or(0)
-                        .abs_diff(EFFORTS.iter().position(|v| *v == target).unwrap_or(0))
-                })
-                .map(String::as_str);
-            if effort.is_none() && !ladder.is_empty() && !permitted.iter().any(|e| e == target) {
-                return refuse("model_effort_policy_unsupported");
-            }
             decision["effort_basis"] = json!(if effort.is_some() {
                 "pin:explicit_effort"
             } else {
                 "pin"
             });
-            return self.resolved(
-                c,
-                tier,
-                effort.or(automatic),
-                "auto:pin",
-                decision,
-                escalated,
-                kind,
-            );
+            return self.resolved(c, tier, effort, "auto:pin", decision, escalated, kind);
         }
         let listed = |c: &Candidate| kind_in(&self.policy(c)["preferred_for"], kind);
         let allowed_automatically =
