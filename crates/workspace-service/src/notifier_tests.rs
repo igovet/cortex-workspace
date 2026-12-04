@@ -1315,6 +1315,87 @@ async fn live_notifier_reads_only_the_changed_task_and_persists_only_new_state()
     assert_eq!(snapshot()[0]["target"]["task"], "task-b");
     assert_eq!(counts().1, 2);
     assert_eq!(file_status(), with_question);
+    let notifications = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = notifications.clone();
+    let replies = tokio::spawn(async move {
+        while let Some(message) = observed.recv().await {
+            if message.member == "Notify" {
+                assert_eq!(message.body[3], Arg::Str("No progress".into()));
+                let id = seen.fetch_add(1, Ordering::SeqCst) + 60;
+                let mut reply = Body::default();
+                reply.u32(id as u32);
+                server
+                    .reply(&message.sender, message.serial, "u", &reply.bytes)
+                    .unwrap();
+            }
+        }
+    });
+    runtime.host.executor.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id IN ('runtime-a','runtime-b')", [])?;
+        db.execute("UPDATE runtime_events SET created_at=datetime('now','-4 hours')
+            WHERE task_id IN ('runtime-a','runtime-b')", [])?;
+        for task in ["runtime-a", "runtime-b"] {
+            db.execute("INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+                VALUES (?,'TASK_PROGRESS','runtime','{}',datetime('now','-4 hours'))", [task])?;
+        }
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    let expected = vec![("runtime-a".to_owned(), 1), ("runtime-b".to_owned(), 1)];
+    for phase in 0..5 {
+        if phase > 0 {
+            runtime.host.executor.write(move |db| {
+                for task in ["runtime-a","runtime-b"] {
+                    let command = format!("{task}-{}", (phase + 1) / 2);
+                    if phase % 2 == 1 {
+                        db.execute("INSERT INTO runtime_requests(task_id,actor,operation,request_key,digest,result_json)
+                            VALUES (?,'worker','outside_command',?,'bound',?)",
+                            (task,&command,json!({"tool_call_ref":command}).to_string()))?;
+                        cortex_core::lifecycle::event_tx(db, task, "NATIVE_COMMAND_STARTED", json!({"ref":command}))?;
+                    } else {
+                        cortex_core::lifecycle::event_tx(db, task, "NATIVE_COMMAND_FINISHED", json!({"ref":command}))?;
+                        cortex_core::lifecycle::event_tx(db, task, "NATIVE_TURN_SETTLED", json!({}))?;
+                    }
+                }
+                Ok(())
+            }).unwrap().await.unwrap().unwrap();
+        }
+        let (one, two) = tokio::join!(
+            service.notification_pass(&project, &Scope::Project),
+            service.notification_pass(&project, &Scope::Project)
+        );
+        one.unwrap();
+        two.unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let rows = runtime
+                    .host
+                    .executor
+                    .read(|db| {
+                        let mut stmt = db.prepare(
+                            "SELECT task_id,count(*) FROM runtime_events
+                        WHERE type='NO_PROGRESS_NOTIFIED' GROUP BY task_id ORDER BY task_id",
+                        )?;
+                        let rows = stmt
+                            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Ok(rows)
+                    })
+                    .unwrap()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if rows == expected {
+                    break;
+                }
+                assert!(rows.iter().all(|(_, n)| *n <= 1), "{rows:?}");
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(notifications.load(Ordering::SeqCst), 2);
+    }
+    replies.abort();
     service.stop().await.unwrap();
 }
 
