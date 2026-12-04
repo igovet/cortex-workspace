@@ -3008,7 +3008,11 @@ esac
             let directory = store.key().directory();
             store.write(|db| {
                 let task: String = db.query_row("SELECT runtime_task_id FROM workspace_executions LIMIT 1", [], |r| r.get(0))?;
-                let bytes: &[u8] = b"boom";
+                // A withdrawn probe is retractable only when its retained native
+                // output proves the standalone withdrawal contract.  Keep this
+                // fixture aligned with worker_checks::standalone_withdrawal;
+                // an arbitrary /bin/false result must continue to block accept.
+                let bytes: &[u8] = b"curl: (22) The requested URL returned error: 404\n";
                 let folder = directory.join(&task).join(".native-output");
                 std::fs::create_dir_all(&folder)?;
                 if let Some(stored) = output {
@@ -3018,9 +3022,9 @@ esac
                 }
                 let sha = format!("{:x}", Sha256::digest(bytes));
                 db.execute("INSERT INTO runtime_requests VALUES (?,'kp','ch-work','command_run','d',?)", (&task,
-                    json!({"tool_call_ref":"native-command:p","argv":["/bin/false"],"cwd":"/fixture","profile":"development",
-                        "complete":true,"exit_code":1,"failure":null,"large_output_id":"lo_p","byte_count":4}).to_string()))?;
-                db.execute("INSERT INTO large_outputs VALUES ('lo_p',?,'ch-work','terminal',?,'lo_p.bin',4,0,1,NULL,NULL,'now')", (&task, &sha))?;
+                    json!({"tool_call_ref":"native-command:p","argv":["curl","--fail","https://invalid.test"],"cwd":"/fixture","profile":"development",
+                        "complete":true,"exit_code":22,"failure":null,"large_output_id":"lo_p","byte_count":bytes.len(),"verified_output_body":true}).to_string()))?;
+                db.execute("INSERT INTO large_outputs VALUES ('lo_p',?,'ch-work','terminal',?,'lo_p.bin',?,0,1,NULL,NULL,'now')", (&task, &sha, bytes.len() as i64))?;
                 let raw: String = db.query_row("SELECT result_json FROM runtime_nodes WHERE task_id=? AND stage='execution'", [&task], |r| r.get(0))?;
                 let mut result: Value = serde_json::from_str(&raw)?;
                 for claim in [
@@ -3043,7 +3047,11 @@ esac
     #[tokio::test]
     async fn a_withdrawn_probe_and_superseded_claims_leave_accept_available() {
         let (root, runtime, draft) = completed().await;
-        with_claims(&runtime, Some(b"boom")).await;
+        with_claims(
+            &runtime,
+            Some(b"curl: (22) The requested URL returned error: 404\n"),
+        )
+        .await;
         let task = presented(&runtime, &draft).await;
         assert_eq!(task["reviewActions"]["accept"], true, "{task}");
         assert_eq!(
