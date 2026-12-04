@@ -248,7 +248,7 @@ describe("the coordinator list, apart from the worker tiers", () => {
     let next = startCoordinatorList(r, c.catalogue);
     expect(next.coordinatorModels?.map(x => x.model)).toEqual(["sonnet", "haiku"]);
     next = addCoordinatorModel(next, c.catalogue, codex, "gpt-6.2-sol");
-    expect(next.coordinatorModels?.at(-1)).toEqual({ engine: codex, model: "gpt-6.2-sol", tiers: { standard: { min: "medium", max: "high" } } });
+    expect(next.coordinatorModels?.at(-1)).toEqual({ engine: codex, model: "gpt-6.2-sol", tiers: { standard: { min: "low", max: "high" } } });
     next = setCoordinatorTier(next, codex, "gpt-6.2-sol", "flagship", { min: "low", max: "high" });
     expect(Object.keys(next.coordinatorModels!.at(-1)!.tiers)).toEqual(["flagship", "standard"]);
     next = setCoordinatorTier(next, codex, "gpt-6.2-sol", "standard", null);

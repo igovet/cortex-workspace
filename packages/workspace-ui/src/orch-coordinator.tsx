@@ -1,5 +1,5 @@
 import { createMemo, For, Show } from "solid-js";
-import { addCoordinatorModel, coordinatorSeed, denyTokens, EFFORT_LEVELS, effortLabel, engineLabel, ENGINE_KEYS, modelLabel, nearest, orderedEfforts, removeCoordinatorModel, setCoordinatorTier, startCoordinatorList, TIERS, type CoordinatorModel, type EffortRange, type Tier } from "@cortex/workspace-domain";
+import { addCoordinatorModel, coordinatorSeed, denyTokens, EFFORT_LEVELS, effortLabel, engineLabel, ENGINE_KEYS, initialCoordinatorRange, modelLabel, orderedEfforts, removeCoordinatorModel, setCoordinatorTier, startCoordinatorList, SPRINT_TIERS, TIERS, type CoordinatorModel, type EffortRange, type Tier } from "@cortex/workspace-domain";
 import { workspaceCopy } from "./copy";
 import { useWs } from "./ctx";
 import { A, I } from "./kit";
@@ -9,8 +9,6 @@ import { Chk, Err, Hint, Pick, SetH } from "./settings-kit";
 
 /** The coordinator's names for the tiers. Frontier is the flagship tier of worker routing. */
 export const CATEGORY_LABELS: Record<Tier, string> = { flagship: "Frontier", deep: "Deep", standard: "Standard", light: "Light" };
-/** Where sprint planning starts each category's effort before moving it into the range. */
-const START: Record<Tier, string> = { flagship: "high", deep: "high", standard: "medium", light: "low" };
 
 /**
  * Section 2: the models the coordinator may use, apart from the worker tiers. Each listed model coordinates in the categories
@@ -50,8 +48,8 @@ export function CoordinatorModels() {
               const choices = (value: string) => [...levels().map(x => ({ id: x, label: effortLabel(x) })), ...(value && !levels().includes(value) ? [{ id: value, label: effortLabel(value), sub: "Not offered by this model" }] : [])];
               const tick = (t: Tier, on: boolean) => {
                 if (!on) return d.set(setCoordinatorTier(v(), c.engine, c.model, t, null));
-                const start = levels().length ? nearest(START[t], levels()) : START[t];
-                d.set(setCoordinatorTier(v(), c.engine, c.model, t, { min: start, max: start }));
+                const range = initialCoordinatorRange(levels());
+                if (range) d.set(setCoordinatorTier(v(), c.engine, c.model, t, range));
               };
               // Moving one end past the other takes the other with it, so a range never turns inside out.
               const pick = (t: Tier, end: "min" | "max", value: string) => {
@@ -66,7 +64,7 @@ export function CoordinatorModels() {
                   <For each={TIERS}>{t => {
                     const range = () => c.tiers[t];
                     const end = (which: "min" | "max", word: string) => <Pick id={`m-cm-${which}-${t}-${slug(`${c.engine}-${c.model}`)}`} label={`${word} effort on ${CATEGORY_LABELS[t]} for ${label()} as coordinator`} width="110px" value={range()?.[which] ?? ""} options={choices(range()?.[which] ?? "")} disabled={off() ?? (range() ? undefined : `Tick ${CATEGORY_LABELS[t]} first`)} onPick={x => pick(t, which, x)} />;
-                    return <div class="row ws-gap4"><label class="ws-check ws-range-t"><Chk label={`${label()} coordinates ${CATEGORY_LABELS[t]}`} checked={!!range()} disabled={off()} onChange={on => tick(t, on)} /><span>{CATEGORY_LABELS[t]}</span></label>
+                    return <div class="row ws-gap4"><label class="ws-check ws-range-t"><Chk label={`${label()} coordinates ${CATEGORY_LABELS[t]}`} checked={!!range()} disabled={off() ?? (!range() && !levels().length ? "No supported effort levels are available for this model." : undefined)} onChange={on => tick(t, on)} /><span>{CATEGORY_LABELS[t]}</span></label>
                       <Show when={range()}>{end("min", "Lowest")}<span class="cap faint">to</span>{end("max", "Highest")}</Show>
                       <Err problems={d.problems()} path={`${at()}.${t}`} /></div>;
                   }}</For>
@@ -81,7 +79,7 @@ export function CoordinatorModels() {
         <section class="set-grp" aria-labelledby="set-cm-sprint-h">
           <SetH title={<span id="set-cm-sprint-h">{workspaceCopy("coordinatorModelsSprint")}</span>} />
           <div class="surface ws-pad ws-legend">
-            <p>Low complexity: Light, then Standard. Normal: Standard, then Deep, then Light. High: Frontier, then Deep.</p>
+            <p>{Object.entries(SPRINT_TIERS).map(([complexity, tiers]) => `${complexity[0].toUpperCase() + complexity.slice(1)} complexity: ${tiers.map(t => CATEGORY_LABELS[t]).join(", then ")}.`).join(" ")}</p>
             <p>Among the models of a category, a provider whose limit is used up is skipped, one above 95% goes last, then the least used goes first. Low, normal and high task complexity request low, medium and high effort respectively. The selected model uses the closest level its category allows.</p>
           </div>
         </section>

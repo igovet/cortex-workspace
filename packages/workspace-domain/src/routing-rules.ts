@@ -258,7 +258,7 @@ export function coordinatorChoices(rules: RoutingRules, catalogue: Catalogue): C
   }));
 }
 /** What sprint planning assigns for a complexity: its categories in the order they are tried (high: Frontier, then Deep). */
-export const SPRINT_TIERS: Record<Complexity, Tier[]> = { low: ["light", "standard"], normal: ["standard", "deep", "light"], high: ["flagship", "deep"] };
+export const SPRINT_TIERS: Record<Complexity, Tier[]> = { low: ["light", "standard", "deep"], normal: ["standard", "deep", "light"], high: ["flagship", "deep"] };
 /**
  * The coordinator list this profile would start from: every enabled model with a worker tier, at those tiers, each with its tier
  * range or else the levels its floor and max allow there. A model offering no level gets no category.
@@ -275,11 +275,15 @@ export function coordinatorSeed(rules: RoutingRules, catalogue: Catalogue): Coor
   }));
 }
 const coordinatorEdit = (rules: RoutingRules, fn: (list: CoordinatorModel[]) => CoordinatorModel[]) => { const next = copy(rules); next.coordinatorModels = fn(next.coordinatorModels ?? []); return next; };
-/** Adds a model with one Standard category over the levels it offers nearest medium to high, or none when it offers no level. */
+/** New categories allow the efforts used for low through high complexity that the model offers. */
+export function initialCoordinatorRange(levels: readonly string[]): EffortRange | null {
+  return levels.length ? { min: nearest("low", levels), max: nearest("high", levels) } : null;
+}
+/** Adds a model with one Standard category over the levels it offers nearest low to high, or none when it offers no level. */
 export function addCoordinatorModel(rules: RoutingRules, catalogue: Catalogue, engine: EngineKey, model: string) {
   if (coordinatorEntry(rules, engine, model)) return rules;
   const levels = orderedLevels(catalogue[engine].models.find(m => m.id === model)?.efforts ?? []).filter(x => rank(x) >= 0);
-  const range = levels.length ? { min: nearest("medium", levels), max: nearest("high", levels) } : null;
+  const range = initialCoordinatorRange(levels);
   return coordinatorEdit(rules, list => [...list, { engine, model, tiers: range ? { standard: range } : {} }]);
 }
 export const removeCoordinatorModel = (rules: RoutingRules, engine: EngineKey, model: string) => coordinatorEdit(rules, list => list.filter(c => !(c.engine === engine && c.model === model)));

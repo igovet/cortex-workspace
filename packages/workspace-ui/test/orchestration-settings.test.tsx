@@ -548,10 +548,12 @@ describe("orchestration settings, for assistive technology", () => {
     item("m-cm-add", "Sonnet").click();
     await settled();
     const tick = (label: string) => all<HTMLInputElement>("input.chk").find(i => i.getAttribute("aria-label") === label)!;
+    expect(document.body.textContent).toContain("Low complexity: Light, then Standard, then Deep.");
     expect(tick("Sonnet coordinates Standard").checked).toBe(true);
     tick("Sonnet coordinates Deep").click();
     await settled();
     expect(all(`[id^="m-cm-min-deep-claude-agent-acp-sonnet"] [role="menuitem"]`).map(b => b.textContent)).toEqual(["Low", "Medium", "High", "Extra high"]);
+    expect(button("Lowest effort on Deep for Sonnet as coordinator: Low")?.textContent).toContain("Low");
     item("m-cm-min-deep-claude-agent-acp-sonnet", "Extra high").click();
     await settled();
     item("m-cm-min-standard-claude-agent-acp-sonnet", "High").click();
@@ -568,7 +570,7 @@ describe("orchestration settings, for assistive technology", () => {
     await settled();
     expect(last(s)).toMatchObject({ type: "save_surface", surface: "routing" });
     expect((last(s).value as RoutingRules).coordinatorModels).toEqual([
-      { engine: "claude-agent-acp", model: "opus", tiers: { flagship: { min: "high", max: "high" } } },
+      { engine: "claude-agent-acp", model: "opus", tiers: { flagship: { min: "medium", max: "high" } } },
       { engine: "claude-agent-acp", model: "sonnet", tiers: { deep: { min: "xhigh", max: "xhigh" }, standard: { min: "high", max: "xhigh" } } },
     ]);
   });
