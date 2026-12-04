@@ -351,9 +351,10 @@ pub(super) fn read_db(db: &Connection, project: &str, params: &Value) -> CoreRes
                 // withdrawal that cannot be re-derived stays a displayed failed claim.
                 let mut kept: Vec<Value> = active.to_vec();
                 if let Some(provision) = provision {
-                    let node=query(db,"SELECT status,result_json FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",&[json!(runtime),provision["idempotency_key"].clone()])?;
+                    let node=query(db,"SELECT status,result_json,stage FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",&[json!(runtime),provision["idempotency_key"].clone()])?;
                     if let Some(n) = node.first().filter(|n| truthy(&n["result_json"])) {
                         let recorded_failed = n["status"] == "failed";
+                        let reviewer = n["stage"] == "review";
                         let n = object(n["result_json"].as_str().unwrap_or(""));
                         if matches!(status, "completed" | "failed")
                             && recorded_failed
@@ -377,6 +378,7 @@ pub(super) fn read_db(db: &Connection, project: &str, params: &Value) -> CoreRes
                                     provision["idempotency_key"].as_str(),
                                     &n,
                                     stored,
+                                    reviewer,
                                 );
                                 kept = stored
                                     .iter()

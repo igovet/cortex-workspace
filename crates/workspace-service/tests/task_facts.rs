@@ -1336,12 +1336,15 @@ async fn unmaterialized_legacy_checkout_is_read_natively_with_a_prospective_path
 fn withdrawal_check(retracted_by: &str) -> Value {
     json!({"name":"fail","outcome":"failed","tool_call_ref":"gateway:ref","probe_withdrawn":"Diagnostic","retracted_by":retracted_by})
 }
-fn withdrawal_receipts(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+fn withdrawal_receipts(db: &rusqlite::Connection, owner_scope: &str) -> rusqlite::Result<()> {
+    use sha2::{Digest, Sha256};
+    let body = "curl: (22) The requested URL returned error: 404\n";
+    let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
     db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at) VALUES ('channel1','h','r1','p','worker','a1','engine1',1,'now')", [])?;
-    db.execute("INSERT INTO large_outputs(id,task_id,owner_scope,source_kind,source_ref,filename,byte_count,truncated,exit_code,created_at) VALUES ('lo1','r1','dispatch1','terminal','gateway:ref','lo1.bin',4,0,1,'now')", [])?;
+    db.execute("INSERT INTO large_outputs(id,task_id,owner_scope,source_kind,source_ref,filename,byte_count,truncated,exit_code,created_at) VALUES ('lo1','r1',?,'terminal',?,'lo1.bin',?,0,22,'now')", (owner_scope, &digest,body.len() as i64))?;
     db.execute("INSERT INTO runtime_requests VALUES ('r1','k1','channel1','command_run','d',?)",
         [json!({"tool_call_ref":"gateway:ref","argv":["curl","--fail","https://invalid.test"],"cwd":"/fx","profile":"restricted",
-            "complete":true,"exit_code":1,"failure":null,"large_output_id":"lo1","byte_count":4,"output":"404\n"}).to_string()])?;
+            "complete":true,"exit_code":22,"failure":null,"large_output_id":"lo1","byte_count":body.len(),"output":body}).to_string()])?;
     Ok(())
 }
 #[tokio::test]
@@ -1375,7 +1378,7 @@ async fn withdrawn_failed_checks_are_omitted_only_when_the_native_assessor_agree
                 [json!({"summary":"s","report_ref":"r","checks":checks}).to_string()])?;
             db.execute("INSERT INTO runtime_nodes VALUES ('r1',0,'n1','worker-backend-dev','Fixture','[]','[]','execution','completed','dispatch1',?)", [json!({"checks":checks}).to_string()])?;
             if receipts {
-                withdrawal_receipts(db)?;
+                withdrawal_receipts(db,"dispatch1")?;
             }
             Ok(())
         }).unwrap();
@@ -1442,11 +1445,7 @@ async fn withdrawn_failed_check_no_longer_blocks_acceptance_but_unassessed_ones_
                 db.execute("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,owner_epoch,channel_id,created_at,updated_at) VALUES ('assignment0','r1','engine1','worker-backend-dev','ready','running',1,'channel1','now','now')", [])?;
             }
             if receipts {
-                db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at) VALUES ('channel1','h','r1','p','worker','a1','engine1',1,'now')", [])?;
-                db.execute("INSERT INTO large_outputs(id,task_id,owner_scope,source_kind,source_ref,filename,byte_count,truncated,exit_code,created_at) VALUES ('lo1','r1','assignment0','terminal','gateway:ref','lo1.bin',4,0,1,'now')", [])?;
-                db.execute("INSERT INTO runtime_requests VALUES ('r1','k1','channel1','command_run','d',?)",
-                    [json!({"tool_call_ref":"gateway:ref","argv":["curl","--fail","https://invalid.test"],"cwd":"/fx","profile":"restricted",
-                        "complete":true,"exit_code":1,"failure":null,"large_output_id":"lo1","byte_count":4,"output":"404\n"}).to_string()])?;
+                withdrawal_receipts(db,"assignment0")?;
             }
             Ok(())
         }).unwrap();

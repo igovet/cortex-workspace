@@ -270,6 +270,7 @@ pub(crate) fn withdrawn(
     assignment: Option<&str>,
     result: &Value,
     checks: &[Value],
+    reviewer: bool,
 ) -> Vec<bool> {
     let none = vec![false; checks.len()];
     if !checks
@@ -315,7 +316,7 @@ pub(crate) fn withdrawn(
         // binding, so a later passing run of a project-part check still closes the
         // earlier failure here (owner store 2026-11-23).
         assessor::accept_recorded_bindings(db, task, checks, &mut runs)?;
-        assessor::evaluate(checks, &runs, result["project_digest"].as_str())
+        assessor::reevaluate_recorded(checks, &runs, result["project_digest"].as_str(), reviewer)
     })();
     let Ok(now) = derived else { return none };
     checks
@@ -1004,7 +1005,7 @@ fn evaluate_exact(
                 matches && (matches!(result["verdict"].as_str(), Some("APPROVE")) || disclosed);
         }
         let omitted = if provision {
-            withdrawn(db, task, assignment.as_deref(), &result, checks)
+            withdrawn(db, task, assignment.as_deref(), &result, checks, stage == "review")
         } else {
             vec![false; checks.len()]
         };

@@ -3012,7 +3012,8 @@ esac
                 // output proves the standalone withdrawal contract.  Keep this
                 // fixture aligned with worker_checks::standalone_withdrawal;
                 // an arbitrary /bin/false result must continue to block accept.
-                let bytes: &[u8] = b"curl: (22) The requested URL returned error: 404\n";
+                let output_text = "curl: (22) The requested URL returned error: 404\n";
+                let bytes = output_text.as_bytes();
                 let folder = directory.join(&task).join(".native-output");
                 std::fs::create_dir_all(&folder)?;
                 if let Some(stored) = output {
@@ -3023,8 +3024,8 @@ esac
                 let sha = format!("{:x}", Sha256::digest(bytes));
                 db.execute("INSERT INTO runtime_requests VALUES (?,'kp','ch-work','command_run','d',?)", (&task,
                     json!({"tool_call_ref":"native-command:p","argv":["curl","--fail","https://invalid.test"],"cwd":"/fixture","profile":"development",
-                        "complete":true,"exit_code":22,"failure":null,"large_output_id":"lo_p","byte_count":bytes.len(),"verified_output_body":true}).to_string()))?;
-                db.execute("INSERT INTO large_outputs VALUES ('lo_p',?,'ch-work','terminal',?,'lo_p.bin',?,0,1,NULL,NULL,'now')", (&task, &sha, bytes.len() as i64))?;
+                        "complete":true,"exit_code":22,"failure":null,"large_output_id":"lo_p","byte_count":bytes.len(),"output":output_text}).to_string()))?;
+                db.execute("INSERT INTO large_outputs VALUES ('lo_p',?,'ch-work','terminal',?,'lo_p.bin',?,0,22,NULL,NULL,'now')", (&task, &sha, bytes.len() as i64))?;
                 let raw: String = db.query_row("SELECT result_json FROM runtime_nodes WHERE task_id=? AND stage='execution'", [&task], |r| r.get(0))?;
                 let mut result: Value = serde_json::from_str(&raw)?;
                 for claim in [
