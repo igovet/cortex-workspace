@@ -5156,6 +5156,8 @@ fn pause_checkpoint(store: &Store, root: &Path) -> PauseCheckpoint {
 }
 
 async fn binary_journey(scenario: &str) {
+    let delayed_exit = scenario == "question-delayed-exit";
+    let scenario = if delayed_exit { "question" } else { scenario };
     use sha2::{Digest, Sha256};
     let hash = |v: &Value| format!("{:x}", Sha256::digest(serde_json::to_vec(v).unwrap()));
     let f = Fixture::new();
@@ -5199,7 +5201,7 @@ async fn binary_journey(scenario: &str) {
     }
     let wrapper = f.0.join("bin/fixture-engine");
     let peer = std::env::current_exe().unwrap();
-    let restart_peer = if matches!(scenario, "hold" | "hold-ambiguous") {
+    let restart_peer = if delayed_exit || matches!(scenario, "hold" | "hold-ambiguous") {
         " codex-acp-fixture-restart"
     } else {
         ""
@@ -6175,7 +6177,7 @@ async fn binary_journey(scenario: &str) {
                         .is_ok_and(|cwd| cwd.starts_with(&project))
             })
         };
-        if matches!(scenario, "hold" | "hold-ambiguous") {
+        if delayed_exit || matches!(scenario, "hold" | "hold-ambiguous") {
             std::fs::write(&peer_exit_gate, "").unwrap();
         }
         // Keep the worker's question identity so the post-restart service read
@@ -6315,9 +6317,10 @@ async fn binary_journey(scenario: &str) {
                     assert!(blocker.as_deref().is_none_or(|value| matches!(value, "native_session_outcome_unknown" | "coordinator_session_start_failed")), "unexpected restart blocker: {blocker:?}");
                 }
                 assert_eq!(db.query_row("SELECT count(*) FROM trusted_channels WHERE revoked_at IS NULL AND channel_id IN (SELECT channel_id FROM delegation_provisioning WHERE rowid<=?)",[last_attempt],|r|r.get::<_,i64>(0))?,0);
-                let (question_id, task_id, text, dedup_key):(String,String,String,String)=db.query_row(
-                    "SELECT id,task_id,text,dedup_key FROM pending_questions WHERE status='open'",
-                    [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+                let (question_id, task_id, text, dedup_key, status):(String,String,String,String,String)=db.query_row(
+                    "SELECT id,task_id,text,dedup_key,status FROM pending_questions WHERE id=?",
+                    [question_before_restart.as_deref().unwrap()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+                assert_eq!(status, "open", "{scenario} restart cancelled the worker question");
                 assert_eq!(question_id, question_before_restart.as_deref().unwrap(), "safe recovery replaced the worker question identity");
                 assert_eq!(task_id, db.query_row("SELECT task_id FROM runtime_tasks", [], |r| r.get::<_,String>(0))?);
                 assert_eq!(text, "Which output?");
@@ -6435,6 +6438,16 @@ async fn binary_journey(scenario: &str) {
                 first_answer, second_answer,
                 "answer replay was not idempotent"
             );
+            if delayed_exit {
+                assert!(project_process_running());
+                store.read(|db| {
+                    assert_eq!(db.query_row("SELECT count(*) FROM delegation_provisioning", [], |r|r.get::<_,i64>(0))?, before);
+                    assert_eq!(db.query_row("SELECT count(*) FROM pending_questions WHERE id=? AND status='answered'",
+                        [question_before_restart.as_deref().unwrap()], |r| r.get::<_,i64>(0))?, 1);
+                    Ok(())
+                }).unwrap();
+                std::fs::remove_file(&peer_exit_gate).unwrap();
+            }
             restart_signal(&store, "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='WORKER_WAIT_CHANGED' AND json_extract(payload_json,'$.status')='resumed')").await;
             let receipts =
                 std::fs::read_to_string(f.0.join("project/worker-question-answer-received"))
@@ -6578,7 +6591,9 @@ async fn binary_journey(scenario: &str) {
             .unwrap()
             .success());
         if matches!(scenario, "question" | "question-term") {
-            let signal = if scenario == "question-term" {
+            let signal = if delayed_exit {
+                "SIGKILL with delayed worker exit"
+            } else if scenario == "question-term" {
                 "SIGTERM"
             } else {
                 "SIGKILL"
@@ -7615,7 +7630,7 @@ fn main() {
     }
     if mode == "worker-question-restart-probe" {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            for scenario in ["question", "question-term"] {
+            for scenario in ["question", "question-term", "question-delayed-exit"] {
                 tokio::time::timeout(Duration::from_secs(60), binary_journey(scenario))
                     .await
                     .unwrap_or_else(|_| {
@@ -8223,6 +8238,7 @@ fn main() {
             "review-hold",
             "verify-slow",
             "question",
+            "question-delayed-exit",
             "paused",
             "paused-checkpoint",
         ] {

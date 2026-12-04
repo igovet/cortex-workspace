@@ -3304,7 +3304,11 @@ impl Runtime {
     /// Continue a resumed task without a replan: waits and questions preserved by
     /// Pause stay answerable, and interrupted work resumes through the driver's
     /// own recovery mechanisms (lost-worker retry, coordinator recovery).
-    async fn resume_task(self: &Arc<Self>, task: String, owner: OwnerEpoch) -> CoreResult<()> {
+    pub(super) async fn resume_task(
+        self: &Arc<Self>,
+        task: String,
+        owner: OwnerEpoch,
+    ) -> CoreResult<()> {
         let t = task.clone();
         let state = self
             .host

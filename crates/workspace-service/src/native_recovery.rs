@@ -1195,6 +1195,54 @@ fn restart_resume_tx(
     Ok(RestartResume::Resumed)
 }
 
+/// Restore the interrupted phase when the exit that held a worker question is
+/// confirmed on a later scheduler pass. The original owner and revision must
+/// still have authority over the exact question.
+fn resume_settled_question_tx(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+) -> CoreResult<Option<OwnerEpoch>> {
+    use rusqlite::OptionalExtension;
+    let held = db
+        .query_row(
+            "SELECT o.owner_ref,o.epoch FROM runtime_tasks t JOIN task_owners o USING(task_id)
+         WHERE t.task_id=? AND t.state='RECOVERING' AND t.blocker='native_session_outcome_unknown'",
+            [task],
+            |row| {
+                Ok(OwnerEpoch {
+                    owner: row.get(0)?,
+                    epoch: row.get(1)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(owner) = held else { return Ok(None) };
+    for wait in waits::projection_tx(db, task)? {
+        if !waits::restart_question_current(db, &wait)? {
+            continue;
+        }
+        let phase: String = db.query_row(
+            "SELECT stage FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?",
+            rusqlite::params![task, wait["revision"].as_i64(), wait["node_id"].as_str()],
+            |row| row.get(0),
+        )?;
+        let state = match phase.as_str() {
+            "execution" => TaskState::Executing,
+            "review" => TaskState::Reviewing,
+            _ => continue,
+        };
+        if matches!(
+            restart_resume_tx(db, task, state, "native_session_outcome_unknown", None)?,
+            RestartResume::Resumed
+        ) {
+            domain::settle_recovery_tx(db, task, state)?;
+            return Ok(Some(owner));
+        }
+        break;
+    }
+    Ok(None)
+}
+
 /// Recovers one unfinished task from its durable checkpoints. Returns the task to
 /// drive when nothing about it is unknown. A held task is recorded once: a restart
 /// that finds it already held for the same reason adds no new event. `interrupted`:
@@ -1898,20 +1946,20 @@ impl Runtime {
         };
         let mut driven = std::collections::BTreeSet::new();
         for (task, _) in &attempts {
-            if self.driven(task).await {
+            if self.driven(task).await || self.archive_fenced(task, true).await? {
                 driven.insert(task.clone());
             }
         }
         let root = self.host.root.clone();
         let engine_proc = engine_proc.to_owned();
         // The attempts still unconfirmed after this pass, and whether any was settled.
-        let (remaining, settled) = self
+        let (remaining, settled, question_drivers) = self
             .host
             .executor
             .write(move |db| {
                 let open = unconfirmed_attempts(db)?;
                 if open.is_empty() || !no_engine_process_tx(db, &root, &engine_proc)? {
-                    return Ok((open, false));
+                    return Ok((open, false, Vec::new()));
                 }
                 let mut failures = Vec::new();
                 let settled = settle_without_engine_attempts_tx(
@@ -1920,14 +1968,37 @@ impl Runtime {
                     "unconfirmed_exit_and_no_engine_process_in_project",
                     &mut failures,
                 )?;
+                let mut question_drivers = Vec::new();
                 for task in settled.iter().filter(|t| !driven.contains(*t)) {
-                    // A refusal keeps the task exactly as it was, for its owner.
-                    let _ = isolated(db, || lifecycle::automatic::exit_settled_tx(db, task));
+                    let resumed = isolated(db, || {
+                        if let Some(owner) = resume_settled_question_tx(db, task)? {
+                            return Ok(Some(owner));
+                        }
+                        lifecycle::automatic::exit_settled_tx(db, task)?;
+                        Ok(None)
+                    });
+                    match resumed {
+                        Ok(Some(owner)) => question_drivers.push((task.clone(), owner)),
+                        Ok(None) => {}
+                        Err(error) => eprintln!(
+                            "workspace-service: exit recovery left task {task} held ({})",
+                            error.code()
+                        ),
+                    }
                 }
-                Ok((unconfirmed_attempts(db)?, !settled.is_empty()))
+                Ok((
+                    unconfirmed_attempts(db)?,
+                    !settled.is_empty(),
+                    question_drivers,
+                ))
             })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
+        for (task, owner) in question_drivers {
+            if !self.archive_fenced(&task, true).await? {
+                self.resume_task(task, owner).await?;
+            }
+        }
         drop(serial);
         let pending = !remaining.is_empty();
         {

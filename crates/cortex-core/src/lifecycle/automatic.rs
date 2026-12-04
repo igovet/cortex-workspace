@@ -1111,9 +1111,7 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
     }
     let (state, revision) = domain::task_tx(db, task)?;
     if state == TaskState::WaitingUser
-        || waits::projection_tx(db, task)?
-            .iter()
-            .any(|w| matches!(w["status"].as_str(), Some("open" | "ready" | "resuming")))
+        || waits::holds_automatic_continuation(db, task)?
     {
         // A real user/access decision is already pending. Preserve its exact wait.
         return Ok(state);
@@ -2199,9 +2197,7 @@ pub fn continue_unsettled_tx(db: &Transaction<'_>, task: &str, reason: &str) -> 
     let (state, _) = domain::task_tx(db, task)?;
     if state.terminal()
         || matches!(state, TaskState::Paused | TaskState::WaitingUser)
-        || waits::projection_tx(db, task)?
-            .iter()
-            .any(|w| matches!(w["status"].as_str(), Some("open" | "ready" | "resuming")))
+        || waits::holds_automatic_continuation(db, task)?
     {
         return Ok(false);
     }
@@ -2249,9 +2245,7 @@ pub fn exit_settled_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
         other => EXIT_UNCONFIRMED.contains(&other),
     };
     if !exit_only
-        || waits::projection_tx(db, task)?
-            .iter()
-            .any(|w| matches!(w["status"].as_str(), Some("open" | "ready" | "resuming")))
+        || waits::holds_automatic_continuation(db, task)?
         || require_processes_gone(db, task).is_err()
     {
         return Ok(false);

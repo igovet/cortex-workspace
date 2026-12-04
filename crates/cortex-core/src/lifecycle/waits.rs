@@ -44,6 +44,16 @@ pub fn current_tx(db: &Transaction<'_>, task: &str, assignment: &str) -> CoreRes
 fn active(v: &Value) -> bool {
     ["open", "ready", "resuming"].contains(&v["status"].as_str().unwrap_or(""))
 }
+/// An exact worker question can outlive its engine session during recovery.
+pub(super) fn holds_automatic_continuation(db: &Connection, task: &str) -> CoreResult<bool> {
+    for wait in projection_tx(db, task)? {
+        if active(&wait) || restart_question_current(db, &wait)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn change_tx(db: &Transaction<'_>, wait: &mut Value) -> CoreResult<()> {
     let task = field(wait, "task_id")?.to_owned();
     if let Some(o) = wait.as_object_mut() {

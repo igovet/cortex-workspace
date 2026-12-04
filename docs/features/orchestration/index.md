@@ -1624,6 +1624,9 @@ On restart or adoption from an earlier host, the runtime preserves the current
 worker question across retry. When the replacement for the same node asks the
 same question with the same options, it receives the recorded answer even if
 the owner answered before that worker started.
+If the previous worker's exit is still unconfirmed, Cortex retains the answer.
+Once the service observes the exit and settles outstanding effects, it resumes
+the interrupted execution or review phase and delivers the answer on the new channel.
 
 A recovered, current-epoch worker channel can lack retained engine-session
 metadata. Ordinary tools remain available under their normal authority checks.

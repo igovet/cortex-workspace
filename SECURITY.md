@@ -261,7 +261,8 @@ retry. The output remains
 owned by its producing channel and cannot serve as the replacement's own check.
 For a worker question retained across host adoption, the runtime checks the
 current owner epoch, task revision, node and original request before delivering
-the answer to a replacement session.
+the answer to a replacement session. A pending exit check keeps the old channel
+revoked and the replacement fenced until the service confirms process settlement.
 Output from before native command receipts retains status and encoding and carries
 no native integrity certification. Ordinary passed worker checks require an
 exact successful ordinary or confirmed outside-command receipt, intact native
