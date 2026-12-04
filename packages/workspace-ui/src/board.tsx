@@ -365,7 +365,7 @@ export function ProjectPage(props: { summary: ProjectSummary; route: Extract<Rou
   const missingCheckout = () => !!props.route.checkout && !checkout() &&
     (view() === "code" || (!!repo() && repo()?.hasGit !== false && ws.store.repositoryRead(props.summary.project.id)?.status !== "error"));
   const pickCheckout = (id: string) => ws.go({ ...props.route, checkout: id, file: undefined, line: undefined });
-  const codeAt = (file: string, line?: number): Route => ({ ...at("code"), checkout: checkout()?.id, file, line });
+  const codeAt = (file?: string, line?: number): Route => ({ ...at("code"), checkout: checkout()?.id, file, line });
   const areas = () => SECONDARY.filter(t => (t.id !== "worktrees" || hasGit()) && (t.id === "git" && ws.can(capabilityOf("git_init")) || ws.store.mode === "demo" || ws.can(capabilityOf("git_fetch")) || (t.id === "code" ? ws.can(FEATURES.editFiles) : !["git", "worktrees"].includes(t.id))));
   // A narrow pane keeps Code and Git and the area in view; the others fold into a menu. A phone-width pane folds Code and
   // Git too, and away from the board it folds Board and List, so the scope, the open area and the menu always fit.

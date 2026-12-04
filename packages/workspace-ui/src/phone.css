@@ -172,3 +172,17 @@ html[data-shell="phone"] .ws-drawer .sb-h { height: auto; min-height: 44px; padd
 .compact-tab-list > .btn { margin-block-start: 4px; }
 .compact-web-actions :is(.btn, .ib) { min-height: 36px; }
 .compact-web-commands { margin-block-start: 8px; padding-block-start: 8px; border-block-start: 1px solid var(--line); display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+
+/* The phone browses a checkout one pane at a time, in both project Code and the task drawer. */
+html[data-shell="phone"] .code-body {
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+}
+html[data-shell="phone"] .code-body > :is(.side-pane, .ed) { flex: 1; border: 0; }
+html[data-shell="phone"] .code-body[data-file-open] > .side-pane,
+html[data-shell="phone"] .code-body:not([data-file-open]) > .ed { display: none; }
+html[data-shell="phone"] .work-dock-content > .task-panel:has(> .code-body) { min-height: 0; }
+html[data-shell="phone"] .code-body .etabs { height: auto; min-height: 44px; flex-wrap: wrap; padding: 0; }
+html[data-shell="phone"] .code-body .etab-tools { flex: 1 0 100%; padding: 4px 8px; }

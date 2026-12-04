@@ -718,7 +718,7 @@ Workspace can also be reached from an Android phone. Remote access is off by def
 it on in Settings, Remote access, the desktop service pairs a phone with a single-use link (QR code, 5
 minutes, explicit Allow on the computer) and then serves it only through a closed allowlist of requests.
 The Android app (`apps/cortex-workspace-android`) is the same interface in a phone shell: it has no local
-machine, shows Code read-only and has no terminal. On the phone, side drawers occupy 90% of the available width and chat titles fit on one line. Long reports scroll below a fixed heading inside the system bars. Its startup logo stays centered while the phone reads its saved machines and connects to the selected workspace. `./scripts/build-local.sh [desktop|apk|all]` builds the
+machine, shows Code read-only and has no terminal. On the phone, side drawers occupy 90% of the available width and chat titles fit on one line. Long reports scroll below a fixed heading inside the system bars. In project and task Code, selecting a file opens it across the pane. Browse files returns to the tree or search results. Its startup logo stays centered while the phone reads its saved machines and connects to the selected workspace. `./scripts/build-local.sh [desktop|apk|all]` builds the
 desktop package and the APK (`scripts/build-android-apk.sh`, which needs the Android SDK, an NDK and JDK
 17); a self-hosted relay stack is in `deploy/relay/`. This is built and checked by no-paid automated tests
 only: nothing is verified on a physical Android device, through a relay or with a real phone paired to a

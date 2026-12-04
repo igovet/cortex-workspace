@@ -1441,7 +1441,7 @@ function CodeTab(props: { m: SessionModel; route: TaskRoute }) {
   const ws = useWs();
   const repo = () => repoOf(ws.store.state(), props.m.view.project.id);
   const checkout = () => taskCheckout(ws.store.state(), props.m.view.task);
-  const at = (file: string, line?: number): Route => ({ name: "task", machine: props.route.machine, task: props.route.task, tab: "code", file, line });
+  const at = (file?: string, line?: number): Route => ({ name: "task", machine: props.route.machine, task: props.route.task, tab: "code", file, line });
   const lost = () => { const c = props.m.view.task.checkout; return props.m.view.project.hasGit !== false && c.kind === "worktree" && c.unavailable; };
   return <Show when={repo() && checkout()} fallback={lost() ? <WorktreeRecovery /> : <div class="note-panel task-panel"><span class="w500">No files for this task</span><span>{ws.t(props.m.view.project.hasGit === false ? "noCodeWithoutGit" : "noCode")}</span></div>}>
     <section class="task-panel" aria-label="Code"><CodeView repo={repo()!} checkout={checkout()!} file={props.route.file} line={props.route.line} at={at} /></section>

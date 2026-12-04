@@ -75,7 +75,7 @@ const sameFiles = (a: ReturnType<typeof checkoutFiles>, b: ReturnType<typeof che
   (a.diffs === b.diffs || (!a.diffs.length && !b.diffs.length)) && a.tree.length === b.tree.length && a.tree.every((path, i) => path === b.tree[i]);
 
 /** Tree, tabs, the file and its diff for one checkout. `at` builds the address, so the same view serves a project and a task. */
-export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; file?: string; line?: number; at: (file: string, line?: number) => Route }) {
+export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; file?: string; line?: number; at: (file?: string, line?: number) => Route }) {
   const ws = useWs();
   const state = () => ws.store.state();
   // Every store update recomputes this; one that left the checkout's files alone must not rebuild the tree or the tabs.
@@ -281,8 +281,8 @@ export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; fil
     window.addEventListener("focus", look);
     onCleanup(() => { clearInterval(timer); window.removeEventListener("focus", look); });
   });
-  // Opening a checkout lands on its first changed file, so the work in progress is what shows first.
-  createEffect(() => { if (hasGit() && !props.file) { const first = data().diffs[0]?.path ?? data().tree[0]; if (first) ws.go(props.at(first), { replace: true }); } });
+  // Desktop opens the first changed file beside the tree. On phones the file-less route shows the browser.
+  createEffect(() => { if (ws.shell.kind !== "phone" && hasGit() && !props.file) { const first = data().diffs[0]?.path ?? data().tree[0]; if (first) ws.go(props.at(first), { replace: true }); } });
   // Memos, because `on` fires on every route change otherwise, even when the value is the same.
   const spot = createMemo(() => `${props.file ?? ""}:${props.line ?? ""}`);
   createEffect(on(checkoutId, () => setTabs([]), { defer: true }));
@@ -325,7 +325,7 @@ export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; fil
   const saveState = createUniqueId();
   const fileActions = createUniqueId();
   return <>
-    <div class="code-body">
+    <div class="code-body" data-file-open={open() ? "" : undefined}>
       <aside class="side-pane" aria-label="Files" ref={revealCutIn}>
         <Toolbar small class="side-h" start={<div class="seg" role="group" aria-label="Left pane"><button aria-current={left() === "files" ? "true" : "false"} onClick={() => ws.setCodeLeft("files")}>Files</button><button aria-current={left() === "search" ? "true" : "false"} onClick={() => ws.setCodeLeft("search")}>Search</button></div>}
           end={<><button data-tooltip="" class="ib" aria-label="Refresh files" onClick={() => { refreshTree(); void ws.store.refreshProjectFacts(props.repo.projectId, true); }}><I n="refresh" s={14} /></button><button data-tooltip="" class="ib" aria-label="Collapse all" onClick={collapseAll}><I n="chevrons-v" s={14} /></button></>} />
@@ -353,6 +353,7 @@ export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; fil
       </aside>
       <section class="ed" aria-label="Editor" ref={revealCutIn}>
         <div class="etabs">
+          <Show when={ws.shell.kind === "phone"}><button class="ib" aria-label="Browse files" onClick={() => ws.go(props.at())}><I n="chevron-left" /></button></Show>
           <div class="etab-list" role="tablist" aria-label="Open files"><For each={tabs()}>{t => { const unsaved = () => { const b = bufferOf(t.path); return !!b && hasUnsaved(b); }; return <FileContext path={t.path} source={() => ({ projectId: props.repo.projectId, taskId: props.checkout.taskId ?? undefined, checkoutId: props.checkout.id, projectCode: !props.checkout.taskId })}><span class="etab" role="tab" aria-label={unsaved() ? `${fileName(t.path)}, unsaved` : fileName(t.path)} aria-selected={open() === t.path ? "true" : "false"} tabindex="0" onClick={() => show(t.path)} onDblClick={() => ensure(t.path, false)} onKeyDown={e => { if (e.key === "Enter") show(t.path); }}>
             <span class="trunc" data-whole={t.path}><Show when={t.preview} fallback={fileName(t.path)}><em>{fileName(t.path)}</em></Show></span>
             <button class="x" classList={{ "ws-dirty": unsaved() }} aria-label={`Close ${fileName(t.path)}`} onClick={e => { e.stopPropagation(); close(t.path); }}><I n="x" s={12} /></button></span></FileContext>; }}</For></div>
