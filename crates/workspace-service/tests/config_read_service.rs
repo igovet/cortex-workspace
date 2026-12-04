@@ -302,13 +302,18 @@ async fn full_socket_reply_matches_the_frozen_oracle_and_delivers_diagnostics() 
         // preset-review status even when no local settings are present.
         want["config"]["auxiliaryModels"] = json!({"automatic":null,"options":[]});
         want["config"]["surfaces"]["auxiliary_models"] = json!({});
+        // The shipped auxiliary-model preset is now part of the read contract;
+        // an absent user override is still reported as a missing file.
+        if let Some(missing) = want["config"]["files"]["missing"].as_array_mut() {
+            missing.push(json!("auxiliary-models.json"));
+        }
         if let Some(surfaces) = want.get_mut("surfaces").and_then(Value::as_object_mut) {
             surfaces.remove("auxiliary_models");
         }
         want["config"]["presetReview"] = json!({
             "entries": [],
             "revisions": {"routing":"absent","user_defaults":"absent"},
-            "shippedRevision":"sha256:a23990928f3b3cf3dd0941f9c57bebed937625fdb3dfeff125e3d2aa883f46db",
+            "shippedRevision":"sha256:cdd4da66ad1354f504641685a2d76a3ca0686325560da0ad572930bdde8e112c",
             "state":"none",
             "total": 0
         });

@@ -9578,17 +9578,39 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
     assert_eq!(turn.updates, 4);
     reader.poll().unwrap();
     assert!(subscription.next().is_some());
-    let query = || {
+    let query = |cursor| {
         CoreQuery::History(Page {
             target: draft.clone(),
-            cursor: None,
+            cursor,
             limit: 20,
         })
     };
-    let QueryReply::History(page) = reader.query(query()).unwrap().data else {
+    let QueryReply::History(page) = reader.query(query(None)).unwrap().data else {
         panic!()
     };
-    assert_eq!(page.items.len(), 3);
+    assert_eq!(
+        page.items
+            .iter()
+            .map(|r| r.kind.as_str())
+            .collect::<Vec<_>>(),
+        ["system", "system", "tool", "tool", "assistant", "system"],
+    );
+    // Both skill prompts and the activity prompt closed separate coordinator turns.
+    let closed = [0, 1, 5].map(|i| {
+        let row = &page.items[i];
+        assert_eq!(row.text.as_deref(), Some("Display update: Reply closed"));
+        assert!(row.worker_dispatch.is_none());
+        row.reply_turn.as_deref().expect("closed turn identity")
+    });
+    assert_eq!(
+        closed.iter().collect::<std::collections::BTreeSet<_>>().len(),
+        3
+    );
+    assert_eq!(page.items[2].tool_status.as_deref(), Some("in_progress"));
+    assert_eq!(page.items[3].tool_status.as_deref(), Some("completed"));
+    assert_eq!(page.items[4].text.as_deref().map(str::trim), Some("Native public response."));
+    assert_eq!(page.items[4].reply_turn.as_deref(), Some(closed[2]));
+    assert_eq!(page.items[4].reply_closed, Some(true));
     let encoded = serde_json::to_string(&page).unwrap();
     assert!(encoded.contains("Native public response."));
     assert!(encoded.contains("orchestrator: Fixture step"));
@@ -9602,6 +9624,7 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
     );
     assert!(!encoded.contains("Skills already included"));
     assert!(page.next_cursor.is_none());
+    let after_activity = page.tail_cursor.expect("activity cursor");
     // Cortex MCP calls in both engine shapes keep their real arguments and results; only the credential-named value is masked.
     assert_eq!(
         driver.prompt("native-cortex-tools").await.unwrap().updates,
@@ -9626,9 +9649,11 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
         assert!(retained.contains(want), "{want}: {retained}");
     }
     assert!(!retained.contains("hidden-fixture-token"), "{retained}");
-    let QueryReply::History(page) = reader.query(query()).unwrap().data else {
+    let QueryReply::History(page) = reader.query(query(Some(after_activity))).unwrap().data else {
         panic!()
     };
+    assert!(page.next_cursor.is_none());
+    let after_tools = page.tail_cursor.clone().expect("tool history cursor");
     let steps: Vec<Value> = page
         .items
         .iter()
@@ -9740,9 +9765,10 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
             .all(|r| r.1.ends_with(":fixture-midstream")),
         "{streamed:?}"
     );
-    let QueryReply::History(page) = reader.query(query()).unwrap().data else {
+    let QueryReply::History(page) = reader.query(query(Some(after_tools))).unwrap().data else {
         panic!()
     };
+    assert!(page.next_cursor.is_none());
     // The page lists one item per stored chunk; the conversation joins them in order.
     let joined: String = serde_json::to_value(&page).unwrap()["items"]
         .as_array()

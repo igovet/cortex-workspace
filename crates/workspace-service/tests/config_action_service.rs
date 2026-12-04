@@ -119,7 +119,10 @@ impl Fixture {
                 .unwrap(),
         );
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !self.socket().exists() {
+            // The socket exists briefly before the service applies private permissions.
+            let socket = self.socket();
+            while !fs::symlink_metadata(&socket).is_ok_and(|m| m.permissions().mode() & 0o077 == 0)
+            {
                 assert!(self.child.as_mut().unwrap().try_wait().unwrap().is_none());
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
