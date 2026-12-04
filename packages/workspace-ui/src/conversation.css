@@ -699,6 +699,8 @@ html[data-shell="phone"] .composer.mc.mc-chat .c-bar, html[data-shell="phone"] .
 html[data-shell="phone"] .task-conversation .dock .mc-fold .btn { min-height: 44px; }
 html[data-shell="phone"] .task-conversation .dock { padding-block-end: calc(8px + env(safe-area-inset-bottom)); }
 html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-route-combined { order: 0; flex: 1 1 0; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-route-combined:has(.c-hint) { min-width: 0; flex-direction: column; align-items: flex-start; gap: 0; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-route-combined .c-hint { align-self: stretch; white-space: normal; }
 html[data-shell="phone"] .task-conversation .dock .c-route-combined > .sel { max-width: 100%; min-width: 0; }
 html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-end { padding: 0; position: static; }
 html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-end::before { content: none; }

@@ -129,6 +129,21 @@ it("keeps the task conversation, ordinary side chat and result drafts separate",
   expect(field().value).toBe("General draft");
   expect(p.commands).toHaveLength(0);
 });
+it("selects a side chat model without submitting the pending question", async () => {
+  const { p, state } = await mount({ ask: vi.fn(), history: async () => [], poll: async () => null });
+  state.options.models = [{ id: "route-a", label: "Model A", engine: "codex", efforts: ["low"] }];
+  state.options.efforts = [{ id: "low", label: "Low" }];
+  p.emit(projection("2", state)); await settle();
+  await enableQuestions();
+  button("Task side chat")!.click(); await settle();
+  write("Keep my pending question");
+  const trigger = document.querySelector<HTMLButtonElement>(".sidechat-form .c-route-combined > button")!;
+  trigger.click();
+  const menu = document.getElementById(trigger.getAttribute("popovertarget")!)!;
+  menu.querySelector<HTMLButtonElement>('[role="menuitem"]')!.click(); await settle();
+  expect(p.port.sideChat!.ask).not.toHaveBeenCalled();
+  expect(field().value).toBe("Keep my pending question");
+});
 it("stages an explicit change from history in the main editor without submitting or replacing its draft", async () => {
   const request = "Исправь заголовок";
   const { p } = await mount({ ask: vi.fn(), history: async () => [entry(request), entry("Which checks passed?")], poll: async () => null });

@@ -210,7 +210,7 @@ export function MenuItem(props: { option?: boolean; autofocus?: boolean; actionI
   const ws = useWs();
   // Read through a memo: a conditional prop read in a click handler would otherwise build a computation with no owner.
   const disabled = createMemo(() => props.disabled ?? (props.needs ? ws.gate(props.needs) : undefined));
-  return <Show when={props.option || !disabled()}><button class={`mi${props.danger ? " mi-danger" : ""}`} role="menuitem" autofocus={props.autofocus} data-task-action={props.actionId} aria-disabled={disabled() ? "true" : undefined} data-why={disabled()}
+  return <Show when={props.option || !disabled()}><button type="button" class={`mi${props.danger ? " mi-danger" : ""}`} role="menuitem" autofocus={props.autofocus} data-task-action={props.actionId} aria-disabled={disabled() ? "true" : undefined} data-why={disabled()}
     onClick={e => { const at = e.currentTarget; if (disabled()) return; closePop(at); props.onSelect?.(); }}>
     <Show when={props.icon}><I n={props.icon!} /></Show>
     <span class="grow">{props.label}<Show when={props.sub}><span class="sub">{props.sub}</span></Show><Show when={disabled()}>{why => <span class="sub mi-why">{briefReason(why())}</span>}</Show></span>
