@@ -98,13 +98,17 @@ The whole report is required by default. A `section` selects a half-open range
 of zero-based Unicode scalar values. Use `read_report` with the report ID and
 the section's `start`, then continue with each returned cursor as far as the
 exclusive end. For the whole report, start at the beginning and follow the
-cursors through the final page. Each direct read produces an exact receipt.
+cursors through the final page. Each page gives its start and exclusive end,
+the number of characters remaining, and the next cursor to pass unchanged.
+A null next cursor marks the final page. Each direct read produces an exact receipt.
 An oversized page requests a smaller limit. Reads on another channel, skipped
 page chains and incomplete ranges do not satisfy the requirement.
 
 `result_submit` returns `required_reports_unread` with the outstanding
-materials before publishing a result. The same attempt can read the missing
-material and submit again. A replacement attempt reads it on its own channel.
+character ranges before publishing a result. For a whole report, the worker
+continues from the last linked page's cursor and can reuse the pages already
+read on that attempt. For a required section, the worker fills its missing
+ranges. A replacement attempt reads the material on its own channel.
 The runtime rechecks the immutable bytes on submission. If an exact input is
 unavailable, the worker can report the blocker through its question route.
 Other reports remain available for selective reading.

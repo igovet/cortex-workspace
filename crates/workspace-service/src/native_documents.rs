@@ -1353,15 +1353,39 @@ mod required_read_tests {
             &store,
             &whole,
             &whole_identity,
-            json!({"report_id":report.report_id}),
+            json!({"report_id":report.report_id,"limit":2000}),
         );
+        let total = first["total_characters"].as_u64().unwrap();
+        assert_eq!(first["start_character"], 0);
+        assert_eq!(first["end_character"], 2000);
+        assert_eq!(first["remaining_characters"], total - 2000);
         assert!(first["next_cursor"].is_string());
-        read(
+        let second = read(
             &store,
             &whole,
             &whole_identity,
-            json!({"cursor":first["next_cursor"]}),
+            json!({"cursor":first["next_cursor"],"limit":2000}),
         );
+        assert_eq!(second["start_character"], 2000);
+        assert_eq!(second["end_character"], 4000);
+        assert_eq!(second["remaining_characters"], total - 4000);
+        let (code, missing) = unread(&store, &whole, &whole_identity).unwrap();
+        assert_eq!(code, "required_reports_unread");
+        assert_eq!(
+            missing,
+            [format!("{} (unread characters 4000..{total})", report.report_id)]
+        );
+        assert!(second["next_cursor"].is_string());
+        let last = read(
+            &store,
+            &whole,
+            &whole_identity,
+            json!({"cursor":second["next_cursor"],"limit":2000}),
+        );
+        assert_eq!(last["start_character"], 4000);
+        assert_eq!(last["end_character"], total);
+        assert_eq!(last["remaining_characters"], 0);
+        assert!(last["next_cursor"].is_null());
         assert!(unread(&store, &whole, &whole_identity).is_none());
         assert!(unread(&store, &section, &section_identity).is_some());
 
@@ -1383,7 +1407,11 @@ mod required_read_tests {
             &section_identity,
             json!({"report_id":report.report_id,"start":60,"limit":5}),
         );
-        assert!(unread(&store, &section, &section_identity).is_some());
+        let (_, missing) = unread(&store, &section, &section_identity).unwrap();
+        assert_eq!(
+            missing,
+            [format!("{} (unread characters 45..60)", report.report_id)]
+        );
         let first = read(
             &store,
             &section,

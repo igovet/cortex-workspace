@@ -663,36 +663,57 @@ fn required_reports_unread(
         return Ok(Vec::new());
     };
     let required = cortex_core::required_reports::for_assignment(db, &i.task, assignment)?;
-    let unread =
-        cortex_core::required_reports::unread(db, &i.task, assignment, &c.channel_id, &i.attempt)?;
     let publisher = Publisher::new(store);
     let mut missing = Vec::new();
     for report in required {
         let (id, sha) = (report["report_id"].as_str(), report["sha256"].as_str());
-        let error = match (id, sha) {
-            (Some(id), Some(sha)) if report["available"] == true => publisher
-                .verify_immutable_report_on(db, &i.task, id, sha)
-                .err(),
-            _ => Some(CoreError::Refused("required_report_unavailable")),
+        let verified = match (id, sha) {
+            (Some(id), Some(sha)) if report["available"] == true => {
+                publisher.verify_immutable_report_on(db, &i.task, id, sha)
+            }
+            _ => Err(CoreError::Refused("required_report_unavailable")),
         };
-        if error.is_some() || unread.contains(&report) {
-            let name = id
-                .or_else(|| report["from_node"].as_str())
-                .unwrap_or("report");
-            let detail = error.map_or_else(
-                || {
-                    if let (Some(start), Some(end)) = (
-                        report["section"]["start"].as_u64(),
-                        report["section"]["end"].as_u64(),
-                    ) {
-                        format!("characters {start}..{end}")
+        let name = id
+            .or_else(|| report["from_node"].as_str())
+            .unwrap_or("report");
+        match verified {
+            Ok(total) => {
+                let coverage = cortex_core::required_reports::read_coverage(
+                    db,
+                    &i.task,
+                    assignment,
+                    &c.channel_id,
+                    &i.attempt,
+                    &report,
+                    Some(total as u64),
+                )?;
+                if !coverage.complete {
+                    let detail = if report["section"]["end"]
+                        .as_u64()
+                        .is_some_and(|end| end > total as u64)
+                    {
+                        format!("required section extends beyond report length {total}")
+                    } else if coverage.missing.is_empty() {
+                        "no complete page chain".to_owned()
                     } else {
-                        "whole report".to_owned()
-                    }
-                },
-                |e| e.code().to_owned(),
-            );
-            missing.push(format!("{name} ({detail})"));
+                        let ranges = coverage
+                            .missing
+                            .iter()
+                            .take(8)
+                            .map(|range| format!("{}..{}", range.start, range.end))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let suffix = if coverage.missing.len() > 8 {
+                            ", …"
+                        } else {
+                            ""
+                        };
+                        format!("unread characters {ranges}{suffix}")
+                    };
+                    missing.push(format!("{name} ({detail})"));
+                }
+            }
+            Err(error) => missing.push(format!("{name} ({})", error.code())),
         }
     }
     Ok(missing)
@@ -1953,7 +1974,7 @@ pub(super) fn submission_refusal(code: &str, missing: Option<Vec<String>>, revie
         "review_project_revision_changed" => "The project changed while you reviewed it; the review is now bound to the current state. Re-read what changed, then submit with a fresh request_key.",
         "review_project_revision_unstable" => "The project kept changing during the review, so nothing was recorded and the review stays bound to an earlier state. Submit again with a fresh request_key once the other writers have stopped: a submission that finds the project unchanged since this refusal re-binds the review to that state and is refused review_project_revision_changed; then re-read what changed and submit once more. If it never settles, submit INCOMPLETE naming the instability.",
         "review_resubmit_required" => "This request_key belongs to a refused submission of this review. Submit again with a fresh request_key.",
-        "required_reports_unread" => "Read each listed report or section on this assignment with direct read_report calls. For a section use its start and read through the required end. Follow each returned next_cursor for a whole report. Then submit again. If the exact report is unavailable, tell the coordinator what is blocked.",
+        "required_reports_unread" => "Read the listed missing character ranges on this assignment with direct read_report calls. For a whole report, continue with next_cursor from your last linked page, or start at the beginning if no page is linked. For a required section, use start for each missing range and follow next_cursor through its exclusive end. Then submit again. If the exact report is unavailable, tell the coordinator what is blocked.",
         "review_predecessor_reports_required" => "The refusal's inline_reads holds the current pages of the required reports the runtime read for you; they count as read, so submit again. Any report still listed in missing and not in inline_reads: read each required predecessor report listed in missing (your review packet's predecessor_reports; optional_reports are not required) through its final page with read_report. A report the runtime cannot read is not required and is retained on your result instead. This review stays active in this session; then submit again.",
         "review_coverage_unfinished" => "The not_covered parts listed in missing name no dead end, so you can still cover them. Review each one now in this session, then submit again; keep in not_covered only parts you cannot reach yourself, each with its blocker.",
         "review_file_coverage_required" => "The refusal's inline_reads holds the current pages of the changed files listed in missing that the runtime read for you on this channel; they count as read, so submit the same review again. For a file still listed in missing and not fully delivered (its entry has next_offset), or not delivered at all, read it yourself: the changed files listed in missing were not read completely in their current state. Read them with project_read in this session, up to 8 files per read_batch call as inline project_read items, and submit again (for a file with review_lines in the review packet, reading those line ranges of its current bytes is enough); a part you genuinely cannot reach goes in not_covered with its blocker under verdict INCOMPLETE. After repeated refusals the result is recorded with every file still unread disclosed as unverified.",

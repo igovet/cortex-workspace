@@ -2,7 +2,7 @@
 use crate::{error::refuse, CoreError, CoreResult};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::Range};
 
 pub(crate) fn validate(node: &Value) -> CoreResult<()> {
     let Some(required) = node.get("required_reports") else {
@@ -144,7 +144,7 @@ pub fn unread(
     let mut missing = Vec::new();
     for required in for_assignment(db, task, assignment)? {
         if required["available"] != true
-            || !read(db, task, assignment, channel, attempt, &required)?
+            || !read_coverage(db, task, assignment, channel, attempt, &required, None)?.complete
         {
             missing.push(required);
         }
@@ -163,14 +163,22 @@ pub fn for_assignment(db: &Connection, task: &str, assignment: &str) -> CoreResu
         .map(Option::unwrap_or_default)
 }
 
-fn read(
+pub struct ReadCoverage {
+    pub complete: bool,
+    pub missing: Vec<Range<u64>>,
+}
+
+/// Match receipts from the current channel and attempt. Whole reports retain
+/// their linked-cursor requirement. Sections may combine positioned pages.
+pub fn read_coverage(
     db: &Connection,
     task: &str,
     assignment: &str,
     channel: &str,
     attempt: &str,
     required: &Value,
-) -> CoreResult<bool> {
+    verified_total: Option<u64>,
+) -> CoreResult<ReadCoverage> {
     let mut statement = db.prepare(
         "SELECT payload_json FROM runtime_events WHERE task_id=?1 AND type='REPORT_PAGE_READ' AND actor='runtime' AND id>?2
          AND json_extract(payload_json,'$.assignment_ref')=?3 AND json_extract(payload_json,'$.channel_id')=?4
@@ -191,6 +199,7 @@ fn read(
         .as_u64()
         .zip(required["section"]["end"].as_u64());
     let mut ranges = Vec::new();
+    let mut linked_end = 0;
     let mut cursors = BTreeSet::new();
     let mut count = 0;
     while let Some(row) = rows.next()? {
@@ -209,7 +218,7 @@ fn read(
         let Some(total) = page["total_characters"].as_u64() else {
             continue;
         };
-        if start >= end || end > total {
+        if start >= end || end > total || verified_total.is_some_and(|expected| total != expected) {
             continue;
         }
         if let Some((_, required_end)) = section {
@@ -224,23 +233,45 @@ fn read(
             if linked {
                 if let Some(next) = page["next_cursor"].as_str() {
                     cursors.insert((next.to_owned(), end, total));
+                    if end < total {
+                        linked_end = linked_end.max(end);
+                    }
                 } else if end == total {
-                    return Ok(true);
+                    return Ok(ReadCoverage {
+                        complete: true,
+                        missing: Vec::new(),
+                    });
                 }
             }
         }
     }
     if let Some((mut covered, required_end)) = section {
         ranges.sort_unstable();
+        let mut missing = Vec::new();
         for (start, end) in ranges {
-            if start > covered {
+            if covered >= required_end {
                 break;
             }
-            covered = covered.max(end);
-            if covered >= required_end {
-                return Ok(true);
+            if start > covered {
+                missing.push(covered..start.min(required_end));
             }
+            covered = covered.max(end);
         }
+        if covered < required_end {
+            missing.push(covered..required_end);
+        }
+        return Ok(ReadCoverage {
+            complete: missing.is_empty(),
+            missing,
+        });
     }
-    Ok(false)
+    let missing = verified_total
+        .filter(|&total| linked_end < total)
+        .map(|total| linked_end..total)
+        .into_iter()
+        .collect();
+    Ok(ReadCoverage {
+        complete: false,
+        missing,
+    })
 }

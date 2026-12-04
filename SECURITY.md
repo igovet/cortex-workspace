@@ -28,6 +28,8 @@ The checkout-only [web test loop](docs/project/verification.md#fast-workspace-we
 
 The checkout [Android launch check](docs/project/verification.md#android-launch-diagnostics) preserves shared log buffers. It scopes ADB to the supplied device serial and reads the requested tags from the device timestamp recorded before launch.
 
+Required report coverage binds each read to the exact report digest, assignment, channel and attempt. The refusal reports ranges from those receipts. Whole-report coverage must follow the linked cursor chain.
+
 Use the [current ACP boundary](#current-acp-boundary-106) and [Workspace service boundary](#cortex-workspace-local-service-in-development) for the Rust product. The notes before the current ACP boundary include pre-cutover observations. Descriptions of a retained provider, legacy launcher or pending Python-to-Rust cutover apply only to that earlier implementation. The former runtime was removed on 2026-11-16.
 
 Reading automatic adapter setup status observes the engine’s setup lock and saved phase in the current channel. Opening the desktop or its Connections screen to inspect an interruption grants no installation or login authority.

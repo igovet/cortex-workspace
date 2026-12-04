@@ -924,7 +924,7 @@ impl<'a> Publisher<'a> {
         task: &str,
         id: &str,
         expected: &str,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<usize> {
         safe(task)?;
         let dir = self.store.key().directory().join(task);
         locks::private_directory(&dir, false)?;
@@ -951,8 +951,8 @@ impl<'a> Publisher<'a> {
             None,
             1,
             "invalid_cursor",
-        )?;
-        Ok(())
+        )
+        .map(|content| content.total_characters)
     }
     fn published_page(
         &self,
