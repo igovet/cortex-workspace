@@ -3,7 +3,8 @@
   font: 500 var(--t-page-title)/1.3 var(--serif);
   letter-spacing: -.005em;
 }
-:is(.dlg-h h2, .home-in .l-sect-t, .ws-read .ws-read-t, .ws-app .d-title, .ws-app .rcard-title) {
+:is(.dlg-h h2, .home-in .l-sect-t, .ws-read .ws-read-t, .ws-app .d-title, .ws-app .rcard-title),
+.set-wrap .set-h .l-sect-t {
   font: 500 var(--t-subheading)/1.3 var(--serif);
   letter-spacing: -.005em;
 }
@@ -52,6 +53,19 @@
   text-transform: uppercase;
   color: var(--fg-3);
 }
+
+.set-wrap .set-h .l-sect-t {
+  --section-title-weight: 500;
+  color: var(--fg);
+  text-transform: none;
+}
+.set-wrap .set-h .l-sect { min-height: var(--section-h); height: auto; }
+.set-wrap .set-h :is(.l-sect-t, .l-whole), .set-wrap .srow > :first-child {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.set-wrap .set-grp-lead { font-size: var(--t-detail); line-height: 1.45; }
+.set-wrap .srow .d.rec { font-size: var(--t-cap); line-height: 1.4; }
 
 @container page (max-width: 560px) {
   :is(.page-in, .set-in) .ws-name-edit { inline-size: 100%; }

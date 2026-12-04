@@ -45,8 +45,10 @@ export function VoiceSettings() {
     if (["ready", "error", "cancelled"].includes(phase)) void refresh();
   }, { defer: true }));
   return <div class="set-main"><div class="set-in">
-    <h1 class="set-title">Voice input</h1>
-    <p class="set-lead">Local Russian and English dictation. Audio stays on this machine; text is never sent automatically.</p>
+    <div>
+      <h1 class="set-title">Voice input</h1>
+      <p class="set-lead">Local Russian and English dictation. Audio stays on this machine; text is never sent automatically.</p>
+    </div>
     <div class="surface">
       <Srow t="Provider" d="sherpa-onnx on CPU, packaged with this application."><span>On-device</span></Srow>
       <Show when={settings()} fallback={local && <Srow t="Language" d={checking() ? "Checking models…" : "Model status unavailable."} />}>{current => <>
