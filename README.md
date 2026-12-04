@@ -486,7 +486,9 @@ not run from display reads or approve fingerprints; keyring refresh is unsupport
 Desktop task pages, task detail/state and filtered conversation reads now use a
 service-hosted, read-only Rust Core provider when `native.query` is advertised.
 Versioned task deltas update the existing UI without refetching the project task
-list. Creating a draft, with or without attachments, writes directly through the
+list. An automatic channel permission of kind `other` updates history without
+rereading the task card or decisions when the task has no open questions.
+Creating a draft, with or without attachments, writes directly through the
 service's reusable Rust Core writer, with the existing wire-1 request/receipt
 contract. Draft files are validated against the wire limits when saved. Writable project activation uses a cooperative project/channel lease.
 Confirmed draft renames retain their committed task version, so Start does not

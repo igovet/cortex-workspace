@@ -120,7 +120,18 @@ pub fn install(db: &mut Connection) -> CoreResult<()> {
             let scope = match (*table, action) {
                 // The first visible answer to a steering message records this
                 // exact row identity alongside the native transcript insert.
-                ("runtime_events", "INSERT") => "CASE WHEN NEW.type='NATIVE_STEERING_REPLY_CHUNK' THEN 'runtime_history' ELSE 'runtime' END",
+                // An automatic channel permission records its audit receipt without
+                // opening an owner decision. Editing and command permissions can affect
+                // checkout facts. Open legacy cards can use the execution version.
+                ("runtime_events", "INSERT") => "CASE
+                    WHEN NEW.type='NATIVE_STEERING_REPLY_CHUNK' THEN 'runtime_history'
+                    WHEN NEW.type='NATIVE_PERMISSION_AUTO_ALLOWED' AND json_valid(NEW.payload_json) THEN
+                        CASE WHEN json_extract(NEW.payload_json,'$.rule')='channel_mcp'
+                            AND json_extract(NEW.payload_json,'$.kind')='other'
+                            AND NOT EXISTS (SELECT 1 FROM pending_questions
+                                WHERE task_id=NEW.task_id AND status='open')
+                        THEN 'runtime_history' ELSE 'runtime' END
+                    ELSE 'runtime' END",
                 ("host_transcript" | "host_updates", "UPDATE" | "DELETE") => "'history_reset'",
                 _ if *scope == "history" => "'history'",
                 _ if *scope == "session" => "'session'",

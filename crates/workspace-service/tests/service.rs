@@ -782,6 +782,60 @@ async fn native_delta_history_head_binds_the_committed_display_session_without_a
         history["data"]["value"]["items"][0]["text"],
         "private committed fixture fragment"
     );
+    let watermark = |value: &Value| value.as_str().unwrap().parse::<i64>().unwrap();
+    let card = |delta: &Value| {
+        let mut card = delta["batch"]["changes"][0]["operation"]["data"]["data"]
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(card.remove("version").is_some());
+        assert!(card.remove("lastConfirmedAt").is_some());
+        card
+    };
+    let original_card = card(&event);
+    let mut through = watermark(&event["batch"]["throughSequence"]);
+    for (open_question, expected_card) in [(false, false), (true, true), (false, true)] {
+        store.write(|db| {
+            cortex_core::lifecycle::event_tx(db, "head-task", "NATIVE_PERMISSION_AUTO_ALLOWED",
+                json!({"kind":"other","rule":"channel_mcp"}))?;
+            if open_question {
+                db.execute("UPDATE runtime_tasks SET state='WAITING_USER' WHERE task_id='head-task'", [])?;
+                db.execute("INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,created_at)
+                    VALUES ('fixture-question','head-task','fixture','Keep the current scope?','[]','now')", [])?;
+                cortex_core::lifecycle::event_tx(db, "head-task", "USER_QUESTION_REQUESTED",
+                    json!({"question_id":"fixture-question","coordinator":true}))?;
+            }
+            Ok(())
+        }).unwrap();
+        let delta = tokio::time::timeout(Duration::from_secs(3), native_poller_event(&mut events))
+            .await
+            .unwrap();
+        assert_eq!(delta["type"], "native_delta");
+        assert_eq!(watermark(&delta["batch"]["fromSequence"]), through + 1);
+        through = watermark(&delta["batch"]["throughSequence"]);
+        assert_eq!(delta["taskChanges"][0]["history"], true);
+        assert_eq!(delta["taskChanges"][0]["card"], expected_card);
+        assert_eq!(delta["taskChanges"][0]["decisions"], expected_card);
+        assert_eq!(delta["historyHeads"][0]["position"], "1");
+        assert_eq!(delta["historyHeads"][0]["questionsEmpty"], !expected_card);
+        if !expected_card {
+            assert_eq!(card(&delta), original_card);
+        }
+        if open_question {
+            assert_ne!(card(&delta), original_card);
+            let cards = service
+                .workspace(json!({"protocol":{"major":1,"minor":8},
+                "projectId":project,"requestId":"scoped-decisions","operation":"decisions.list",
+                "target":"head-execution","cursor":null,"limit":20}))
+                .await
+                .unwrap();
+            assert_eq!(
+                cards["items"][0]["questionId"], "fixture-question",
+                "{cards}"
+            );
+            assert_eq!(cards["items"][0]["status"], "pending");
+        }
+    }
     service.stop().await.unwrap();
 }
 

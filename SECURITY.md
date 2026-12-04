@@ -767,7 +767,9 @@ committed WAL at its durable cursor and checks periodically when no wake arrives
 An optional native delta history head names an execution and its committed
 display position within that delta's generation. The client checks its task
 and execution binding before using it as a read hint. History and decision
-bodies still require their authorized read APIs.
+bodies still require their authorized read APIs. Automatic channel permission
+audit entries retain the broader refresh whenever an owner question is open,
+including when its answer depends on the current execution version.
 The optional desktop conversation stream sends committed history and bounded
 decision pages only on the requesting local socket. Its reads check the
 activated project, actor, task, execution and cursor binding. The shared event
