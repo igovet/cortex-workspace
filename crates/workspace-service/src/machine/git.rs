@@ -2605,7 +2605,13 @@ impl Git {
     /// `rebase` bring in remote commits the local branch lacks, as the owner chose. Never
     /// stashes, resets or force-pushes; a pull that stops at a conflict stays stopped for
     /// the owner, with Continue and an exact Abort.
-    async fn fetch_background(&mut self, root: &Path, state: &Path, p: &Value) -> Result<Value> {
+    async fn fetch_background_inner(
+        &mut self,
+        root: &Path,
+        state: &Path,
+        p: &Value,
+        admit: impl FnOnce() -> Option<crate::native_resources::Permit>,
+    ) -> Result<Value> {
         if p.as_object().is_none_or(|fields| fields.len() != 1) {
             return Err(refuse(
                 "invalid_request",
@@ -2613,7 +2619,7 @@ impl Git {
             ));
         }
         let skipped = |reason| Ok(json!({"fetched":false,"reason":reason}));
-        let Some(_permit) = crate::native_resources::background_fetch() else {
+        let Some(_permit) = admit() else {
             return skipped("host_busy");
         };
         let Some(_repo) = Lock::try_long(
@@ -2727,6 +2733,13 @@ impl Git {
         git.background_fetch = true;
         git.checked(root, argv).await?;
         Ok(json!({"fetched":true}))
+    }
+
+    async fn fetch_background(&mut self, root: &Path, state: &Path, p: &Value) -> Result<Value> {
+        self.fetch_background_inner(root, state, p, || {
+            crate::native_resources::background_fetch()
+        })
+        .await
     }
 
     async fn pull(&mut self, path: &Path, p: &Value) -> Result<()> {

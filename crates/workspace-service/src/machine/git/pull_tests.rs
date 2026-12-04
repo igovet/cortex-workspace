@@ -97,6 +97,16 @@ impl Repo {
     async fn act(&self, p: Value) -> Result<Value> {
         Git::new().action(&self.local, "p", &self.state, &p).await
     }
+    async fn fetch_background_isolated(&self) -> Result<Value> {
+        Git::new()
+            .fetch_background_inner(
+                &self.local,
+                &self.state,
+                &json!({"action":"fetch_background"}),
+                || Some(crate::native_resources::background_fetch_for_test()),
+            )
+            .await
+    }
     async fn pull(&self, mode: &str) -> Result<Value> {
         self.act(json!({"action":"pull","mode":mode})).await
     }
@@ -147,7 +157,11 @@ async fn background_fetch_updates_tracking_without_moving_head_and_shares_the_re
             .unwrap()
     };
     assert_eq!(snapshot().await["checkouts"][0]["behind"], 0);
-    let fetch = || r.act(json!({"action":"fetch_background"}));
+    // Keep this lock-order regression independent of unrelated host pressure.
+    // The production action still exercises native admission; this focused
+    // fixture injects an admitted permit so the repository lock is the signal
+    // under test.
+    let fetch = || r.fetch_background_isolated();
     let lock = Lock::long(
         &r.state,
         &repo_lock(&r.local),

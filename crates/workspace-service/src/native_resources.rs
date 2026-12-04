@@ -587,6 +587,35 @@ pub(super) fn background_fetch() -> Option<Permit> {
         .flatten()
 }
 
+#[cfg(test)]
+pub(super) fn background_fetch_for_test() -> Permit {
+    let namespace = format!(
+        "cortex.test.{}.{}",
+        std::process::id(),
+        crate::native_effects::identity().unwrap()
+    );
+    try_background_fetch(
+        Host {
+            memory: Memory {
+                available_kib: Some(12 * 1024 * 1024),
+                full_avg10: Some(0.0),
+                ..Memory::default()
+            },
+            cpus: 8,
+            cpu_pressure: Some(0.0),
+        },
+        Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: Some(1),
+            auto_max: DEFAULT_AUTO_MAX,
+        },
+        &namespace,
+    )
+    .expect("test background-fetch admission must be available")
+    .expect("test background-fetch slot must be available")
+}
+
 pub(super) fn auxiliary_engine() -> Result<Permit, &'static str> {
     let namespace = admission_namespace();
     try_admit(
