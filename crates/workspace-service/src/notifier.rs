@@ -1887,6 +1887,9 @@ impl crate::Service {
                 }
                 inner.deadlines.clear_project(project);
             }
+            for (place, deadline) in deadlines {
+                inner.deadlines.set(place, deadline);
+            }
             for stalled in stall_records {
                 let key = stalled.item.fingerprint();
                 if stalled.announced {
