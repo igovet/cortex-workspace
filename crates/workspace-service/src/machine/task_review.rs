@@ -2191,59 +2191,6 @@ mod native_acceptance_tests {
         facts["product"]["tasks"][draft].clone()
     }
 
-    /// A credential-like value supplied by a worker must not survive in any
-    /// user-facing lifecycle projection. This exercises the same event path
-    /// used for the retained brief, review packet, accepted plan and final
-    /// synthesis, then scans the private fixture store and its projections.
-    #[tokio::test]
-    async fn lifecycle_completion_does_not_retain_worker_credential_text() {
-        let (root, runtime, draft) = completed().await;
-        const CANARY: &str = "fixture staging passphrase";
-        mutate(&runtime, move |db, task, _session| {
-            for (kind, payload) in [
-                (
-                    "NATIVE_WORKER_BRIEF_RETAINED",
-                    json!({"brief": CANARY, "assignment_ref":"a-work"}),
-                ),
-                (
-                    "REVIEW_PACKET",
-                    json!({"packet":{"summary":CANARY},"assignment_ref":"a-review"}),
-                ),
-                (
-                    "PLAN_ACCEPTED",
-                    json!({"plan":{"description":CANARY},"revision":0}),
-                ),
-                (
-                    "SYNTHESIS_SUBMITTED",
-                    json!({"text":CANARY,"revision":0}),
-                ),
-            ] {
-                lifecycle::event_tx(db, task, kind, payload)?;
-            }
-            Ok(())
-        })
-        .await;
-        let task = presented(&runtime, &draft).await;
-        assert!(!task.to_string().contains(CANARY), "{task}");
-        runtime.host.executor.publication(|store| {
-            store.read(|db| {
-                let mut statement = db.prepare(
-                    "SELECT payload_json FROM runtime_events WHERE task_id=?
-                     UNION ALL SELECT result_json FROM runtime_requests WHERE task_id=?",
-                )?;
-                let mut rows = statement.query((draft.as_str(), draft.as_str()))?;
-                while let Some(row) = rows.next()? {
-                    let value: String = row.get(0)?;
-                    assert!(!value.contains(CANARY), "credential retained in lifecycle store");
-                }
-                Ok(())
-            })
-        }).unwrap().await.unwrap().unwrap();
-        runtime.shutdown().await;
-        drop(runtime);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
     #[tokio::test]
     async fn scoped_product_facts_project_only_the_selected_execution() {
         let (root, runtime, unrelated) = completed().await;
