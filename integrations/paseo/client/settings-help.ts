@@ -219,8 +219,8 @@ export const HELP = {
         "Полный список моделей движка для автоматического выбора; пустой — ни одной. Рекомендация: перечислите все модели, которые должны брать исполнители.",
       )],
       ["Policy tiers", h(
-        "Work level the model serves: light (simple, cheap tasks; effort low), standard (normal work; medium), deep (architecture, security, hard analysis; high), flagship (only on escalation or when you ask for that model; high). Several tiers are allowed. Recommended: cheap fast models light/standard, strong models deep, the most capable flagship.",
-        "Уровень работы модели: light (простые дешёвые задачи; effort low), standard (обычная работа; medium), deep (архитектура, безопасность, сложный анализ; high), flagship (только при эскалации или по вашей просьбе; high). Можно несколько. Рекомендация: быстрые дешёвые — light/standard, сильные — deep, самая мощная — flagship.",
+        "Work level the model serves: light, standard, deep or flagship. Task complexity sets automatic effort within the configured range. Several tiers are allowed. Recommended: cheap fast models light/standard, strong models deep, the most capable flagship.",
+        "Уровень работы модели: light, standard, deep или flagship. Effort выбирается по сложности задачи в настроенном диапазоне. Можно несколько. Рекомендация: быстрые дешёвые — light/standard, сильные — deep, самая мощная — flagship.",
       )],
       ["effort_floor", h(
         "Lowest effort this model is ever run at. Recommended: set it for models that work badly at low effort.",
@@ -342,8 +342,8 @@ export const HELP = {
         "Добавляет модель в список Automatic members движка. Рекомендация: включено для моделей, которые должны брать исполнители.",
       )],
       ["Automatic tiers for <model>", h(
-        "Which work levels the model serves (light, standard, deep, flagship); it runs at that tier's effort. No tier means it is never picked automatically.",
-        "Какие уровни работ берёт модель (light, standard, deep, flagship); запускается с effort этого уровня. Без уровня автоматически не выбирается.",
+        "Which work levels the model serves (light, standard, deep, flagship); effort follows task complexity within the configured range. No tier means it is never picked automatically.",
+        "Какие уровни работ берёт модель (light, standard, deep, flagship); effort зависит от сложности задачи и настроенного диапазона. Без уровня автоматически не выбирается.",
       )],
       ["Preferred work for <model>", h(
         "Work kinds where this model is ranked first within its tier; availability, policy and plan usage still apply. Recommended: mark only clear strengths.",

@@ -81,7 +81,7 @@ Sidebar sprint actions use the same close and delete confirmations and capabilit
 
 Workspace task menus and the command palette expose the same existing controls. Opening them does not grant permission to run a command or bypass service checks. Actions that require confirmation still ask before dispatch. The Active work sidebar can list a task that needs attention even when no question or approval is currently available. Listing or opening the task does not answer a question, approve a request, or grant or change any permission.
 
-Coordinator effort defaults are resolved against the levels advertised for the selected route. Removing the legacy effort sentinel does not change model eligibility, ceilings or provider authorization; explicitly unsupported concrete choices are still refused.
+Automatic worker and sprint effort is constrained to the selected category’s configured range and observed model capabilities. Coordinator effort defaults are resolved against the levels advertised for the selected route. Removing the legacy effort sentinel does not change model eligibility, ceilings or provider authorization; explicitly unsupported concrete choices are still refused.
 
 An execution-evidence finding binds to the named execution node and its recorded result in the current revision. A reviewer can disclose an uncovered goal with its blocker without granting evidence or completion credit.
 
