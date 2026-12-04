@@ -154,15 +154,15 @@ function PathPopover(props: { contextMenu: boolean; id: string; trigger: HTMLEle
       </Show>
       <Show when={props.info.notice}><div class="muted" aria-live="polite">{props.info.notice}</div></Show>
       <div class="ws-path-actions">
-        <button ref={el => { copyButton = el; }} class="btn btn-sm" type="button" onClick={() => void copy()}>{props.info.address ? "Copy address" : "Copy path"}</button>
+        <button ref={el => { copyButton = el; }} class="btn btn-line btn-sm" type="button" onClick={() => void copy()}>{props.info.address ? "Copy address" : "Copy path"}</button>
         <Show when={props.retry}>{retry => {
           let button!: HTMLButtonElement;
           onCleanup(() => {
             if (document.activeElement === button) placeFocus(copyButton, { preventScroll: true });
           });
-          return <button ref={el => { button = el; }} class="btn btn-sm" type="button" onClick={() => retry()()}>Retry</button>;
+          return <button ref={el => { button = el; }} class="btn btn-line btn-sm" type="button" onClick={() => retry()()}>Retry</button>;
         }}</Show>
-        <For each={props.contextMenu && opening() ? [] : props.actions}>{action => <button class="btn btn-sm" type="button" aria-disabled={!!opening() || undefined} aria-describedby={opening() ? openingReasonId : undefined} data-why={openingReason()} onClick={() => void run(action)}>{action.label}</button>}</For>
+        <For each={props.contextMenu && opening() ? [] : props.actions}>{action => <button class="btn btn-line btn-sm" type="button" aria-disabled={!!opening() || undefined} aria-describedby={opening() ? openingReasonId : undefined} data-why={openingReason()} onClick={() => void run(action)}>{action.label}</button>}</For>
       </div>
       <Show when={openingReason()}>{reason => <div id={openingReasonId} role="status">{reason()}</div>}</Show>
       <Show when={status()}><div role="status">{status()}</div></Show>
