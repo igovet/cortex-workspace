@@ -794,7 +794,8 @@ pub(super) async fn outside_capture(
     let argv: Vec<String> = serde_json::from_value(args["argv"].clone())?;
     reject_raw_credential_argv(&argv)?;
     let secret_file = crate::native_command_credential::request(&argv)?
-        .map(|id| crate::native_command_credential::open(&project_root, &root, id)).transpose()?;
+        .map(|id| crate::native_command_credential::open(&project_root, &root, id))
+        .transpose()?;
     if !confirmed_mode_auto && seals_live_store(&argv) {
         return Err(CoreError::Refused("cortex_live_store"));
     }
@@ -1268,7 +1269,7 @@ pub(super) fn supervise_outside(
                 let mut cmd = if reference.is_some() {
                     crate::native_command_credential::payload(&spec.argv[1])?
                 } else {
-                    let mut cmd=std::process::Command::new(program);
+                    let mut cmd = std::process::Command::new(program);
                     cmd.args(&spec.argv[1..]).stdin(Stdio::null());
                     cmd
                 };
@@ -2653,6 +2654,9 @@ pub(super) async fn execute(
         serde_json::from_value(args["argv"].clone())?
     };
     reject_raw_credential_argv(&argv)?;
+    if crate::native_command_credential::request(&argv)?.is_some() {
+        return Err(CoreError::Refused("command_credential_requires_outside"));
+    }
     let git_permit = if name == "project_git" {
         Some(
             crate::native_resources::channel(

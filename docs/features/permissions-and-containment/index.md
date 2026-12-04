@@ -930,3 +930,20 @@ Focused no-paid checks:
 ```bash
 umask 022 && timeout 900 cargo test --locked --offline -p workspace-service -p cortex-core
 ```
+
+### Registered Basic Auth checks
+
+The owner can register an exact HTTPS URL and a project-local reference name from a terminal:
+
+```sh
+cortex-workspace-service register-command-credential /absolute/project staging https://staging.example.org/health
+```
+
+For Workspace Dev use `cortex-workspace-service-dev`. Enter the login and password at the two hidden prompts. Each accepts up to 512 printable ASCII characters without spaces, double quotes, backslashes or hash signs. The login also excludes colons. Repeat the command to rotate the registration. The URL supports HTTPS on port 443, a DNS hostname and a simple path.
+
+From the registered checkout root, the host command tool accepts two fixed operations:
+
+* `["cortex-credential", "http-status", "staging"]` sends a HEAD request to the registered URL with Basic Auth. It reports the HTTP status, with exit zero for 2xx. Redirects and proxies are disabled.
+* `["cortex-credential", "tracked-scan", "staging"]` checks the current Git index for the password or the Base64 encoding of the login/password pair. Exit zero reports absence, exit one reports a match and exit two means the check was unavailable. Unstaged files, other revisions and repository history are outside this check.
+
+Host command permissions still apply. The private file lives at `$XDG_CONFIG_HOME/cortex/command-credentials/<channel>/<project-id>/<reference>/.netrc` (default configuration root `~/.config`), with mode 0600 under owner-only directories. The owner can revoke the reference by removing this file.

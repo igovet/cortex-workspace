@@ -4339,6 +4339,135 @@ async fn desktop_permission_decisions() {
     close(h).await;
 }
 /// Exercise an explicit host command through a dispatched channel in each task mode.
+fn assert_no_credential_in_store(path: &std::path::Path, sentinel: &str) {
+    for entry in std::fs::read_dir(path).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            assert_no_credential_in_store(&entry.path(), sentinel);
+        } else if kind.is_file() {
+            let bytes = std::fs::read(entry.path()).unwrap();
+            assert!(
+                !bytes
+                    .windows(sentinel.len())
+                    .any(|w| w == sentinel.as_bytes()),
+                "synthetic credential in persisted Store data"
+            );
+        }
+    }
+}
+
+async fn trusted_credential_check() {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(socket) = std::env::var_os("CORTEX_CREDENTIAL_TEST_SYSTEMD_SOCKET") {
+        let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap())
+            .canonicalize()
+            .unwrap();
+        assert!(runtime.parent().is_some_and(hermetic::is_private_home));
+        let manager = runtime.join("systemd");
+        std::fs::create_dir(&manager).unwrap();
+        std::os::unix::fs::symlink(socket, manager.join("private")).unwrap();
+    }
+    let config = Project::new();
+    std::env::set_var("XDG_CONFIG_HOME", &config.0);
+    let project = Project::new();
+    assert!(std::process::Command::new("/usr/bin/git")
+        .args(["init", "-q"])
+        .current_dir(&project.0)
+        .status()
+        .unwrap()
+        .success());
+    let channel = workspace_protocol::channel::current();
+    let key = ProjectKey::new(
+        &project.0,
+        if channel.is_dev() {
+            StoreChannel::Dev
+        } else {
+            StoreChannel::Release
+        },
+    )
+    .unwrap();
+    let mut directory = config.0.clone();
+    for component in [
+        "cortex",
+        "command-credentials",
+        &channel.name,
+        &key.identity(),
+        "fixture",
+    ] {
+        directory.push(component);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+    }
+    let file = directory.join(".netrc");
+    let fake = "fixture-credential-only-62384";
+    std::fs::write(&file,format!("# cortex-basic-v1 https://example.invalid/status\nmachine example.invalid login fixture password {fake}\n")).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let host = project.host().await;
+    let owner = host
+        .create(
+            "t".into(),
+            "Check registered fixture".into(),
+            "owner".into(),
+        )
+        .await
+        .unwrap();
+    project
+        .store()
+        .write(|db| cortex_core::access::switch_tx(db, "t", "auto", "fixture", "acp_set_mode"))
+        .unwrap();
+    let driver = host
+        .dispatch("t".into(), owner, SessionRole::Coordinator, project.route())
+        .await
+        .unwrap();
+    for (key, body, code, output) in [
+        (
+            "clean",
+            "fixture clean",
+            0,
+            "credential_absent_from_index\n",
+        ),
+        ("found", fake, 1, "credential_present_in_index\n"),
+    ] {
+        std::fs::write(project.0.join("tracked"), body).unwrap();
+        assert!(std::process::Command::new("/usr/bin/git")
+            .args(["add", "tracked"])
+            .current_dir(&project.0)
+            .status()
+            .unwrap()
+            .success());
+        let prompt = format!(
+            "call:{}",
+            json!({"name":"outside_command","arguments":{"argv":["cortex-credential","tracked-scan","fixture"],"request_key":key},"__fixture_expect":{"/result/structuredContent/launched":true,"/result/structuredContent/exit_code":code,"/result/structuredContent/output":output}})
+        );
+        assert_eq!(
+            driver.prompt(&prompt).await.unwrap().stop_reason,
+            "end_turn"
+        );
+        project.store().read(|db|{
+            let receipt:String=db.query_row("SELECT result_json FROM runtime_requests WHERE request_key=? AND operation='outside_command'",[key],|r|r.get(0))?;
+            assert!(!receipt.contains(fake));
+            Ok(())
+        }).unwrap();
+    }
+    let observed = std::fs::read_to_string(project.0.join("credential-fixture-cgroup")).unwrap();
+    if std::env::var_os("CORTEX_REQUIRE_CREDENTIAL_SCOPE").is_some() {
+        assert!(
+            observed.contains("/run-") && observed.trim().ends_with(".scope"),
+            "missing transient scope"
+        );
+    }
+    assert_no_credential_in_store(&project.key().directory(), fake);
+    println!(
+        "credential fixture: two settled Store receipts, private descriptor, cgroup {}",
+        observed.trim()
+    );
+    driver.shutdown().await.unwrap();
+    close(host).await;
+}
+
 async fn outside_tool_path() {
     use std::os::unix::fs::PermissionsExt;
     let settings = Project::new();
@@ -13507,6 +13636,29 @@ fn short_askpass_runtime() -> Option<std::fs::File> {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref()
+        == Some(workspace_service::native_command_credential::PAYLOAD)
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata("/proc/self/fd/0")
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        std::fs::write(
+            "credential-fixture-cgroup",
+            std::fs::read("/proc/self/cgroup").unwrap(),
+        )
+        .unwrap();
+        std::process::exit(
+            workspace_service::native_command_credential::dispatch_payload(
+                &std::env::args().nth(2).unwrap(),
+            ),
+        );
+    }
     // The askpass helper and the sudo shim of host commands are this executable too.
     workspace_service::native_askpass::dispatch();
     if std::env::args().nth(1).as_deref()
@@ -13574,6 +13726,12 @@ fn main() {
             tokio::time::timeout(Duration::from_secs(100), outside_restart::run()).await
                 .expect("outside restart scenario exceeded deadline");
             println!("outside restart: pre-launch no effect and completed exit/output survived two restarts");
+            return;
+        }
+        if mode == "trusted-credential" {
+            tokio::time::timeout(Duration::from_secs(60), trusted_credential_check())
+                .await
+                .unwrap();
             return;
         }
         if mode == "outside-tool-path" {
@@ -14030,6 +14188,7 @@ fn main() {
         }
     });
     if ![
+        "trusted-credential",
         "prompt-usage",
         "recovery-project-operations",
         "answer-replan",

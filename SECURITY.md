@@ -4696,3 +4696,5 @@ available to the owner. Runtime stores and recognised credential paths remain
 hidden. System observations still run under Landlock and require a successful
 command receipt. The same read-only fallback is used by sparse-worktree verifier
 preflight when its normal worktree policy cannot be installed.
+
+Registered Basic Auth checks bind one host command reference to the channel, project and owner-supplied HTTPS endpoint. The executor opens its owner-only credential file and transfers a descriptor to the supervisor. Only the fixed curl status request and Git index scan consume credentials on standard input. Their published output is a status. Ordinary project file tools and contained commands treat the credential directory as private. An owner-authorized arbitrary host process runs with the owner's operating-system permissions and can independently access owner-readable files. See [registered Basic Auth checks](docs/features/permissions-and-containment/index.md#registered-basic-auth-checks).

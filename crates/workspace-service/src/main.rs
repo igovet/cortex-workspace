@@ -9,6 +9,21 @@ use workspace_service::{
 };
 
 fn main() {
+    if std::env::args().nth(1).as_deref()
+        == Some(workspace_service::native_command_credential::PAYLOAD)
+    {
+        let mode = std::env::args().nth(2).unwrap_or_default();
+        std::process::exit(workspace_service::native_command_credential::dispatch_payload(&mode));
+    }
+    if std::env::args().nth(1).as_deref() == Some("register-command-credential") {
+        if workspace_service::native_command_credential::register(
+            &std::env::args().skip(2).collect::<Vec<_>>(),
+        ) {
+            return;
+        }
+        eprintln!("Credential registration requires an owner terminal, a project path, a reference name, and a permitted HTTPS URL.");
+        std::process::exit(2);
+    }
     // Before any thread exists: every process this service starts inherits it.
     workspace_service::launch::default_build_parallelism();
     workspace_service::native_codex_runtime::dispatch();

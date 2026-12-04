@@ -1787,3 +1787,5 @@ authority only for outputs named by its finding and bound to the original produc
 evidence-only repairs publish observations without taking ownership of a typed
 artifact. A later corrected typed report supersedes the earlier body through the
 runtime's bound repair node.
+
+For staging health checks and Git index credential scans, an owner can [register a project-bound Basic Auth reference](docs/features/permissions-and-containment/index.md#registered-basic-auth-checks) from a terminal.

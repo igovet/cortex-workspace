@@ -48,6 +48,7 @@ mod native_command_sandbox;
 mod native_command_scope;
 #[doc(hidden)]
 pub mod native_command_supervisor;
+pub mod native_command_credential;
 mod native_commands;
 mod native_context_tools;
 mod native_controls;

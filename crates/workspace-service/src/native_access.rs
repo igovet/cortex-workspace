@@ -480,6 +480,10 @@ async fn execute_as(
     scoped: bool,
 ) -> CoreResult<Value> {
     let write = name == "outside_write";
+    if !write {
+        let argv: Vec<String> = serde_json::from_value(args["argv"].clone())?;
+        crate::native_command_credential::request(&argv)?;
+    }
     let path = target(&root, &args, write)?;
     let name = name.to_owned();
     let key = args["request_key"]

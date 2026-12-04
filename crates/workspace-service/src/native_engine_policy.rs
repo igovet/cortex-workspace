@@ -225,6 +225,7 @@ pub(crate) fn claude_task_session_meta() -> Value {
 
 /// Home locations of credential and key material (beyond the private file names).
 const HOME_CREDENTIALS: &[&str] = &[
+    ".config/cortex/command-credentials",
     ".ssh",
     ".gnupg",
     ".aws",
@@ -384,7 +385,9 @@ fn path_class_with_environment(
     if private.iter().any(|p| under(p)) {
         return PathClass::Private;
     }
-    let credential = crate::machine::short_text::private_name(&path.to_string_lossy())
+    let credential = var("XDG_CONFIG_HOME")
+        .is_some_and(|p| under(&p.join("cortex/command-credentials")))
+        || crate::machine::short_text::private_name(&path.to_string_lossy())
         || home
             .as_ref()
             .is_some_and(|h| HOME_CREDENTIALS.iter().any(|c| under(&h.join(c))))
