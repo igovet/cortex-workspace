@@ -51,8 +51,8 @@ it.each([
   ["bash", "Shell", "npm test", "shell"],
   ["nativeRead", "Read", "src/b.ts", "read"],
   ["nativeEdit", "Edit", "src/b.ts", "edit"],
-  ["grep", "grep \"TODO\" src", "TODO", "search"],
-  ["report", "Read report: r_0123456789ab", "r_0123456789ab", "other"],
+  ["grep", "Grep", "grep \"TODO\" src", "search"],
+  ["report", "Read report", "r_0123456789ab", "other"],
 ] as const)("puts the %s call's target on its row", (name, label, target, kind) => {
   for (const view of [viewOfText(detailed[name]), viewOfActivity({ sequence: 1, kind: "tool", text: JSON.parse(detailed[name].slice(STEP_PREFIX.length)).title, at: null, args: detailed[name].slice(STEP_PREFIX.length) })]) {
     expect(view.label).toBe(label);

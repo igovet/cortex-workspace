@@ -93,6 +93,6 @@ it("renders Claude and Codex native/gateway inputs through the real service sele
   void events; void root;
   const details=[{title:"printf 'ready'",callId:"",kind:"execute",command:"printf 'ready'",output:""},{title:"Read",callId:"",kind:"read",path:"src/a.py"},{title:"mcp__cortex__command_run",callId:"",kind:"execute",command:"python3 -B check.py",output:""},{title:"mcp.cortex.project_read",callId:"",kind:"other",path:"src/b.py"},{title:"mcp__cortex__read_report",callId:"",kind:"other",ref:"r_0123456789ab"}];
   const views=details.map((d:any)=>viewOfText(STEP_PREFIX+JSON.stringify(d)));
-  expect(views.map((v:any)=>v.label)).toEqual(["Shell","Read","Shell","Read","Read report: r_0123456789ab"]);
+  expect(views.map((v:any)=>v.label)).toEqual(["Shell","Read","Shell","Read","Read report"]);
   expect(views.map((v:any)=>v.target)).toEqual(["printf 'ready'","src/a.py","python3 -B check.py","src/b.py","r_0123456789ab"]);
 });
