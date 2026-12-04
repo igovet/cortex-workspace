@@ -90,9 +90,14 @@ type Align = "left" | "right" | "up";
 /** The mockups anchor menus with CSS anchor positioning; placing from the trigger's box behaves the same in any engine. */
 export function place(pop: HTMLElement, trigger: HTMLElement, align: Align) {
   const box = trigger.getBoundingClientRect(), s = pop.style;
+  applyPlacement(s, box, align, align === "up" || box.bottom > innerHeight * .7);
+}
+function applyPlacement(s: CSSStyleDeclaration, box: DOMRect, align: Align, above: boolean) {
   s.inset = "auto";
+  s.setProperty("position-area", "none");
+  s.margin = "0";
   // A trigger low in the window opens its menu upward, so the last items are never cut off.
-  if (align === "up" || box.bottom > innerHeight * .7) s.bottom = `${innerHeight - box.top + 4}px`; else s.top = `${box.bottom + 4}px`;
+  if (above) s.bottom = `${innerHeight - box.top + 4}px`; else s.top = `${box.bottom + 4}px`;
   if (align === "right") s.right = `${innerWidth - box.right}px`; else s.left = `${box.left}px`;
 }
 export const closePop = (el: Element | null) => (el?.closest("[popover]") as HTMLElement | null)?.hidePopover?.();
@@ -136,14 +141,53 @@ export function placeFocus(el: HTMLElement | null | undefined, options?: FocusOp
 export function Pop(props: { id: string; manual?: boolean; class?: string; align?: Align; label?: string; role?: "menu" | "dialog"; style?: JSX.CSSProperties; children: JSX.Element; ref?: (el: HTMLDivElement) => void; onKeyDown?: JSX.EventHandler<HTMLDivElement, KeyboardEvent> }) {
   let el!: HTMLDivElement;
   const name = () => { if (!props.role) el.setAttribute("role", el.querySelector("[role='menuitem']") ? "menu" : "dialog"); };
+  let trigger: HTMLElement | null = null;
+  let frame = 0;
+  const position = () => {
+    frame = 0;
+    if (!el.matches(":popover-open")) return;
+    if (!trigger || !props.align) { keepInside(el); return; }
+    if (document.documentElement.dataset.shell === "phone") return;
+    const box = trigger.getBoundingClientRect();
+    const above = Math.max(0, box.top - 12), below = Math.max(0, innerHeight - box.bottom - 12);
+    el.style.maxHeight = "";
+    const height = el.getBoundingClientRect().height;
+    const preferAbove = props.align === "up" || box.bottom > innerHeight * .7;
+    const up = preferAbove ? height <= above || above >= below : height > below && above > below;
+    applyPlacement(el.style, box, props.align, up);
+    const room = up ? above : below;
+    if (height > room) el.style.maxHeight = `${room}px`;
+    keepInside(el);
+  };
+  const follow = (e: Event) => {
+    if (e.target instanceof Node && el.contains(e.target)) return;
+    if (!frame) frame = requestAnimationFrame(position);
+  };
+  const stop = () => {
+    window.removeEventListener("scroll", follow, true);
+    window.removeEventListener("resize", follow);
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+  };
+  onCleanup(stop);
   const onBefore = (e: Event) => {
+    stop();
     if ((e as ToggleEvent).newState !== "open") return;
     name();
     if (!props.align) return;
-    const trigger = (el.closest(".ws-pane") ?? document).querySelector<HTMLElement>(`[popovertarget="${props.id}"]`);
+    const source = (e as ToggleEvent).source;
+    trigger = source instanceof HTMLElement ? source
+      : (el.closest(".ws-pane") ?? document).querySelector<HTMLElement>(`[popovertarget="${props.id}"]`);
     if (trigger) place(el, trigger, props.align);
   };
-  const onToggle = (e: Event) => { if ((e as ToggleEvent).newState === "open") keepInside(el); };
+  const onToggle = (e: Event) => {
+    if ((e as ToggleEvent).newState !== "open") return;
+    position();
+    if (trigger) {
+      window.addEventListener("scroll", follow, true);
+      window.addEventListener("resize", follow);
+    }
+  };
   onMount(() => { name(); el.addEventListener("beforetoggle", onBefore); el.addEventListener("toggle", onToggle); });
   return <div ref={r => { el = r; props.ref?.(r); }} popover={props.manual ? "manual" : "auto"} id={props.id} class={props.class} style={props.style} role={props.role} aria-label={props.label} on:keydown={props.onKeyDown}>{props.children}</div>;
 }
