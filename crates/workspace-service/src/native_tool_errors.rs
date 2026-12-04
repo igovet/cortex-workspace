@@ -137,6 +137,8 @@ fn field(code: &str) -> Option<&'static str> {
 /// A short correction for the codes a model can act on.
 fn hint(code: &str) -> &'static str {
     match code {
+        "credential_in_publication" => "Private credential material was detected. Use the registered reference and resubmit the complete clean text. The proposed publication was refused.",
+        "credential_scan_incomplete" => "The private credential check could not cover this text within its limit. Use a smaller complete submission.",
         "credential_in_command_arguments" => "Use the registered reference with the outside_command http-status or tracked-scan operation. Keep the login, password and Basic Auth header out of command arguments.",
         "publication_language_mismatch" => "Rewrite the indicated prose in the language required for that operation and resubmit. Preserve quotations, code, identifiers and commands.",
         "required_report_direct_read" => "Read required material through a direct read_report call so this attempt receives the whole page.",

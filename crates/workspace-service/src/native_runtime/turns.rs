@@ -692,20 +692,13 @@ impl Runtime {
                             if brief["assignment_ref"] != *assignment {
                                 return Err(CoreError::Refused("native_worker_brief_assignment_mismatch"));
                             }
-                            let retained_memory = brief.as_object_mut()
-                                .and_then(|fields| fields.remove("fact_memory")).is_some();
+                            if let Some(fields) = brief.as_object_mut() {
+                                fields.remove("fact_memory");
+                            }
                             if let Some(memory) = self.worker_fact_memory(task, assignment, driver.memory_checkout()).await {
                                 brief["fact_memory"] = memory;
-                                worker_prompt = Some(brief.to_string());
-                            } else if retained_memory {
-                                worker_prompt = Some(brief.to_string());
                             }
-                            let (t, owner) = (task.to_owned(), owner.clone());
-                            self.host.executor.write(move |db| {
-                                cortex_core::ownership::check_tx(db, &t, &owner)?;
-                                cortex_core::lifecycle::event_tx(db, &t, "NATIVE_WORKER_BRIEF_RETAINED",
-                                    json!({"brief":brief})).map(|_| ())
-                            })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
+                            worker_prompt = Some(driver.prepare_assignment_brief(owner, brief).await?);
                         }
                     }
                     self.guided_prompt(

@@ -63,12 +63,19 @@ fn host(url: &str) -> Option<&str> {
     }
     Some(domain)
 }
-fn config() -> CoreResult<PathBuf> {
+fn config_path() -> CoreResult<PathBuf> {
     let base = env::var_os("XDG_CONFIG_HOME")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
         .ok_or(CoreError::Refused(INVALID))?;
+    if !base.is_absolute() {
+        return unavailable();
+    }
+    Ok(base)
+}
+fn config() -> CoreResult<PathBuf> {
+    let base = config_path()?;
     let secure = base.metadata().is_ok_and(|m| {
         m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0
     });
@@ -128,74 +135,261 @@ fn pair_values(pair: &str) -> Vec<String> {
     values
 }
 
-// One atomically replaced file binds the key and all its tags. A crash before
-// rename leaves the last complete generation usable. Serialize registration and
-// admission across processes so concurrent additions cannot overwrite one another.
-fn tags(base: &Path, project: &Path, values: &[String], add: bool) -> CoreResult<bool> {
-    use ring::hmac;
-    use std::{io::ErrorKind, time::Duration};
-    let missing = |e: &CoreError| matches!(e,CoreError::Io(e) if e.kind()==ErrorKind::NotFound);
-    let dir = match registry(base, project, add) {
-        Err(e) if !add && missing(&e) => return Ok(false),
-        path => path?,
-    };
-    let _lock =
-        locks::AccessLock::acquire(&dir.join(".tags-lock"), true, true, Duration::from_secs(15))?;
-    let path = dir.join(".tags");
-    const LIMIT: usize = 32 * (1 + 65536);
-    let mut data = Vec::new();
-    match locks::open_private(&path, false, true) {
-        Ok(f) => {
-            f.take((LIMIT + 1) as u64).read_to_end(&mut data)?;
-            if data.len() < 32 || data.len() > LIMIT || data.len() % 32 != 0 {
-                return unavailable();
+const TAG_MAGIC: &[u8; 8] = b"CWXtag02";
+const TAG_LIMIT: usize = 65536;
+
+struct Tags {
+    key: [u8; 32],
+    // An unknown length identifies tags from the original exact-argument format.
+    groups: std::collections::BTreeMap<usize, std::collections::BTreeSet<[u8; 32]>>,
+}
+impl Tags {
+    fn read(path: &Path) -> CoreResult<Option<Self>> {
+        let file = match locks::open_private(path, false, true) {
+            Ok(file) => file,
+            Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let limit = 40 + 36 * TAG_LIMIT;
+        let mut bytes = Vec::new();
+        file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            return unavailable();
+        }
+        let modern = bytes.starts_with(TAG_MAGIC);
+        let body = if modern { &bytes[8..] } else { &bytes };
+        let Some((key, records)) = body.split_at_checked(32) else {
+            return unavailable();
+        };
+        let width = if modern { 36 } else { 32 };
+        if records.len() % width != 0 || records.len() / width > TAG_LIMIT {
+            return unavailable();
+        }
+        let mut tags = Self {
+            key: key.try_into().unwrap(),
+            groups: Default::default(),
+        };
+        for record in records.chunks_exact(width) {
+            let (len, hash) = if modern {
+                (
+                    u32::from_be_bytes(record[..4].try_into().unwrap()) as usize,
+                    &record[4..],
+                )
+            } else {
+                (0, record)
+            };
+            tags.groups
+                .entry(len)
+                .or_default()
+                .insert(hash.try_into().unwrap());
+        }
+        Ok(Some(tags))
+    }
+    fn hash(key: &ring::hmac::Key, value: &[u8]) -> [u8; 32] {
+        ring::hmac::sign(key, value).as_ref().try_into().unwrap()
+    }
+    fn contains_text(&self, value: &str, budget: &mut usize) -> CoreResult<bool> {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.key);
+        for (&length, hashes) in &self.groups {
+            if hashes.is_empty() {
+                continue;
+            }
+            let lengths = if length == 0 {
+                1..=value.len()
+            } else {
+                length..=length
+            };
+            for len in lengths {
+                for part in value.as_bytes().windows(len) {
+                    *budget = budget
+                        .checked_sub(len + 32)
+                        .ok_or(CoreError::Refused("credential_scan_incomplete"))?;
+                    if hashes.contains(&Self::hash(&key, part)) {
+                        return Ok(true);
+                    }
+                }
             }
         }
-        Err(e) if missing(&e) && add => {
-            data.resize(32, 0);
-            File::open("/dev/urandom")?.read_exact(&mut data)?;
+        Ok(false)
+    }
+    fn write(&self, dir: &Path) -> CoreResult<()> {
+        if self.groups.values().map(|g| g.len()).sum::<usize>() > TAG_LIMIT {
+            return unavailable();
         }
-        Err(e) if missing(&e) => return Ok(false),
-        Err(e) => return Err(e),
-    }
-    let key = hmac::Key::new(hmac::HMAC_SHA256, &data[..32]);
-    let original = data.len();
-    let mut found = false;
-    for value in values {
-        let tag = hmac::sign(&key, value.as_bytes());
-        if data[32..]
-            .chunks_exact(32)
-            .any(|saved| saved == tag.as_ref())
-        {
-            found = true;
-        } else if add {
-            data.extend_from_slice(tag.as_ref());
-        }
-    }
-    if data.len() > LIMIT {
-        return unavailable();
-    }
-    if data.len() != original {
         let temp = dir.join(format!(".new-tags-{}", crate::identity()?));
-        let mut f = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&temp)?;
         let result = (|| -> CoreResult<()> {
-            f.write_all(&data)?;
-            f.sync_all()?;
-            std::fs::rename(&temp, &path)?;
-            File::open(&dir)?.sync_all()?;
+            let mut output = std::io::BufWriter::new(&mut file);
+            output.write_all(TAG_MAGIC)?;
+            output.write_all(&self.key)?;
+            for (&len, hashes) in &self.groups {
+                for hash in hashes {
+                    output.write_all(&(len as u32).to_be_bytes())?;
+                    output.write_all(hash)?;
+                }
+            }
+            output.flush()?;
+            drop(output);
+            file.sync_all()?;
+            std::fs::rename(&temp, dir.join(".tags"))?;
+            File::open(dir)?.sync_all()?;
             Ok(())
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(temp);
         }
-        result?;
+        result
+    }
+}
+fn tags(base: &Path, project: &Path, values: &[String], add: bool) -> CoreResult<bool> {
+    let dir = match registry(base, project, add) {
+        Err(CoreError::Io(e)) if !add && e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(false)
+        }
+        path => path?,
+    };
+    let _lock = locks::AccessLock::acquire(
+        &dir.join(".tags-lock"),
+        true,
+        true,
+        std::time::Duration::from_secs(15),
+    )?;
+    let mut store = match Tags::read(&dir.join(".tags"))? {
+        Some(store) => store,
+        None if !add => return Ok(false),
+        None => {
+            let mut key = [0u8; 32];
+            File::open("/dev/urandom")?.read_exact(&mut key)?;
+            Tags {
+                key,
+                groups: Default::default(),
+            }
+        }
+    };
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &store.key);
+    let mut found = false;
+    let mut changed = false;
+    for value in values.iter().filter(|v| !v.is_empty()) {
+        let hash = Tags::hash(&key, value.as_bytes());
+        found |= [0, value.len()].iter().any(|len| {
+            store
+                .groups
+                .get(len)
+                .is_some_and(|group| group.contains(&hash))
+        });
+        if add {
+            if let Some(legacy) = store.groups.get_mut(&0) {
+                changed |= legacy.remove(&hash);
+            }
+            changed |= store.groups.entry(value.len()).or_default().insert(hash);
+        }
+    }
+    if changed {
+        store.write(&dir)?;
     }
     Ok(found)
+}
+pub(super) struct PublicationGuard(Option<Tags>);
+impl PublicationGuard {
+    pub(super) fn load(project: &Path) -> CoreResult<Self> {
+        let base = config_path()?;
+        // Most projects have no registrations. Avoid logical-project lookup on that path.
+        let dir = match base.join("cortex/command-credentials").symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self(None)),
+            Err(e) => return Err(e.into()),
+            Ok(_) => match registry(&config()?, project, false) {
+                Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Self(None))
+                }
+                p => p?,
+            },
+        };
+        Ok(Self(Tags::read(&dir.join(".tags"))?))
+    }
+    pub(super) fn active(&self) -> bool {
+        self.0.is_some()
+    }
+    pub(super) fn check(&self, value: &serde_json::Value) -> CoreResult<()> {
+        let Some(tags) = &self.0 else {
+            return Ok(());
+        };
+        let mut budget = 128 * 1024 * 1024;
+        let mut pending = vec![value];
+        while let Some(node) = pending.pop() {
+            match node {
+                serde_json::Value::Object(map) => {
+                    for (k, v) in map {
+                        if tags.contains_text(k, &mut budget)? {
+                            return Err(CoreError::Refused("credential_in_publication"));
+                        }
+                        pending.push(v);
+                    }
+                }
+                serde_json::Value::Array(items) => pending.extend(items),
+                serde_json::Value::String(text) if tags.contains_text(text, &mut budget)? => {
+                    return Err(CoreError::Refused("credential_in_publication"))
+                }
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+}
+// Keep a protected turn's message fragments together until they can be checked as
+// one string. A bounded overflow withholds the message; no prefix is released.
+#[derive(Default)]
+pub(super) struct MessageBuffer {
+    chunks: Vec<serde_json::Value>,
+    joined: String,
+    withheld: bool,
+}
+impl MessageBuffer {
+    pub(super) fn take(&mut self, root: &Path, params: &serde_json::Value) -> CoreResult<bool> {
+        let guard = PublicationGuard::load(root)?;
+        if !guard.active() && self.chunks.is_empty() {
+            return Ok(false);
+        }
+        let update = &params["update"];
+        if update["sessionUpdate"] != "agent_message_chunk" || update["content"]["type"] != "text" {
+            return Ok(guard.check(params).is_err());
+        }
+        let text = update["content"]["text"].as_str().unwrap_or("");
+        if self.withheld {
+            return Ok(true);
+        }
+        if self.joined.len() + text.len() > 256 * 1024
+            || self.chunks.len() >= 1024
+            || guard.check(params).is_err()
+        {
+            self.withheld = true;
+            self.joined.clear();
+            self.chunks.clear();
+            self.chunks
+                .push(serde_json::json!({"sessionId": params["sessionId"]}));
+        } else {
+            self.joined.push_str(text);
+            self.chunks.push(params.clone());
+        }
+        Ok(true)
+    }
+    pub(super) fn finish(self, root: &Path) -> CoreResult<Vec<serde_json::Value>> {
+        if self.chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let guard = PublicationGuard::load(root)?;
+        if !self.withheld && guard.check(&serde_json::Value::String(self.joined)).is_ok() {
+            return Ok(self.chunks);
+        }
+        let session = self.chunks[0]["sessionId"].clone();
+        Ok(vec![
+            serde_json::json!({"sessionId":session,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"[Message withheld by the credential check.]"}}}),
+        ])
+    }
 }
 fn remember(base: &Path, project: &Path, values: &[String]) -> CoreResult<()> {
     tags(base, project, values, true).map(|_| ())
@@ -676,6 +870,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn legacy_tags_match_embedded_text_and_refuse_an_incomplete_scan() {
+        let scratch = Scratch::new();
+        let base = scratch.0.join("config");
+        let project = scratch.0.join("project");
+        fs::create_dir(&base).unwrap();
+        fs::create_dir(&project).unwrap();
+        let dir = registry(&base, &project, true).unwrap();
+        let key = [42; 32];
+        let hmac = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
+        let tag = Tags::hash(&hmac, b"legacy-secret");
+        let path = dir.join(".tags");
+        let mut f = locks::open_private(&path, true, false).unwrap();
+        f.write_all(&key).unwrap();
+        f.write_all(&tag).unwrap();
+        drop(f);
+        let stored = Tags::read(&path).unwrap().unwrap();
+        assert!(stored
+            .contains_text("prefix/legacy-secret.suffix", &mut 100_000)
+            .unwrap());
+        assert_eq!(
+            stored
+                .contains_text("unrelated", &mut 1)
+                .unwrap_err()
+                .code(),
+            "credential_scan_incomplete"
+        );
+        remember(&base, &project, &["legacy-secret".into()]).unwrap();
+        let guard = PublicationGuard(Tags::read(&path).unwrap());
+        assert!(guard
+            .check(&serde_json::json!({"inside": ["prefix legacy-secret suffix"]}))
+            .is_err());
+        assert!(guard
+            .check(&serde_json::json!({"inside": ["prefix harmless suffix"]}))
+            .is_ok());
+    }
     #[test]
     fn index_scan_returns_only_a_status_for_literal_and_encoded_fixtures() {
         let scratch = Scratch::new();

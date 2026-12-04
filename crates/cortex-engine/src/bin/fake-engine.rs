@@ -2780,7 +2780,11 @@ pub async fn main() {
                 if (mode == "native-host" || mode.starts_with("desktop-"))
                     && text.starts_with("call:")
                 {
-                    let mut params: Value = serde_json::from_str(&text[5..]).unwrap();
+                    // Only the fake peer expands fixture markers. Real task inputs, prompts
+                    // and retained evidence never need to contain these test values.
+                    let fixture_call = text[5..]
+                        .replace("{fixture-private-a}", "FxT0-X6aeD2x");
+                    let mut params: Value = serde_json::from_str(&fixture_call).unwrap();
                     let expected = params.as_object_mut().unwrap().remove("__fixture_expect");
                     let capture_reply = params
                         .as_object_mut()

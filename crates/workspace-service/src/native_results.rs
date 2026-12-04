@@ -2159,6 +2159,7 @@ fn refresh_rebound_review_packet_tx(
     }
     lifecycle::completion::mark_reviewed_before(db, task, assignment, &mut event["packet"])?;
     event["refreshed_from"] = json!(recorded);
+    crate::native_command_credential::PublicationGuard::load(root)?.check(&event)?;
     lifecycle::event_tx(db, task, "REVIEW_PACKET", event)?;
     Ok(())
 }

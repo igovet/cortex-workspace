@@ -2119,6 +2119,41 @@ impl SessionDriver {
             .map(|limit| (limit, self.policy.activity.clone()))
     }
 
+    /// Prepare the exact execution brief the trusted scheduler will deliver.
+    pub async fn prepare_assignment_brief(
+        &self,
+        owner: &OwnerEpoch,
+        brief: Value,
+    ) -> CoreResult<String> {
+        let c = self.credential.clone();
+        let owner = owner.clone();
+        let root = self.policy.root.clone();
+        receive(self.executor.write(move |db| {
+            let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+            cortex_core::ownership::check_tx(db, &i.task, &owner)?;
+            if i.role != "worker"
+                || i.stage.as_deref() != Some("execution")
+                || brief["stage"] != "execution"
+                || i.assignment.is_none()
+                || i.assignment.as_deref() != brief["assignment_ref"].as_str()
+            {
+                return Err(CoreError::Refused(
+                    "native_worker_brief_assignment_mismatch",
+                ));
+            }
+            crate::native_command_credential::PublicationGuard::load(&root)?.check(&brief)?;
+            let prompt = brief.to_string();
+            lifecycle::event_tx(
+                db,
+                &i.task,
+                "NATIVE_WORKER_BRIEF_RETAINED",
+                json!({"brief":brief}),
+            )?;
+            Ok(prompt)
+        })?)
+        .await
+    }
+
     /// Drain ACP updates concurrently. Chat/end_turn never become tool authority.
     pub async fn prompt(&self, text: &str) -> CoreResult<Turn> {
         self.prompt_guidance(text, &[]).await
@@ -2357,6 +2392,13 @@ impl SessionDriver {
             blocks.push(json!({"type":"text","text":format!("Required visual inputs in image-block order: {}", binding["images"])}));
         }
         blocks.extend(visual_blocks.0);
+        // Inspect assembled text before binding this delivery or submitting it to the engine.
+        let guard = crate::native_command_credential::PublicationGuard::load(&self.policy.root)?;
+        for block in &blocks {
+            if block["type"] == "text" {
+                guard.check(&block["text"])?;
+            }
+        }
         fresh.extend(visual_blocks.1);
         let c = self.credential.clone();
         let transmitted = delivery.clone();
@@ -2414,6 +2456,7 @@ impl SessionDriver {
         let mut round = blocks;
         let mut completed_turn = None;
         let result = loop {
+            let mut protected_messages = crate::native_command_credential::MessageBuffer::default();
             let result = {
                 let call = &usage.call;
                 let session_ref = &usage.session;
@@ -2521,6 +2564,7 @@ impl SessionDriver {
                                     if tripped && degenerate::agent_text(&params["update"]) {
                                         continue;
                                     }
+                                    if protected_messages.take(&self.policy.root, &params)? { continue; }
                                     let visible = if suppress_reconciling_coordinator_prose(
                                         reconciling_coordinator, handoff, &params,
                                     ) {
@@ -2565,6 +2609,7 @@ impl SessionDriver {
                     if tripped && degenerate::agent_text(&params["update"]) {
                         continue;
                     }
+                    if protected_messages.take(&self.policy.root, &params)? { continue; }
                     let visible = if suppress_reconciling_coordinator_prose(
                         reconciling_coordinator,
                         handoff,
@@ -2593,6 +2638,20 @@ impl SessionDriver {
                 }
             }
             if !tripped {
+                for params in protected_messages.finish(&self.policy.root)? {
+                    if suppress_reconciling_coordinator_prose(reconciling_coordinator, handoff, &params) {
+                        continue;
+                    }
+                    for update in question_narration
+                        .push(params, self.policy.turn_guard.question_published())
+                        .into_iter()
+                        .flat_map(|update| display_language.push(update))
+                    {
+                        compacted |= self.record_prompt_update(
+                            update, handoff, &mut reply_chunk, reply_turn.as_deref()
+                        ).await?;
+                    }
+                }
                 let mut visible: Vec<_> = question_narration
                     .finish()
                     .into_iter()
@@ -4687,6 +4746,13 @@ impl GatewayCore for CorePolicy {
                         .await;
                 }
             }
+            if let Ok(value) = &result {
+                let guard = crate::native_command_credential::PublicationGuard::load(&self.root)
+                    .map_err(tool_error)?;
+                if guard.check(value).is_err() {
+                    result = Ok(json!({"isError":true,"content":[{"type":"text","text":"The response was withheld by the credential check. Check the recorded operation before retrying."}],"structuredContent":{"code":"credential_response_withheld"}}));
+                }
+            }
             {
                 use crate::native_turn_guard::Outcome;
                 match &result {
@@ -5230,6 +5296,10 @@ impl CorePolicy {
                         return crate::native_tool_errors::outcome(Err(error));
                     }
                 }
+            }
+            let guard = crate::native_command_credential::PublicationGuard::load(&self.root).map_err(tool_error)?;
+            if let Err(error) = guard.check(&arguments) {
+                return crate::native_tool_errors::outcome(Err(error));
             }
             if crate::native_publication_language::guarded(name) {
                 let (credential, expected) = (self.credential.clone(), channel.clone());

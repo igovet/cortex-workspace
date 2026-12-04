@@ -4339,13 +4339,18 @@ async fn desktop_permission_decisions() {
     close(h).await;
 }
 /// Exercise an explicit host command through a dispatched channel in each task mode.
-fn assert_no_credential_in_store(path: &std::path::Path, sentinel: &str) {
+fn assert_no_credential_in_store(path: &std::path::Path, sentinel: &str) -> (usize, usize) {
+    let (mut sqlite, mut markdown) = (0, 0);
     for entry in std::fs::read_dir(path).unwrap() {
         let entry = entry.unwrap();
         let kind = entry.file_type().unwrap();
         if kind.is_dir() {
-            assert_no_credential_in_store(&entry.path(), sentinel);
+            let (databases, reports) = assert_no_credential_in_store(&entry.path(), sentinel);
+            sqlite += databases;
+            markdown += reports;
         } else if kind.is_file() {
+            sqlite += usize::from(entry.file_name() == "cortex.sqlite3");
+            markdown += usize::from(entry.path().extension() == Some(std::ffi::OsStr::new("md")));
             let bytes = std::fs::read(entry.path()).unwrap();
             assert!(
                 !bytes
@@ -4355,6 +4360,7 @@ fn assert_no_credential_in_store(path: &std::path::Path, sentinel: &str) {
             );
         }
     }
+    (sqlite, markdown)
 }
 
 async fn trusted_credential_check() {
@@ -4446,22 +4452,22 @@ async fn trusted_credential_check() {
     for (tool, args, request_key) in [
         (
             "command_run",
-            vec!["curl".into(), format!("-udemo:{opaque}")],
+            vec!["curl", "-udemo:{fixture-private-a}"],
             "reject-curl",
         ),
         (
             "outside_command",
-            vec!["git".into(), "grep".into(), opaque.into()],
+            vec!["git", "grep", "{fixture-private-a}"],
             "reject-git",
         ),
         (
             "outside_command",
-            vec!["curl".into(), "--user".into(), format!("demo:{opaque}")],
+            vec!["curl", "--user", "demo:{fixture-private-a}"],
             "reject-outside",
         ),
         (
             "command_run",
-            vec!["git".into(), "grep".into(), "-F".into(), opaque.into()],
+            vec!["git", "grep", "-F", "{fixture-private-a}"],
             "reject-fixed",
         ),
     ] {
@@ -4492,7 +4498,7 @@ async fn trusted_credential_check() {
             Ok(())
         })
         .unwrap();
-    assert_no_credential_in_store(&project.key().directory(), opaque);
+    assert_no_credential_in_store(&project.store().key().directory(), opaque);
     for (key, body, code, output) in [
         (
             "clean",
@@ -4530,7 +4536,7 @@ async fn trusted_credential_check() {
             "missing transient scope"
         );
     }
-    assert_no_credential_in_store(&project.key().directory(), fake);
+    assert_no_credential_in_store(&project.store().key().directory(), fake);
     println!(
         "credential fixture: two settled Store receipts, private descriptor, cgroup {}",
         observed.trim()
@@ -4543,7 +4549,7 @@ async fn trusted_credential_check() {
         .status()
         .unwrap();
     assert!(restarted.success());
-    assert_no_credential_in_store(&project.key().directory(), opaque);
+    assert_no_credential_in_store(&project.store().key().directory(), opaque);
 }
 
 async fn credential_restart_child() {
@@ -4575,7 +4581,7 @@ async fn credential_restart_child() {
     for (key, argv, expected) in [
         (
             "blocked",
-            vec!["git", "grep", "FxT0-X6aeD2x"],
+            vec!["git", "grep", "{fixture-private-a}"],
             json!({"/result/isError":true,"/result/structuredContent/code":"credential_in_command_arguments"}),
         ),
         (
@@ -7540,7 +7546,32 @@ async fn owner_finish_uses_the_runtime_verifier_only_when_needed() {
     }
 }
 
+async fn check_private_call(
+    driver: &workspace_service::native_sessions::SessionDriver,
+    name: &str,
+    args: Value,
+    code: &str,
+    stream: bool,
+) {
+    let encoded = call(name, args);
+    let mut params: Value = serde_json::from_str(encoded.strip_prefix("call:").unwrap()).unwrap();
+    params["__fixture_expect"] =
+        json!({"/result/isError":true,"/result/structuredContent/code":code});
+    if stream {
+        params["__fixture_before"] =
+            json!(["The private value was FxT0-", "X6aeD2x in this check."]);
+    }
+    assert_eq!(
+        driver
+            .prompt(&format!("call:{params}"))
+            .await
+            .unwrap()
+            .stop_reason,
+        "end_turn"
+    );
+}
 async fn plain_folder_work(owner_finish: Option<bool>) -> bool {
+    let private = std::env::args().nth(1).as_deref() == Some("credential-publication");
     let p = Project::new();
     assert!(std::fs::symlink_metadata(p.0.join(".git")).is_err());
     let outside = std::process::Command::new("/usr/bin/git")
@@ -7571,6 +7602,31 @@ async fn plain_folder_work(owner_finish: Option<bool>) -> bool {
         .create("plain".into(), "Implement fixture".into(), "owner".into())
         .await
         .unwrap();
+    if private {
+        let store = p.store();
+        store
+            .write(|db| {
+                db.execute(
+                    "INSERT INTO workspace_projects VALUES ('project',?,'actor','now',1)",
+                    [p.0.to_str()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let create = json!({"protocol":{"major":1,"minor":8},"requestId":"draft","projectId":"project","actorId":"actor","operation":"tasks.create","target":"project","expectedVersion":"0","ownerEpoch":null,"payload":{"description":"Private publication test"}});
+        let receipt = cortex_core::workspace::create_draft(&store, "project", "actor", &create)
+            .unwrap()
+            .receipt;
+        h.bind_workspace(
+            "project".into(),
+            "actor".into(),
+            receipt["target"].as_str().unwrap().into(),
+            "plain".into(),
+            o.clone(),
+        )
+        .await
+        .unwrap();
+    }
     let coordinator = h
         .dispatch(
             "plain".into(),
@@ -7587,6 +7643,27 @@ async fn plain_folder_work(owner_finish: Option<bool>) -> bool {
         close(h).await;
         println!("native verification unavailable: plain-folder lifecycle not run");
         return false;
+    }
+    if private {
+        check_private_call(
+            &coordinator,
+            "outside_command",
+            json!({"argv":["curl","-u","fixture:{fixture-private-a}"],"request_key":"refuse-raw"}),
+            "credential_in_command_arguments",
+            false,
+        )
+        .await;
+        let mut unsafe_plan = plan.clone();
+        unsafe_plan["tasks"][0]["objective"] =
+            json!("Investigate staging with value [{fixture-private-a}].");
+        check_private_call(
+            &coordinator,
+            "plan_submit",
+            json!({"plan":unsafe_plan,"request_key":"private-plan"}),
+            "credential_in_publication",
+            true,
+        )
+        .await;
     }
     assert_eq!(
         coordinator
@@ -7617,6 +7694,23 @@ async fn plain_folder_work(owner_finish: Option<bool>) -> bool {
         )
         .await
         .unwrap();
+    if private {
+        let mut bad = step["assignments"][0].clone();
+        bad["objective"] = json!("Investigate staging using [FxT0-X6aeD2x].");
+        assert_eq!(
+            worker
+                .prepare_assignment_brief(&o, bad)
+                .await
+                .unwrap_err()
+                .code(),
+            "credential_in_publication"
+        );
+        let text = worker
+            .prepare_assignment_brief(&o, step["assignments"][0].clone())
+            .await
+            .unwrap();
+        worker.prompt(&text).await.unwrap();
+    }
     // The worker's engine edits the file natively, inside its turn and without a
     // Cortex tool: the turn's change record attributes it to the task.
     let edit = worker
@@ -7629,10 +7723,23 @@ async fn plain_folder_work(owner_finish: Option<bool>) -> bool {
         "after"
     );
     let mut result = json!({"report":"# Work\n\nFixture file changed.","summary":"Changed the fixture file.","checks":[],"request_key":"result"});
-    if owner_finish.is_some() {
+    if owner_finish.is_some() || private {
         // Keep the coordinator in the loop and prove the fast close retains disclosures.
         result["checks"] =
             json!([{"name":"Manual check","outcome":"not_run","blocker":"No observer"}]);
+    }
+    if private {
+        let mut unsafe_report = result.clone();
+        unsafe_report["report"] =
+            json!("# Evidence\n\nChecked staging using [{fixture-private-a}].");
+        check_private_call(
+            &worker,
+            "result_submit",
+            unsafe_report,
+            "credential_in_publication",
+            false,
+        )
+        .await;
     }
     submit_result(&h, &worker, "plain", &o, &a, result).await;
     worker.shutdown().await.unwrap();
@@ -7667,6 +7774,12 @@ async fn plain_folder_work(owner_finish: Option<bool>) -> bool {
         .await
         .unwrap();
     review_reads(&p, &review, "plain", &review_ref).await;
+    if private {
+        check_private_call(&review, "result_submit", with_sections(json!({
+            "report":"# Review\n\nChecked staging [{fixture-private-a}].",
+            "summary":"Checked fixture staging.","verdict":"APPROVE","findings":[],"checks":[],"request_key":"refuse-review"
+        })), "credential_in_publication",false).await;
+    }
     submit_result(&h, &review, "plain", &o, &review_ref,
         json!({"report":"# Independent review\n\nObserved the fixture file and the worker report.","summary":"Reviewed the fixture.",
             "checks":[],"verdict":"APPROVE","request_key":"review","findings":[]})).await;
@@ -7786,10 +7899,20 @@ async fn plain_folder_work(owner_finish: Option<bool>) -> bool {
             )
             .await
             .unwrap();
+        if private {
+            check_private_call(
+                &coordinator,
+                "synthesis_submit",
+                json!({"text":"Reviewed staging [{fixture-private-a}]."}),
+                "credential_in_publication",
+                false,
+            )
+            .await;
+        }
         coordinator
             .prompt(&call(
                 "synthesis_submit",
-                json!({"text":"Reviewed work and runtime verification reconciled."}),
+                if private {json!({"text":"Reviewed work and runtime verification reconciled.","not_verified":[{"item":"Manual check","blocker":"No observer"}]})} else {json!({"text":"Reviewed work and runtime verification reconciled."})},
             ))
             .await
             .unwrap();
@@ -7806,6 +7929,23 @@ async fn plain_folder_work(owner_finish: Option<bool>) -> bool {
         assert_eq!(baseline,1);
         Ok(())
     }).unwrap();
+    if private {
+        let (sqlite, reports) =
+            assert_no_credential_in_store(&p.store().key().directory(), "FxT0-X6aeD2x");
+        assert_eq!(sqlite, 1);
+        assert!(reports > 0);
+        println!("scanned real Store, journal files and {reports} Markdown files");
+        p.store().read(|db|{
+            for event in ["NATIVE_WORKER_BRIEF_RETAINED","REVIEW_PACKET","PLAN_ACCEPTED","SYNTHESIS_SUBMITTED","VERIFICATION_PASSED"] {
+                let count:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='plain' AND type=?",[event],|r|r.get(0))?;
+                assert!(count>0,"missing authenticated lifecycle event {event}");
+                println!("credential lifecycle {event}={count}");
+            }
+            let withheld:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM host_transcript WHERE text LIKE '%Message withheld by the credential check%')",[],|r|r.get(0))?;
+            assert!(withheld,"missing explicit notice for withheld coordinator message");
+            Ok(())
+        }).unwrap();
+    }
     // The runtime never created a repository in the folder.
     assert!(std::fs::symlink_metadata(p.0.join(".git")).is_err());
     close(h).await;
@@ -13860,6 +14000,11 @@ fn main() {
             tokio::time::timeout(Duration::from_secs(100), outside_restart::run()).await
                 .expect("outside restart scenario exceeded deadline");
             println!("outside restart: pre-launch no effect and completed exit/output survived two restarts");
+            return;
+        }
+        if mode == "credential-publication" {
+            assert!(tokio::time::timeout(Duration::from_secs(150),plain_folder_work(None)).await.unwrap());
+            println!("clean plan, worker report, independent review and verification reached COMPLETED; contaminated submissions refused");
             return;
         }
         if mode == "credential-restart-child" {

@@ -194,7 +194,8 @@ impl NativeHost {
         else {
             return Ok(None);
         };
-        if existing.is_some() {
+        if let Some(packet) = &existing {
+            crate::native_command_credential::PublicationGuard::load(&self.root)?.check(packet)?;
             return Ok(existing);
         }
 
@@ -270,7 +271,11 @@ impl NativeHost {
                 if !active(db, &t, &o, revision, &n, &a)? {
                     return Ok(None);
                 }
+                let guard = crate::native_command_credential::PublicationGuard::load(
+                    store.key().checkout_root(),
+                )?;
                 if let Some(existing) = recorded(db, &t, &a)? {
+                    guard.check(&existing)?;
                     return Ok(Some(existing));
                 }
                 if !cortex_core::workspace::worktrees::receipt_matches(
@@ -302,14 +307,9 @@ impl NativeHost {
                     return Ok(None);
                 }
 
-                lifecycle::event_tx(
-                    db,
-                    &t,
-                    "REVIEW_PACKET",
-                    json!({
-                        "assignment_ref":a,"node":n,"packet":packet,"binding":binding
-                    }),
-                )?;
+                let event = json!({"assignment_ref":a,"node":n,"packet":packet,"binding":binding});
+                guard.check(&event)?;
+                lifecycle::event_tx(db, &t, "REVIEW_PACKET", event)?;
                 review::escalate_for_observed_risk_tx(db, &t, risk)?;
                 completion::start_review_tx(db, &t, &a, &observation.evidence)?;
                 Ok(Some(packet))
