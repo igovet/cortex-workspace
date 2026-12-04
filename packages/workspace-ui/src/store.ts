@@ -215,7 +215,11 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
       // An equal-version read confirms the same record again, without replacing its contents.
       if (port.mode === "real" && update.scope === "project" && compareVersions(update.version, have) === 0) {
         const project = update.slice.project;
-        setProjected(state => ({...state, projects:state.projects.map(p => p.id === project.id ? {...p,name:project.name,confirmedAt:project.confirmedAt} : p)}));
+        const held = projected().projects.find(p => p.id === project.id);
+        if (held && (held.name !== project.name || held.confirmedAt !== project.confirmedAt)) {
+          setProjected(state => ({ ...state, projects: state.projects.map(p => p === held
+            ? { ...p, name: project.name, confirmedAt: project.confirmedAt } : p) }));
+        }
       }
       setRejected(n => n + 1); return false;
     }
