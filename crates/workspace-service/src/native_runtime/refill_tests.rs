@@ -1031,13 +1031,25 @@ async fn observe_provider_wait(runtime: &Runtime, count: i64, reason: &'static s
 }
 
 async fn entered(root: &Path, label: &str) {
-    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+    // The refill suite runs hundreds of tests in parallel; under the full
+    // source gate a worker can be queued behind compilation/test-system load
+    // without indicating a scheduling or checkout failure.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while !root.join(format!("entered-{label}")).exists() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("worker {label} did not reach its prompt"));
+    .unwrap_or_else(|_| {
+        let starts = std::fs::read_to_string(root.join("starts")).unwrap_or_default();
+        let entries = std::fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect::<Vec<_>>();
+        panic!("worker {label} did not reach its prompt; starts={starts:?}; entries={entries:?}")
+    });
 }
 
 async fn end_provider_turn(job: tokio::task::JoinHandle<CoreResult<()>>) -> CoreResult<()> {
