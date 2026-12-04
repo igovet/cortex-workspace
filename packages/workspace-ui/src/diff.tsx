@@ -72,7 +72,7 @@ export function Diff(props: { file: FileDiff; layout: "unified" | "split"; hideS
   </Show>;
   const mark = (l: DiffLine) => l.kind === "add" ? "+" : l.kind === "del" ? "−" : "";
   return <>
-    <Show when={props.file.hunks.length > 0} fallback={<div class="cap muted ws-pad">{ws.t("noDiff")}</div>}>
+    <Show when={props.file.hunks.length > 0} fallback={<div class="cap muted ws-pad">{props.file.filter ? "Git filtered the text diff for this file." : partialDiff(props.file) ? "Changed lines were omitted from this preview." : ws.t("noDiff")}</div>}>
       <Show when={props.layout === "unified"} fallback={<div class="sbs">
         <For each={[0, 1]}>{side => <div class="side"><For each={hunks()}>{h => <>
           <div class="sl gap"><span class="n"></span><span class="m"></span><span class="c faint">{side === 0 ? h.header : ""}</span></div>

@@ -22,7 +22,7 @@ const READS = new Set(["native.query", "native.board","native.board.snapshot", "
   "capabilities.get", "project.snapshot", "tasks.list", "tasks.get", "executions.get", "decisions.list", "decisions.get",
   "results.get", "reports.read", "history.page", "events.page", "requests.get", "directories.search", "terminal.read", "voice.read", "voice.settings", "remote.status", "askpass.list", "owner_actions.list"]);
 const MACHINE_READS = new Set(["config.read", "project.config.read", "product.read", "product.facts", "product.board", "workers",
-  "repo.snapshot", "repo.file", "repo.list", "repo.locate", "repo.skills", "repo.context", "overview", "logs.folder", "workflow.describe"]);
+  "repo.snapshot","task.diff", "repo.file", "repo.list", "repo.locate", "repo.skills", "repo.context", "overview", "logs.folder", "workflow.describe"]);
 function isRead(operation: string, message: unknown): boolean {
   const m = (message ?? {}) as { op?: unknown; operation?: unknown; params?: { action?: unknown } };
   if (operation === "machine.call") return typeof m.op === "string" && (MACHINE_READS.has(m.op) || (m.op === "product.task" && m.params?.action === "result_text"));

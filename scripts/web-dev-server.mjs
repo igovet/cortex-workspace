@@ -11,7 +11,7 @@ const require = createRequire(resolve(root, "packages/workspace-ui/package.json"
 const { createServer } = await import(require.resolve("vite"));
 const token = randomBytes(32).toString("hex");
 const direct = new Set(["service.status","service.capabilities","projects.list","projects.register","projects.activate","projects.status","projects.rename","projects.remove","native.query","native.board","native.board.snapshot","machine.call","sidebar.read","sidebar.markSeen","directories.search","directories.cancel"]);
-const machineReads = new Set(["overview","workflow.describe","config.read","project.config.read","repo.snapshot","repo.file","repo.list","repo.skills","workers","product.read","product.board","product.facts"]);
+const machineReads = new Set(["overview","workflow.describe","config.read","project.config.read","repo.snapshot","task.diff","repo.file","repo.list","repo.skills","workers","product.read","product.board","product.facts"]);
 const workspaceReads = new Set(["project.snapshot","tasks.list","tasks.get","executions.get","decisions.list","decisions.get","results.get","reports.read","history.page","events.page","requests.get","tasks.create"]);
 function allowed(op, message) {
   if (op === "machine.call") return machineReads.has(message?.op) || (message?.op === "product.task" && ["edit","result_text"].includes(message?.params?.action)) || (message?.op === "product.attachment" && ["upload","read"].includes(message?.params?.action)) || (message?.op === "project.paste_file" && ["stage","save","cancel"].includes(message?.params?.action));

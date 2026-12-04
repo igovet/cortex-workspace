@@ -881,6 +881,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
       if (!port.readWorkerActivity) return Promise.reject(new Error("Older activity is not available on this machine."));
       return track(port.readWorkerActivity(taskId, workerId, cursor));
     },
+    readTaskFileDiff: port.readTaskFileDiff?.bind(port),
     readCheckoutFileDiff: port.readCheckoutFileDiff?.bind(port),
     readEditDiff: port.readEditDiff?.bind(port),
     readCommandOutput: port.readCommandOutput?.bind(port),

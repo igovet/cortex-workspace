@@ -392,6 +392,25 @@ export function ChangesPanel(props: { requestChanges?: () => void; m: SessionMod
   const files = createMemo(() => { const shown = new Set(active().paths); return (review()?.files ?? []).filter(f => shown.has(f.path)); });
   const totals = () => files().reduce((n, f) => ({ add: n.add + f.add, del: n.del + f.del }), { add: 0, del: 0 });
   createEffect(on(files, list => { if (!list.some(f => f.path === current())) setCurrent(list[0]?.path ?? null); }));
+  // Reload only the selected summary. An older response cannot replace a newer selection.
+  const [retry, setRetry] = createSignal(0);
+  const [detail, setDetail] = createSignal<{ path: string; file?: FileDiff; reason?: string }>();
+  createEffect(() => {
+    retry();
+    const path = current();
+    const file = files().find(f => f.path === path);
+    const read = ws.store.readTaskFileDiff;
+    setDetail(undefined);
+    if (!file || file.hunks.length || !read || review()?.sha) return;
+    let active = true;
+    onCleanup(() => { active = false; });
+    void read(t().projectId, t().id, file.path).then(reply => {
+      if (active) setDetail({ path: file.path, file: reply.file, reason: reply.reason });
+    }).catch(error => {
+      if (active) setDetail({ path: file.path, reason: error instanceof Error ? error.message : "The file diff could not be loaded." });
+    });
+  });
+  const selectedDetail = (path: string) => detail()?.path === path ? detail() : undefined;
   const drafts = () => review()?.comments.filter(c => !c.sent).length ?? 0;
   const working = (path: string) => checkout()?.files.find(f => f.path === path) ?? null;
   const go = (file: FileDiff) => ws.go({ name: "task", machine: props.route.machine, task: props.route.task, tab: "code", file: file.path, line: firstChanged(file) });
@@ -460,7 +479,17 @@ export function ChangesPanel(props: { requestChanges?: () => void; m: SessionMod
           {/* Keyed by path: a background read that changes one file's diff redraws only that diff, and a comment being written stays. */}
           <div class="dview" role="region" aria-label="File differences" tabIndex={0} ref={rememberScroll("diff")}><Keyed each={files()} by={f => f.path}>{f => <div id={`diff-${f().path}`}>
             <FileHead file={f()} working={working(f().path)} onOpen={() => go(f())} onStage={() => { const c = checkout(), w = working(f().path); if (c && w) ws.run({ type: "git_stage", checkoutId: c.id, path: f().path, staged: w.stage !== "staged" }); }} onRevert={() => { const c = checkout(); if (c) ws.open({ kind: "revert", checkoutId: c.id, path: f().path }); }} />
+            <Show when={f().hunks.length || !ws.store.readTaskFileDiff || review()?.sha} fallback={
+              <Show when={current() === f().path} fallback={<button class="btn btn-sm" onClick={() => pick(f().path)}>Load file diff</button>}>
+                <Show when={selectedDetail(f().path)} fallback={<div class="cap muted ws-pad" role="status">Loading file diff…</div>}>{loaded =>
+                  <Show when={loaded().file?.hunks.length} fallback={<div class="cap muted ws-pad">{loaded().reason ?? (f().add + f().del > 0 ? "Changed lines were omitted from the file diff." : "This change has no text lines.")} <button class="btn btn-sm" onClick={() => setRetry(n => n + 1)}>Reload diff</button></div>}>
+                    <Diff file={loaded().file!} layout={layout()} hideSpace={hideSpace()} taskId={t().id} comments={review()?.comments.filter(c => c.path === f().path)} />
+                  </Show>
+                }</Show>
+              </Show>
+            }>
             <Diff file={f()} layout={layout()} hideSpace={hideSpace()} actions={hunkActions(f().path)} taskId={t().id} comments={review()?.comments.filter(c => c.path === f().path)} />
+            </Show>
           </div>}</Keyed></div>
         </div>
       </Show>

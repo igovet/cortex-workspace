@@ -78,7 +78,7 @@ export const CONTROL_ACTIONS = ["pause", "resume", "retry", "worker_message", "w
 export const MACHINE_OPS = ["overview", "logs.folder", "maintenance", "workflow.describe", "engine.connection", "machine.update", "diagnostics.run", "cleanup.run", "config.read", "config.save", "config.action", "config.mcp.discover",
   "config.mcp.marketplace.search", "config.mcp.marketplace.card",
   "config.mcp.marketplace.probe", "config.mcp.marketplace.install",
-  "project.config.read", "project.config.save", "project.paste_file", "repo.snapshot", "repo.file", "repo.file.save", "repo.list", "repo.skills", "git", "workers", "command.output", "edit.diff",
+  "project.config.read", "project.config.save", "project.paste_file", "repo.snapshot", "repo.file", "repo.file.save", "repo.list", "repo.skills", "git", "workers", "command.output", "edit.diff", "task.diff",
   "repo.file.lease.acquire", "repo.file.lease.renew", "repo.file.lease.release",
   "repo.lsp.open", "repo.lsp.change", "repo.lsp.close", "repo.lsp.status", "repo.lsp.definition",
   "product.read", "product.board", "product.facts", "product.task", "product.integrate", "product.sprint", "product.message", "product.comment", "product.attachment"] as const;
@@ -3816,6 +3816,14 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     },
     async cancelDirectorySearch(machineId, session) {
       if (machineId === LOCAL_MACHINE_ID && serviceMethods.includes("directories.cancel")) await transport.request("directories.cancel", { session }).catch(() => undefined);
+    },
+    async readTaskFileDiff(projectId, taskId, path) {
+      const reply = await machine<{ taskId: string; path: string; file?: FileDiff | null; reason?: string | null }>("task.diff", projectId, {taskId, path});
+      if (reply?.taskId !== taskId || reply.path !== path || (reply.file && (reply.file.path !== path || !Array.isArray(reply.file.hunks)))) {
+        throw new Error("The service returned a diff for a different file or task.");
+      }
+      if (!reply.file && !reply.reason) throw new Error("The file is no longer present in this comparison.");
+      return { file: reply.file ?? undefined, reason: reply.reason ?? undefined };
     },
     async readCheckoutFileDiff(projectId, checkoutId, path) {
       const repo = await machine<RepoRead | null>("repo.snapshot", projectId);

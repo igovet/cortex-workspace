@@ -114,6 +114,7 @@ export interface WorkspacePort {
   command(envelope: CommandEnvelope): Promise<CommandReceipt>;
   subscribe(listener: (update: PortUpdate) => void): () => void;
   /** Desktop owner only. Omit offset for a preview, otherwise read retained bytes from that offset. */
+  readTaskFileDiff?(projectId: string, taskId: string, path: string): Promise<{ file?: import("./types").FileDiff; reason?: string }>;
   readCheckoutFileDiff?(projectId: string, checkoutId: string, path: string): Promise<import("./types").GitFile[]>;
   readEditDiff?(request: EditDiffRef & { projectId: string; taskId: string; path: string; offset?: number }): Promise<EditDiffPage>;
   readCommandOutput?(request: CommandOutputRead): Promise<CommandOutput>;
