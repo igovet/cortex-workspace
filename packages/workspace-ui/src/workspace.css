@@ -1183,7 +1183,9 @@ button.step-t { text-align: left; font: inherit; }
 }
 /* On a phone-width pane it keeps the project and what waits in it: working, needs you and review, then the way in. */
 @container ptable (max-width: 560px) {
-  .tr { grid-template-columns: minmax(0, 1fr) 56px 72px 52px 28px; }
+  .table > .tr { min-width: 0; grid-template-columns: minmax(0, 1fr) 52px 64px 44px 44px; column-gap: 4px; }
+  .table > .tr > .row { min-width: 0; }
+  .table > .ws-tr { height: auto; min-height: 44px; }
   .tr > :is(:nth-child(5), :nth-child(6), :nth-child(7)) { display: none; }
   .tr.th > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 }
@@ -1220,11 +1222,13 @@ button.step-t { text-align: left; font: inherit; }
 .need .where { flex: 0 1 280px; }
 @container page (max-width: 560px) {
   /* A phone-width pane reads a Needs you line in three: what kind and how long, what it asks, and where. */
-  .need { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "kind age" "ask ask" "where where"; row-gap: 4px; height: auto; min-height: 44px; padding-block: 10px; }
-  .need .kind { grid-area: kind; width: auto; }
-  .need .age { grid-area: age; width: auto; }
-  .need .ask { grid-area: ask; white-space: normal; overflow-wrap: anywhere; }
-  .need .where { grid-area: where; max-width: none; }
+  .need-shell { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
+  .need-shell > .ib { width: 44px; height: 44px; }
+  .need-shell > .need { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "kind age" "ask ask" "where where"; row-gap: 4px; height: auto; min-height: 44px; padding-block: 10px; }
+  .need-shell .kind { grid-area: kind; width: auto; }
+  .need-shell .age { grid-area: age; width: auto; }
+  .need-shell .ask { grid-area: ask; white-space: normal; overflow-wrap: anywhere; }
+  .need-shell .where { min-width: 0; grid-area: where; max-width: none; }
   .home { padding-inline: 16px; }
   .home-in { grid-template-columns: minmax(0, 1fr); }
 }
@@ -1281,7 +1285,7 @@ button.step-t { text-align: left; font: inherit; }
 .ws-pane-header { display: flex; flex: none; min-width: 0; background: var(--bg-tab-strip); }
 .ws-pane-header > .ws-tabstrip { flex: 1 1 0; min-width: 0; height: 38px; border-bottom: 0; }
 .ws-sync-slot { display: flex; align-items: center; justify-content: flex-end; flex: 0 1 15em; min-width: 0; max-width: 50%; font-size: var(--t-sec); }
-.ws-sync-slot:only-child { flex: 1; max-width: none; min-height: 22px; justify-content: flex-start; }
+.ws-phone-sync { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 14px; color: var(--fg-3); }
 .ws-sync { min-width: 0; padding-inline: 12px; color: var(--fg-2); line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .crumbs > .cur { flex: 0 1 auto; min-width: 64px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 /* The project crumb gives up its room first, so the task's own title stays readable; a press on either leads to all of it. */

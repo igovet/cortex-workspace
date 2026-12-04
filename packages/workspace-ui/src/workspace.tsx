@@ -698,15 +698,15 @@ export function Workspace(props: WorkspaceProps) {
       data-overlay={inspectorDrawer() ? "open" : "closed"} data-terminal={panels.terminalOpen() ? "open" : "closed"} style={{ "--sidebar-w": `${panels.sidebarWidth()}px`, "--inspector-w": `${panels.rightWidth()}px` }}>
       <div class="ws-shell" ref={shell}>
         <Show when={phone || compactWeb()} fallback={<TitleBar drawerOpen={drawerMode() ? drawer() : undefined} />}>
-          <PhoneBar title={titleOf(tabs.activeId())} drawerOpen={drawer()} openDrawer={() => setDrawer(true)}
+          <PhoneBar syncing={syncing()} title={titleOf(tabs.activeId())} drawerOpen={drawer()} openDrawer={() => setDrawer(true)}
             webActions={compactWeb() ? <CompactWebActions tabs={<CompactTabs tabs={tabs} title={titleOf} onSelect={selectTab} onClose={askClose} />} /> : undefined} />
         </Show>
         <div class="workspace" inert={drawer()}>
           <Show when={!drawerMode() && panels.sidebarShown()}><Nav /></Show>
           <main class="main" ref={main} tabindex="-1" inert={inspectorDrawer()}>
-            <Show when={!phone && !compactWeb() || syncing()}>
+            <Show when={!phone && !compactWeb()}>
               <div class="ws-pane-header">
-                <Show when={!phone && !compactWeb()}><TabStrip tabs={tabs} title={titleOf} onSelect={selectTab} onClose={askClose} /></Show>
+                <TabStrip tabs={tabs} title={titleOf} onSelect={selectTab} onClose={askClose} />
                 <div class="ws-sync-slot">
                   <Show when={syncing()}>
                     <div class="ws-sync" role="status">Updating confirmed state…</div>

@@ -709,7 +709,7 @@ const PHONE_TOP = new Set<Route["name"]>(["root", "home", "board", "inbox", "arc
  * The phone's title band: the menu, Back when available, the page's title, and its primary action. No tabs, window controls or drag
  * region; everything else a desktop band holds is in the drawer or the page itself.
  */
-export function PhoneBar(props: { title: string; drawerOpen: boolean; openDrawer: () => void; webActions?: JSX.Element }) {
+export function PhoneBar(props: { syncing: boolean; title: string; drawerOpen: boolean; openDrawer: () => void; webActions?: JSX.Element }) {
   const ws = useWs();
   const ctx = useRouteContext();
   const route = () => ws.router.route();
@@ -728,6 +728,7 @@ export function PhoneBar(props: { title: string; drawerOpen: boolean; openDrawer
       <button class="ib" aria-label="Back" onClick={() => ws.router.back()}><I n="arrow-left" /></button>
     </Show>
     <span class="ws-phonebar-t work-phone-title"><span class="trunc">{props.title}</span><Show when={taskProgress()}>{phase => <span class="cap muted trunc" classList={{ "work-phone-attention": !!decision() }}>{phase()}</span>}</Show></span>
+    <span class="ws-phone-sync" role="status"><Show when={props.syncing}><I n="loader" s={14} class="spin" /><span class="ws-sr">Updating confirmed state…</span></Show></span>
     <div class="ws-phonebar-a">
       <Show when={taskRoute()}>{r => <TaskWorkToggle route={r()} />}</Show>
       <Show when={!taskRoute() && ws.inspectable()}><button class="ib right-panel-toggle" aria-label="Details" aria-controls="workspace-inspector" aria-pressed={ws.panels.inspectorVisible()} onClick={() => ws.panels.toggleInspector()}><I n="panel-right" /></button></Show>
