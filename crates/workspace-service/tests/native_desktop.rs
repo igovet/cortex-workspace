@@ -6306,7 +6306,14 @@ async fn binary_journey(scenario: &str) {
             if matches!(scenario, "question" | "question-term") {
                 let (state,blocker):(String,Option<String>)=db.query_row("SELECT state,blocker FROM runtime_tasks",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
                 assert!(matches!(state.as_str(), "WAITING_USER" | "RECOVERING" | "EXECUTING"), "unexpected post-restart state: {state}");
-                assert!(blocker.as_deref().is_none_or(|value| matches!(value, "native_session_outcome_unknown" | "coordinator_session_start_failed")), "unexpected restart blocker: {blocker:?}");
+                if blocker.as_deref() == Some("automatic_continuation_pending") {
+                    assert_eq!(state, "RECOVERING");
+                    assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events e JOIN runtime_tasks t ON t.task_id=e.task_id
+                        WHERE e.id>? AND e.type='AUTOMATIC_CONTINUATION' AND t.blocker='automatic_continuation_pending')",
+                        [restart_event_before], |r| r.get::<_, bool>(0))?);
+                } else {
+                    assert!(blocker.as_deref().is_none_or(|value| matches!(value, "native_session_outcome_unknown" | "coordinator_session_start_failed")), "unexpected restart blocker: {blocker:?}");
+                }
                 assert_eq!(db.query_row("SELECT count(*) FROM trusted_channels WHERE revoked_at IS NULL AND channel_id IN (SELECT channel_id FROM delegation_provisioning WHERE rowid<=?)",[last_attempt],|r|r.get::<_,i64>(0))?,0);
                 let (question_id, task_id, text, dedup_key):(String,String,String,String)=db.query_row(
                     "SELECT id,task_id,text,dedup_key FROM pending_questions WHERE status='open'",
