@@ -623,7 +623,7 @@ pub(crate) fn compute_with_open(
     }
 }
 
-const AT_MS: &str = "CAST(round((julianday(created_at)-2440587.5)*86400000) AS INTEGER)";
+pub(super) const AT_MS: &str = "CAST(round((julianday(created_at)-2440587.5)*86400000) AS INTEGER)";
 /// One runtime task's spend, read from its store.
 pub(crate) fn read(db: &Connection, task: &str, now: i64) -> CoreResult<Spend> {
     let state: String = db
@@ -716,6 +716,7 @@ pub(crate) fn read(db: &Connection, task: &str, now: i64) -> CoreResult<Spend> {
 
 /// A working task of the project: its Workspace id, runtime id and spend.
 pub(crate) struct Working {
+    pub announced: bool,
     pub task: String,
     pub runtime: String,
     pub spend: Spend,

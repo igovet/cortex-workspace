@@ -426,13 +426,13 @@ fn progress_moves_only_its_tasks_deadline() {
     const H: i64 = 3_600_000;
     let (a, b) = (place("a"), place("b"));
     let mut due = Deadlines::default();
-    due.set(a.clone(), Some(next_deadline(H, H, 3)));
-    due.set(b.clone(), Some(next_deadline(H, H, 3)));
-    due.set(a.clone(), Some(next_deadline(2 * H, 2 * H, 3)));
+    due.set(a.clone(), next_deadline(H, H, 3));
+    due.set(b.clone(), next_deadline(H, H, 3));
+    due.set(a.clone(), next_deadline(2 * H, 2 * H, 3));
     assert_eq!(due.take_due(4 * H), vec![b]);
     assert!(due.take_due(5 * H - 1).is_empty());
     assert_eq!(due.take_due(5 * H), vec![a.clone()]);
-    assert_eq!(next_deadline(2 * H, 5 * H, 3), 8 * H);
+    assert_eq!(next_deadline(2 * H, 5 * H, 3), None);
     due.set(a, Some(8 * H));
     due.clear_project("p");
     assert!(due.take_due(8 * H).is_empty());
@@ -700,6 +700,7 @@ fn hybrid_sprint_notifies_only_owner_holds_and_never_the_owners_own_pause() {
 
 fn stuck(task: &str, state: &str, since: i64) -> progress::Working {
     progress::Working {
+        announced: false,
         task: task.into(),
         runtime: format!("rt-{task}"),
         spend: progress::compute(
@@ -716,6 +717,7 @@ fn stuck(task: &str, state: &str, since: i64) -> progress::Working {
 }
 fn waiting_outside_command(task: &str, since: i64, process_registered: bool) -> progress::Working {
     progress::Working {
+        announced: false,
         task: task.into(),
         runtime: format!("rt-{task}"),
         spend: progress::compute_with_open(
@@ -739,7 +741,7 @@ fn waiting_outside_command(task: &str, since: i64, process_registered: bool) -> 
 const HOUR: i64 = 3_600_000;
 
 #[test]
-fn a_task_without_progress_is_announced_once_past_the_threshold_and_again_every_three_hours() {
+fn a_task_without_progress_is_announced_only_once_in_its_interval() {
     let tasks = [task("a", "working")];
     let product = json!({"tasks":{"a":{"title":"Port the parser"}},"sprints":[]});
     let working = [stuck("a", "EXECUTING", 0)];
@@ -777,14 +779,9 @@ fn a_task_without_progress_is_announced_once_past_the_threshold_and_again_every_
         json!({"kind":"task","project":"p","task":"a"})
     );
     book.raised(&first[0], 7);
-    // Still stuck: no second notification until three more hours have passed.
+    // Elapsed time alone cannot open a new interval.
     assert!(raised(5 * HOUR, &all(), &mut book).is_empty());
-    let again = raised(6 * HOUR, &all(), &mut book);
-    assert_eq!(again.len(), 1);
-    assert_eq!(
-        again[0].label,
-        "Port the parser has made no progress for 6 h."
-    );
+    assert!(raised(6 * HOUR, &all(), &mut book).is_empty());
     // The owner turned the kind off: nothing more.
     let off: BTreeSet<Kind> = Kind::ALL
         .into_iter()
@@ -821,6 +818,99 @@ fn an_open_outside_command_gets_one_truthful_status_without_repeated_stall_warni
     assert!(at(6 * HOUR, &mut book).is_empty());
 }
 
+#[test]
+fn command_changes_and_parallel_timer_checks_share_one_progress_interval() {
+    let tasks = [task("a", "working")];
+    let product = json!({"tasks":{"a":{"title":"Import"}}});
+    let mut second_command = waiting_outside_command("a", 0, true);
+    second_command
+        .spend
+        .open_command
+        .as_mut()
+        .unwrap()
+        .command_ref = "next-command".into();
+    let mut book = Book::default();
+    for (index, working) in [
+        waiting_outside_command("a", 0, true),
+        stuck("a", "EXECUTING", 0),
+        second_command,
+        stuck("a", "EXECUTING", HOUR),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let item = stalls(
+            "p",
+            &tasks,
+            &product,
+            &[working],
+            &BTreeSet::new(),
+            5 * HOUR,
+            3,
+        )
+        .pop()
+        .unwrap()
+        .item;
+        let actions = book.plan("p", vec![item], None, &all(), false);
+        assert_eq!(actions.len(), usize::from(index == 0 || index == 3));
+    }
+
+    // Independent timer callbacks submit to the same serialized SQLite writer.
+    let db = Mutex::new(rusqlite::Connection::open_in_memory().unwrap());
+    db.lock().unwrap().execute_batch("CREATE TABLE runtime_events (
+        id INTEGER PRIMARY KEY, task_id TEXT, type TEXT, actor TEXT, payload_json TEXT, created_at TEXT
+    )").unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                barrier.wait();
+                let mut db = db.lock().unwrap();
+                let tx = db.transaction().unwrap();
+                record_stall_tx(
+                    &tx,
+                    "r",
+                    0,
+                    json!({"stalled_since_ms":0,"threshold_hours":3}),
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            });
+        }
+    });
+    let mut db = db.into_inner().unwrap();
+    assert!(stall_announced(&db, "r", 0).unwrap());
+    db.execute(
+        "INSERT INTO runtime_events(task_id,type,payload_json,created_at)
+        VALUES ('r','TASK_PROGRESS',json_object('kind','node_completed'),'1970-01-01T01:00:00Z')",
+        [],
+    )
+    .unwrap();
+    let next = progress::deadline_since(&db, "r").unwrap().unwrap();
+    assert_eq!(next, HOUR);
+    assert!(!stall_announced(&db, "r", next).unwrap());
+    let tx = db.transaction().unwrap();
+    record_stall_tx(
+        &tx,
+        "r",
+        HOUR,
+        json!({"stalled_since_ms":HOUR,"threshold_hours":3}),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM runtime_events WHERE type='NO_PROGRESS_NOTIFIED'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 2);
+    db.execute("INSERT INTO runtime_events(task_id,type,payload_json,created_at)
+        VALUES ('old','NO_PROGRESS_NOTIFIED',json_object('threshold_hours',3),'1970-01-01T03:00:01Z')", []).unwrap();
+    assert!(stall_announced(&db, "old", 0).unwrap());
+    assert!(!stall_announced(&db, "old", HOUR).unwrap());
+}
 #[test]
 fn paused_finished_and_otherwise_announced_tasks_are_never_announced_as_stuck() {
     let tasks = [
@@ -879,7 +969,7 @@ fn paused_finished_and_otherwise_announced_tasks_are_never_announced_as_stuck() 
     assert!(stall_keys(&working, 5 * HOUR, 6).is_empty());
     assert_eq!(
         stall_keys(&working, 5 * HOUR, 1),
-        BTreeSet::from(["a|0:1".to_owned()])
+        BTreeSet::from(["a|0".to_owned()])
     );
 }
 

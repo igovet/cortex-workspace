@@ -3118,6 +3118,7 @@ The Cortex Workspace desktop slice has a user-level machine service that owns th
   per-user `DBUS_SESSION_BUS_ADDRESS` `unix:path=` socket, else `$XDG_RUNTIME_DIR/bus`) with EXTERNAL
   authentication and makes only `Hello`, one `AddMatch` for the notification server's signals, `Notify`
   and `CloseNotification`, every call with NO_AUTO_START; it answers no method call and needs no display.
+  Acknowledged stall notifications record the runtime and progress interval in the project store. This receipt carries no authority to retry a command.
   A notification carries a bounded, markup-escaped work label and, for a stopped task or a paused sprint,
   the runtime's one-line reason, never question text, paths, commands or credentials. Notifications confer
   no execution or answering authority. Each raised notification keeps one target of a closed shape

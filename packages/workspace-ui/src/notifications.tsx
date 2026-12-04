@@ -29,7 +29,7 @@ export function NotificationKinds(props: { disabled?: string }) {
       <Srow t={k.label}><Sw label={k.label} checked={kinds().includes(k.id)} disabled={props.disabled}
         onChange={on => setKinds(on ? ALL_KINDS.filter(x => x === k.id || kinds().includes(x)) : kinds().filter(x => x !== k.id))} /></Srow>
     }</For>
-    <Srow t="Tasks with no progress" d="Tell me when a working task has made no new result for this long, with what it spent and what its last attempts hit, and again every 3 hours while it stays stuck. The task keeps working; nothing is paused or stopped.">
+    <Srow t="Tasks with no progress" d="Notify me once when a task goes this long without progress. Include time spent and recent failures. A new period starts when the task makes progress or resumes.">
       <Seg label="No progress for" value={String(hours())} options={STALL_OPTIONS} disabled={props.disabled} onChange={v => setHours(Number(v))} /></Srow>
   </>;
 }

@@ -16,7 +16,7 @@
 //!
 //! One kind is also looked at on a timer: a working task that has made no progress for the
 //! owner's threshold (3 hours unless the window reports another, `stallHours`) is announced
-//! once, and again every 3 hours while it stays stuck (see `progress`). Each working
+//! once per progress interval (see `progress`). Each working
 //! task has its own next deadline. The runtime records `NO_PROGRESS_NOTIFIED` with its
 //! numbers without changing the task's state.
 use crate::session_bus::{self, Arg, Bus, Message};
@@ -50,7 +50,7 @@ const MAX_TOKEN: usize = 512;
 const STALL_HOURS: [u32; 4] = [1, 2, 3, 6];
 const STALL_DEFAULT: u32 = 3;
 /// A task still stuck is announced again after this long.
-const STALL_REPEAT_MS: i64 = 3 * 3_600_000;
+
 /// Retry an unreadable scope without a busy loop.
 const RETRY: Duration = Duration::from_secs(30);
 /// The moments one snapshot for paired phones carries at most.
@@ -519,23 +519,60 @@ pub(crate) struct Stall {
     pub item: Item,
     pub runtime: String,
     pub numbers: Value,
+    pub since: i64,
+    pub announced: bool,
 }
-/// How long a working task has been without progress, and which announcement that is
-/// (0 at the threshold, one more every 3 hours after it), once it reached the threshold.
-pub(crate) fn stall_round(since: i64, now: i64, hours: u32) -> Option<(i64, i64)> {
-    let threshold = i64::from(hours) * 3_600_000;
-    let elapsed = now - since;
-    (hours > 0 && elapsed >= threshold).then(|| (elapsed, (elapsed - threshold) / STALL_REPEAT_MS))
+/// Elapsed time in the current progress interval once the chosen threshold is crossed.
+fn stall_elapsed(since: i64, now: i64, hours: u32) -> Option<i64> {
+    let elapsed = now.saturating_sub(since);
+    (hours > 0 && elapsed >= i64::from(hours) * 3_600_000).then_some(elapsed)
 }
-/// Every working task's due announcement, as `task|round`: what the timer compares.
+
+fn stall_state(runtime: &str, since: i64) -> String {
+    format!("np:{runtime}:{since}")
+}
+
+fn stall_announced(
+    db: &rusqlite::Connection,
+    runtime: &str,
+    since: i64,
+) -> cortex_core::CoreResult<bool> {
+    // Older receipts carry only the delivery time and elapsed duration. A receipt
+    // delivered before the current interval crossed its threshold belongs to an older interval.
+    Ok(db.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events
+        WHERE task_id=?1 AND type='NO_PROGRESS_NOTIFIED' AND
+         (json_extract(payload_json,'$.stalled_since_ms')=?2 OR
+          (json_extract(payload_json,'$.stalled_since_ms') IS NULL AND
+           {} >= ?2 + json_extract(payload_json,'$.threshold_hours') * 3600000)))",
+            progress::AT_MS
+        ),
+        (runtime, since),
+        |r| r.get(0),
+    )?)
+}
+
+fn record_stall_tx(
+    db: &rusqlite::Transaction<'_>,
+    runtime: &str,
+    since: i64,
+    numbers: Value,
+) -> cortex_core::CoreResult<()> {
+    if !stall_announced(db, runtime, since)? {
+        cortex_core::lifecycle::event_tx(db, runtime, "NO_PROGRESS_NOTIFIED", numbers)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) fn stall_keys(working: &[progress::Working], now: i64, hours: u32) -> BTreeSet<String> {
     working
         .iter()
         .filter_map(|w| {
             let since = w.spend.stalled_since?;
-            let (_, round) = stall_round(since, now, hours)?;
-            Some(format!("{}|{since}:{round}", w.task))
+            stall_elapsed(since, now, hours)?;
+            Some(format!("{}|{since}", w.task))
         })
         .collect()
 }
@@ -582,7 +619,7 @@ pub(crate) fn stalls(
             continue;
         };
         let spend = &w.spend;
-        let Some((elapsed, round)) = stall_round(since, now, hours) else {
+        let Some(elapsed) = stall_elapsed(since, now, hours) else {
             continue;
         };
         if let Some(command) = spend
@@ -611,11 +648,12 @@ pub(crate) fn stalls(
                     decision: None,
                     label: "Waiting for an outside command result.".into(),
                     detail: Some(detail),
-                    // One expected command wait gets one stable notification.
-                    state: format!("np-command:{}", command.command_ref),
+                    state: stall_state(&w.runtime, since),
                 },
                 runtime: w.runtime.clone(),
-                numbers: json!({"threshold_hours":hours,"stalled_ms":elapsed,"round":round,
+                since,
+                announced: w.announced,
+                numbers: json!({"threshold_hours":hours,"stalled_ms":elapsed,"round":0,"stalled_since_ms":since,
                     "working_ms":spend.working_ms,"sessions":spend.sessions(),"turns":spend.turns(),
                     "reported_turns":spend.reported_turns(),"tokens":spend.tokens(),"failures":spend.reasons.len(),
                     "open_command":true,"command_process_registered":command.process_registered,
@@ -640,10 +678,12 @@ pub(crate) fn stalls(
                     elapsed / 3_600_000
                 ),
                 detail: Some(progress::summary(spend)),
-                state: format!("np:{since}:{round}"),
+                state: stall_state(&w.runtime, since),
             },
             runtime: w.runtime.clone(),
-            numbers: json!({"threshold_hours":hours,"stalled_ms":elapsed,"round":round,
+                since,
+                announced: w.announced,
+            numbers: json!({"threshold_hours":hours,"stalled_ms":elapsed,"round":0,"stalled_since_ms":since,
                 "working_ms":spend.working_ms,"sessions":spend.sessions(),"turns":spend.turns(),
                 "reported_turns":spend.reported_turns(),"tokens":spend.tokens(),"failures":spend.reasons.len()}),
         });
@@ -975,8 +1015,6 @@ struct Inner {
     stall_hours: Option<u32>,
     product: HashMap<String, Product>,
     deadlines: Deadlines,
-    /// The runtime task and numbers of each no-progress item, for its runtime record.
-    stall_numbers: HashMap<Place, (String, Value)>,
     /// No saved state yet: the first read of each project only records what is open.
     first: bool,
     primed: BTreeSet<String>,
@@ -1360,12 +1398,9 @@ impl Deadlines {
     }
 }
 
-fn next_deadline(since: i64, now: i64, hours: u32) -> i64 {
-    let first = since + i64::from(hours) * 3_600_000;
-    match stall_round(since, now, hours) {
-        Some((_, round)) => first + (round + 1) * STALL_REPEAT_MS,
-        None => first,
-    }
+fn next_deadline(since: i64, now: i64, hours: u32) -> Option<i64> {
+    let deadline = since.saturating_add(i64::from(hours) * 3_600_000);
+    (hours > 0 && deadline > now).then_some(deadline)
 }
 
 #[cfg(test)]
@@ -1425,13 +1460,11 @@ fn read_task(
             .is_some_and(|s| progress::WORKING.contains(&s))
     }) {
         since = progress::deadline_since(db, &runtime)?;
-        if since
-            .and_then(|since| stall_round(since, now, hours))
-            .is_some()
-        {
+        if let Some(start) = since.filter(|start| stall_elapsed(*start, now, hours).is_some()) {
             let mut spend = progress::read(db, &runtime, now)?;
             spend.stalled_since = since;
             working = Some(progress::Working {
+                announced: stall_announced(db, &runtime, start)?,
                 task: task.into(),
                 runtime,
                 spend,
@@ -1776,7 +1809,7 @@ impl crate::Service {
                     place,
                     since
                         .zip(hours)
-                        .map(|(since, hours)| next_deadline(since, now, hours)),
+                        .and_then(|(since, hours)| next_deadline(since, now, hours)),
                 ));
                 if let Some((product, places)) = targets.as_ref().and_then(|t| t.get(&id)) {
                     covered.extend(places.iter().cloned());
@@ -1839,6 +1872,7 @@ impl crate::Service {
             }
         }
         let places = targets.is_some().then_some(&covered);
+        let mut stall_numbers = HashMap::new();
         let (actions, bus) = {
             let mut inner = self
                 .notifier
@@ -1852,20 +1886,13 @@ impl crate::Service {
                     inner.product.remove(project);
                 }
                 inner.deadlines.clear_project(project);
-                inner.stall_numbers.retain(|p, _| p.project != project);
-            } else if let Some(places) = places {
-                for place in places {
-                    inner.stall_numbers.remove(place);
-                }
-            }
-            for (place, deadline) in deadlines {
-                inner.deadlines.set(place, deadline);
             }
             for stalled in stall_records {
-                inner.stall_numbers.insert(
-                    stalled.item.place.clone(),
-                    (stalled.runtime, stalled.numbers),
-                );
+                let key = stalled.item.fingerprint();
+                if stalled.announced {
+                    inner.book.see(key.clone());
+                }
+                stall_numbers.insert(key, (stalled.runtime, stalled.since, stalled.numbers));
                 found.push(stalled.item);
             }
             // Paired phones read every moment, whatever a desktop window shows or wants.
@@ -1934,7 +1961,7 @@ impl crate::Service {
                         inner.book.unsee(&item.fingerprint());
                         return Err(io::Error::other("notification_not_delivered"));
                     };
-                    let record = {
+                    {
                         let mut inner = self
                             .notifier
                             .inner
@@ -1942,19 +1969,12 @@ impl crate::Service {
                             .unwrap_or_else(|e| e.into_inner());
                         inner.server = Some(reply.sender);
                         inner.book.raised(&item, id);
-                        (item.kind == Kind::Stalled)
-                            .then(|| inner.stall_numbers.get(&item.place).cloned())
-                            .flatten()
-                    };
-                    if let (Some((task, numbers)), Some(runtime)) = (record, &runtime) {
-                        // The owner was told; the task itself is left exactly as it is.
+                    }
+                    if let (Some((task, since, numbers)), Some(runtime)) =
+                        (stall_numbers.remove(&item.fingerprint()), &runtime)
+                    {
                         if let Ok(write) = runtime.host.executor.write(move |db| {
-                            cortex_core::lifecycle::event_tx(
-                                db,
-                                &task,
-                                "NO_PROGRESS_NOTIFIED",
-                                numbers,
-                            )?;
+                            record_stall_tx(db, &task, since, numbers)?;
                             Ok(())
                         }) {
                             let _ = write.await;
