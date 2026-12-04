@@ -2912,39 +2912,40 @@ async fn read_only_starts_on_oversized_checkout_and_writer_requires_observation(
     let (runtime, owner, task, root) = fixture().await;
     std::fs::write(root.join("observations.txt"), "known input").unwrap();
     // Exercise the real non-Git walker with its refusal bound reduced for the fixture.
-    crate::native_effects::PLAIN_WALK_LIMIT.scope(0, async {
-    runtime
-        .host
-        .executor
-        .write(|db| {
-            db.execute(
-                "UPDATE runtime_tasks SET state='PLAN_READY' WHERE task_id='t'",
-                [],
-            )?;
-            cortex_core::lifecycle::event_tx(
-                db,
-                "t",
-                "PLAN_ACCEPTED",
-                json!({"revision":1,"plan":{"tasks":[{"id":"next","read_only":true}]}}),
-            )?;
-            Ok(())
-        })
-        .unwrap()
-        .await
-        .unwrap()
-        .unwrap();
-    let dispatch = runtime
-        .host
-        .advance(task.clone(), owner.clone())
-        .await
-        .unwrap();
-    assert_eq!(dispatch["assignments"][0]["node"], "next");
-    let assignment = dispatch["assignments"][0]["assignment_ref"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let owner_for_channel = owner.clone();
-    let channel = runtime.host.executor.write(move |db| {
+    {
+        let _limit = crate::native_effects::PlainWalkLimit::set(&root, 0);
+        runtime
+            .host
+            .executor
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='PLAN_READY' WHERE task_id='t'",
+                    [],
+                )?;
+                cortex_core::lifecycle::event_tx(
+                    db,
+                    "t",
+                    "PLAN_ACCEPTED",
+                    json!({"revision":1,"plan":{"tasks":[{"id":"next","read_only":true}]}}),
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        let dispatch = runtime
+            .host
+            .advance(task.clone(), owner.clone())
+            .await
+            .unwrap();
+        assert_eq!(dispatch["assignments"][0]["node"], "next");
+        let assignment = dispatch["assignments"][0]["assignment_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let owner_for_channel = owner.clone();
+        let channel = runtime.host.executor.write(move |db| {
         use cortex_core::channels::{self,Principal};
         let raw: String = db.query_row("SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='EXECUTION_BASELINE'", [], |r|r.get(0))?;
         let baseline: Value = serde_json::from_str(&raw)?;
@@ -2956,35 +2957,36 @@ async fn read_only_starts_on_oversized_checkout_and_writer_requires_observation(
         assert!(crate::native_engine_policy::read_only(&i));
         Ok(c)
     }).unwrap().await.unwrap().unwrap();
-    let error = crate::native_access::observe_before_outside_effect(
-        &runtime.host.executor,
-        &channel,
-        &root,true,
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.code(), "project_unobservable_too_many_paths");
-    runtime.host.executor.write(|db| {
+        let error = crate::native_access::observe_before_outside_effect(
+            &runtime.host.executor,
+            &channel,
+            &root,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "project_unobservable_too_many_paths");
+        runtime.host.executor.write(|db| {
         db.execute("UPDATE runtime_nodes SET status='completed',result_json='{}' WHERE node_id='next'", [])?;
         db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'fix','worker-backend-dev','Correct the file','[\"next\"]','[\"src\"]','execution','pending',NULL,NULL)", [])?;
         Ok(())
     }).unwrap().await.unwrap().unwrap();
-    let refill = runtime
-        .host
-        .refill_execution(task.clone(), owner.clone(), 1)
-        .await
-        .unwrap();
-    assert!(refill.is_empty());
-    assert_eq!(
-        runtime
+        let refill = runtime
             .host
-            .advance(task.clone(), owner.clone())
+            .refill_execution(task.clone(), owner.clone(), 1)
             .await
-            .unwrap_err()
-            .code(),
-        "project_unobservable_too_many_paths"
-    );
-    }).await;
+            .unwrap();
+        assert!(refill.is_empty());
+        assert_eq!(
+            runtime
+                .host
+                .advance(task.clone(), owner.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            "project_unobservable_too_many_paths"
+        );
+    }
     let dispatch = runtime.host.advance(task, owner).await.unwrap();
     assert_eq!(dispatch["assignments"][0]["node"], "fix");
     runtime.host.executor.read(|db| {

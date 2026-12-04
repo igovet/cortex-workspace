@@ -1039,8 +1039,32 @@ pub(super) async fn observe(root: PathBuf) -> CoreResult<EvidenceSnapshot> {
 #[cfg(test)]
 tokio::task_local! {
     pub(super) static DIGEST_OBSERVATION_FAILURE: &'static str;
-    pub(super) static PLAIN_WALK_LIMIT: usize;
     pub(super) static MANIFEST_OBSERVATIONS: std::cell::Cell<usize>;
+}
+// Key this fixture limit by disposable checkout so a resumed native driver on
+// another Tokio task sees the same filesystem limit as the original driver.
+#[cfg(test)]
+static PLAIN_WALK_LIMITS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>>,
+> = std::sync::LazyLock::new(Default::default);
+#[cfg(test)]
+pub(super) struct PlainWalkLimit(PathBuf);
+#[cfg(test)]
+impl PlainWalkLimit {
+    pub(super) fn set(root: &Path, limit: usize) -> Self {
+        let prior = PLAIN_WALK_LIMITS
+            .lock()
+            .unwrap()
+            .insert(root.to_owned(), limit);
+        assert!(prior.is_none());
+        Self(root.to_owned())
+    }
+}
+#[cfg(test)]
+impl Drop for PlainWalkLimit {
+    fn drop(&mut self) {
+        PLAIN_WALK_LIMITS.lock().unwrap().remove(&self.0);
+    }
 }
 /// `observe`'s project digest alone, for presentation reads that compare a result with
 /// the folder. Ignored files feed only the ignored digest and completeness flags, so
@@ -1212,7 +1236,12 @@ async fn observe_checkout_with_git(
             let r = root.clone();
             let limit = WALK_LIMIT;
             #[cfg(test)]
-            let limit = PLAIN_WALK_LIMIT.try_with(|limit| *limit).unwrap_or(limit);
+            let limit = PLAIN_WALK_LIMITS
+                .lock()
+                .unwrap()
+                .get(&r)
+                .copied()
+                .unwrap_or(limit);
             tokio::task::spawn_blocking(move || plain_listing(&r, with_ignored, limit))
                 .await
                 .map_err(|_| refused())??
