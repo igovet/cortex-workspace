@@ -707,17 +707,17 @@ html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-end::before { content:
 html[data-shell="phone"] .task-conversation .dock .queue:has(.qrow[data-q]:only-child) { padding-block-end: 1px; }
 html[data-shell="phone"] .task-conversation .dock .qrow[data-q] { flex-wrap: nowrap; gap: 5px; }
 html[data-shell="phone"] .task-conversation [data-question-form] .dc-answer > .mc-effect { min-height: 44px; }
-html[data-shell="phone"] .task-conversation .dock .mc-send:not(.mc-send-text) {
+html[data-shell="phone"] .composer.mc.mc-chat .mc-send:not(.mc-send-text) {
   background: transparent;
   box-shadow: none;
   position: relative;
   isolation: isolate;
 }
-html[data-shell="phone"] .task-conversation .dock .mc-send:not(.mc-send-text)::before {
+html[data-shell="phone"] .composer.mc.mc-chat .mc-send:not(.mc-send-text)::before {
   content: ""; position: absolute; width: 32px; height: 32px; inset-inline-end: 0; border-radius: 50%; background: var(--fg); z-index: -1;
 }
-html[data-shell="phone"] .task-conversation .dock .mc-send[aria-disabled="true"]::before { background: var(--bg-input); }
-html[data-shell="phone"] .task-conversation .dock .mc-send:not(.mc-send-text) > .i { transform: translateX(6px); }
+html[data-shell="phone"] .composer.mc.mc-chat .mc-send[aria-disabled="true"]::before { background: var(--bg-input); }
+html[data-shell="phone"] .composer.mc.mc-chat .mc-send:not(.mc-send-text) > .i { transform: translateX(6px); }
 .task-conversation .dock .ws-team-all > .tnum { display: block; }
 .task-conversation [data-question-form] .opt .sub { line-height: 1.5; }
 
