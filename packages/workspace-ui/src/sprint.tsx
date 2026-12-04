@@ -1,7 +1,7 @@
 import { CopyObjectId } from "./object-id";
 import { ProjectCommit, ProjectMenuDetails } from "./git-actions";
 import { TaskBranch } from "./task-branch";
-import { batch, createEffect, createMemo, createSignal, createUniqueId, For, Match, on, onCleanup, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
+import { batch, createEffect, createMemo, createSignal, createUniqueId, For, Match, on, onCleanup, onMount, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
 import { automaticQueueOf, COMPLEXITY_LABELS, dependencyProblem, isOpen, openPlanningQuestion, queueDrivenMode, runBlocker, sprintCloseBlockers, SPRINT_RUN_MODES, type AttachmentInput, type PlanItem, type Sprint, type SprintGraphEdit, type WorkspaceState } from "@cortex/workspace-domain";
 import { attachmentName } from "./attachments";
 import { dependentWhy, editNotice, linkProblem, linkWords, liveModel, placeWords, watchLiveGraphs, type LiveModel } from "./live-graph";
@@ -10,15 +10,15 @@ import { useWs } from "./ctx";
 import { autoGrow } from "./autogrow";
 import { REQUESTING, RequestLabel } from "./request-feedback";
 import { FieldEdit } from "./field-edit";
-import { createBodyMark, ScreenActive } from "./freshness";
+import { ScreenActive } from "./freshness";
 import { A, I, Keyed, MenuItem, Modal, navigateMenu, placeFocus, Pop } from "./kit";
-import { ActionBar, Page, revealCutIn, revealWhenCut, SectionHead, StatusLane, Toolbar, type StripItem, type StripTone } from "./layout";
+import { ActionBar, Page, revealCutIn, revealWhenCut, SectionHead, Toolbar, type StripItem, type StripTone } from "./layout";
 import { Hint } from "./settings-kit";
 import { Answered, QuestionForm, type AskAnswer } from "./questions";
 import type { Route } from "./router";
 import { activePlanningWarning, clock, decisionRoute, humanStatus, classifiedPlanningFailure, planningChangeRequired, planningFailureDetails, planningRequestInvalid, savedPlanningText, stoppedPlanningText, planningTaskOf, describeSprintMode, sprintModeLabel, sprintTitle, sprintView, stopReason, type ProjectSummary } from "./selectors";
 import { ReportReader } from "./report-dialog";
-import { Conversation as TaskConversation, ConversationReply, firstWorker, TaskWorkers, useSessionClock } from "./session";
+import { Conversation as TaskConversation, ConversationReply, firstWorker, TaskWorkers, WorkersList, useSessionClock } from "./session";
 import { sessionModel, type SessionModel } from "./session-model";
 import { PlanningPlace } from "./task-place";
 import { Skeleton } from "./skeleton";
@@ -63,9 +63,10 @@ export function TargetChoices(props: { sprint: Sprint; summary: ProjectSummary }
 
 /** Where the sprint's tasks merge. Each task can still pick its own target in Ready to merge. */
 export function SprintTarget(props: { sprint: Sprint; summary: ProjectSummary; class?: string }) {
+  const menu = createUniqueId();
   return <Show when={props.summary.project.hasGit !== false}>
-    <button class={`chip${props.class ? ` ${props.class}` : ""}`} popovertarget="m-target" aria-label={`Target branch ${targetOf(props.sprint, props.summary)}`}><span class="faint l-compact-hide">Target branch</span><span class="mono l-branch">{targetOf(props.sprint, props.summary)}</span><I n="chevron-down" s={12} /></button>
-    <Pop id="m-target" class="pop-right" align="right" label="Target branch" style={{ width: "280px" }}>
+    <button class={`chip${props.class ? ` ${props.class}` : ""}`} popovertarget={menu} aria-label={`Target branch ${targetOf(props.sprint, props.summary)}`}><span class="faint l-compact-hide">Target branch</span><span class="mono l-branch">{targetOf(props.sprint, props.summary)}</span><I n="chevron-down" s={12} /></button>
+    <Pop id={menu} class="pop-right" align="right" label="Target branch" style={{ width: "280px" }}>
       <TargetChoices sprint={props.sprint} summary={props.summary} />
     </Pop>
   </Show>;
@@ -383,14 +384,14 @@ function SprintConversation(props: {
 }
 
 /** The planning task's workers, read on its sprint as an ordinary task's Work details. */
-function PlanningTaskWorkers(props: { sprint: Sprint; taskId: string; worker?: string }) {
+function PlanningTaskWorkers(props: { sprint: Sprint; taskId: string; worker?: string; activity: boolean }) {
   const ws = useWs();
   const model = createMemo<SessionModel | null>(prev => sessionModel(ws.store.index(), props.taskId) ?? prev ?? null);
   const now = useSessionClock();
-  createBodyMark("tab", () => "workers");
+
   const onPick = (key: string) => ws.go(planningRoute(model()?.view.machine.id ?? ws.machine().id, props.sprint, "workers", key));
   return <Show when={model()}>{m => <PlanningPlace.Provider value={{ sprint: () => props.sprint }}>
-    <TaskWorkers model={m} now={now()} pick={props.worker ?? firstWorker(m())} onPick={onPick} />
+    <Show when={props.activity} fallback={<WorkersList m={m()} now={now()} pick="" assignmentsOnly />}><TaskWorkers model={m} now={now()} pick={props.worker ?? firstWorker(m())} onPick={onPick} /></Show>
   </PlanningPlace.Provider>}</Show>;
 }
 
@@ -547,6 +548,7 @@ function PlanItemPanel(props: { row: PlanRow; total: number; onClose: () => void
 /** The chat, seen from the Plan tab: what waits there, and the way to it. */
 type ConvControl = { chip: { text: string; warn: boolean } | null; show: () => void };
 type PlanProps = {
+  actions?: JSX.Element;
   sprint: Sprint; draft: PlanItem[] | null; setDraft: (items: PlanItem[] | null) => void; reading: string | null; onRead: (key: string | null) => void; rows?: (rows: PlanRow[]) => void;
   /** Details has taken the plan's place. */
   hidden?: boolean; full: boolean; setFull: (on: boolean) => void; conv: ConvControl;
@@ -680,23 +682,28 @@ function Plan(props: PlanProps) {
       </ActionBar>
       </Show>
     </Show>
+    {props.actions}
   </section>;
 }
 
 /** Conversation is always available; Workers appears when the linked planner row is loaded. */
-function Tabs(props: { route: SprintRoute; sprint: Sprint }) {
+function Tabs(props: { route: SprintRoute; sprint: Sprint; inDetails?: boolean }) {
   const hasGit = useSprintGit(() => props.sprint);
   const ws = useWs();
   const at = (tab: SprintRoute["tab"]): Route => ({ ...props.route, tab, worker: undefined });
   const board = (): Route => ({ name: "project", machine: props.route.machine, project: props.route.project, view: "board", scope: { kind: "sprint", id: props.sprint.id } });
   const task = () => planningTaskOf(ws.store.state(), props.sprint);
-  return <><Toolbar small class="tabs" mid={<div class="ws-tablist" role="tablist" aria-label="Sprint views">
+  const views = <div class="ws-tablist" role="tablist" aria-label="Sprint views">
     <A class="tab" role="tab" to={at("planning")} aria-selected={props.route.tab === "planning" || (props.route.tab === "workers" && !task()) ? "true" : "false"}>Conversation</A>
     <Show when={task()}><A class="tab" role="tab" to={at("workers")} aria-selected={props.route.tab === "workers" ? "true" : "false"}>Workers</A></Show>
     <A class="tab" role="tab" to={at("plan")} aria-selected={props.route.tab === "plan" ? "true" : "false"}>Plan</A>
     <A class="tab" role="tab" to={board()} aria-selected="false">Board</A>
     <A class="tab" role="tab" to={at("summary")} aria-selected={props.route.tab === "summary" ? "true" : "false"}>Summary</A>
-  </div>} /><Show when={hasGit() && props.sprint.checkout}><Toolbar small mid={<SprintCheckout sprint={props.sprint} />} /></Show></>;
+  </div>;
+  const checkout = () => <Show when={hasGit() && props.sprint.checkout}><SprintCheckout sprint={props.sprint} /></Show>;
+  return <Show when={props.inDetails} fallback={<><Toolbar small class="tabs" mid={views} /><Show when={hasGit() && props.sprint.checkout}><Toolbar small mid={checkout()} /></Show></>}>
+    {views}{checkout()}
+  </Show>;
 }
 
 function CreatedLine(props: { sprint: Sprint }) {
@@ -743,15 +750,11 @@ function PlanningTab(props: { route: SprintRoute; sprint: Sprint; summary: Proje
     : cancelled() ? (planningChangeRequired(s()) ? "Change the request first" : failure() ? "Retry planning first" : "Resume planning first") : null;
   const create = () => { if (!createBlocked()) ws.run({ type: "materialize_plan", sprintId: s().id, version: s().plan!.version, now: ws.store.clock() }); };
   const n = () => s().plan?.items.length ?? 0;
-  // The toolbar has no room for words: why its controls are off is said by the strips under it, which they name.
+  // The controls reference their visible reason in the same section.
   const why = createUniqueId(), queueWhy = createUniqueId();
   const queueStrip = createQueueStrip(() => created() ? s() : null, queueWhy);
   const gapStrip = createGapStrip(s);
-  const info = () => planningTaskOf(ws.store.state(), s())
-    ? "Sprint planning. The planner studies the project read-only, with read-only workers, and proposes a plan; nothing is changed and no task runs until you create the tasks and start them."
-    : "Sprint planning. The planning conversation runs on the chosen model; no task runs until you create the tasks and start them.";
-  const planning: StripItem = { id: "planning", tone: "info", domId: why, icon: <I n="layers" s={14} class="faint" />,
-    get text() { const r = createBlocked(); return r ? `Create tasks: ${r}. ${info()}` : info(); },
+  const planning: StripItem = { id: "planning", tone: "info", domId: why, get text() { return createBlocked(); },
     action: <button class="btn btn-sm" {...ws.needs("cancel_planning")} onClick={() => ws.run({ type: "cancel_planning", sprintId: s().id })}>Cancel planning</button> };
   const retry = () => ws.run({ type: "resume_planning", sprintId: s().id });
   const stopped: StripItem = { id: "cancelled", tone: "info", domId: why, readable: true, icon: <I n="x" s={14} class="faint" />,
@@ -807,7 +810,6 @@ function PlanningTab(props: { route: SprintRoute; sprint: Sprint; summary: Proje
     </> };
   const warned: StripItem = { id: "planning-warning", tone: "warn", role: "status", icon: <I n="alert" s={14} />,
     get text() { return warning()?.text; } };
-  const line: StripItem = { id: "created", tone: "info", icon: <I n="play" s={14} class="faint" />, text: <CreatedLine sprint={s()} /> };
   // A live graph read only in part is said, and editing stays off until it reads completely; Retry only reads again.
   const unreadStrip: StripItem = { id: "live-unread", tone: "warn", role: "status", icon: <I n="alert" s={14} />,
     get text() { const m = live(); return m.stale ? `Live graph not current: ${m.stale} The links shown are from the last read; editing is off.` : `Live graph read incomplete: ${m.unread} task${m.unread === 1 ? "" : "s"} could not be read. They are shown as placeholders and links cannot be changed.`; },
@@ -816,7 +818,6 @@ function PlanningTab(props: { route: SprintRoute; sprint: Sprint; summary: Proje
     get text() { return `${live().divergence ?? ""} The approved plan stays as approved.`; },
     action: <button class="btn btn-sm" onClick={() => setSurface("plan")}>Show approved plan</button> };
   // Revisions a sprint task proposed that wait for the owner: one card each, with Apply and Reject.
-  // Readable: the card (its changes and the Apply and Reject buttons) is shown whole, never clamped to the strip's two lines.
   const revisionStrip: StripItem = { id: "sprint-revisions", tone: "info", role: "status", readable: true, icon: <I n="layers" s={14} class="faint" />,
     get text() { return <SprintRevisions sprint={s()} graph={ws.store.liveGraph(s().id)?.graph ?? null} />; } };
   const revisionStrips = (): StripItem[] => (ws.store.liveGraph(s().id)?.graph?.revisions ?? []).some(r => r.status === "awaiting_owner") ? [revisionStrip] : [];
@@ -824,25 +825,24 @@ function PlanningTab(props: { route: SprintRoute; sprint: Sprint; summary: Proje
     ...(live().source === "service" && (live().unread > 0 || live().stale) ? [unreadStrip] : []),
     ...(live().divergence ? [divergedStrip] : []),
   ];
-  const status = createMemo<StripItem[]>(() => created()
-    ? [line, ...(gapStrip() ? [gapStrip()!] : []), ...revisionStrips(), ...liveStrips(), ...(queueStrip() ? [queueStrip()!] : [])]
-    : cancelled() ? [failure() ? failed : stopped] : warning() ? [warned, planning] : [planning]);
+  const planNotices = () => created()
+    ? [...(gapStrip() ? [gapStrip()!] : []), ...revisionStrips(), ...liveStrips()]
+    : [...(warning() ? [warned] : []), cancelled() ? (failure() ? failed : stopped) : planning];
 
   // ---------- Space: the chat and the plan are tabs; in the plan, one yield rule and Full view ----------
   const panels = ws.panels;
   const at = (tab: SprintRoute["tab"]): Route => ({ ...props.route, tab, worker: undefined });
   // Workers requires a real linked task. Conversation remains mounted independently of that link.
   const planningTask = createMemo(() => planningTaskOf(ws.store.state(), s()));
-  const workersTab = () => props.route.tab === "workers" && !!planningTask();
-  /** Conversation or Workers: everything but the plan, each with the whole width. */
+  /** The worker activity link keeps the sprint conversation in the main column. */
   const chatTab = () => props.route.tab !== "plan";
   const shown = useContext(ScreenActive);
   const memory = new Map<string, GraphMemory>();
   const [api, setApi] = createSignal<GraphApi | null>(null);
   const [full, setFull] = createSignal(false);
   const [opened, setOpened] = createSignal<Opened>("none");
-  const [winW, setWinW] = createSignal(window.innerWidth), [winH, setWinH] = createSignal(window.innerHeight);
-  const onResize = () => { setWinW(window.innerWidth); setWinH(window.innerHeight); };
+  const [winW, setWinW] = createSignal(window.innerWidth);
+  const onResize = () => { setWinW(window.innerWidth); };
   window.addEventListener("resize", onResize);
   onCleanup(() => window.removeEventListener("resize", onResize));
   const graphOn = createMemo(() => panels.planView() === "graph" && (draft() ?? s().plan?.items ?? []).length > 0);
@@ -893,37 +893,48 @@ function PlanningTab(props: { route: SprintRoute; sprint: Sprint; summary: Proje
   };
   document.addEventListener("keydown", onKey);
   onCleanup(() => document.removeEventListener("keydown", onKey));
-  // Full view and short windows keep only the strips that block work. Stopped planning blocks it whatever its tone: its
-  // explanation and its Retry or Resume stay.
-  const blocks = (i: StripItem) => i.tone === "warn" || i.tone === "fail" || i === stopped;
-  // The Workers tab's activity and its worker composer need the height too.
-  const lane = () => fullOn() || ((onGraph() || workersTab()) && winH() < 800) ? status().filter(blocks) : status();
+  const [drawer, setDrawer] = createSignal(false);
+  const [bodyWidth, setBodyWidth] = createSignal(0);
+  const [collapsed, setCollapsed] = createSignal(false);
+  let detailsToggle: HTMLButtonElement | undefined;
+  const closeDetails = () => {
+    if (narrow()) setDrawer(false);
+    else { setCollapsed(true); queueMicrotask(() => detailsToggle?.focus()); }
+  };
+  onMount(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => setBodyWidth(entry.contentRect.width));
+    observer.observe(body);
+    onCleanup(() => observer.disconnect());
+  });
+  const narrow = () => (bodyWidth() || winW()) < 900;
+  const showSide = () => !narrow() && !collapsed();
+  createEffect(on(() => [props.route.tab, props.route.worker] as const, ([tab]) => { setDrawer(tab === "workers"); if (tab === "workers") setCollapsed(false); }));
   const columns = () => {
     const sp = space();
+    if (chatTab() && showSide()) return "minmax(0, 1fr) var(--inspector-w)";
     if (chatTab() || sp.swap) return "minmax(0, 1fr)";
     return [sp.replaced && details() ? "" : "minmax(0, 1fr)", details() ? (sp.replaced ? "minmax(0, 1fr)" : "var(--inspector-w)") : ""].filter(Boolean).join(" ");
   };
-  const conversationTab = () => chatTab() && !workersTab();
   const createButton = () => <button class="btn btn-primary" aria-disabled={createBlocked() ? "true" : undefined} data-why={createBlocked()} aria-describedby={createBlocked() ? why : undefined} {...ws.needs("materialize_plan")} onClick={create} aria-label={s().plan ? createLabel(n(), s().plan!.version) : undefined}>{s().plan ? <>{createLabel(n(), s().plan!.version).replace(/ from Plan v\d+$/, "")}<span class="l-tight-hide">from Plan v{s().plan!.version}</span></> : "Create tasks"}</button>;
-  const planningActions = () => cancelled() ? (failure() ? failed : stopped).action : planning.action;
+  const actions = () => <Show when={!created() || planNotices().length}><div class="sp-plan-actions">
+    <For each={planNotices()}>{item => <div role={item.role} id={item.domId}>{item.text} {item.action}</div>}</For>
+    <Show when={!created()}>{createButton()}</Show>
+  </div></Show>;
+  const controls = () => <>
+    <div class="sp-queue-controls"><RunMode sprint={s()} describedBy={created() ? queueWhy : undefined} /><QueueHelp sprint={s()} />
+      <SprintTarget sprint={s()} summary={props.summary} /><QueueButton sprint={s()} describedBy={queueWhy} /></div>
+    <Show when={created()}><CreatedLine sprint={s()} /></Show>
+    <Show when={queueStrip()}>{item => <div id={queueWhy} role={item().role}>{item().text} {item().action}</div>}</Show>
+  </>;
+  const side = () => <><header class="work-dock-head"><h2>Sprint details</h2>
+    <button class="ib ws-ib" aria-label="Close sprint details" onClick={closeDetails}><I n="x" s={14} /></button></header>
+    <Tabs inDetails route={props.route} sprint={s()} />{controls()}
+    <h3>Workers</h3><Show when={planningTask()} keyed fallback={<p class="cap muted">No planning workers yet.</p>}>{task =>
+      <PlanningTaskWorkers activity={props.route.tab === "workers"} sprint={s()} taskId={task} worker={props.route.worker} />
+    }</Show></>;
   return <Page class="l-work sp-page" scroll="none"
-    head={<Show when={!fullOn()}>
-      <Toolbar class="sp-h" label="Sprint"
-        mid={<>
-          {/* A long title shortens here; a press opens the whole of it. */}
-          <span class="tt trunc" ref={revealWhenCut} data-whole="">{sprintTitle(s())}</span>
-          <Show when={created()} fallback={<span class="st st-idle l-tight-hide"><I n={cancelled() ? "x" : "pencil"} s={12} />{cancelled() ? "Planning cancelled" : "Planning"}</span>}>
-            <span class="st st-ok l-compact-hide"><I n="check-circle" s={12} />{s().taskIds.length} task{s().taskIds.length === 1 ? "" : "s"} · Plan v{s().materializedVersion} approved</span>
-          </Show>
-        </>}
-        end={<>
-          <RunMode sprint={s()} describedBy={created() ? queueWhy : why} /><QueueHelp sprint={s()} />
-          <SprintTarget sprint={s()} summary={props.summary} class="l-tight-hide" />
-          <Show when={created()} fallback={<Show when={!conversationTab()}>{createButton()}</Show>}><Show when={!ws.compactControls?.()}><QueueButton sprint={s()} steady describedBy={queueWhy} /></Show></Show>
-        </>} />
-      <Tabs route={props.route} sprint={s()} />
-    </Show>}
-    status={<StatusLane items={lane()} hideActions={conversationTab() && !created()} />}>
+    head={<Show when={!fullOn() && !chatTab()}><Tabs route={props.route} sprint={s()} /></Show>}>
     <Modal open={!!requestEdit()} onClose={closeRequest} label="Edit original request">
       <div class="dlg-h"><h2>Edit original request</h2></div>
       <div class="dlg-b">
@@ -940,14 +951,15 @@ function PlanningTab(props: { route: SprintRoute; sprint: Sprint; summary: Proje
       </ActionBar>
     </Modal>
     <div ref={body} class="sp-body" data-reading={details() ? "true" : undefined} data-full={fullOn() ? "" : undefined} style={{ "grid-template-columns": columns() }}>
-      <SprintConversation sprint={s()} taskId={planningTask()} hidden={!chatTab() || workersTab()} changingRequest={changingRequest}
-        onUnsent={setUnsent} onOpenPlan={() => ws.go(at("plan"))} actions={
-          <Show when={conversationTab() && !created()}>
-            <ActionBar place="card" label="Planning actions">{planningActions()}{createButton()}</ActionBar>
-          </Show>
-        } />
-      <Show when={workersTab() && planningTask()} keyed>{task => <PlanningTaskWorkers sprint={s()} taskId={task} worker={props.route.worker} />}</Show>
-      <Plan sprint={s()} draft={draft()} setDraft={setDraft} reading={reading()} onRead={key => { if (key) setOpened("details"); setReading(key); }} rows={setRows}
+      <Show when={chatTab() && !showSide()}><button ref={detailsToggle} class="btn btn-sm sp-details-toggle" aria-haspopup={narrow() ? "dialog" : undefined} aria-expanded={narrow() && drawer()} onClick={() => narrow() ? setDrawer(true) : setCollapsed(false)}>Sprint details</button></Show>
+      <SprintConversation sprint={s()} taskId={planningTask()} hidden={!chatTab()} changingRequest={changingRequest}
+        onUnsent={setUnsent} onOpenPlan={() => ws.go(at("plan"))} actions={<Show when={chatTab()}>{actions()}</Show>} />
+      <Show when={chatTab()}><Show when={!narrow()} fallback={
+        <Modal open={drawer()} onClose={() => setDrawer(false)} label="Sprint details" class="sp-drawer">
+          <Show when={drawer()}>{side()}</Show>
+        </Modal>
+      }><Show when={showSide()}><aside class="sp-details" aria-label="Sprint details">{side()}</aside></Show></Show></Show>
+      <Plan actions={<Show when={!chatTab()}>{actions()}<Show when={!fullOn()}>{controls()}</Show></Show>} sprint={s()} draft={draft()} setDraft={setDraft} reading={reading()} onRead={key => { if (key) setOpened("details"); setReading(key); }} rows={setRows}
         hidden={chatTab() || (space().replaced && details())} full={fullOn()} setFull={setFull} conv={conv}
         request={request} memory={memory} active={shown} api={setApi} live={live} surface={surface()} setSurface={setSurface} editor={editor} />
       <Show when={details()}><PlanItemPanel row={read()!} total={rows().length} back={space().replaced ? (graphOn() ? "Back to graph" : "Back to list") : undefined} onClose={() => setReading(null)}
@@ -976,7 +988,7 @@ function SummaryTab(props: { route: SprintRoute; sprint: Sprint }) {
   const deleting: StripItem = { id: "deletion", tone: "warn", role: "status", icon: <I n="hourglass" s={14} class="st-warn" />, get text() { return sprintView(ws.store.index(), props.sprint).state; } };
   const deletion = (): StripItem[] => props.sprint.deletion ? [deleting] : [];
   const status = createMemo<StripItem[]>(() => [...deletion(), ...(data().rows.length > 0 && gapStrip() ? [gapStrip()!] : []), ...(queueStrip() && !props.sprint.deletion ? [queueStrip()!] : [])]);
-  return <Page class="l-work sp-page" scroll="none" head={<Tabs route={props.route} sprint={props.sprint} />} status={<StatusLane items={status()} />}>
+  return <Page class="l-work sp-page" scroll="none" head={<Tabs route={props.route} sprint={props.sprint} />}>
     <div class="page"><div class="page-in">
       <div class="sum-grid">
         <div><div class="v">{data().ready}</div><div class="l">Ready to finish</div></div>
@@ -986,6 +998,7 @@ function SummaryTab(props: { route: SprintRoute; sprint: Sprint }) {
         <div><div class="v">{data().blocked}</div><div class="l">Blocked or queued</div></div>
         <Show when={hasGit()} fallback={<div><div class="v">{data().closed}</div><div class="l">Closed</div></div>}><div><div class="v">{data().merged}</div><div class="l">Merged</div></div></Show>
       </div>
+      <For each={status()}>{item => <p role={item.role}>{item.text} {item.action}</p>}</For>
       <Show when={data().rows.length > 0} fallback={<div class="note-panel" role="status"><span class="w500">{gap()?.title ?? "No tasks to show"}</span><span>{gap()?.text ?? ""}</span>
         <Show when={gap()?.retry}><button class="btn btn-line btn-sm" onClick={() => void ws.store.reload()}>Retry</button></Show>
         <Show when={props.sprint.planning !== "created"}><A class="btn btn-line btn-sm" to={planning()}>Open planning</A></Show>

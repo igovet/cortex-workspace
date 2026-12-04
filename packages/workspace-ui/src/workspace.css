@@ -1766,3 +1766,19 @@ html[data-shell="phone"] :is(details > summary, .fold-h > .fold, .step-row.ev-to
   white-space: normal;
   text-align: start;
 }
+
+.sp-details, .dlg.sp-drawer {
+  overflow: auto;
+  padding: 16px;
+  overflow-wrap: anywhere;
+}
+.sp-details { border-inline-start: 1px solid var(--line); }
+.sp-details .work-dock-head, .sp-drawer .work-dock-head { justify-content: space-between; margin-block-end: 8px; background: transparent; }
+.sp-details h2, .sp-drawer h2 { margin: 0; font-size: var(--t-content); }
+.sp-details h3, .sp-drawer h3 { font-size: var(--t-ui); margin-block-start: 24px; }
+.sp-details .ws-tablist, .sp-drawer .ws-tablist, .sp-queue-controls { display: flex; flex-wrap: wrap; gap: 6px; }
+.sp-details .task-body.live, .sp-drawer .task-body.live { display: flex; flex-direction: column; }
+.sp-plan-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding-inline: 12px; }
+.sp-plan-actions:empty { display: none; }
+.sp-details-toggle { justify-self: end; }
+.sp-body:has(> .sp-details-toggle) { grid-template-rows: auto minmax(0, 1fr); }

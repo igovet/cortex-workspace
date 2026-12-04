@@ -133,7 +133,7 @@ describe("the plan's List and Graph views", () => {
     expect($(".sp-body")?.hasAttribute("data-full")).toBe(true);
     expect($(".ws-app")?.dataset.sidebar).toBe("hidden");
     expect($<HTMLElement>(".sp-conv")!.hidden).toBe(true);
-    expect($(".sp-h")).toBeNull();
+    expect($(".sp-queue-controls")).toBeNull();
     expect($(".sp-plan-h")).toBeNull();
     expect($(".gv-bar")?.textContent).toContain("Exit full view");
     expect($(".gv-bar .gv-title")?.textContent).toBe("Plan v1 · 15 tasks");
@@ -142,7 +142,7 @@ describe("the plan's List and Graph views", () => {
     button("Exit full view")!.click(); await settled();
     expect($(".ws-app")?.dataset.sidebar).toBe("shown");
     expect($<HTMLElement>(".sp-conv")!.hidden).toBe(true);
-    expect($(".sp-h")).not.toBeNull();
+    expect($(".sp-queue-controls")).not.toBeNull();
     expect({ ...localStorage }).toEqual(stored);
   });
 
@@ -175,7 +175,7 @@ describe("the plan's List and Graph views", () => {
   });
 
   it("keeps stopped planning's reason and its Retry or Resume in a short Graph and in Full view", async () => {
-    const lane = () => $(".l-lane")!;
+    const lane = () => $(".sp-plan .sp-plan-actions")!;
     const failed: Sprint["planningFailure"] = { text: "The planning model stopped before it answered.", step: "run", code: "planning_task_stopped", at: 100 };
     for (const [failure, action] of [[failed, "Retry planning"], [undefined, "Resume planning"]] as const) {
       resize(1024, 640);
@@ -186,7 +186,7 @@ describe("the plan's List and Graph views", () => {
       expect(button(action, lane())).toBeTruthy();
       button("Full view")!.click(); await settled();
       expect($(".sp-body")?.hasAttribute("data-full")).toBe(true);
-      expect($(".sp-h")).toBeNull();
+      expect($(".sp-queue-controls")).toBeNull();
       expect(lane().textContent).toContain(failure?.text ?? "You stopped planning.");
       button(action, lane())!.click(); await settled();
       expect(port.commands.some(c => c.operation === "resume_planning")).toBe(true);
@@ -368,14 +368,14 @@ describe("dimmed graph text", () => {
 });
 
 describe("the sprint's tabs", () => {
-  it("offers Conversation, Plan, Board and Summary once each, and gives Conversation and Plan the whole width", async () => {
+  it("offers Conversation, Plan, Board and Summary once each, with sprint navigation beside the conversation", async () => {
     resize(1280);
     await open(sprint(), [], "list");
     expect(all(".tabs [role=tab]").map(t => t.textContent?.trim())).toEqual(["Conversation", "Plan", "Board", "Summary"]);
     expect($(".tabs [aria-selected=true]")?.textContent).toBe("Plan");
     expect($(".sp-plan-h [aria-label='Planning conversation']")).toBeNull();
     all<HTMLAnchorElement>(".tabs [role=tab]")[0].click(); await settled();
-    expect($(".tabs [aria-selected=true]")?.textContent).toBe("Conversation");
+    expect($(".sp-details [aria-selected=true]")?.textContent).toBe("Conversation");
     expect($<HTMLElement>(".sp-conv")!.hidden).toBe(false);
     expect($<HTMLElement>(".sp-plan")!.hidden).toBe(true);
     expect($(".sp-body")?.getAttribute("style")).toContain("grid-template-columns: minmax(0, 1fr)");

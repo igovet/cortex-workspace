@@ -1152,7 +1152,7 @@ export function Conversation(props: {
     document.addEventListener("keydown", find);
     onCleanup(() => document.removeEventListener("keydown", find));
   });
-  const team = () => <Show when={runtimeVisible() && factsReady()}><TeamBar m={m()} questionWaiting={questionInDock()} now={props.now} pick={props.pick} onPick={props.onPick} /></Show>;
+  const team = () => <Show when={!props.sprintFeed && runtimeVisible() && factsReady()}><TeamBar m={m()} questionWaiting={questionInDock()} now={props.now} pick={props.pick} onPick={props.onPick} /></Show>;
   const [submittedQuestions, setSubmittedQuestions] = createSignal<ReadonlySet<string>>(new Set());
   const onSubmitting = (ids: string[], submitted: boolean) => setSubmittedQuestions(current => {
     const next = new Set(current);

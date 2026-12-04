@@ -65,9 +65,26 @@ describe("a sprint planned by a runtime task", () => {
     expect(document.body.textContent).not.toContain("sprint_plan_submit");
     expect(conversation()!.querySelector(".ai")?.textContent).toContain("I am studying the project");
     expect(conversation()!.querySelector(".fold-t")?.textContent).toBe("Worked 12s, read 4 files");
-    // Its question is the ordinary question form, and its team stands above the composer as on a task page.
+    // The question stays in the conversation while planning workers have their own panel.
     expect(conversation()!.querySelector(".dc-q")?.textContent).toBe("Who is the landing page for?");
-    expect(conversation()!.querySelector(".ws-team")?.textContent).toContain("Explorer");
+    expect(conversation()!.querySelector(".ws-team")).toBeNull();
+    expect($(".sp-details")?.textContent).toContain("Explorer");
+    expect($(".l-lane")).toBeNull();
+  });
+
+  it("keeps the conversation mounted when sprint details closes and reopens", async () => {
+    await mount(`/m/${M}/p/p/s/sp/planning`);
+    const main = conversation();
+    $('button[aria-label="Close sprint details"]')!.click(); await settle();
+    expect($(".sp-details")).toBeNull();
+    expect(conversation()).toBe(main);
+    $(".sp-details-toggle")!.click(); await settle();
+    expect($(".sp-details .wlist")).not.toBeNull();
+    expect(conversation()).toBe(main);
+    for (const tab of ["Plan", "Summary"]) {
+      all<HTMLAnchorElement>('[role="tab"]').find(link => link.textContent === tab)!.click(); await settle();
+      expect($(".sp-page .l-lane")).toBeNull();
+    }
   });
 
   it("answers its question through the sprint's planning", async () => {
@@ -212,7 +229,7 @@ describe("a sprint planned by a runtime task", () => {
     field.dispatchEvent(new Event("input", { bubbles: true }));
     const failed = { ...state.sprints[0], planning: "cancelled" as const, planningFailure: { text: "Planning stopped.", step: "run" as const, code: "planning_task_stopped", at: 123 } };
     p.emit(projection("2", { ...state, sprints: [failed] })); await settle();
-    expect($(".l-lane [role=alert]")?.textContent).toContain("Planning stopped.");
+    expect($(".sp-plan-actions [role=alert]")?.textContent).toContain("Planning stopped.");
     expect(conversation()?.textContent).toContain("Home buyers");
     expect(conversation()?.textContent).toContain("Plan v4 proposed");
     expect(field.value).toBe("Include a pricing page");
@@ -240,10 +257,10 @@ describe("a sprint planned by a runtime task", () => {
     expect(rows()).toEqual([]);
     source.machines[0].connection = "connected";
     const p = await mount(`/m/${M}/p/p/s/warn/planning`, source);
-    expect($(".l-lane [role=status]")?.textContent).toContain(warning.text);
+    expect($(".sp-plan-actions [role=status]")?.textContent).toContain(warning.text);
     const recovered = { ...source, sprints: source.sprints.map(s => ({ ...s, planning: "planning" as const, planningWarning: undefined, planningFailure: undefined })) };
     p.emit(projection("2", recovered)); await settle();
-    expect($(".l-lane [role=status]")).toBeNull();
+    expect($(".sp-plan-actions [role=status]")).toBeNull();
     expect(inboxItems(buildIndex(recovered, Date.now())).filter(d => d.sprintId)).toEqual([]);
   });
 
