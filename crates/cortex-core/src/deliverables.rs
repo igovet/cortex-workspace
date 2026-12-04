@@ -762,7 +762,7 @@ fn owner_close_receipt_after_verification(
     let mut statement = db.prepare(
         "WITH completion AS (
                  SELECT min(id) AS id FROM runtime_events
-                  WHERE task_id=?1 AND type='TASK_STATE_CHANGED'
+                  WHERE task_id=?1 AND id>?3 AND type='TASK_STATE_CHANGED'
                     AND json_extract(payload_json,'$.state')='COMPLETED'
              )
              SELECT owner.id,ack.id FROM runtime_events owner
@@ -773,7 +773,7 @@ fn owner_close_receipt_after_verification(
                AND json_type(ack.payload_json,'$.count') IS 'integer'
                AND json_extract(ack.payload_json,'$.count')>0
              WHERE owner.task_id=?1 AND owner.id>?2 AND owner.id>?3
-               AND owner.id>(SELECT coalesce(id,0) FROM completion)
+               AND owner.id>(SELECT id FROM completion)
                AND owner.type='OWNER_TASK_RESOLVED'
                AND json_extract(owner.payload_json,'$.certified') IS 0
                AND json_type(owner.payload_json,'$.certified') IS 'false'
@@ -1132,6 +1132,12 @@ mod completion_gate_tests {
             json!({"count":1,"request":"close_as_is"}),
         );
         assert!(completion_keeps_deliverable(&db, "producer", 1, 10, false).unwrap());
+
+        // An older generation's completion cannot authorize a later owner's
+        // receipt while the current result is still completing.
+        db.execute("UPDATE runtime_events SET id=2 WHERE id=11", []).unwrap();
+        assert!(!completion_keeps_deliverable(&db, "producer", 3, 10, true).unwrap());
+        db.execute("DELETE FROM runtime_events WHERE id=2", []).unwrap();
 
         // The same owner decision is not a waiver when it precedes the verified result.
         db.execute("DELETE FROM runtime_events WHERE id IN (10,11,12,13)", [])
