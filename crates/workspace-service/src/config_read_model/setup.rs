@@ -319,7 +319,12 @@ pub(crate) fn automatic(
         {
             return refuse();
         }
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        // Observers must take a shared lock.  Taking an exclusive lock here
+        // makes concurrent status readers contend with one another and can
+        // misreport a live setup as still running.  A shared probe is blocked
+        // by the setup writer's exclusive lock, while remaining compatible
+        // with other observers.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
         if rc == 0 {
             return Ok((json!("interrupted"), Value::Null, None));
         }

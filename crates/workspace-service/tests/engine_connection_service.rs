@@ -6,7 +6,8 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
+    fs::OpenOptions,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
@@ -319,7 +320,14 @@ async fn service_status_needs_the_same_engines_lock_to_report_live_setup() {
         "config/cortex/automatic-setup-claude-agent-acp.lock":{"mode":384,"content":""}
     }));
     let lock = |name: &str| {
-        let file = fs::File::open(f.config().join("cortex").join(name)).unwrap();
+        // Do not leak the fixture's writer lock into the service child.  An
+        // inherited descriptor would keep the flock held after `active` is
+        // dropped in the parent and make the post-release assertion flaky.
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(f.config().join("cortex").join(name))
+            .unwrap();
         assert_eq!(
             unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
@@ -338,6 +346,21 @@ async fn service_status_needs_the_same_engines_lock_to_report_live_setup() {
     );
     drop(active);
     drop(writer);
+    // A read-only observer must be able to coexist with another observer.
+    // The setup writer is exclusive, so this shared probe is only possible
+    // after it has released the per-engine lock.
+    let observer = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(
+            f.config()
+                .join("cortex/automatic-setup-claude-agent-acp.lock"),
+        )
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(observer.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
+        0
+    );
     let status = f.wire("service.status", json!({})).await;
     assert_eq!(
         status["result"]["engines"],
@@ -345,6 +368,7 @@ async fn service_status_needs_the_same_engines_lock_to_report_live_setup() {
             "codex-acp":"interrupted", "claude-agent-acp":"interrupted"
         })
     );
+    drop(observer);
     let config = f.config().join("cortex");
     assert_eq!(
         fs::read_to_string(config.join("first-run-codex-acp.json")).unwrap(),
