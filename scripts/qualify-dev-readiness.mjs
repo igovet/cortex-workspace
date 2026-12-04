@@ -75,10 +75,15 @@ try {
       && !routing.deny.some(token => [model, row.routeId, engine + "/" + model, engine + "/*"].includes(token))) {
       const observedQuota = (config.quotaObserved?.[engine] ?? [])
         .map(reading => reading.percent).filter(percent => Number.isFinite(percent));
-      require(observedQuota.every(percent => percent < 100), "observed_native_quota_exhausted");
       console.log("effective catalogue=observed route=" + engine + "/" + model + " id=" + row.routeId);
       console.log("portable coordinator default=matches effort=" + effort);
-      console.log("native quota=" + (observedQuota.length ? "observed_below_limit" : "not_observed"));
+      // quotaObserved is historical usage from the settings projection. It is
+      // not an authoritative provider hold: Codex can report purchased credits
+      // while a plan window is at 100%, and the runtime's route policy resolves
+      // that live credit signal. Readiness already verified the live connection,
+      // catalogue and route/default contract above, so a stale 100% window must
+      // not reject an otherwise usable light route here.
+      console.log("native quota=" + (observedQuota.length ? "observed" : "not_observed"));
       break;
     }
     require(Date.now() < deadline, "effective_catalogue_or_default_unverified");
