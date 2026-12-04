@@ -84,6 +84,8 @@ async function mountFold(steps: string[]) {
 it("shows a read's file on its row and opens it in Code from there", async () => {
   const [read, skill] = await mountFold([detailed.read, detailed.report]);
   expect(read.tagName).toBe("DIV");
+  expect(read.textContent).not.toContain("Completed");
+  expect(read.querySelector('[role="img"][aria-label="Completed"] .i.st-ok')).not.toBeNull();
   expect(read.querySelector(".step-l")?.textContent).toBe("Read");
   const open = read.querySelector<HTMLButtonElement>("button.step-t")!;
   expect(open.textContent).toBe("src/app.ts");

@@ -56,8 +56,8 @@ it("keeps the dispatch order across history pages, links each retry to its own d
   const verification = document.querySelector<HTMLElement>(".conversation-verification")!;
   verification.querySelector<HTMLButtonElement>(".attempt-toggle")!.click(); await wait();
   expect(verification.textContent).toContain("npm run verify");
-  expect(verification.textContent).toContain("Failed");
-  expect(verification.textContent).toContain("Not run");
+  expect(verification.querySelector('.step-row [role="img"][aria-label="Failed"]')).not.toBeNull();
+  expect(verification.querySelector('.step-row [role="img"][aria-label="Not run"]')).not.toBeNull();
   verification.querySelector<HTMLButtonElement>(".step button.ev-toggle")!.click(); await wait();
   expect(verification.textContent).toContain("Retry timing assertion failed.");
   for (const row of [first, second]) {

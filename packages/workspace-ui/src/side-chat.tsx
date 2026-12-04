@@ -1,9 +1,11 @@
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, useContext, type Accessor } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, useContext, type Accessor, type JSX } from "solid-js";
 import { machineDefaults, orderedEfforts, type SessionOptions, type SideChatEntry, type SideChatPort, type TaskSettings } from "@cortex/workspace-domain";
 import { autoGrow } from "./autogrow";
 import { exceedsTextLimit, PASTE_ATTACH_CHARS, textAtSelection } from "./attachments";
 import { createAttachments, createDictation, MessageComposer, moveSideChatText, RouteBar } from "./composer";
 import { useWs, WsContext } from "./ctx";
+import { createFollow } from "./follow";
+import { Pill } from "./worker";
 import { ScreenActive } from "./freshness";
 import { I, Pop, closePop } from "./kit";
 import { ResultText } from "./result-text";
@@ -58,6 +60,19 @@ function choices(options: SessionOptions, model: string) {
   return { models, efforts: orderedEfforts(efforts.map(e => e.id)).map(id => efforts.find(e => e.id === id)!) };
 }
 
+/** Each mounted task or result history owns its reading position and follows new answers. */
+export function SideChatFeed(props: { count: number; sent: number; children: JSX.Element; result?: boolean }) {
+  let log: HTMLDivElement | undefined;
+  const feed = createFollow(() => log, () => props.count);
+  createEffect(on(() => props.sent, feed.jump, { defer: true }));
+  return <div class="sidechat-feed" classList={{ "result-questions-feed": props.result }}>
+    <div class="sidechat-log" classList={{ "result-questions": props.result }} aria-live="polite" tabIndex={0} ref={log} onScroll={() => feed.onScroll()}>
+      <div class="sidechat-entries">{props.children}</div>
+    </div>
+    <div class="sidechat-follow"><Pill follow={feed} /></div>
+  </div>;
+}
+
 export type SideChatProps = {
   taskId: string;
   port: SideChatPort;
@@ -105,7 +120,8 @@ export function SideChatPanel(props: SideChatProps) {
   const [dragged, setDragged] = createSignal<Rect | null>(null);
   const rect = () => dragged() ?? clampPlace(props.place(), view());
   const running = () => entries().some(e => e.state === "running");
-  let log: HTMLDivElement | undefined, field: HTMLTextAreaElement | undefined, box: HTMLElement | undefined, alive = true;
+  const [sent, setSent] = createSignal(0);
+  let field: HTMLTextAreaElement | undefined, box: HTMLElement | undefined, alive = true;
   let generation = 0;
   const polls = new Map<string, ReturnType<typeof setTimeout>>();
   onCleanup(() => { alive = false; });
@@ -139,7 +155,6 @@ export function SideChatPanel(props: SideChatProps) {
       for (const e of list) if (e.state === "running") follow(e.id, task);
     });
   }));
-  createEffect(on(() => entries().length, () => queueMicrotask(() => { if (log) log.scrollTop = log.scrollHeight; })));
   const onResize = () => setView(viewport());
   createEffect(() => {
     if (!isOpen()) return;
@@ -167,8 +182,12 @@ export function SideChatPanel(props: SideChatProps) {
     try {
       const reply = await props.port.ask({ taskId: task, question, ...(model() ? { model: model() } : {}), ...(effort() ? { effort: effort() } : {}) });
       if (!alive || task !== props.taskId) return;
-      if (reply.ok) { if (text() === draft) writeText(""); if (!isOpen()) return; keep(reply.entry); if (reply.entry.state === "running") follow(reply.entry.id, task); }
-      else setRefusal(reply.message || "The question could not be asked.");
+      if (!reply.ok) { setRefusal(reply.message || "The question could not be asked."); return; }
+      if (text() === draft) writeText("");
+      if (!isOpen()) return;
+      keep(reply.entry);
+      setSent(n => n + 1);
+      if (reply.entry.state === "running") follow(reply.entry.id, task);
     } finally { setSending(false); }
   };
   const clear = async () => {
@@ -253,7 +272,7 @@ export function SideChatPanel(props: SideChatProps) {
             {picker("effort", "Effort", "gauge", () => lists().efforts, effort, id => setPicked({ ...picked(), effort: id }))}
           </Show>
         </div></Show>
-        <div class="sidechat-log" ref={log} aria-live="polite">
+        <Show when={props.taskId} keyed>{_task => <SideChatFeed count={entries().length} sent={sent()}>
           <Show when={entries().length > 0} fallback={<p class="sidechat-empty">Ask about this task. Answers read the task, its reports, recent messages, its changes and files, and change nothing.</p>}>
             <For each={entries()}>{entry => <div class="sidechat-entry" data-state={entry.state}>
               <Show when={props.docked}><p class="sidechat-author">You<Show when={entry.at > 0 && Number.isFinite(new Date(entry.at).getTime())}><span>{clock(entry.at)}</span></Show></p></Show>
@@ -265,7 +284,7 @@ export function SideChatPanel(props: SideChatProps) {
               <Show when={entry.route?.model}>{m => <p class="sidechat-by">{label(props.options().models, m())}{entry.route?.effort ? ` · ${label(props.options().efforts, entry.route.effort)}` : ""}</p>}</Show>
             </div>}</For>
           </Show>
-        </div>
+        </SideChatFeed>}</Show>
         <Show when={refusal()}>{why => <p class="sidechat-why" role="alert">{why()}</p>}</Show>
         <Show when={overLimit()}><p class="sidechat-why" role="status">{limitNotice}</p></Show>
         <form class="sidechat-form" onSubmit={e => { e.preventDefault(); void send(); }}>

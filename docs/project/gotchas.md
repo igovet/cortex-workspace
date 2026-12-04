@@ -10,6 +10,12 @@ scroll height. Keep pinned decisions inside the dock: placing one between the
 feed and the dock puts it under that band when the reader scrolls up. Measure
 that state with the [rendered layout geometry gate](verification.md#cortex-workspace-local-slice-checks-no-paid-plus-container).
 
+The feed controller mounts the Latest button when following pauses. Its base
+style must display it whenever mounted because production CSS chunks can load
+in either order. Run `node packages/workspace-ui/test/feed-scroll.mjs after latest`
+to check wheel input, pointer hit testing and the return to the bottom in task,
+sprint and worker feeds, task side chat and questions about a saved result.
+
 ## Final disclosure ownership
 
 Only structured `not_verified` supplies the runtime's gap section. Matching just

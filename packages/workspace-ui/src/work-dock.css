@@ -243,6 +243,12 @@ html[data-shell="phone"] .work-folds :is(.work-fold > summary, .work-fold-link) 
     height: min(var(--work-dock-height, 64cqh), 640px, max(160px, calc(100cqh - 230px)));
   }
 }
+/* Keep room to scroll worker activity above its composer in a short stacked panel. */
+@container task-conversation (max-width: 619px) and (max-height: 580px) {
+  .work-dock:has(.dock-worker-detail .dock-w textarea) {
+    height: min(var(--work-dock-height, 76cqh), max(160px, calc(100cqh - 128px)));
+  }
+}
 .dock-empty { padding-inline: 16px; color: var(--fg-2); }
 
 /* Share the desktop tab band only when no workspace notice or task status occupies it. */

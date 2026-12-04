@@ -9,12 +9,12 @@ import {createHash} from "node:crypto";
 import {capabilities} from "../../workspace-contract/index.js";
 const root=fileURLToPath(new URL("../../../",import.meta.url));
 const label=process.argv[2]??"after", only=process.argv[3];
-if(only!==undefined&&only!=="finished"&&only!=="feeds")throw Error("Run all, finished or feeds");
+if(only!==undefined&&only!=="finished"&&only!=="feeds"&&only!=="latest")throw Error("Run all, finished, feeds or latest");
 if(!/^(before|after|final)$/.test(label))throw Error("Use before, after or final");
-const out=root+".workspace-build/feed-scroll-ui/"+label;
+const out=root+".workspace-build/feed-scroll-ui/"+label+(only==="latest"?"-latest":"");
 await mkdir(out,{recursive:true});
 const sources={};
-for(const path of ["src/store.ts","src/port/real.ts","src/follow.ts","src/session.tsx","src/tool-names.ts","src/workspace.css"])
+for(const path of ["src/store.ts","src/port/real.ts","src/follow.ts","src/session.tsx","src/tool-names.ts","src/workspace.css","src/mockup-styles.css","src/side-chat.tsx","src/result-questions.tsx","src/side-chat.css","src/work-dock.css"])
  sources[path]=createHash("sha256").update(await readFile(root+"packages/workspace-ui/"+path)).digest("hex");
 const originalFollow=`import {createEffect,createSignal} from "solid-js";
 export function createFollow(el,size){const [following,setFollowing]=createSignal(true),[missed,setMissed]=createSignal(0);let seen=size();createEffect(()=>{const n=size();if(n>seen&&!following())setMissed(m=>m+n-seen);seen=n;});const jump=()=>{setFollowing(true);setMissed(0);const b=el();if(b)b.scrollTop=0;};return{following,missed,jump,set:on=>on?jump():setFollowing(false),onScroll(){const away=(el()?.scrollTop??0)<-24;if(away&&following())setFollowing(false);else if(!away&&!following()){setFollowing(true);setMissed(0);}}};}`;
@@ -27,13 +27,13 @@ const plugins=label==="before"?[{name:"retained-pre-fix-scroll",enforce:"pre",tr
 }}]:[];
 await build({configFile:root+"packages/workspace-ui/vite.config.ts",root:root+"packages/workspace-ui",logLevel:"error",plugins,
  build:{outDir:out+"/bundle",emptyOutDir:true,rollupOptions:{input:root+"packages/workspace-ui/test/feed-scroll.html"}}});
-const seed=spawn(process.execPath,[fileURLToPath(new URL("./feed-scroll-startup.mjs",import.meta.url))],{stdio:["pipe","pipe","inherit"]});
+const seed=only ? null : spawn(process.execPath,[fileURLToPath(new URL("./feed-scroll-startup.mjs",import.meta.url))],{stdio:["pipe","pipe","inherit"]});
 let info, infoText="";
-const seedReady=new Promise((resolve,reject)=>{
+const seedReady=seed && new Promise((resolve,reject)=>{
  seed.stdout.on("data",chunk=>{infoText+=chunk;if(infoText.includes("\n")){try{info=JSON.parse(infoText.split("\n")[0]);resolve();}catch(e){reject(e);}}});
  seed.on("exit",code=>{if(!info)reject(Error("Seed service exited: "+code));});
 });
-const seedExit=new Promise(resolve=>seed.on("exit",code=>resolve(code??1)));
+const seedExit=seed && new Promise(resolve=>seed.on("exit",code=>resolve(code??1)));
 const rpc=(method,params)=>new Promise((resolve,reject)=>{
  const socket=createConnection(info.socket),id="probe",timer=setTimeout(()=>{socket.destroy();reject(Error("RPC timeout"));},15000);let data=Buffer.alloc(0);
  socket.on("error",reject);socket.on("close",()=>clearTimeout(timer));socket.on("connect",()=>{
@@ -43,7 +43,7 @@ const rpc=(method,params)=>new Promise((resolve,reject)=>{
 let server;
 try{
  await seedReady;
- await writeFile(out+"/sources.json",JSON.stringify({sources,service:"target/debug/workspace-service",label},null,2));
+ await writeFile(out+"/sources.json",JSON.stringify({sources,service:seed?"target/debug/workspace-service":null,label},null,2));
  server=createServer(async(req,res)=>{
   try{
    if(req.url==="/fixture"){res.setHeader("Content-Type","application/json");res.end(JSON.stringify({projectId:info.projectId,taskCount:Object.keys(info.tasks).length}));return;}
@@ -64,5 +64,5 @@ try{
  process.exitCode=await new Promise((resolve,reject)=>{child.on("error",reject);child.on("exit",code=>resolve(code??1));});
 }finally{
  if(server)await new Promise(resolve=>server.close(resolve));
- seed.stdin.end("\n");const code=await seedExit;if(code!==0)process.exitCode=code;
+ if(seed){seed.stdin.end("\n");const code=await seedExit;if(code!==0)process.exitCode=code;}
 }

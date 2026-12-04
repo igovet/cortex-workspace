@@ -118,17 +118,17 @@ function MessageBubble(props: { m: Accessor<Message>; item: Activity; workerActi
   </div>;
 }
 
-function commandStatus(a: Activity): { tone: string; icon?: string; spin?: boolean; text: string } {
+function commandStatus(a: Activity): { tone: string; icon: string; spin?: boolean; text: string } | undefined {
   const c = a.command!, took = c.took ? `, ${c.took}` : "";
   switch (c.state) {
     case "running": return { tone: "st-run", icon: "loader", spin: true, text: "Running" };
-    case "stopping": return { tone: "st-warn", icon: "loader", spin: true, text: "Stop requested" };
+    case "stopping": return { tone: "st-warn", icon: "pause", text: "Stop requested" };
     case "stopped": return { tone: "st-idle", icon: "stop", text: c.reason ? `Stopped: ${c.reason}` : "Stopped" };
     // An exit code nobody reported is left out, never filled in.
     case "passed": return { tone: "st-ok", icon: "check-circle", text: `Passed${c.exit === null ? "" : `, exit ${c.exit}`}${took}` };
     case "failed": return { tone: "st-bad", icon: "x-circle", text: `Failed${c.exit === null ? "" : `, exit ${c.exit}`}${took}` };
     // The engine ran it itself and reported no outcome; saying nothing is truer than a label nobody can act on.
-    case "native": return { tone: "", text: "" };
+    case "native": return undefined;
   }
 }
 
@@ -155,19 +155,20 @@ function ActivityStep(props: { a: Activity; w: Worker; state: OpenState; onStopC
   const a = () => props.a;
   const view = createMemo(() => viewOfActivity(a()));
   const failed = () => stepFailed(a());
-  const hasExtra = () => !!a().rows || a().command?.state === "running" || (!displayStep(a().args) && !!(a().diff?.lines.length || a().command?.tail));
+  const hasExtra = () => !!a().rows || !!a().note || !!a().refusal || !!status() || (!displayStep(a().args) && !!(a().diff?.lines.length || a().command?.tail));
   const status = () => a().command && !(isFinished(props.w) && (a().command?.state === "running" || a().command?.state === "stopping")) ? commandStatus(a()) : null;
-  return <StepRow view={view()} taskId={props.w.taskId} tone={failed() ? "st-bad" : !isFinished(props.w) && a().command?.state === "running" ? "st-run" : undefined} icon={failed() ? "alert" : undefined} hasExtra={hasExtra()} state={props.state} stateKey={`step:${a().sequence}`} args={a().args} output={a().output}
+  return <StepRow view={view()} taskId={props.w.taskId} hasExtra={hasExtra()} state={props.state} stateKey={`step:${a().sequence}`} args={a().args} output={a().output}
     editRef={a().kind === "edit" && a().diff && props.w.runtimeAttemptId ? { eventId: a().sequence, attemptId: props.w.runtimeAttemptId! } : undefined}
     editLines={a().diff?.lines} tail={a().command?.tail || undefined} active={!isFinished(props.w)} pending={a().command?.state === "running" || a().command?.state === "stopping"}
     commandRef={a().commandOutputRef} fallbackCommand={a().command ? view().target || undefined : undefined}
-    extra={<StepExtra a={a()} w={props.w} onStopCommand={props.onStopCommand} recorded={hasRecordedDetail(view())} />}
-    status={a().note || a().refusal || a().diff || status()?.text ? <>
-      <Show when={a().note}><span class="st st-ok"><I n="check-circle" s={12} /><ToolWords text={a().note} taskId={props.w.taskId} inert /></span></Show>
-      <Show when={a().refusal}>{code => <span class="st st-bad">Refused: {refusalReason(code())}</span>}</Show>
-      <Show when={a().diff}>{d => <span class="tnum"><span class="add">+{d().add}</span> <span class="del">−{d().del}</span></span>}</Show>
-      <Show when={status()?.text}><span class={`st ${status()!.tone}`}><Show when={status()!.icon}><I n={status()!.icon!} s={12} class={status()!.spin ? "spin" : undefined} /></Show>{status()!.text}</span></Show>
-    </> : undefined} />;
+    outcome={a().refusal ? { text: "Refused", icon: "stop", tone: "st-bad" } : status() ?? (failed() ? { text: "Failed", icon: "x-circle", tone: "st-bad" } : undefined)}
+    extra={<>
+      <Show when={status()}>{state => <div class="cap">{maskSecrets(state().text)}</div>}</Show>
+      <Show when={a().note}><div class="cap"><ToolWords text={a().note} taskId={props.w.taskId} /></div></Show>
+      <Show when={a().refusal}>{code => <div class="st-bad">Refused: {refusalReason(code())}</div>}</Show>
+      <StepExtra a={a()} w={props.w} onStopCommand={props.onStopCommand} recorded={hasRecordedDetail(view())} />
+    </>}
+    status={a().diff ? <span class="tnum"><span class="add">+{a().diff!.add}</span> <span class="del">−{a().diff!.del}</span></span> : undefined} />;
 }
 
 /** Consecutive tool steps as one block, collapsed until the owner opens it. */
@@ -790,7 +791,17 @@ export function WorkerPane(props: { model: Accessor<SessionModel>; pick: string;
     if (legacy.length) result.push({ id: null, commands: legacy, ordinal: 0 });
     return result;
   };
-  const commandRow = (c: NonNullable<ReturnType<typeof session>["verificationCommands"]>[number]) => <div class="chk"><I n={c.command?.state === "passed" ? "check" : c.command?.state === "running" ? "circle" : "x"} s={14} /><code>{c.text}</code><span class="src">{c.command?.state === "failed" ? `Failed, exit ${c.command.exit}` : c.command?.state === "passed" ? "Passed" : c.command?.state}</span></div>;
+  const verificationRows = createOpenState();
+  const commandRow = (activity: Activity) => {
+    const status = activity.command && commandStatus(activity);
+    const outcome = activity.command?.reason === "native_verification_sandbox_unavailable" && activity.command.exit === null
+      ? { text: "Not run", icon: "stop", tone: "st-idle" } : status;
+    return <StepRow view={viewOfActivity(activity)} taskId={m().view.id} state={verificationRows}
+      stateKey={JSON.stringify([m().view.id, activity.verificationRun, activity.sequence])} outcome={outcome}
+      commandRef={activity.commandOutputRef} fallbackCommand={activity.text} args={activity.args} output={activity.output} tail={activity.command?.tail || undefined}
+      pending={activity.command?.state === "running" || activity.command?.state === "stopping"}
+      extra={<Show when={outcome}>{result => <div class="cap">{maskSecrets(result().text)}</div>}</Show>} />;
+  };
   const commandSlots = (commands: Activity[]) => {
     const slots: Activity[][] = [];
     const byIndex = new Map<number, Activity[]>();
@@ -820,7 +831,7 @@ export function WorkerPane(props: { model: Accessor<SessionModel>; pick: string;
       <div class="d-scroll">
         <Show when={check().checks.length > 0} fallback={<div class="res-sec"><div class="res-h">Planned checks</div>
           <Show when={session().verification.length > 0} fallback={<div class="cap muted">{ws.t("noneRecorded")}</div>}>
-            <For each={session().verification}>{c => <div class="chk"><I n="circle" s={14} class="faint" /><code>{c}</code><span class="src">Not run</span></div>}</For>
+            <For each={session().verification}>{c => <div class="chk"><span role="img" aria-label="Not run" data-tooltip=""><I n="circle" s={14} class="faint" /></span><code>{c}</code></div>}</For>
           </Show></div>}>
           <div class="res-sec"><div class="res-h">Checks</div><For each={check().checks}>{c => <div class="chk"><I n={CHECK_ICON[c.outcome].icon} s={14} class={CHECK_ICON[c.outcome].tone} /><code>{c.name}</code><span class="src">{checkSource(c, ws.t("unsourcedCheck"))}</span></div>}</For></div>
         </Show>

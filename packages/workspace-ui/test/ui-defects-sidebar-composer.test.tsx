@@ -92,7 +92,14 @@ it("groups verification commands by recorded run and keeps unidentified history 
   await settle();
   const panel = all(".res-sec").find(e => e.textContent?.includes("Verification commands"))!;
   expect(panel.textContent).toContain("Latest run");
-  expect(panel.querySelectorAll(":scope > .chk")).toHaveLength(2);
+  const commands = panel.querySelectorAll<HTMLButtonElement>(":scope > .step .step-row");
+  expect(commands).toHaveLength(2);
+  for (const command of panel.querySelectorAll(".step-row")) {
+    expect(command.textContent).not.toContain("Passed");
+    expect(command.querySelector('[aria-label="Passed, exit 0"]')).not.toBeNull();
+  }
+  commands[0].click(); await settle();
+  expect(panel.querySelector(".step-sub")?.textContent).toContain("Passed, exit 0");
   const attempts = panel.querySelector<HTMLElement>("details > summary");
   expect(attempts?.textContent).toContain("Earlier attempts (1)");
   const histories = [...panel.querySelectorAll<HTMLDetailsElement>(":scope > details")].filter(d => d.querySelector("summary")?.textContent?.startsWith("Earlier run"));

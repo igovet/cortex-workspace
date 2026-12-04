@@ -155,7 +155,7 @@ it("says why the runtime refused a change, in words, on the failed row", async (
   expect(fold.entry.text).toBe("Edited 1 file, 1 tool call needs attention");
   await mount(world([fold.entry]));
   await openFold();
-  const plan = stepRow("Edit failed");
+  const plan = stepRow("Edit");
   expect(plan.tagName).toBe("BUTTON");
   expect(plan.querySelector(".i.st-bad")).not.toBeNull();
   expect(plan.querySelector(".i-chevron-right")).not.toBeNull();

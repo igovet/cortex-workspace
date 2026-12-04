@@ -661,7 +661,7 @@ body .task-body.live, body[data-tab="workers"] .task-body.live { grid-template-c
 .typing .tick { width: 6px; height: 14px; background: var(--fg-2); animation: blink 1.1s steps(2, start) infinite; }
 @keyframes blink { to { visibility: hidden; } }
 .dock-w { position: relative; flex: none; z-index: 4; width: 100%; max-width: 942px; margin: 0 auto; padding: 0 29px 12px; }
-.new-pill { display: none; align-items: center; gap: 5px; width: max-content; height: 26px; margin: 0 auto 8px; padding: 0 10px; border-radius: 13px; background: var(--primary); color: var(--primary-fg); font-size: var(--t-cap); font-weight: 500; }
+.new-pill { display: inline-flex; align-items: center; gap: 5px; width: max-content; height: 26px; margin: 0 auto 8px; padding: 0 10px; border-radius: 13px; background: var(--primary); color: var(--primary-fg); font-size: var(--t-cap); font-weight: 500; }
 body[data-filter="messages"] [data-k]:not([data-k~="messages"]),
 body[data-filter="tools"] [data-k]:not([data-k~="tools"]),
 body[data-filter="commands"] [data-k]:not([data-k~="commands"]),

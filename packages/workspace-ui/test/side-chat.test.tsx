@@ -108,6 +108,31 @@ describe("side chat placement", () => {
 });
 
 describe("side chat panel", () => {
+  it("resumes following on send and starts the next task at its own latest exchange", async () => {
+    const { port } = fakePort([entry("saved", "done")]);
+    const { holder, setTask } = mount(port);
+    await tick();
+    const log = holder.querySelector<HTMLElement>(".sidechat-log")!;
+    Object.defineProperties(log, { scrollHeight: { value: 800 }, clientHeight: { value: 200 } });
+    const readEarlier = () => {
+      log.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -120 }));
+      log.scrollTop = 320;
+      log.dispatchEvent(new Event("scroll"));
+      expect(holder.querySelector(".new-pill")?.textContent).toBe("Latest");
+    };
+    readEarlier();
+    type("Another question");
+    button("Ask").click();
+    await tick();
+    expect(log.scrollTop).toBe(600);
+    expect(holder.querySelector(".new-pill")).toBeNull();
+    readEarlier();
+    setTask("task-2");
+    await tick();
+    expect(holder.querySelector(".sidechat-log")).not.toBe(log);
+    expect(holder.querySelector(".new-pill")).toBeNull();
+  });
+
   it.each([false, true])("keeps large text in side chat until the owner moves it (phone=%s)", async phone => {
     const fake = fakePort();
     const moved = vi.fn((_text: string, beforeMove: () => void) => { beforeMove(); return undefined; });

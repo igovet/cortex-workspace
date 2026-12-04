@@ -21,7 +21,7 @@ function editOf(item: Activity) {
   if (!path) return null;
   const diff = (view.detail && editDiff(view.detail)) || item.diff;
   const failed = stepFailed(item);
-  const label = failed ? "Edit failed" : item.kind === "edit" && ["Edited", "Deleted", "Created directory"].includes(item.text) ? item.text
+  const label = failed ? "Edit" : item.kind === "edit" && ["Edited", "Deleted", "Created directory"].includes(item.text) ? item.text
     : view.detail?.status === "completed" ? "Edited" : "Edit";
   return { path, label, diff, failed };
 }
@@ -67,7 +67,7 @@ function AttemptEvidence(props: { w: Worker; state: OpenState; scope: string }) 
     <Show when={next()}><button type="button" class="lnk attempt-earlier" disabled={reading()} onClick={() => void more()}>{reading() ? "Loading earlier activity…" : error() ? "Retry earlier activity" : "Show earlier activity"}</button></Show>
     <Show when={error()}><div role="alert" class="cap st-warn">{error()}</div></Show>
     <Keyed each={steps()} by={row => String(row.item.sequence)}>{row => <>
-      <Show when={row().edit}>{edit => <RecordedEditStep path={edit().path} label={edit().label} tone={edit().failed ? "st-bad" : undefined}
+      <Show when={row().edit}>{edit => <RecordedEditStep path={edit().path} label={edit().label} failed={edit().failed}
         editRef={row().item.kind === "edit" && row().item.diff && props.w.runtimeAttemptId ? { eventId: row().item.sequence, attemptId: props.w.runtimeAttemptId } : viewOfActivity(row().item).detail?.callId ? { callId: viewOfActivity(row().item).detail!.callId! } : undefined}
         add={edit().diff?.add} del={edit().diff?.del} lines={edit().diff?.lines} taskId={props.w.taskId} state={props.state}
         stateKey={props.scope + ":edit:" + row().item.sequence} />}</Show>

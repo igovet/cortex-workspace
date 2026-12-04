@@ -180,6 +180,19 @@ export function RecordedData(props: { input?: string; output?: string }) {
   </div></Show>;
 }
 
+type ToolOutcome = { text: string; icon: string; tone: string; spin?: boolean };
+
+function OutcomeIcon(props: { state: ToolOutcome; icon?: string; size?: 12 | 14 }) {
+  return <span class="step-outcome" role="img" aria-label={maskSecrets(props.state.text)} data-tooltip=""><I n={props.icon ?? props.state.icon} s={props.size ?? 12}
+    class={props.state.tone + (props.state.spin ? " spin" : "")} /></span>;
+}
+
+function batchIcon(outcome: string, failed: boolean): ToolOutcome {
+  if (failed) return { text: maskSecrets(outcome), icon: "x-circle", tone: "st-bad" };
+  const icon = ({ Returned: "check-circle", "More pages": "file", "Read image separately": "file", Deferred: "clock", "Did not run": "stop" } as Record<string, string>)[outcome] ?? "question";
+  return { text: outcome, icon, tone: outcome === "Returned" ? "st-ok" : "st-warn" };
+}
+
 function BatchDetail(props: { step: DisplayStep; taskId: string; input?: string; output?: string; pending: boolean }) {
   const file = useOpenFile(() => props.taskId);
   const items = createMemo(() => batchMembers({ ...props.step, input: props.input, output: props.output }));
@@ -187,11 +200,10 @@ function BatchDetail(props: { step: DisplayStep; taskId: string; input?: string;
     <Show when={items().length} fallback={<div class="cap">{props.pending ? "Waiting for read details…" : "Individual read details were not recorded."}</div>}>
       <ul class="ws-batch-steps" aria-label="Batch reads">
         <For each={items()}>{member => <li>
-          <span class="ws-batch-action">{maskSecrets(member.action)}</span>
+          <span class="ws-batch-action"><OutcomeIcon state={batchIcon(member.outcome, member.failed)} />{maskSecrets(member.action)}</span>
           <Show when={member.path} fallback={<span class="ws-member-target"><Show when={member.reportId} fallback={<code><ToolWords text={member.target} taskId={props.taskId} /></code>}>{id => <ToolReport id={id()} taskId={props.taskId} />}</Show></span>}>{path =>
             <button type="button" class="lnk ws-batch-path" onClick={() => void file.open(path())}>{isProjectRoot(path()) ? PROJECT_ROOT : maskSecrets(path())}</button>
           }</Show>
-          <span class={member.failed ? "st-bad" : "ws-batch-result"}><ToolWords text={member.outcome} taskId={props.taskId} /></span>
         </li>}</For>
       </ul>
     </Show>
@@ -408,7 +420,7 @@ function HistoricalEdit(props: { taskId: string; path: string; reference?: EditD
 }
 
 /** Edits reveal historical lines and use the path menu for navigation. Other tools reveal their recorded evidence. */
-export function StepRow(props: { view: StepView; taskId: string; tone?: string; icon?: string; status?: JSX.Element; editLines?: string[]; editRef?: EditDiffRef; content?: () => JSX.Element; extra?: JSX.Element; hasExtra?: boolean; args?: string; output?: string; tail?: string; active?: boolean; pending?: boolean; commandRef?: CommandOutputRef; fallbackCommand?: string; state: OpenState; stateKey: string }) {
+export function StepRow(props: { view: StepView; taskId: string; outcome?: ToolOutcome; status?: JSX.Element; editLines?: string[]; editRef?: EditDiffRef; content?: () => JSX.Element; extra?: JSX.Element; hasExtra?: boolean; args?: string; output?: string; tail?: string; active?: boolean; pending?: boolean; commandRef?: CommandOutputRef; fallbackCommand?: string; state: OpenState; stateKey: string }) {
   const open = () => props.state.is(props.stateKey);
   const detail = () => props.view.detail;
   const detailId = createUniqueId();
@@ -423,13 +435,25 @@ export function StepRow(props: { view: StepView; taskId: string; tone?: string; 
   const label = () => {
     if (props.view.kind === "shell" && props.view.label === "Shell" && detail()?.status === "completed" && !detailFailed(detail())) return "Ran";
     if (editPath() && props.view.label === "Edit") {
-      if (detailFailed(detail())) return "Edit failed";
+      if (detailFailed(detail())) return "Edit";
       if (detail()?.status === "completed") return "Edited";
     }
     return report() && props.view.label.endsWith(": " + report()) ? props.view.label.slice(0, -report()!.length - 2) : props.view.label;
   };
+  const outcome = (): ToolOutcome | undefined => {
+    if (props.outcome) return props.outcome;
+    if (detailFailed(detail())) return { text: "Failed", icon: "x-circle", tone: "st-bad" };
+    if (detail()?.batchNotice) return { text: "More to read", icon: "alert", tone: "st-warn" };
+    switch (detail()?.status) {
+      case "completed": return { text: "Completed", icon: "check-circle", tone: "st-ok" };
+      case "in_progress": return props.active === false ? undefined : { text: "Running", icon: "loader", tone: "st-run", spin: true };
+      case "pending": return props.active === false ? undefined : { text: "Pending", icon: "clock", tone: "st-idle" };
+    }
+  };
   const row = () => <>
-    <I n={props.icon ?? props.view.icon} s={14} class={props.tone ?? "faint"} />
+    <Show when={outcome()} fallback={<I n={props.view.icon} s={14} class="faint" />}>{state =>
+      <OutcomeIcon state={state()} size={14} icon={state().tone === "st-ok" ? props.view.icon : state().icon} />
+    }</Show>
     <span class="step-l"><ToolWords text={label()} taskId={props.taskId} inert /></span>
     <Show when={report()}>{id => <span class="step-t"><ToolReport id={id()} taskId={props.taskId} inert /></span>}</Show>
     <Show when={props.view.target && props.view.target !== report()}>
@@ -437,9 +461,6 @@ export function StepRow(props: { view: StepView; taskId: string; tone?: string; 
         <FileContext path={detail()!.path!} source={file.source}><button class="lnk step-t" onClick={() => void file.open(detail()?.path)} aria-label={`Open ${maskSecrets(props.view.target)} in Code`}>{maskSecrets(props.view.target)}</button></FileContext>
       </Show>
     </Show>
-    <Show when={detail()?.batchNotice && !detailFailed(detail())}><span class="step-r">More to read</span></Show>
-    <Show when={!detail()?.batchNotice && !detailFailed(detail()) && detail()?.status === "completed" && !props.view.detail?.oldText && !props.view.detail?.newText && props.status === undefined}><span class="step-r">Completed</span></Show>
-    <Show when={detailFailed(detail())}><span class="step-r st-bad">Failed</span></Show>
     <Show when={props.status}><span class="step-r">{props.status}</span></Show>
   </>;
   const toggle = () => <button type="button" class="ev-toggle step-row" aria-expanded={open()} aria-controls={open() ? detailId : undefined} onClick={() => props.state.toggle(props.stateKey)}>
@@ -481,9 +502,9 @@ export function StepRow(props: { view: StepView; taskId: string; tone?: string; 
 type EvidenceStepProps = { taskId: string; state: OpenState; stateKey: string };
 
 /** A worker's result can name an edited path and counts even when no historical lines were retained. */
-export function RecordedEditStep(props: EvidenceStepProps & { path: string; add?: number; del?: number; lines?: string[]; editRef?: EditDiffRef; label?: string; tone?: string }) {
+export function RecordedEditStep(props: EvidenceStepProps & { path: string; add?: number; del?: number; lines?: string[]; editRef?: EditDiffRef; label?: string; failed?: boolean }) {
   return <StepRow view={{kind: "edit", label: props.label ?? "Edited", icon: "pencil", target: props.path, detail: {path: props.path}}}
-    taskId={props.taskId} state={props.state} stateKey={props.stateKey} tone={props.tone} editLines={props.lines} editRef={props.editRef}
+    taskId={props.taskId} state={props.state} stateKey={props.stateKey} outcome={props.failed ? {text: "Failed", icon: "x-circle", tone: "st-bad"} : undefined} editLines={props.lines} editRef={props.editRef}
     status={props.add !== undefined && props.del !== undefined ? <EditCounts add={props.add} del={props.del} /> : undefined} />;
 }
 
@@ -494,9 +515,10 @@ export function VerificationStep(props: EvidenceStepProps & { check: Check; acti
   const ref = () => props.activity?.commandOutputRef ?? detail()?.commandOutputRef;
   const command = () => detail()?.command ?? (props.activity?.command && !isToolName(props.activity.text) ? props.activity.text : undefined) ?? commandLine(check().command);
   const recordedOutput = () => detail()?.output ?? props.activity?.output ?? check().output;
-  const label = () => check().running ? "Running" : command() && (check().outcome === "failed" || check().outcome === "passed") ? "Ran" : "Check";
+  const label = () => check().running ? "Shell" : command() && (check().outcome === "failed" || check().outcome === "passed") ? "Ran" : "Check";
   const outcome = () => check().running ? "Running" : ({ passed: "Passed", failed: "Failed", not_run: "Not run", unverified: "Unverified" })[check().outcome];
   const body = () => <div class="ws-step-detail">
+    <div>{outcome()}<Show when={check().source}> · {check().source === "runtime" ? "Recorded by runtime" : "Reported by worker"}</Show></div>
     <Show when={command() && check().name !== command()}><div><ToolWords text={check().name} taskId={props.taskId} /></div></Show>
     <Show when={check().cwd}><div>Directory <code>{maskSecrets(check().cwd!)}</code></div></Show>
     <Show when={!ref() && command()}>{text => <RecordedText raw full label="Input" text={maskSecrets(text())} missing="" />}</Show>
@@ -511,9 +533,8 @@ export function VerificationStep(props: EvidenceStepProps & { check: Check; acti
   </div>;
   return <StepRow view={{ kind: "shell", label: label(), icon: "terminal", target: command() ?? check().name, detail: null }}
     taskId={props.taskId} state={props.state} stateKey={props.stateKey} content={body}
-    status={<span class={check().outcome === "failed" ? "st-bad" : undefined}>{outcome()}
-      <Show when={check().source}> · {check().source === "runtime" ? "Recorded by runtime" : "Reported by worker"}</Show>
-    </span>} />;
+    outcome={{ text: outcome(), icon: check().running ? "loader" : ({ passed: "check-circle", failed: "x-circle", not_run: "stop", unverified: "question" })[check().outcome],
+      spin: !!check().running, tone: check().running ? "st-run" : ({ passed: "st-ok", failed: "st-bad", not_run: "st-idle", unverified: "st-warn" })[check().outcome] }} />;
 }
 
 /** A turn's tool calls as one collapsed line that opens on its steps. The same block in Conversation and in a worker's feed. */
@@ -540,7 +561,7 @@ export function TextSteps(props: { steps: string[]; taskId: string; view: (step:
     const step = () => steps().get(id) ?? "";
     const detail = createMemo(() => displayStep(step()));
     const diff = createMemo(() => { const d = detail(); return d ? editDiff(d) : null; });
-    return <StepRow view={props.view(step())} taskId={props.taskId} tone={detailFailed(detail()) ? "st-bad" : undefined} state={props.state} stateKey={`${props.scope}:${id}`}
+    return <StepRow view={props.view(step())} taskId={props.taskId} state={props.state} stateKey={`${props.scope}:${id}`}
       status={diff() ? <EditCounts add={diff()!.add} del={diff()!.del} /> : undefined} />;
   }}</For>;
 }

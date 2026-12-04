@@ -7,7 +7,11 @@
 .sidechat:focus { outline: none; }
 .sidechat-route { display: flex; gap: 4px; flex: none; padding: 6px 8px 0; }
 .sidechat-route .sel { min-width: 0; max-width: 60%; }
-.sidechat-log { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px; display: flex; flex-direction: column; gap: 12px; user-select: text; }
+.sidechat-feed { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.sidechat-follow { position: relative; flex: none; }
+.sidechat-follow > .pill-band { position: absolute; bottom: 100%; inset-inline: 16px; margin: 0; }
+.sidechat-log { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px; overflow-anchor: none; user-select: text; }
+.sidechat-entries { display: flex; flex-direction: column; gap: 12px; }
 .sidechat-empty { margin: 0; font-size: var(--t-sec); color: var(--fg-3); }
 .sidechat-entry { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .sidechat-entry > p { margin: 0; font-size: var(--t-sec); white-space: pre-wrap; overflow-wrap: anywhere; }

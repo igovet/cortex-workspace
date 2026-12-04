@@ -55,7 +55,7 @@ it("shows paged batch reads without a failure and still names failed siblings", 
   for (const row of rows) row.click();
   await settle();
   const steps = rows.map(row => row.closest(".step")!);
-  expect(rows[0].textContent).toContain("More to read");
+  expect(rows[0].querySelector('[role="img"][aria-label="More to read"]')).not.toBeNull();
   expect(steps[0].textContent).toContain("More pages to read (1).");
   expect(steps[0].querySelector(".st-bad")).toBeNull();
   expect(steps[1].textContent).toContain("Results retained for a separate read (1).");
@@ -74,6 +74,26 @@ it("only animates an unfinished tool run while its worker is not terminal", asyn
   state.workers[0].status = "cancelled";
   p.emit(projection("2", structuredClone(state))); await settle();
   expect(fold.querySelector(".spin")).toBeNull();
+});
+
+it("keeps the command and one state icon on a collapsed worker row", async () => {
+  const cases = [
+    ["running", "Running", "loader"], ["stopping", "Stop requested", "pause"],
+    ["stopped", "Stopped", "stop"], ["passed", "Passed, exit 0", "terminal"],
+    ["failed", "Failed, exit 1", "x-circle"], ["native", "", "terminal"],
+  ] as const;
+  const state = working("Command states");
+  state.workers = [live(cases.map(([state], i) => ({ sequence: i + 1, kind: "command", text: "npm test", at: null,
+    command: { state, exit: state === "passed" ? 0 : state === "failed" ? 1 : null, took: null, reason: null, tail: "" } })))];
+  await mount(`/m/${LOCAL_MACHINE_ID}/t/t/workers/w`, state);
+  document.querySelector<HTMLButtonElement>(".stream button.fold")!.click(); await settle();
+  const rows = [...document.querySelectorAll<HTMLElement>(".stream .step-row")];
+  expect(rows).toHaveLength(cases.length);
+  for (const [i, [, label, icon]] of cases.entries()) {
+    expect(rows[i].querySelector(".step-outcome")?.getAttribute("aria-label") ?? "").toBe(label);
+    expect(rows[i].querySelector(".i-" + icon)).not.toBeNull();
+    expect(rows[i].textContent).not.toMatch(/Running|Stop requested|Stopped|Passed|Failed|exit/);
+  }
 });
 
 it("stops stale tool and command indicators when the worker becomes terminal", async () => {
@@ -249,7 +269,7 @@ it.each(["Conversation", "worker", "coordinator activity"])("shows recorded deta
   expect(details[6]).toContain("Read report");
   expect(details[6]).not.toContain("r_1");
   expect(rows[6].parentElement!.querySelector('.ws-member-target [aria-haspopup="dialog"]')).toBeNull();
-  expect(details[6]).toContain("Result unknown");
+  expect(rows[6].parentElement!.querySelector('.ws-batch-action [aria-label="Result unknown"]')).not.toBeNull();
   expect(details[6]).not.toContain("report_id");
   for (const index of [5, 6]) {
     const button = [...rows[index].parentElement!.querySelectorAll("button")].find(b => b.textContent === "Show recorded data")!;
@@ -278,6 +298,11 @@ it.each(["Conversation", "worker"])("opens a confirmed batch report in %s and le
   document.querySelector<HTMLButtonElement>("button.step-row")!.click(); await settle();
   const members = [...document.querySelectorAll(".ws-batch-steps li")];
   expect(members).toHaveLength(2);
+  for (const member of members) {
+    const outcome = member.querySelector('[role="img"]')?.getAttribute("aria-label");
+    expect(outcome).toBeTruthy();
+    expect(member.textContent).not.toContain(outcome);
+  }
   expect(members.map(m => m.textContent?.match(/r_[0-9a-f]{12}/g))).toEqual([null, null]);
   expect(members[1].querySelector('[aria-haspopup="dialog"]')).toBeNull();
   const link = members[0].querySelector<HTMLAnchorElement>('[aria-haspopup="dialog"]')!;
@@ -415,6 +440,8 @@ it.each(["coordinator", "worker"])("opens historical edit and command independen
   const scope = document.querySelector(role === "worker" ? ".stream" : ".timeline")!;
   scope.querySelector<HTMLButtonElement>("button.fold")!.click(); await settle();
   const [edit, run] = scope.querySelectorAll<HTMLButtonElement>("button.step-row");
+  expect(run.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe(role === "worker" ? "Passed, exit 0" : "Completed");
+  expect(run.textContent).not.toMatch(/Passed|Completed|exit 0/);
   const target = edit.querySelector<HTMLElement>(".step-t")!;
   target.click(); run.click(); await settle();
   expect(scope.querySelector(".ws-out.diff")?.textContent).toContain("+    self.base_ms * scale");

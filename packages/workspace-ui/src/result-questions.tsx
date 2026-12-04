@@ -7,7 +7,7 @@ import { useWs } from "./ctx";
 import type { SessionModel } from "./session-model";
 import { changesOffered, stale } from "./review-model";
 import { ResultText } from "./result-text";
-import { sideChatReason } from "./side-chat";
+import { SideChatFeed, sideChatReason } from "./side-chat";
 
 type Attempt = { pending: boolean; question: string; requestId: string };
 export type ResultChatTarget = ResultBinding & { version: number };
@@ -118,10 +118,12 @@ export function ResultChat(props: { target: Accessor<ResultChatTarget>; model: A
     if (reason) setMoveError(reason);
   };
   const tooLong = () => exceedsTextLimit(text(), PASTE_ATTACH_CHARS);
+  const [sent, setSent] = createSignal(0);
   const send = async () => {
     if (!available() || !text().trim() || tooLong() || q.pending()) return;
     const value = text(), k = key(), saved = draft.snapshot();
     if (await q.ask(value, saved?.version)) {
+      if (key() === k) setSent(n => n + 1);
       if (saved) saved.confirm();
       else if (ws.drafts.get(k) === value) { ws.drafts.delete(k); if (key() === k) setFallback(""); }
     }
@@ -134,14 +136,14 @@ export function ResultChat(props: { target: Accessor<ResultChatTarget>; model: A
     <header class="sidechat-head"><strong class="sidechat-title">{label()}</strong>
       <Show when={props.generalChat}><button type="button" class="lnk" onClick={props.generalChat}>Task side chat</button></Show>
     </header>
-    <div class="sidechat-log result-questions" aria-live="polite">
+    <Show when={q.key()} keyed>{_binding => <SideChatFeed result count={q.entries().length} sent={sent()}>
       <For each={q.entries()}>{entry => <article class="sidechat-entry"><p class="sidechat-author">You</p><p class="sidechat-q">{entry.question}</p>
         <Show when={entry.state === "done"}><div class="sidechat-a"><ResultText breaks text={entry.answer ?? ""} /></div></Show>
         <Show when={entry.state === "running"}><p role="status">Answering…</p></Show>
         <Show when={entry.state === "failed" || entry.state === "interrupted"}><p>{sideChatReason(entry)}</p></Show>
         <Show when={canRequestChanges() && suggestsEdit(entry.question)}><button type="button" class="btn btn-line btn-sm" onClick={() => stageChange(entry.question)}>Draft these changes…</button></Show>
       </article>}</For>
-    </div>
+    </SideChatFeed>}</Show>
     <Show when={q.error()}><p role="alert">{q.error()} <button type="button" class="lnk" onClick={q.retry}>{ws.t("resultQuestionsRefresh")}</button></p></Show>
     <Show when={!available()}><p role="status">{ws.t("resultQuestionsUnavailable")}</p></Show>
     <Show when={moveError()}><p role="alert">{moveError()}</p></Show>

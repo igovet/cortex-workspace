@@ -25,7 +25,7 @@ await main(async () => {
     "const hit=y=>{const e=document.elementFromPoint(x,y);return !!e&&b.contains(e);};const ys=[D.top+1,D.top+8,(D.top+D.bottom)/2,D.bottom-2].filter(y=>y>D.top&&y<Math.min(D.bottom,innerHeight));" +
     "const P=band&&band.getClientRects().length?band.getBoundingClientRect():null;" +
     "return {feedBottom:Math.round(B.bottom*10)/10,dockTop:Math.round(D.top*10)/10,gap:Math.round((D.top-B.bottom)*10)/10,scrollbar:b.offsetWidth-b.clientWidth,belowPoints:ys.length,feedBelow:ys.filter(hit).length,band:P?{top:Math.round(P.top),bottom:Math.round(P.bottom),scrollbarClear:hit((P.top+P.bottom)/2),background:getComputedStyle(band).backgroundColor,through:(()=>{const e=document.elementFromPoint(P.left+8,(P.top+P.bottom)/2);return !!e&&b.contains(e);})()}:null,bottom:Math.round((b.scrollHeight-b.clientHeight-b.scrollTop)*10)/10,pill:!!d.querySelector('.new-pill')?.getClientRects().length};");
-  const geometryOk = (g, scrollbar = true) => Math.abs(g.gap) <= 1 && g.feedBottom <= g.dockTop + .05 && g.belowPoints >= 2 && g.feedBelow === 0 && (!scrollbar || g.scrollbar > 0) && (!g.band || g.band.scrollbarClear || !scrollbar) &&
+  const geometryOk = g => Math.abs(g.gap) <= 1 && g.feedBottom <= g.dockTop + .05 && g.belowPoints >= 2 && g.feedBelow === 0 && (!g.band || g.band.scrollbarClear) &&
     (!g.band || (g.band.through && /^(transparent|rgba\(0, 0, 0, 0\))$/.test(g.band.background)));
 
   async function streamTest(name) {
@@ -188,7 +188,7 @@ await main(async () => {
     // (v) scrolled up, the tall card runs on behind the dock: below the dock's top edge, beside, between and under the workers
     // bar and the composer and at the composer's corner, the dock's own surface is what is there, never a feed entry.
     out.covered = await js("const d=document.querySelector('.task-panel .dock'),c=d.querySelector('.composer'),t=d.querySelector('.ws-team'),f=document.querySelector('.timeline'),col=f.firstElementChild.getBoundingClientRect(),D=d.getBoundingClientRect(),C=c.getBoundingClientRect(),T=t?t.getBoundingClientRect():null,mx=(C.left+C.right)/2,my=(C.top+C.bottom)/2;" +
-      "const pts=[[C.left-6,my],[C.right+6,my],[mx,C.bottom+4],[C.left+2,C.top+2],[C.right-2,C.bottom-2],[col.left+30,D.top+3],[col.right-30,D.bottom-3],...(T?[[T.left-6,(T.top+T.bottom)/2],[T.right+6,(T.top+T.bottom)/2],[mx,(T.bottom+C.top)/2]]:[])].filter(([x,y])=>x>col.left&&x<col.right&&y>D.top&&y<D.bottom);" +
+      "const pts=[[C.left-6,my],[C.right+6,my],[mx,C.bottom+4],[mx,C.top+Math.min(8,C.height/2)],[mx,D.top+1],[C.left+2,C.top+2],[C.right-2,C.bottom-2],[col.left+30,D.top+3],[col.right-30,D.bottom-3],...(T?[[T.left-6,(T.top+T.bottom)/2],[T.right+6,(T.top+T.bottom)/2],[mx,(T.bottom+C.top)/2]]:[])].filter(([x,y])=>x>col.left&&x<col.right&&y>D.top&&y<D.bottom);" +
       "return {points:pts.length,feed:pts.filter(([x,y])=>{const e=document.elementFromPoint(x,y);return !e||f.contains(e);}).map(p=>p.map(Math.round)),under:!!document.elementFromPoint(mx,D.top+2)&&f.contains(document.elementFromPoint(mx,D.top-8))};");
     await capture(name + "-end-1440");
     if (label !== "before") {
@@ -209,6 +209,15 @@ await main(async () => {
     await load(view, width, height, 240, "&theme=" + theme + (width < 1440 ? "&sidebar=360" : ""));
     await wait("document.querySelector(" + JSON.stringify(feed) + ")&&document.querySelector(" + JSON.stringify(dock) + ")&&document.querySelector(" + JSON.stringify(feed) + ").scrollHeight>document.querySelector(" + JSON.stringify(feed) + ").clientHeight+200");
     await sleep(.6);
+    // A tall finished worker result opens on its outcome. Visit its end before measuring the dock there.
+    if (view === "finished-worker") {
+      const first = await js("const f=document.querySelector('.stream'), r=f.querySelector('.ws-worker-result').getBoundingClientRect();return {tall:r.height>f.clientHeight, offset:r.top-f.getBoundingClientRect().top};");
+      if (first.tall) {
+        assert.ok(Math.abs(first.offset) <= 1, JSON.stringify(first));
+        await js("document.querySelector('.dock-w .new-pill').click()");
+        await wait("!document.querySelector('.dock-w .new-pill')");
+      }
+    }
     const out = {theme: await js("return document.documentElement.dataset.theme;"), end: await geometry(feed, dock)};
     await capture(tag + "-end");
     const [ox, oy] = await host.origin();
@@ -237,6 +246,55 @@ await main(async () => {
   const wrong = c => c.includes("Planning fixture") || c.includes("Archived fixture");
   const results = {engine: "WebKitGTK", version: host.version, label};
   let exit = 0;
+  if (process.argv[4] === "latest") {
+    const check = async (view, feed, dock) => {
+      await wait("document.querySelector(" + JSON.stringify(feed) + ")");
+      const out = {end: await geometry(feed, dock)};
+      const [ox, oy] = await host.origin();
+      const at = await js("const r=document.querySelector(" + JSON.stringify(feed) + ").getBoundingClientRect();return [Math.round(r.left+r.width/2), Math.round(r.top+r.height/2)];");
+      xdotool("mousemove", "--sync", ox + at[0], oy + at[1], "click", "--repeat", "6", "--delay", "40", "4");
+      await sleep(.6);
+      out.reading = await geometry(feed, dock);
+      const text = view + ": " + JSON.stringify(out);
+      assert.ok(out.reading.bottom > 40 && out.reading.pill && Math.abs(out.reading.gap) <= 1, text);
+      const center = await js("const p=document.querySelector(" + JSON.stringify(dock + " .new-pill") + "), r=p.getBoundingClientRect(), x=r.left+r.width/2, y=r.top+r.height/2; return p.contains(document.elementFromPoint(x,y)) ? [Math.round(x),Math.round(y)] : null;");
+      assert.ok(center, "Latest is outside the visible feed or covered: " + text);
+      xdotool("mousemove", "--sync", ox + center[0], oy + center[1], "click", "1");
+      await wait("!document.querySelector(" + JSON.stringify(dock + " .new-pill") + ")");
+      out.returned = await geometry(feed, dock);
+      assert.ok(Math.abs(out.returned.bottom) <= 1 && out.returned.feedBottom === out.end.feedBottom, JSON.stringify(out));
+      await sleep(.5);
+      const settled = await geometry(feed, dock);
+      assert.ok(!settled.pill && Math.abs(settled.bottom) <= 1, JSON.stringify(settled));
+      results[view] = { ...out, settled };
+    };
+    for (const [view, feed, dock] of DOCKS) {
+      await load(view);
+      await check(view, feed, dock);
+    }
+    await load("worker", 960, 540, 240, "&sidebar=360");
+    await check("stacked-worker", ".stream", ".dock-w");
+    await load("finished-side");
+    const openChat = async (label, kind) => {
+      const button = "[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===" + JSON.stringify(label) + " && b.getClientRects().length)";
+      await wait(button);
+      await js(button + ".click()");
+      await wait("document.querySelector('.sidechat-entry .sidechat-q')?.textContent.startsWith(" + JSON.stringify(kind) + ")");
+      await wait("document.querySelector('.sidechat-log').scrollHeight-document.querySelector('.sidechat-log').clientHeight-document.querySelector('.sidechat-log').scrollTop <= 1");
+    };
+    await openChat("Ask about result…", "Result");
+    await check("result-chat", ".sidechat-log", ".sidechat-follow");
+    // Switch with the old chat paused. The next chat starts at its own end.
+    const [ox, oy] = await host.origin();
+    const at = await js("const r=document.querySelector('.sidechat-log').getBoundingClientRect();return [Math.round(r.left+r.width/2),Math.round(r.top+r.height/2)]");
+    xdotool("mousemove", "--sync", ox+at[0], oy+at[1], "click", "--repeat", "6", "4");
+    await wait("document.querySelector('.sidechat-follow .new-pill')");
+    await openChat("Task side chat", "Task");
+    await check("task-side-chat", ".sidechat-log", ".sidechat-follow");
+    writeJson(join(evidence, "metrics.json"), results, 2);
+    console.log(JSON.stringify(results));
+    return 0;
+  }
   if (process.argv[4] === "finished") {
     try {
       await finishedTest("finished");

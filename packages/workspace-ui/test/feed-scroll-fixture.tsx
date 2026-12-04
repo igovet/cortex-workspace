@@ -54,6 +54,16 @@ if(view.startsWith("startup")) {
   let version=1;const listeners=new Set<(u:PortUpdate)=>void>();
   const emit=()=>listeners.forEach(f=>f({kind:"projection",scope:"workspace",version:String(++version),state:structuredClone(s)}));
   const port:WorkspacePort={mode:"real",query:(async(op:string)=>op==="capabilities.get"?{everything:true,operations:[]}:op==="project.snapshot"?[{kind:"projection",scope:"workspace",version:"1",state:structuredClone(s)}]:[]) as WorkspacePort["query"],subscribe:f=>{listeners.add(f);return()=>listeners.delete(f);},command:async()=>{throw Error("Read-only fixture");}};
+  if(view==="finished-side") {
+    Object.assign(task.result!, {sourceVersion:"17", digest:"fixture"});
+    task.workspaceDigest="fixture";
+    const rows = (chat:string) => Array.from({length:40}, (_,i) => ({
+      id:chat+i, question:chat+" question "+i, answer:prose(i), at:1, state:"done" as const,
+    }));
+    const refuse = async () => ({ok:false as const, code:"read_only", message:"Read-only fixture"});
+    port.sideChat = {history:async()=>rows("Task"), poll:async()=>null, ask:refuse, clear:async()=>false};
+    port.resultQa = {history:async()=>rows("Result"), poll:async()=>null, ask:refuse};
+  }
   history.replaceState(null,"","/m/"+s.machines[0].id+"/t/c-done"+(view==="finished-worker"?"/workers/wd0":""));
   render(()=><Workspace port={port}/>,document.getElementById("root")!);
   let n=0;

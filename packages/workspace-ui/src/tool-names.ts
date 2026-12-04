@@ -174,7 +174,7 @@ function activityView(a: Step, detail: DisplayStep | null, text: string): StepVi
   if (raw) return viewOfDetail({title:raw});
   if (a.command) return view("shell", ["passed", "failed"].includes(a.command.state) ? "Ran" : "Shell", a.text);
   // Preserve an explicit recorded outcome when a historical edit has no display-step payload.
-  if (a.kind === "edit") return view("edit", a.error ? "Edit failed" : a.text === "Edited" ? "Edited" : "Edit", a.code ?? a.text, a.code ? { path: a.code } : null);
+  if (a.kind === "edit") return view("edit", !a.error && a.text === "Edited" ? "Edited" : "Edit", a.code ?? a.text, a.code ? { path: a.code } : null);
   const step = named(text);
   return { ...step, target: a.code && !IDENTIFIER.test(a.code.trim()) ? a.code : step.target };
 }

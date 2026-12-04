@@ -13,6 +13,11 @@ is guidance, not a guarantee of model compliance.
 
 ## Window
 
+In both the task side chat and questions about a saved result, scrolling up keeps
+your place while an answer arrives. **Latest** returns to the bottom and follows
+new answers. Sending a question also returns to the bottom. Switching chats
+opens the latest exchange in the selected history.
+
 - Open it with **Side chat** in the task header (also in the header's **Details** menu) or
   **Ctrl+Shift+J** on a task page. The same shortcut and button collapse and expand it.
 - The panel floats over the task. Drag it by its header, resize it from its lower right corner;

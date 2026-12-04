@@ -226,8 +226,6 @@ input.chk { display: inline-block; min-height: 0; }
 .ws-dc-acts { display: flex; align-items: center; justify-content: flex-end; gap: 6px; padding: 0 8px 8px; }
 
 
-.ws-pill { display: inline-flex; }
-.dock > .ws-pill, .dock-w > .ws-pill, .d-dock > .ws-pill { display: flex; }
 /* The folded "Send a separate message" stands in an opaque band of the timeline's own surface inside the dock: content
    scrolls behind the band as it does behind the composer. The band is a little wider than the content column so no card edge
    shows past it. */
@@ -1691,7 +1689,7 @@ html[data-shell="phone"] :is(details > summary, .fold-h > .fold, .step-row.ev-to
 
 .ws-branch-copy { position: fixed; right: 16px; top: 54px; z-index: 45; background: var(--bg-raised); }
 
-.result-questions { min-width: 0; margin-block: 12px; }
+.result-questions-feed { min-width: 0; margin-block: 12px; }
 .result-questions h3 { font-size: 14px; }
 .result-questions article { min-width: 0; padding-block: 8px; overflow-wrap: anywhere; }
 .ws-result-question { white-space: pre-wrap; font-weight: 600; }
