@@ -59,7 +59,7 @@ manual copying. Coordinators and workers can select and read [published Workspac
 Coordinators and workers can also [propose a draft change](docs/cortex-workspace/local-task-execution.md#agent-proposals-for-saved-tasks) in their current project.
 Nothing is saved until you review and allow the exact proposal, even in Auto mode.
 
-When you use **Send now** to ask for a replan while work is running, the coordinator can [stop the affected worker](docs/features/steering-and-questions/index.md#stop-a-worker-to-replan) without interrupting unrelated workers. Workspace shows the stop and its reason. Stopping does not undo changes or accept unfinished work. If the steering session waits for an engine startup slot, its reply timer starts after setup.
+When you use **Send now** to ask for a replan while work is running, the coordinator can [stop the affected worker](docs/features/steering-and-questions/index.md#stop-a-worker-to-replan) without interrupting unrelated workers. Workspace shows the stop and its reason. Stopping does not undo changes or accept unfinished work. If the steering session waits for an engine startup slot, its reply timer starts after setup. During sustained host or cgroup memory pressure, new engine starts and heavy commands across projects wait for recovery. Running work retains its permits.
 
 Use **⋯** beside a sprint in either sidebar view to close or delete it. The confirmation names the project and sprint.
 

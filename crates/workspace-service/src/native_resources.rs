@@ -10,8 +10,8 @@ use std::{
     os::linux::net::SocketAddrExt,
     os::unix::net::{SocketAddr, UnixDatagram},
     path::{Component, Path},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
@@ -30,8 +30,9 @@ fn pressure_avg10(sample: &str, kind: &str) -> Option<f64> {
         .filter(|value| (0.0..=100.0).contains(value))
 }
 
-// None means the hierarchy could not be read. Some(None) means it has no cap.
-fn cgroup_memory_kib(stat: &str, root: &Path) -> Option<Option<u64>> {
+// Combine each level independently: an unlimited service may be throttled by
+// its own memory.high or by a parent shared with other active projects.
+fn cgroup_memory(stat: &str, root: &Path) -> Option<Memory> {
     let relative = stat.lines().find_map(|line| line.strip_prefix("0::/"))?;
     let relative = Path::new(relative);
     if relative
@@ -44,49 +45,77 @@ fn cgroup_memory_kib(stat: &str, root: &Path) -> Option<Option<u64>> {
     if !group.is_dir() {
         return None;
     }
-    let mut remaining = None;
+    let mut memory = Memory::default();
     loop {
-        let maximum = fs::read_to_string(group.join("memory.max"));
-        match maximum {
-            Ok(maximum) if maximum.trim() == "max" => {}
-            Ok(maximum) => {
-                let maximum: u64 = maximum.trim().parse().ok()?;
-                let current: u64 = fs::read_to_string(group.join("memory.current"))
-                    .ok()?
-                    .trim()
-                    .parse()
-                    .ok()?;
-                let inactive_file = fs::read_to_string(group.join("memory.stat"))
-                    .ok()
-                    .and_then(|stats| {
-                        stats
-                            .lines()
-                            .find_map(|line| line.strip_prefix("inactive_file "))
-                            .and_then(|bytes| bytes.trim().parse::<u64>().ok())
-                    })
-                    .unwrap_or(0);
-                let kib = maximum.saturating_sub(current.saturating_sub(inactive_file)) / 1024;
-                remaining = Some(remaining.map_or(kib, |earlier: u64| earlier.min(kib)));
+        if let Ok(pressure) = fs::read_to_string(group.join("memory.pressure")) {
+            memory.merge_pressure(&pressure);
+        }
+        let mut cap = None;
+        for name in ["memory.max", "memory.high"] {
+            let maximum = fs::read_to_string(group.join(name));
+            match maximum {
+                Ok(maximum) if maximum.trim() == "max" => {}
+                Ok(maximum) => {
+                    if let Ok(maximum) = maximum.trim().parse::<u64>() {
+                        cap = Some(cap.map_or(maximum, |earlier: u64| earlier.min(maximum)));
+                    } else {
+                        memory.limit_unreadable = true;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => memory.limit_unreadable = true,
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return None,
+        }
+        if let Some(maximum) = cap {
+            let current = fs::read_to_string(group.join("memory.current"))
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u64>().ok());
+            let inactive_file = fs::read_to_string(group.join("memory.stat"))
+                .ok()
+                .and_then(|stats| {
+                    stats
+                        .lines()
+                        .find_map(|line| line.strip_prefix("inactive_file "))
+                        .and_then(|bytes| bytes.trim().parse::<u64>().ok())
+                })
+                .unwrap_or(0);
+            if let Some(current) = current {
+                let kib = maximum.saturating_sub(current.saturating_sub(inactive_file)) / 1024;
+                memory.available_kib =
+                    Some(memory.available_kib.map_or(kib, |earlier| earlier.min(kib)));
+            } else {
+                memory.limit_unreadable = true;
+            }
         }
         if group == root {
             break;
         }
         group.pop();
     }
-    Some(remaining)
+    Some(memory)
 }
 
 #[derive(Clone, Copy, Default)]
 struct Memory {
+    limit_unreadable: bool,
+    pressure_hold: bool,
+    some_avg10: Option<f64>,
     available_kib: Option<u64>,
-    swap_free_kib: Option<u64>,
     full_avg10: Option<f64>,
 }
 
 impl Memory {
+    fn merge_pressure(&mut self, text: &str) {
+        for (field, kind) in [
+            (&mut self.some_avg10, "some"),
+            (&mut self.full_avg10, "full"),
+        ] {
+            if let Some(value) = pressure_avg10(text, kind) {
+                *field = Some(field.map_or(value, |prior| value.max(prior)));
+            }
+        }
+    }
+
     fn parse(meminfo: &str, pressure: &str) -> Self {
         let kib = |key| {
             let mut fields = meminfo
@@ -98,8 +127,9 @@ impl Memory {
         };
         Self {
             available_kib: kib("MemAvailable:"),
-            swap_free_kib: kib("SwapFree:"),
             full_avg10: pressure_avg10(pressure, "full"),
+            some_avg10: pressure_avg10(pressure, "some"),
+            ..Self::default()
         }
     }
 }
@@ -112,15 +142,27 @@ struct Host {
 }
 
 impl Host {
-    fn sample(concurrency: bool) -> Self {
+    fn read() -> Self {
         let mut memory = Memory::parse(
             &fs::read_to_string("/proc/meminfo").unwrap_or_default(),
             &fs::read_to_string("/proc/pressure/memory").unwrap_or_default(),
         );
         let cgroup = fs::read_to_string("/proc/self/cgroup")
             .ok()
-            .and_then(|stat| cgroup_memory_kib(&stat, Path::new(CGROUP_ROOT)));
-        if let Some(Some(remaining)) = cgroup {
+            .and_then(|stat| cgroup_memory(&stat, Path::new(CGROUP_ROOT)));
+        if let Some(group) = cgroup {
+            memory.full_avg10 = memory
+                .full_avg10
+                .into_iter()
+                .chain(group.full_avg10)
+                .reduce(f64::max);
+            memory.some_avg10 = memory
+                .some_avg10
+                .into_iter()
+                .chain(group.some_avg10)
+                .reduce(f64::max);
+        }
+        if let Some(remaining) = cgroup.and_then(|m| m.available_kib) {
             memory.available_kib = Some(
                 memory
                     .available_kib
@@ -131,7 +173,7 @@ impl Host {
             memory,
             ..Self::default()
         };
-        if concurrency && cgroup.is_some() {
+        if cgroup.is_some_and(|group| !group.limit_unreadable) {
             // Linux available_parallelism considers CPU affinity and cgroup quotas.
             host.cpus = std::thread::available_parallelism().map_or(1, usize::from);
             host.cpu_pressure = fs::read_to_string("/proc/pressure/cpu")
@@ -139,6 +181,15 @@ impl Host {
                 .and_then(|sample| pressure_avg10(&sample, "some"));
         }
         host
+    }
+
+    fn sample() -> Self {
+        static ADMISSION: Mutex<PressureAdmission> = Mutex::new(PressureAdmission::new());
+        ADMISSION.lock().unwrap_or_else(|e| e.into_inner()).sample(
+            Instant::now(),
+            Limits::host(),
+            Self::read,
+        )
     }
 
     fn parallel_slots(
@@ -159,6 +210,55 @@ impl Host {
         let by_memory = (available.saturating_sub(reserve_kib) / per_slot_kib)
             .clamp(1, ceiling.into()) as usize;
         by_memory.min((self.cpus / cpus_per_slot).clamp(1, ceiling.into()))
+    }
+}
+
+/// Shared by all launch paths and project stores in this service. PSI's avg10
+/// already reports sustained stalls; latch on entry, require a quiet window
+/// before reopening. Concurrent waiters reuse the same sample.
+struct PressureAdmission {
+    cached: Option<(Instant, Host)>,
+    held: bool,
+    quiet_since: Option<Instant>,
+}
+
+impl PressureAdmission {
+    const fn new() -> Self {
+        Self {
+            cached: None,
+            held: false,
+            quiet_since: None,
+        }
+    }
+
+    fn sample(&mut self, now: Instant, limits: Limits, read: impl FnOnce() -> Host) -> Host {
+        if let Some((at, host)) = self.cached {
+            if now.duration_since(at) < Duration::from_secs(1) {
+                return host;
+            }
+        }
+        let mut host = read();
+        let m = host.memory;
+        if m.full_avg10.is_some_and(|p| p >= 5.0)
+            || m.some_avg10.is_some_and(|p| p >= 20.0)
+            || m.available_kib.is_some_and(|kib| kib < limits.heavy_kib)
+        {
+            self.held = true;
+            self.quiet_since = None;
+        } else if self.held {
+            let quiet = m.full_avg10.is_none_or(|p| p < 1.0)
+                && m.some_avg10.is_none_or(|p| p < 5.0)
+                && m.available_kib.is_none_or(|kib| kib >= limits.heavy_kib);
+            if quiet {
+                self.held = now.duration_since(*self.quiet_since.get_or_insert(now))
+                    < Duration::from_secs(10);
+            } else {
+                self.quiet_since = None;
+            }
+        }
+        host.memory.pressure_hold = self.held;
+        self.cached = Some((now, host));
+        host
     }
 }
 
@@ -266,9 +366,11 @@ impl Limits {
         {
             return Some("memory_critical");
         }
+        if work != Work::Light && sample.pressure_hold {
+            return Some("memory_headroom");
+        }
         let floor = match work {
-            Work::Engine if sample.swap_free_kib == Some(0) => self.heavy_kib,
-            Work::Heavy => self.heavy_kib,
+            Work::Engine | Work::Heavy => self.heavy_kib,
             _ => self.critical_kib,
         };
         sample
@@ -289,7 +391,7 @@ impl Limits {
 /// A missing pressure signal leaves a single admission slot. Active members
 /// keep running when the budget contracts.
 pub(super) fn sprint_task_limit() -> usize {
-    sprint_limit(Limits::host(), Host::sample(true))
+    sprint_limit(Limits::host(), Host::sample())
 }
 
 fn sprint_limit(limits: Limits, host: Host) -> usize {
@@ -322,6 +424,10 @@ fn try_admit(
     work: Work,
     namespace: &str,
 ) -> CoreResult<Result<Permit, &'static str>> {
+    let sample = source();
+    if let Some(reason) = limits.pressure(sample.memory, work) {
+        return Ok(Err(reason));
+    }
     if work == Work::Heavy {
         let Some(_decision) = bind_slot(namespace, "command.admission")? else {
             return Ok(Err("heavy_command_slot"));
@@ -337,10 +443,6 @@ fn try_admit(
                 None => active += 1,
             }
         }
-        let sample = source();
-        if let Some(reason) = limits.pressure(sample.memory, work) {
-            return Ok(Err(reason));
-        }
         if active >= limits.heavy_slots(sample) {
             return Ok(Err("heavy_command_slot"));
         }
@@ -351,9 +453,6 @@ fn try_admit(
     } else {
         None
     };
-    if let Some(reason) = limits.pressure(source().memory, work) {
-        return Ok(Err(reason));
-    }
     if work == Work::Engine && slot.is_none() {
         return Ok(Err("engine_start_slot"));
     }
@@ -425,19 +524,18 @@ pub(super) async fn shared_command(
         if *cancel.borrow() {
             return Err(CoreError::Refused("owner_stopped"));
         }
-        if let Ok(permit) = try_admit(
-            || Host::sample(limits.slots.is_none()),
-            limits,
-            Work::Heavy,
-            &namespace,
-        )? {
-            if *cancel.borrow() {
-                return Err(CoreError::Refused("owner_stopped"));
+        let retry = match try_admit(Host::sample, limits, Work::Heavy, &namespace)? {
+            Ok(permit) => {
+                if *cancel.borrow() {
+                    return Err(CoreError::Refused("owner_stopped"));
+                }
+                return Ok(permit);
             }
-            return Ok(permit);
-        }
+            Err("heavy_command_slot") => Duration::from_millis(250),
+            Err(_) => Duration::from_secs(1),
+        };
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(250)) => {},
+            _ = tokio::time::sleep(retry) => {},
             changed = cancel.changed() => { if changed.is_err() { return Err(CoreError::Refused("owner_stopped")); } }
         }
     }
@@ -459,12 +557,7 @@ where
     let namespace = admission_namespace();
     let limits = Limits::host();
     wait_for_admission(executor, task, assignment, epoch, authorize, || {
-        try_admit(
-            || Host::sample(work == Work::Heavy && limits.slots.is_none()),
-            limits,
-            work,
-            &namespace,
-        )
+        try_admit(Host::sample, limits, work, &namespace)
     })
     .await
 }
@@ -582,7 +675,7 @@ fn try_background_fetch(host: Host, limits: Limits, namespace: &str) -> CoreResu
 }
 
 pub(super) fn background_fetch() -> Option<Permit> {
-    try_background_fetch(Host::sample(true), Limits::host(), &admission_namespace())
+    try_background_fetch(Host::sample(), Limits::host(), &admission_namespace())
         .ok()
         .flatten()
 }
@@ -618,20 +711,15 @@ pub(super) fn background_fetch_for_test() -> Permit {
 
 pub(super) fn auxiliary_engine() -> Result<Permit, &'static str> {
     let namespace = admission_namespace();
-    try_admit(
-        || Host::sample(false),
-        Limits::host(),
-        Work::Engine,
-        &namespace,
-    )
-    .map_err(|_| "resource_admission_unavailable")?
-    .map_err(|reason| {
-        if reason == "engine_start_slot" {
-            "engine_start_busy"
-        } else {
-            "waiting_for_memory"
-        }
-    })
+    try_admit(Host::sample, Limits::host(), Work::Engine, &namespace)
+        .map_err(|_| "resource_admission_unavailable")?
+        .map_err(|reason| {
+            if reason == "engine_start_slot" {
+                "engine_start_busy"
+            } else {
+                "waiting_for_memory"
+            }
+        })
 }
 
 #[cfg(test)]
@@ -640,103 +728,84 @@ mod tests {
 
     #[tokio::test]
     async fn host_memory_admission_queues_and_resumes_without_a_start_event() {
-        use std::sync::atomic::{AtomicU64, Ordering};
         let identity = crate::native_effects::identity().unwrap();
-        let root = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert!(crate::hermetic::is_private_home(&home));
+        let limits = Limits {
+            critical_kib: 512,
+            heavy_kib: 1024,
+            slots: Some(1),
+            auto_max: 4,
+        };
+        let namespace = format!("cortex.test.{identity}");
+        let start = Instant::now();
+        let mut gate = PressureAdmission::new();
+        // Virtual timestamps advance only at explicit observations. Both
+        // real store queues consult this service-wide capacity sample.
+        let host = Arc::new(Mutex::new(
+            gate.sample(start, limits, || sample(16, 7.0, 16, Some(0.0))),
+        ));
+        let mut queued = Vec::new();
+        for (project, work) in [("alpha", Work::Engine), ("beta", Work::Heavy)] {
+            let root = home.join(format!("resource-{identity}-{project}"));
+            std::fs::create_dir(&root).unwrap();
+            let executor = tokio::task::spawn_blocking(move || {
+                Arc::new(StoreExecutor::open(crate::native_runtime::key(&root).unwrap()).unwrap())
+            })
+            .await
             .unwrap();
-        assert!(crate::hermetic::is_private_home(&root));
-        let root = root.join(format!("resource-{identity}"));
-        std::fs::create_dir(&root).unwrap();
-        let executor = tokio::task::spawn_blocking(move || {
-            Arc::new(StoreExecutor::open(crate::native_runtime::key(&root).unwrap()).unwrap())
-        })
-        .await
-        .unwrap();
-        let owner = receive(
-            executor
-                .publication(|store| {
-                    lifecycle::TaskMachine::new(store).create("t", "Capacity", "owner")
-                })
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-        let available = Arc::new(AtomicU64::new(16));
-        let memory = available.clone();
-        let store = executor.clone();
-        let launch = tokio::spawn(async move {
-            let limits = Limits {
-                critical_kib: 512,
-                heavy_kib: 1024,
-                slots: Some(1),
-                auto_max: DEFAULT_AUTO_MAX,
-            };
-            wait_for_admission(
-                &store,
-                "t",
-                None,
-                owner.epoch,
-                || async { Ok(()) },
-                || {
-                    try_admit(
-                        || Host {
-                            memory: Memory {
-                                available_kib: Some(memory.load(Ordering::Acquire)),
-                                ..Memory::default()
-                            },
-                            ..Host::default()
-                        },
-                        limits,
-                        Work::Heavy,
-                        &format!("cortex.test.{identity}"),
-                    )
-                },
+            let owner = receive(
+                executor
+                    .publication(|store| {
+                        lifecycle::TaskMachine::new(store).create("t", "Capacity", "owner")
+                    })
+                    .unwrap(),
             )
             .await
-        });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let (waiting, started) = receive(
-                    executor
-                        .read(|db| {
-                            Ok(db.query_row(
-                                "SELECT count(*) FILTER (WHERE type='NATIVE_RESOURCE_WAITING'),
-                                count(*) FILTER (WHERE type='NATIVE_COMMAND_STARTED')
-                         FROM runtime_events WHERE task_id='t'",
-                                [],
-                                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-                            )?)
-                        })
-                        .unwrap(),
+            .unwrap();
+            let (store, host, namespace) = (executor.clone(), host.clone(), namespace.clone());
+            let launch = tokio::spawn(async move {
+                wait_for_admission(
+                    &store,
+                    "t",
+                    None,
+                    owner.epoch,
+                    || async { Ok(()) },
+                    || try_admit(|| *host.lock().unwrap(), limits, work, &namespace),
                 )
                 .await
-                .unwrap();
-                assert_eq!(started, 0);
-                if waiting == 1 {
-                    break;
+            });
+            queued.push((executor, launch));
+        }
+        for (store, launch) in &queued {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let waiting = receive(store.read(|db| Ok(db.query_row(
+                        "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='NATIVE_RESOURCE_WAITING'",
+                        [],|row| row.get::<_,i64>(0))?)).unwrap()).await.unwrap();
+                    if waiting == 1 {break;}
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(!launch.is_finished(), "low memory did not admit the launch");
-        available.store(1024, Ordering::Release);
-        let _permit = tokio::time::timeout(Duration::from_secs(5), launch)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let closed = receive(executor.read(|db| {
-            Ok(db.query_row(
-                "SELECT count(*) FROM runtime_events e JOIN runtime_events x USING(task_id)
-                 WHERE e.type='NATIVE_RESOURCE_WAITING' AND x.type='NATIVE_RESOURCE_WAIT_ENDED'
-                 AND json_extract(e.payload_json,'$.wait_id')=json_extract(x.payload_json,'$.wait_id')",
-                [], |row| row.get::<_, i64>(0),
-            )?)
-        }).unwrap()).await.unwrap();
-        assert_eq!(closed, 1);
+            }).await.unwrap();
+            assert!(!launch.is_finished());
+        }
+        let quiet = || sample(16, 0.0, 16, Some(0.0));
+        *host.lock().unwrap() = gate.sample(start + Duration::from_secs(1), limits, quiet);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(queued.iter().all(|(_, launch)| !launch.is_finished()));
+        *host.lock().unwrap() = gate.sample(start + Duration::from_secs(11), limits, quiet);
+        for (store, launch) in queued {
+            let _permit = tokio::time::timeout(Duration::from_secs(8), launch)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let counts = receive(store.read(|db| Ok(db.query_row(
+                "SELECT count(*) FILTER (WHERE type='NATIVE_RESOURCE_WAITING'),
+                 count(*) FILTER (WHERE type='NATIVE_RESOURCE_WAIT_ENDED'),count(*) FILTER (WHERE type='NATIVE_COMMAND_STARTED')
+                 FROM runtime_events WHERE task_id='t'", [],|row| Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?)))?)).unwrap()).await.unwrap();
+            assert_eq!(counts, (1, 1, 0));
+        }
     }
 
     #[test]
@@ -760,8 +829,8 @@ mod tests {
         Host {
             memory: Memory {
                 available_kib: Some(gib * 1024 * 1024),
-                swap_free_kib: Some(0),
                 full_avg10: Some(full_avg10),
+                ..Memory::default()
             },
             cpus,
             cpu_pressure,
@@ -881,6 +950,56 @@ mod tests {
     }
 
     #[test]
+    fn mixed_project_launches_wait_through_pressure_and_share_recovery() {
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: Some(1),
+            auto_max: 4,
+        };
+        let namespace = format!("cortex.test.{}", crate::native_effects::identity().unwrap());
+        let start = Instant::now();
+        let mut admission = PressureAdmission::new();
+        let mut observe = |second: u64, full, some| {
+            admission.sample(start + Duration::from_secs(second), limits, || {
+                let mut h = sample(16, full, 16, Some(0.0));
+                h.memory.some_avg10 = Some(some);
+                h
+            })
+        };
+        let admit = |host, work| try_admit(|| host, limits, work, &namespace).unwrap();
+        let running = admit(observe(0, 0.0, 0.0), Work::Heavy).unwrap();
+        let pressured = observe(1, 0.5, 23.0);
+        assert!(admit(pressured, Work::Light).is_ok());
+        for (second, full, some) in [
+            (1, 0.0, 0.0),
+            (2, 0.0, 0.0),
+            (8, 1.1, 0.0),
+            (9, 0.0, 0.0),
+            (18, 0.0, 0.0),
+        ] {
+            let host = observe(second, full, some);
+            for work in [Work::Heavy, Work::Engine] {
+                assert!(matches!(admit(host, work), Err("memory_headroom")));
+            }
+            assert_eq!(sprint_limit(limits, host), 0);
+        }
+        let healthy = observe(19, 0.0, 0.0);
+        assert!(admit(healthy, Work::Engine).is_ok());
+        assert!(matches!(
+            admit(healthy, Work::Heavy),
+            Err("heavy_command_slot")
+        ));
+        assert!(sprint_limit(limits, healthy) > 0);
+        drop(running);
+        assert!(admit(healthy, Work::Heavy).is_ok());
+        assert!(matches!(
+            admit(observe(20, 11.0, 12.0), Work::Light),
+            Err("memory_critical")
+        ));
+    }
+
+    #[test]
     fn cgroup_memory_uses_the_tightest_ancestor_and_reclaimable_cache() {
         struct Fixture(std::path::PathBuf);
         impl Drop for Fixture {
@@ -898,10 +1017,51 @@ mod tests {
         fs::write(root.join("parent/memory.current"), 7168.to_string()).unwrap();
         fs::write(root.join("parent/memory.stat"), "inactive_file 1024\n").unwrap();
         fs::write(root.join("parent/child/memory.max"), "max\n").unwrap();
-        assert_eq!(cgroup_memory_kib("0::/parent/child\n", root), Some(Some(2)));
-        assert_eq!(cgroup_memory_kib("0::/\n", root), Some(Some(4)));
-        assert_eq!(cgroup_memory_kib("0::/absent\n", root), None);
-        assert_eq!(cgroup_memory_kib("0::/parent/../child\n", root), None);
+        assert_eq!(
+            cgroup_memory("0::/parent/child\n", root).map(|m| m.available_kib),
+            Some(Some(2))
+        );
+        assert_eq!(
+            cgroup_memory("0::/\n", root).map(|m| m.available_kib),
+            Some(Some(4))
+        );
+        fs::write(root.join("parent/memory.high"), "7168").unwrap();
+        fs::write(
+            root.join("parent/memory.pressure"),
+            "full avg10=6.25
+some avg10=12.0
+",
+        )
+        .unwrap();
+        fs::write(
+            root.join("parent/child/memory.pressure"),
+            "full avg10=1.0
+some avg10=24.0
+",
+        )
+        .unwrap();
+        let observed = cgroup_memory(
+            "0::/parent/child
+",
+            root,
+        )
+        .unwrap();
+        assert_eq!(observed.available_kib, Some(1));
+        assert_eq!(observed.full_avg10, Some(6.25));
+        assert_eq!(observed.some_avg10, Some(24.0));
+        fs::write(root.join("parent/child/memory.max"), "unreadable").unwrap();
+        let partial = cgroup_memory("0::/parent/child\n", root).unwrap();
+        assert!(partial.limit_unreadable);
+        assert_eq!(partial.full_avg10, Some(6.25));
+        assert_eq!(partial.available_kib, Some(1));
+        assert_eq!(
+            cgroup_memory("0::/absent\n", root).map(|m| m.available_kib),
+            None
+        );
+        assert_eq!(
+            cgroup_memory("0::/parent/../child\n", root).map(|m| m.available_kib),
+            None
+        );
     }
 
     #[test]
@@ -940,7 +1100,10 @@ mod tests {
             None
         );
         let swapped = Memory::parse("MemAvailable: 600 kB\nSwapFree: 100 kB\n", "");
-        assert_eq!(limits.pressure(swapped, Work::Engine), None);
+        assert_eq!(
+            limits.pressure(swapped, Work::Engine),
+            Some("memory_headroom")
+        );
     }
 
     #[test]

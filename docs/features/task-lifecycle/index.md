@@ -42,13 +42,20 @@ Linux `/proc/meminfo` and, when available, `/proc/pressure/memory`. It delays
 launch when `MemAvailable` is below `CORTEX_MEMORY_CRITICAL_MIB` (default
 512 MiB) or full memory PSI averaged over ten seconds is at least 10%.
 Recognized heavy commands also require `CORTEX_MEMORY_HEAVY_MIB` (default
-1536 MiB). Engines use that floor if the host reports zero free swap.
+1536 MiB). The same floor applies to new engine starts.
 Memory settings accept integers from 64 to 1,048,576 MiB; the heavy floor is
-never below the critical floor. Where a readable Linux cgroup v2 memory
-limit is tighter, available memory is bounded by the lowest remaining
-headroom across the process's cgroup and its ancestors. Inactive file cache
+never below the critical floor. On Linux cgroup v2, the service uses the tightest remaining headroom under
+`memory.high` and `memory.max` across its cgroup and its ancestors. Inactive file cache
 is treated as reclaimable. The runtime still uses available metrics when
 others are missing.
+
+All projects in a service share one admission sample per second. New engine
+starts, recognized heavy commands and sprint capacity wait when full memory
+PSI reaches 5%, partial memory PSI reaches 20%, or headroom falls below the
+heavy floor. The service uses the highest ten-second PSI average observed
+on the host, in its cgroup or in its ancestors. After pressure falls, launches
+resume after ten seconds with full PSI below 1%, partial PSI below 5% and
+sufficient headroom, using the available signals. Running work keeps its permits.
 
 The default heavy-command limit adapts from one to four. Each automatic
 slot needs four available logical CPUs and 4 GiB of sampled headroom above
