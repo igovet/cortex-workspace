@@ -100,7 +100,14 @@ export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; fil
   const [overview, setOverview] = createSignal<FolderOverview | null>(null, { equals: same });
   const [folders, setFolders] = createSignal<ReadonlyMap<string, FolderView>>(new Map());
   const [opened, setOpened] = createSignal<ReadonlySet<string>>(new Set());
-  const tree = createMemo(() => onlyChanged() ? undefined : codeTree(paths(), overview(), folders()));
+  // A plain folder can contain thousands of generated files. Once the root listing arrives,
+  // build just the visible directories. The snapshot still supplies project-wide search paths.
+  const listedRoot = () => {
+    const root = folders().get("");
+    return !hasGit() && root && "entries" in root;
+  };
+  const visiblePaths = createMemo(() => listedRoot() ? [] : paths());
+  const tree = createMemo(() => onlyChanged() ? undefined : codeTree(visiblePaths(), overview(), folders()));
   // A lazy folder stays closed until the owner opens it.
   const shut = createMemo(() => {
     const t = tree();
@@ -109,9 +116,13 @@ export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; fil
     for (const dir of t.lazy) if (!opened().has(dir)) all.add(dir);
     return all;
   });
-  const rows = createMemo(() => treeRows(paths(), shut(), tree()));
+  const rows = createMemo(() => treeRows(visiblePaths(), shut(), tree()));
   // Go to file finds what the tree has shown, listed folders included.
-  const known = createMemo(() => tree()?.items.filter(p => !p.endsWith("/")) ?? data().tree);
+  const known = createMemo(() => {
+    if (!goTo()) return [];
+    const listed = tree()?.items.filter(p => !p.endsWith("/")) ?? [];
+    return [...new Set([...data().tree, ...listed])];
+  });
   let listing = 0;
   const putFolders = (dirs: string[], view: (dir: string) => FolderView | undefined, keep: (dir: string) => boolean) => setFolders(prev => {
     const next = new Map([...prev].filter(([dir]) => keep(dir)));
@@ -137,8 +148,8 @@ export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; fil
   const refreshTree = () => {
     const kept = [...untrack(opened)].filter(dir => untrack(folders).has(dir));
     // Worktrees have their own directory listing; the repository snapshot tree is main-only.
-    if (props.checkout.kind === "worktree" && !props.repo.mock) kept.unshift("");
-    void list(kept, true, dir => kept.includes(dir));
+    if (!hasGit() || (props.checkout.kind === "worktree" && !props.repo.mock)) kept.unshift("");
+    void list(kept, hasGit(), dir => kept.includes(dir));
   };
   const open = createMemo(() => props.file ?? null);
   const projectId = createMemo(() => props.repo.projectId);
@@ -192,7 +203,10 @@ export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; fil
     if (b) ws.buffers.close(b.key);
     const next = tabs().filter(t => t.path !== path);
     setTabs(next);
-    if (path === open()) { const last = next.at(-1)?.path ?? data().diffs[0]?.path ?? data().tree[0]; if (last) ws.go(props.at(last), { replace: true }); }
+    if (path === open()) {
+      const last = next.at(-1)?.path ?? (hasGit() ? data().diffs[0]?.path ?? data().tree[0] : undefined);
+      ws.go(props.at(last ?? ""), { replace: true });
+    }
   };
   const close = (path: string) => { const b = bufferOf(path); if (b && hasUnsaved(b)) setAsking(path); else drop(path); };
   const saveNow = () => { const b = buffer(); if (b && !saveBlocked(b)) void ws.buffers.save(b.key).then(refreshTree); };
@@ -214,6 +228,9 @@ export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; fil
   }));
   // Only the open file is compared; any other is checked by its own save, which never overwrites.
   const shown = useContext(ScreenActive);
+  createEffect(() => {
+    if (shown() && open() && usesBuffer() && mode() === "file" && view() === "source") void CodeEditor.preload();
+  });
   const activeFile = createMemo(() => shown() && props.file && editable() ? bufferKey(props.checkout.id, props.file) : null);
   createEffect(on(activeFile, key => { if (key) onCleanup(() => ws.buffers.release(key)); }));
 
@@ -265,7 +282,7 @@ export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; fil
     onCleanup(() => { clearInterval(timer); window.removeEventListener("focus", look); });
   });
   // Opening a checkout lands on its first changed file, so the work in progress is what shows first.
-  createEffect(() => { if (!props.file) { const first = data().diffs[0]?.path ?? data().tree[0]; if (first) ws.go(props.at(first), { replace: true }); } });
+  createEffect(() => { if (hasGit() && !props.file) { const first = data().diffs[0]?.path ?? data().tree[0]; if (first) ws.go(props.at(first), { replace: true }); } });
   // Memos, because `on` fires on every route change otherwise, even when the value is the same.
   const spot = createMemo(() => `${props.file ?? ""}:${props.line ?? ""}`);
   createEffect(on(checkoutId, () => setTabs([]), { defer: true }));

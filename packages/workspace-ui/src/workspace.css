@@ -1049,7 +1049,6 @@ html[data-hidden] *, html[data-hidden] *::after { animation-play-state: paused !
 /* Words for screen readers only: while something loads, nothing but the skeleton is visible. */
 .ws-sr { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 .ws-skel-strip { display: flex; flex-direction: column; width: 100%; min-width: 0; padding: 6px 0; }
-.ws-skel-line-shorter { width: 34%; }
 /* A feed's edge line before its earlier part is read (EdgeStrip): the strip's still shapes. Show earlier is for the keyboard
    and screen readers, and shows itself only while focused. */
 .ws-edge-strip { position: relative; }
@@ -1061,9 +1060,11 @@ html[data-hidden] *, html[data-hidden] *::after { animation-play-state: paused !
 .ws-reserve { flex: none; height: 0; margin-bottom: -14px; contain: layout style; pointer-events: none; }
 .ws-reserve > .ws-skel-rows { position: sticky; top: 0; padding-top: 8px; }
 .ws-skel-bar { display: inline-block; vertical-align: middle; width: 40%; min-width: 48px; height: 12px; border-radius: 4px; background: var(--bg-hover); }
-.ws-skel-rows { display: flex; flex-direction: column; gap: 12px; }
+.ws-skel-rows, .ws-skel-rows.shimmer { display: grid; grid-auto-flow: row; gap: 12px; align-content: start; }
+.ws-skel-conversation > .ws-skel-rows, .ws-skel-activity > .ws-skel-rows, .ws-reserve > .ws-skel-rows { row-gap: 18px; }
 .ws-skel-row { width: 100%; height: 14px; border-radius: 4px; background: var(--bg-hover); }
-.ws-skel-mine { align-self: flex-end; width: 46%; height: 34px; border-radius: var(--r-card); }
+.ws-skel-line-shorter { width: 34%; }
+.ws-skel-mine { justify-self: end; width: 46%; height: 34px; border-radius: var(--r-card); }
 .ws-skel-ai { width: 92%; height: 44px; }
 .ws-skel-ai-short, .ws-skel-note-short, .ws-skel-line-short { width: 58%; }
 .ws-skel-fold { width: 38%; height: 18px; }

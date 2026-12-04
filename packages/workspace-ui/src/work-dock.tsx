@@ -32,7 +32,11 @@ export function useWorkAreas() {
   return () => AREAS.filter(({ id }) => {
     switch (id) {
       case "workers": return true;
-      case "changes": return ws.store.mode === "demo" || ws.can(capabilityOf("accept_result")) || ws.can(capabilityOf("request_changes"));
+      case "changes": {
+        const route = ws.router.route();
+        if (route.name === "task" && ws.store.index().byId.get(route.task)?.project.hasGit === false) return false;
+        return ws.store.mode === "demo" || ws.can(capabilityOf("accept_result")) || ws.can(capabilityOf("request_changes"));
+      }
       case "code": return ws.store.mode === "demo" || ws.can(capabilityOf("git_fetch")) || ws.can(FEATURES.editFiles);
       case "chat": return !!ws.store.sideChat || !!ws.store.resultQa && ws.router.route().name === "task" && (ws.router.route() as TaskRoute).tab === "chat";
     }
@@ -76,7 +80,7 @@ export function WorkDock(props: {
     if (shown() && props.open) dock?.closest<HTMLElement>(".main")?.style.setProperty("--work-dock-width", `${width()}px`);
   });
   const noGit = () => ws.store.index().byId.get(props.route.task)?.project.hasGit === false;
-  const title = () => props.route.tab === "changes" && noGit() ? "Result" : AREAS.find(a => a.id === props.route.tab)?.label ?? "Terminal";
+  const title = () => AREAS.find(a => a.id === props.route.tab)?.label ?? "Terminal";
   const resizeHeight = (next: number) => setHeight(Math.round(Math.max(160, Math.min(640, next))));
   const closer = () => {
     props.close();
@@ -127,9 +131,9 @@ export function WorkDock(props: {
     <header class="work-dock-head">
       <nav aria-label="Work panel views"><For each={areas()}>{area =>
         <A class="btn work-dock-tab" to={taskAt(props.route, area.id)} aria-current={props.route.tab === area.id ? "page" : undefined}
-          aria-label={area.id === "changes" && noGit() ? "Result" : area.id === "changes" && props.changes ? `Changes, ${props.changes} files` : area.label}
-          data-tooltip={area.id === "changes" && noGit() ? "Result" : area.label} onClick={e => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && props.route.tab === area.id) e.preventDefault(); }}>
-          <I n={area.icon} s={14} /><span class="work-dock-tab-label">{area.id === "changes" && noGit() ? "Result" : area.label}</span>
+          aria-label={area.id === "changes" && props.changes ? `Changes, ${props.changes} files` : area.label}
+          data-tooltip={area.label} onClick={e => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && props.route.tab === area.id) e.preventDefault(); }}>
+          <I n={area.icon} s={14} /><span class="work-dock-tab-label">{area.label}</span>
           <Show when={!noGit() && area.id === "changes" && props.changes}><span class="tnum">{props.changes}</span></Show>
         </A>
       }</For></nav>

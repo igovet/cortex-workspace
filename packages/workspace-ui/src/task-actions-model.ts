@@ -56,7 +56,7 @@ export function taskActionsFor(v: TaskView, ws: ActionScope): TaskAction[] {
   const answering = model?.mode === "live" && task.conflict === "none" && (model.open.length > 0 || (v.column === "needs" && task.observedPhase !== "recovery"));
   if (answering) add("answer", "Answer", "message", () => reveal([".conversation-actions .dc:not(.dc-done)"], true));
   if (model?.mode === "review" && task.status === "review")
-    add("review", project.hasGit === false ? "Review result" : "Review changes", "check", () => ws.go({ name: "task", machine: machine.id, task: id, tab: "changes", sub: "diff" }));
+    add("review", project.hasGit === false ? "Review result" : "Review changes", "check", () => project.hasGit === false ? reveal([".rcard"]) : ws.go({ name: "task", machine: machine.id, task: id, tab: "changes", sub: "diff" }));
   if (automaticAcceptanceHold(v))
     add("review_result", "Review result", "check", () => ws.go(decisionRoute(v)));
   if (model) {

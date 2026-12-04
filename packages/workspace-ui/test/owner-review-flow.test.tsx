@@ -197,7 +197,9 @@ it("review in a project without Git keeps result checks and hides stale Git acti
   expect(button("Commit…")).toBeUndefined();
   expect(button("Merge…")).toBeUndefined();
   // Result review remains available without the diff or its controls.
-  const panel = document.querySelector('.task-panel[aria-label="Result"]')!;
+  expect(document.querySelector('.task-panel[aria-label="Result"]')).toBeNull();
+  expect(document.querySelector('nav[aria-label="Work panel views"] [aria-label="Changes"]')).toBeNull();
+  const panel = document.querySelector(".rcard")!;
   expect(document.querySelector('[aria-label="Review comments"]')).toBeNull();
   expect(button("Send")).toBeUndefined();
   expect(panel.querySelectorAll(".note-panel")).toHaveLength(0);

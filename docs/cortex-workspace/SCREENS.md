@@ -602,11 +602,9 @@ Live worker view:
   still respond. It lies out of the dock's flow and changes neither the dock's nor the feed's size, so it
   coming or going never moves the end. The folded "Send a separate message" row under an open question
   keeps its opaque band of the timeline's surface inside the dock.
-- Opening a block or step in a following feed keeps following when the whole opened block is visible with
-  the end pinned (a short feed, or a block that fits above the end): nothing moves, and the end stays
-  pinned as the feed grows. When reading it needs leaving the end, opening stops following, so the end no
-  longer pulls the opened row away, and scrolls the opened content into view only as far as the row's
-  heading stays visible. Answer, See
+- Opening a tool, result section or command output keeps its heading in place. The additional content
+  extends downward and can be read by scrolling. A short feed that still fits continues following.
+  Answer, See
   what is needed and a notification bring their card into view the same way: following stops first, so
   the end never takes the feed back from the card.
 - The owner's own message or answer sent from a feed's screen (the composer, Request changes, an answer to
@@ -1168,7 +1166,7 @@ After a confirmed save, Code refreshes the visible Git diff. In **Branches and w
 - Ready to merge always has one primary next action. A task that is not accepted yet offers "Review and merge…": its dialog shows the exact result version, checks and target, and its one confirmation records acceptance of that version first and then merges or creates the PR. A refused merge keeps the dialog open and the acceptance on record; nothing is resent by itself. An accepted task offers "Merge…" and "Create PR…".
 - An accepted task whose pull request was created shows a "Pull request created into <target>" row with the recorded address and a **View PR** button, which opens the address in the browser where `/usr/bin/xdg-open` or `/usr/bin/gio` is installed. Without a recorded address the row says "GitHub CLI did not report this pull request's address, so it was not recorded. Find it on GitHub." and has no button. A worktree task on a branch other than its target that is behind it gets an **Update from <target>…** button in the Finish task dialog where the machine offers the update; otherwise the dialog shows no such button. See [IDE and Git](ide-and-git.md#title-band-actions).
 - The Finish dialog keeps the source and target branches visible when both point to the same branch. The owner can change the target again. A local commit requires confirmed task-owned changes.
-- A project folder without Git has nothing to merge. Ready to merge offers "Close as is…" and "Set up Git…" instead of Merge and PR. Closing a result that is already accepted, or promoted after passed checks, keeps it on record as checked, without the Not verified warning. Setting up Git opens the project's Git page, where creating an empty repository asks first. New task offers no worktree or target branch for such a folder.
+- In a project folder without Git, the result and its checks appear in the conversation. The work panel offers Code for browsing the folder. It opens at the root and reads files on selection. A project folder without Git has nothing to merge. Ready to merge offers "Close as is…" and "Set up Git…" instead of Merge and PR. Closing a result that is already accepted, or promoted after passed checks, keeps it on record as checked, without the Not verified warning. Setting up Git opens the project's Git page, where creating an empty repository asks first. New task offers no worktree or target branch for such a folder.
 - Loading covers the whole action: a multi-step action such as staging every change and then committing, or accepting and then merging, keeps the pressed button loading and closed to a second click or shortcut until its last step ends. The label stays readable and a thin bar runs along the button's lower edge.
 - Before Ready to merge, a check the system skipped runs automatically. A failed or not-run check offers a forced re-run. A result with an unpassed check can be accepted only when that check cannot complete for a technical reason, and only with an explicit confirmation ([CW-R40](requirements.md), [CW-U04](backlog/CW-U04.md)).
 - The review's comment bar appears only in a project with Git. A comment needs a line of a diff, so a project without Git hides the bar rather than showing it disabled.

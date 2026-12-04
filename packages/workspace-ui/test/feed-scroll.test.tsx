@@ -456,24 +456,22 @@ it("keeps following when the opened block is wholly visible in a short feed, and
   } finally { unmount(); }
 });
 
-it("keeps following when the opened block fits above the pinned end of a long feed", async () => {
+it("keeps the viewport fixed when a disclosure at the tail grows, including native result details", async () => {
   const { box, row, g } = bareFeed();
   const follow = createRoot(d => { dispose = d; return createFollow(() => box, () => 1); });
   await flush();
-  expect(g.top).toBe(1600);
-  // The block opened 100 px of content below the old end; pinned again, it lies at 150..380 in the 400 px box.
-  g.height += 100;
-  foldIn(row, { top: 250, bottom: 480 }).click(); await flush();
-  expect(follow.following()).toBe(true);
-  expect(g.top).toBe(1700);
-  g.height += 200; resize(box); expect(g.top).toBe(1900);
-  // A block that would no longer fit once the end is pinned still stops following: it moves up only until its end shows,
-  // and later growth leaves it where the reader can read it.
-  g.height += 300;
-  foldIn(row, { top: 100, bottom: 500 }).click(); await flush();
+  const details = document.createElement("details");
+  const heading = document.createElement("summary");
+  details.append(heading); row.append(details);
+  heading.addEventListener("click", () => { g.height += 900; resize(box); });
+  heading.click(); await flush();
+  expect(details.open).toBe(true);
   expect(follow.following()).toBe(false);
-  expect(g.top).toBe(2000);
-  g.height += 200; resize(box); expect(g.top).toBe(2000);
+  expect(g.top).toBe(1600);
+  g.height += 200; resize(box);
+  expect(g.top).toBe(1600);
+  follow.jump();
+  expect(g.top).toBe(2700);
 });
 
 it("waits for earlier rows before restoring a paused worker's offset", async () => {

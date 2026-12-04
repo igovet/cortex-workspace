@@ -1,11 +1,9 @@
-import { createRoot, createSignal } from "solid-js";
 import { render } from "solid-js/web";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, type Decision, type Task, type TimelineEntry, type Worker, type WorkspaceState } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
-import { createFollow } from "../src/follow";
 import { flush, projection, scriptedPort, withTask } from "./support";
 
 // Seen in a paid live run of the dev build: a "Working…" spinner under a question the task was waiting on, and a worker
@@ -130,28 +128,4 @@ it("stops following when the reader opens a block on a worker's page, so the end
   expect(following()).toBe(true);
   document.querySelector<HTMLButtonElement>(".livepane .stream button.fold")!.click(); await settle();
   expect(following()).toBe(false);
-});
-
-it("brings an opened row's content into view without scrolling its heading away", async () => {
-  const box = document.createElement("div"), inner = document.createElement("div"), row = document.createElement("div");
-  inner.append(row); box.append(inner); document.body.append(box);
-  let top = 1000;
-  Object.defineProperties(box, { clientHeight: { get: () => 400 }, scrollHeight: { get: () => 3000 }, scrollTop: { get: () => top, set: (v: number) => { top = v; } } });
-  box.getBoundingClientRect = () => ({ top: 0, bottom: 400 }) as DOMRect;
-  let rect = { top: 300, bottom: 900 };
-  row.getBoundingClientRect = () => rect as DOMRect;
-  const [n] = createSignal(1);
-  const follow = createRoot(d => { dispose = d; return createFollow(() => box, n); });
-  await flush();
-  top = 1000; // Where the reader is: mounting pinned the end.
-  // Opened near the bottom, its content runs 500px past a 400px box with a 100px composer: it moves up only as far as its heading.
-  follow.reveal(row, 100);
-  expect(follow.following()).toBe(false);
-  expect(top).toBe(1300);
-  // A short opened row that already fits is left where it is.
-  rect = { top: 50, bottom: 120 }; follow.reveal(row, 100);
-  expect(top).toBe(1300);
-  // One whose heading is above the box comes back down to it.
-  rect = { top: -40, bottom: 200 }; follow.reveal(row, 100);
-  expect(top).toBe(1260);
 });

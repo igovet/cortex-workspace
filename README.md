@@ -38,7 +38,7 @@ Workspace loads task cards and sprint membership from one project snapshot. Open
 
 Open panels refresh when shown. Closing them releases their view subscriptions and keeps the current conversation live. The right panel remembers your open or closed choice across Workspace projects, tasks, tabs and reloads. A link to a specific worker, diff or file opens the panel at that destination.
 
-For a plain project folder, open the project’s **Git** tab and choose **Create empty repository** to enable Git controls. Code and task conversations work directly with the folder.
+For a plain project folder, open the project’s **Git** tab and choose **Create empty repository** to enable Git controls. Code lists the folder and opens the file you select. Task results and checks appear in the conversation.
 
 In Workspace, use **⋯** on a task to open its [task actions](docs/cortex-workspace/SCREENS.md#task-actions). On desktop, right-click a sidebar row, list row, board card or dashboard task row to open the same menu.
 

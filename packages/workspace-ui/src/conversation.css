@@ -569,6 +569,7 @@ html[data-shell="phone"] .task-conversation .dc-answer .mc-tools > .ib { width: 
 }
 
 .task-conversation .dock .mc { padding: 8px 8px 6px 14px; }
+.task-conversation .dock .mc > .mc-effect { padding: 4px 0 0; }
 .task-conversation .dock .mc .mc-field > :is(textarea, .mc-mirror) { padding: var(--fenced-field-padding, 4px 0); font-size: 15px; line-height: 1.5; }
 .task-conversation .dock .mc .mc-field > textarea:not(:disabled) { min-height: 53px; }
 .task-conversation .dock .mc .c-bar { --ctl-h: 32px; padding: 0; margin-inline-start: -6px; gap: 2px; }
@@ -682,9 +683,6 @@ html[data-shell="phone"] .task-conversation .ws-dc-targets a {
 
 /* A message above a waiting form remains reachable when the form fills the feed. */
 .ws-latest-coordinator { min-height: 44px; text-align: left; }
-
-/* With a waiting question, keep the new-items control in the dock instead of covering the reading area. */
-.dock.ws-pending-question > .pill-band { position: static; margin: 0; }
 
 .task-conversation .ws-file-wait { align-items: flex-start; font-size: var(--t-reading); line-height: 1.5; }
 .ws-file-wait > .i { flex: none; margin-block-start: calc((1lh - 14px) / 2); }

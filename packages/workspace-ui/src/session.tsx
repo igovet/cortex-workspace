@@ -1304,7 +1304,7 @@ export function Conversation(props: {
       </div>
     </div>
     {/* Everything pinned below the feed is in the dock. Latest hangs over the feed, not over a decision card. */}
-    <div class="dock" classList={{ "ws-pending-question": asks().length > 0 }}>
+    <div class="dock">
       <Pill follow={{ ...follow, jump: jumpLatest }} />
       <Show when={coordinatorOutside()}><button type="button" class="lnk ws-latest-coordinator" onClick={showLatestCoordinator}>Show latest coordinator message</button></Show>
       <FirstViewNotice view={first} />
@@ -1460,7 +1460,7 @@ export function TaskPage(props: { id: string }) {
   const open = ws.panels.rightPanelVisible;
   const route = createMemo(() => {
     const current = address();
-    if (!open()) return taskAt(current);
+    if (!open() || (current.tab === "changes" && model()?.view.project.hasGit === false)) return taskAt(current, open() ? "workers" : undefined);
     return hasTaskPanelDestination(current, !!(ws.store.sideChat || selectedResult())) ? current : taskAt(current, "workers");
   });
   createEffect(on(address, current => {

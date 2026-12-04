@@ -163,6 +163,7 @@
 .rv-checks .rv-verification-note { color: var(--fg-2); font: 400 16px/1.55 var(--font); overflow-wrap: anywhere; }
 .rv-checks .l-row .l-row-end { font: 500 13px/1.5 var(--font); }
 .rv-checks .l-row { padding-block: 9px; }
+.rv-checks .l-row:not(.l-row-line) > .l-row-lead { height: 24px; }
 .rv-checks .rv-verification-note { margin: 4px 0 10px; }
 .rv-checks { container-type: inline-size; }
 .rv-checks .l-row .l-row-d { display: block; grid-column: 2 / -1; }

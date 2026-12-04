@@ -219,34 +219,6 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
     if (n > seen && (!following() || dragging)) setMissed(m => m + n - seen);
     seen = n;
   });
-  /** The reader opened `node`, a row: it stays where they can read it. When the feed follows and the whole opened row is
-   *  visible with the end pinned (a short feed, or a row that fits above the end), nothing needs to move: following goes on
-   *  and the end stays pinned as the feed grows. Otherwise following stops, so the pinned end no longer pulls the opened row
-   *  up and out of view as it grows, and what opened is scrolled into view only as far as the row's own heading stays
-   *  visible. `inset` is what covers the bottom of the box once following stops, such as the Latest band; given as a
-   *  function it is read after following stopped, so it measures what that showed. */
-  const reveal = (node: Element, inset: number | (() => number) = 0) => {
-    const box = el();
-    if (!box) return;
-    pendingTop = undefined;
-    if (following() && !dragging) {
-      // Where the row sits once the end is pinned again: the content that opened below the old end moves it up by as much.
-      // A box with no area shows nothing, so a row in it is never taken as visible.
-      const view = box.getBoundingClientRect(), row = node.getBoundingClientRect(), shift = bottom(box) - box.scrollTop;
-      if (view.bottom - view.top > 0 && row.top - shift >= view.top - .5 && row.bottom - shift <= view.bottom + .5) {
-        box.scrollTop = bottom(box);
-        remember();
-        return;
-      }
-    }
-    setFollowing(false);
-    const cover = typeof inset === "function" ? inset() : inset;
-    const view = box.getBoundingClientRect(), row = node.getBoundingClientRect();
-    const above = row.top - view.top, below = row.bottom - (view.bottom - cover);
-    if (above < 0) box.scrollTop += above;
-    else if (below > 0) box.scrollTop += Math.min(below, above);
-    remember();
-  };
   /** Brings `node` into view for a control outside the feed (Answer, See what is needed, a notification). Following stops
    *  first, so the end does not take the feed back; landing at the end follows again, as reaching it any other way does. */
   const scrollTo = (node: Element, block: ScrollLogicalPosition = "center") => {
@@ -317,15 +289,16 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
       // Selecting text past the feed's top edge scrolls it up: that is the reader's move.
       if (!dragging && e.clientY < box.getBoundingClientRect().top) mark();
     };
-    // A row or block the reader opens stays in view, in every feed: following the end would otherwise scroll it up and away
-    // as it grows. A plain listener, not a click target of its own: it only watches the rows' own toggles, after they have run.
-    // What covers the feed's bottom once following stops is the Latest band in the dock below the feed.
-    const cover = () => box.nextElementSibling?.querySelector(".pill-band")?.getBoundingClientRect().height ?? 0;
-    const opened = (e: MouseEvent) => {
-      const toggle = (e.target as Element | null)?.closest?.("button[aria-expanded]");
-      if (!toggle || !box.contains(toggle)) return;
-      queueMicrotask(() => {
-        if (toggle.isConnected && toggle.getAttribute("aria-expanded") === "true") reveal(toggle.closest(".step, .fold-block") ?? toggle, cover);
+    // Capture before the disclosure changes layout, including native details/summary.
+    // Keeping the existing reading anchor lets the new content grow below its heading.
+    const disclosure = (event: MouseEvent | KeyboardEvent) => {
+      if (event instanceof KeyboardEvent && event.key !== "Enter" && event.key !== " ") return;
+      const control = (event.target as Element | null)?.closest?.("summary, [aria-expanded]");
+      if (!control || !box.contains(control)) return;
+      const short = following() && box.clientHeight > 0 && bottom(box) === 0;
+      pause();
+      if (short) queueMicrotask(() => {
+        if (!disposed && bottom(box) === 0) setFollowing(true);
       });
     };
     box.addEventListener("wheel", wheel, { passive: true });
@@ -334,7 +307,8 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
     box.addEventListener("touchstart", touchStart, { passive: true });
     box.addEventListener("touchmove", touchMove, { passive: true });
     box.addEventListener("pointerdown", down);
-    box.addEventListener("click", opened);
+    box.addEventListener("click", disclosure, true);
+    box.addEventListener("keydown", disclosure, true);
     document.addEventListener("pointermove", move, { passive: true });
     document.addEventListener("pointerup", release);
     document.addEventListener("pointercancel", release);
@@ -346,7 +320,8 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
       disposed = true; clearTimeout(still);
       if (restore) restore.position.top = following() ? undefined : pendingTop ?? box.scrollTop - below();
       if (feeds.get(box)?.scrollTo === scrollTo) feeds.delete(box);
-      resize?.disconnect(); box.removeEventListener("pointerdown", down); box.removeEventListener("click", opened);
+      resize?.disconnect(); box.removeEventListener("pointerdown", down); box.removeEventListener("click", disclosure, true);
+      box.removeEventListener("keydown", disclosure, true);
       box.removeEventListener("wheel", wheel); box.removeEventListener("keydown", key); box.removeEventListener("focusin", focus);
       box.removeEventListener("touchstart", touchStart); box.removeEventListener("touchmove", touchMove);
       document.removeEventListener("pointermove", move); document.removeEventListener("pointerup", release);
@@ -367,5 +342,5 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
   const reserving = () => !!edge?.keep() || reserved() > 0;
   // A specific newly arrived row can be explicitly revealed without following the end.
   const acknowledge = () => setMissed(0);
-  return { following, missed, jump, restoreAt, onScroll, reveal, scrollTo, sync, reserving, room, acknowledge };
+  return { following, missed, jump, restoreAt, onScroll, scrollTo, sync, reserving, room, acknowledge };
 }

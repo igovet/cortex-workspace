@@ -13,8 +13,8 @@ import { capabilitiesWire, flush, scriptedTransport, snapshot, wireTask } from "
 const OFFERED = ["capabilities.get", "project.snapshot", "tasks.create", "tasks.start", "decisions.list", "decisions.answer", "results.get", "executions.get", "history.page"];
 const LOCK = "Cortex is still writing in this checkout. Stop it before editing.";
 const hunk = { header: "@@ -2,0 +3,1 @@", staged: false, lines: [{ kind: "add", old: null, new: 3, text: "three" }] };
-function heldCheckout() {
-  const repoFacts = { projectId: "p", remote: "", tree: ["a.txt", "b.txt", "docs/c.md"], sources: {}, commits: [], branches: [], fetchedAt: null, openBranch: "main", defaultBranch: "main",
+function heldCheckout(hasGit = true) {
+  const repoFacts = { hasGit, projectId: "p", remote: "", tree: ["a.txt", "b.txt", "docs/c.md"], sources: {}, commits: [], branches: [], fetchedAt: null, openBranch: "main", defaultBranch: "main",
     checkouts: [{ id: "p:main", projectId: "p", kind: "main", branch: "main", path: "/cedar", taskId: "task-1", label: null, base: "main", ahead: 0, behind: 0, behindOf: {}, draft: "", sources: {}, updateConflict: null,
       files: [{ path: "a.txt", status: "M", stage: "unstaged", add: 1, del: 0, hunks: [hunk] }] }] };
   const config = structuredClone(emptyWorkspace().machines[0].config);
@@ -49,6 +49,31 @@ afterEach(() => { vi.useRealTimers(); dispose?.(); dispose = undefined; document
 const settled = async () => { for (let i = 0; i < 14; i++) await flush(); };
 
 describe("Code on a checkout a running task holds", () => {
+  it("opens a plain folder without reading a file until the owner selects one", async () => {
+    const d = heldCheckout(false);
+    const call = d.answers["machine.call"]!;
+    const listings: unknown[] = [];
+    d.answers["machine.call"] = message => {
+      const { op, params } = message as { op: string; params: { dirs: string[]; overview: boolean } };
+      if (op !== "repo.list") return call(message);
+      listings.push({ dirs: params.dirs, overview: params.overview });
+      return { ok: true, result: { overview: null, folders: [{ dir: "", more: 0, exact: true, entries: [{ name: "b.txt", dir: false, link: false, ignored: false }] }] } };
+    };
+    history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/p/p/code`);
+    const root = document.createElement("div");
+    document.body.append(root);
+    dispose = render(() => <Workspace port={createRealPort({ transport: d.transport, actorId: "owner", registry: true, localCode: false })} />, root);
+    await settled();
+    const row = [...root.querySelectorAll<HTMLButtonElement>("button.tn")].find(item => item.textContent?.trim() === "b.txt");
+    expect(row).toBeDefined();
+    expect(listings).toContainEqual({ dirs: [""], overview: false });
+    expect(root.querySelector(".etab")).toBeNull();
+    expect(JSON.stringify(d.calls)).not.toContain('"repo.file"');
+    row!.click();
+    await settled();
+    expect(root.querySelector(".etab[aria-selected=true]")?.getAttribute("aria-label")).toBe("b.txt");
+  });
+
   it("reads each selected file once when the checkout offers only a source viewer", async () => {
     const d = heldCheckout();
     const read = d.answers["machine.call"]!;
