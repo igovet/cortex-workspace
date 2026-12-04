@@ -51,8 +51,7 @@ contains only its declared output obligations, so a later consumer can depend on
 specific published version rather than on an ambiguous worker report.
 
 Review findings are checked against the task's current nodes and recorded scopes.
-Unknown nodes, empty file sets and paths outside those scopes are correctable
-review findings with actionable scope information. Cross-cutting findings are
+Unknown nodes, missing file targets for source changes and paths outside the assigned scope produce a correctable refusal. A finding about missing execution evidence can identify the assignment that owes the observations. Cross-cutting findings are
 allocated to every affected branch; an unassignable finding keeps the task on the
 coordinator recovery path with the original verdict retained.
 
@@ -881,8 +880,19 @@ the task's current effective scope. The review packet lists the effective repair
 task or a recorded fix that maps to its current original branch. A historical
 task reference without a current node is usable only when the listed files map
 to one unique current scope; otherwise it follows the ordinary conservative
-scope fallback. Unknown references are refused, including on retries. Sprint
-plan findings instead name a key from the exact submitted plan, and sprint
+scope fallback. Unknown references are refused, including on retries.
+
+For missing execution evidence, the reviewer can submit a finding with
+`type="evidence"`, the producing execution node and `files=[]`. For example,
+the reviewer can ask for each message sent in a device test, its complete
+reply and the outcome for that case. An optional `report_ref` or `check_id`
+must match the named node's recorded result. A check name shared by two
+entries requires a unique receipt. When only observations are missing, an
+investigator receives the request with read-only project access. When the
+same branch also requires a code repair, the worker collects the requested
+observations after the repair. The follow-up report goes to independent review.
+
+Sprint plan findings name a key from the exact submitted plan, and sprint
 revision findings name a member or new key from the exact submitted changes;
 these proposal-level findings may have an empty `files` list, while any listed
 paths must be safe relative paths. A sprint plan or revision reviewer requesting
@@ -918,7 +928,7 @@ remain parallel. It never infers a contract change; a reviewer marks one
 `cross_cutting`. `REVIEW_CHANGES_REQUESTED` records
 `targeted` and the `fallback` reason. The risk-specific review budget still applies.
 
-**Review repairs.** New fixes use the General writing profile and keep the
+**Review repairs.** New file repairs use the General writing profile and keep the
 original node's effective scope. The runtime chooses documentation or testing
 competencies when all named files match. For product files on a testing,
 documentation or read-only node, it chooses implementation competencies from

@@ -406,6 +406,30 @@ pub struct FindingScopeErrors {
     pub files: Vec<String>,
 }
 
+/// A finding that records an execution observation without requesting a repair.
+/// The explicit type is important: an empty `files` array is otherwise an
+/// ambiguous/malformed repair request.
+fn evidence_finding(finding: &Value) -> bool {
+    finding["type"] == "evidence"
+}
+
+fn evidence_requests(findings: &[&Value]) -> String {
+    let mut text = String::new();
+    for finding in findings {
+        text.push_str("- ");
+        text.push_str(finding["node"].as_str().unwrap_or_default());
+        for field in ["report_ref", "check_id"] {
+            if let Some(reference) = finding[field].as_str() {
+                text.push_str(&format!(" ({field} {reference})"));
+            }
+        }
+        text.push_str(": ");
+        text.push_str(finding["fix"].as_str().unwrap_or_default());
+        text.push('\n');
+    }
+    text
+}
+
 /// Validate finding references against the exact graph the reviewer is assigned.
 pub fn finding_scope_errors(
     db: &rusqlite::Connection,
@@ -469,12 +493,105 @@ pub fn finding_scope_errors(
     let mut errors = FindingScopeErrors::default();
     for (index, finding) in findings.iter().enumerate() {
         let label = format!("finding {}", index + 1);
+        if finding.get("type").is_some()
+            && !matches!(finding["type"].as_str(), Some("repair" | "evidence"))
+        {
+            errors
+                .references
+                .push(format!("{label}: type must be repair or evidence"));
+            continue;
+        }
         let Some(node) = finding["node"].as_str().filter(|n| !n.trim().is_empty()) else {
             errors
                 .references
                 .push(format!("{label}: node must name one of {}", allowed()));
             continue;
         };
+        if let Some(evidence) = finding.get("evidence_files") {
+            if !evidence.as_array().is_some_and(|paths| {
+                paths
+                    .iter()
+                    .all(|value| value.as_str().is_some_and(safe_finding_path))
+            }) {
+                errors.references.push(format!(
+                    "{label} ({node}): evidence_files must list safe project-relative paths"
+                ));
+            }
+        }
+        if evidence_finding(finding) {
+            let in_reports = advertised.as_ref().is_some_and(|p| {
+                p["predecessor_reports"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|r| r["node"] == node)
+            });
+            if plan_keys.is_some()
+                || !(scopes.contains_key(node) || historical.contains(node) || in_reports)
+            {
+                errors.references.push(format!(
+                    "{label}: execution evidence must name a node in the current review packet"
+                ));
+                continue;
+            }
+            if finding["files"]
+                .as_array()
+                .is_none_or(|files| !files.is_empty())
+                || finding["cross_cutting"] != false
+                || finding["fix"]
+                    .as_str()
+                    .is_none_or(|fix| fix.trim().is_empty())
+            {
+                errors.references.push(format!("{label} ({node}): describe the missing observations in fix, with files=[] and cross_cutting=false"));
+                continue;
+            }
+            let raw: Option<String> = db
+                .query_row(
+                    "SELECT result_json FROM runtime_nodes WHERE task_id=? AND revision=?
+                 AND node_id=? AND stage='execution' AND result_json IS NOT NULL",
+                    (task, revision, node),
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(raw) = raw else {
+                errors.references.push(format!(
+                    "{label} ({node}): the current execution node has no recorded result"
+                ));
+                continue;
+            };
+            let result: Value = serde_json::from_str(&raw)?;
+            if let Some(reference) = finding.get("report_ref") {
+                if reference.as_str().is_none_or(|id| id.trim().is_empty())
+                    || reference != &result["report_ref"]
+                {
+                    errors.references.push(format!(
+                        "{label} ({node}): report_ref must identify this node's report"
+                    ));
+                }
+            }
+            if let Some(reference) = finding.get("check_id") {
+                let matches = result["checks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|check| {
+                        &check["tool_call_ref"] == reference || &check["name"] == reference
+                    })
+                    .take(2)
+                    .count();
+                if reference.as_str().is_none_or(|id| id.trim().is_empty()) || matches != 1 {
+                    errors.references.push(format!(
+                        "{label} ({node}): check_id must uniquely identify a check on this node"
+                    ));
+                }
+            }
+            continue;
+        }
+        if finding.get("report_ref").is_some() || finding.get("check_id").is_some() {
+            errors.references.push(format!(
+                "{label} ({node}): report_ref and check_id are for execution evidence findings"
+            ));
+        }
         let execution_base = match &plan_keys {
             Some(keys) if keys.contains(node) => None,
             Some(_) => {
@@ -514,17 +631,6 @@ pub fn finding_scope_errors(
                 .push(format!("{label} ({node}): files must be {required}"));
             continue;
         };
-        if let Some(evidence) = finding.get("evidence_files") {
-            if !evidence.as_array().is_some_and(|paths| {
-                paths
-                    .iter()
-                    .all(|value| value.as_str().is_some_and(safe_finding_path))
-            }) {
-                errors.references.push(format!(
-                    "{label} ({node}): evidence_files must list safe project-relative paths"
-                ));
-            }
-        }
         if plan_keys.is_some()
             && finding["fix"]
                 .as_str()
@@ -566,7 +672,9 @@ pub fn finding_scope_errors(
                 Some(paths) => format!("is outside the effective scope [{}]", paths.join(", ")),
                 None => "does not identify a unique current plan scope".to_owned(),
             };
-            errors.files.push(format!("{label} ({node}): {path} {detail} ({hint})"));
+            errors
+                .files
+                .push(format!("{label} ({node}): {path} {detail} ({hint})"));
         }
     }
     Ok(errors)
@@ -750,6 +858,13 @@ pub(super) fn finding_routes(
             (task, node, source_review_revision),
             |r| r.get(0),
         )?;
+        if evidence_finding(finding) {
+            let current = origin == Some(current_revision);
+            routes.push(json!({"finding_index":index,"source_node":node,
+                "source_revision":origin,"current_plan_nodes":if current {json!([node])} else {json!([])},
+                "evidence_only":true}));
+            continue;
+        }
         let paths = finding["files"]
             .as_array()
             .into_iter()
@@ -935,7 +1050,7 @@ fn actionable_findings(result: &Value) -> bool {
                     .is_some_and(|fix| !fix.trim().is_empty())
                 && finding["files"]
                     .as_array()
-                    .is_some_and(|files| !files.is_empty())
+                    .is_some_and(|files| !files.is_empty() || evidence_finding(finding))
         })
 }
 /// The first plan revision of the current task lineage: the one after the newest
@@ -1226,7 +1341,11 @@ fn finding_key(finding: &Value) -> (String, Vec<String>, String) {
 /// A finding's identity across revisions: its files and requested fix. A replan may
 /// rename the plan task that owns the same files, so the node is left out.
 fn finding_subject(finding: &Value) -> (Vec<String>, String) {
-    let (_, files, fix) = finding_key(finding);
+    let (node, files, fix) = finding_key(finding);
+    if evidence_finding(finding) {
+        let subject = json!([base_node(&node), finding.get("check_id"), fix]).to_string();
+        return (files, subject);
+    }
     (files, fix)
 }
 fn finding_subjects(result: &Value) -> BTreeSet<(Vec<String>, String)> {
@@ -1385,7 +1504,11 @@ fn no_progress_tx(
             .filter(|d| d.len() == 64)
             .map(str::to_owned)
     };
+    let only_evidence = previous["findings"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty() && items.iter().all(evidence_finding));
     if !plan_review
+        && !only_evidence
         && digest(result).is_some()
         && digest(result) == digest(&previous)
         && completed_review_repairs_tx(db, task, revision, &previous_review, review)?
@@ -2195,6 +2318,9 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     };
     if let Some(findings) = findings {
         for f in findings {
+            if evidence_finding(f) {
+                continue;
+            }
             let Some(base) = repair_base(
                 db,
                 task,
@@ -2313,6 +2439,52 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         Ok(files)
     };
     let mut fixes = Vec::new();
+    let mut evidence_groups: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    let mut evidence_destinations = BTreeMap::new();
+    for finding in findings
+        .into_iter()
+        .flatten()
+        .filter(|f| evidence_finding(f))
+    {
+        let source = finding["node"]
+            .as_str()
+            .ok_or(CoreError::Refused("review_findings_reference"))?;
+        let base = base_node(source);
+        let destination =
+            if grouped.contains_key(base) || (fallback.is_some() && scopes.contains_key(base)) {
+                base
+            } else {
+                source
+            };
+        evidence_groups
+            .entry(destination)
+            .or_default()
+            .push(finding);
+    }
+    for (destination, items) in &evidence_groups {
+        let writing = grouped.contains_key(*destination)
+            || (fallback.is_some() && scopes.contains_key(*destination));
+        let id = if writing {
+            format!("_fix_{cycle}_{destination}")
+        } else {
+            format!("_evidence_{cycle}_{destination}")
+        };
+        for finding in items {
+            evidence_destinations.insert(finding["node"].as_str().unwrap(), id.clone());
+        }
+        if writing {
+            continue;
+        }
+        let scope: String = db.query_row(
+            "SELECT scope_json FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=? AND stage='execution'",
+            (task, revision, destination), |row| row.get(0),
+        )?;
+        let objective = format!("Collect the missing execution evidence and publish the observations in your report.\n{}", evidence_requests(items));
+        db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
+            VALUES (?,?,?,'worker-explorer',?,?,?,'execution','pending')",
+            (task, revision, &id, objective, json!([review, destination]).to_string(), scope))?;
+        fixes.push(id);
+    }
     for (id, role, _, _, _) in &rows {
         if fallback.is_none() && !grouped.contains_key(id) {
             continue;
@@ -2366,7 +2538,7 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                 deps.push(format!("_fix_{cycle}_{parent}"));
             }
         }
-        let objective = if fallback.is_some() {
+        let mut objective = if fallback.is_some() {
             format!(
                 "Address review findings within the assigned scope: {}",
                 result["summary"].as_str().unwrap_or("")
@@ -2374,6 +2546,12 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         } else {
             objectives[id].clone()
         };
+        if let Some(evidence) = evidence_groups.get(id.as_str()) {
+            objective.push_str(
+                "\nAfter the repair, collect and report the requested execution evidence:\n",
+            );
+            objective.push_str(&evidence_requests(evidence));
+        }
         let fix = format!("_fix_{cycle}_{id}");
         db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
             VALUES (?,?,?,'worker-general',?,?,?,'execution','pending')",(task,revision,&fix,objective,json!(deps).to_string(),json!(scope).to_string()))?;
@@ -2406,6 +2584,13 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         findings.map_or(&[], Vec::as_slice),
     )?;
     for route in &mut routes {
+        if route["evidence_only"] == true {
+            route["repair_nodes"] = json!(evidence_destinations
+                .get(route["source_node"].as_str().unwrap_or_default())
+                .into_iter()
+                .collect::<Vec<_>>());
+            continue;
+        }
         let scheduled: Vec<String> = if fallback.is_none() {
             route["current_plan_nodes"]
                 .as_array()

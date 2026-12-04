@@ -7931,6 +7931,11 @@ async fn release_journeys(only: Option<&str>) -> Vec<&'static str> {
         native_review_fixes_leave_independent_branches(true)
     );
     journey!(
+        "review-missing-evidence",
+        120,
+        native_review_requests_missing_execution_evidence()
+    );
+    journey!(
         "review-rebind-limit",
         120,
         native_review_second_misbinding_falls_back_to_every_branch()
@@ -8226,7 +8231,10 @@ async fn native_review_fixes_leave_independent_branches(local: bool) -> bool {
     let reports_before = reports();
     let finding = |node: &str| {
         if local {
-            json!([{"node":node,"cross_cutting":false,"files":["a.txt"],"evidence_files":["b.txt"],"fix":"Write the expected value to a.txt."}])
+            json!([
+                {"node":node,"cross_cutting":false,"files":["a.txt"],"evidence_files":["b.txt"],"fix":"Write the expected value to a.txt."},
+                {"type":"evidence","node":node,"cross_cutting":false,"files":[],"fix":"Report the final contents of a.txt."}
+            ])
         } else {
             json!([{"node":node,"cross_cutting":true,"files":["a.txt","b.txt"],"fix":"Keep a.txt and b.txt aligned."}])
         }
@@ -8283,6 +8291,13 @@ async fn native_review_fixes_leave_independent_branches(local: bool) -> bool {
             .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
         let expected = if local { vec!["_fix_1_a"] } else { vec!["_fix_1_a", "_fix_1_b"] };
         assert_eq!(all, expected, "only the affected branches are repaired");
+        if local {
+            let objective: String = db.query_row(
+                "SELECT objective FROM runtime_nodes WHERE task_id='xbranch' AND node_id='_fix_1_a'",
+                [], |r| r.get(0),
+            )?;
+            assert!(objective.contains("expected value") && objective.contains("final contents"), "{objective}");
+        }
         let c: (String, Option<String>) = db.query_row("SELECT status,assignment_ref FROM runtime_nodes WHERE task_id='xbranch' AND node_id='c' AND stage='execution'", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         assert_eq!(c.0, "completed");
         assert_eq!(c.1.as_deref(), finished.get("c").map(String::as_str), "C keeps its original assignment");
@@ -8331,7 +8346,7 @@ async fn native_review_fixes_leave_independent_branches(local: bool) -> bool {
                 .await
                 .unwrap();
             submit_result(&h, &worker, "xbranch", &o, &assignment, json!({
-                "report":format!("# Repair {node}\n\n## Evidence and work\n\nAligned the file."),"summary":"Repaired.","checks":[],"request_key":format!("repair-{node}")
+                "report":format!("# Repair {node}\n\n## Evidence and work\n\nAligned the file. Final contents: aligned."),"summary":"Repaired.","checks":[],"request_key":format!("repair-{node}")
             })).await;
             worker.shutdown().await.unwrap();
             repaired += 1;
@@ -8402,6 +8417,8 @@ async fn native_review_fixes_leave_independent_branches(local: bool) -> bool {
             packet["previous_review"]["findings"][0]["evidence_files"],
             json!(["b.txt"])
         );
+        assert_eq!(packet["previous_review"]["findings"][1]["type"], "evidence");
+        assert_eq!(packet["previous_review"]["findings"][1]["files"], json!([]));
         assert!(packet["previous_review"]["report_id"].is_string());
         assert_eq!(
             packet["previous_review"]["redo"],
@@ -8453,6 +8470,108 @@ async fn native_review_fixes_leave_independent_branches(local: bool) -> bool {
         }
         Ok(())
     }).unwrap();
+    close(h).await;
+    true
+}
+
+/// A missing reply transcript belongs to the producing assignment. Collecting
+/// it leaves all three project files intact and returns evidence to a new reviewer.
+async fn native_review_requests_missing_execution_evidence() -> bool {
+    let p = Project::new();
+    if !release_journey_verification_available(&p.0) {
+        return false;
+    }
+    let h = p.host().await;
+    let task = "missing-evidence";
+    let (owner, finished, first, reviewer) = xbranch_to_first_review(
+        &p,
+        &h,
+        task,
+        json!([["/usr/bin/cmp", "/dev/null", "/dev/null"]]),
+    )
+    .await;
+    let report: String = p.store().read(|db| Ok(db.query_row(
+        "SELECT json_extract(result_json,'$.report_ref') FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
+        (task, &finished["a"]), |row| row.get(0),
+    )?)).unwrap();
+    let finding_result = |key: &str, report_ref: &str| json!({
+        "report":"# Review\n\nThe device check is missing its reply transcript.",
+        "summary":"Supply the observations.", "checks":[], "verdict":"REQUEST_CHANGES",
+        "request_key":key, "findings":[{
+            "type":"evidence", "node":"a", "report_ref":report_ref, "files":[], "cross_cutting":false,
+            "fix":"Provide each sent message, its full reply and the individual verdict."
+        }]
+    });
+    let sibling_report: String = p.store().read(|db| Ok(db.query_row(
+        "SELECT json_extract(result_json,'$.report_ref') FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
+        (task, &finished["b"]), |row| row.get(0),
+    )?)).unwrap();
+    reviewer.prompt(&format!("call:{}", json!({
+        "name":"result_submit","arguments":with_sections(finding_result("wrong-producer", &sibling_report)),
+        "__fixture_expect":{"/result/isError":true,"/result/structuredContent/code":"review_findings_reference","/result/structuredContent/recorded":false}
+    }))).await.unwrap();
+    submit_result(&h, &reviewer, task, &owner, &first, finding_result("missing-reply", &report)).await;
+    reviewer.shutdown().await.unwrap();
+    let next = h.advance(task.into(), owner.clone()).await.unwrap();
+    assert_eq!(next["state"], "EXECUTING", "{next}");
+    let jobs = next["assignments"].as_array().unwrap();
+    assert_eq!(jobs.len(), 1, "{next}");
+    let assignment = jobs[0]["assignment_ref"].as_str().unwrap();
+    let (role, objective): (String, String) = p
+        .store()
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT role,objective FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
+                (task, assignment),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert!(
+        cortex_core::scheduler::policy::read_only(&role, "execution"),
+        "{role}"
+    );
+    assert!(objective.contains("full reply"), "{objective}");
+    let collector = h
+        .dispatch(
+            task.into(),
+            owner.clone(),
+            SessionRole::Worker {
+                assignment: assignment.into(),
+            },
+            p.route(),
+        )
+        .await
+        .unwrap();
+    collector.prompt(&format!("call:{}", json!({
+        "name":"project_read","arguments":{"path":"a.txt","line_numbers":false},
+        "__fixture_expect":{"/result/isError":false,"/result/structuredContent/content":"first"}
+    }))).await.unwrap();
+    submit_result(&h, &collector, task, &owner, assignment, json!({
+        "report":"# Fixture transcript\n\n## Evidence and work\n\nRead a.txt. Full fixture reply: first. Expected: first. PASS.",
+        "summary":"Attached the fixture exchange.", "checks":[], "request_key":"reply-observations"
+    })).await;
+    collector.shutdown().await.unwrap();
+    let next_review = h.advance(task.into(), owner.clone()).await.unwrap();
+    assert_eq!(next_review["state"], "REVIEWING", "{next_review}");
+    let job = &next_review["assignments"][0];
+    assert_ne!(job["assignment_ref"], first);
+    let packet = &job["review_packet"];
+    assert_eq!(
+        packet["previous_review"]["findings"][0]["report_ref"],
+        report
+    );
+    assert!(
+        packet["predecessor_reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["node"] == jobs[0]["node"]),
+        "{packet}"
+    );
+    for file in ["a.txt", "b.txt", "c.txt"] {
+        assert_eq!(std::fs::read_to_string(p.0.join(file)).unwrap(), "first");
+    }
     close(h).await;
     true
 }
@@ -13661,7 +13780,7 @@ fn main() {
         // The Release journeys report their own pass. One that could not run (the
         // verification sandbox is unavailable) is a non-pass in every invocation: the
         // explicit modes and the aggregate suite share `release_journeys`.
-        if matches!(mode.as_str(), "local-handoff" | "failed-writer-terminal" | "review-diagnostic-retry" | "review-cross-branch" | "review-local-repair" | "review-rebind-limit" | "release-journeys") {
+        if matches!(mode.as_str(), "local-handoff" | "failed-writer-terminal" | "review-diagnostic-retry" | "review-cross-branch" | "review-local-repair" | "review-missing-evidence" | "review-rebind-limit" | "release-journeys") {
             let not_passed = release_journeys(Some(mode.as_str())).await;
             if !not_passed.is_empty() {
                 eprintln!("release journeys NOT PASSED (native verification unavailable): {not_passed:?}");
