@@ -768,7 +768,7 @@ fn owner_close_receipt_after_verification(
              SELECT owner.id,ack.id FROM runtime_events owner
              JOIN runtime_events ack ON ack.task_id=owner.task_id
                AND ack.type='OWNER_ACKNOWLEDGED_UNKNOWN_EFFECTS'
-               AND ack.id>?3 AND ack.id<owner.id
+               AND ack.id>?3 AND ack.id>owner.id
                AND json_extract(ack.payload_json,'$.request') IS 'close_as_is'
                AND json_type(ack.payload_json,'$.count') IS 'integer'
                AND json_extract(ack.payload_json,'$.count')>0
@@ -1125,25 +1125,25 @@ mod completion_gate_tests {
         };
         add(10, "VERIFICATION_PASSED", json!({}));
         add(11, "TASK_STATE_CHANGED", json!({"state":"COMPLETED"}));
+        add(12, "OWNER_TASK_RESOLVED", json!({"certified":false}));
         add(
-            12,
+            13,
             "OWNER_ACKNOWLEDGED_UNKNOWN_EFFECTS",
             json!({"count":1,"request":"close_as_is"}),
         );
-        add(13, "OWNER_TASK_RESOLVED", json!({"certified":false}));
         assert!(completion_keeps_deliverable(&db, "producer", 1, 10, false).unwrap());
 
         // The same owner decision is not a waiver when it precedes the verified result.
         db.execute("DELETE FROM runtime_events WHERE id IN (10,11,12,13)", [])
             .unwrap();
+        add(10, "OWNER_TASK_RESOLVED", json!({"certified":false}));
+        add(11, "VERIFICATION_PASSED", json!({}));
+        add(12, "TASK_STATE_CHANGED", json!({"state":"COMPLETED"}));
         add(
-            10,
+            13,
             "OWNER_ACKNOWLEDGED_UNKNOWN_EFFECTS",
             json!({"count":1,"request":"close_as_is"}),
         );
-        add(11, "VERIFICATION_PASSED", json!({}));
-        add(12, "TASK_STATE_CHANGED", json!({"state":"COMPLETED"}));
-        add(13, "OWNER_TASK_RESOLVED", json!({"certified":false}));
         assert!(!completion_keeps_deliverable(&db, "producer", 1, 11, false).unwrap());
 
         // An unconfirmed process keeps the exact artifact blocked.
@@ -1151,13 +1151,13 @@ mod completion_gate_tests {
             .unwrap();
         add(
             10,
-            "OWNER_ACKNOWLEDGED_UNKNOWN_EFFECTS",
-            json!({"count":1,"request":"close_as_is"}),
+            "OWNER_TASK_RESOLVED",
+            json!({"certified":false,"processes_unconfirmed":true}),
         );
         add(
             13,
-            "OWNER_TASK_RESOLVED",
-            json!({"certified":false,"processes_unconfirmed":true}),
+            "OWNER_ACKNOWLEDGED_UNKNOWN_EFFECTS",
+            json!({"count":1,"request":"close_as_is"}),
         );
         assert!(!completion_keeps_deliverable(&db, "producer", 1, 11, false).unwrap());
     }
