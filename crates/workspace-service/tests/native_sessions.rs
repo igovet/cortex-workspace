@@ -1237,6 +1237,14 @@ async fn document_tools_through_engine_and_relay() {
         }
         Ok(())
     }).unwrap();
+    // Crash window: the replacement reached disk, its acknowledgement did not.
+    let principal: String = s.read(|db| {
+        Ok(db.query_row("SELECT owner_thread_id FROM drafts WHERE id=?", [&draft], |r| r.get(0))?)
+    }).unwrap();
+    let publisher = cortex_core::store::documents::Publisher::new(&s);
+    publisher.write_draft("t", &principal, &draft, &body).unwrap();
+    let later = format!("Cortex draft ID: `{draft}`\n\nA later independent edit.");
+    publisher.write_draft("t", &principal, &draft, &later).unwrap();
     for key in ["new-refusal", "legacy-refusal", "legacy-refusal"] {
         checked(
             &d,
@@ -1252,6 +1260,7 @@ async fn document_tools_through_engine_and_relay() {
             json!({"/result/isError":true,"/result/structuredContent/code":"draft_not_found"}),"end_turn").await;
     }
     checked(&d,"draft_write",ambiguous,json!({"/result/isError":true,"/result/structuredContent/code":"native_draft_write_outcome_unknown"}),"end_turn").await;
+    assert_eq!(publisher.read_draft("t",&principal,&draft,None,4000).unwrap().markdown, later);
     s.read(|db| {
         let n:i64=db.query_row("SELECT count(*) FROM runtime_requests WHERE operation='draft_write' AND json_extract(result_json,'$.outcome')='not_started' AND json_extract(result_json,'$.settled')=1",[],|r|r.get(0))?;
         assert_eq!(n,3);
