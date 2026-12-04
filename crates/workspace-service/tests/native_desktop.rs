@@ -3721,7 +3721,10 @@ async fn positive_owner_control(action: &str) {
             "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_COMMAND_STARTED')"
         }
         _ => {
-            "SELECT EXISTS(SELECT 1 FROM delegation_provisioning WHERE role_id='worker-general' AND status='ready')"
+            "SELECT EXISTS(SELECT 1 FROM delegation_provisioning p
+                 JOIN runtime_nodes n ON n.task_id=p.task_id AND n.assignment_ref=p.idempotency_key
+                 WHERE p.role_id='worker-general' AND p.status='ready'
+                   AND n.status='running' AND n.result_json IS NULL)"
         }
     };
     async fn wait_for(store: &Store, sql: &str) {
