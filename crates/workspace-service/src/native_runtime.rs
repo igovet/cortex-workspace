@@ -1040,6 +1040,19 @@ impl Runtime {
             if let Some((node, assignment, reason, paths)) = handoff {
                 goal.push_str(&format!("\nThe scoped handoff for node {node} (failed assignment {assignment}) requires a plan change. Needed write paths: {paths}. Recorded reason: {reason}. Check this against the failed report and retain completed, independent work and applicable evidence."));
             }
+            let ownership: Option<(String, String)> = db.query_row(
+                "SELECT json_extract(e.payload_json,'$.node'),json_extract(e.payload_json,'$.outputs')
+                 FROM runtime_events e JOIN runtime_tasks t USING(task_id)
+                 WHERE e.task_id=?1 AND e.type='HANDOFF_COORDINATOR_FALLBACK'
+                   AND json_extract(e.payload_json,'$.reason')='deliverable_output_requires_producer'
+                   AND json_extract(e.payload_json,'$.revision')=t.revision
+                   AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='TASK_REOPENED'),0)
+                 ORDER BY e.id DESC LIMIT 1",
+                [&task], |row| Ok((row.get(0)?,row.get(1)?)),
+            ).optional()?;
+            if let Some((node, outputs)) = ownership {
+                goal.push_str(&format!("\nThe publication attempted by {node} belongs to another execution node. Bind these declared outputs to their producer in the plan: {outputs}. Use the existing reports and retain completed work."));
+            }
             let deferred: Option<String> = db.query_row(
                 "SELECT payload_json FROM runtime_events WHERE task_id=?1 AND type='VERIFIED_OUTCOMES_PENDING'
                  AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
@@ -1058,7 +1071,7 @@ impl Runtime {
             if reports.is_empty() { return Ok(goal); }
             let more = reports.len() > 8;
             reports.truncate(8);
-            Ok(format!("{goal}\nPreviously failed worker reports: {}. {}Compare the reported blocker with the latest owner decisions and actual provider requirements. A failed worker’s suggested prerequisite is a hypothesis. Carry it forward only with a source that still applies. Use the authorized route to the outstanding deliverable, respecting actual spending limits and known or uncertain side effects. Keep implementation steps in tasks, and reserve outcomes for the requested deliverables. Read relevant reports, assign in-scope fixes to a writer, and rerun each outstanding check with the same argv and working directory. A passing final check can cover a project command at the same working directory.", reports.join(", "),
+            Ok(format!("{goal}\nPreviously failed worker reports: {}. {}Compare the reported blocker with the latest owner decisions and actual provider requirements. A failed worker’s suggested prerequisite is a hypothesis. Carry it forward only with a source that still applies. Use the authorized route to the outstanding deliverable, respecting actual spending limits and known or uncertain side effects. Keep implementation steps in tasks, and reserve outcomes for the requested deliverables. Read relevant reports and assign in-scope fixes to a writer. Preserve failed receipts. Repeat an applicable, repeatable check at its original working directory. For an inapplicable diagnostic, document its replacement and submit the separately bound result for independent review. Reconcile external effects before any retry.", reports.join(", "),
                 if more { "More reports are available in the task catalogue. " } else { "" }))
         })?.await.map_err(|_| CoreError::Refused("native_host_closed"))?
     }

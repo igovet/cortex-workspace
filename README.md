@@ -976,7 +976,7 @@ Plans now bind each typed output to one producer node before dispatch. A legacy
 single-producer plan remains readable through inferred ownership; ambiguous,
 duplicate or unknown ownership is refused. When a worker failure belongs to
 another role, the runtime uses one scoped, authenticated handoff-coordinator
-attempt. It can retry a repair created by independent review in the same
+attempt. When a worker attempts to publish a declared output owned by another node, the runtime records its name, version and type. A handoff that still lacks ownership returns to planning before another worker is dispatched. It can retry a repair created by independent review in the same
 revision. When a defect needs writes beyond the repair's authority, the
 handoff records the needed paths and reason for ordinary coordinator recovery. Review
 findings are checked against real nodes and declared paths, and cross-cutting

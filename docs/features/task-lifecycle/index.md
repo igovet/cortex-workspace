@@ -90,6 +90,8 @@ If the handoff is unsupported, ends without its
 required action, or fails repeatedly, the task returns to ordinary coordinator
 recovery (or a durable terminal fallback) with the failure recorded.
 
+If a publication attempt encounters a declared output owned by a different node, the runtime retains its name, version and kind with the assignment. On handoff it compares those identities to the current plan. A remaining mismatch returns the publication to the coordinator for replanning and retains the prior report.
+
 Typed plan outputs are bound to exactly one execution node before dispatch. A
 single-node legacy plan can be read with inferred ownership, while ambiguous or
 unknown ownership is refused. Review findings are similarly scope-checked: a

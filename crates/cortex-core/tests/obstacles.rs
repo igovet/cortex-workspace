@@ -933,6 +933,116 @@ fn scoped_handoff_preserves_independent_nodes_and_replays_without_duplicate_assi
 }
 
 #[test]
+fn typed_output_ownership_conflict_returns_coordinator_recovery_without_retry() {
+    let (_p, s, task) = started();
+    plan(
+        &s,
+        &task,
+        json!({"kind":"other_role_work","detail":"the producer owns the declared output"}),
+    );
+    s.write(|db| {
+        // Bind a real sprint deliverable to the failed producer.  The attempted
+        // publication is deliberately a different declared output, so recovery
+        // must remain with the coordinator rather than silently reassigning it.
+        db.execute(
+            "INSERT INTO workspace_task_options(task_id,options_json) VALUES ((SELECT task_id FROM workspace_executions WHERE runtime_task_id=?),?)
+             ON CONFLICT(task_id) DO UPDATE SET options_json=excluded.options_json",
+            (
+                &task,
+                json!({"sprintDeliverables":{"produces":[
+                    {"name":"sample","version":"1.0","kind":"json"},
+                    {"name":"foreign","version":"1.0","kind":"json"}
+                ]}})
+                .to_string(),
+            ),
+        )?;
+        db.execute(
+            "UPDATE runtime_tasks SET plan_json=? WHERE task_id=?",
+            (
+                json!({"tasks":[
+                    {"id":"a","role":"backend-dev","objective":"Produce sample","dependencies":[],"scope":["src"],
+                     "typed_outputs":[{"name":"sample","version":"1.0","kind":"json"}]},
+                    {"id":"b","role":"backend-dev","objective":"Produce foreign","dependencies":[],"scope":["lib"],
+                     "typed_outputs":[{"name":"foreign","version":"1.0","kind":"json"}]}
+                ],"typed_output_bindings":[
+                    {"node":"a","name":"sample","version":"1.0","kind":"json"},
+                    {"node":"b","name":"foreign","version":"1.0","kind":"json"}
+                ],"verification":[]})
+                .to_string(),
+                &task,
+            ),
+        )?;
+        obstacles::classify_failed_tx(db, &task)?;
+        assert!(obstacles::return_handoff_to_coordinator_tx(db, &task)?);
+        Ok(())
+    })
+    .unwrap();
+    let credential = s
+        .write(|db| {
+            let owner = db.query_row(
+                "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",
+                [&task],
+                |r| {
+                    Ok(cortex_core::ownership::OwnerEpoch {
+                        owner: r.get(0)?,
+                        epoch: r.get(1)?,
+                    })
+                },
+            )?;
+            cortex_core::channels::issue_tx(
+                db,
+                &task,
+                &owner,
+                cortex_core::channels::Principal::Handoff { node: "a" },
+            )
+        })
+        .unwrap();
+    s.write(|db| {
+        cortex_core::deliverables::record_ownership_conflict(
+            db,
+            &task,
+            "asg-a",
+            &[cortex_core::deliverables::Output {
+                name: "sample".into(),
+                version: "1.0".into(),
+                kind: cortex_core::deliverables::Kind::Json,
+            }],
+            &json!([{"name":"foreign","version":"1.0","kind":"json","data":{}}]),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let retry = json!({"node":"a","previous_assignment":"asg-a","role":"general",
+        "objective":"Publish the foreign output.","scope":["src"]});
+    let receipt = s
+        .write(|db| {
+            obstacles::coordinator_handoff_retry_tx(
+                db,
+                &task,
+                &credential.channel_id,
+                "typed-output-recovery",
+                &retry,
+            )
+        })
+        .unwrap();
+    assert_eq!(receipt["status"], "coordinator_recovery");
+    assert_eq!(receipt["handoff"], false);
+    assert_eq!(receipt["reason"], "deliverable_output_requires_producer");
+    assert_eq!(count(&s, &task, "ASSIGNMENT_RETRIED"), 0);
+    let conflict = latest(&s, &task, "DELIVERABLE_OUTPUT_OWNERSHIP_CONFLICT");
+    assert_eq!(conflict["assignment_ref"], "asg-a");
+    assert_eq!(conflict["outputs"], json!([{"name":"foreign","version":"1.0","kind":"json"}]));
+    s.read(|db| {
+        let binding: String = db.query_row(
+            "SELECT json_extract(plan_json,'$.typed_output_bindings[1].node') FROM runtime_tasks WHERE task_id=?",
+            [&task], |r| r.get(0),
+        )?;
+        assert_eq!(binding, "b");
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn review_fix_handoff_retries_only_the_recorded_node_at_the_same_revision() {
     let (_p, store, task) = started();
     let node = "_fix_1_recheck_live";

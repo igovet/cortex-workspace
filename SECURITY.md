@@ -1595,6 +1595,8 @@ existing reservation checks at transfer.
 
 A worker can read a predecessor report by ID only through a verified input bound to the current consumer revision. The service checks producer eligibility and the immutable content digest for each page.
 
+An authenticated publication refusal records the declared output identity and assignment. Recovery checks ownership again before retrying that assignment. The refusal grants no publication rights and stores no artifact body.
+
 For typed sprint handoff, an administrative close preserves a producer’s qualification only with an explicit certified closure after verified completion of the same generation and confirmed process settlement. Forced finishes and uncertified closures block handoff. The runtime still checks the exact immutable bytes, independent reviewer coverage and retained verification. Rework creates a new evidence boundary.
 
 Required report reads are scoped to one task, assignment, engine attempt and

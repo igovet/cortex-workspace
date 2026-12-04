@@ -248,6 +248,28 @@ pub fn coordinator_handoff_retry_tx(
                 return refuse("handoff_effect_unsettled");
             }
         }
+        let mut conflicts = crate::deliverables::conflicting_outputs(db, task, previous)?;
+        if !conflicts.is_empty() {
+            let owned = crate::deliverables::assigned_outputs(db, task, revision, node)?
+                .unwrap_or_default();
+            conflicts.retain(|output| !owned.contains(output));
+            if !conflicts.is_empty() {
+                event_tx(
+                    db,
+                    task,
+                    "HANDOFF_COORDINATOR_FALLBACK",
+                    json!({
+                        "reason":"deliverable_output_requires_producer","outputs":conflicts,
+                        "revision":revision,"node":node,"assignment_ref":previous,"channel_id":channel,
+                        "previous_report":previous_report,"blocker":trigger.blocker
+                    }),
+                )?;
+                return Ok(
+                    json!({"node":node,"revision":revision,"status":"coordinator_recovery","handoff":false,
+                    "reason":"deliverable_output_requires_producer","required_outputs":conflicts}),
+                );
+            }
+        }
         let outside_scope = requested
             .iter()
             .any(|path| !current.iter().any(|allowed| contains_scope(allowed, path)));

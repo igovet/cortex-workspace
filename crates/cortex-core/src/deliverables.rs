@@ -229,6 +229,63 @@ pub fn assigned_outputs(
     ))
 }
 
+/// Retain only declared output identities for this authenticated publication attempt.
+pub fn record_ownership_conflict(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+    owned: &[Output],
+    artifacts: &Value,
+) -> CoreResult<()> {
+    let Some(contract) = runtime_contract(db, task)? else {
+        return Ok(());
+    };
+    let declared = outputs(&contract).ok_or(CoreError::Refused("invalid_deliverable_contract"))?;
+    let previous = conflicting_outputs(db, task, assignment)?;
+    let mut missing = Vec::new();
+    for output in artifacts
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(artifact)
+    {
+        if declared.contains(&output)
+            && !owned.contains(&output)
+            && !previous.contains(&output)
+            && !missing.contains(&output)
+        {
+            missing.push(output);
+        }
+    }
+    if !missing.is_empty() {
+        crate::lifecycle::event_tx(
+            db,
+            task,
+            "DELIVERABLE_OUTPUT_OWNERSHIP_CONFLICT",
+            json!({"assignment_ref":assignment,"outputs":missing}),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn conflicting_outputs(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+) -> CoreResult<Vec<Output>> {
+    let mut query = db.prepare(
+        "SELECT DISTINCT o.value FROM runtime_events e,
+        json_each(e.payload_json,'$.outputs') o WHERE e.task_id=?
+        AND e.type='DELIVERABLE_OUTPUT_OWNERSHIP_CONFLICT'
+        AND json_extract(e.payload_json,'$.assignment_ref')=?",
+    )?;
+    let mut outputs = Vec::new();
+    for raw in query.query_map((task, assignment), |r| r.get::<_, String>(0))? {
+        outputs.push(serde_json::from_str(&raw?)?);
+    }
+    Ok(outputs)
+}
+
 pub fn check_output_set(owned: &[Output], artifacts: &Value, complete: bool) -> CoreResult<()> {
     let mut present = HashSet::new();
     for entry in artifacts

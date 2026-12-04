@@ -695,56 +695,69 @@ pub(super) fn execute(
     let generated = crate::identity()?;
     let key = args["request_key"].as_str().unwrap_or(&generated);
     let mut fresh = false;
-    let intent = store.write(|db| {
-        let current = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
-        if &current != i {
-            return Err(CoreError::Refused("channel_identity_changed"));
-        }
-        if let Some(a) = &i.assignment {
-            waits::check_mutation_tx(db, &i.task, a)?;
-        }
-        if name == "write_report" {
-            if let Some(owned) = worker_outputs(db, i)? {
-                cortex_core::deliverables::check_output_set(
-                    &owned,
-                    args.get("artifacts").unwrap_or(&json!([])),
-                    true,
-                )?;
+    let intent = store
+        .write(|db| {
+            let current = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+            if &current != i {
+                return Err(CoreError::Refused("channel_identity_changed"));
             }
-            let typed: Vec<_> = args["artifacts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|a| a.get("kind").is_some())
-                .map(|a| {
-                    cortex_core::deliverables::artifact(a)
-                        .ok_or(CoreError::Refused("invalid_deliverable_artifact"))
-                })
-                .collect::<Result<_, _>>()?;
-            if !typed.is_empty() {
-                if i.role != "worker" || i.stage.as_deref() != Some("execution") {
-                    return Err(CoreError::Refused("deliverable_publication_not_expected"));
+            if let Some(a) = &i.assignment {
+                waits::check_mutation_tx(db, &i.task, a)?;
+            }
+            if name == "write_report" {
+                if let Some(owned) = worker_outputs(db, i)? {
+                    let empty = json!([]);
+                    let artifacts = args.get("artifacts").unwrap_or(&empty);
+                    match cortex_core::deliverables::check_output_set(&owned, artifacts, true) {
+                        Err(CoreError::Refused("deliverable_output_wrong_node")) => {
+                            let assignment = i
+                                .assignment
+                                .as_deref()
+                                .ok_or(CoreError::Refused("assignment_required"))?;
+                            cortex_core::deliverables::record_ownership_conflict(
+                                db, &i.task, assignment, &owned, artifacts,
+                            )?;
+                            return Ok(None);
+                        }
+                        result => result?,
+                    }
                 }
-                let contract = cortex_core::deliverables::runtime_contract(db, &i.task)?
-                    .ok_or(CoreError::Refused("deliverable_not_declared"))?;
-                let declared = cortex_core::deliverables::outputs(&contract)
-                    .ok_or(CoreError::Refused("invalid_deliverable_contract"))?;
-                if typed.iter().any(|v| !declared.contains(v)) {
-                    return Err(CoreError::Refused("deliverable_not_declared"));
+                let typed: Vec<_> = args["artifacts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|a| a.get("kind").is_some())
+                    .map(|a| {
+                        cortex_core::deliverables::artifact(a)
+                            .ok_or(CoreError::Refused("invalid_deliverable_artifact"))
+                    })
+                    .collect::<Result<_, _>>()?;
+                if !typed.is_empty() {
+                    if i.role != "worker" || i.stage.as_deref() != Some("execution") {
+                        return Err(CoreError::Refused("deliverable_publication_not_expected"));
+                    }
+                    let contract = cortex_core::deliverables::runtime_contract(db, &i.task)?
+                        .ok_or(CoreError::Refused("deliverable_not_declared"))?;
+                    let declared = cortex_core::deliverables::outputs(&contract)
+                        .ok_or(CoreError::Refused("invalid_deliverable_contract"))?;
+                    if typed.iter().any(|v| !declared.contains(v)) {
+                        return Err(CoreError::Refused("deliverable_not_declared"));
+                    }
                 }
             }
-        }
-        lifecycle::request_tx(db, &i.task, &c.channel_id, key, name, args, || {
-            fresh = true;
-            let revision: i64 = db.query_row(
-                "SELECT coalesce(max(revision),0)
+            lifecycle::request_tx(db, &i.task, &c.channel_id, key, name, args, || {
+                fresh = true;
+                let revision: i64 = db.query_row(
+                    "SELECT coalesce(max(revision),0)
                 FROM source_revisions WHERE task_id=?",
-                [&i.task],
-                |r| r.get(0),
-            )?;
-            Ok(json!({"status":"pending","source_revision":revision}))
-        })
-    })?;
+                    [&i.task],
+                    |r| r.get(0),
+                )?;
+                Ok(json!({"status":"pending","source_revision":revision}))
+            })
+            .map(Some)
+        })?
+        .ok_or(CoreError::Refused("deliverable_output_wrong_node"))?;
     if intent["status"] == "complete" {
         let mut result = intent["result"].clone();
         if result.get("replayed").is_some() {
