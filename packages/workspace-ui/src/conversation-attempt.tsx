@@ -63,7 +63,7 @@ function AttemptEvidence(props: { w: Worker; state: OpenState; scope: string }) 
     const shown = new Set(steps().map(row => row.edit?.path));
     return result()?.edits?.filter(row => !shown.has(row.path)) ?? [];
   });
-  return <div class="attempt-evidence">
+  return <>
     <Show when={next()}><button type="button" class="lnk attempt-earlier" disabled={reading()} onClick={() => void more()}>{reading() ? "Loading earlier activity…" : error() ? "Retry earlier activity" : "Show earlier activity"}</button></Show>
     <Show when={error()}><div role="alert" class="cap st-warn">{error()}</div></Show>
     <Keyed each={steps()} by={row => String(row.item.sequence)}>{row => <>
@@ -83,7 +83,7 @@ function AttemptEvidence(props: { w: Worker; state: OpenState; scope: string }) 
     <Show when={!steps().length && !reportedEdits().length && !result()?.summary && !result()?.reportId}>
       <p class="attempt-empty">{next() ? "No edits, checks or report on this page." : "No edits, checks or report recorded."}</p>
     </Show>
-  </div>;
+  </>;
 }
 
 export function ConversationAttempt(props: { row: Dispatch; worker?: Worker; machine: string; taskId: string; now: number; state: OpenState }) {
@@ -127,15 +127,13 @@ export function ConversationVerification(props: { row: Extract<TimelineEntry, {k
   };
   return <ActivityDisclosure class="conversation-verification" label="Verification run" name="Runtime verification"
     status={status()} time={props.row.at == null ? undefined : clock(props.row.at)} open={props.state.is(props.row.id)} toggle={() => props.state.toggle(props.row.id)}>
-    <div class="attempt-evidence">
-      <For each={items()} fallback={<p class="attempt-empty">Command details are unavailable for this run.</p>}>{item => {
-        const c = item.command!;
-        const skipped = c.exit === null && c.reason === "native_verification_sandbox_unavailable";
-        const check: Check = { name: item.text, outcome: skipped ? "not_run" : c.state === "passed" || c.state === "failed" ? c.state : "unverified",
-          running: c.state === "running", source: "runtime", detail: c.reason || (c.state === "stopped" ? "Stopped" : ""), exitCode: c.exit ?? undefined };
-        return <VerificationStep activity={item} check={check} taskId={props.taskId} state={props.state} stateKey={props.row.id + ":command:" + item.sequence} />;
-      }}</For>
-    </div>
+    <For each={items()} fallback={<p class="attempt-empty">Command details are unavailable for this run.</p>}>{item => {
+      const c = item.command!;
+      const skipped = c.exit === null && c.reason === "native_verification_sandbox_unavailable";
+      const check: Check = { name: item.text, outcome: skipped ? "not_run" : c.state === "passed" || c.state === "failed" ? c.state : "unverified",
+        running: c.state === "running", source: "runtime", detail: c.reason || (c.state === "stopped" ? "Stopped" : ""), exitCode: c.exit ?? undefined };
+      return <VerificationStep activity={item} check={check} taskId={props.taskId} state={props.state} stateKey={props.row.id + ":command:" + item.sequence} />;
+    }}</For>
   </ActivityDisclosure>;
 }
 
@@ -158,6 +156,6 @@ function ActivityDisclosure(props: { class: string; workerId?: string; label: st
         <Show when={props.time}>{time => <span class="attempt-duration tnum">{time()}</span>}</Show>
       </div>
     </div>
-    <div id={bodyId} hidden={!props.open}><Show when={props.open}>{props.children}</Show></div>
+    <div id={bodyId} hidden={!props.open}><Show when={props.open}><div class="attempt-evidence">{props.children}</div></Show></div>
   </article>;
 }

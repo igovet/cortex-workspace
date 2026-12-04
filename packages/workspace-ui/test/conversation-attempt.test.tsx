@@ -85,6 +85,7 @@ it("never displays evidence from a different attempt even if its worker id match
   expect(row.querySelector(".attempt-route")?.textContent).toBe("Codex · GPT-6.2 Astra, High");
   row.querySelector<HTMLButtonElement>(".attempt-toggle")!.click(); await wait();
   expect(row.textContent).toContain("details are unavailable");
+  expect(row.querySelector(".attempt-evidence > .attempt-empty")?.textContent).toContain("details are unavailable");
   expect(row.textContent).not.toContain("src/sync/retry.rs");
 });
 
