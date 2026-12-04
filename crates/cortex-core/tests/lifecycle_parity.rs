@@ -1751,6 +1751,11 @@ fn targeted_review_fix_retains_effective_scope_and_only_local_findings() {
             assert_eq!(replanned["previous_review"]["scheduled_routes"][index]["repair_nodes"], json!(["_fix_1_n"]));
         }
         assert_eq!(replanned["finding_references"], json!(["clone","force_cancel_runs","replacement"]));
+        assert_eq!(replanned["evidence_finding_targets"],json!({}));
+        db.execute("UPDATE runtime_nodes SET result_json=? WHERE task_id='t' AND revision=0 AND node_id='force_cancel_runs'",[json!({"report_ref":"prior-report"}).to_string()])?;
+        db.execute("UPDATE runtime_nodes SET result_json=? WHERE task_id='t' AND revision=2 AND node_id='replacement'",[json!({"report_ref":"current-report"}).to_string()])?;
+        let current=cortex_core::lifecycle::reconciliation::review_packet_tx(db,"t","_review_1",None,None,&Default::default())?;
+        assert_eq!(current["evidence_finding_targets"],json!({"replacement":"current-report"}));
         assert_eq!(packet["previous_review"]["not_covered"][0]["item"], "Docker cleanup");
         for path in ["extra/file.rs", "extra/sibling.rs"] {
             assert!(packet["changed_files"]["files"].as_array().unwrap().iter()

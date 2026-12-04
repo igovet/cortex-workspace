@@ -478,6 +478,58 @@ fn evidence_requests(findings: &[&Value]) -> String {
     text
 }
 
+/// Current execution results that can bind an evidence finding. Repair references
+/// may include earlier revisions and are a separate part of the review packet.
+pub(super) fn evidence_finding_targets(
+    db: &rusqlite::Connection,
+    task: &str,
+    revision: i64,
+    scopes: &BTreeMap<String, Vec<String>>,
+    references: &BTreeSet<String>,
+    packet: &Value,
+) -> CoreResult<BTreeMap<String, String>> {
+    if packet
+        .get("evidence_finding_revision")
+        .is_some_and(|issued| issued.as_i64() != Some(revision))
+    {
+        return Ok(BTreeMap::new());
+    }
+    let mut statement = db.prepare(
+        "SELECT node_id, json_extract(result_json,'$.report_ref') FROM runtime_nodes
+         WHERE task_id=? AND revision=? AND stage='execution' AND status IN ('completed','failed')
+         AND json_valid(result_json) AND json_type(result_json,'$.report_ref')='text'
+         AND trim(json_extract(result_json,'$.report_ref'))!=''",
+    )?;
+    let rows = statement.query_map((task, revision), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut targets = BTreeMap::new();
+    for row in rows {
+        let (node, report) = row?;
+        // A newly published/replaced result was not the evidence delivered in this
+        // review packet. Legacy packets had no map and retain their original scope.
+        if packet
+            .get("evidence_finding_targets")
+            .is_some_and(|issued| {
+                issued.get(&node).and_then(Value::as_str) != Some(report.as_str())
+            })
+        {
+            continue;
+        }
+        if scopes.contains_key(&node)
+            || references.contains(&node)
+            || packet["predecessor_reports"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|r| r["node"] == node)
+        {
+            targets.insert(node, report);
+        }
+    }
+    Ok(targets)
+}
+
 /// Validate finding references against the exact graph the reviewer is assigned.
 pub fn finding_scope_errors(
     db: &rusqlite::Connection,
@@ -527,6 +579,18 @@ pub fn finding_scope_errors(
             },
         )
     });
+    let targets = if plan_keys.is_none() && findings.iter().any(evidence_finding) {
+        evidence_finding_targets(
+            db,
+            task,
+            revision,
+            &scopes,
+            &historical,
+            advertised.as_ref().unwrap_or(&Value::Null),
+        )?
+    } else {
+        BTreeMap::new()
+    };
     let allowed = || match &plan_keys {
         Some(keys) => keys.iter().cloned().collect::<Vec<_>>().join(", "),
         None => scopes
@@ -555,6 +619,12 @@ pub fn finding_scope_errors(
                 .push(format!("{label}: node must name one of {}", allowed()));
             continue;
         };
+        if plan_keys.is_none() && evidence_finding(finding) && !targets.contains_key(node) {
+            let ids = targets.keys().cloned().collect::<Vec<_>>().join(", ");
+            let ids = if ids.is_empty() { "(none)" } else { &ids };
+            errors.references.push(format!("{label} ({node}): no bindable execution result for this node in revision {revision}. Evidence finding targets: {ids}. Describe the unfinished goal in the review report. If another role must finish it before you can review it, use verdict INCOMPLETE with not_covered (item, blocker=other_role_work, reason)."));
+            continue;
+        }
         if let Some(evidence) = finding.get("evidence_files") {
             if !evidence.as_array().is_some_and(|paths| {
                 paths
@@ -567,19 +637,8 @@ pub fn finding_scope_errors(
             }
         }
         if evidence_finding(finding) {
-            let in_reports = advertised.as_ref().is_some_and(|p| {
-                p["predecessor_reports"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|r| r["node"] == node)
-            });
-            if plan_keys.is_some()
-                || !(scopes.contains_key(node) || historical.contains(node) || in_reports)
-            {
-                errors.references.push(format!(
-                    "{label}: execution evidence must name a node in the current review packet"
-                ));
+            if plan_keys.is_some() {
+                errors.references.push(format!("{label}: execution evidence must name a node in the current review packet"));
                 continue;
             }
             if finding["files"]

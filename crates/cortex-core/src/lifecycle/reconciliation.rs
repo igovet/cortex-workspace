@@ -1355,9 +1355,19 @@ pub fn review_packet_tx(
     }
     if !super::sprint_planning::is_plan_review(review_node) {
         let scopes = super::review::effective_repair_scopes(db, task, revision)?;
-        packet["finding_references"] = json!(super::review::packet_finding_references(
-            db, task, revision, &packet, &scopes
+        let references =
+            super::review::packet_finding_references(db, task, revision, &packet, &scopes)?;
+        packet["evidence_finding_revision"] = json!(revision);
+        packet["evidence_finding_targets"] = json!(super::review::evidence_finding_targets(
+            db,
+            task,
+            revision,
+            &scopes,
+            &references,
+            &packet,
         )?);
+        packet["evidence_finding_guidance"] = json!("For type=evidence, choose a node in evidence_finding_targets, which maps each eligible execution node in this revision to its report. Describe unfinished goals in your report. If missing work prevents coverage, use INCOMPLETE with not_covered and its actual blocker and reason.");
+        packet["finding_references"] = json!(references);
         packet["repair_scopes"] = json!(scopes);
     }
     if let Some(plan) = super::plan::plan_in_force(db, task)? {

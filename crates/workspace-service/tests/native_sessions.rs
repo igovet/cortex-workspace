@@ -8948,6 +8948,46 @@ async fn native_review_requests_missing_execution_evidence() -> bool {
             "fix":"Provide each sent message, its full reply and the individual verdict."
         }]
     });
+    async fn reject_unavailable(
+        p: &Project,
+        session: &workspace_service::native_sessions::SessionDriver,
+        task: &str,
+        assignment: &str,
+        mut args: Value,
+    ) {
+        let packet:Value=p.store().read(|db| {
+            let raw:String=db.query_row("SELECT json_extract(payload_json,'$.packet') FROM runtime_events WHERE task_id=? AND type='REVIEW_PACKET' AND json_extract(payload_json,'$.assignment_ref')=? ORDER BY id DESC LIMIT 1",(task,assignment),|r|r.get(0))?;
+            Ok(serde_json::from_str(&raw)?)
+        }).unwrap();
+        let targets = packet["evidence_finding_targets"].as_object().unwrap();
+        assert!(targets["a"].as_str().unwrap().starts_with("r_"));
+        assert!(!targets.contains_key("_review_1"));
+        args["findings"][0]["node"] = json!("_review_1");
+        args["findings"][0]["cross_cutting"] = json!(true);
+        args["findings"][0]["files"] = json!(["a.txt"]);
+        session.prompt(&format!("call:{}",json!({"name":"result_submit","arguments":with_sections(args),
+            "__fixture_expect":{"/result/isError":true,"/result/structuredContent/code":"review_findings_reference","/result/structuredContent/recorded":false}}))).await.unwrap();
+        p.store().read(|db| {
+            let raw:String=db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=? AND type='WORKER_RESULT_REFUSED' AND json_extract(payload_json,'$.assignment_ref')=? ORDER BY id DESC LIMIT 1",(task,assignment),|r|r.get(0))?;
+            let refusal:Value=serde_json::from_str(&raw)?;
+            let missing=refusal["missing"].as_array().unwrap();
+            assert_eq!(missing.len(),1);
+            let detail=missing[0].as_str().unwrap();
+            assert!(detail.contains("(_review_1): no bindable execution result"),"{detail}");
+            assert!(detail.contains("not_covered"),"{detail}");
+            let expected = targets.keys().cloned().collect::<Vec<_>>().join(", ");
+            assert!(detail.contains(&format!("Evidence finding targets: {expected}.")),"{detail}");
+            Ok(())
+        }).unwrap();
+    }
+    reject_unavailable(
+        &p,
+        &reviewer,
+        task,
+        &first,
+        finding_result("absent-first", &report),
+    )
+    .await;
     let sibling_report: String = p.store().read(|db| Ok(db.query_row(
         "SELECT json_extract(result_json,'$.report_ref') FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
         (task, &finished["b"]), |row| row.get(0),
@@ -9015,6 +9055,45 @@ async fn native_review_requests_missing_execution_evidence() -> bool {
             .any(|entry| entry["node"] == jobs[0]["node"]),
         "{packet}"
     );
+    let second = job["assignment_ref"].as_str().unwrap();
+    let reviewer = h
+        .dispatch(
+            task.into(),
+            owner.clone(),
+            SessionRole::Worker {
+                assignment: second.into(),
+            },
+            p.route(),
+        )
+        .await
+        .unwrap();
+    review_reads(&p, &reviewer, task, second).await;
+    reject_unavailable(
+        &p,
+        &reviewer,
+        task,
+        second,
+        finding_result("absent-second", &report),
+    )
+    .await;
+    let gap = json!({"item":"Monitor the second device","blocker":"other_role_work","reason":"The device operator has not run that scenario, so its reply cannot be reviewed."});
+    submit_result(&h,&reviewer,task,&owner,second,json!({"report":"# Review\n\nThe supplied transcript covers the first device. The second device has no run.",
+        "summary":"The second device remains unverified.","request_key":"unfinished-goal","findings":[],"checks":[],"verdict":"INCOMPLETE","not_covered":[gap]})).await;
+    let saved: Value = p
+        .store()
+        .read(|db| {
+            let raw: String = db.query_row(
+                "SELECT result_json FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
+                (task, second),
+                |r| r.get(0),
+            )?;
+            Ok(serde_json::from_str(&raw)?)
+        })
+        .unwrap();
+    assert_eq!(saved["verdict"], "INCOMPLETE");
+    assert_eq!(saved["not_covered"][0], gap);
+    assert!(saved["findings"].as_array().is_none_or(|v| v.is_empty()));
+    reviewer.shutdown().await.unwrap();
     for file in ["a.txt", "b.txt", "c.txt"] {
         assert_eq!(std::fs::read_to_string(p.0.join(file)).unwrap(), "first");
     }

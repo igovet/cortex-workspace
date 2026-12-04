@@ -1958,7 +1958,7 @@ pub(super) fn submission_refusal(code: &str, missing: Option<Vec<String>>, revie
         "review_coverage_unfinished" => "The not_covered parts listed in missing name no dead end, so you can still cover them. Review each one now in this session, then submit again; keep in not_covered only parts you cannot reach yourself, each with its blocker.",
         "review_file_coverage_required" => "The refusal's inline_reads holds the current pages of the changed files listed in missing that the runtime read for you on this channel; they count as read, so submit the same review again. For a file still listed in missing and not fully delivered (its entry has next_offset), or not delivered at all, read it yourself: the changed files listed in missing were not read completely in their current state. Read them with project_read in this session, up to 8 files per read_batch call as inline project_read items, and submit again (for a file with review_lines in the review packet, reading those line ranges of its current bytes is enough); a part you genuinely cannot reach goes in not_covered with its blocker under verdict INCOMPLETE. After repeated refusals the result is recorded with every file still unread disclosed as unverified.",
         "review_block_findings_required" => "A BLOCK must name each confirmed problem in findings. Name them, or finish the review and choose the verdict your evidence supports.",
-        "review_findings_reference" => "Correct the listed finding details and submit again in this review session. Use an exact execution node, recorded repair, or key or member id from the sprint proposal being reviewed. For missing execution evidence use type=evidence, files=[], cross_cutting=false, the producing node and a specific request in fix. A report_ref or check_id must belong to that node. File repairs require safe project-relative paths.",
+        "review_findings_reference" => "Correct the listed finding details and submit again in this review session. Use an exact execution node, recorded repair, or key or member id from the sprint proposal being reviewed. For type=evidence choose a current node in evidence_finding_targets, use files=[], cross_cutting=false, and a specific request in fix. Describe unfinished goals in the report. When missing work prevents review, submit INCOMPLETE with not_covered, its actual blocker, and reason. A report_ref or check_id must belong to that node. File repairs require safe project-relative paths.",
         "sprint_review_findings_required" => "A sprint proposal review requesting changes needs at least one finding. Name the affected plan key or revision member id and describe the concrete fix. Use an empty files list for a finding about the proposal alone. If you found no problem requiring changes, use the verdict your evidence supports.",
         "review_findings_scope" => "Use an exact current execution node for an executed-work finding. Ordinary repair findings must list safe project-relative repair targets in files; supporting paths go in evidence_files and do not widen repair scope. For a finding that only records execution evidence and must not create a repair, set type to evidence, keep the current node, and files may be []. Consult repair_scopes in the review packet; do not use a historical or proposal-only node for execution evidence.",
         "review_not_covered_required" => "not_covered goes with verdict INCOMPLETE only, and INCOMPLETE needs at least one not_covered part with its blocker.",
@@ -3440,6 +3440,14 @@ mod refusal_limit_tests {
         assert_eq!(refusal(&args), "sprint_review_findings_required");
         args["findings"] = json!([{"node":"work","files":["../outside"],"fix":"Name the verification criterion","cross_cutting":false}]);
         assert_eq!(refusal(&args), "review_findings_reference");
+        store.read(|db| {
+                let findings=[json!({"node":"work","type":"evidence","files":["src.rs"],"cross_cutting":true,"fix":"Review the proposal.","evidence_files":["../outside"]})];
+                let errors=lifecycle::review::finding_scope_errors(db,"t","a",&findings,true)?;
+                assert_eq!(errors.references.len(),2);
+                assert!(errors.references[0].contains("evidence_files"));
+                assert!(errors.references[1].contains("execution evidence must name a node"));
+                Ok(())
+            }).unwrap();
         drop(store);
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -3517,6 +3525,20 @@ mod refusal_limit_tests {
                 invalid[field] = value;
                 assert!(!validate(invalid)?.references.is_empty(), "{field}");
             }
+            let revision: i64 = db.query_row("SELECT revision FROM runtime_tasks WHERE task_id='t'", [], |row| row.get(0))?;
+            for issued in [revision - 1, revision] {
+                lifecycle::event_tx(db, "t", "REVIEW_PACKET", json!({
+                    "assignment_ref":"a", "packet":{
+                        "predecessor_reports":[{"node":node,"report_id":report}],
+                        "evidence_finding_revision":issued, "evidence_finding_targets":{(node):report}
+                    }
+                }))?;
+                assert_eq!(validate(candidate.clone())?.references.is_empty(), issued == revision);
+            }
+            db.execute("UPDATE runtime_nodes SET result_json=? WHERE task_id='t' AND node_id=?", (json!({"report_ref":"r_new_report"}).to_string(),node))?;
+            let rejected=validate(candidate.clone())?;
+            assert_eq!(rejected.references.len(),1);
+            assert!(rejected.references[0].contains("no bindable execution result"));
             let mut repair = candidate;
             repair.as_object_mut().unwrap().remove("type");
             assert!(validate(repair)?.references.iter().any(|message| message.contains("non-empty array")));

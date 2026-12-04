@@ -882,6 +882,8 @@ task reference without a current node is usable only when the listed files map
 to one unique current scope; otherwise it follows the ordinary conservative
 scope fallback. Unknown references are refused, including on retries.
 
+The review packet lists eligible execution nodes and their report IDs in `evidence_finding_targets` for the current plan revision. A reviewer can describe an unfinished goal in the report. When missing work prevents coverage, the reviewer can submit `INCOMPLETE` and name the behaviour, blocker and reason in `not_covered`.
+
 For missing execution evidence, the reviewer can submit a finding with
 `type="evidence"`, the producing execution node and `files=[]`. For example,
 the reviewer can ask for each message sent in a device test, its complete
