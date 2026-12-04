@@ -1140,9 +1140,6 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
         // owner before planning can create another revision. An owner retry
         // re-enters the same native probe once, and a second identical refusal
         // returns here with a fresh factual count.
-        waits::cancel_tx(db, task, None, "automatic_stop", "cancelled")?;
-        domain::cancel_nodes_tx(db, task, "automatic_stop")?;
-        domain::revoke_tx(db, task, None)?;
         let observed = native_driver_stopped_count(db, task, reason)?;
         let (history, _, _) = guard::observe_tx(
             db,
@@ -1164,6 +1161,9 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
         let attempt = question_attempt(db, task, &history.key)?;
         details["path_observation"] = json!({"reason":reason,"driver_stops":observed});
         details["switch_coordinator"] = json!(false);
+        details["pause_kind"] = json!(OBSTACLE_PAUSE);
+        details["resume_state"] = json!("EXECUTING");
+        details["revision"] = json!(revision);
         return runtime_question_tx(
             db, task, revision, reason, &history, &[], details, &text, attempt, ru,
         );
