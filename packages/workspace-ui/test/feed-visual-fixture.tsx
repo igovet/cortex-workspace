@@ -34,7 +34,7 @@ const activity: Activity[] = [
 ];
 const worker = (patch: Partial<Worker>): Worker => ({ id: "w", taskId: "t", executionId: "e", role: "frontend-dev", status: "completed", lane: "execution", goal: "Create index.html, styles.css and script.js at the repository root", now: null, waitsFor: null, scope: [], route: { model: "opus-5.5", effort: "high" }, attempt: { n: 1, of: 1 }, elapsedMs: 83000, runningSince: null, context: null, usage: 42000, activity, result: { summary: "The one-page landing is built and checked. It loads nothing from the network, and clicking the call-to-action moves to the contacts block.", checks: [{ name: "Render at 375, 768 and 1440 px", outcome: "passed", detail: "", source: "worker" }], reportId: "r_fixture", edits: [{ path: "index.html", add: 42, del: 3 }] } as Worker["result"], ...patch });
 s.workers = [
-  worker({ resultRefusals: [] }),
+  worker({ resultRefusals: { count: 0, code: "" } }),
   worker({ id: "w2", role: "reviewer", status: "working", goal: "Review the landing page", result: null, route: null, runningSince: null, elapsedMs: 12000, activity: [{ sequence: 20, kind: "note", text: "Reading the change.", at: 1000 }, { sequence: 21, kind: "tool", text: "mcp__cortex__read_report", at: 2000 }] }),
 ];
 const session = emptySession("t");
