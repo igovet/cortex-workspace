@@ -1,3 +1,4 @@
+import { bindSheetGesture, outsideSheet } from "./sheet-gesture";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, splitProps, useContext, type Accessor, type JSX } from "solid-js";
 import type { WorkspaceCommand } from "@cortex/workspace-domain";
 import { useWs, WsContext } from "./ctx";
@@ -215,7 +216,7 @@ export function Pop(props: { id: string; manual?: boolean; class?: string; align
       window.addEventListener("resize", follow);
     }
   };
-  onMount(() => { name(); el.addEventListener("beforetoggle", onBefore); el.addEventListener("toggle", onToggle); });
+  onMount(() => { onCleanup(bindSheetGesture(el, () => el.hidePopover?.())); name(); el.addEventListener("beforetoggle", onBefore); el.addEventListener("toggle", onToggle); });
   return <div ref={r => { el = r; props.ref?.(r); }} popover={props.manual ? "manual" : "auto"} id={props.id} class={props.class} style={props.style} role={props.role} aria-label={props.label} on:keydown={props.onKeyDown}>{props.children}</div>;
 }
 /** Moves keyboard focus among an open menu's items, in their current DOM order. */
@@ -276,9 +277,10 @@ export function Modal(props: { open: boolean; onClose: () => void; onDismiss?: (
     } else close();
   }));
   onCleanup(close);
+  onMount(() => onCleanup(bindSheetGesture(el, () => (props.onDismiss ?? props.onClose)())));
   return <dialog ref={el} class={`dlg ${props.class ?? ""}`} data-dialog={props.label} aria-labelledby={title() ?? undefined} aria-label={title() ? undefined : props.label}
     onCancel={e => { e.preventDefault(); props.onClose(); }}
-    onClick={e => { if (e.target === el) (props.onDismiss ?? props.onClose)(); }}>
+    onClick={e => { if (e.target === el && outsideSheet(el, e.clientX, e.clientY)) (props.onDismiss ?? props.onClose)(); }}>
     <Show when={props.open}>{props.children}<Show when={error()}>{message => <div class="dlg-b ws-err" role="alert">{message()}</div>}</Show></Show>
   </dialog>;
 }

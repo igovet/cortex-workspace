@@ -1,3 +1,4 @@
+import { isSheetScrim } from "./sheet-gesture";
 import { createContext, createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount, For, Show, useContext, type JSX } from "solid-js";
 import { Dynamic, Portal } from "solid-js/web";
 import type { WorkspaceCommand } from "@cortex/workspace-domain";
@@ -126,7 +127,7 @@ function PathPopover(props: { contextMenu: boolean; id: string; trigger: HTMLEle
   onMount(() => {
     const toggle = (e: Event) => { if ((e as ToggleEvent).newState === "closed") props.close(); };
     const outside = (e: Event) => {
-      if (e.target instanceof Node && !panel.contains(e.target) && !props.trigger.contains(e.target)) props.close();
+      if (e.target instanceof Node && !panel.contains(e.target) && !isSheetScrim(e.target, panel) && !props.trigger.contains(e.target)) props.close();
     };
     panel.addEventListener("toggle", toggle);
     // A native auto popover can light-dismiss on the release that opened it.

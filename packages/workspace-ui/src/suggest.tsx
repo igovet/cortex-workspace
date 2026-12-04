@@ -1,3 +1,4 @@
+import { bindSheetGesture } from "./sheet-gesture";
 import { LoadingBar } from "./skeleton";
 import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, Show } from "solid-js";
 import type { CortexSkill, ProjectSkill } from "@cortex/workspace-domain";
@@ -302,6 +303,7 @@ export function SuggestList(props: { s: Suggest; field: () => HTMLTextAreaElemen
   });
   const show = (el: HTMLDivElement) => {
     pop = el;
+    onCleanup(bindSheetGesture(el, props.s.close));
     const follow = (event: Event) => { if (!(event.target instanceof Node && el.contains(event.target))) fit(); };
     window.addEventListener("scroll", follow, true);
     window.addEventListener("resize", follow);

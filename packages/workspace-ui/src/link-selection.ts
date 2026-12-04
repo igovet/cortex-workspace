@@ -1,3 +1,4 @@
+import { bindSheetGesture, isSheetScrim } from "./sheet-gesture";
 const textLink = 'a[href]:not([role="tab"])';
 const editor = "input, textarea, [contenteditable]:not([contenteditable='false'])";
 
@@ -73,7 +74,13 @@ export function installLinkSelection(doc: Document, copyText: (text: string) => 
   let mouseLink: HTMLAnchorElement | null = null;
   let mouseText = true;
   let copyMenu: HTMLElement | undefined;
-  const closeCopyMenu = () => { copyMenu?.remove(); copyMenu = undefined; };
+  let unbindCopyMenu: (() => void) | undefined;
+  const closeCopyMenu = () => {
+    unbindCopyMenu?.();
+    unbindCopyMenu = undefined;
+    copyMenu?.remove();
+    copyMenu = undefined;
+  };
   const onDown = (event: PointerEvent) => {
     if (!event.isPrimary) { if (hold) hold.moved = true; cancelHold(); return; }
     cancelHold();
@@ -82,7 +89,7 @@ export function installLinkSelection(doc: Document, copyText: (text: string) => 
     pressSeen = true;
     mouseLink = null;
     mouseText = true;
-    if (event.target instanceof Node && copyMenu?.contains(event.target)) return;
+    if (copyMenu && event.target instanceof Node && (copyMenu.contains(event.target) || isSheetScrim(event.target, copyMenu))) return;
     closeCopyMenu();
     origin = undefined;
     touchLink = null;
@@ -228,6 +235,7 @@ export function installLinkSelection(doc: Document, copyText: (text: string) => 
       else status.textContent = "Not copied. Try again.";
     };
     menu.append(button, status);
+    unbindCopyMenu = bindSheetGesture(menu, closeCopyMenu);
     menu.addEventListener("toggle", event => {
       if ((event as ToggleEvent).newState === "closed" && copyMenu === menu) closeCopyMenu();
     });

@@ -1,3 +1,4 @@
+import { bindSheetGesture } from "./sheet-gesture";
 import { createEffect, createMemo, createSignal, For, Match, onCleanup, onMount, Show, Switch, type JSX } from "solid-js";
 import { render } from "solid-js/web";
 import type { PhoneFrame, PhoneWorkspace } from "./ctx";
@@ -236,7 +237,7 @@ export function PhoneApp(props: PhoneAppProps) {
       <Show when={sheet()}>
         <div class="ph-sheet-layer">
           <button class="ws-scrim" aria-label="Close machines" onClick={() => setSheet(false)}></button>
-          <div class="ph-sheet" role="dialog" aria-label="Machines">
+          <div ref={el => onCleanup(bindSheetGesture(el, () => setSheet(false)))} class="ph-sheet" role="dialog" aria-label="Machines">
             <div class="ph-h" style={{ padding: "0 8px 0 16px", height: "auto", "min-height": "44px" }}><span>Machines</span><button class="btn" onClick={() => { setSheet(false); openPage({ kind: "settings" }); }}>Manage</button></div>
             <MachineList machines={machines()} active={activeId()} onPick={select} />
             <div class="ph-foot"><button class="btn btn-line" onClick={() => { setSheet(false); push({ kind: "start" }); }}><I n="plus" s={14} />Add machine</button></div>
