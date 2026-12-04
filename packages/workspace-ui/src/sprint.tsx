@@ -917,7 +917,7 @@ function PlanningTab(props: { route: SprintRoute; sprint: Sprint; summary: Proje
     return [sp.replaced && details() ? "" : "minmax(0, 1fr)", details() ? (sp.replaced ? "minmax(0, 1fr)" : "var(--inspector-w)") : ""].filter(Boolean).join(" ");
   };
   const createButton = () => <button class="btn btn-primary" aria-disabled={createBlocked() ? "true" : undefined} data-why={createBlocked()} aria-describedby={createBlocked() ? why : undefined} {...ws.needs("materialize_plan")} onClick={create} aria-label={s().plan ? createLabel(n(), s().plan!.version) : undefined}>{s().plan ? <>{createLabel(n(), s().plan!.version).replace(/ from Plan v\d+$/, "")}<span class="l-tight-hide">from Plan v{s().plan!.version}</span></> : "Create tasks"}</button>;
-  const actions = () => <Show when={!created() || planNotices().length}><div class="sp-plan-actions">
+  const actions = () => <Show when={!created() || planNotices().length}><div class="sp-plan-actions" role="group" aria-label="Planning actions">
     <For each={planNotices()}>{item => <div role={item.role} id={item.domId}>{item.text} {item.action}</div>}</For>
     <Show when={!created()}>{createButton()}</Show>
   </div></Show>;

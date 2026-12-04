@@ -39,7 +39,7 @@ async function mount(state: WorkspaceState, path: string, capabilities: PortCapa
   return s;
 }
 
-it("a failed native plan exposes its reason beside Retry, outside the scrollable conversation", async () => {
+it("a failed native plan exposes its reason beside Retry in the conversation", async () => {
   const reason = "The model replied with prose instead of the required task-plan JSON. Resume planning to retry.";
   const sp = { ...sprint({ planning: "cancelled", materializedVersion: null }), planningFailure: { text: reason, step: "start" as const, code: "planning_start_refused", at: 123 } };
   const p = await mount(world({}, {}, [sp]), `/m/${LOCAL_MACHINE_ID}/p/p/s/sp/planning`);
@@ -48,7 +48,8 @@ it("a failed native plan exposes its reason beside Retry, outside the scrollable
   expect(alert?.textContent).toContain("While starting the planning task");
   const actions = document.querySelector('[aria-label="Planning actions"]');
   expect(actions?.textContent).toContain("Change request");
-  expect(alert?.closest(".sp-body")).toBeNull();
+  expect(actions?.contains(alert)).toBe(true);
+  expect(actions?.closest('[aria-label="Conversation"]')).not.toBeNull();
   [...actions!.querySelectorAll("button")].find(button => button.textContent === "Retry planning")!.click(); await settle();
   expect(ops(p)).toEqual(["resume_planning"]);
 });
@@ -285,9 +286,12 @@ it("Work details and Changes stay reachable when the machine offers no Git opera
 
 it("a stalled automatic queue names its reason beside the sprint with a way to the blocking task", async () => {
   await mount(world({ status: "review", sprintId: "sp" }, {}, [sprint({ runMode: "automatic", taskIds: ["t"], queueState:"paused", automaticQueue:{kind:"settlement_blocked",taskId:"t",code:"checks_not_passed",reason:"Checks did not pass",needsOwner:false} })]), `/m/${LOCAL_MACHINE_ID}/p/p/s/sp/planning`);
-  const strip = [...document.querySelectorAll(".l-strip")].find(s => s.textContent?.includes("Checks did not pass"));
-  expect(strip).toBeTruthy();
-  expect([...strip!.querySelectorAll("a")].some(a => a.textContent?.trim() === "Open task")).toBe(true);
+  const blocker = document.querySelector('aside[aria-label="Sprint details"] [role="status"]');
+  expect(blocker?.textContent).toContain("Checks did not pass");
+  const link = blocker!.querySelector<HTMLAnchorElement>("a")!;
+  expect(link.textContent).toBe("Open task");
+  link.click(); await settle();
+  expect(location.pathname).toBe(taskPath);
 });
 
 it("an Automatic acceptance hold is a Needs you decision with a real task route and owner escape", async () => {

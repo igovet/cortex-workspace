@@ -131,8 +131,8 @@ describe("2. a Hybrid sprint revision waiting for the owner", () => {
     });
     const card = document.querySelector<HTMLElement>(".sp-revision")!;
     expect(card).not.toBeNull();
-    // Not clamped into a two-line strip: the strip that holds it is readable whole.
-    expect(card.closest(".l-strip")?.classList.contains("l-strip-readable")).toBe(true);
+    expect(card.closest('[role="group"][aria-label="Planning actions"]')).not.toBeNull();
+    expect(card.closest(".l-strip, [hidden]")).toBeNull();
     expect(card.classList.contains("note-panel")).toBe(false);
     expect(card.querySelector(".sp-rev-head")?.textContent).toContain("Sprint changes from task Lay the schema");
     expect(card.querySelector(".sp-rev-reason")?.textContent).toBe("The owner switched to CSV");
