@@ -67,8 +67,6 @@ mod task_facts_presented;
 mod task_facts_rerun;
 mod task_facts_shadow;
 mod task_facts_work;
-#[cfg(test)]
-pub(crate) use task_facts_work::withdrawn as projected_withdrawals;
 pub(crate) mod task_rework;
 pub(crate) use task_facts_work::withdrawn as withdrawn_checks;
 pub(crate) mod merge_control;

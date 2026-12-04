@@ -3121,8 +3121,8 @@ mod refusal_limit_tests {
         let normalized = validate_result(&store, &c, &identity, &args, &evidence).unwrap();
         assert_eq!(normalized[0]["retracted_by"], "native-command:good");
         assert_eq!(normalized[1]["outcome"], "unverified");
-        let projected = || store.read(|db| Ok(crate::machine::projected_withdrawals(
-            db, "t", Some("a"), &json!({"project_digest":evidence.project_digest}), &normalized, identity.stage.as_deref() == Some("review"),
+        let projected = || store.read(|db| Ok(crate::machine::withdrawn_checks(
+            db, "t", Some("a"), &json!({"project_digest":evidence.project_digest}), &normalized,
         ))).unwrap();
         assert_eq!(projected(), [true, false]);
         let good_path = out.join("good.bin");
