@@ -3769,7 +3769,10 @@ impl Runtime {
         // A plan parked behind an obstacle continues where it stopped, on the runtime's
         // own driver: the parked nodes are retried, and no coordinator turn is needed.
         if owed.evidence["pause_kind"] == automatic::OBSTACLE_PAUSE
-            && owed.evidence["resume_state"] == "EXECUTING"
+            && matches!(
+                owed.evidence["resume_state"].as_str(),
+                Some("EXECUTING") | Some("PLAN_READY") | Some("REVIEWING") | Some("VERIFYING")
+            )
         {
             let (t, o, event) = (task.to_owned(), owner.clone(), owed.event);
             let ready = self
@@ -3788,7 +3791,10 @@ impl Runtime {
                 Ok(Some(evidence)) => {
                     // The plan changed or effects need re-verifying: the coordinator
                     // continues with the retry instruction instead.
-                    let route = if evidence["resume"] == "execution" {
+                    let route = if matches!(
+                        evidence["resume"].as_str(),
+                        Some("execution") | Some("plan_ready") | Some("reviewing") | Some("verifying")
+                    ) {
                         None
                     } else {
                         self.coordinator_route(task, None).await.ok()

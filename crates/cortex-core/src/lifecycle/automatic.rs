@@ -1573,12 +1573,12 @@ const LOOP_OPTIONS_RU: [&str; 4] = [
 ];
 const INTERRUPTION_OPTIONS: [&str; 3] = ["retry_now", "other_approach", "retry_later"];
 const INTERRUPTION_OPTIONS_EN: [&str; 3] = [
-    "Retry now: continue on the current approach",
+    "Retry now: re-check the current project folder once",
     LOOP_OPTIONS_EN[1],
     LOOP_OPTIONS_EN[3],
 ];
 const INTERRUPTION_OPTIONS_RU: [&str; 3] = [
-    "Повторить сейчас: продолжить с текущим подходом",
+    "Повторить сейчас: один раз перепроверить текущую папку проекта",
     LOOP_OPTIONS_RU[1],
     LOOP_OPTIONS_RU[3],
 ];
@@ -1619,7 +1619,9 @@ fn recommended_question_options(interruption: bool, options: &[&str]) -> Vec<Val
 }
 
 fn interruption_question(details: &Value) -> bool {
-    details["reason"] == COORDINATOR_TURN_INTERRUPTED && details["loop"]["kind"] == "infrastructure"
+    (details["reason"] == COORDINATOR_TURN_INTERRUPTED
+        && details["loop"]["kind"] == "infrastructure")
+        || details["path_observation"].is_object()
 }
 
 fn question_attempt(db: &Connection, task: &str, key: &str) -> CoreResult<i64> {
