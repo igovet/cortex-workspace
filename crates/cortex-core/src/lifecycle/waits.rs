@@ -904,12 +904,17 @@ pub fn cancel_tx(
         if (active(&w) || restart_question(&w))
             && assignment.is_none_or(|a| w["assignment_ref"] == a)
         {
+            // The loss-retry can run after boot already orphaned the question.
+            // That wait is outside current_tx's active set and still owns its answer.
+            let replacing_orphan = reason == "recovered_replacement" && w["status"] == "orphaned";
             if status == "orphaned"
-                && reason == "runtime_restart"
+                && (reason == "runtime_restart" || replacing_orphan)
                 && restart_question_current(db, &w)?
             {
-                w["status"] = json!("orphaned");
-                change_tx(db, &mut w)?;
+                if w["status"] != "orphaned" {
+                    w["status"] = json!("orphaned");
+                    change_tx(db, &mut w)?;
+                }
                 continue;
             }
             w["status"] = json!(status);

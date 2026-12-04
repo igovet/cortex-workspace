@@ -259,6 +259,7 @@ by its immediate predecessor's interrupted wait in the same branch and revision.
 The runtime binds this read to the previous channel, attempt and latest assignment
 retry. The output remains
 owned by its producing channel and cannot serve as the replacement's own check.
+Scheduler recovery keeps an orphaned question only while it belongs to the current epoch, revision and unfinished node.
 For a worker question retained across host adoption, the runtime checks the
 current owner epoch, task revision, node and original request before delivering
 the answer to a replacement session. A pending exit check keeps the old channel

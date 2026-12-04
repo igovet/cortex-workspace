@@ -113,7 +113,7 @@ Workspace's owner-only pause control additionally records a durable
 and pending question/worker-wait identities transactionally with public invalidation. Only
 explicit owner Resume restores that state, checking the displayed version and owner
 epoch; normal model transitions cannot leave the hold. Turn cancellation alone does
-not create or remove it. Pending worker questions and runtime access decisions survive
+not create or remove it. A question orphaned during startup remains available when the scheduler replaces its worker in the same revision. Pending worker questions and runtime access decisions survive
 service restart. The runtime fences the old worker and records a replacement continuation
 with the saved decision; it does not revive the engine or transfer access grants.
 Resume continues from the saved state: open and ready worker waits and pending

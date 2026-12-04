@@ -880,6 +880,68 @@ fn restarted_question_group_with_stale_member_is_not_partially_rebound() {
 }
 
 #[test]
+fn retry_after_boot_preserves_the_orphaned_question_for_one_delivery() {
+    use cortex_core::scheduler::retry;
+    let (_p, store, _) = setup();
+    store
+        .write(|db| {
+            let forms = [QuestionForm {
+                question: "Choose handoff".into(),
+                description: None,
+                options: vec!["Keep".into(), "Drop".into()],
+            }];
+            let original = request_tx_bound(db, "t", "c", "handoff", &forms)?;
+            let mut wait = waits::current_tx(db, "t", "a")?.unwrap();
+            wait["continuation_required"] = json!(true);
+            wait["reason"] = json!("native_session_lost");
+            wait["status"] = json!("orphaned");
+            waits::change_tx(db, &mut wait)?;
+            db.execute(
+                "UPDATE trusted_channels SET revoked_at='boot' WHERE channel_id='c'",
+                [],
+            )?;
+            db.execute(
+                "UPDATE delegation_provisioning SET status='terminated' WHERE idempotency_key='a'",
+                [],
+            )?;
+            retry::retry_lost_tx(
+                db,
+                "t",
+                &retry::RetryObservation {
+                    assignment: "a",
+                    attempt: Some("xa"),
+                    process: ProcessObservation::ConfirmedExited,
+                    now: 1.0,
+                    window: retry::RetryWindow::default(),
+                },
+            )?;
+            let orphan = waits::projection_tx(db, "t")?.pop().unwrap();
+            assert_eq!(orphan["reason"], "native_session_lost");
+            assert_eq!(orphan["wait_id"], original["wait_id"]);
+            assert!(waits::restart_question_current(db, &orphan)?);
+            assert!(answer_selected_tx(
+                db,
+                "t",
+                original["question_id"].as_str().unwrap(),
+                "Keep",
+                "text",
+                Some("owner"),
+                Some(0)
+            )?);
+            bind(db, "n", "replacement", "xb", "c2")?;
+            let rebound = request_tx_bound(db, "t", "c2", "new-handoff", &forms)?;
+            assert_eq!(rebound["question_id"], original["question_id"]);
+            assert_eq!(
+                claim_tx(db, "t", "replacement", "es-xb")?.unwrap()["answer"],
+                "Keep"
+            );
+            assert!(claim_tx(db, "t", "replacement", "es-xb")?.is_none());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn worker_answer_during_restart_gap_reaches_replacement_once() {
     let (_p, s, _) = setup();
     s.write(|db| {
