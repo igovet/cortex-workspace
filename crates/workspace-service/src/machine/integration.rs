@@ -803,6 +803,9 @@ async fn integrate(
             "Choose squash merge or pull request.",
         ));
     }
+    if method == "pr" && (!git.clean(&path).await? || !git.operation(&path).await?.is_null()) {
+        return Err(refuse("dirty_checkout", "Commit the accepted changes and push the task branch before creating its pull request."));
+    }
     if method == "pr" && !super::settings::available("gh") {
         return Err(refuse(
             "gh_unavailable",

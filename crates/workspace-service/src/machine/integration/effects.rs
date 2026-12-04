@@ -217,6 +217,12 @@ pub(super) async fn apply(plan: &Plan<'_>, product: &mut Value, git: &mut Git) -
             ));
         }
     }
+    // A PR names the already-pushed source. Merging or committing here would
+    // change the SHA matched by the owner's acceptance and Push witness.
+    if plan.method == "pr" {
+        let source_head = git.out(path, &["rev-parse", "HEAD"]).await?;
+        return pull_request(plan, product, source_head.trim(), git).await;
+    }
     if !plan.already_landed && !(plan.owned_worktree && plan.method == "squash") {
         commit_source(plan, git).await?;
     }
@@ -267,9 +273,6 @@ pub(super) async fn apply(plan: &Plan<'_>, product: &mut Value, git: &mut Git) -
             ));
         }
         return update_from_target(plan, product, &source_head, git).await;
-    }
-    if plan.method == "pr" {
-        return pull_request(plan, product, &source_head, git).await;
     }
     squash(plan, product, &source_head, git).await
 }

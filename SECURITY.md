@@ -1130,6 +1130,8 @@ The owner's NVM directory and symlink targets are visible under the existing
 read-only profile; the verifier does not stage a separate Node bundle.
 The verifier disables networking and does not retry on the host. Ordinary worker
 command routing is described under [the sudo password prompt and host rerouting](#owner-password-for-sudo-askpass-and-host-rerouting).
+Create PR keeps both local branch tips in place and requires a clean source checkout.
+
 Pull request creation passes an explicit `--repo` derived
 from the validated `origin`, drops `GH_REPO` and a conflicting `GH_HOST`, and refuses
 to save or open an address for another host, owner or repository. Background outage

@@ -812,7 +812,37 @@ async fn pull_request_fixture(scenario: &str) {
     // Accept the edit of a tracked file, then commit using the ordinary Git
     // menu path, not Finish's own commit. Only that exact head can be pushed for PR.
     fs::write(env.root.join("a.txt"), b"accepted bytes\n").unwrap();
+    // Both branches contain the same a.txt change, while b.txt exists only
+    // on the source. Merging main into task would add a parent without changing bytes.
+    let target_checkout = env.base.join("target-wt");
+    git(
+        &env.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            target_checkout.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(target_checkout.join("a.txt"), b"accepted bytes\n").unwrap();
+    git(
+        &target_checkout,
+        &["commit", "-qam", "Independent matching target edit"],
+    );
+    let target_head = git(&target_checkout, &["rev-parse", "HEAD"]);
     let digest = env.accept_native().await;
+    let mut dirty_pr = squash(&digest);
+    dirty_pr["method"] = json!("pr");
+    dirty_pr["requestId"] = json!("dirty-pr");
+    let dirty_head = git(&env.root, &["rev-parse", "HEAD"]);
+    let dirty_status = git(&env.root, &["status", "--porcelain"]);
+    let refusal = env.run(dirty_pr).await.unwrap_err();
+    assert_eq!(refusal.code, "dirty_checkout", "{refusal:?}");
+    assert_eq!(git(&env.root, &["rev-parse", "HEAD"]), dirty_head);
+    assert_eq!(git(&env.root, &["status", "--porcelain"]), dirty_status);
+    assert!(!gh_api.exists() && !gh_args.exists());
+
     let before = git(&env.root, &["rev-parse", "HEAD"]);
     env.git_action(
         json!({"action":"commit","checkoutId":"p1:main","message":"Commit accepted work"}),
@@ -830,6 +860,15 @@ async fn pull_request_fixture(scenario: &str) {
     params["body"] = json!("Body text");
     params["draft"] = json!(true);
     let head = git(&env.root, &["rev-parse", "HEAD"]);
+    let base = git(&env.root, &["merge-base", "task", "main"]);
+    assert_ne!(base, head);
+    assert_ne!(base, target_head);
+    let source_tree = git(&env.root, &["rev-parse", "task^{tree}"]);
+    assert_ne!(git(&env.root, &["rev-parse", "main^{tree}"]), source_tree);
+    assert_eq!(
+        git(&env.root, &["merge-tree", "--write-tree", "task", "main"]),
+        source_tree
+    );
     let push = json!({"action":"push","checkoutId":"p1:main","remote":"origin","branch":"task","confirmed":true});
     let config = crate::Config {
         runtime_dir: env.base.join("run"),
@@ -1048,6 +1087,9 @@ async fn pull_request_fixture(scenario: &str) {
     params["body"] = draft["text"]["body"].clone();
     params["requestId"] = json!("create-pr");
     let result = env.run(params.clone()).await;
+    assert_eq!(git(&env.root, &["rev-parse", "task"]), head);
+    assert_eq!(git(&env.root, &["rev-parse", "main"]), target_head);
+    assert!(env.overlay()["requiresFreshResult"].is_null());
     let args = fs::read_to_string(&gh_args).unwrap();
     let expected_body_lines = edited.lines().collect::<Vec<_>>();
     let fixed = [
@@ -1576,6 +1618,32 @@ async fn update_from_target_merges_the_target_into_the_task_branch_and_withdraws
         env.run(update(&digest, "u2")).await.unwrap_err().code,
         "up_to_date"
     );
+    assert_eq!(
+        env.run(squash(&digest)).await.unwrap_err().code,
+        "stale_result"
+    );
+}
+
+#[tokio::test]
+async fn explicit_update_with_unchanged_source_tree_requires_review_of_the_new_head() {
+    let (env, wt) = update_env("same-source-tree", ("a.txt", "task side\n"));
+    let before = git(&wt, &["rev-parse", "HEAD"]);
+    let tree = git(&wt, &["rev-parse", "HEAD^{tree}"]);
+    let target = git(&wt, &["rev-parse", "main"]);
+    assert_ne!(git(&wt, &["rev-parse", "main^{tree}"]), tree);
+    let digest = env.evidence(&[]).await;
+    env.save(task_in(&env, &wt, &digest));
+    assert_eq!(
+        env.run(update(&digest, "explicit-update")).await.unwrap(),
+        json!({"done":true,"updated":true})
+    );
+    assert_eq!(git(&wt, &["rev-parse", "HEAD^{tree}"]), tree);
+    assert_eq!(
+        git(&wt, &["show", "-s", "--format=%P", "HEAD"]),
+        format!("{before} {target}")
+    );
+    assert!(env.overlay()["acceptance"].is_null());
+    assert!(env.overlay()["requiresFreshResult"]["resultId"].is_string());
     assert_eq!(
         env.run(squash(&digest)).await.unwrap_err().code,
         "stale_result"
