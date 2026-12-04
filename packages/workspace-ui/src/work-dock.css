@@ -96,12 +96,26 @@
   .work-dock-content > .task-panel:has(> .code-body) { min-height: 152px; }
 }
 @container work-dock (max-width: 539.98px) {
-  .work-dock-content > .task-panel:has(> .code-body) { min-height: 280px; }
+  .work-dock-content > .task-panel:has(> .code-body) { min-height: 420px; }
   .work-dock .code-body {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: clamp(120px, 32%, 140px) minmax(0, 1fr);
+    grid-template-rows: minmax(210px, 42%) minmax(0, 1fr);
   }
   .work-dock .code-body > .side-pane { border-right: 0; border-bottom: 1px solid var(--line); }
+}
+.work-dock-content > .task-panel:has(> .code-body) { overflow: clip; }
+/* Keep the navigation controls clear of the independently scrolling tree. */
+.work-dock .code-body :is(.side-h, .side-opts) {
+  min-height: 40px;
+  padding-inline: 12px;
+}
+.work-dock .code-body .tree { padding: 6px 8px; }
+@media (forced-colors: none) {
+  .work-dock-content:has(.code-body),
+  .work-dock .code-body :is(.tree, .ebody, .cm-scroller) {
+    scrollbar-width: none;
+    scrollbar-gutter: auto;
+  }
 }
 @container work-dock (max-width: 640px) {
   .work-dock .rv-panel .chg-body { min-height: 120px; }

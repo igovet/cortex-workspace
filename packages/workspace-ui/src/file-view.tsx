@@ -162,7 +162,7 @@ export function FilePreview(props: { path: string; plan: ViewPlan; text: string 
   </Placeholder>;
   const kind = () => props.plan.kind;
   const needsText = () => !isMedia(kind()) && kind() !== "pdf" && kind() !== "binary";
-  return <div class="ebody fv-body" data-view-kind={kind()} ref={el => el.addEventListener("click", stay)}>
+  return <div class="ebody fv-body" tabindex="0" data-view-kind={kind()} ref={el => el.addEventListener("click", stay)}>
     <Show when={!needsText() || props.text !== null} fallback={fallback(props.reason ?? "This file has no text to preview.")}>
       {kind() === "markdown" ? <div class="fv-doc"><ResultText inertLinks baseFile={props.path} text={props.text!} /></div>
         : kind() === "csv" ? <Table text={props.text!} sep="," />
