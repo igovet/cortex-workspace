@@ -69,6 +69,17 @@ show. A report template's own guidance comment line is refused
 incident, the coordinator records an incident decision in the current pipeline;
 the owner can include it in the final handoff when relevant.
 
+Before replacing a server-owned draft, the runtime validates the exact draft
+identity, ownership, unpublished state and required marker. A refusal is
+recorded before the replacement is opened, so an invalid request cannot be
+mistaken for a completed write. If the outcome of an earlier replacement is
+uncertain, the runtime keeps that uncertainty and blocks certification or
+automatic replay until the exact request can be reconciled. A hold caused by
+that result does not suspend unrelated independent work; the held task remains
+unresolved. An explicit owner close-as-is preserves the reviewed result and
+records its verification limits without certifying the uncertain effect or
+changing the close decision.
+
 The additive Rust native host serves owned draft creation/replacement, immutable
 publication and bounded report/draft reads through authenticated MCP channels.
 Worker results can reference their own published report, not another principal's

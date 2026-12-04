@@ -104,6 +104,15 @@ recovery (or a durable terminal fallback) with the failure recorded.
 
 If a publication attempt encounters a declared output owned by a different node, the runtime retains its name, version and kind with the assignment. On handoff it compares those identities to the current plan. A remaining mismatch returns the publication to the coordinator for replanning and retains the prior report.
 
+Draft replacement is guarded separately from publication: the runtime checks
+the exact owned, unpublished draft and its marker before opening the replacement
+file, and records a refusal before any replacement effect. An uncertain prior
+write remains unknown and is not replayed or certified automatically. A queue
+hold for that result leaves unrelated independent work runnable; the held task
+stays unresolved. Owner close-as-is keeps the reviewed result and its explicit
+verification limits, without certifying the uncertain effect or changing the
+owner's closure decision.
+
 Typed plan outputs are bound to exactly one execution node before dispatch. A
 single-node legacy plan can be read with inferred ownership, while ambiguous or
 unknown ownership is refused. Review findings are similarly scope-checked: a
