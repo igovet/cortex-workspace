@@ -4445,6 +4445,11 @@ through the same owned-draft and `write_report` checks under delivery keys deriv
 from the channel and the result's request key, before any result is recorded; it
 grants no other authority. Delivery keys retain exact receipts; conflicting reuse fails.
 A pending draft replacement with an unknown outcome blocks task certification. An invalid draft marker proves refusal before replacement when bound to the exact original request.
+The runtime does not replay an uncertain replacement automatically: it retains
+the unknown effect until the exact request can be reconciled. A result hold
+does not freeze unrelated independent queue work, and an owner close-as-is
+preserves the reviewed result with its verification limits without certifying
+the uncertain effect or altering the owner's closure decision.
 Native plan admission rechecks project file evidence through the confined checkout
 descriptor. It checks only the coordinator's retained observations for the
 current checkout and returns changed paths to the authenticated channel. Those

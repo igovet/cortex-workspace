@@ -303,7 +303,10 @@ approval to the skill-management planning request; declined or unclear answers
 never change project files. Channel-scoped native draft/publication/report reads and
 bounded schema discovery are available; published results must name the calling
 principal's own evidence. Task completion checks for outstanding writes. A draft rejected for a missing ID marker records a refusal before any file replacement. Native model, effort and language slash commands reuse
-the validated selectors. Access controls now persist Development/Guarded/Auto,
+the validated selectors. Uncertain replacements remain unresolved and are not
+replayed automatically. Independent queue work continues around a held result,
+while an owner close-as-is preserves the reviewed result and its verification
+limits without certifying the unknown effect. Access controls now persist Development/Guarded/Auto,
 confirm observed worker engine modes and govern one-shot outside-write/command
 routes. Workspace-service recovery now adopts Python-owned format-12 tasks under
 its scheduler fence, advances their owner epoch and preserves unknown-effect
