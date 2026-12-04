@@ -527,11 +527,20 @@ mod tests {
             "changed"
         );
         std::fs::rename(root.join(".git"), root.join("saved-git")).unwrap();
-        let insufficient = call(Some("scoped-pass")).await.unwrap();
+        // A plain folder remains observable even after its Git metadata is
+        // removed; its current literal contents still provide a complete
+        // checkout digest.  Exercise the real unavailable case with the
+        // bounded plain-folder walker, which reports an incomplete scope.
+        assert_eq!(
+            call(Some("scoped-pass")).await.unwrap()["structuredContent"]["status"],
+            "changed"
+        );
+        let _walk_limit = crate::native_effects::PlainWalkLimit::set(&root, 1);
+        let insufficient = call(Some("checkout-pass")).await.unwrap();
         assert_eq!(insufficient["structuredContent"]["status"], "insufficient");
         assert_eq!(
-            insufficient["structuredContent"]["scope"]["entries"],
-            json!(work_set)
+            insufficient["structuredContent"]["scope"]["kind"],
+            "checkout"
         );
         assert_eq!(
             execute(
