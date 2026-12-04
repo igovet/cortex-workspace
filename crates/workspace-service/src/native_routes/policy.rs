@@ -468,7 +468,20 @@ impl RouteResolver {
             false,
         )
     }
+    fn effort_tier<'a>(&self, c: &Candidate, tier: &'a str) -> &'a str {
+        // A light-only model can also serve standard work. Its configured
+        // light range still bounds effort for that assignment.
+        if tier == "standard" {
+            let placed = self.placed(c);
+            if !placed.contains(&"standard") && placed.contains(&"light") {
+                return "light";
+            }
+        }
+        tier
+    }
+
     fn permitted(&self, c: &Candidate, tier: &str) -> CoreResult<Vec<String>> {
+        let tier = self.effort_tier(c, tier);
         let p = self.policy(c);
         let offered: BTreeSet<_> = c.entry["route"]["supported_parameters"]
             .as_array()
@@ -1080,7 +1093,7 @@ impl RouteResolver {
         let target = if let Some(effort) = effort {
             effort
         } else if !ladder.is_empty()
-            && self.policy(c)["tier_efforts"][tier].is_null()
+            && self.policy(c)["tier_efforts"][self.effort_tier(c, tier)].is_null()
             && (tier == "light" || kind_in(&self.policy(c)["also_standard_for"], kind))
         {
             ladder[(index + usize::from(escalated)).min(ladder.len() - 1)]

@@ -3377,3 +3377,29 @@ fn same_deep_model_uses_the_work_complexity_for_sprint_and_worker() {
         assert_eq!(worker.parameters["thought_level"], expected);
     }
 }
+
+#[test]
+fn standard_work_on_a_light_only_model_obeys_its_light_range() {
+    let f = Fixture::new();
+    let mut rules = f.parity();
+    rules["providers"] = json!(["codex-acp"]);
+    rules["models"]["codex-acp"]["auto"] = json!(["luna"]);
+    rules["models"]["codex-acp"]["policy"]["luna"] = json!({
+        "also_standard_for":["implementation"],"effort_ladder":["high","xhigh","max"],
+        "tier_efforts":{"light":{"min":"low","max":"medium"}}
+    });
+    f.write("config/cortex/routing.json", &rules);
+    let route = f
+        .load()
+        .unwrap()
+        .choose(
+            "worker-backend-dev",
+            &json!({"complexity":"normal"}),
+            &Default::default(),
+            true,
+            None,
+        )
+        .unwrap();
+    assert_eq!(route.model(), "luna");
+    assert_eq!(route.parameters["thought_level"], "medium");
+}
