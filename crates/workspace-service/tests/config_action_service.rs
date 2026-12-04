@@ -12,34 +12,6 @@ use std::{
 };
 use workspace_service::{connect, read_frame, write_frame};
 
-fn current_created_preset(value: &mut Value) {
-    match value {
-        Value::String(text) => {
-            *text = text
-                .replace("\"language\": \"ru\"", "\"language\": null")
-                .replace(
-                    "sha256:d13988754e5e7ae92b6af8ecb8983ca4519e364a3e181c71c272edf90acfb214",
-                    "sha256:7bd8a89404499fe2110987b1ecdbccc7e23f4ed2beb21ca378ec7c4ddd113bd2",
-                )
-                .replace(
-                    "sha256:cc07c1444cc3f5da06e650013da0855534e0611f271ce483896b6659f045e0ae",
-                    "sha256:43bf872efaaebd66b2efb4795f42a2597c6cb480e769eb9c6a4996b9983d81bc",
-                );
-        }
-        Value::Object(map) => {
-            for child in map.values_mut() {
-                current_created_preset(child);
-            }
-        }
-        Value::Array(items) => {
-            for child in items {
-                current_created_preset(child);
-            }
-        }
-        _ => {}
-    }
-}
-
 #[path = "support/config_catalog_producer.rs"]
 mod catalog_producer;
 struct Fixture {
@@ -336,11 +308,39 @@ async fn catalog_refresh_oracles(f: &Fixture) {
 async fn apply_action_oracles(f: &Fixture) {
     let c: Value = serde_json::from_str(include_str!("fixtures/config-apply-python.json")).unwrap();
     let folder = f.config().join("cortex");
+    let reset: Value =
+        serde_json::from_str(include_str!("fixtures/config-reset-python.json")).unwrap();
+    let shipped = &reset["cases"][0]["files"];
+    let shipped_routing = shipped["routing.json"]["content"].as_str().unwrap();
+    let shipped_defaults = shipped["defaults.json"]["content"].as_str().unwrap();
+    let old_routing = c["cases"][0]["files"]["routing.json"]["content"]
+        .as_str()
+        .unwrap();
+    let old_routing_value: Value = serde_json::from_str(old_routing).unwrap();
+    let routing_value: Value = serde_json::from_str(shipped_routing).unwrap();
+    let preset: Value =
+        serde_json::from_str(include_str!("../../../policy/model-settings-default.json")).unwrap();
+    let auxiliary_path = folder.join("auxiliary-models.json");
+    let auxiliary = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&preset["auxiliary_models"]).unwrap()
+    );
+    let token = |text: &str| format!("sha256:{:x}", Sha256::digest(text.as_bytes()));
     for case in c["cases"].as_array().unwrap() {
         fs::remove_dir_all(&folder).unwrap();
         fs::create_dir(&folder).unwrap();
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
-        for (n, b) in case["initial"].as_object().unwrap() {
+        let mut initial = case["initial"].clone();
+        if let Some(text) = initial["routing.json"].as_str() {
+            if serde_json::from_str::<Value>(text).ok() == Some(old_routing_value.clone()) {
+                initial["routing.json"] = json!(if text == old_routing {
+                    shipped_routing.to_owned()
+                } else {
+                    serde_json::to_string(&routing_value).unwrap()
+                });
+            }
+        }
+        for (n, b) in initial.as_object().unwrap() {
             let p = folder.join(n);
             fs::write(&p, b.as_str().unwrap()).unwrap();
             fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
@@ -370,115 +370,59 @@ async fn apply_action_oracles(f: &Fixture) {
             )
             .unwrap()
         };
-        let files = expand(&case["files"]);
-        let mut files = files;
-        let actual_profile_content = observed["routing-profiles.json"]["content"]
+        let mut files = expand(&case["files"]);
+        let mut expected = expand(&case["reply"]);
+        let routing = initial["routing.json"].as_str().unwrap_or(shipped_routing);
+        let defaults = initial["defaults.json"]
             .as_str()
-            .map(str::to_owned);
-        let creates_pair = case["initial"].get("routing.json").is_none()
-            && case["initial"].get("defaults.json").is_none();
-        let creates_defaults = case["initial"].get("defaults.json").is_none();
-        let creates_profile = case["initial"].get("routing-profiles.json").is_none();
-        let custom_defaults = creates_profile
-            && case["initial"]["defaults.json"]
-                .as_str()
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                .is_some_and(|defaults| defaults["defaults"]["language"] == "ru")
-            && files.get("routing-profiles.json").is_some();
-        if creates_defaults {
-            current_created_preset(&mut files);
-        }
-        if creates_pair
-            && files
-                .get("routing.json")
-                .is_some_and(|v| v["content"].is_string())
-            && files
-                .get("defaults.json")
-                .is_some_and(|v| v["content"].is_string())
-        {
-            let routing = files["routing.json"]["content"].as_str().unwrap();
-            let defaults = files["defaults.json"]["content"].as_str().unwrap();
-            let digest = format!(
-                "sha256:{:x}",
-                Sha256::digest(format!("{routing}{defaults}"))
-            );
+            .unwrap_or(shipped_defaults);
+        let routing_revision = token(routing);
+        let defaults_revision = token(defaults);
+        files["routing.json"]["content"] = json!(routing);
+        files["defaults.json"]["content"] = json!(defaults);
+        expected["result"]["files"]["routing"]["revision"] = json!(routing_revision);
+        expected["result"]["files"]["defaults"]["revision"] = json!(defaults_revision);
+        expected["result"]["revision"] = json!(token(&format!(
+            "{{\n  \"routing\": \"{routing_revision}\",\n  \"defaults\": \"{defaults_revision}\"\n}}\n"
+        )));
+        if initial["routing.json"].is_null() && initial["defaults.json"].is_null() {
+            let digest = token(&format!("{routing}{defaults}"));
             files["preset-review.json"] = json!({
                 "content": format!("{{\n  \"baseline\": \"{digest}\",\n  \"reviewed\": null\n}}\n"),
                 "mode": 0o600
             });
         }
-        if custom_defaults {
-            files
-                .as_object_mut()
-                .map(|files| files.remove("routing-profiles.json"));
-        }
-        if let (Some(actual), Some(expected)) = (
-            observed["routing-profiles.json"]["content"].as_str(),
-            files["routing-profiles.json"]["content"].as_str(),
-        ) {
-            if let (Ok(actual_json), Ok(expected_json)) = (
-                serde_json::from_str::<Value>(actual),
-                serde_json::from_str::<Value>(expected),
-            ) {
-                let mut expected_json = expected_json;
-                if creates_defaults && creates_profile {
-                    if let Some(defaults) = expected_json
-                        .pointer_mut("/profiles/default/settings/user_defaults/defaults")
-                        .and_then(Value::as_object_mut)
-                    {
-                        defaults.remove("language");
-                    }
-                }
-                assert_eq!(
-                    actual_json, expected_json,
-                    "routing profile document {}",
-                    case["name"]
-                );
-                // The wire document is semantically compared above; its object
-                // key order is not part of the JSON contract.
-                observed["routing-profiles.json"]["content"] =
-                    files["routing-profiles.json"]["content"].clone();
-            }
+        files["auxiliary-models.json"] = json!({"content":auxiliary,"mode":0o600});
+        expected["result"]["settings"]["auxiliary_models"] =
+            json!({"path":auxiliary_path,"status":"created","changed":true});
+        expected["result"]["changed"] = json!(true);
+        if expected["result"]["settings"]["routing_profiles"]["status"] == "created" {
+            let actual_profile = observed["routing-profiles.json"]["content"]
+                .as_str()
+                .unwrap();
+            let expected_profile = files["routing-profiles.json"]["content"].as_str().unwrap();
+            let mut profile: Value = serde_json::from_str(expected_profile).unwrap();
+            profile["profiles"]["default"]["settings"]["routing"] = routing_value.clone();
+            profile["applied"]["revisions"]["routing"] = json!(routing_revision);
+            profile["applied"]["revisions"]["user_defaults"] = json!(defaults_revision);
+            assert_eq!(
+                serde_json::from_str::<Value>(actual_profile).unwrap(),
+                profile,
+                "routing profile document {}",
+                case["name"]
+            );
+            // Its timestamp and serialization keep the semantic comparison above
+            // separate from the revision over the real, complete on-disk bytes.
+            expected["result"]["files"]["routing_profiles"]["revision"] =
+                json!(token(actual_profile));
+            observed["routing-profiles.json"]["content"] =
+                files["routing-profiles.json"]["content"].clone();
         }
         assert_eq!(observed, files, "apply {}", case["name"]);
         assert_eq!(
             fs::metadata(&folder).unwrap().permissions().mode() & 0o777,
             case["directory_mode"].as_u64().unwrap() as u32
         );
-        let mut expected = expand(&case["reply"]);
-        if creates_defaults {
-            current_created_preset(&mut expected);
-        }
-        let routing = expected["result"]["files"]["routing"]["revision"]
-            .as_str()
-            .unwrap();
-        let defaults = expected["result"]["files"]["defaults"]["revision"]
-            .as_str()
-            .unwrap();
-        let pair =
-            format!("{{\n  \"routing\": \"{routing}\",\n  \"defaults\": \"{defaults}\"\n}}\n");
-        expected["result"]["revision"] = json!(format!("sha256:{:x}", Sha256::digest(pair)));
-        if let Some(b) = actual_profile_content.as_deref() {
-            // The profile document is compared semantically above; its
-            // serializer's key order determines this returned revision.
-            expected["result"]["files"]["routing_profiles"]["revision"] =
-                json!(format!("sha256:{:x}", Sha256::digest(b.as_bytes())));
-        }
-        if custom_defaults {
-            expected["result"]["files"]["routing_profiles"] =
-                json!({"revision":"absent","status":"absent"});
-            expected["result"]["settings"]["routing_profiles"] = json!({
-                "changed": false,
-                "path": expected["result"]["settings"]["routing_profiles"]["path"].clone(),
-                "status": "custom_settings"
-            });
-        }
-        if matches!(
-            case["name"].as_str(),
-            Some("presence-7") | Some("public-alternate-whitespace")
-        ) {
-            expected["result"]["changed"] = json!(false);
-        }
         assert_eq!(actual, expected, "apply {}", case["name"]);
     }
     // Seed a real default profile after the last custom-settings case before

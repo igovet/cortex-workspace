@@ -334,9 +334,9 @@ describe("orchestration settings, organised as the Cortex settings panel", () =>
     expect(s.commands).toHaveLength(0);
   });
 
-  it("uses Automatic in the shipped preset and selects it for default UI settings", async () => {
+  it("ships Russian in the preset and shows Automatic for unset owner settings", async () => {
     const preset = JSON.parse(readFileSync(resolve(process.cwd(), "../../policy/model-settings-default.json"), "utf8"));
-    expect(preset.language).toBeNull();
+    expect(preset.language).toBe("ru");
     await open(`${M}/orchestration/defaults`);
     expect($('[role="group"][aria-label="Language"] button[aria-current="true"]')?.textContent).toBe("Automatic");
   });
