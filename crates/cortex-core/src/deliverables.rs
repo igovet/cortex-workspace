@@ -229,6 +229,35 @@ pub fn assigned_outputs(
     ))
 }
 
+/// Keep the publication and the accepted result bound to the predecessor selected at review.
+pub fn check_replacement_base(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    node: &str,
+) -> CoreResult<()> {
+    if !node.starts_with("_fix_") {
+        return Ok(());
+    }
+    let stale:bool=db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=?1 AND e.type='TYPED_OUTPUT_REPLACEMENT_ASSIGNED'
+         AND json_extract(e.payload_json,'$.publisher')=?3 AND json_extract(e.payload_json,'$.revision')=?2
+         AND NOT EXISTS(SELECT 1 FROM runtime_nodes n JOIN runtime_tasks t ON t.task_id=n.task_id AND t.revision=n.revision
+            JOIN json_each(t.plan_json,'$.typed_output_bindings') b
+            WHERE n.task_id=e.task_id AND n.revision=?2 AND n.status='completed' AND n.node_id=json_extract(e.payload_json,'$.source')
+              AND json_extract(n.result_json,'$.report_ref')=json_extract(e.payload_json,'$.prior_report')
+              AND json_extract(n.result_json,'$.report_digest')=json_extract(e.payload_json,'$.prior_digest')
+              AND json_extract(b.value,'$.node')=?3
+              AND json_extract(b.value,'$.name')=json_extract(e.payload_json,'$.output.name')
+              AND json_extract(b.value,'$.version')=json_extract(e.payload_json,'$.output.version')
+              AND json_extract(b.value,'$.kind')=json_extract(e.payload_json,'$.output.kind')))",
+        (task,revision,node),|r|r.get(0))?;
+    if stale {
+        return refuse("deliverable_binding_changed");
+    }
+    Ok(())
+}
+
 /// Retain only declared output identities for this authenticated publication attempt.
 pub fn record_ownership_conflict(
     db: &Connection,

@@ -1164,6 +1164,8 @@ map.
 
 ## How orchestration works
 
+A review that identifies a stale handoff after an output ownership conflict can route the exact named output to an authorized publisher. The publisher receives the original and corrected reports, and waiting sprint tasks receive the verified replacement.
+
 Reviewers can correct a mistaken fixture expectation while preserving both command receipts. The revised expectation stays unverified until supported by independent evidence.
 
 The runtime records Direct, Fast, Collaborative or Deep from the answer path or accepted plan. Routine one-node edits such as fixing a typo in a Markdown authors list can use Fast. Permission changes with sensitive scope use Deep. Review risk adjusts the review scope and repair budget. Fast uses the current independent-review rules. The runtime can amend unclaimed graph nodes during execution and schedules ready nodes using comparable project timing evidence when available. See [execution modes and review risk](docs/features/task-lifecycle/index.md#execution-modes-and-review-risk).

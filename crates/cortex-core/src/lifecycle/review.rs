@@ -2050,6 +2050,86 @@ fn narrow_review_tx(
     )?;
     Ok(true)
 }
+/// A completed repair was refused exactly the output its own predecessor published.
+/// Only an independent finding naming that predecessor's exact report selects the
+/// conflict. The existing repair report then supplies the publisher's evidence.
+fn blocked_publication(
+    db: &rusqlite::Connection,
+    task: &str,
+    revision: i64,
+    report: &Value,
+) -> CoreResult<Option<Value>> {
+    let Some([finding]) = report["findings"].as_array().map(Vec::as_slice) else {
+        return Ok(None);
+    };
+    if report["verdict"] != "BLOCK"
+        || report["review_independence"]["status"] != "independent"
+        || !evidence_finding(finding)
+        || finding["check_id"].is_string()
+        || !finding["report_ref"].is_string()
+        || !finding["republish"].is_null()
+    {
+        return Ok(None);
+    }
+    let mut statement = db.prepare(
+        "SELECT repair.node_id, owner.node_id, r.id, e.digest, artifact.value, repair.result_json
+         FROM runtime_nodes owner JOIN runtime_tasks t ON t.task_id=owner.task_id AND t.revision=owner.revision
+         JOIN reports r ON r.task_id=owner.task_id AND r.id=json_extract(owner.result_json,'$.report_ref')
+         JOIN editions e ON e.report_id=r.id AND e.digest=json_extract(owner.result_json,'$.report_digest')
+         JOIN report_provenance p ON p.edition_sequence=e.sequence JOIN json_each(p.artifacts) artifact
+         JOIN runtime_nodes repair ON repair.task_id=owner.task_id AND repair.revision=owner.revision
+         JOIN runtime_events conflict ON conflict.task_id=t.task_id AND conflict.type='DELIVERABLE_OUTPUT_OWNERSHIP_CONFLICT'
+            AND conflict.actor='runtime' AND json_extract(conflict.payload_json,'$.assignment_ref')=repair.assignment_ref
+         JOIN json_each(conflict.payload_json,'$.outputs') requested
+         JOIN json_each(t.plan_json,'$.typed_output_bindings') binding
+         WHERE owner.task_id=? AND owner.revision=? AND owner.node_id=? AND r.id=?
+           AND owner.status='completed' AND owner.stage='execution' AND repair.status='completed' AND repair.stage='execution'
+           AND json_extract(binding.value,'$.node')=owner.node_id
+           AND json_extract(binding.value,'$.name')=json_extract(artifact.value,'$.name')
+           AND json_extract(binding.value,'$.version')=json_extract(artifact.value,'$.version')
+           AND json_extract(binding.value,'$.kind')=json_extract(artifact.value,'$.kind')
+           AND json_extract(requested.value,'$.name')=json_extract(binding.value,'$.name')
+           AND json_extract(requested.value,'$.version')=json_extract(binding.value,'$.version')
+           AND json_extract(requested.value,'$.kind')=json_extract(binding.value,'$.kind')
+           AND EXISTS(SELECT 1 FROM runtime_events prior JOIN json_each(prior.payload_json,'$.fixes') fix
+              WHERE prior.task_id=t.task_id AND prior.type='REVIEW_CHANGES_REQUESTED' AND prior.id<conflict.id
+               AND json_extract(prior.payload_json,'$.revision')=owner.revision AND fix.value=repair.node_id)
+         LIMIT 2")?;
+    let rows = statement
+        .query_map(
+            (
+                task,
+                revision,
+                finding["node"].as_str(),
+                finding["report_ref"].as_str(),
+            ),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    let [(repair, owner, prior, digest, artifact, repair_result)] = rows.as_slice() else {
+        return Ok(None);
+    };
+    let repair_result: Value = serde_json::from_str(repair_result)?;
+    if !repair_rebinds_output(repair, owner) || !repair_result["report_ref"].is_string() {
+        return Ok(None);
+    }
+    let Some(output) = crate::deliverables::artifact(&serde_json::from_str(artifact)?) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        json!({"source":owner,"prior_report":prior,"prior_digest":digest,"output":output,"repair":repair}),
+    ))
+}
+
 /// Select the latest review's outcome. Approval enables final verification;
 /// request-changes schedules bounded scoped fixes; BLOCK with findings asks about the
 /// stop; INCOMPLETE (or a legacy BLOCK naming no finding) routes its named dead ends
@@ -2082,6 +2162,7 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     let plan_review = super::sprint_planning::is_plan_review(&review);
     let plan = super::plan::plan_in_force(db, task)?.unwrap_or(Value::Null);
     let deferred = super::plan::after_verification(&plan);
+    let publication = blocked_publication(db, task, revision, &result)?;
     match result["verdict"].as_str() {
         Some("APPROVE") => {
             // The stage is approved, but an outcome of the goal is not delivered: no
@@ -2161,6 +2242,7 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             )?;
             return domain::state_tx(db, task, TaskState::Verifying, None);
         }
+        Some("BLOCK") if publication.is_some() => {}
         Some("BLOCK")
             if plan_review && result["findings"].as_array().is_some_and(|f| !f.is_empty()) => {}
         // A BLOCK with confirmed problems goes to the coordinator to address them.
@@ -2417,6 +2499,42 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     }
     if plan_review {
         return super::sprint_planning::return_for_revision_tx(db, task, &review, &result);
+    }
+    if let Some(mut selection) = publication {
+        let source = selection["source"].as_str().unwrap();
+        let publisher = format!("_fix_{cycle}_{source}");
+        let mut current = plan;
+        let binding = current["typed_output_bindings"]
+            .as_array_mut()
+            .and_then(|bindings| {
+                bindings
+                    .iter_mut()
+                    .find(|b| b["node"] == source && value_matches_binding(&selection["output"], b))
+            })
+            .ok_or(CoreError::Refused("deliverable_binding_changed"))?;
+        binding["node"] = json!(publisher);
+        let deps = json!([review, source, selection["repair"]]);
+        let objective = format!("Read the original and completed repair reports. Publish the corrected typed output for the reviewer's finding. Retain the completed repair checks.\n{}",
+            result["findings"][0]["fix"].as_str().unwrap_or_default());
+        db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
+            VALUES (?,?,?,'worker-general',?,?,'[]','execution','pending')",
+            (task,revision,&publisher,objective,deps.to_string()))?;
+        db.execute(
+            "UPDATE runtime_tasks SET plan_json=? WHERE task_id=?",
+            (current.to_string(), task),
+        )?;
+        let routing = super::plan::node_routing(&current, source);
+        super::plan::record_node_routing_tx(db, task, &publisher, &routing)?;
+        selection["publisher"] = json!(publisher);
+        selection["revision"] = json!(revision);
+        event_tx(db, task, "TYPED_OUTPUT_REPLACEMENT_ASSIGNED", selection)?;
+        event_tx(
+            db,
+            task,
+            "REVIEW_CHANGES_REQUESTED",
+            json!({"review":review,"revision":revision,"fixes":[publisher],"targeted":true,"findings":result["findings"]}),
+        )?;
+        return domain::state_tx(db, task, TaskState::Executing, None);
     }
     let (mut plan, rows) = repair_rows(db, task, revision)?;
     if rows.is_empty() {

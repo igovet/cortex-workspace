@@ -672,6 +672,7 @@ pub(super) fn worker_outputs(
         (&i.task, &i.assignment),
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    cortex_core::deliverables::check_replacement_base(db, &i.task, revision, &node)?;
     cortex_core::deliverables::assigned_outputs(db, &i.task, revision, &node)
 }
 

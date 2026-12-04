@@ -120,6 +120,16 @@ fn brief(store: &Store, task: &str, node: &str) -> CoreResult<Value> {
 }
 
 fn request_changes(store: &Store, task: &str, cycle: usize, findings: Value) -> CoreResult<()> {
+    review_result(store, task, cycle, findings, "REQUEST_CHANGES")
+}
+
+fn review_result(
+    store: &Store,
+    task: &str,
+    cycle: usize,
+    findings: Value,
+    verdict: &str,
+) -> CoreResult<()> {
     // The test supplies the independent reviewer's observations. Publish its report so every
     // dependency in the subsequent worker brief resolves to actual immutable report bytes.
     let reviewer = format!("_review_{cycle}");
@@ -151,7 +161,7 @@ fn request_changes(store: &Store, task: &str, cycle: usize, findings: Value) -> 
         .map(|finding| &finding["node"])
         .collect();
     let result = json!({
-        "verdict":"REQUEST_CHANGES", "report_ref":report.report_id, "report_digest":report.sha256,
+        "verdict":verdict, "review_independence":{"status":"independent"}, "report_ref":report.report_id, "report_digest":report.sha256,
         "summary":"Correct the observations", "findings":findings
     });
     store.write(|db| {
@@ -466,5 +476,234 @@ fn evidence_for_map_is_read_by_the_author_of_its_replacement() -> CoreResult<()>
     assert!(bytes.next_cursor.is_none());
     assert_eq!(bytes.markdown, expected);
     assert!(bytes.markdown.contains(original_fact) && bytes.markdown.contains(observed_fact));
+    Ok(())
+}
+
+#[test]
+fn blocked_repair_routes_conflicting_publication_to_one_writer() -> CoreResult<()> {
+    let output = json!({"name":"writing-skills","version":"1","kind":"markdown"});
+    let (root, store, task) = fixture("writing", json!([output]))?;
+    let task = task.as_str();
+    let owner = Worker::start(&store, task, "writing")?;
+    let (draft, old_bytes) = owner.draft(&store, "Old policy.")?;
+    let prior = owner.publish(&store, &draft, &json!([output]))?;
+    owner.finish(&store, &prior)?;
+    let unrelated = Worker::start(&store, task, "evidence")?;
+    let (draft, _) = unrelated.draft(&store, "Unrelated completed checks.")?;
+    let report = unrelated.publish(&store, &draft, &json!([]))?;
+    unrelated.finish(&store, &report)?;
+    request_changes(
+        &store,
+        task,
+        1,
+        json!([{"node":"writing","files":["docs/policy.md"],"cross_cutting":false,"fix":"Correct the policy."}]),
+    )?;
+    let repair = Worker::start(&store, task, "_fix_1_writing")?;
+    let (draft, _) = repair.draft(&store, "The policy now specifies the corrected behavior.")?;
+    assert_eq!(
+        repair
+            .publish(&store, &draft, &json!([output]))
+            .unwrap_err()
+            .code(),
+        "deliverable_output_wrong_node"
+    );
+    let corrected = repair.publish(&store, &draft, &json!([]))?;
+    repair.finish(&store, &corrected)?;
+    review_result(
+        &store,
+        task,
+        2,
+        json!([{"type":"evidence","node":"writing","report_ref":prior["report_id"],"files":[],"cross_cutting":false,"fix":"Publish the corrected handoff for both consumers."}]),
+        "BLOCK",
+    )?;
+    let publisher = "_fix_2_writing";
+    store.read(|db| {
+        let pending:Vec<String> = db.prepare("SELECT node_id FROM runtime_nodes WHERE task_id=? AND status='pending'")?
+            .query_map([task],|r|r.get(0))?.collect::<Result<_,_>>()?;
+        assert_eq!(pending,[publisher]);
+        assert_eq!(lifecycle::domain::task_tx(db,task)?.1,1);
+        assert_eq!(db.query_row("SELECT json_extract(result_json,'$.report_ref') FROM runtime_nodes WHERE task_id=? AND node_id='evidence'",
+            [task], |r|r.get::<_,String>(0))?,report["report_id"].as_str().unwrap());
+        Ok(())
+    })?;
+    let assignment = brief(&store, task, publisher)?;
+    assert_eq!(
+        assignment["sprint_deliverables"]["produces"],
+        json!([output])
+    );
+    let refs = assignment["predecessor_reports"].as_array().unwrap();
+    assert!(refs.iter().any(|r| r["report_id"] == prior["report_id"]));
+    assert!(refs
+        .iter()
+        .any(|r| r["report_id"] == corrected["report_id"]));
+    let writer = Worker::start(&store, task, publisher)?;
+    let original = writer.call(
+        &store,
+        "read_report",
+        json!({"report_id":prior["report_id"]}),
+    )?;
+    assert_eq!(original["markdown"], old_bytes);
+    let revised = writer.call(
+        &store,
+        "read_report",
+        json!({"report_id":corrected["report_id"]}),
+    )?;
+    let (draft, bytes) = writer.draft(&store, revised["markdown"].as_str().unwrap())?;
+    let swap = |id: &Value| {
+        store.write(|db| {
+        db.execute("UPDATE runtime_nodes SET result_json=json_set(result_json,'$.report_ref',?) WHERE task_id=? AND node_id='writing'",(id.as_str(),task))?;
+        Ok(())
+    })
+    };
+    swap(&report["report_id"])?;
+    assert_eq!(
+        writer
+            .publish(&store, &draft, &json!([output]))
+            .unwrap_err()
+            .code(),
+        "deliverable_binding_changed"
+    );
+    swap(&prior["report_id"])?;
+    let publication = writer.publish(&store, &draft, &json!([output]))?;
+    swap(&report["report_id"])?;
+    assert_eq!(
+        writer.finish(&store, &publication).unwrap_err().code(),
+        "deliverable_binding_changed"
+    );
+    swap(&prior["report_id"])?;
+    writer.finish(&store, &publication)?;
+    assert_eq!(publication["artifacts"], json!([output]));
+    assert_eq!(publication["sha256"], digest(bytes.as_bytes()));
+    assert_eq!(
+        Publisher::new(&store)
+            .read_report(task, prior["report_id"].as_str().unwrap(), None, 4000)?
+            .markdown,
+        old_bytes
+    );
+    assert_eq!(
+        store.read(|db| deliverables::producer_issue(&store, db, task, false))?,
+        None
+    );
+    let producer_card: String = store.read(|db| {
+        Ok(db.query_row(
+            "SELECT task_id FROM workspace_executions WHERE runtime_task_id=?",
+            [task],
+            |r| r.get(0),
+        )?)
+    })?;
+    let mut consumers = Vec::new();
+    for key in ["outline", "screenplay"] {
+        let command = json!({"protocol":{"major":1,"minor":8},"requestId":key,"projectId":"p","actorId":"owner",
+            "operation":"tasks.create","target":"p","expectedVersion":"0","ownerEpoch":null,
+            "payload":{"description":"Read the writing handoff","checkout":{"kind":"main"}}});
+        let draft = workspace::create_draft(&store, "p", "owner", &command)?.receipt;
+        let card = draft["target"].as_str().unwrap();
+        store.write(|db| {
+            let contract=json!({"sprintDeliverables":{"sprintId":"s","consumes":[{"from":producer_card,
+                "name":"writing-skills","version":"1","kind":"markdown"}]}});
+            db.execute("INSERT INTO workspace_task_options VALUES (?,?) ON CONFLICT(task_id) DO UPDATE SET options_json=excluded.options_json",
+                (card,contract.to_string()))?;
+            assert_eq!(deliverables::ready(&store,db,"p",card)?.unwrap_err().code,"deliverable_producer_unsettled");
+            Ok(())
+        })?;
+        consumers.push(draft);
+    }
+    // Complete the review and verification of the corrected bytes before starting either consumer.
+    let bytes_digest = publication["sha256"].clone();
+    let published_path = store
+        .key()
+        .directory()
+        .join(task)
+        .join(format!("{}.md", publication["report_id"].as_str().unwrap()));
+    let expected = root.0.join("expected.md");
+    std::fs::write(&expected, &bytes)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let observe = || runtime.block_on(crate::native_effects::observe(root.0.clone()));
+    let snapshot = observe()?;
+    let argv = json!(["cmp", expected, published_path]);
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='REVIEWING',plan_json=json_set(plan_json,'$.verification',json(?)) WHERE task_id=?",
+            (json!([argv]).to_string(),task))?;
+        db.execute("INSERT INTO runtime_nodes VALUES (?,1,'_review_3','worker-code-reviewer','Review','[]','[]','review','pending',NULL,NULL)",[task])?;
+        Ok(())
+    })?;
+    let reviewer = Worker::start(&store, task, "_review_3")?;
+    store.write(|db| {
+        lifecycle::completion::start_review_tx(db, task, "_review_3", &snapshot)?;
+        for (node, model) in [
+            (publisher, "writer-fixture"),
+            ("_review_3", "reviewer-fixture"),
+        ] {
+            lifecycle::event_tx(
+                db,
+                task,
+                "NATIVE_ROUTE_SELECTED",
+                json!({"revision":1,"node":node,"assignment_ref":node,"model":model}),
+            )?;
+        }
+        Ok(())
+    })?;
+    let page = reviewer.call(
+        &store,
+        "read_report",
+        json!({"report_id":publication["report_id"]}),
+    )?;
+    assert_eq!(page["markdown"], bytes);
+    let mut report = String::from("# Review of corrected bytes\n");
+    for section in cortex_core::assignment_brief::skeleton("worker-code-reviewer", "review")
+        ["sections"]
+        .as_array()
+        .unwrap()
+    {
+        report.push_str(&format!(
+            "\n{}\n\nChecked the revised handoff.\n",
+            section["heading"].as_str().unwrap()
+        ));
+    }
+    crate::native_results::submit(
+        &store,
+        &reviewer.channel,
+        &reviewer.identity,
+        &json!({"report":report,"summary":"Reviewed revised handoff.","checks":[],"verdict":"APPROVE","request_key":"approve"}),
+        observe()?,
+        &[],
+    )?;
+    let status = std::process::Command::new("cmp")
+        .arg(expected)
+        .arg(published_path)
+        .status()?;
+    assert!(status.success());
+    store.write(|db| {
+        review::advance_tx(db,task)?;
+        let review_id:i64=db.query_row("SELECT max(id) FROM runtime_events WHERE task_id=? AND type='WORKER_COMPLETED'",[task],|r|r.get(0))?;
+        let epoch:i64=db.query_row("SELECT epoch FROM task_owners WHERE task_id=?",[task],|r|r.get(0))?;
+        let receipt=json!({"argv":argv,"receipt_ref":"fixture:compare","complete":true,"exit_code":status.code(),
+            "owner_epoch":epoch,"revision":1,"revision_digest":snapshot.project_digest,"review_event":review_id});
+        db.execute("INSERT INTO runtime_requests VALUES (?,'compare','runtime-verifier','verification_command','fixture',?)",(task,receipt.to_string()))?;
+        assert!(lifecycle::completion::record_verification_tx(db,task,&["compare".into()],&snapshot)?);
+        db.execute("UPDATE runtime_tasks SET state='COMPLETED',synthesis='Published' WHERE task_id=?",[task])?;
+        lifecycle::event_tx(db,task,"TASK_STATE_CHANGED",json!({"previous":"RECONCILING","state":"COMPLETED"}))?;
+        Ok(())
+    })?;
+    for draft in consumers {
+        let card = draft["target"].as_str().unwrap();
+        let start = json!({"protocol":{"major":1,"minor":8},"requestId":format!("start-{card}"),"projectId":"p","actorId":"owner",
+            "operation":"tasks.start","target":card,"expectedVersion":draft["entityVersion"],"ownerEpoch":null,"payload":{}});
+        let consumer = workspace::start_native(&store, "p", "owner", &start)?;
+        let input = store.read(|db| {
+            deliverables::read_for_consumer(
+                &store,
+                db,
+                consumer["task"].as_str().unwrap(),
+                &producer_card,
+                "writing-skills",
+                "1",
+            )
+        })?;
+        assert_eq!(input["binding"]["report_id"], publication["report_id"]);
+        assert_eq!(input["binding"]["sha256"], bytes_digest);
+    }
     Ok(())
 }

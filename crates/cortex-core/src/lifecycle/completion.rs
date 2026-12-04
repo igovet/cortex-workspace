@@ -2714,9 +2714,9 @@ pub fn record_result_tx(
         return refuse("stale_assignment_result");
     }
     waits::check_mutation_tx(db, task, assignment)?;
-    let row:Option<(i64,String,String,Option<String>)>=db.query_row("SELECT revision,stage,status,result_json FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
-        (task,assignment),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-    let (rev, stage, status, old) = row.ok_or(CoreError::Refused("stale_assignment_result"))?;
+    let row:Option<(i64,String,String,Option<String>,String)>=db.query_row("SELECT revision,stage,status,result_json,node_id FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
+        (task,assignment),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+    let (rev, stage, status, old,node) = row.ok_or(CoreError::Refused("stale_assignment_result"))?;
     if rev != revision {
         return refuse("stale_assignment_result");
     }
@@ -2736,6 +2736,7 @@ pub fn record_result_tx(
             refuse("conflicting_assignment_result")
         };
     }
+    crate::deliverables::check_replacement_base(db, task, revision, &node)?;
     if status != "running" {
         return refuse("assignment_not_running");
     }

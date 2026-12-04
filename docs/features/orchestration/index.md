@@ -1846,6 +1846,8 @@ report and the current producer report and receives ownership only for those
 exact outputs. An evidence finding without `republish` creates no typed
 publisher, and a repair finding cannot use `republish`.
 
+When a completed repair could not publish an output owned by its original producer, an independent review can identify the stale producer report as its sole blocking evidence finding. The runtime matches the report to the recorded ownership conflict and assigns a publisher for that exact output. The publisher reads the prior report and the completed repair report. Publication and result acceptance both check the selected prior report ID, digest and output identity. Waiting consumers resolve the new report after review and verification.
+
 A typed prerequisite with missing, ambiguous, altered or stale evidence holds
 the consumer. A manual close cannot supply this evidence. Reopening or
 replanning the producer invalidates earlier evidence until the producer
