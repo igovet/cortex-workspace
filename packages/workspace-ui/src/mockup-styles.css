@@ -817,7 +817,6 @@ body[data-filter="errors"] [data-k]:not([data-k~="errors"]) { display: none; }
 .create { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 22px 24px 0; }
 .create-in { max-width: 760px; margin: 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
 .create .composer { box-shadow: none; }
-.create .composer textarea { height: 104px; padding: 13px 16px 0; }
 .create-in h1 { font-size: 20px; line-height: 28px; font-weight: 500; }
 .title-prev { display: grid; grid-template-columns: 96px minmax(0, 1fr) auto; align-items: center; column-gap: 10px; row-gap: 3px; min-height: 44px; padding: 9px 12px; border: 1px solid var(--line); border-radius: var(--r-card); font-size: var(--t-sec); }
 .title-prev dt { color: var(--fg-3); font-size: var(--t-cap); }

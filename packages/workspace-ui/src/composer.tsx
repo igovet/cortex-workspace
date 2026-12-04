@@ -642,7 +642,7 @@ export function MessageComposer(props: MessageComposerProps) {
     <SendButton label={s().label} why={sendWhy()} needs={s().needs} onClick={submit} describedBy={s().run ? undefined : said()} icon={s().run?.icon} hint={s().run?.hint} text={s().text}
       shortcut={s().run ? undefined : props.sendKey === "mod-enter" ? "Ctrl/Cmd+Enter" : "Enter"} />
   }</Show>;
-  return <div class={`composer mc${props.class ? ` ${props.class}` : ""}`} style={props.style} role={props.group ? "group" : undefined} aria-label={props.group} {...attachmentEvents(props.files, () => !off() && !props.attachOff, retainPaste)}>
+  return <div class={`composer mc${!props.questionTools && !props.class?.includes("mc-inline") ? " mc-chat" : ""}${props.class ? ` ${props.class}` : ""}`} style={props.style} role={props.group ? "group" : undefined} aria-label={props.group} {...attachmentEvents(props.files, () => !off() && !props.attachOff, retainPaste)}>
     {props.leading}
     <Show when={props.effect}><div class="mc-effect">{props.effect}</div></Show>
     <Show when={props.draft?.warning}>{warning => <div class="mc-effect st-warn" role="status">{warning()}</div>}</Show>
@@ -678,7 +678,7 @@ export function MessageComposer(props: MessageComposerProps) {
     <CBar>
       <Show when={props.send?.text}>{sendControl()}</Show>
       <div class="mc-tools">
-        <AttachButton a={props.files} icon={props.questionTools || props.group === "Task composer" ? "plus" : undefined} label={answerTools?.attach} disabled={off() ?? props.attachOff} describedBy={said()} />
+        <AttachButton a={props.files} icon="plus" label={answerTools?.attach} disabled={off() ?? props.attachOff} describedBy={said()} />
         <MicButton mic={props.mic} label={answerTools?.voice} disabled={off() ?? props.voiceOff} describedBy={said()} />
       </div>
       {props.route}

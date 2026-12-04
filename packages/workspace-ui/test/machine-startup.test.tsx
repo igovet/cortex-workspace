@@ -374,19 +374,19 @@ it("moves a new task's coordinator to the owner's default once that model is off
   for (let i = 0; i < 4; i++) await flush();
   s.emit(projection("1", world));
   for (let i = 0; i < 4; i++) await flush();
-  const shown = () => root.querySelector('[aria-label^="Coordinator model:"]')?.getAttribute("aria-label");
+  const shown = () => root.querySelector("[data-route-model]")?.textContent;
   // The default's engine has no list yet: an offered model stands in, but is not taken as a choice.
-  expect(shown()).toBe("Coordinator model: 6 Luna");
+  expect(shown()).toBe("6 Luna");
   refresh();
   for (let i = 0; i < 4; i++) await flush();
-  expect(shown()).toBe("Coordinator model: Fable");
+  expect(shown()).toBe("Fable");
   // A model the owner picks by hand stays picked when the lists are read again.
-  root.querySelector<HTMLButtonElement>('[aria-label="Coordinator model: Fable"]')!.click();
+  root.querySelector<HTMLButtonElement>('.c-route-combined > button')!.click();
   for (let i = 0; i < 2; i++) await flush();
   [...document.querySelectorAll<HTMLElement>('[role="menuitem"], .mi, button')].find(b => b.textContent?.includes("6 Luna") && b.closest("[popover]"))!.click();
   for (let i = 0; i < 2; i++) await flush();
-  expect(shown()).toBe("Coordinator model: 6 Luna");
+  expect(shown()).toBe("6 Luna");
   refresh();
   for (let i = 0; i < 4; i++) await flush();
-  expect(shown()).toBe("Coordinator model: 6 Luna");
+  expect(shown()).toBe("6 Luna");
 });

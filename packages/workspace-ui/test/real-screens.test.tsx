@@ -1294,12 +1294,12 @@ describe("new task on real data", () => {
 
   it("offers per-task routing and a target branch choice", async () => {
     await open(machine([]), NEW);
-    // Model and effort, then access and language under one Settings control.
-    const route = all(".c-route .sel");
-    expect(route.map(b => b.textContent?.trim())).toEqual(["Opus", "High"]);
-    const settings = $(".c-route .c-set")!;
-    expect(settings.getAttribute("aria-label")).toBe("Settings. Access mode: Auto, Message language: Russian");
-    for (const select of [...route, settings]) expect(select.getAttribute("aria-disabled")).not.toBe("true");
+    const route = $(".c-route-combined > button")!;
+    expect(route.textContent?.trim()).toBe("Opus · High");
+    expect(route.getAttribute("aria-disabled")).not.toBe("true");
+    const menu = document.getElementById(route.getAttribute("popovertarget")!)!;
+    expect(menu.textContent).toContain("Access mode");
+    expect(menu.textContent).toContain("Message language");
     expect($('[aria-label="Merge into main"]')).toBeTruthy();
   });
 
@@ -1320,8 +1320,8 @@ describe("new task on real data", () => {
       return { ok: true, result: { value: restrict === "routing" ? { routing } : { ceiling }, tokens: {} } };
     };
     await open(s, NEW);
-    expect(all(".c-route .sel").map(b => b.textContent?.trim())).toEqual(["Luna", "Low"]);
-    expect($("#m-model-new")?.textContent).not.toContain("Opus");
+    expect(all(".c-route .sel").map(b => b.textContent?.trim())).toEqual(["Luna · Low"]);
+    expect(document.getElementById($(".c-route-combined > button")!.getAttribute("popovertarget")!)!.textContent).not.toContain("Opus");
     type("Describe the task", "Save the chosen route");
     button("Save draft")!.click();
     await settled();

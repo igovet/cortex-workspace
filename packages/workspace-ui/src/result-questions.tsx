@@ -1,7 +1,5 @@
-import { moveSideChatText } from "./composer";
+import { createAttachments, createDictation, MessageComposer, moveSideChatText } from "./composer";
 import { createLocalInput, taskDraftScope } from "./local-drafts";
-import { autoGrow } from "./autogrow";
-import { I } from "./kit";
 import { exceedsTextLimit, PASTE_ATTACH_CHARS } from "./attachments";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, type Accessor } from "solid-js";
 import type { ResultBinding, ResultQaPort, SideChatEntry } from "@cortex/workspace-domain";
@@ -128,6 +126,7 @@ export function ResultChat(props: { target: Accessor<ResultChatTarget>; model: A
       else if (ws.drafts.get(k) === value) { ws.drafts.delete(k); if (key() === k) setFallback(""); }
     }
   };
+  const files = createAttachments(), mic = createDictation();
   let input: HTMLTextAreaElement | undefined;
   createEffect(on(props.target, () => queueMicrotask(() => input?.focus())));
   const label = () => ws.t("askAboutResult") + " v" + props.target().version;
@@ -148,9 +147,11 @@ export function ResultChat(props: { target: Accessor<ResultChatTarget>; model: A
     <Show when={moveError()}><p role="alert">{moveError()}</p></Show>
     <Show when={tooLong()}><p role="status">{ws.t("resultQuestionLimit")} <button type="button" class="lnk" disabled={!available() || q.pending()} onClick={moveLongText}>Move text to task message</button></p></Show>
     <form class="sidechat-form" onSubmit={e => { e.preventDefault(); void send(); }}>
-      <textarea class="inp" rows={2} ref={el => { input = el; autoGrow(el, text); }} aria-label={label()} placeholder={label()} value={text()}
-        onInput={e => write(e.currentTarget.value)} onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send(); } }} />
-      <button class="btn btn-primary btn-sm" aria-label="Ask" type="submit" disabled={!available() || !text().trim() || q.pending() || tooLong()}><I n="send" s={14} /></button>
+      <MessageComposer group="Result question composer" label={label()} placeholder={label()}
+        text={text()} onText={write} files={files} mic={mic} inputRef={el => { input = el; }}
+        attachOff="Questions about a result accept text only."
+        route={<div class="c-route c-route-combined"><span class="sel mc-fixed" role="note" title="Result questions use the task’s route."><span class="sel-t">{ws.route(props.model().view.task.settings) || "Task route"}</span></span></div>}
+        send={{ label: "Ask", why: !available() ? ws.t("resultQuestionsUnavailable") : q.pending() ? "Sending…" : tooLong() ? ws.t("resultQuestionLimit") : !text().trim() ? "Write a question first" : undefined, go: () => void send() }} />
     </form>
   </section>;
 }

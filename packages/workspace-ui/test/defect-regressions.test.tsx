@@ -42,7 +42,7 @@ it("selects an offered usable route rather than a stale machine default", async 
   // A machine-wide listing is not the selected project's set of eligible offers.
   s.options.models = [{ id: "opus[1m]", label: "Opus", engine: "Claude", efforts: ["high"] }];
   await mount(s, `/m/${LOCAL_MACHINE_ID}/new?project=p`);
-  expect(document.querySelector('[aria-label="Coordinator model: 6 Luna"]')).not.toBeNull();
+  expect(document.querySelector("[data-route-model]")?.textContent).toBe("6 Luna");
 });
 
 it("leaves no unavailable route selected when every offer is unavailable", async () => {

@@ -115,6 +115,7 @@
   background: var(--bg-raised);
   font: 400 14px/1.5 var(--font);
 }
+.work-dock-content .sidechat-form:has(> .mc-chat) { flex-flow: column nowrap; align-items: stretch; padding: 0; border: 0; background: transparent; }
 .work-dock-content .sidechat-form textarea.inp {
   flex: 1 1 7rem;
   min-width: 0;

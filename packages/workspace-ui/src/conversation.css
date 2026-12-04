@@ -558,22 +558,22 @@ html[data-shell="phone"] .task-conversation .dc-answer .mc-tools > .ib { width: 
   box-shadow: none;
 }
 
-.task-conversation .composer {
+.task-conversation .composer, .composer.mc.mc-chat {
   border-color: var(--line);
   border-radius: 16px;
   background: var(--bg-raised);
 }
 
-.task-conversation .composer:focus-within {
+.task-conversation .composer:focus-within, .composer.mc.mc-chat:focus-within {
   border-color: var(--line-strong);
 }
 
-.task-conversation .dock .mc { padding: 8px 8px 6px 14px; }
-.task-conversation .dock .mc > .mc-effect { padding: 4px 0 0; }
-.task-conversation .dock .mc .mc-field > :is(textarea, .mc-mirror) { padding: var(--fenced-field-padding, 4px 0); font-size: 15px; line-height: 1.5; }
-.task-conversation .dock .mc .mc-field > textarea:not(:disabled) { min-height: 53px; }
-.task-conversation .dock .mc .c-bar { --ctl-h: 32px; padding: 0; margin-inline-start: -6px; gap: 2px; }
-.task-conversation .dock .mc .mc-tools, .task-conversation .dock .mc .c-end { gap: 2px; }
+.composer.mc.mc-chat { padding: 8px 8px 6px 14px; }
+.composer.mc.mc-chat > .mc-effect { padding: 4px 0 0; }
+.composer.mc.mc-chat .mc-field > :is(textarea, .mc-mirror) { padding: var(--fenced-field-padding, 4px 0); font-size: 15px; line-height: 1.5; }
+.composer.mc.mc-chat .mc-field > textarea:not(:disabled) { min-height: 53px; }
+.composer.mc.mc-chat .c-bar { --ctl-h: 32px; padding: 0; margin-inline-start: -6px; gap: 2px; }
+.composer.mc.mc-chat .mc-tools, .composer.mc.mc-chat .c-end { gap: 2px; }
 .task-conversation .dock .queue { margin: 0 0 6px -6px; padding: 0 0 6px 6px; border-block-end: 1px solid var(--line); gap: 4px; }
 .task-conversation .dock .queue :is(.queue-h, .qrow) { border: 0; border-radius: 0; background: transparent; box-shadow: none; }
 .task-conversation .dock .queue .qrow { --ctl-h: 24px; padding: 2px 0; min-height: 28px; gap: 10px; }
@@ -600,18 +600,18 @@ html[data-shell="phone"] .task-conversation .dc-answer .mc-tools > .ib { width: 
 .task-conversation .dock .ws-team-role,
 .task-conversation .dock .ws-team-lead > .st { font-weight: 550; }
 
-.task-conversation .mc .c-bar > .c-route-combined { order: 0; flex: 1 1 0; flex-wrap: nowrap; gap: 5px; }
-.task-conversation .mc .c-route-combined > .sel { min-width: 0; max-width: 100%; padding-inline: 5px; gap: 4px; flex-shrink: 1; }
-.task-conversation .c-route-combined .sel > :is(.sel-t, .i-chevron-down) { display: block; }
-.task-conversation .c-route-combined .sel > .sel-t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer.mc.mc-chat .c-bar > .c-route-combined { order: 0; flex: 1 1 0; flex-wrap: nowrap; gap: 5px; }
+.composer.mc.mc-chat .c-route-combined > .sel { min-width: 0; max-width: 100%; padding-inline: 5px; gap: 4px; flex-shrink: 1; }
+.composer.mc.mc-chat .c-route-combined .sel > :is(.sel-t, .i-chevron-down) { display: block; }
+.composer.mc.mc-chat .c-route-combined .sel > .sel-t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-conversation .qrow-label { flex: none; color: var(--fg-3); }
 .task-conversation .qrow-end > .btn { border-color: transparent; background: transparent; box-shadow: none; }
 
-.task-conversation .dock .mc .mc-send {
+.composer.mc.mc-chat .mc-send {
   border-radius: 50%;
 }
 
-.task-conversation .dock .mc .mc-send:not([aria-disabled="true"]),
+.composer.mc.mc-chat .mc-send:not([aria-disabled="true"]),
 .task-conversation [data-question-form] .composer.mc .mc-send-text:not([aria-disabled="true"]) {
   background: var(--fg);
   color: var(--bg-canvas);
@@ -693,15 +693,15 @@ html[data-shell="phone"] .task-conversation .ws-dc-targets a {
 .ws-file-wait-path { font-size: var(--t-sec); line-height: 1.5; margin-top: 4px; overflow-wrap: anywhere; }
 .ws-file-wait-path ul { margin-block: 4px; padding-inline-start: 20px; }
 
-html[data-shell="phone"] .task-conversation :is(.mine, .brief, .dc-opts .opt .t), html[data-shell="phone"] .task-conversation .mc .mc-field > :is(textarea, .mc-mirror) { font-size: 16px; line-height: 1.5; }
-html[data-shell="phone"] .task-conversation .dock .mc .c-bar, html[data-shell="phone"] .task-conversation .dock .queue .qrow { --ctl-h: 44px; }
+html[data-shell="phone"] .task-conversation :is(.mine, .brief, .dc-opts .opt .t), html[data-shell="phone"] .composer.mc .mc-field > :is(textarea, .mc-mirror) { font-size: 16px; line-height: 1.5; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar, html[data-shell="phone"] .task-conversation .dock .queue .qrow { --ctl-h: 44px; }
 
 html[data-shell="phone"] .task-conversation .dock .mc-fold .btn { min-height: 44px; }
 html[data-shell="phone"] .task-conversation .dock { padding-block-end: calc(8px + env(safe-area-inset-bottom)); }
-html[data-shell="phone"] .task-conversation .dock .mc .c-bar > .c-route-combined { order: 0; flex: 1 1 0; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-route-combined { order: 0; flex: 1 1 0; }
 html[data-shell="phone"] .task-conversation .dock .c-route-combined > .sel { max-width: 100%; min-width: 0; }
-html[data-shell="phone"] .task-conversation .dock .mc .c-bar > .c-end { padding: 0; position: static; }
-html[data-shell="phone"] .task-conversation .dock .mc .c-bar > .c-end::before { content: none; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-end { padding: 0; position: static; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-end::before { content: none; }
 html[data-shell="phone"] .task-conversation .dock .queue:has(.qrow[data-q]:only-child) { padding-block-end: 1px; }
 html[data-shell="phone"] .task-conversation .dock .qrow[data-q] { flex-wrap: nowrap; gap: 5px; }
 html[data-shell="phone"] .task-conversation [data-question-form] .dc-answer > .mc-effect { min-height: 44px; }

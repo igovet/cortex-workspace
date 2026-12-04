@@ -33,8 +33,9 @@ it.each(["main", "worktree"] as const)("saves %s for a new sprint using the same
   expect(document.querySelector('[role="radiogroup"][aria-label="Working folder"] input[type="radio"]:checked')?.closest("label")?.textContent).toContain("Worktree");
   await choose(kind);
   // Selecting a planning model must not pin the route of created tasks.
-  document.querySelector<HTMLButtonElement>('.c-route [popovertarget="m-model-new"]')!.click(); await settle();
-  const modelChoice = document.querySelector<HTMLButtonElement>("#m-model-new button:not([disabled])")!;
+  const trigger = document.querySelector<HTMLButtonElement>('.c-route-combined > button')!;
+  trigger.click(); await settle();
+  const modelChoice = document.getElementById(trigger.getAttribute("popovertarget")!)!.querySelector<HTMLButtonElement>("button:not([disabled])")!;
   expect(modelChoice).toBeTruthy();
   modelChoice.click(); await settle();
   expect(named("Attach files")).toBeDefined();

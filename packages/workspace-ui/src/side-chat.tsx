@@ -1,8 +1,8 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, useContext, type Accessor } from "solid-js";
-import { orderedEfforts, type SessionOptions, type SideChatEntry, type SideChatPort, type TaskSettings } from "@cortex/workspace-domain";
+import { machineDefaults, orderedEfforts, type SessionOptions, type SideChatEntry, type SideChatPort, type TaskSettings } from "@cortex/workspace-domain";
 import { autoGrow } from "./autogrow";
 import { exceedsTextLimit, PASTE_ATTACH_CHARS, textAtSelection } from "./attachments";
-import { moveSideChatText } from "./composer";
+import { createAttachments, createDictation, MessageComposer, moveSideChatText, RouteBar } from "./composer";
 import { useWs, WsContext } from "./ctx";
 import { ScreenActive } from "./freshness";
 import { I, Pop, closePop } from "./kit";
@@ -217,6 +217,17 @@ export function SideChatPanel(props: SideChatProps) {
     </>;
   };
 
+  const WorkspaceComposer = () => {
+    const files = createAttachments(), mic = createDictation();
+    return <MessageComposer group="Side chat composer" label="Side chat question" placeholder="Ask about this task"
+      text={text()} onText={writeText} files={files} mic={mic} inputRef={el => { field = el; }}
+      attachOff="Side chat accepts text only." route={<RouteBar id="side-chat" combined up compact
+        options={{ ...props.options(), models: lists().models, modes: [], languages: [] }}
+        settings={{ ...machineDefaults(ws!.machine()).settings, model: model(), effort: effort() }}
+        onChange={patch => setPicked({ model: patch.model ?? model(), effort: patch.effort ?? effort() })} />}
+      send={{ label: "Ask", why: !text().trim() ? "Write a question first" : sending() ? "Sending…" : overLimit() ? limitNotice : undefined, go: () => void send() }} />;
+  };
+
   return <Show when={props.place().open}>
     <Show when={!props.place().collapsed} fallback={
       <div class="sidechat-pill" data-shell={props.phone ? "phone" : undefined}>
@@ -236,12 +247,12 @@ export function SideChatPanel(props: SideChatProps) {
           <Show when={!props.docked}><button class="ib" aria-label={`Collapse ${props.title}`} onClick={collapse}><I n="minus" s={14} /></button>
           <button class="ib" aria-label={`Close ${props.title}`} onClick={close}><I n="x" s={14} /></button></Show>
         </header>
-        <div class="sidechat-route">
+        <Show when={!ws}><div class="sidechat-route">
           {picker("model", "Side chat model", "cpu", () => lists().models.map(m => ({ id: m.id, label: m.label, sub: m.engine })), model, id => setPicked({ model: id }))}
           <Show when={lists().efforts.length > 0}>
             {picker("effort", "Effort", "gauge", () => lists().efforts, effort, id => setPicked({ ...picked(), effort: id }))}
           </Show>
-        </div>
+        </div></Show>
         <div class="sidechat-log" ref={log} aria-live="polite">
           <Show when={entries().length > 0} fallback={<p class="sidechat-empty">Ask about this task. Answers read the task, its reports, recent messages, its changes and files, and change nothing.</p>}>
             <For each={entries()}>{entry => <div class="sidechat-entry" data-state={entry.state}>
@@ -258,18 +269,20 @@ export function SideChatPanel(props: SideChatProps) {
         <Show when={refusal()}>{why => <p class="sidechat-why" role="alert">{why()}</p>}</Show>
         <Show when={overLimit()}><p class="sidechat-why" role="status">{limitNotice}</p></Show>
         <form class="sidechat-form" onSubmit={e => { e.preventDefault(); void send(); }}>
-          <textarea ref={el => { field = el; autoGrow(el, text); }} class="inp" rows={props.docked ? 1 : 2} aria-label="Side chat question" placeholder="Ask about this task" value={text()} onInput={e => writeText(e.currentTarget.value)}
+          <Show when={ws} fallback={<textarea ref={el => { field = el; autoGrow(el, text); }} class="inp" rows={props.docked ? 1 : 2} aria-label="Side chat question" placeholder="Ask about this task" value={text()} onInput={e => writeText(e.currentTarget.value)}
             onPaste={e => {
               const pasted = e.clipboardData?.getData("text/plain") ?? "";
               if (!exceedsTextLimit(pasted, PASTE_ATTACH_CHARS)) return;
               e.preventDefault();
               writeText(textAtSelection(e.currentTarget, pasted));
             }}
-            onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send(); } }} />
+            onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send(); } }} />}>
+            <WorkspaceComposer />
+          </Show>
           <div class="sidechat-actions">
             <button type="button" class="btn btn-sm" aria-disabled={entries().length === 0 ? "true" : undefined} data-why={entries().length === 0 ? "Nothing to clear yet" : undefined} onClick={() => { if (entries().length) void clear(); }}>Clear</button>
             <Show when={overLimit() && props.moveToTask}><button type="button" class="btn btn-line btn-sm" onClick={move}>Move text to task message</button></Show>
-            <button type="submit" aria-label="Ask" class="btn btn-primary btn-sm" aria-disabled={!text().trim() || sending() || overLimit() ? "true" : undefined} data-why={!text().trim() ? "Write a question first" : sending() ? "Sending…" : overLimit() ? limitNotice : undefined}><I n="send" s={props.docked ? 14 : 12} /><Show when={!props.docked}>Ask</Show></button>
+            <Show when={!ws}><button type="submit" aria-label="Ask" class="btn btn-primary btn-sm" aria-disabled={!text().trim() || sending() || overLimit() ? "true" : undefined} data-why={!text().trim() ? "Write a question first" : sending() ? "Sending…" : overLimit() ? limitNotice : undefined}><I n="send" s={props.docked ? 14 : 12} /><Show when={!props.docked}>Ask</Show></button></Show>
           </div>
         </form>
         <Show when={!props.phone && !props.docked}><span class="sidechat-grip" aria-hidden="true" onPointerDown={pointer("size")} /></Show>
