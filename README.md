@@ -407,6 +407,8 @@ Failed check history now derives exact
 latest-rerun closures, explicit probe retractions and supported invocation
 corrections; unknown or trivial passed claims stay unverified, and an open failed
 check is refused naming the check, its receipt and the gap that keeps it open.
+A missing receipt is reported as an evidence gap. A nonzero exit is reported
+when the retained receipt establishes that exit.
 A worker who corrects a test driver can submit the original failures and a
 verified result from the corrected driver for independent review. The reviewer
 decides whether that result demonstrates the specific criterion. The task

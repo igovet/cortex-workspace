@@ -1374,6 +1374,9 @@ outcome and the overall outcome of the earlier assignment remain distinct.
   `evidence_gap: "later_run_failed"` when that later run exited nonzero, or
   `unverified` with `later_run_unresolved` when the later run has no established
   result, even when the later run is not cited.
+- **Refusals name the missing evidence.** A claimed pass with an unknown or
+  ambiguous receipt names the receipt problem. A nonzero exit is reported
+  only when the runtime observed one in a retained receipt.
 - **The runtime re-derives closure.** `TaskMachine.record_result` (also on
   recovery through `reconcile_results`) fails the node on any open failure. A stored `closed_by` counts only when
   it equals the closing ref derived again from the runtime's own receipts, so a

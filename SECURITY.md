@@ -309,6 +309,8 @@ unproved inline-shell passed claims are retained unverified, not certified. An
 inline `sh`/`bash`/`dash -c` script is proved only as `umask`/`export`/`cd`/`set`
 setup joined by `;` or `&&` and then one simple nontrivial command, with no other
 operator or expansion; this is a bounded recognizer, not a shell security boundary.
+Refusal diagnostics derive a nonzero exit from the retained command outcome.
+Missing or ambiguous receipts retain their own evidence-gap reason.
 Observed nonzero exits remain failures. Exact latest reruns can close failures
 without rewriting history. Explicit exploratory withdrawals retain retracted
 failures; supported source-bound standalone probe corrections and Python argparse
