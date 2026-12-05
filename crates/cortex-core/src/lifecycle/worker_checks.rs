@@ -1090,6 +1090,14 @@ pub fn open_items(evaluated: &[Value], runs: &[Run]) -> Vec<String> {
                 ));
                 continue;
             }
+            if check["evidence_gap"] == "later_run_failed" {
+                items.push(format!("{label}: later_run_failed: a later run of the same command failed; repair and rerun only after confirming safety and no unknown external effects, then cite the latest passing run; otherwise retain the failure with a blocker"));
+                continue;
+            }
+            // Other evidence gaps do not establish the cited run's exit status.
+            if check["evidence_gap"] != "nonzero_exit" {
+                continue;
+            }
             if runs
                 .iter()
                 .any(|r| r.reference() == reference && r.is_unproved_inline_shell())
@@ -1097,11 +1105,7 @@ pub fn open_items(evaluated: &[Value], runs: &[Run]) -> Vec<String> {
                 items.push(format!("{label}: nonzero_exit: cite the original failing inline shell as failed, not passed. Re-run it unchanged only after reconciling its receipt and confirming it is safe with no unknown external effects; otherwise retain the failure and submit assignment_outcome failed with a concrete blocker. Describe any exit-0 rerun in the report rather than citing it as passed."));
                 continue;
             }
-            let gap = check["evidence_gap"].as_str().unwrap_or("nonzero_exit");
-            items.push(match gap {
-                "later_run_failed" => format!("{label}: later_run_failed: a later run of the same command failed; repair and rerun only after confirming safety and no unknown external effects, then cite the latest passing run; otherwise retain the failure with a blocker"),
-                _ => format!("{label}: nonzero_exit: the cited run exited nonzero; repair and rerun only after confirming safety and no unknown external effects, then cite the passing run; otherwise retain the failure with a blocker"),
-            });
+            items.push(format!("{label}: nonzero_exit: the cited run exited nonzero; repair and rerun only after confirming safety and no unknown external effects, then cite the passing run; otherwise retain the failure with a blocker"));
             continue;
         }
         if check["evidence_strength"] != "verified" {
@@ -2127,6 +2131,8 @@ mod tests {
             items(&[failed.clone()], &[bad.clone(), good.clone(), late])[0]
                 .contains("later_run_failed: the latest rerun [late] failed too")
         );
+        // A missing receipt proves no exit status.
+        assert!(items(&[check("passed", "missing")], &[]).is_empty());
         // A passed claim of a nonzero run is an open failure with its own item.
         assert!(
             items(&[check("passed", "bad")], &[bad.clone()])[0]
