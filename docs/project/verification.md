@@ -999,6 +999,24 @@ isolation or delivery. Run these focused substitutes from the checkout:
 (umask 022; timeout --kill-after=5 600 "$HOME/.cargo/bin/cargo" test --locked --offline -j 2 -p workspace-service --test service native_history_follow_is_private_bounded_and_reopens_only_from_its_bound_cursor)
 ```
 
+For native prompt diagnostics, the no-paid shell-peer regression exercises deadline
+and invalid stop-reason failures through managed shutdown and worker retry, plus
+success, cancellation and authentication controls. It is not a live engine check:
+
+```bash
+(umask 022; timeout --kill-after=5 600 scripts/with-build-storage.sh "$HOME/.cargo/bin/cargo" test --locked --offline -j 2 -p workspace-service --lib prompt_failure_survives_managed_shutdown_and_worker_retry -- --nocapture)
+```
+
+For the built-in codebase endpoint, `native_mcp::tests` covers socket path budgets and refusal cases. The contained-server fixture uses the actual bundled binary, while the native handoff fixture uses fake peers; neither alone demonstrates a resumed worker on an installed archive. Installed-package qualification remains separate.
+
+Git writes are not forwarded by the bridge. The smoke separately opens the scripted
+`/__webdev-worker?view=git` fixture and confirms project Push with generic, transport
+and authentication refusal replies. Its transport performs no Git operation; the
+browser check establishes rendered messages, not service classification or a live
+Push. Pair it with the isolated machine-entrypoint Push tests in
+`crates/workspace-service/tests/machine.rs`; those exercise the service, not browser
+rendering. Neither alone nor together is an end-to-end remote Push qualification.
+
 Coordinator Auto cannot be reached through the seeded service: the private run has
 no connected engine catalogue, so the production UI offers no coordinator model
 control, and the bridge refuses engine execution (which stays refused). The

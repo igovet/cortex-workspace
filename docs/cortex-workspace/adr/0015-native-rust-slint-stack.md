@@ -4,7 +4,7 @@
 
 ## Context
 
-[ADR 0003](0003-tauri-stack.md) chose Tauri 2 and SolidJS for the desktop, and the owner later chose the same interface in a Tauri 2 Android app. Both render in a WebView. The owner has decided to replace the web stack with one native toolkit, keeping the current Concept E design ([DESIGN](../DESIGN.md)). This record fixes the stack and records what was measured before porting starts. Everything below was observed on one development host (Intel Core i5-14600K, 20 logical CPUs, NVIDIA GeForce RTX 4060 Ti, Ubuntu 26.04.1, Linux 7.0.0-44, GNOME Shell 50.1, Rust 1.99.1) on 2026-12-04 and 2026-12-05. The host was shared with other jobs, so wall-clock figures are noisy; the detailed method is in [performance](../performance.md#native-slint-foundation-baseline-2026-12-04-to-2026-12-05).
+[ADR 0003](0003-tauri-stack.md) chose Tauri 2 and SolidJS for the desktop, and the owner later chose the same interface in a Tauri 2 Android app. Both render in a WebView. The owner has decided to replace the web stack with one native toolkit, keeping the current Concept E design ([DESIGN](../DESIGN.md)). This record fixes the stack and records what was measured before porting starts. Everything below was observed on one development host (Intel Core i5-14600K, 20 logical CPUs, NVIDIA GeForce RTX 4060 Ti, Ubuntu 26.04.1, Linux 7.0.0-44, GNOME Shell 50.1, Rust 1.99.1) on 2026-12-04 and 2026-12-05, with private Wayland input and Android launch rechecked on 2026-12-07. The host was shared with other jobs, so wall-clock figures are noisy; the detailed method is in [performance](../performance.md#native-slint-foundation-baseline-2026-12-04-to-2026-12-05).
 
 ## Decision
 
@@ -77,7 +77,7 @@ With a seeded long conversation (three tasks of 1,200 rows) the tree used 7.2 % 
 
 ## Capability table
 
-Verdicts: **supported** works as built; **workaround** works through a named change; **blocked** has no working route today and names a redesign inside current Slint and winit APIs. Retained local evidence sits under `.design-evidence/s01/` (git-ignored; reproduction scripts and screenshots are there).
+Verdicts: **supported** works as built; **workaround** works through a named change; **blocked** has no working route today and names a redesign inside current Slint and winit APIs. Retained local evidence sits under `.design-evidence/s01/` (git-ignored; reproduction scripts and screenshots are there). The harnesses use project scratch and hold owned process identity through cleanup signals.
 
 | Item | Verdict | Evidence | Note |
 |---|---|---|---|
@@ -91,10 +91,11 @@ Verdicts: **supported** works as built; **workaround** works through a named cha
 | Minimize, maximize, close buttons | supported | X11 all three; Wayland maximize and close by real input | Wayland restore-button and minimize clicks were not verified by real input (a harness limit); restore was verified by double-click and minimize through the window API. |
 | Bundled fonts and licences | supported | five families render with no system fonts | Inter, JetBrains Mono and Noto are SIL OFL 1.1. Charter carries the Bitstream notice; its trademark line must be repeated in About. Licence files sit beside the fonts. Charter has no Cyrillic: bundled Noto Serif is registered as the `Cyrl` fallback. The bundle is about 3.7 MB. |
 | IME composition, X11 (ibus) | supported | private ibus daemon | Preedit and Commit events reach text inputs. |
-| IME, Wayland | not run | | Blocker: no input-injection tool is installed on the host and a private compositor could not be driven for this item. winit 0.30.13 implements text-input-v3 by source check only. |
+| Keyboard and selection, Wayland | supported | Private Mutter RemoteDesktop key events typed `abc`; Ctrl+Home and Shift+Right selected it, cursor 3 and anchor 0. | One line of a multi-line field; other compositors not tested. |
+| IME, Wayland | supported | Private IBus dead acute + A produced preedit `´` and commit `á` through text-input-v3 into the Slint field. | Candidate windows and positioning not tested. |
 | Multi-line selection | supported | keyboard, mouse, accessibility offsets | |
 | Clipboard both ways, X11 | supported | checked with `xclip`, including non-ASCII | |
-| Clipboard, Wayland | not run | | Blocker: the only compositor with a clipboard on this host is the owner's, which the check would have changed. |
+| Clipboard, Wayland | supported | Private Mutter read Slint copy `abc`; Slint pasted `FROM-MUTTER ÄÖ ж` from the private clipboard. | The test driver needed a focus round trip before paste; this is not established as a product requirement. PRIMARY selection and other compositors not tested. |
 | File drop, X11 | workaround | real XDND drop | Slint has no external-drop API; winit `DroppedFile` is reached through `on_winit_window_event`. |
 | File drop, Wayland | blocked | winit 0.30.13 implements file drops on X11 only | Redesign in current APIs: a file chooser through `org.freedesktop.portal.FileChooser` over the pinned `zbus`, plus accepting a pasted path. Not built. |
 | AccessKit through AT-SPI | supported | `pyatspi` on a private bus | Frame, entry, button and label found by role and name; click, `setTextContents` and selection work. `insertText` is not supported. The direct `TextInput` with `accessible-label` is the proven pattern. |
@@ -103,7 +104,7 @@ Verdicts: **supported** works as built; **workaround** works through a named cha
 | Testing backend | supported | `cargo test` | `ElementHandle` queries, key and pointer events, mock time. Needs debug info in generated code: on in non-release profiles; a release-profile test run needs `SLINT_EMIT_DEBUG_INFO=1`. |
 | Screenshot on a private Xvfb | supported | PNG files | `Window::take_snapshot()` for all three renderers and an X11 root capture. |
 | Android cross-build and APK | supported | `aarch64-linux-android` and `x86_64-linux-android`, NDK r28c | Packaging is a script over SDK build-tools (no Gradle, no new pinned tool); debug-signed, `zipalign` 16 KB checked. Release cdylib 18.1 MB (arm64). |
-| Android window launch | workaround | Pixel 9 Pro XL, Android 17 (API 37), arm64-v8a; retained `device/launch-evidence.txt` | The retained debug APK (SHA-256 `1e8cbb66b82e2e1bd811da9fd0b0325e602f80879f3fe00bfe86bbb1709adc51`) was installed and cold-launched on the attached phone: `am start -W` Status ok, TotalTime 291 ms; logcat showed `android_main start`, `java wrapper probe` and `window built; entering the Slint event loop`; a screenshot shows the Slint window; the app was then uninstalled. This covers launch and first render only. Earlier observations (keyboard, safe area, the `__hash_memory` crash) come from earlier, unretained builds. Skia's prebuilt libraries need `std::__ndk1::__hash_memory`, absent from NDK r28c; the crate exports it (re-check when the Slint pin or NDK changes). Emulator launch not run (no emulator or system image installed); the x86_64 library was never executed; no release-signed build and no 16 KB page-size device were run. |
+| Android window launch | workaround | Pixel 9 Pro XL, Android 17 (API 37), arm64-v8a; `device/launch-recheck.txt` | The retained debug APK (SHA-256 `1e8cbb66b82e2e1bd811da9fd0b0325e602f80879f3fe00bfe86bbb1709adc51`) was installed and cold-launched; filtered logs showed `android_main start`, `java wrapper probe` and `window built; entering the Slint event loop`. The retained screenshot establishes first render; the app was uninstalled. The earlier `launch-evidence.txt` run remains unqualified; keyboard, safe area and the `__hash_memory` crash are observations of earlier unretained builds. Skia's prebuilt libraries need `std::__ndk1::__hash_memory`, absent from NDK r28c; the crate exports it (re-check on pin or NDK changes). Emulator and x86_64 execution, release signing and a 16 KB page-size device were not tested. |
 | Android keyboard and safe area | workaround | device screenshots of earlier, unretained builds; not part of the launch evidence of the retained APK | The title band drew under the status bar and the soft keyboard covered the composer. Redesign in current Slint: use `Window` `safe-area-insets` and `virtual-keyboard-size`, and drop the desktop band on the phone. Typing, composition and selection handles on Android are not verified. |
 | Kotlin class from Rust | supported | device log | Foreground service declared, never started. |
 
@@ -126,6 +127,6 @@ Build and test commands are in [verification](../../project/verification.md).
 ## Consequences
 
 - The shared Concept E band must be changed to `WindowMoveArea` plus `resize-border-width` before screens are ported, and the Wayland file-drop and phone inset redesigns are follow-up work.
-- Not measured and still open: HiDPI and fractional scale, a real GPU under X11, a window in the owner's live Wayland session, Android renderer frame times for femtovg and software, Wayland IME and clipboard, and instrumented (not capture-proxy) Tauri page frame times.
+- Not measured and still open: HiDPI and fractional scale, a real GPU under X11, a window in the owner's live Wayland session, Android renderer frame times for femtovg and software, Wayland IME candidate windows and positioning, PRIMARY selection and other compositors, and instrumented (not capture-proxy) Tauri page frame times.
 - Re-measure on Concept E screens once they exist; the synthetic scenes here are only a foundation.
 - Android builds need the `__hash_memory` shim re-checked on any Slint or NDK change, and a release build needs library stripping and Kotlin shrinking.
