@@ -12,6 +12,7 @@ const PURPOSES = {
   squash: "Squash message",
   push: "Push summary",
   question_translation: "Worker question translation",
+  task_classification: "Task classification (Auto coordinator)",
 } satisfies Record<keyof AuxiliaryModelOverrides, string>;
 const purposes = Object.keys(PURPOSES) as (keyof typeof PURPOSES)[];
 const EMPTY: AuxiliaryModelOverrides = {};

@@ -116,6 +116,8 @@ decisions do not carry over. Restore archived tasks first. See
 
 In Workspace, Settings → Routing shows enabled models. Use Engines and models to enable a model before configuring it in Routing. Settings → Orchestration → **Auxiliary models** lets you choose the engine, model and effort for titles, Git drafts and worker-question translation. [Automatic](docs/configuration.md#auxiliary-models) prefers an eligible light Codex Luna route at its lowest supported effort.
 
+In a task's coordinator control you can choose **Auto** instead of a fixed model. Cortex classifies the task with a light auxiliary model, then picks the cheapest model and effort that is sufficient for its difficulty. A flagship pair competes only under a guard: when the task needs one (nothing else is sufficient), when you ask for one, when observed costs show a clear saving on a hard task in a calm limit window (Balanced), or under Quality on a hard task. Otherwise a cheaper sufficient pair wins. The Fast, Balanced (default) and Quality strategy changes how much capability is required, and adaptive escalation can raise the route at a safe turn boundary when a task proves harder than assessed. Cost comes from observed provider limit consumption, falling back to your tier placement until enough has been observed. A provider at 100% plan usage whose credits are observed to be sufficient (the provider's own `unlimited` signal, or `has_credits` with a remaining positive purchased balance; a spent balance or a bare flag is not) stays eligible and is not ranked on its plan percentage; with no, spent, unknown or contradictory credits it is excluded as before. Credits decide usage-based eligibility only: a typed provider refusal hold (quota or rate) is never lifted by them and ends by expiry and its single probe. The task description and the names and sizes of its attachments (never their contents) go to the classifier. See [Auto routing](docs/features/routing-and-fallback/index.md#coordinator-auto-routing) and [provider credits](docs/features/token-and-plan-usage/index.md#provider-credits-and-plan-usage).
+
 In Workspace, you can add a comment to a route choice without changing the selected route. Explicit refusals still apply. See [routing and consent](docs/project/native-incoming-acp.md#native-routing-and-retained-consent).
 
 Required report pages show how much remains and provide the cursor for the next page. If a submission is missing required reading, Cortex names the unread character ranges. See [required assignment inputs](docs/features/markdown-reports/index.md#required-inputs-for-an-assignment).
@@ -124,7 +126,7 @@ The bundled preset uses Russian for the coordinator chat feed. You can choose En
 
 Coordinator and worker questions include the context for each decision in the form and mark one suggested answer without selecting it for you. Workspace shows “Recommended” (the Workspace interface is English whatever the reply language); questions the runtime itself asks with fixed answers mark the safe default the same way, and plain ACP clients see “ (Recommended)” or “ (рекомендую)” after that option’s label; you can still choose another option or write your own answer for normal questions. See [questions and answers](docs/features/steering-and-questions/index.md).
 
-Workspace result checks list recorded skips with their reasons, including checks that required authorization and did not run. For Git projects, the read-only source check used by **Accept** uses private scratch under `TMPDIR` when set, so it does not require write access to `/tmp` itself.
+Workspace result checks list recorded skips with their reasons, including checks that required authorization and did not run. For Git projects, the read-only source check used by **Accept** uses private scratch below the project's own `.tmp`, so it never needs write access to the system `/tmp`.
 
 For planned work, the result card shows open criteria and limitations beside the result. Passed checks and reported or closed criteria expand separately. A criterion explicitly left unfinished when the owner chose to close is labeled **Closed as is by owner, unfinished**. Report references use published titles when available and open in place. The original request remains in the task description.
 When work continues, earlier results stay in place in Conversation under their version numbers. Open a previous result to read it. Review actions apply to the current result.
@@ -341,7 +343,8 @@ card: deletions, administrative commands and the live store files included. In G
 for read-only roles and for runtime verification, brokered worker commands run on
 the host at their real paths, with the owner's tools, PATH, HOME and network,
 under a Landlock ruleset: writes only to the writer's checkout, a private scratch
-(TMPDIR) and the owner's tool caches (Development also `/tmp` and `/var/tmp`),
+(`TMPDIR`, inside the project's own `.tmp`) and the owner's tool caches (no profile writes the
+system `/tmp` or `/var/tmp`),
 and no reads of recognised owner keys and credential stores, the project's `.env`
 files or the live Cortex stores outside a writer's checkout; ordinary files
 readable by the owner remain readable to verification, including when the
@@ -465,7 +468,10 @@ each tier. Worker selection also considers the worker’s role. [Routing default
 Unsupported settings shapes fail before effects. See the [action boundary](docs/configuration.md#native-machine-actions) and [current OpenCode launch boundaries](docs/features/opencode-engine/index.md#current-rust-launch-boundaries).
 `config.save` now uses the native writer for routing, defaults and MCP. Engine limits refresh in the
 background with free, model-less reads (Claude Code `/usage`, Codex `account/rateLimits/read`, its App
-Server without plugins or marketplace sync); see
+Server without plugins or marketplace sync), asked for by the settings, by route loads and, every 60 seconds, by the Workspace service itself
+(so provider-credit coverage is renewed without the Settings screen open; route selection, Settings and every
+projection only read the cache and never wait for a provider, credit evidence older than 900 s counts as not
+covered, and the standalone `cortex-acp` stdio agent renews nothing and fails closed on aged evidence); see
 [token and plan usage](docs/features/token-and-plan-usage/index.md#claude-plan-usage-the-local-usage-cli).
 Cortex-launched Codex sessions start none of the owner's own Codex MCP servers: their relays reach App
 Server as launcher config layers, not ACP `mcpServers`, and codex-acp gets the launcher's disabled
@@ -586,7 +592,9 @@ Sprint draft creation and active-task model or effort changes share eight
 reserved writer slots. Settings also use a separate per-project lane. If the
 writer reserve is full, the service returns `owner_queue_busy` without enqueueing
 the write (see [storage](docs/project/storage.md)).
-For temporary logs in Workspace Auto, write under `"$CORTEX_COMMAND_TMPDIR"` and let the runtime clean the directory when the command ends.
+For temporary logs in Workspace Auto, write under `"$CORTEX_COMMAND_TMPDIR"` (or `"$TMPDIR"`, the same private directory) and let the runtime clean the directory when the command ends.
+
+**Orchestration never writes to the system `/tmp` or `/var/tmp`.** For every project it works on, the runtime creates a private (`0700`) `.tmp` directory in the project folder, makes Git ignore it locally (the repository's `info/exclude`, never a tracked file), and points `TMPDIR`, `TMP`, `TEMP` and the tool-specific temp variables of every command, engine session and runtime-owned helper at a private directory inside it. The directory is not project content: the project observation, change records and review digests never count it. See [temporary files](docs/configuration.md#temporary-files-and-engine-updates).
 
 Workspace sessions with an advertised `outside_command` can request an in-scope host operation from a linked checkout. Repair reviews list verification commands still owed from earlier attempts.
 
@@ -1778,6 +1786,8 @@ card](docs/cortex-workspace/SCREENS.md#owner-action-card).
 ## License
 
 [MIT](LICENSE)
+
+The native Workspace clients, as they replace the current ones, are built with [Slint](https://slint.dev) under its [Royalty-free licence](https://raw.githubusercontent.com/slint-ui/slint/v1.19.1/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md) (pinned release 1.19.1). Made with Slint. This sentence is the owner's README attribution; the licence's own qualifying attribution is the `AboutSlint` widget in the desktop and phone About screens, planned before distribution. See [ADR 0015](docs/cortex-workspace/adr/0015-native-rust-slint-stack.md).
 
 Workers can open a verified sprint input by the report ID in their assignment, including when a predecessor task published it.
 

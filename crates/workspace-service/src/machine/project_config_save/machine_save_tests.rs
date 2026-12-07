@@ -147,6 +147,82 @@ fn auxiliary_model_settings_save_each_job_and_reject_stale_or_unavailable_choice
     assert_eq!(fs::read_to_string(path).unwrap(), "not json");
 }
 
+#[test]
+fn model_availability_saves_normalized_rules_and_rejects_stale_or_invalid_documents() {
+    let f = Fixture::new();
+    let path = f.folder().join("model-availability.json");
+    let mut view = json!({"config":{"files":{"missing":[]}}});
+    model_availability::project(&f.environment, &mut view);
+    assert_eq!(view["tokens"]["model_availability"], "absent");
+    assert_eq!(view["config"]["surfaces"]["model_availability"], json!({"rules":[]}));
+    assert_eq!(
+        view["config"]["files"]["missing"],
+        json!(["model-availability.json"])
+    );
+    let rules = json!({"rules":[
+        {"scope":"model","target":"codex-acp/sol","window":{"start":"22:00","end":"06:00"}},
+        {"scope":"provider","target":"opencode/nexum","unlimited":true,
+            "window":{"start":"09:00","end":"21:30"}},
+    ]});
+    let save = |value: Value, revision: Value| {
+        json!({"surface":"model_availability","value":value,
+            "tokens":{"model_availability":revision}})
+    };
+    let first = save(rules.clone(), json!("absent"));
+    let saved = super::super::config_save::save(&f.config, &first).unwrap();
+    assert_eq!(saved["changed"], true);
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    // The file is normalized: provider rules first, then model rules.
+    let on_disk: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(on_disk["rules"][0]["target"], "opencode/nexum");
+    assert_eq!(on_disk["rules"][1]["target"], "codex-acp/sol");
+    let mut view = json!({"config":{"files":{"missing":[]}}});
+    model_availability::project(&f.environment, &mut view);
+    assert_eq!(view["config"]["files"]["missing"], json!([]));
+    assert_eq!(view["config"]["surfaces"]["model_availability"], on_disk);
+    assert_eq!(view["tokens"]["model_availability"], saved["revision"]);
+    // A stale revision never overwrites.
+    assert_eq!(
+        super::super::config_save::save(&f.config, &first)
+            .unwrap_err()
+            .code,
+        "revision_conflict"
+    );
+    // The same rules again change nothing.
+    let again = save(on_disk.clone(), saved["revision"].clone());
+    assert_eq!(
+        super::super::config_save::save(&f.config, &again).unwrap()["changed"],
+        false
+    );
+    for malformed in [
+        json!({"rules":[{"scope":"provider","target":"codex-acp"}]}),
+        json!({"rules":[{"scope":"provider","target":"codex-acp",
+            "window":{"start":"09:00","end":"09:00"}}]}),
+        json!({"rules":[{"scope":"model","target":"nobody/x","unlimited":true}]}),
+        json!({"nope":[]}),
+    ] {
+        let input = save(malformed, saved["revision"].clone());
+        assert_eq!(
+            super::super::config_save::save(&f.config, &input)
+                .unwrap_err()
+                .code,
+            "invalid_model_availability"
+        );
+    }
+    // Clearing every rule saves an empty document.
+    let clear = save(json!({"rules":[]}), saved["revision"].clone());
+    assert_eq!(
+        super::super::config_save::save(&f.config, &clear).unwrap()["changed"],
+        true
+    );
+    f.write("model-availability.json", "not json");
+    let mut view = json!({});
+    model_availability::project(&f.environment, &mut view);
+    assert!(view["config"]["modelAvailability"]["problem"].is_string());
+    assert!(view["tokens"]["model_availability"].is_null());
+    assert_eq!(fs::read_to_string(path).unwrap(), "not json");
+}
+
 fn mcp_params() -> Value {
     json!({"surface":"mcp_servers","value":[{"name":"tools","command":"/never/launch",
     "enabled":true,"allowedTools":["read"]}],"tokens":{"mcp_servers":"absent"}})

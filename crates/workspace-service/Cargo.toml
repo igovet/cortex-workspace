@@ -31,6 +31,14 @@ harness = false
 
 [features]
 test-observations = ["cortex-core/test-observations"]
+# Test-only: lets the restart journeys of `tests/native_desktop.rs` give the service a
+# peer registry (`CORTEX_RESTART_PEER_REGISTRY`: only the real peers the journey itself
+# registered, by exact pid and start identity, are candidates of its recovery fence, so
+# no other process of the host can hold or clear the decision). Enabled by the
+# `test-fast` cargo step, the optional container test run and the focused restart runs;
+# no shipped build enables it. A build without it still runs the ordinary `native_desktop`
+# suite and reports these journeys as not run (never as passed).
+restart-census = []
 
 [dependencies]
 ed25519-dalek = "=3.0.0"

@@ -48,17 +48,16 @@
 }
 .work-dock-content { display: flex; flex: 1; min-height: 0; flex-direction: column; overflow: auto; }
 .work-dock-content > .task-panel { flex: 1; min-height: 0; }
+/* A worker's activity has its own scroller (.stream). The dock around it never scrolls too: a few pixels of overflow made the whole
+   sidebar scroll when a tool set opened although the list inside already scrolls. */
+.work-dock-content:has(> .livepane) { overflow: hidden; }
+.work-dock-content > .livepane { flex: 1 1 0; min-height: 0; }
 .work-dock-overview { flex: 1; min-height: 0; overflow: auto; padding: 4px 16px 24px; font: 400 13px/1.5 var(--font); }
 .work-dock-overview .ins-sec { padding: 0; margin: 18px 0 8px; border: 0; }
 .work-dock-overview .ins-h { font: 600 11.5px/1.3 var(--font); letter-spacing: .07em; text-transform: uppercase; }
 .work-dock-overview .ins-h > span + span { font-weight: 400; letter-spacing: 0; text-transform: none; }
 .work-dock-overview .kv { grid-template-columns: minmax(0, auto) minmax(0, 1fr); gap: 6px 14px; margin: 0; font: 400 13px/1.5 var(--font); }
 .work-dock-overview .kv dd { text-align: end; }
-.work-dock-plan-note { margin: 0 0 4px; color: var(--fg-2); overflow-wrap: anywhere; }
-.work-dock-plan { list-style: none; margin: 0; padding: 0; }
-.work-dock-plan .work-plan-step { width: 100%; padding-inline: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: start; cursor: pointer; display: grid; grid-template-columns: 2ch minmax(0, 1fr) auto; gap: 6px; align-items: baseline; padding-block: 4px; }
-.work-plan-step:is(:hover, :focus-visible) .trunc { text-decoration: underline; text-underline-offset: 3px; }
-.work-dock-plan-number { color: var(--fg-3); }
 .work-dock-worker {
   display: block;
   line-height: 1.5;
@@ -230,7 +229,9 @@ html[data-shell="phone"] .work-folds :is(.work-fold > summary, .work-fold-link) 
 .worker-summary-fold { margin-block: 10px 6px; color: var(--fg-2); }
 .ws-worker-result details > summary { cursor: pointer; font-size: var(--t-sec); font-weight: 500; }
 .ws-worker-result .worker-evidence { padding: 0 12px; border-top: 1px solid var(--line); border-bottom: 0; }
-.worker-evidence > summary { padding-block: 9px; }
+/* The hover highlight is inset from the separator lines above and below it: it never touches or crosses them. */
+.worker-evidence > summary { margin-block: 4px; padding-block: 5px; padding-inline: 6px; margin-inline: -6px; border-radius: var(--r-ctl); }
+.worker-evidence .step-row { min-height: 28px; margin-block: 1px; }
 .worker-evidence[open] { padding-bottom: 8px; }
 .ws-worker-result .chk { align-items: flex-start; overflow-wrap: anywhere; }
 .ws-worker-result .chk > :is(span,code) { min-width: 0; }

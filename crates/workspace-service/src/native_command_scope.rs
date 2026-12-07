@@ -14,7 +14,7 @@ const MAX_PERCENT: u64 = 75;
 const COMMAND_CPU_WEIGHT: u32 = 20;
 const COMMAND_NICE: i32 = 10;
 
-fn mem_total() -> Option<u64> {
+pub(crate) fn mem_total() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kb = text
         .lines()
@@ -59,14 +59,14 @@ pub(crate) fn scope_args(mem_total: u64, service_unit: Option<&str>) -> Vec<Stri
     args
 }
 
-fn own_cgroup() -> Option<String> {
+pub(crate) fn own_cgroup() -> Option<String> {
     let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     text.lines()
         .find_map(|l| l.strip_prefix("0::"))
         .map(str::to_owned)
 }
 
-fn service_unit() -> Option<String> {
+pub(crate) fn service_unit() -> Option<String> {
     let path = own_cgroup()?;
     let leaf = path.rsplit('/').next()?;
     (leaf.ends_with(".service") && !leaf.contains(['\'', ' '])).then(|| leaf.to_owned())
@@ -135,6 +135,21 @@ fn launcher_inner(exe: &Path, memory: Option<u64>, unit: Option<String>) -> Comm
     }
 }
 
+/// `oom_score_adj` of a runtime-run child that is not in its own scope (a verification
+/// command). Raising the value needs no privilege and makes the kernel pick the child
+/// before the service's own processes when memory runs out.
+const CHILD_OOM_SCORE_ADJ: i32 = 800;
+
+/// Prefer `pid` (and, by inheritance, the processes it starts afterwards) as the OOM
+/// victim. Best effort: `false` when the process is gone or the value cannot be written.
+pub(crate) fn prefer_as_oom_victim(pid: u32) -> bool {
+    std::fs::write(
+        format!("/proc/{pid}/oom_score_adj"),
+        CHILD_OOM_SCORE_ADJ.to_string(),
+    )
+    .is_ok()
+}
+
 /// After a scoped command ends: `Some(peak bytes)` when the kernel OOM-killed a
 /// process in this command's own cgroup.
 pub(crate) fn oom_killed() -> Option<u64> {
@@ -199,6 +214,20 @@ mod tests {
         let direct = launcher_with(exe, None, None);
         assert_eq!(direct.get_program(), exe);
         assert_eq!(direct.get_args().count(), 0);
+    }
+
+    #[test]
+    fn a_runtime_run_child_is_preferred_as_the_oom_victim() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        assert!(prefer_as_oom_victim(child.id()));
+        let adjust = std::fs::read_to_string(format!("/proc/{}/oom_score_adj", child.id())).unwrap();
+        assert_eq!(adjust.trim(), CHILD_OOM_SCORE_ADJ.to_string());
+        // The service's own value is untouched.
+        let own = std::fs::read_to_string("/proc/self/oom_score_adj").unwrap();
+        assert_ne!(own.trim(), CHILD_OOM_SCORE_ADJ.to_string());
+        child.kill().unwrap();
+        let _ = child.wait();
+        assert!(!prefer_as_oom_victim(child.id()), "a reaped process is not adjusted");
     }
 
     #[test]

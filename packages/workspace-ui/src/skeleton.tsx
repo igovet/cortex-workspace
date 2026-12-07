@@ -48,10 +48,10 @@ export function LoadingStrip(props: { label: string; class?: string }) {
 /** A feed's edge line before its earlier part is read: the same shapes as `LoadingStrip`, still, so the line keeps its size
  *  when the read starts. The note and Show earlier are for screen readers and the keyboard (Show earlier shows itself when
  *  focused); nothing of them is visible otherwise. */
-export function EdgeStrip(props: { note: string; onShow: () => void; class?: string }) {
+export function EdgeStrip(props: { note: string; onShow: () => void; class?: string; label?: string }) {
   return <div class={`ws-skel-strip ws-edge-strip${props.class ? ` ${props.class}` : ""}`} role="note" data-follow-skip="">
     <span class="ws-sr">{props.note}</span>
-    <button type="button" class="lnk ws-sr-focus" onClick={() => props.onShow()}>Show earlier</button>
+    <button type="button" class="lnk ws-sr-focus" onClick={() => props.onShow()}>{props.label ?? "Show earlier"}</button>
     <div class="ws-skel-rows" aria-hidden="true"><div class="ws-skel-row ws-skel-line-short" /><div class="ws-skel-row ws-skel-line-shorter" /></div>
   </div>;
 }

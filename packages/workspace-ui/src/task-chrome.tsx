@@ -20,6 +20,7 @@ import { spendRows, StallBadge, useLiveSpend } from "./task-spend";
 import { CheckRows } from "./review";
 import { WorkFold } from "./work-dock";
 import { LoadingStrip } from "./skeleton";
+import { autoOf, autoRouteRows, autoText } from "./auto-route";
 
 const useModel = (id: () => string) => {
   const ws = useWs();
@@ -153,13 +154,21 @@ const Kv = (props: { rows: [string, string, boolean?][] }) => {
   const rows = () => { const seen = new Map<string, number>(); return props.rows.filter(r => r[1]).map(r => { const n = seen.get(r[0]) ?? 0; seen.set(r[0], n + 1); return { key: `${r[0]}#${n}`, r }; }); };
   return <dl class="kv"><Keyed each={rows()} by={x => x.key}>{x => <><dt>{x().r[0]}</dt><dd class={x().r[2] ? "mono" : undefined}>{x().r[1]}</dd></>}</Keyed></dl>;
 };
-export function TaskWorkDetails(props: { m: SessionModel; now: number; progress: string; plan?: JSX.Element; roster?: JSX.Element }) {
+/**
+ * The Work details overview. Current workers is always the last block: a running command appearing or ending under a worker
+ * changes only that block's height, so nothing above it moves. The task plan lives with the conversation, not here.
+ */
+export function TaskWorkDetails(props: { m: SessionModel; now: number; progress: string; roster?: JSX.Element; extra?: JSX.Element }) {
   const ws = useWs();
   const m = () => props.m;
   const [stopping, setStopping] = createSignal<{ worker: Worker; item: Activity } | null>(null);
   const t = () => m().view.task;
   const spend = useLiveSpend(t);
   const taskSpendRows = createMemo(() => spendRows(spend()));
+  const autoModelLabel = (engine: string | null, id: string) => {
+    const catalogue = m().view.machine.config.catalogue as Record<string, { models: { id: string; label: string }[] } | undefined>;
+    return (engine ? catalogue[engine]?.models.find(x => x.id === id)?.label : undefined) ?? id;
+  };
   // Rows carry only what is known: a figure nobody reported is left out, and a section with no rows goes with it.
   const usage = (): [string, string][] => {
     const s = m().session, context = contextLine(s.context), rows: [string, string][] = [];
@@ -247,6 +256,46 @@ export function TaskWorkDetails(props: { m: SessionModel; now: number; progress:
       <div class="ins-sec"><div class="ins-h"><span>Stop effect</span></div>
         <Kv rows={[["Workers", `Stopped${stoppedAt(m()) === null ? "" : ` at ${clock(stoppedAt(m()))}`}`], ["Checkout", "Untouched"], ["Decisions", open() ? `${open()} still open` : "None open"], ["Queue", `${m().queue.length} kept`]]} /></div>
     </Show>
+    <div class="work-folds">
+      {props.roster}
+      <WorkFold defer label={t().result ? `Checks · v${t().result!.version}` : checks().length ? "Worker checks" : "Verification"} icon="check-circle" value={checks().length ? checkSummary() : undefined}
+        tone={reportedChecks().some(c => c.kind !== "manual" && c.outcome === "failed") ? "st-bad" : undefined}>
+        <Show when={checks().length}><div class="work-check-source">{t().result ? `Result v${t().result!.version}` : "Worker reports"}</div>
+          <CheckRows checks={checks()} all foldPassed />
+        </Show>
+        <A class="lnk" to={workerAt(VERIFICATION)}>Runtime verification</A>
+      </WorkFold>
+      <Show when={m().view.project.hasGit !== false}><WorkFold label={t().checkout.kind === "worktree" ? "Worktree" : "Checkout"} icon="branch" value={t().checkout.branch}>
+        <Kv rows={[...(t().checkout.kind === "worktree" ? [["Path", (t().checkout as { path: string }).path, true] as [string, string, boolean]] : []), ["Branch", t().checkout.branch, true], ...base(), [sameBranch(t(), m().view.target) ? "Target branch" : "Merge into", m().view.target, true], ...uncommitted(), ["Conflicts", t().conflict === "none" ? "None" : t().merge?.files.length ? conflictLine(t().merge!) : "No paths displayed"]]} />
+        <Show when={ws.terminalAvailable() && t().checkout.kind === "main"}>
+          <button class="btn btn-line btn-sm ws-mt8" type="button" onClick={() => { if (!ws.panels.terminalOpen()) ws.toggleTerminal(); }}>Open terminal here</button>
+        </Show>
+      </WorkFold></Show>
+      <WorkFold label="Run details" icon="settings">
+        <Show when={m().view.sprint}>{s => <div class="ins-sec"><div class="ins-h"><span>Sprint</span></div>
+          <Kv rows={[["Sprint", sprintTitle(s())], ["Run mode", sprintModeLabel[s().runMode]], ["Blocks", `${blocks()} task${blocks() === 1 ? "" : "s"}`]]} /></div>}</Show>
+        <div class="ins-sec"><div class="ins-h"><span>Route and access</span></div>
+          {/* Until the task's saved route is read, a placeholder: never the machine's defaults standing in for the task's own. */}
+          <Show when={ws.store.taskRouteKnown?.(m().view.id) ?? true} fallback={<LoadingStrip label="Reading this task's route" class="ws-route-pending" />}>
+            <Kv rows={[["Coordinator model", autoOf(settings()) ? autoText(autoOf(settings())!) : ws.route(settings()) ?? ""], ...(ws.store.state().options.modes.length ? [["Access", modeLabel(settings().mode)] as [string, string]] : []), ...(ws.store.state().options.languages.length ? [["Language", languageLabel(settings().language)] as [string, string]] : [])]} />
+            <Show when={usesMachineRoute(m()) && ws.route(settings())}><div class="cap faint">What this machine sets for every task.</div></Show>
+          </Show></div>
+        {/* Cortex Adaptive Auto: what the runtime resolved for the coordinator, and why. */}
+        <Show when={t().coordinatorResolution}>{r =>
+          <div class="ins-sec" data-auto-route=""><div class="ins-h"><span>Auto routing</span></div><Kv rows={autoRouteRows(r(), autoModelLabel)} /></div>}</Show>
+        {/* What the task spent, as its engines reported it (`native_progress`). */}
+        <Show when={taskSpendRows().length > 0}>
+          <div class="ins-sec"><div class="ins-h"><span>Spend</span></div><Kv rows={taskSpendRows()} /></div>
+        </Show>
+        <Show when={usage().length > 0}>
+          <div class="ins-sec"><div class="ins-h"><span>Usage</span></div><Kv rows={usage()} /></div>
+        </Show>
+        <Show when={limitRows().length > 0}>
+          <div class="ins-sec"><div class="ins-h"><span>Engine limits</span></div><Kv rows={limitRows()} /></div>
+        </Show>
+      </WorkFold>
+    </div>
+    {props.extra}
     <Show when={currentWorkers().length}><section class="ins-sec work-now-workers">
       <div class="ins-h work-eyebrow"><span>Current workers</span></div>
         <div>
@@ -271,43 +320,6 @@ export function TaskWorkDetails(props: { m: SessionModel; now: number; progress:
         </div>
       <Show when={currentWorkers().length > 3}><span class="cap muted">{currentWorkers().length - 3} more in the worker list</span></Show>
     </section></Show>
-    <div class="work-folds">
-      {props.plan}
-      {props.roster}
-      <WorkFold defer label={t().result ? `Checks · v${t().result!.version}` : checks().length ? "Worker checks" : "Verification"} icon="check-circle" value={checks().length ? checkSummary() : undefined}
-        tone={reportedChecks().some(c => c.kind !== "manual" && c.outcome === "failed") ? "st-bad" : undefined}>
-        <Show when={checks().length}><div class="work-check-source">{t().result ? `Result v${t().result!.version}` : "Worker reports"}</div>
-          <CheckRows checks={checks()} all foldPassed />
-        </Show>
-        <A class="lnk" to={workerAt(VERIFICATION)}>Runtime verification</A>
-      </WorkFold>
-      <Show when={m().view.project.hasGit !== false}><WorkFold label={t().checkout.kind === "worktree" ? "Worktree" : "Checkout"} icon="branch" value={t().checkout.branch}>
-        <Kv rows={[...(t().checkout.kind === "worktree" ? [["Path", (t().checkout as { path: string }).path, true] as [string, string, boolean]] : []), ["Branch", t().checkout.branch, true], ...base(), [sameBranch(t(), m().view.target) ? "Target branch" : "Merge into", m().view.target, true], ...uncommitted(), ["Conflicts", t().conflict === "none" ? "None" : t().merge?.files.length ? conflictLine(t().merge!) : "No paths displayed"]]} />
-        <Show when={ws.terminalAvailable() && t().checkout.kind === "main"}>
-          <button class="btn btn-line btn-sm ws-mt8" type="button" onClick={() => { if (!ws.panels.terminalOpen()) ws.toggleTerminal(); }}>Open terminal here</button>
-        </Show>
-      </WorkFold></Show>
-      <WorkFold label="Run details" icon="settings">
-        <Show when={m().view.sprint}>{s => <div class="ins-sec"><div class="ins-h"><span>Sprint</span></div>
-          <Kv rows={[["Sprint", sprintTitle(s())], ["Run mode", sprintModeLabel[s().runMode]], ["Blocks", `${blocks()} task${blocks() === 1 ? "" : "s"}`]]} /></div>}</Show>
-        <div class="ins-sec"><div class="ins-h"><span>Route and access</span></div>
-          {/* Until the task's saved route is read, a placeholder: never the machine's defaults standing in for the task's own. */}
-          <Show when={ws.store.taskRouteKnown?.(m().view.id) ?? true} fallback={<LoadingStrip label="Reading this task's route" class="ws-route-pending" />}>
-            <Kv rows={[["Coordinator model", ws.route(settings()) ?? ""], ...(ws.store.state().options.modes.length ? [["Access", modeLabel(settings().mode)] as [string, string]] : []), ...(ws.store.state().options.languages.length ? [["Language", languageLabel(settings().language)] as [string, string]] : [])]} />
-            <Show when={usesMachineRoute(m()) && ws.route(settings())}><div class="cap faint">What this machine sets for every task.</div></Show>
-          </Show></div>
-        {/* What the task spent, as its engines reported it (`native_progress`). */}
-        <Show when={taskSpendRows().length > 0}>
-          <div class="ins-sec"><div class="ins-h"><span>Spend</span></div><Kv rows={taskSpendRows()} /></div>
-        </Show>
-        <Show when={usage().length > 0}>
-          <div class="ins-sec"><div class="ins-h"><span>Usage</span></div><Kv rows={usage()} /></div>
-        </Show>
-        <Show when={limitRows().length > 0}>
-          <div class="ins-sec"><div class="ins-h"><span>Engine limits</span></div><Kv rows={limitRows()} /></div>
-        </Show>
-      </WorkFold>
-    </div>
     <StopCommand target={stopping()} onClose={() => setStopping(null)} />
   </>;
 }

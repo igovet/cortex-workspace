@@ -65,9 +65,24 @@ struct Scratch {
     removable: bool,
 }
 impl Scratch {
-    fn new() -> CoreResult<Self> {
-        let path =
-            std::env::temp_dir().join(format!("cortex-shared-{}", native_effects::identity()?));
+    /// A private directory below the verified project's own `.tmp`, never the system `/tmp`.
+    fn new(project: &Path) -> CoreResult<Self> {
+        let path = cortex_core::project_tmp::scratch(project, "shared")?;
+        Ok(Self {
+            path,
+            removable: true,
+        })
+    }
+}
+#[cfg(test)]
+impl Scratch {
+    /// A disposable fixture directory (a project or a host-only input) for a test.
+    fn fixture() -> CoreResult<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = std::env::temp_dir().join(format!(
+            "cortex-shared-fixture-{}",
+            native_effects::identity()?
+        ));
         std::fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self {
             path,
@@ -75,7 +90,6 @@ impl Scratch {
         })
     }
 }
-use std::os::unix::fs::DirBuilderExt;
 impl Drop for Scratch {
     fn drop(&mut self) {
         if !self.removable {
@@ -134,8 +148,8 @@ async fn image_available(spec: &Spec, config: &Path) -> CoreResult<()> {
     }
     Ok(())
 }
-pub(super) async fn preflight(spec: &Spec) -> CoreResult<()> {
-    let scratch = Scratch::new()?;
+pub(super) async fn preflight(root: &Path, spec: &Spec) -> CoreResult<()> {
+    let scratch = Scratch::new(root)?;
     image_available(spec, &scratch.path).await
 }
 
@@ -154,7 +168,7 @@ async fn inputs(root: PathBuf, spec: &Spec) -> CoreResult<Inputs> {
     let image = spec.image.clone();
     let argv = spec.argv.clone();
     let prepared = tokio::task::spawn_blocking(move || {
-        let scratch = Scratch::new()?;
+        let scratch = Scratch::new(&root2)?;
         let snapshot = scratch.path.join("source");
         std::fs::create_dir(&snapshot)?;
         if snapshot.to_str().is_none_or(|p| p.contains([',', '\n', '\r'])) { return Err(refused()); }
@@ -515,7 +529,7 @@ mod tests {
 
     #[tokio::test]
     async fn private_snapshot_rejects_symlinks_and_binds_exact_bytes() {
-        let project = Scratch::new().unwrap();
+        let project = Scratch::fixture().unwrap();
         std::fs::write(project.path.join("source"), "reviewed bytes").unwrap();
         let spec = Spec {
             image: format!("sha256:{}", "a".repeat(64)),
@@ -535,7 +549,7 @@ mod tests {
 
     #[tokio::test]
     async fn private_snapshot_keeps_tracked_dependencies_outside_review() {
-        let project = Scratch::new().unwrap();
+        let project = Scratch::fixture().unwrap();
         let git = |args: &[&str]| {
             assert!(std::process::Command::new("/usr/bin/git")
                 .current_dir(&project.path)
@@ -598,14 +612,14 @@ mod tests {
             "--lib".into(),
         ];
         let spec = selection(&argv).unwrap().unwrap();
-        let project = Scratch::new().unwrap();
+        let project = Scratch::fixture().unwrap();
         std::fs::write(project.path.join("Cargo.toml"), "[package]\nname=\"shared-fixture\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[lib]\npath=\"lib.rs\"\n").unwrap();
         std::fs::write(
             project.path.join("Cargo.lock"),
             "version = 4\n\n[[package]]\nname = \"shared-fixture\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
-        let host_only = Scratch::new().unwrap();
+        let host_only = Scratch::fixture().unwrap();
         let sentinel = host_only.path.join("unmounted-host-file");
         std::fs::write(&sentinel, "private host sentinel").unwrap();
         std::fs::write(

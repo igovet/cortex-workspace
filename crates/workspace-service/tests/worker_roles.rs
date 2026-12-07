@@ -2696,12 +2696,9 @@ fn main() {
         return;
     }
     if mode.starts_with('/') {
-        runtime.block_on(async {
-            cortex_engine::broker::relay(Path::new(&mode))
-                .await
-                .unwrap()
-        });
-        return;
+        let relayed = runtime.block_on(cortex_engine::broker::relay(Path::new(&mode)));
+        // Like the shipped relay: end the process, never wait on the blocking stdin read.
+        std::process::exit(i32::from(relayed.is_err()));
     }
     // The full fixture is deliberately split into independently bounded probes.
     // A single aggregate deadline used to hide which lifecycle scenario stalled.

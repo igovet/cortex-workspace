@@ -41,6 +41,9 @@ fn legacy_consent_case_matrix() {
             rules["enabled"][e].as_array_mut().unwrap().push(json!(m));
         }
         let resolver = RouteResolver {
+            history: Default::default(),
+            availability: Default::default(),
+            clock: None,
             environment: RouteEnvironment {
                 home: "/".into(),
                 config: "/".into(),
@@ -199,6 +202,9 @@ fn legacy_consent_case_matrix() {
 
 fn opus_resolver() -> RouteResolver {
     RouteResolver {
+        history: Default::default(),
+        availability: Default::default(),
+        clock: None,
         environment: RouteEnvironment {
             home: "/".into(),
             config: "/".into(),

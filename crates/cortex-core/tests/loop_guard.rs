@@ -1132,6 +1132,63 @@ fn repeated_unobservable_project_replans_require_owner_input() {
     .unwrap();
 }
 
+/// The path-limit question offers the runtime-owned Git setup; answering it resumes
+/// the stopped phase exactly like a retry (the host runs the setup first) and keeps the
+/// choice, so the owner is not asked to set Git up by hand.
+#[test]
+fn unobservable_project_git_setup_answer_resumes_like_a_retry_and_keeps_the_choice() {
+    let (_p, s, task) = start();
+    s.write(|db| {
+        plan::accept_tx(
+            db,
+            &task,
+            "coordinator",
+            "path-git-plan",
+            &support::with_goal(&test_plan()),
+        )?;
+        lifecycle::event_tx(
+            db,
+            &task,
+            "NATIVE_DRIVER_STOPPED",
+            json!({"reason":"project_unobservable_too_many_paths"}),
+        )?;
+        assert_eq!(
+            domain::stop_tx(db, &task, "project_unobservable_too_many_paths")?,
+            TaskState::WaitingUser
+        );
+        Ok(())
+    })
+    .unwrap();
+    let (question, options): (String, String) = s
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT id,options_json FROM pending_questions WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
+                [&task],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert!(options.contains("Set up Git"), "{options}");
+    let owed = answer(
+        &s,
+        &task,
+        &question,
+        "Set up Git: initialize Git here, ignore generated folders, then re-check once",
+    );
+    assert_eq!(owed.evidence["owner_choice"], "git_setup");
+    assert!(owed.evidence["instruction"]
+        .as_str()
+        .unwrap()
+        .contains("authorized the runtime to set up Git"));
+    s.write(|db| {
+        let resumed = automatic::resume_tx(db, &task, owed.event)?.unwrap();
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::PlanReady);
+        assert_eq!(resumed["owner_choice"], "git_setup");
+        Ok(())
+    })
+    .unwrap();
+}
+
 #[test]
 fn unobservable_project_other_approach_returns_to_planning_with_direction() {
     let (_p, s, task) = start();

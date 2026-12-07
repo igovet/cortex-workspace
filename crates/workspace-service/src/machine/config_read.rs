@@ -72,6 +72,7 @@ pub fn read(config: &crate::Config) -> Result<Value> {
     view["diagnostics"] = json!(result.settings.diagnostics);
     view["catalogueRefresh"] = refresh;
     super::project_config_save::auxiliary_models::project(&environment, &mut view);
+    super::project_config_save::model_availability::project(&environment, &mut view);
     view["config"]["presetReview"] = super::config_action::preset_review_view(config);
     view["machineName"] = super::settings::machine(&config.state_dir)?["name"].clone();
     Ok(view)

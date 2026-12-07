@@ -4,7 +4,7 @@
   "title": "Cortex Workspace wire subset",
   "x-wire-version": {
     "major": 1,
-    "minor": 26
+    "minor": 27
   },
   "x-mapping-version": "1",
   "x-limits": {
@@ -63,7 +63,7 @@
     "AuxiliaryModelChoice": {
       "type": "object",
       "properties": {
-        "engine": { "enum": ["claude-agent-acp", "codex-acp"] },
+        "engine": { "enum": ["claude-agent-acp", "codex-acp", "opencode"] },
         "model": { "type": "string", "minLength": 1, "maxLength": 256 },
         "effort": { "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 128 }, { "type": "null" }] }
       },
@@ -78,8 +78,56 @@
         "commit": { "$ref": "#/$defs/AuxiliaryModelChoice" },
         "squash": { "$ref": "#/$defs/AuxiliaryModelChoice" },
         "push": { "$ref": "#/$defs/AuxiliaryModelChoice" },
-        "question_translation": { "$ref": "#/$defs/AuxiliaryModelChoice" }
+        "question_translation": { "$ref": "#/$defs/AuxiliaryModelChoice" },
+        "task_classification": { "$ref": "#/$defs/AuxiliaryModelChoice" }
       },
+      "additionalProperties": false
+    },
+    "AvailabilityWindow": {
+      "type": "object",
+      "properties": {
+        "start": { "type": "string", "minLength": 4, "maxLength": 5 },
+        "end": { "type": "string", "minLength": 4, "maxLength": 5 }
+      },
+      "required": ["start", "end"],
+      "additionalProperties": false
+    },
+    "AvailabilityRule": {
+      "type": "object",
+      "properties": {
+        "scope": { "enum": ["provider", "model"] },
+        "target": { "type": "string", "minLength": 1, "maxLength": 320 },
+        "unlimited": { "type": "boolean" },
+        "window": { "anyOf": [{ "$ref": "#/$defs/AvailabilityWindow" }, { "type": "null" }] }
+      },
+      "required": ["scope", "target"],
+      "additionalProperties": false
+    },
+    "ModelAvailability": {
+      "type": "object",
+      "properties": {
+        "rules": { "type": "array", "maxItems": 512, "items": { "$ref": "#/$defs/AvailabilityRule" } }
+      },
+      "required": ["rules"],
+      "additionalProperties": false
+    },
+    "CoordinatorSettings": {
+      "type": "object",
+      "properties": {
+        "mode": { "enum": ["auto", "manual"] },
+        "strategy": { "enum": ["fast", "balanced", "quality"] },
+        "adaptiveEscalation": { "type": "boolean" }
+      },
+      "required": ["mode", "strategy", "adaptiveEscalation"],
+      "additionalProperties": false
+    },
+    "SprintRouteSettings": {
+      "type": "object",
+      "properties": {
+        "origin": { "const": "automatic" },
+        "complexity": { "enum": ["low", "normal", "high"] }
+      },
+      "required": ["origin", "complexity"],
       "additionalProperties": false
     },
     "CodeLspDocumentId": {
@@ -1056,7 +1104,9 @@
             "model": {"type": "string", "minLength": 1, "maxLength": 256},
             "effort": {"type": "string", "maxLength": 80},
             "mode": {"enum": ["development", "guarded", "auto"]},
-            "language": {"enum": ["auto", "en", "ru"]}
+            "language": {"enum": ["auto", "en", "ru"]},
+            "coordinator": {"$ref": "#/$defs/CoordinatorSettings"},
+            "sprintRoute": {"$ref": "#/$defs/SprintRouteSettings"}
           },
           "required": ["model", "effort", "mode", "language"],
           "additionalProperties": false
@@ -1557,6 +1607,7 @@
           "required": ["runtimeTaskId", "ownerEpoch", "sessionId"]
         },
         "coordinatorRoute": {"anyOf": [{"$ref": "#/$defs/ObservedRoute"}, {"type": "null"}]},
+        "coordinatorResolution": {"type": "object"},
         "executionState": {
           "$ref": "#/$defs/ExecutionState"
         },

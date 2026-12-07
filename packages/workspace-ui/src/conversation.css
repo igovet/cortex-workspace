@@ -554,6 +554,63 @@ html[data-shell="phone"] .task-conversation .dc-answer .mc-tools > .ib { width: 
   background: var(--bg-hover);
 }
 
+/* The task plan sits in the bar just above the composer: never over a message or the Latest control. */
+.task-conversation .dock .ws-plan-fab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin-inline-start: auto;
+  min-height: 28px;
+  height: auto;
+  padding-inline: 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg-raised);
+  font: 400 13px/1.5 var(--font);
+  white-space: nowrap;
+}
+.task-conversation .dock .ws-plan-fab:hover { background: var(--bg-hover); }
+.task-conversation .dock .ws-plan-fab + .ws-team-all { margin-inline-start: 0; }
+.ws-plan-fab-count { color: var(--fg-2); }
+html[data-shell="phone"] .task-conversation .dock .ws-plan-fab { min-height: 36px; }
+@container team (max-width: 360px) { .ws-plan-fab-label { display: none; } }
+
+.ws-plan-pop { width: min(520px, calc(100vw - 24px)); max-height: min(60vh, 520px); padding: 0; overflow: hidden auto; }
+.ws-plan-pop .wt-h { position: sticky; top: 0; z-index: 1; background: var(--bg-raised); }
+.ws-plan-pop-note { margin: 0; padding: 6px 12px; color: var(--fg-2); font-size: var(--t-sec); overflow-wrap: anywhere; border-bottom: 1px solid var(--line); }
+.ws-plan-pop-list { list-style: none; margin: 0; padding: 4px 0; }
+.ws-plan-pop-step {
+  display: grid;
+  grid-template-columns: 2.5ch minmax(0, 1fr) max-content;
+  gap: 8px;
+  align-items: baseline;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: 400 13px/1.45 var(--font);
+  text-align: start;
+  cursor: pointer;
+}
+.ws-plan-pop-step:is(:hover, :focus-visible) { background: var(--bg-hover); }
+.ws-plan-pop-number { color: var(--fg-3); text-align: end; }
+.ws-plan-pop-title { min-width: 0; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.ws-plan-pop-step > .st { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; font-size: var(--t-cap); }
+html[data-shell="phone"] .ws-plan-pop-step { min-height: 44px; }
+
+/* A plan step in full: the dialog body scrolls; nothing in it is clamped. */
+.ws-plan-step-reader .dlg-b.ws-plan-step { gap: 14px; overflow-y: auto; overscroll-behavior: contain; -webkit-user-select: text; user-select: text; }
+.ws-plan-step-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; color: var(--fg-2); }
+.ws-plan-step-meta > .st { display: inline-flex; align-items: center; gap: 4px; }
+.ws-plan-step-sec { min-width: 0; }
+.ws-plan-step-h { margin: 0 0 4px; font: 600 11.5px/1.3 var(--font); letter-spacing: .07em; text-transform: uppercase; color: var(--fg-3); }
+.ws-plan-step-objective, .ws-plan-step-sec { overflow-wrap: anywhere; }
+.ws-plan-step-list { margin: 0; padding-inline-start: 18px; display: grid; gap: 2px; }
+.ws-plan-step-list code { font: 12.5px/1.5 var(--mono); overflow-wrap: anywhere; }
+
 .task-conversation :is(.composer, .queue-h, .qrow, .mc-fold .btn) {
   box-shadow: none;
 }

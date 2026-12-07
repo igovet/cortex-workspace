@@ -241,11 +241,10 @@ pub fn request(
                 return refuse("question_batch_invalid");
             }
             // This is the one runtime-owned normal question that may settle a
-            // task after verification.  The source payload remains an ordinary
+            // task after verification. The source payload remains an ordinary
             // question; the persisted action is derived only from the current
             // Planning/Reconciling state and a matching, current
-            // VERIFIED_OUTCOMES_PENDING record. The source payload remains an
-            // ordinary question; the persisted action is runtime-derived.
+            // VERIFIED_OUTCOMES_PENDING record.
             let effective_owner_close = owner_action.is_none()
                 && matches!(state, TaskState::Planning | TaskState::Reconciling)
                 && proposal.is_none()

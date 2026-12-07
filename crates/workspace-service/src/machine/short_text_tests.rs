@@ -1203,3 +1203,75 @@ async fn push_summary_prompt_asks_for_english_even_with_russian_commits() {
     assert_english_only_instruction(&prompt, "Write a detailed English summary");
     std::fs::remove_dir_all(base).unwrap();
 }
+
+const CLASSIFIED_TITLE: &str = r#"{"v":1,"intent":"debugging","scores":{"reasoning":2,"scope":2,"uncertainty":3,"coordination":1,"architectural_impact":1,"regression_risk":2,"verification":2},"confidence":0.8,"reason_codes":["unclear_root_cause"],"title":"Fix flaky upload retries."}"#;
+
+fn combined(key: &str) -> Combined {
+    Combined {
+        key: key.into(),
+        attachments: vec![("trace.log".into(), 120)],
+        language: "en".into(),
+    }
+}
+
+#[test]
+fn one_call_writes_the_title_and_caches_the_classification_for_start() {
+    let dir = temp("combined");
+    let state = dir.join("state");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state)
+        .unwrap();
+    let key = crate::native_routes::classify::key("uploads fail", &[], "combined-test-route");
+    let (c, seen) = answering(Ok(CLASSIFIED_TITLE));
+    let reply = title_job_with(
+        &state,
+        "project",
+        "task_c",
+        "uploads fail",
+        Ok(c),
+        || false,
+        Duration::from_secs(10),
+        Some(combined(&key)),
+    );
+    assert_eq!(reply["source"], "model");
+    assert_eq!(reply["saved"], true);
+    let prompt = seen.lock().unwrap().clone();
+    assert!(prompt.contains("\"title\"") && prompt.contains("trace.log (120 bytes)"));
+    assert!(!prompt.to_lowercase().contains("haiku"));
+    let saved = super::super::native::product(&state, "project").unwrap();
+    assert_eq!(saved["tasks"]["task_c"]["title"], "Fix flaky upload retries");
+    assert_eq!(saved["tasks"]["task_c"]["titleState"], "generated");
+    // Start finds the classification under its own key: no second model call.
+    let hit = crate::native_routes::classify::get(&key).unwrap();
+    assert_eq!(hit.intent, "debugging");
+    assert_eq!(hit.scores.uncertainty, 3);
+    assert_eq!(hit.origin, crate::native_routes::auto_policy::Origin::Cache);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_combined_answer_without_a_valid_classification_is_a_failed_title_and_caches_nothing() {
+    let dir = temp("combined-bad");
+    let state = dir.join("state");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state)
+        .unwrap();
+    let key = crate::native_routes::classify::key("uploads fail again", &[], "combined-bad-route");
+    let (c, _) = answering(Ok("Fix flaky upload retries"));
+    let reply = title_job_with(
+        &state,
+        "project",
+        "task_d",
+        "uploads fail again. Please look.",
+        Ok(c),
+        || false,
+        Duration::from_secs(10),
+        Some(combined(&key)),
+    );
+    assert_eq!(reply["source"], "fallback");
+    assert_eq!(reply["reason"], "unusable_answer");
+    assert!(crate::native_routes::classify::get(&key).is_none());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

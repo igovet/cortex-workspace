@@ -394,8 +394,10 @@ conversation; it is the sprint model for the tasks only when the owner picked a
 model there or later in the sprint's route bar (the sprint records
 `taskRoute: "sprint"`). Otherwise the form records `taskRoute: "automatic"` and
 each task gets its route by complexity. A sprint saved without `taskRoute`
-keeps the earlier rule (any saved model is the sprint model). When no listed model of those categories is usable, the
-task starts on the owner's default coordinator with the sprint's access mode
+keeps the earlier rule (any saved model is the sprint model). When no listed model of those categories covers the
+task's complexity, the task stays an automatic one and is routed again when it is
+started (see the selection rule); a profile with no listed coordinator model at
+all leaves it on the owner's default coordinator with the sprint's access mode
 and language. The choice reads the usage
 known when the tasks are created; it does not refresh quota or reserve
 capacity.
@@ -500,6 +502,52 @@ Sol's listed preferences, including testing, debugging and writing,
 are unconditional. Provider, eligibility and quota rules still apply.
 See [affinity-bound frontend design](#affinity-bound-frontend-design) and the
 [fresh-install snapshot](../../configuration.md#fresh-install-owner-default-snapshot).
+
+## Model availability and plan pace
+
+The owner's [model availability](../../configuration.md#model-availability)
+marks providers and models **unlimited** and gives them daily **working hours** in
+the owner's local 24-hour time. Both are read at the same places that already
+decide a route (`native_routes/availability.rs`); with no rule in the file no
+decision differs from before.
+
+**Working hours.** A route outside its window is not a candidate of any new
+decision: automatic worker selection (including reviews and failover), the route
+menu, the automatic and sprint coordinator pools, the no-stop alternate
+coordinator, and auxiliary jobs. A coordinator whose model is outside its window
+moves at its next turn or start: a manual task takes its default coordinator, or
+the least used other qualified route that is open; an Auto task is re-decided
+through the shared availability decision. The refusal code is
+`model_outside_working_hours`, a blocked route like any unavailable one. Running
+sessions are never cut mid-turn; the change happens at the next dispatch or
+coordinator turn. An exact pin or a recorded user model request is not
+substituted: it waits for its window like for any other temporary
+unavailability (`pinned_route_unavailable`, `user_requested_route_unavailable`),
+as does a plan hint, which dispatch simply ignores when its model is closed. The
+Settings read still lists every enabled model, with a closed one marked.
+
+**Plan pace.** When one decision mixes unlimited routes with plan-limited ones,
+the pace of each limited plan orders them, ahead of the engine-affinity, history,
+cost and usage tie-breaks but behind pins, purposes, hints and the hot band. Pace
+is read from the plan's live weekly limit window and the consumption the machine
+journal observed (`cortex/routing-cost.jsonl`, 14 days):
+
+- remaining = 100% minus the percentage used; days left = until the window's
+  reset;
+- the expected use per day is the observed average (the increases of one window
+  epoch over the days observed, at least one full day, idle days included),
+  else the default share of a seven-day week, about 14%;
+- the plan is **ample** when its remaining percentage covers one more day at the
+  expected use and the expected use over the days left until the reset.
+
+An ample plan goes before the unlimited routes (it is spent before it resets);
+a plan that is not ample goes after them, and its unlimited competitors take the
+work. A plan with no observed weekly window is never demoted. The decision
+records `decided_by: plan_pace` when this separated the first two candidates.
+Settings shows each limited connection's used percentage, reset time, expected
+daily use, recent days and the recommendation. The automatic coordinator's pair
+selection applies the same order among the pairs that already meet the assessed
+requirement; it never admits or removes a pair.
 
 ## Affinity-bound frontend design
 
@@ -1685,6 +1733,418 @@ running attempt's audited route unchanged, an unauthorized/unavailable
 route refused before dispatch, consent denial refusing a cross-provider
 fallback before any data transfer, an exhausted attempt budget, and
 concurrent allocation at a connection's own limit).
+
+## Coordinator Auto routing
+
+A task's coordinator can run in **Auto** mode instead of on a fixed model. Auto is a
+routing mode, not a model alias. The task keeps its mode (`auto`, a routing
+strategy and an adaptive-escalation flag) separately from the route Cortex
+resolved for it, so both survive a restart. The resolved route records engine,
+model, effort, tier, task type, reason codes, classification confidence and the
+source of the decision. Workspace shows these under the coordinator control and
+in Run details.
+
+Auto changes nothing about precedence. Owner policy, explicit user model
+requests, pins, project-instruction model requirements, availability and quota
+rules all apply first, and Auto chooses only among the routes they leave. A
+manual task keeps its chosen model and effort exactly as before.
+
+### Classification
+
+Before the first coordinator turn, the task description is classified by the
+`task_classification` [auxiliary model](../../configuration.md#auxiliary-models)
+job. The default is Automatic: the same light-route choice the other auxiliary
+jobs use, which never promotes to a heavier model. One tool-free call returns a
+closed JSON object:
+
+- `intent`, one of `implementation`, `debugging`, `architecture`, `design`,
+  `review`, `investigation`, `operations`, `testing`, `writing`, `planning`,
+  `analysis`, `consultation`, `other`;
+- seven scores from 0 to 4: `reasoning`, `scope`, `uncertainty`,
+  `coordination`, `architectural_impact`, `regression_risk`, `verification`;
+- `confidence` from 0 to 1, the classifier's own estimate and not a
+  probability;
+- up to six `reason_codes` from a closed vocabulary. Unknown codes are dropped.
+
+The classifier never sees models, quotas or settings and does not choose a
+model. Its input is the task description plus the names and sizes (never the
+contents) of up to 20 attachments, sent to the account of the selected
+auxiliary route, in a disposable tool-free session. A reply with an unknown intent, a missing or out-of-range score or an
+out-of-range confidence is rejected as `classifier_invalid`.
+
+To avoid delaying a start:
+
+- a short plain edit request (up to 160 characters, no attachments, no risk
+  vocabulary) is classified Light without any model call (`fast_path`);
+- when the title job and the classification job resolve to the same route, one
+  call answers both. It runs when the draft is named, before Start, with the
+  title job's budget, and it also carries the attachment names and sizes; Start
+  then finds the answer in the cache. Otherwise a separate call runs in the
+  admission job after Start has been acknowledged, so the UI and the store are
+  not held;
+- a valid classification is cached for unchanged input (description,
+  attachments, classifier route and prompt version; 256 entries);
+- the call has a 20-second budget and runs outside the store's transactions. A
+  warm light-route call takes about 6 to 7 seconds from launch to answer. Every
+  short text (title, classification, translation) takes the one engine-start slot
+  of the host user for its engine's start, so a call that finds it taken waits for
+  it, for up to half its budget and at most 10 seconds, instead of failing the
+  other call;
+- if no classification arrives, the target is Standard at medium effort, or Deep at
+  high effort when adaptive escalation is off because a wrong guess could not be
+  corrected. The fallback is never Frontier and never the owner's default
+  coordinator. If the Auto pool has no selectable pair at all (every allowed pair is
+  held or unavailable), Start is refused with `auto_route_unavailable` and nothing is
+  started. A pool whose pairs do not reach the requirement of a task that is still
+  unassessed does not refuse it (the task may be Light): Start records a provisional
+  route, but a route whose selection does not cover its requirement never runs. Once
+  the task is classified, a decision that finds no route, or only a pair below the
+  assessed requirement, is recorded with the classification (an unresolved decision:
+  no route, or the strongest pair marked `covers: false`) and the task stops on
+  `auto_route_unavailable`: it never runs on the provisional route, on that
+  insufficient pair or on the saved manual coordinator. A task that is running and
+  finds no covering route at a coordinator turn stops on the same reason. In both
+  cases the decision is made again on the holds then in force, from the recorded
+  classification and without classifying again, when the task is continued. A manual
+  pin recorded under an Auto task's settings (starting rework of a closed, unexecuted
+  Auto draft once did) is not a resolution of the policy and never runs the task: the
+  rework Start is decided by the same Start decision as a new task.
+  The record names a safe
+  category of the miss, never an engine message: `classifier_no_route` (no auxiliary route), `classifier_launch_failed`
+  (the route could not be launched), then the engine call's own category:
+  `classifier_engine_failed` (an ACP request to the engine failed),
+  `classifier_engine_unavailable` (the engine could not be started: no hardened
+  launcher, no read-only mode, no private directory), `classifier_engine_busy` (the
+  start slot stayed taken for the whole wait, or the host had no memory headroom),
+  `classifier_permission_requested`, `classifier_tool_call` (the session tried to
+  use a tool), `classifier_model_refused` (the turn did not end normally),
+  `classifier_no_answer`, `classifier_timeout`, `classifier_invalid` (the answer was
+  unusable), or `classifier_unavailable` (the provisional resolution made before
+  any classification was tried). A resolution made from a real classification
+  carries none of them. Builds before this split recorded every engine category as
+  one `classifier_engine_error`; it is still read from older records and never
+  written. The Run details row shows the category in words (for example "Safe
+  route: classifier engine busy").
+
+### Tier and effort
+
+The policy is deterministic Rust. It folds the scores into one composite
+difficulty (reasoning weighs most; one extreme reasoning or architectural score
+is never averaged away) and maps it to a target tier: Light, Standard, Deep or
+Frontier (profile key `flagship`). Deep is a real target tier. The target effort
+is chosen separately: low for Light, medium for Standard, high for Deep and
+Frontier, raised one step for high uncertainty or low confidence and lowered one
+step for a clear task. `xhigh` is targeted only for the hardest reasoning under
+the Quality strategy, and `max` is never targeted. Frontier needs a peak score of
+4 in reasoning or architectural impact (or 3 with high uncertainty) and
+confidence of at least 0.6. Otherwise the target is held at Deep.
+
+### The selection rule
+
+Every automatic choice of a model and effort follows one rule: the coordinator at
+Start and after its classification, a strategy change, an escalation, an
+availability fallback, and automatic worker and review routing.
+
+1. List the permitted pairs of the owner's configuration.
+2. Filter: owner restrictions and pins, unexpired availability holds, exhausted
+   providers (a plan at 100 % is not exhausted while observed provider credits
+   cover it), the nominal capability floor, and for an escalation the strict
+   increase over the running pair.
+3. What remains and reaches the requirement is the sufficient set.
+4. If every pair compared has an observed cost, take the cheapest cost per
+   first-pass success (costs within 10 % are equal, the lower effort wins).
+5. Otherwise take the lowest sufficient pair.
+6. Local history only orders pairs that passed the filters; it never lets a pair
+   past one.
+7. When the sufficient set is empty the strongest pair is still recorded, marked
+   `sufficient: false`, so the assessed requirement is kept; it is a record, not a
+   route. A first resolution authorizes its route only when that pair covers the
+   requirement itself (`covers`: the requirement without Quality's extra margin,
+   which is a preference and not a need). Nothing starts on a pair that does not
+   cover it.
+
+Sprint planning chooses a task's starting route with the same rule from its
+declared complexity, but it has no retained availability evidence at planning time.
+The route is therefore revalidated when the member's coordinator starts: an
+automatic coordinator never starts on a route that is out of quota or that a
+retained availability hold applies to. The task's settings keep what the runtime
+chose for it (`sprintRoute`: origin `automatic` and the declared complexity), next
+to the model and effort. When such a member's route is held, exhausted or no longer
+allowed, at its next coordinator turn or when it is recovered, it is decided again
+on the retained holds with that complexity as the capability floor: the cheapest
+allowed route that still covers it takes over (recorded as an availability move), and
+when none does the turn stops with the route's own typed reason (or
+`auto_route_unavailable`) instead of running on a weaker or unpriced alternate. A
+member for which no listed route covers its complexity when its tasks are created (the
+pool exists but is too weak, or every provider is exhausted) is still an automatic
+member: its task keeps `sprintRoute` (origin and complexity) among its saved defaults,
+without a route. It is decided on its complexity at dispatch, on the holds then in
+force, and until a covering route exists the queue holds it (`start_refused`, which
+the queue lifts by itself when a route appears); it never starts on the owner's
+default coordinator. Only a profile with no listed coordinator model at all leaves
+the task on the owner's default coordinator. An explicit sprint model, and any owner
+edit of the task's settings, carries no `sprintRoute` and keeps the manual behavior.
+
+### Cheapest sufficient route
+
+The target becomes a required capability. Each selectable model and effort pair
+has a capability derived from the owner's own tier placement: the highest tier
+whose coordinator effort range for that model contains the effort, plus a rank
+for the effort (`max` adds cost but no capability over `xhigh`). No capability is
+built in per model name. Among pairs whose capability covers the requirement,
+Auto picks the cheapest. A cheaper model at a higher effort can therefore beat a
+flagship at a low effort when it is sufficient, and cannot when it is not. Every
+sufficient pair competes, including several efforts of one model: measured cost
+is not forced to grow with effort, and local routing history can make a stronger
+effort the cheaper one per first-pass success. A model's lowest sufficient effort
+always competes (it is the cold-start choice), counted separately for its
+flagship-class pairs and its other pairs when the owner placed one route in both,
+so a flagship pair never hides a sufficient pair of a lower class; a higher sufficient effort
+competes once its own cost is observed, and costs within 10 % count as equal, so
+the lower effort wins a tie. A higher effort without an observed cost cannot be
+compared and does not take part.
+
+A flagship pair is chosen only under a guard: when no other pair is sufficient,
+when the user named it, when it is at least 25 % cheaper on fully observed cost
+on a Deep or harder task while its plan usage is below 80 % (never under Fast),
+or, under Quality, on a hard task (composite difficulty of 2.5 or more). In every
+other case a sufficient non-flagship pair is chosen. A pair at or above 95 % plan
+usage ranks last; a route whose hot plan is covered by provider credits is not
+ranked on usage at all.
+
+**Cost.** Relative cost is the observed consumption of the provider's weekly
+limit window per model and effort. The service keeps a private machine-level
+journal (`cortex/routing-cost.jsonl` under the state root, outside every project
+store) of finished prompts and weekly-window readings. It attributes the
+window's increase between two readings to the prompts of a single model in that
+interval. A model's figure becomes available only after at least 8 attributable
+intervals over 2 days with at least 5 percentage points of increase, and an
+effort needs 8 prompts for its mean token count. The evidence window is 14 days.
+The result is a within-engine relative consumption share, not a price, and no
+price is assumed. Percentages are quantised and usage outside Cortex adds noise.
+
+**Cold start.** Without calibrated cost, selection uses an ordinal prior with no
+numbers: the tier the owner placed the pair in, then the effort order, then plan
+usage, then configured order. Observed cost and the prior are never mixed within
+one comparison. Automatic worker and review routing follows the same
+principle. A model and effort pair that cannot reach the role's requirement never
+competes with one that can. When every sufficient pair has an observed cost, the
+pairs of all permitted tiers compete, so a cheaper model at a higher effort in
+another tier can win over the tier's own default; cost is a bucketed comparison
+ahead of plan usage. Within each model the effort is chosen the same way as for
+the coordinator: the lowest sufficient effort at cold start, otherwise the
+sufficient effort with the lowest observed cost per first-pass success (an effort
+that history shows keeps needing rework gives way to one that does not). The lowest sufficient effort stands when its
+cost is not observed; it is never replaced by a lower, insufficient one. Pairs of
+one model placed in several tiers compete across those tiers like pairs of
+different models, but only when every sufficient pair of every compared model
+has an observed cost. "Every sufficient pair" means every sufficient effort of the
+model on each placement, not only the winner of each placement: a priced winner
+among unpriced sufficient efforts was decided at cold start and does not make its
+placement fully observed. Without full observation (cold start) only the first tier of
+the owner's order that holds a sufficient pair competes. Explicit pins, owner
+requirements, availability and the failover pool are unchanged.
+
+### Strategies
+
+| Strategy | Effect |
+| --- | --- |
+| Fast | Lowers the required capability by one, only for a confident (0.75 or more) classification with regression risk of 2 or less and architectural impact of 3 or less. |
+| Balanced (default) | The cheapest sufficient route, as above. |
+| Quality | Raises the required capability by one and targets `xhigh` for the hardest reasoning. |
+
+### Auto as the default and in the chat
+
+Auto can be the coordinator of every new task instead of a concrete model. It
+is kept as `autoCoordinator` (strategy and adaptive escalation) in the
+Workspace-owned part of the user defaults, and a new task starts with that Auto
+choice. It is set in Settings, Orchestration, Defaults, Coordinator (Auto
+routing: Off, Fast, Balanced or Quality, plus Adaptive escalation), or from the
+coordinator model menu with "Use Auto for new tasks"; while it is the default,
+a strategy or escalation change made in that menu is kept as the default too.
+Off removes it and new tasks use the model above it again.
+
+Once the runtime has resolved the coordinator, the task's composer shows one
+line naming the model and effort Auto is using, for example "Auto (Balanced) is
+using 6 Sol, Extra high", and it follows a later escalation. The menu groups
+its settings under their own titles (Coordinator, Routing strategy, Auto
+options, Manual: coordinator model, Access mode, Message language) with a
+divider between groups.
+
+### Auto for sprints
+
+The same Auto choice is offered when a sprint is created (the model menu of the
+new-sprint form, headed "Manual: planning model" and "Default routing
+strategy"), starts from the saved Auto default exactly like a task, and is
+kept on the sprint as `settings.coordinator` (mode `auto`). The sprint's
+planning task then starts as an Auto task: the runtime resolves its coordinator
+at Start, and the saved model stays only the manual fallback.
+
+Tasks created from the plan, at creation and through an approved sprint
+revision, are Auto tasks too. They pin no model and carry `coordinator` (mode
+`auto`, the sprint's adaptive escalation) in their saved settings, and the
+runtime resolves each one's coordinator when it starts. The sprint coordinator
+picks the strategy per task through the `complexity` it declares in the plan:
+`low` runs Fast, `normal` Balanced and `high` Quality. A plan item that leaves
+`complexity` out uses the strategy chosen for the sprint. An Auto sprint never
+applies the per-complexity tier routing of the owner's profile, and
+`taskRoute` is ignored for it. A sprint without Auto behaves as before.
+
+### Adaptive escalation
+
+With adaptive escalation on, the route can be raised during the task. The
+coordinator only requests; the runtime decides.
+
+- The coordinator-only tool `coordinator_route_request` asks to raise effort on
+  the same model, to switch to a more capable model, or to move to a named tier,
+  with a reason and one to eight evidence references. Its argument contract lives
+  in the tool schema. Evidence is required only for the Frontier tier and for a
+  repeated model or tier request, and only a reference that names a report
+  published in this task or the assignment of a worker that returned a result in
+  it counts; an unresolved or foreign reference counts for nothing. A key reused
+  with different arguments is refused (`request_key_conflict`), and the decision
+  is recorded only if the task's route and settings are still the ones it was
+  decided on (otherwise `state_changed`).
+- Runtime triggers: three refused plan submissions since the last accepted plan
+  (two under Quality), two failed verifications since the last pass, and the
+  no-stop ladder reaching `escalate_route`, and a contradiction between verified
+  results: one worker's verified passing check and another worker's verified,
+  unclosed failing check of the same name at the same observed checkout digest.
+  Disagreement in prose, an unverified claim, a different digest or name, and a
+  single worker's own retries never trigger. Each contradiction triggers once. A
+  low-confidence classification lowers each threshold by one.
+- Every escalation must strictly raise capability, uses the same cheapest
+  sufficient rule and flagship guard, and is limited to two capability-raising
+  changes per task. The nominal capability floor (the requirement, and one more
+  than the running pair for an escalation) is a filter applied before anything is
+  ranked: a pair below it never competes, so local routing history, which may
+  count a pair one level short as sufficient, only orders the pairs that passed
+  it. It can neither hide an adequate fallback or a real effort increase nor
+  select a pair that is below the requirement. Refusals carry a code: `limit_reached`, `evidence_missing`
+  (a Frontier request, or a repeated model or tier request, without evidence),
+  `route_unavailable`, `route_available`, `not_an_escalation`,
+  `already_at_ceiling`, `quota_exhausted_for_target`, `no_sufficient_route`,
+  `owner_pinned_route` (a manual task), `escalation_disabled` and
+  `request_pending`.
+- An accepted request is decided again at the start of the next turn against the
+  task's current settings, exact running route, provider limits and retained
+  availability holds. The decision keeps the holds it was made on, and the write
+  that records it requires the same holds in the same transaction: a hold that
+  appears (or expires) while the decision is made means the decision is dropped
+  and made again on the holds the store has, so a route that just became
+  unavailable is never pinned. The same applies to a runtime trigger, an
+  availability move and a refusal, and to the decision the tool
+  `coordinator_route_request` records when it is called. It is applied only if it
+  still stands: switching adaptive
+  escalation off, a changed strategy, a route that moved or ran out, or a
+  target that became unavailable closes it with a runtime refusal, and
+  availability is then looked at on the state the refusal produced (closing the
+  request moves the task state), so a fallback found at that checkpoint is
+  pinned for the same turn.
+- A change is applied only at the start of the next coordinator turn, never in
+  the middle of one. The next turn opens a fresh engine session on the new route
+  and receives the task state through the existing recovery capsule and context
+  generation. Each change is recorded with its reason (`source` `escalation`) and
+  is shown with the task.
+- Availability fallback is separate: if the running route is no longer
+  selectable, Auto moves to the cheapest route that meets the same requirement
+  without raising the tier (`source` `availability`). The running route is
+  identified by its exact route id, so the same model on another account is a
+  different route; exhausted providers and retained holds (authentication,
+  rate limit, outage) make a route unselectable. If nothing that is left meets the
+  unchanged requirement, the route stays and `no_adequate_fallback` is recorded;
+  a weaker route never takes over silently.
+- The same decision serves every moment an Auto coordinator cannot run on its
+  route: a login refused before work (the failed account is ruled out for that
+  decision), a model ruled out as degenerate, a no-stop reassignment, and a pin
+  whose route is no longer allowed. The recorded requirement stays the capability
+  floor, retained holds are filtered first, and the pin is recorded against the
+  task state and holds it was decided on. A pin that no longer resolves never falls
+  through to the task's manual model, which no automatic rule filtered: when no
+  allowed route keeps the requirement the task stops with `auto_route_unavailable`.
+  The same holds for an Auto task that has no resolved route of its own: its saved
+  manual model is never used in its place, and `auto_route_unavailable` is a route
+  block, so the task pauses on it and is resolved again when the holds change.
+  A manual task keeps its own alternate (which still skips a route a retained
+  hold applies to). A coordinator that was refused because a retained hold applies
+  to it is moved with that hold's own scope: a hold on one model rules out that
+  model only, so a sibling model of the same account that covers the requirement can
+  take over. Only a failure observed at the provider itself (authentication, an
+  unreachable connection) rules out the whole connection for the decision.
+- Auto resolves before the task's manual choice, so a stale manual fallback never
+  stops a Start that Auto can serve. A task that is switched to Auto while running,
+  or whose first classification never finished, is classified and resolved at its
+  next coordinator turn (the pin of a manual period or of an earlier Auto period is
+  never reused), and a changed strategy chooses the first route again from the
+  stored classification as long as no escalation happened. A classification result
+  is committed only if the task's settings did not change meanwhile. The first
+  resolution at Start (provisional and after the classification) decides on the
+  retained holds too and is recorded only while they are unchanged. The checkpoint
+  resolves and reselects on the same hold-bound input as an escalation: a route a
+  retained hold applies to loses to a viable replacement, and the pin is recorded
+  only while the holds are still the ones it was decided on (otherwise it is
+  decided again).
+
+Sprint planning uses the same coordinator selection from a task's declared
+complexity (low is Light, normal is Standard, high is Deep), so high sprint
+complexity no longer starts on a flagship.
+
+### Routing history
+
+When a task reaches a final state, Cortex records what each coordinator, worker
+and review route achieved in the project store, keyed by role, task type, engine,
+model and effort: first-pass success, rework, review and verification failures,
+escalations, duration and tokens. See
+[storage](../../project/storage.md#routing-history). The policy reads the decayed
+first-pass rate (30-day half-life) of a pair for the same task type, but only
+with at least 8 effective observations. A pair whose shrunk rate is 0.6 or lower
+counts as one capability level lower. A non-flagship pair one level short of the
+strategy's requirement counts as sufficient only with at least 20 observations and a
+rate of 0.9 or higher, and only when it still reaches the assessed requirement
+itself: the nominal floor (the requirement without Quality's extra preference point,
+but with a discount a strategy took) is a filter applied before history orders
+anything, so in practice history can serve Quality's extra point but never puts a pair
+below the assessed requirement in service, whether the route is chosen for a new task,
+a sprint member, an escalation or an availability move. The recorded `covers` always
+describes the pair that was actually selected. When no pair reaches the requirement,
+the strongest one is recorded without history and never runs.
+Cost is then compared per first-pass success. History never overrides owner
+policy, explicit requests, pins, availability or quota rules or the flagship
+guard, never empties the set of sufficient routes, and without history the
+choice is exactly the cold start. Tokens and duration are recorded but not yet
+used for selection.
+
+A failure of the infrastructure is not evidence about the route that happened to
+run. When a task is moved to `FAILED`, the runtime classifies the blocker against
+the task's retained evidence (a session the engine could not start, an owner stop,
+a restart, a worker failure caused only by infrastructure) and writes a validated
+infrastructure `failure_class` on that terminal state-change event. History reads
+the class from that event, so such an ending counts as cancelled and not as a
+capability failure. A blocker that is not an infrastructure stop, for example an
+uncertified answer, carries no class and still counts against the route.
+
+### Provider credits
+
+A provider whose plan usage is at 100 % is not excluded when it has observed,
+sufficient credits, and its plan percentage is not compared: it is neither hot
+nor unknown, it neither wins nor loses on usage, and equal routes follow the
+configured order. Every automatic path shares this rule. Every routing decision
+(coordinator Auto and its escalation, automatic worker and review routes, the menu
+and previews, sprint routes, short-text routes) and every projection (resolver
+loaders, Settings, listings, auth views) reads only the cached credit and usage
+evidence and never waits on or calls a provider. Evidence older than 900 s is
+unknown and covers nothing, so an aged route is excluded exactly as without credits
+(fail closed). A selection pass reads each connection's evidence once and judges all
+models of that account on one clock, and typed holds are applied before usage is read.
+Only the Workspace service's background pass renews the evidence: it asks for an
+authenticated read at start and every 60 seconds, reads each connection at most once
+per 5 minutes, and so renews a healthy Workspace's evidence well before the 900 s
+expiry, independently of the Settings screen. The standalone `cortex-acp` stdio agent
+renews nothing: it reads whatever the service last wrote and fails closed on aged
+evidence (a known limit: with no Workspace running, covering credits lapse after
+900 s). See
+[provider credits](../token-and-plan-usage/index.md#provider-credits-and-plan-usage) and
+[renewal of credit evidence](../token-and-plan-usage/index.md#renewal-of-credit-evidence).
 
 ## Settings-only routing
 

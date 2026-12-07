@@ -30,7 +30,12 @@ pub(crate) fn state_tx(
     target: TaskState,
     blocker: Option<&str>,
 ) -> CoreResult<()> {
-    let (source, _) = task_tx(db, task)?;
+    let (source, revision) = task_tx(db, task)?;
+    // Classified before anything of the transition is written, from the evidence the
+    // task holds at this moment.
+    let failure_class = (target == TaskState::Failed)
+        .then(|| terminal_failure_class(db, task, revision, blocker))
+        .flatten();
     if target.terminal() {
         super::obstacles::close_terminal_tx(db, task, target)?;
     }
@@ -38,13 +43,32 @@ pub(crate) fn state_tx(
         "UPDATE runtime_tasks SET state=?,blocker=?,updated_at=? WHERE task_id=?",
         (target.as_str(), blocker, crate::now(), task),
     )?;
-    event_tx(
-        db,
-        task,
-        "TASK_STATE_CHANGED",
-        json!({"previous":source,"state":target,"blocker":blocker}),
-    )?;
+    let mut payload = json!({"previous":source,"state":target,"blocker":blocker});
+    if let Some(class) = failure_class {
+        payload["failure_class"] = json!(class);
+    }
+    event_tx(db, task, "TASK_STATE_CHANGED", payload)?;
     Ok(())
+}
+
+/// The infrastructure class of a task's failed end, when the blocker it ends with is a
+/// stop the model did not cause ([`super::automatic::infrastructure_stop`], judged on
+/// the task's own retained evidence). The terminal event carries it as
+/// `failure_class`, the same field every other infrastructure failure event carries,
+/// so a reader (the local routing history) can tell a lost engine or sandbox from a
+/// route that was not capable. Anything that is not a validated infrastructure class
+/// stays unclassified: a capability failure.
+fn terminal_failure_class(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    blocker: Option<&str>,
+) -> Option<&'static str> {
+    let blocker = blocker.map(str::trim).filter(|b| !b.is_empty())?;
+    super::automatic::infrastructure_stop(db, task, revision, blocker)
+        .ok()
+        .flatten()
+        .filter(|class| super::loop_guard::infrastructure_class(class))
 }
 pub(crate) fn revoke_tx(
     db: &Transaction<'_>,

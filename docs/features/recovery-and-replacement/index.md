@@ -193,13 +193,34 @@ included, so a closed task can be deleted):
   `native_session_outcome_unknown`), relaunched by the runtime itself; the owner's
   message, Stop, Resume, Close and Delete all work. A process whose command line or working directory cannot be read
   counts as such an engine, and so does an unreadable process table; while one
-  exists the attempts stay fail-closed. Attempts with a process record are
-  decided by the registry rules below.
+  exists the attempts stay fail-closed. This holds for any such process of the
+  user on the machine, not only one of this project: an engine-like process that
+  hides its working directory (an undumpable process, as another project's Codex
+  session can be) cannot be told apart from an old peer, so the unconfirmed exit
+  and the answered owner question wait until it ends. This production fence is
+  fail-closed and unchanged by any test. Every decision, clear or fenced, writes one
+  bounded line to the service log (`recovery decision=startup|recheck
+  outcome=clear|fenced|unreadable view=...`); a fenced one names up to eight processes that
+  held it (the rest are counted): pid with start identity, kernel name, why it counted
+  (`cwd_unreadable`, `cmdline_unreadable`, `metadata_unreadable`, `cwd_in_project`) and
+  errno, or an unreadable process table; never a command line, path or environment.
+  `view=system` is every process of the user; a decision of a build with the test-only
+  `restart-census` feature and a `CORTEX_RESTART_PEER_REGISTRY` file logs `view=registry`
+  and takes its candidates from that file alone: the real peers a test journey registered
+  by exact pid and start identity, looked up by pid without listing the process table
+  (a pid whose start identity changed was reused and is not the peer; an unreadable
+  registered peer, and a missing or malformed registry, still hold the decision). Every
+  rule applied to such a peer is the production rule above. The real-process restart
+  journeys require the answer to be delivered once the fence clears, on every SIGKILL
+  path and on SIGTERM; none reports delivery as not applicable. Those journeys run the
+  real service on that registry, so no unrelated process of the machine can hold or clear
+  their decision; the production binary never reads the registry variable. Attempts with
+  a process record are decided by the registry rules below.
 - **Unconfirmed exit, re-checked by the running service.** When a session's
   shutdown is not confirmed, the running service records its delegation and
   reservation `ambiguous`. It does not wait for a restart: the sprint
-  scheduler's passes (its safety tick, and task changes in a project with such
-  an exit) re-check an attempt whose every unsettled row is `ambiguous`, that
+  scheduler's passes (the moment the re-check's own backoff falls due, its safety
+  tick, and task changes in a project with such an exit) re-check an attempt whose every unsettled row is `ambiguous`, that
   has no process record, whose task has a runtime record, and whose
   provisioning row or channel names the task's current owner epoch (none names
   another). The evidence is the same process-table read as above, inside the
@@ -209,7 +230,13 @@ included, so a closed task can be deleted):
   `unconfirmed_exit_and_no_engine_process_in_project`. Nothing is signalled,
   killed or relaunched. While a candidate process exists nothing changes and
   the re-check backs off (15 seconds, doubling to 10 minutes; a changed set of
-  such attempts is checked at once). A settled task no driver runs continues, in every run mode: a
+  such attempts is checked at once). The deadline stays owed until a scan
+  advances or settles it. A pass that succeeds but began before the deadline
+  and ended after it (the re-check correctly did not scan yet) keeps it owed:
+  the project is passed again at the deadline, never sooner than the 2-second
+  pass floor after that pass ends. A pass that fails before the re-check runs
+  again never re-arms that expired deadline: the project is looked at on the
+  next safety tick, like any other failed pass. A settled task no driver runs continues, in every run mode: a
   continuation that waited for that exit resumes, and one held only by that exit
   (stopped with no recorded reason, or held for an unconfirmed process exit)
   records an `AUTOMATIC_CONTINUATION` with reason `native_process_exit_settled`.
@@ -395,6 +422,13 @@ whose engine process ran carries the process's exit status, the transport's
 close reason and its stderr size, and names a private, redacted stderr tail file
 (see `SECURITY.md`). A channel with a retried attempt is never settled as
 "never launched" by restart recovery, because an engine process ran.
+
+An MCP relay (the shipped service binary, `cortex-mcp-relay` and the test peers'
+relay mode) ends the process as soon as its broker connection ends. It never
+waits for its stdin read to return: an engine that is waiting for a tool reply
+holds that pipe open, so a relay that waited would keep the engine alive after a
+service crash and restart recovery would hold the task on its unconfirmed
+process indefinitely.
 
 The host registers a new session from the engine's `session/new` reply before
 that reply reaches the waiting caller. claude-agent-acp 0.107.0 sends the new

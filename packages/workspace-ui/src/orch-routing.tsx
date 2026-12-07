@@ -218,7 +218,7 @@ export function RouterRules() {
     <Srow t="Tier fallback order" d={[...TIERS].reverse().map(t => `${TIER_LABELS[t]}: ${FALLBACK_ORDER[t].map(x => TIER_LABELS[x as keyof typeof TIER_LABELS] ?? x).join(", ")}`).join(". ")}><Lock /></Srow>
     <Srow t="Effort by complexity" d={Object.entries(EFFORT_BY_COMPLEXITY).map(([complexity, effort]) => `${complexity}: ${effortLabel(effort)}`).join(", ")}><Lock /></Srow>
     <Srow t="Rank order" d={RANK_ORDER.join(", ")}><Lock /></Srow>
-    <Srow t="Hot band" d={`At ${HOT_PERCENT}% of a quota window a route ranks behind cooler ones; at 100% it is left out.`}><Lock /></Srow>
+    <Srow t="Hot band" d={`At ${HOT_PERCENT}% of a quota window a route ranks behind cooler ones; at 100% it is left out, unless the provider reports enough credits to keep working, and then its plan percentage is not compared.`}><Lock /></Srow>
     <Srow t="Flagship" d="Reached only by escalation, a confirmed request of yours, or a pin. Ordinary work tops out at deep, and low complexity moves a role one tier lighter."><Lock /></Srow>
   </div>;
 }

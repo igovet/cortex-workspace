@@ -255,6 +255,21 @@ fn command_failure_hint(v: &Value) -> Option<&'static str> {
     })
 }
 
+/// The first JSON value of a reply text. A refusal envelope leads the reply; inline
+/// read pages or further blocks may follow it, so the whole text is not one document
+/// and its length is irrelevant. Only the leading value is trusted as an envelope.
+fn leading_json(text: &str) -> Option<Value> {
+    let t = text.trim();
+    let body = match t.strip_prefix("```") {
+        Some(rest) => rest.split_once('\n').map_or("", |(_, b)| b),
+        None => t,
+    };
+    serde_json::Deserializer::from_str(body.trim_start())
+        .into_iter::<Value>()
+        .next()?
+        .ok()
+}
+
 /// Retain a diagnostic category even when the adapter only sent status=failed.
 fn failure_detail(update: &Value, prior: &Value, cortex: bool) -> Value {
     fn code(v: &Value) -> Option<&str> {
@@ -273,8 +288,7 @@ fn failure_detail(update: &Value, prior: &Value, cortex: bool) -> Value {
         .then(|| {
             output_text(raw, 0)
                 .or_else(|| output_text(&update["content"], 0))
-                .filter(|text| text.len() <= TEXT_LIMIT)
-                .and_then(|text| serde_json::from_str::<Value>(unfenced(&text)).ok())
+                .and_then(|text| leading_json(&text))
         })
         .flatten()
         .unwrap_or(Value::Null);
@@ -1420,6 +1434,43 @@ mod tests {
                 let row: Value = serde_json::from_str(row)?;
                 assert_eq!(row["_meta"]["cortexToolFailure"], json!({"code":code,"reason":reason,
                     "role":"orchestrator","engine":EngineKind::Claude.name(),"exit_code":null}));
+            }
+            Ok(())
+        }).unwrap().await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn refusal_code_survives_inline_read_blocks() {
+        use cortex_engine::environment::EngineKind;
+        let f = Streaming::new();
+        let refusal = json!({"code":"review_file_coverage_required"}).to_string();
+        let big_read = json!({"path":"a.rs","content":"x".repeat(3 * TEXT_LIMIT),
+            "code":"not_a_refusal_in_read_text"}).to_string();
+        let edit = json!({"code":"gateway_edit_not_found"}).to_string();
+        let block = |t: &str| json!({"type":"content","content":{"type":"text","text":t}});
+        for (id, blocks) in [
+            ("coverage", vec![block(&refusal), block(&big_read)]),
+            ("fenced", vec![block(&format!("```\n{refusal}\n```")), block(&big_read)]),
+            ("edit", vec![block(&edit), block("{\"path\":\"b.rs\"}")]),
+        ] {
+            for update in [
+                json!({"sessionUpdate":"tool_call","toolCallId":id,"title":"mcp__cortex__project_read","status":"pending"}),
+                json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":"failed","content":blocks}),
+            ] {
+                record(f.executor(), &f.credential, "wire", EngineKind::Claude,
+                    json!({"sessionId":"wire","update":update})).await.unwrap();
+            }
+        }
+        f.executor().read(|db| {
+            let rows: Vec<String> = db.prepare("SELECT update_json FROM host_updates
+                WHERE session_id='display' AND json_extract(update_json,'$.status')='failed' ORDER BY seq")?
+                .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            assert_eq!(rows.len(), 3);
+            for (row, code) in rows.iter().zip(["review_file_coverage_required",
+                "review_file_coverage_required", "gateway_edit_not_found"]) {
+                let row: Value = serde_json::from_str(row)?;
+                assert_eq!(row["_meta"]["cortexToolFailure"]["code"], code);
+                assert_eq!(row["_meta"]["cortexToolFailure"]["reason"], "tool_reported_code");
             }
             Ok(())
         }).unwrap().await.unwrap().unwrap();

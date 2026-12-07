@@ -1068,12 +1068,17 @@ fn apply(
         }
         if let Some(route) = &route {
             o["settings"] = route.clone();
+        } else if sprint_materialize::apply_auto_member_settings(&mut o, &sprint, Some(complexity)) {
+            // An Auto sprint: the added task is Auto too, with the strategy of its complexity.
         } else {
-            let selected = routes(complexity).filter(|r| {
-                r["routeId"].as_str().is_some_and(|m| !m.is_empty())
-                    && r["effort"].as_str().is_some_and(|e| !e.is_empty())
-            });
-            sprint_materialize::apply_automatic_member_settings(&mut o, &sprint, selected.as_ref());
+            let declared: &str = complexity;
+            let (selected, unmet) = sprint_materialize::split_decision(routes(declared));
+            sprint_materialize::apply_automatic_member_settings(
+                &mut o,
+                &sprint,
+                selected.as_ref(),
+                unmet.then_some(declared),
+            );
             if let Some(selected) = selected {
                 assigned.insert(id.clone(), (selected, complexity));
             }

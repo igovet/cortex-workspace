@@ -318,6 +318,13 @@ the queue, received and waiting for the coordinator's next step, or delivered to
 the coordinator with its time. The facts are read with the task's product facts,
 which its runtime events already trigger; nothing polls for them.
 
+The targeted `steer_plan` `changes.upsert_tasks` item schema is closed and does not
+include `complexity`, `work_kind`, `provider`, `model` or `model_reason`: the runtime
+keeps an existing step's routing and gives new steps automatic routing, so the
+advertised shape is exactly what it accepts and a routing field is rejected before
+the call instead of by `active_plan_routing_locked`. The full-replacement `plan`
+schema is unchanged.
+
 A **Send now** message that arrives while execution workers run is also handed to the
 coordinator at once, without waiting for the workers or restarting unaffected ones.
 The Workspace service runs one serial steering turn beside the active workers on the

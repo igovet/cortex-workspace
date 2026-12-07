@@ -8,6 +8,9 @@ mod orch_metrics;
 #[cfg(feature = "test-observations")]
 #[path = "support/outside_restart.rs"]
 mod outside_restart;
+#[allow(dead_code)]
+#[path = "support/scratch.rs"]
+mod scratch;
 #[path = "../../cortex-engine/src/bin/fake-engine.rs"]
 mod peer;
 /// The Release journeys' gate. Test hook: `CORTEX_TEST_RELEASE_JOURNEYS_UNAVAILABLE=1`
@@ -1504,16 +1507,10 @@ async fn channel_source_project_and_commands() {
     let p = Project::new_at(&scratch.0, "source-command-project");
     // The verifier may grant writes only under its private TMPDIR.
     let outside = Project::new_at(&scratch.0, "cw-src-outside");
-    let outside_root = outside
+    outside
         .0
         .canonicalize()
         .unwrap_or_else(|err| panic!("cannot resolve fixture {}: {err}", outside.0.display()));
-    // Development grants shared temp writes under /tmp and /var/tmp, not
-    // arbitrary directories beside the checkout.
-    let outside_is_shared_temp = ["/tmp", "/var/tmp"]
-        .into_iter()
-        .filter_map(|root| std::path::Path::new(root).canonicalize().ok())
-        .any(|root| outside_root.starts_with(root));
     std::fs::create_dir(p.0.join("src")).unwrap();
     std::fs::write(p.0.join("src/value"), "one\ntwo\n").unwrap();
     std::fs::write(p.0.join("src/large"), "x".repeat(70000)).unwrap();
@@ -2383,21 +2380,21 @@ async fn channel_source_project_and_commands() {
             json!({"/result/structuredContent/exit_code":0,"/result/structuredContent/profile":"development"}),
         )
         .await;
-        // Outside both the checkout and the command scratch, Development can
-        // write the sibling fixture only when it is under shared temp.
+        // Outside both the checkout and the command scratch the sandboxed
+        // Development profile grants no write: the system temp directories are
+        // never granted (orchestration keeps its scratch inside the project), so
+        // the sibling fixture is refused wherever the harness placed it.
         let host_effect = outside.0.join("host-effect");
-        let exit_code = if outside_is_shared_temp { 0 } else { 1 };
         check(
             &w,
             "command_run",
             json!({"argv":["/usr/bin/touch",host_effect],"request_key":"host-effect"}),
-            json!({"/result/structuredContent/exit_code":exit_code,"/result/structuredContent/profile":"development"}),
+            json!({"/result/structuredContent/exit_code":1,"/result/structuredContent/profile":"development"}),
         )
         .await;
-        assert_eq!(
-            host_effect.exists(),
-            outside_is_shared_temp,
-            "unexpected Development write behavior at {}",
+        assert!(
+            !host_effect.exists(),
+            "unexpected Development write at {}",
             host_effect.display()
         );
         std::fs::write(p.0.join("src/denied"), "owner-protected").unwrap();
@@ -2453,6 +2450,14 @@ async fn channel_source_project_and_commands() {
         assert_eq!(pending["wait_supported"], true);
         assert!(pending["tool_call_ref"].is_string());
         assert_ne!(pending["settled"], true);
+        // The same request repeated while its host command is still observed is an
+        // engine redelivery of one admitted effect: it answers the tracked running
+        // reference of that single launch, never `outside_outcome_unknown`.
+        check(&w, "command_run",
+            json!({"argv":["/bin/sh","-c","while [ ! -f release-parallel ]; do sleep 0.05; done"],"request_key":"parallel-live","allow_wait":true,"timeout_seconds":20}),
+            json!({"/result/isError":false,"/result/structuredContent/state":"running",
+                "/result/structuredContent/tool_call_ref":pending["tool_call_ref"],
+                "/result/structuredContent/wait_supported":true})).await;
         let timed = command("parallel-timeout");
         assert!(timed["tool_call_ref"].is_string());
         check(&w, "command_run",
@@ -5642,6 +5647,25 @@ async fn read_only_channels_start_restricted_in_every_access_mode() {
             (Some("access_mode"), Some("restricted_mode_unavailable")),
             "{engine:?}"
         );
+        // The deterministic refusal holds the connection out of route selection, so the
+        // next start goes to a compatible route instead of repeating it here.
+        let holds: Vec<Value> = s
+            .read(|db| {
+                let mut q = db.prepare(
+                    "SELECT payload_json FROM runtime_events WHERE type='ROUTE_UNAVAILABLE'",
+                )?;
+                let rows = q
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap()
+            .iter()
+            .map(|raw| serde_json::from_str(raw).unwrap())
+            .collect();
+        assert_eq!(holds.len(), 1, "{engine:?}: {holds:?}");
+        assert_eq!(holds[0]["reason"], "restricted_mode_unavailable");
+        assert!(holds[0]["connection_id"].is_string() && holds[0]["expires_at"].is_string());
         let configured: i64 = s
             .read(|db| {
                 Ok(db.query_row(

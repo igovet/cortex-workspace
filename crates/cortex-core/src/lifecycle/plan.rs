@@ -407,8 +407,21 @@ fn validate_outcomes(
             delivered.insert(id.to_owned());
         }
     }
+    // An outcome carried forward from the approved review of the plan in force needs no
+    // delivering task, and is never also delivered or deferred. Its binding to that
+    // review is checked against the retained records at acceptance (`bind_carried_tx`).
+    let carried = carried_ids(plan, &ids)?;
+    if carried
+        .iter()
+        .any(|id| delivered.contains(id) || deferred.contains(id))
+    {
+        return refuse("plan_carry_forward_conflict");
+    }
     for id in &ids {
-        match (delivered.contains(id), deferred.contains(id)) {
+        match (
+            delivered.contains(id) || carried.contains(id),
+            deferred.contains(id),
+        ) {
             (false, false) => return refuse("plan_outcome_uncovered"),
             (true, true) => return refuse("plan_outcome_deferral_conflict"),
             _ => {}
@@ -422,6 +435,152 @@ fn validate_outcomes(
         return refuse("plan_outcome_verification_order");
     }
     Ok(ids)
+}
+/// The plan field that carries forward outcomes the independent review of the plan in
+/// force already approved as delivered. A submitted entry is `{id, report_ref}`; the
+/// runtime stores it with `report_digest`, `review_node` and `plan_revision`.
+pub const CARRIED: &str = "carried_outcomes";
+const CARRIED_KEYS: [&str; 5] = [
+    "id",
+    "report_ref",
+    "report_digest",
+    "review_node",
+    "plan_revision",
+];
+
+fn report_id(v: &Value) -> Option<&str> {
+    v.as_str().filter(|s| {
+        s.len() == 14
+            && s.starts_with("r_")
+            && s.as_bytes()[2..]
+                .iter()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+    })
+}
+
+/// The outcome ids a plan carries forward. Structure only: each entry names an outcome
+/// of this plan once and the report id of the approving review; the binding to the
+/// retained review is checked at acceptance ([`bind_carried_tx`]).
+fn carried_ids(plan: &Value, ids: &BTreeSet<String>) -> CoreResult<BTreeSet<String>> {
+    let invalid = || CoreError::Refused("invalid_plan_carry_forward");
+    let Some(list) = plan.get(CARRIED).filter(|v| !v.is_null()) else {
+        return Ok(BTreeSet::new());
+    };
+    let list = list
+        .as_array()
+        .filter(|a| a.len() <= MAX_OUTCOMES)
+        .ok_or_else(invalid)?;
+    let mut out = BTreeSet::new();
+    for entry in list {
+        let fields = entry.as_object().ok_or_else(invalid)?;
+        if fields.keys().any(|k| !CARRIED_KEYS.contains(&k.as_str())) {
+            return Err(invalid());
+        }
+        let id = outcome_id(&entry["id"]).ok_or_else(invalid)?;
+        if report_id(&entry["report_ref"]).is_none() || !out.insert(id.to_owned()) {
+            return Err(invalid());
+        }
+        if !ids.contains(id) {
+            return refuse("plan_outcome_unknown");
+        }
+    }
+    Ok(out)
+}
+
+/// The outcomes of the plan in force that a replacement plan may carry forward, each
+/// `{id, report_ref, report_digest, review_node, plan_revision}`: the outcomes the
+/// latest independent review of the plan in force approved as delivered, bound to that
+/// review's exact published report. Empty when the plan in force has no approved review
+/// (never inferred from an absent or unpublished one).
+pub fn carry_forward_candidates(db: &Connection, task: &str) -> CoreResult<Vec<Value>> {
+    let revision: i64 = db.query_row(
+        "SELECT revision FROM runtime_tasks WHERE task_id=?",
+        [task],
+        |r| r.get(0),
+    )?;
+    let row: Option<(String, String)> = db
+        .query_row(
+            "SELECT node_id,result_json FROM runtime_nodes
+             WHERE task_id=? AND revision=? AND stage='review' AND status='completed'
+               AND result_json IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+            (task, revision),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((node, raw)) = row else {
+        return Ok(Vec::new());
+    };
+    if super::sprint_planning::is_plan_review(&node)
+        || super::sprint_impact::is_revision_review(&node)
+    {
+        return Ok(Vec::new());
+    }
+    let result: Value = serde_json::from_str(&raw)?;
+    let Some(report) = report_id(&result["report_ref"]).map(str::to_owned) else {
+        return Ok(Vec::new());
+    };
+    if result["verdict"] != "APPROVE" {
+        return Ok(Vec::new());
+    }
+    let digest: Option<String> = db
+        .query_row(
+            "SELECT e.digest FROM reports r JOIN editions e ON e.report_id=r.id
+             WHERE r.task_id=? AND r.id=? AND r.kind='report' ORDER BY e.sequence DESC LIMIT 1",
+            (task, &report),
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(digest) = digest else {
+        return Ok(Vec::new());
+    };
+    if result["report_digest"]
+        .as_str()
+        .is_some_and(|recorded| recorded != digest)
+    {
+        return Ok(Vec::new());
+    }
+    let coverage = result["goal_coverage"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    Ok(task_outcomes(db, task)?
+        .unwrap_or_default()
+        .iter()
+        .filter(|outcome| outcome["after_verification"] != true)
+        .filter(|outcome| {
+            let mut answers = coverage.iter().filter(|c| c["id"] == outcome["id"]);
+            matches!((answers.next(), answers.next()),
+                (Some(answer), None) if answer["delivered"] == true)
+        })
+        .map(|outcome| {
+            json!({"id":outcome["id"],"report_ref":report,"report_digest":digest,
+                "review_node":node,"plan_revision":revision})
+        })
+        .collect())
+}
+
+/// Replace each submitted carry-forward entry by the runtime's own record of it, or
+/// refuse the plan (`plan_carry_forward_unbound`) when the exact id and report are not
+/// among the approved deliveries of the plan in force. Nothing is carried on trust.
+fn bind_carried_tx(db: &Connection, task: &str, plan: &mut Value) -> CoreResult<()> {
+    let list = plan[CARRIED].as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        if let Some(fields) = plan.as_object_mut() {
+            fields.remove(CARRIED);
+        }
+        return Ok(());
+    }
+    let candidates = carry_forward_candidates(db, task)?;
+    let mut bound = Vec::new();
+    for entry in &list {
+        let found = candidates
+            .iter()
+            .find(|c| c["id"] == entry["id"] && c["report_ref"] == entry["report_ref"])
+            .ok_or(CoreError::Refused("plan_carry_forward_unbound"))?;
+        bound.push(found.clone());
+    }
+    plan[CARRIED] = json!(bound);
+    Ok(())
 }
 /// What a plan refused for `plan_outcome_uncovered`, `plan_outcome_unknown`,
 /// `plan_outcome_deferral_conflict` or `plan_outcome_deferral_reason_required`
@@ -446,6 +605,16 @@ pub fn outcome_diagnosis(plan: &Value) -> Value {
             } else {
                 unknown.push(json!({"task":node["id"],"id":id}));
             }
+        }
+    }
+    for id in plan[CARRIED]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["id"].as_str())
+    {
+        if ids.contains(&id) {
+            delivered.insert(id);
         }
     }
     let deferred = |o: &Value| o.get("deferred").is_some_and(|d| !d.is_null());
@@ -1042,6 +1211,7 @@ fn validate_inner(plan: &Value, allow_legacy_verification: bool) -> CoreResult<V
                 "outcomes",
                 "verification_requires_outcomes",
                 "private_handoff_review",
+                CARRIED,
             ]
             .contains(&k.as_str())
         })
@@ -1049,6 +1219,15 @@ fn validate_inner(plan: &Value, allow_legacy_verification: bool) -> CoreResult<V
         return refuse("invalid_plan_fields");
     }
     super::review::private_handoff::validate_plan(plan)?;
+    // Several checks chained in one inline shell script (`cargo check && cargo test`)
+    // are not one verification command: each needs its own argv. Refused with its own
+    // code so the correction names the split, before the generic rule below.
+    if verification(&plan["verification"])?
+        .iter()
+        .any(|argv| super::completion::compound_checks(argv).is_some())
+    {
+        return refuse("verification_compound_command");
+    }
     // A command that checks nothing (`true`, `echo ...`, `sh -c "exit 0"`) can never
     // be the verification that lets work complete.
     if verification(&plan["verification"])?
@@ -1086,12 +1265,19 @@ fn validate_inner(plan: &Value, allow_legacy_verification: bool) -> CoreResult<V
                 "base_sufficiency_reason",
                 "required_reports",
                 "visual_evidence",
+                "test_first_baseline",
             ]
             .contains(&k.as_str())
         }) {
             return refuse("invalid_plan_node");
         }
         if n.get("read_only").is_some_and(|v| !v.is_boolean()) {
+            return refuse("invalid_plan_node");
+        }
+        // Additive marker of a test-first baseline node (null is treated as omitted).
+        if n.get("test_first_baseline")
+            .is_some_and(|v| !v.is_boolean() && !v.is_null())
+        {
             return refuse("invalid_plan_node");
         }
         if let Some(outputs) = n.get("typed_outputs") {
@@ -1262,6 +1448,9 @@ pub fn steerable_plan(stored: &Value) -> CoreResult<Value> {
     if let Some(check) = stored.get("private_handoff_review") {
         editable["private_handoff_review"] = check.clone();
     }
+    if let Some(carried) = stored.get(CARRIED) {
+        editable[CARRIED] = carried.clone();
+    }
     if let Some(outcomes) = stored_outcomes(stored) {
         editable["outcomes"] = json!(outcomes);
     }
@@ -1407,6 +1596,10 @@ fn overlay_active_changes(stored: &Value, changes: &Value) -> CoreResult<Value> 
         .flat_map(|node| node["delivers"].as_array().into_iter().flatten())
         .filter_map(|id| id.as_str().map(str::to_owned))
         .collect();
+    // A task that now delivers a carried outcome takes it back from the carry-forward.
+    if let Some(carried) = plan.get_mut(CARRIED).and_then(Value::as_array_mut) {
+        carried.retain(|e| !e["id"].as_str().is_some_and(|id| deliveries.contains(id)));
+    }
     if let Some(outcomes) = plan.get_mut("outcomes").and_then(Value::as_array_mut) {
         // A previously deferred outcome is still owed. A new delivery lets the
         // amendment schedule it without rewriting its statement.
@@ -1456,11 +1649,18 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
         return refuse("active_plan_changed");
     }
     let mut old: Value = serde_json::from_str(&raw)?;
-    let proposal = if let Some(changes) = args.get("changes") {
+    let mut proposal = if let Some(changes) = args.get("changes") {
         overlay_active_changes(&old, changes)?
     } else {
         args["plan"].clone()
     };
+    // A full replacement that says nothing about carried outcomes keeps those of the
+    // plan in force; an explicit empty list (or a task now delivering one) releases them.
+    if proposal.is_object() && proposal.get(CARRIED).is_none() {
+        if let Some(kept) = old.get(CARRIED) {
+            proposal[CARRIED] = kept.clone();
+        }
+    }
     let carried = carry_outcomes(Some(&old), &proposal)?;
     // Only a targeted amendment of an existing legacy plan may retain an
     // undeclared relationship, and only while outcomes and checks are identical.
@@ -1493,6 +1693,22 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
     require_kept_outcomes(&old, &next)?;
     require_verification_order(db, task, &old, &next)?;
     super::sprint_planning::require_read_only_plan(db, task, &next)?;
+    // An amendment may keep or release a carried outcome, never add one: the binding to
+    // the approving review is made only at acceptance of a plan. The stored entries stay
+    // the runtime's own records, whatever the proposal wrote.
+    let old_carried = old[CARRIED].as_array().cloned().unwrap_or_default();
+    let next_carried = next[CARRIED].as_array().cloned().unwrap_or_default();
+    if next_carried.iter().any(|e| {
+        !old_carried
+            .iter()
+            .any(|o| o["id"] == e["id"] && o["report_ref"] == e["report_ref"])
+    }) {
+        return refuse("plan_carry_forward_not_amendable");
+    }
+    let kept_carried: Vec<Value> = old_carried
+        .into_iter()
+        .filter(|o| next_carried.iter().any(|e| e["id"] == o["id"]))
+        .collect();
     let prior = plan_nodes(&old)?;
     let locked = locked_execution_nodes(db, task, revision)?;
     // A claimed producer owns its output for the whole revision.  An amendment
@@ -1612,6 +1828,13 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
     }
     old["tasks"] = next["tasks"].take();
     old["outcomes"] = next["outcomes"].take();
+    if kept_carried.is_empty() {
+        if let Some(fields) = old.as_object_mut() {
+            fields.remove(CARRIED);
+        }
+    } else {
+        old[CARRIED] = json!(kept_carried);
+    }
     if let Some(required) = next.get("verification_requires_outcomes") {
         old["verification_requires_outcomes"] = required.clone();
     }
@@ -1836,6 +2059,8 @@ pub fn accept_routed_tx(
         // Required verification commands (failed checks, an approved stage that missed the
         // goal) are runtime-owned: a plan that leaves one out gets it appended, never refused.
         let mut canonical = canonical.clone();
+        // Outcomes carried forward are bound to the approved review of the plan in force.
+        bind_carried_tx(db, task, &mut canonical)?;
         // A producer's typed sprint outputs are runtime-owned deliverables.
         // Bind them to one execution node before the graph is persisted so a
         // multi-node plan cannot publish an ambiguous artifact.
@@ -1854,6 +2079,19 @@ pub fn accept_routed_tx(
         }
         let revision = revision + 1;
         let mut proposed = canonical["tasks"].as_array().unwrap().clone();
+        // A scenario that failed verification again owes a diagnosis before another fix
+        // is chosen: a runtime-owned read-only diagnostic worker runs first and every task
+        // of the plan waits on it (`diagnosis`). It never replaces the coordinator's tasks.
+        let diagnosis = super::diagnosis::open(db, task)?;
+        if let Some(open) = &diagnosis {
+            for n in &mut proposed {
+                n["dependencies"]
+                    .as_array_mut()
+                    .unwrap()
+                    .insert(0, json!(super::diagnosis::NODE));
+            }
+            proposed.insert(0, super::diagnosis::node(open));
+        }
         let explicit = explicit_consultation(db, task, revision - 1)?;
         let automatic = super::automatic::consultation(db, task, revision - 1)?;
         let (escalation, additional_recovery) = match (explicit, automatic) {
@@ -1967,6 +2205,15 @@ pub fn accept_routed_tx(
             accepted["scope_warnings"] = json!(warnings);
         }
         event_tx(db, task, "PLAN_ACCEPTED", accepted)?;
+        if let Some(open) = &diagnosis {
+            event_tx(
+                db,
+                task,
+                super::diagnosis::ASSIGNED,
+                json!({"revision":revision,"node":super::diagnosis::NODE,
+                    "required_events":open["events"],"scenarios":open["scenarios"]}),
+            )?;
+        }
         if !kept_verification.is_empty() {
             event_tx(
                 db,

@@ -61,20 +61,10 @@ pub(crate) struct ObservedRelease {
 struct Scratch(PathBuf);
 
 impl Scratch {
+    /// A private directory below the verified project's own `.tmp` (never the system
+    /// `/tmp`), which the project observation does not count as source.
     fn create(root: &Path) -> Result<Self, &'static str> {
-        let temp = std::env::temp_dir()
-            .canonicalize()
-            .map_err(|_| "release_scratch_unavailable")?;
-        if temp.starts_with(root) {
-            return Err("release_scratch_unavailable");
-        }
-        let path = temp.join(format!(
-            "cortex-release-{}",
-            crate::identity().map_err(|_| "release_scratch_unavailable")?
-        ));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
+        let path = cortex_core::project_tmp::scratch(root, "release")
             .map_err(|_| "release_scratch_unavailable")?;
         Ok(Self(path))
     }
@@ -292,7 +282,7 @@ fn with_environment(command: &mut Command, scratch: &Scratch) {
         .env_clear()
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .env("LC_ALL", "C.UTF-8")
-        .env("TMPDIR", scratch.0.as_os_str());
+        .envs(cortex_core::project_tmp::variables(&scratch.0));
     for key in ["HOME", "CARGO_HOME", "RUSTUP_HOME", "XDG_RUNTIME_DIR"] {
         if let Some(value) = std::env::var_os(key).filter(|v| Path::new(v).is_absolute()) {
             command.env(key, value);
@@ -657,6 +647,24 @@ mod tests {
         );
     }
 
+    /// A disposable project folder the release scratch lives in.
+    struct ProjectFixture(PathBuf);
+    impl ProjectFixture {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "release-project-{name}-{}",
+                crate::identity().unwrap()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for ProjectFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn write_executable(path: &Path, data: &str) -> PinnedPath {
         fs::write(path, data).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -712,7 +720,10 @@ JSON
     #[tokio::test]
     async fn exact_source_launch_builds_and_binds_the_retained_archive() {
         use std::process::Command;
-        let fixture = Scratch::create(Path::new("/nonexistent")).unwrap();
+        let project = ProjectFixture::new("launch");
+        let fixture = Scratch::create(&project.0).unwrap();
+        // The scratch is project-local, never the system temp.
+        assert!(fixture.0.starts_with(project.0.join(".tmp")));
         let root = fixture.file("repo");
         let state = fixture.file("state");
         fs::create_dir(&root).unwrap();
@@ -771,7 +782,8 @@ JSON
     #[test]
     fn archived_evidence_must_have_all_four_unique_cases_on_exact_identity() {
         use serde_json::json;
-        let scratch = Scratch::create(Path::new("/nonexistent")).unwrap();
+        let project = ProjectFixture::new("evidence");
+        let scratch = Scratch::create(&project.0).unwrap();
         let report = scratch.file("result.json");
         let request = ReleaseRun {
             source_digest: "a".repeat(64),

@@ -406,6 +406,14 @@ fn text_rank(q: &str, text: &str) -> Option<(usize, usize, usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The search stops at a two-second wall-clock deadline. These tests check what a search
+    /// finds and when it stops for its limits, not how fast the machine is: a loaded host
+    /// running the whole suite in parallel can stall a test thread for longer than that and
+    /// then ends the walk early with `stopped: deadline`. Only the test of the deadline itself
+    /// sets one explicitly.
+    fn patient(search: &mut Search) {
+        search.deadline = Instant::now() + Duration::from_secs(300);
+    }
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
@@ -429,7 +437,7 @@ mod tests {
             Self(root)
         }
         fn search(&self, q: &str) -> Search {
-            Search::new(
+            let mut search = Search::new(
                 q.into(),
                 self.0.clone(),
                 self.0.clone(),
@@ -437,7 +445,9 @@ mod tests {
                 vec![],
                 30,
                 Arc::new(AtomicBool::new(false)),
-            )
+            );
+            patient(&mut search);
+            search
         }
         fn paths(&self, q: &str) -> Vec<PathBuf> {
             self.search(q).run()["entries"]
@@ -576,7 +586,7 @@ mod tests {
         fs::create_dir_all(root.join("code/cedar/.git")).unwrap();
         fs::create_dir_all(root.join(".cortex/cedar-secret")).unwrap();
         let make = || {
-            Search::new(
+            let mut search = Search::new(
                 "cedar".into(),
                 root.clone(),
                 root.clone(),
@@ -584,7 +594,9 @@ mod tests {
                 vec![],
                 30,
                 Arc::new(AtomicBool::new(false)),
-            )
+            );
+            patient(&mut search);
+            search
         };
         let reply = make().run();
         assert_eq!(

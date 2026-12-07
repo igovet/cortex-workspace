@@ -466,25 +466,169 @@ fn engine_command(cmdline: &[u8]) -> bool {
 /// is launched with the project root as its working directory (`dispatch` refuses any
 /// other), and its relays and App Server inherit it. A process whose command line or
 /// working directory cannot be read is counted (fail-closed); a process that exited
-/// or is a zombie cannot act and is not. An unreadable process table counts.
+/// or is a zombie cannot act and is not. An unreadable process table counts. Decisions
+/// use [`fence_scan`], which applies these same rules and keeps what held them; this
+/// early-exit form is the reference the unit tests compare it with.
+#[cfg(test)]
 fn engine_process_in(proc_root: &std::path::Path, roots: &[std::path::PathBuf]) -> bool {
     visit_engine_candidates(proc_root, roots, |_, _| true).unwrap_or(true)
 }
 
+/// A process the scan cannot rule out, with the reason it was kept (a fixed label and
+/// an errno only: never an argument, a path or an environment variable).
+#[derive(Clone, Debug)]
+struct Candidate {
+    pid: u32,
+    /// Whether some read about it was refused (so it may be an old peer of the project).
+    opaque: bool,
+    why: &'static str,
+    errno: Option<i32>,
+    /// The start identity the peer registry named for this pid, when the scan took the
+    /// candidate from a registry. A registry identity is a claim, never an observation.
+    expected: Option<String>,
+    /// The `/proc/<pid>/stat` field 22 the scan itself read while it decided, or
+    /// `None` (unobserved) when that read failed. Captured with the decision and never read
+    /// again by bare pid: a later read could meet a process that reused the pid.
+    observed: Option<String>,
+    /// Kernel `comm` name read next to `observed` and kept only when the pid still had
+    /// that start identity afterwards (`?` otherwise).
+    comm: String,
+}
+
+impl Candidate {
+    fn new(pid: u32, opaque: bool, why: &'static str, errno: Option<i32>) -> Self {
+        Self { pid, opaque, why, errno, expected: None, observed: None, comm: "?".to_owned() }
+    }
+
+    /// Attach the identity this decision saw: the registered one (when there is one) and
+    /// the start identity the scan itself observed (`None` when it could not).
+    fn identified(
+        mut self,
+        proc_root: &std::path::Path,
+        expected: Option<&str>,
+        observed: Option<String>,
+    ) -> Self {
+        self.expected = expected.map(str::to_owned);
+        if let Some(start) = &observed {
+            self.comm = comm_while(proc_root, self.pid, start);
+        }
+        self.observed = observed;
+        self
+    }
+}
+
 // Return early when the visitor accepts a candidate. Keep an unreadable process
 // table distinct from an opaque candidate with a known PID.
+#[cfg(test)]
 fn visit_engine_candidates(
     proc_root: &std::path::Path,
     roots: &[std::path::PathBuf],
     mut visit: impl FnMut(u32, bool) -> bool,
 ) -> std::io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
+    visit_candidates(proc_root, roots, |c| visit(c.pid, c.opaque))
+}
+
+/// The test-only live candidate source (feature `restart-census`; the no-paid
+/// `test-fast` cargo step and the focused restart runs enable it, no shipped build
+/// does). Such a build reads `CORTEX_RESTART_PEER_REGISTRY`, the path of a file in which
+/// the test that owns a restart journey records, one `<pid> <start>` line each, the
+/// real peer processes it launched or spawned (`start` is `/proc/<pid>/stat` field 22).
+/// The fence then looks at exactly those identities instead of listing every process of
+/// this user on the host: membership is established from the registry before any file of
+/// a process is read, so a process nobody registered is never looked at and can neither
+/// hold nor clear a decision. Every rule applied to a member is the production rule
+/// (user, command line, working directory, fail-closed on anything unreadable). The
+/// registry file outlives the service, so a restarted service reads the same record;
+/// a missing, unreadable or malformed registry holds the decision (never a fall back to
+/// the host table), and a set variable is honoured whatever it holds.
+#[cfg(feature = "restart-census")]
+fn registry_from_environment() -> Option<std::path::PathBuf> {
+    std::env::var_os("CORTEX_RESTART_PEER_REGISTRY").map(Into::into)
+}
+
+#[cfg(not(feature = "restart-census"))]
+fn registry_from_environment() -> Option<std::path::PathBuf> {
+    None
+}
+
+/// The registry the scan of `proc_root` uses, when it has one. In unit tests a table
+/// carries its own `.peer-registry` file, so the scan of that table (and of no other)
+/// takes its candidates from it.
+fn registry_source(proc_root: &std::path::Path) -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    {
+        let own = proc_root.join(".peer-registry");
+        if own.exists() {
+            return Some(own);
+        }
+    }
+    #[cfg(not(test))]
+    let _ = proc_root;
+    registry_from_environment()
+}
+
+/// Most identities one registry may name.
+const REGISTRY_LIMIT: usize = 1024;
+
+/// The peers a registry names, in file order and without repeats. Each line is exactly
+/// `<pid> <start>` (decimal digits); anything else is `InvalidData` so that the decision
+/// stays fenced rather than guess what a damaged record meant.
+fn parse_registry(text: &str) -> std::io::Result<Vec<(u32, String)>> {
+    let bad = |why: &'static str| std::io::Error::new(std::io::ErrorKind::InvalidData, why);
+    let mut peers: Vec<(u32, String)> = Vec::new();
+    for line in text.lines() {
+        let (pid, start) = line.split_once(' ').ok_or_else(|| bad("registry line"))?;
+        let pid: u32 = pid.parse().map_err(|_| bad("registry pid"))?;
+        if start.is_empty() || start.len() > 20 || !start.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad("registry start"));
+        }
+        let peer = (pid, start.to_owned());
+        if !peers.contains(&peer) {
+            if peers.len() == REGISTRY_LIMIT {
+                return Err(bad("registry size"));
+            }
+            peers.push(peer);
+        }
+    }
+    Ok(peers)
+}
+
+/// `/proc/<pid>/stat` field 22 of an already read stat file.
+fn stat_start(stat: &str) -> Option<&str> {
+    stat.get(stat.rfind(')')? + 1..)?.split_whitespace().nth(19)
+}
+
+/// How a decision's process scan finds its candidates: `system` (every process of this
+/// user) or, in a build with a peer registry, `registry`.
+fn scan_view(proc_root: &std::path::Path) -> &'static str {
+    if registry_source(proc_root).is_some() {
+        "registry"
+    } else {
+        "system"
+    }
+}
+
+/// Candidates of the whole process table of `proc_root`, or, in a build with a peer
+/// registry, of the registered peers alone.
+fn visit_candidates(
+    proc_root: &std::path::Path,
+    roots: &[std::path::PathBuf],
+    visit: impl FnMut(Candidate) -> bool,
+) -> std::io::Result<bool> {
+    match registry_source(proc_root) {
+        Some(registry) => visit_registered(&registry, proc_root, roots, visit),
+        None => visit_table(proc_root, roots, visit),
+    }
+}
+
+fn visit_table(
+    proc_root: &std::path::Path,
+    roots: &[std::path::PathBuf],
+    mut visit: impl FnMut(Candidate) -> bool,
+) -> std::io::Result<bool> {
     let entries = std::fs::read_dir(proc_root)?;
     let me = std::process::id();
     let uid = unsafe { libc::geteuid() };
-    let gone = |e: &std::io::Error| {
-        e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
-    };
     for entry in entries.flatten() {
         let Some(pid) = entry
             .file_name()
@@ -496,42 +640,258 @@ fn visit_engine_candidates(
         if pid == me {
             continue;
         }
-        match entry.metadata() {
-            Ok(m) if m.uid() != uid => continue,
-            Ok(_) => {}
-            Err(e) if gone(&e) => continue,
-            Err(_) => {
-                if visit(pid, true) {
-                    return Ok(true);
-                }
-                continue;
-            }
+        // The identity is read in the same pass as the candidacy, and travels with it.
+        let mut named = |candidate: Candidate| {
+            let observed = process_start_in(proc_root, pid);
+            visit(candidate.identified(proc_root, None, observed))
+        };
+        if examine(proc_root, pid, uid, roots, &mut named) {
+            return Ok(true);
         }
-        let cmdline = match std::fs::read(entry.path().join("cmdline")) {
-            Ok(c) => c,
-            Err(e) if gone(&e) => continue,
-            Err(_) => {
-                if visit(pid, true) {
+    }
+    Ok(false)
+}
+
+/// The candidates among the peers `registry` names. The table of `proc_root` is never
+/// listed: a registered identity is looked up by its own pid, and only that. A pid whose
+/// start identity changed was reused by another process and is no longer the peer.
+fn visit_registered(
+    registry: &std::path::Path,
+    proc_root: &std::path::Path,
+    roots: &[std::path::PathBuf],
+    mut visit: impl FnMut(Candidate) -> bool,
+) -> std::io::Result<bool> {
+    let peers = parse_registry(&std::fs::read_to_string(registry)?)?;
+    let me = std::process::id();
+    let uid = unsafe { libc::geteuid() };
+    for (pid, start) in peers {
+        if pid == me {
+            continue;
+        }
+        // What this scan observed of the registered pid, kept with the candidate: the
+        // registry's identity is the claim, this read is the observation.
+        let observed = match std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat"))
+        {
+            Ok(stat) => match stat_start(&stat) {
+                Some(now) if now == start => now.to_owned(),
+                Some(_) => continue,
+                None => {
+                    let candidate = Candidate::new(pid, true, "registered_stat_unparseable", None)
+                        .identified(proc_root, Some(start.as_str()), None);
+                    if visit(candidate) {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+            },
+            Err(e) if process_gone(&e) => continue,
+            Err(e) => {
+                let candidate =
+                    Candidate::new(pid, true, "registered_stat_unreadable", e.raw_os_error())
+                        .identified(proc_root, Some(start.as_str()), None);
+                if visit(candidate) {
                     return Ok(true);
                 }
                 continue;
             }
         };
-        // Empty: a zombie or a kernel thread.
-        if cmdline.is_empty() || !engine_command(&cmdline) {
-            continue;
-        }
-        match std::fs::read_link(entry.path().join("cwd")) {
-            Ok(cwd) if !roots.iter().any(|r| cwd.starts_with(r)) => continue,
-            Err(e) if gone(&e) => continue,
-            result => {
-                if visit(pid, result.is_err()) {
-                    return Ok(true);
-                }
-            }
+        let mut named = |candidate: Candidate| {
+            visit(candidate.identified(proc_root, Some(start.as_str()), Some(observed.clone())))
+        };
+        if examine(proc_root, pid, uid, roots, &mut named) {
+            return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn process_gone(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
+}
+
+/// The production rules for one process: its user, its command line and its working
+/// directory, each unreadable one counting (fail-closed) and each vanished one not.
+/// Returns whether the visitor stopped the scan.
+fn examine(
+    proc_root: &std::path::Path,
+    pid: u32,
+    uid: u32,
+    roots: &[std::path::PathBuf],
+    visit: &mut impl FnMut(Candidate) -> bool,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let path = proc_root.join(pid.to_string());
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.uid() != uid => return false,
+        Ok(_) => {}
+        Err(e) if process_gone(&e) => return false,
+        Err(e) => {
+            let why = "metadata_unreadable";
+            return visit(Candidate::new(pid, true, why, e.raw_os_error()));
+        }
+    }
+    let cmdline = match std::fs::read(path.join("cmdline")) {
+        Ok(c) => c,
+        Err(e) if process_gone(&e) => return false,
+        Err(e) => {
+            let why = "cmdline_unreadable";
+            return visit(Candidate::new(pid, true, why, e.raw_os_error()));
+        }
+    };
+    // Empty: a zombie or a kernel thread.
+    if cmdline.is_empty() || !engine_command(&cmdline) {
+        return false;
+    }
+    match std::fs::read_link(path.join("cwd")) {
+        Ok(cwd) if !roots.iter().any(|r| cwd.starts_with(r)) => false,
+        Err(e) if process_gone(&e) => false,
+        result => {
+            let (why, errno) = match &result {
+                Ok(_) => ("cwd_in_project", None),
+                Err(e) => ("cwd_unreadable", e.raw_os_error()),
+            };
+            visit(Candidate::new(pid, result.is_err(), why, errno))
+        }
+    }
+}
+
+/// Most processes one fenced decision names; the rest are only counted.
+const HOLDER_LIMIT: usize = 8;
+
+/// A process that kept a recovery decision fenced, exactly as that decision saw it: its
+/// pid, the identity the registry expected and the one the scan observed, its kernel
+/// name (reduced to a safe alphabet, never the command line) and why it counted.
+struct Holder {
+    candidate: Candidate,
+}
+
+/// Everything one decision's process scan could not rule out. Observed in the same
+/// pass that decided, never reconstructed from a later one.
+struct Fence {
+    holders: Vec<Holder>,
+    /// How many candidates the scan found; `holders` keeps the first few.
+    total: usize,
+    /// The process table itself could not be read (the errno, when there is one).
+    table: Option<Option<i32>>,
+}
+
+impl Fence {
+    fn clear(&self) -> bool {
+        self.total == 0 && self.table.is_none()
+    }
+}
+
+fn process_start_in(proc_root: &std::path::Path, pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    let fields: Vec<&str> = stat.get(stat.rfind(')')? + 1..)?.split_whitespace().collect();
+    Some((*fields.get(19)?).to_owned())
+}
+
+/// The kernel name of `pid` as read while it still had start identity `start`: a read
+/// the pid's identity changed under is not the name of the process the decision saw.
+fn comm_while(proc_root: &std::path::Path, pid: u32, start: &str) -> String {
+    let comm = safe_comm(proc_root, pid);
+    if process_start_in(proc_root, pid).as_deref() == Some(start) {
+        comm
+    } else {
+        "?".to_owned()
+    }
+}
+
+fn safe_comm(proc_root: &std::path::Path, pid: u32) -> String {
+    let raw = std::fs::read_to_string(proc_root.join(pid.to_string()).join("comm"))
+        .unwrap_or_default();
+    let comm: String = raw
+        .trim()
+        .chars()
+        .take(15)
+        .map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' })
+        .collect();
+    if comm.is_empty() {
+        "?".to_owned()
+    } else {
+        comm
+    }
+}
+
+/// The same candidate rules as [`engine_process_in`], collecting what it would stop at.
+fn fence_scan(proc_root: &std::path::Path, roots: &[std::path::PathBuf]) -> Fence {
+    let mut found: Vec<Candidate> = Vec::new();
+    let mut total = 0usize;
+    let table = visit_candidates(proc_root, roots, |candidate| {
+        total += 1;
+        if found.len() < 256 {
+            found.push(candidate);
+        }
+        false
+    })
+    .err()
+    .map(|e| e.raw_os_error());
+    // Directory order is arbitrary; name the lowest pids so the line is stable.
+    found.sort_by_key(|c| c.pid);
+    let holders = found
+        .into_iter()
+        .take(HOLDER_LIMIT)
+        .map(|candidate| Holder { candidate })
+        .collect();
+    Fence { holders, total, table }
+}
+
+/// One bounded, single-line account of a recovery decision for the service log: which
+/// decision, its outcome (`clear`, `fenced`, or `unreadable` when the process table
+/// itself could not be read), which attempts it was settling, the view its scan had
+/// ([`scan_view`]: `system` or `registry`) and each process that held it (pid and start identity, kernel name,
+/// why it counted, errno). It carries no command line, path or environment.
+fn decision_line(
+    decision: &str,
+    open: &[(String, String)],
+    fence: &Fence,
+    at: u64,
+    view: &str,
+) -> String {
+    let clip = |s: &str| s.chars().take(48).collect::<String>();
+    let first = open
+        .first()
+        .map(|(task, attempt)| format!("{}/{}", clip(task), clip(attempt)))
+        .unwrap_or_default();
+    let outcome = if fence.table.is_some() {
+        "unreadable"
+    } else if fence.total > 0 {
+        "fenced"
+    } else {
+        "clear"
+    };
+    let mut line = format!(
+        "workspace-service: recovery decision={decision} outcome={outcome} at={at} attempts={} first={first} view={view} holders={}",
+        open.len(),
+        fence.total
+    );
+    if let Some(errno) = fence.table {
+        line.push_str(&format!(" table_unreadable errno={}", errno.unwrap_or(0)));
+    }
+    for holder in &fence.holders {
+        let c = &holder.candidate;
+        // `start` is what the scan itself read of that pid while it decided, `unobserved`
+        // when that read failed. `registered` is the identity a peer registry expected,
+        // when the scan took the candidate from one; the two differ when the registry's
+        // claim was not confirmed. Neither is read again after the decision.
+        line.push_str(&format!(
+            " [pid={} start={} comm={} why={} errno={}",
+            c.pid,
+            c.observed.as_deref().unwrap_or("unobserved"),
+            c.comm,
+            c.why,
+            c.errno.unwrap_or(0),
+        ));
+        if let Some(registered) = &c.expected {
+            line.push_str(&format!(" registered={registered}"));
+        }
+        line.push(']');
+    }
+    if fence.total > fence.holders.len() {
+        line.push_str(&format!(" more={}", fence.total - fence.holders.len()));
+    }
+    line
 }
 
 impl crate::Service {
@@ -542,30 +902,50 @@ impl crate::Service {
     pub fn recovery_process_observation(
         roots: &[std::path::PathBuf],
     ) -> std::io::Result<(bool, std::collections::BTreeSet<(u32, String)>)> {
-        let mut visible = false;
-        let mut opaque = std::collections::BTreeSet::new();
-        let mut unidentified = false;
-        visit_engine_candidates(
-            std::path::Path::new(SYSTEM_PROC),
-            roots,
-            |pid, is_opaque| {
-                if !is_opaque {
-                    visible = true;
-                } else if let Some((_, start)) = process_stat(i64::from(pid)) {
-                    opaque.insert((pid, start));
-                } else {
-                    unidentified = true;
-                }
-                false
-            },
-        )?;
-        if unidentified {
-            return Err(std::io::Error::other(
-                "opaque candidate has no process identity",
-            ));
-        }
-        Ok((visible, opaque))
+        observation_of(|visit| {
+            visit_candidates(std::path::Path::new(SYSTEM_PROC), roots, visit)
+        })
     }
+
+    /// The same observation over the peers one test registry names (a `restart-census`
+    /// build only), for the failure diagnostics of a journey whose decisions use that
+    /// registry. Read-only; it decides nothing.
+    #[doc(hidden)]
+    #[cfg(feature = "restart-census")]
+    pub fn recovery_registry_observation(
+        registry: &std::path::Path,
+        roots: &[std::path::PathBuf],
+    ) -> std::io::Result<(bool, std::collections::BTreeSet<(u32, String)>)> {
+        observation_of(|visit| {
+            visit_registered(registry, std::path::Path::new(SYSTEM_PROC), roots, visit)
+        })
+    }
+}
+
+/// Whether a project peer is visible and which opaque candidates (pid with start
+/// identity) one scan found.
+fn observation_of(
+    scan: impl FnOnce(&mut dyn FnMut(Candidate) -> bool) -> std::io::Result<bool>,
+) -> std::io::Result<(bool, std::collections::BTreeSet<(u32, String)>)> {
+    let mut visible = false;
+    let mut opaque = std::collections::BTreeSet::new();
+    let mut unidentified = false;
+    scan(&mut |candidate| {
+        if !candidate.opaque {
+            visible = true;
+        } else if let Some((_, start)) = process_stat(i64::from(candidate.pid)) {
+            opaque.insert((candidate.pid, start));
+        } else {
+            unidentified = true;
+        }
+        false
+    })?;
+    if unidentified {
+        return Err(std::io::Error::other(
+            "opaque candidate has no process identity",
+        ));
+    }
+    Ok((visible, opaque))
 }
 
 /// The roots an engine of these tasks could work in: the project and every task's
@@ -624,7 +1004,7 @@ fn settle_without_engine_tx(
         )?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
-    if open.is_empty() || !no_engine_process_tx(db, root, engine_proc)? {
+    if open.is_empty() || !no_engine_process_tx(db, root, engine_proc, "startup", &open)? {
         return Ok(Default::default());
     }
     settle_without_engine_attempts_tx(
@@ -637,13 +1017,24 @@ fn settle_without_engine_tx(
 
 /// The process evidence both settlements of an attempt without a process record rely
 /// on: no engine process ([`engine_process_in`]) works in the project or any task's
-/// root. Fail-closed: anything unreadable counts as such a process.
+/// root. Fail-closed: anything unreadable counts as such a process. Every decision
+/// writes one bounded line to the service log with its outcome and, when fenced, each
+/// process that held it, taken from the very scan that decided (`decision` is
+/// `startup` or `recheck`; `open` the attempts it was settling).
 fn no_engine_process_tx(
     db: &rusqlite::Transaction<'_>,
     root: &std::path::Path,
     engine_proc: &std::path::Path,
+    decision: &str,
+    open: &[(String, String)],
 ) -> CoreResult<bool> {
-    Ok(!engine_process_in(engine_proc, &engine_roots_tx(db, root)?))
+    let fence = fence_scan(engine_proc, &engine_roots_tx(db, root)?);
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let view = scan_view(engine_proc);
+    eprintln!("{}", decision_line(decision, open, &fence, at, view));
+    Ok(fence.clear())
 }
 
 /// Settles each `(task, attempt)` once [`no_engine_process_tx`] holds: the delegation
@@ -730,7 +1121,7 @@ pub(crate) struct ExitRecheck {
     next: Option<std::time::Instant>,
     delay: std::time::Duration,
 }
-const RECHECK_FIRST: std::time::Duration = std::time::Duration::from_secs(15);
+pub(crate) const RECHECK_FIRST: std::time::Duration = std::time::Duration::from_secs(15);
 const RECHECK_MAX: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Backoff of the live re-settle of orphaned command receipts, with the same bounds
@@ -1899,6 +2290,18 @@ impl Runtime {
             .await
     }
 
+    /// When the live re-check of unconfirmed exits next falls due (its own backoff), or
+    /// `None` while none is owed. The scheduler passes the project then, so a settled exit
+    /// continues its task at the backoff and not on the next 30-second safety tick.
+    pub(crate) fn exit_recheck_due(&self) -> Option<std::time::Instant> {
+        let recheck = self.exit_recheck.lock().unwrap_or_else(|e| e.into_inner());
+        if recheck.attempts.is_empty() {
+            None
+        } else {
+            recheck.next
+        }
+    }
+
     /// Whether any attempt qualifies for the live re-check (one read, no process scan).
     pub(crate) async fn unconfirmed_exits_pending(&self) -> CoreResult<bool> {
         let attempts = self
@@ -1973,7 +2376,9 @@ impl Runtime {
             .executor
             .write(move |db| {
                 let open = unconfirmed_attempts(db)?;
-                if open.is_empty() || !no_engine_process_tx(db, &root, &engine_proc)? {
+                if open.is_empty()
+                    || !no_engine_process_tx(db, &root, &engine_proc, "recheck", &open)?
+                {
                     return Ok((open, false, Vec::new()));
                 }
                 let mut failures = Vec::new();
@@ -2047,7 +2452,7 @@ pub(super) mod fixture {
     use super::*;
     use std::path::{Path, PathBuf};
 
-    pub(super) fn engine_proc(project: &Path) -> PathBuf {
+    pub(crate) fn engine_proc(project: &Path) -> PathBuf {
         let proc_root = project.join("fixture-proc");
         std::fs::create_dir_all(&proc_root).unwrap();
         proc_root
@@ -2062,6 +2467,37 @@ pub(super) mod fixture {
         entry
     }
 
+    /// One entry of a scratch proc table: a stat file with the given start identity, an
+    /// engine-like command line and a working directory link (or, with `cwd` of `None`,
+    /// a plain file there, which reads as an unreadable link). The identity a peer
+    /// registry names to make it a member.
+    pub(crate) fn peer_entry(table: &Path, pid: u32, start: &str, cwd: Option<&Path>) {
+        let entry = table.join(pid.to_string());
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::write(
+            entry.join("stat"),
+            format!("{pid} (codex-acp) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {start} 0"),
+        )
+        .unwrap();
+        std::fs::write(entry.join("cmdline"), b"codex-acp\0").unwrap();
+        let link = entry.join("cwd");
+        match cwd {
+            Some(cwd) => std::os::unix::fs::symlink(cwd, link).unwrap(),
+            None => std::fs::write(link, b"not a symlink").unwrap(),
+        }
+    }
+
+    /// A neighbor the scan of the whole table could not rule out: every file it would
+    /// read is unreadable.
+    pub(crate) fn unreadable_neighbor(table: &Path, pid: u32) {
+        let entry = table.join(pid.to_string());
+        std::fs::create_dir_all(&entry).unwrap();
+        for name in ["stat", "cmdline", "comm"] {
+            std::fs::create_dir(entry.join(name)).unwrap();
+        }
+        std::fs::write(entry.join("cwd"), b"not a symlink").unwrap();
+    }
+
     impl Runtime {
         pub(crate) async fn recover_fixture(self: &Arc<Self>) -> CoreResult<()> {
             self.recover_from(&engine_proc(&self.host.root)).await
@@ -2071,11 +2507,19 @@ pub(super) mod fixture {
             self.resettle_unconfirmed_exits_from(&engine_proc(&self.host.root))
                 .await
         }
+        /// Lets `elapsed` of the re-check's own backoff pass without waiting for it: the
+        /// deadline `exit_recheck_due` reports moves that much earlier, exactly as the
+        /// wall clock would have moved it.
+        pub(crate) fn elapse_exit_recheck(&self, elapsed: std::time::Duration) {
+            let mut recheck = self.exit_recheck.lock().unwrap_or_else(|e| e.into_inner());
+            recheck.next = recheck.next.and_then(|at| at.checked_sub(elapsed));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::fixture::{peer_entry, unreadable_neighbor};
     use super::*;
     use crate::{native_runtime::UnqualifiedRoutes, Config, LaunchSpec, Service};
     use std::{
@@ -2101,6 +2545,327 @@ mod tests {
         assert!(engine_process_in(&proc_root, std::slice::from_ref(&root)));
         assert!(engine_process_in(&proc_root.join("missing"), &[root]));
         std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn a_fenced_decision_names_each_holder_in_one_bounded_sanitized_line() {
+        let scratch =
+            std::env::temp_dir().join(format!("engine-fence-{}", crate::identity().unwrap()));
+        let root = scratch.join("project");
+        let proc_root = fixture::engine_proc(&root);
+        // Nothing to hold the decision: it is clear.
+        assert!(fence_scan(&proc_root, std::slice::from_ref(&root)).clear());
+        // Twelve engine-like processes hiding their working directory, hostile names.
+        for pid in 4_000_000_000u32..4_000_000_012 {
+            let entry = proc_root.join(pid.to_string());
+            std::fs::create_dir(&entry).unwrap();
+            std::fs::write(entry.join("cmdline"), b"/secret/bin/codex-acp\0--token=hunter2\0")
+                .unwrap();
+            std::fs::write(entry.join("cwd"), b"not a symlink").unwrap();
+            std::fs::write(entry.join("comm"), format!("evil\ncomm/{pid} with spaces")).unwrap();
+            std::fs::write(
+                entry.join("stat"),
+                format!("{pid} (x y) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 7{pid} 0"),
+            )
+            .unwrap();
+        }
+        let fence = fence_scan(&proc_root, std::slice::from_ref(&root));
+        assert!(!fence.clear());
+        // The early-exit reference and the collecting scan decide alike.
+        assert!(engine_process_in(&proc_root, std::slice::from_ref(&root)));
+        assert_eq!((fence.total, fence.holders.len()), (12, HOLDER_LIMIT));
+        assert!(fence.table.is_none());
+        let line = decision_line(
+            "recheck",
+            &[("task-1".into(), "attempt-1".into())],
+            &fence,
+            1_700_000_000,
+            "system",
+        );
+        assert!(!line.contains('\n') && line.len() < 1200, "{} bytes", line.len());
+        for expected in [
+            "decision=recheck outcome=fenced",
+            "at=1700000000",
+            "attempts=1 first=task-1/attempt-1 view=system",
+            "holders=12",
+            "more=4",
+            "[pid=4000000000 start=74000000000 comm=evil_comm_40000 why=cwd_unreadable errno=22]",
+        ] {
+            assert!(line.contains(expected), "{expected} missing from {line}");
+        }
+        for leaked in ["secret", "hunter2", "spaces", "/"] {
+            assert!(!line.replace("task-1/attempt-1", "").contains(leaked), "{leaked}: {line}");
+        }
+        // An unreadable table is its own named reason, never a silent clear.
+        let missing = fence_scan(&proc_root.join("missing"), std::slice::from_ref(&root));
+        assert!(!missing.clear() && missing.table.is_some());
+        let unreadable = decision_line("startup", &[], &missing, 1, "system");
+        assert!(unreadable.contains("outcome=unreadable") && unreadable.contains("table_unreadable errno=2"));
+        // A clear decision is logged too, so "clear" and "no decision" differ afterwards.
+        let clear = decision_line(
+            "startup",
+            &[("t".into(), "a".into())],
+            &fence_scan(&fixture::engine_proc(&scratch.join("empty").join("project")), &[]),
+            2,
+            "registry",
+        );
+        assert!(
+            clear.contains("decision=startup outcome=clear") && clear.contains("view=registry holders=0"),
+            "{clear}"
+        );
+        // A visible process inside the project is the other reason a decision stays fenced.
+        let other = scratch.join("other").join("project");
+        let visible = fixture::engine(&other, &other);
+        let fence = fence_scan(&fixture::engine_proc(&other), std::slice::from_ref(&other));
+        assert_eq!((fence.total, fence.holders[0].candidate.why), (1, "cwd_in_project"));
+        assert!(!fence.holders[0].candidate.opaque && fence.holders[0].candidate.errno.is_none());
+        drop(visible);
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    /// The registry format, on text only: exact `<pid> <start>` lines, repeats listed
+    /// once, anything else refused so that a damaged record keeps the decision fenced.
+    #[test]
+    fn a_peer_registry_accepts_only_exact_identities() {
+        assert_eq!(
+            parse_registry("10 111\n20 222\n10 111\n").unwrap(),
+            [(10, "111".to_owned()), (20, "222".to_owned())]
+        );
+        assert!(parse_registry("").unwrap().is_empty());
+        for bad in ["10", "10 ", "x 1", "10 1x", "10 1 2", " 10 1", "10  1", "-1 1", "10 123456789012345678901"] {
+            assert_eq!(
+                parse_registry(bad).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData,
+                "{bad:?}"
+            );
+        }
+        let many: String = (1..=REGISTRY_LIMIT + 1).map(|pid| format!("{pid} 1\n")).collect();
+        assert!(parse_registry(&many).is_err());
+        let most: String = (1..=REGISTRY_LIMIT).map(|pid| format!("{pid} 1\n")).collect();
+        assert_eq!(parse_registry(&most).unwrap().len(), REGISTRY_LIMIT);
+    }
+
+    /// Membership first, then the production rules, on a scratch table: a registered
+    /// peer counts while its exact identity lives; a reused pid, a vanished one and an
+    /// unregistered neighbor do not; a registered peer that cannot be read counts.
+    #[test]
+    fn a_registered_peer_counts_only_while_its_exact_identity_lives() {
+        let scratch =
+            std::env::temp_dir().join(format!("engine-registry-{}", crate::identity().unwrap()));
+        let root = scratch.join("project");
+        let table = fixture::engine_proc(&root);
+        let registry = table.join(".peer-registry");
+        let roots = [root.clone()];
+        let scan = |text: &str| {
+            std::fs::write(&registry, text).unwrap();
+            fence_scan(&table, &roots)
+        };
+        // Nobody registered: clear, whatever else the table holds.
+        unreadable_neighbor(&table, 4_000_000_100);
+        peer_entry(&table, 4_000_000_101, "501", Some(&root));
+        assert!(scan("").clear());
+        // A registered, readable peer inside the project holds the decision.
+        let held = scan("4000000101 501\n");
+        assert_eq!((held.total, held.holders[0].candidate.why), (1, "cwd_in_project"));
+        assert_eq!(held.holders[0].candidate.expected.as_deref(), Some("501"));
+        assert_eq!(held.holders[0].candidate.observed.as_deref(), Some("501"));
+        assert!(!held.holders[0].candidate.opaque);
+        // Its pid reused by another process (other start identity): no longer the peer.
+        assert!(scan("4000000101 999\n").clear());
+        // Gone: not a candidate either.
+        assert!(scan("4000000199 501\n").clear());
+        // A registered peer outside every project root does not count (production rule).
+        peer_entry(&table, 4_000_000_102, "502", Some(&scratch));
+        assert!(scan("4000000102 502\n").clear());
+        // An owned peer whose working directory cannot be read counts, with its errno.
+        peer_entry(&table, 4_000_000_103, "503", None);
+        let opaque = scan("4000000103 503\n");
+        assert_eq!((opaque.total, opaque.holders[0].candidate.why), (1, "cwd_unreadable"));
+        assert!(opaque.holders[0].candidate.opaque);
+        // An owned peer whose stat cannot be read counts as opaque too (fail-closed).
+        let entry = table.join("4000000104");
+        std::fs::create_dir_all(entry.join("stat")).unwrap();
+        let stat = scan("4000000104 1\n");
+        assert_eq!((stat.total, stat.holders[0].candidate.why), (1, "registered_stat_unreadable"));
+        std::fs::remove_dir_all(&entry).unwrap();
+        // A damaged or missing registry holds the decision and names the table error.
+        let damaged = scan("4000000101\n");
+        assert!(!damaged.clear() && damaged.table.is_some());
+        std::fs::remove_file(&registry).unwrap();
+        // Without a registry the same table is the whole-table scan, and the neighbor holds.
+        let whole = fence_scan(&table, &roots);
+        assert!(!whole.clear() && whole.holders.iter().any(|h| h.candidate.pid == 4_000_000_100));
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    /// A fence names its holders as the decision itself saw them: the registered
+    /// identity, what the scan observed of that pid, and the reason. Nothing is read by
+    /// pid after the decision, so a holder that leaves, or whose pid another process
+    /// reuses, is still named by the identity the decision met.
+    #[test]
+    fn a_holder_keeps_the_identity_its_decision_observed() {
+        let scratch =
+            std::env::temp_dir().join(format!("engine-identity-{}", crate::identity().unwrap()));
+        let root = scratch.join("project");
+        let table = fixture::engine_proc(&root);
+        let registry = table.join(".peer-registry");
+        let roots = [root.clone()];
+        let scan = |text: &str| {
+            std::fs::write(&registry, text).unwrap();
+            fence_scan(&table, &roots)
+        };
+        let line_of = |fence: &Fence| decision_line("recheck", &[], fence, 1, "registry");
+
+        // (a) A registered peer whose stat cannot be read is still named, with the identity
+        // the registry expected and an explicit `unobserved`, never an invented start.
+        std::fs::create_dir_all(table.join("4000000104").join("stat")).unwrap();
+        let unreadable = scan("4000000104 77\n");
+        let holder = &unreadable.holders[0].candidate;
+        assert_eq!((holder.pid, holder.why), (4_000_000_104, "registered_stat_unreadable"));
+        assert_eq!((holder.expected.as_deref(), holder.observed.as_deref()), (Some("77"), None));
+        let line = line_of(&unreadable);
+        assert!(
+            line.contains("[pid=4000000104 start=unobserved comm=? why=registered_stat_unreadable errno=")
+                && line.contains(" registered=77]"),
+            "{line}"
+        );
+        // The same holds for a stat that is readable but not a stat.
+        std::fs::remove_dir_all(table.join("4000000104")).unwrap();
+        std::fs::create_dir_all(table.join("4000000105")).unwrap();
+        std::fs::write(table.join("4000000105").join("stat"), "garbage").unwrap();
+        let garbled = line_of(&scan("4000000105 78\n"));
+        assert!(
+            garbled.contains("[pid=4000000105 start=unobserved comm=? why=registered_stat_unparseable errno=0 registered=78]"),
+            "{garbled}"
+        );
+        std::fs::remove_dir_all(table.join("4000000105")).unwrap();
+
+        // (b) The peer departs after the decision: the decision's own account is unchanged.
+        let entry = peer_entry_at(&table, 4_000_000_106, "601", &root);
+        let held = scan("4000000106 601\n");
+        let before = line_of(&held);
+        assert!(
+            before.contains("[pid=4000000106 start=601 comm=codex-acp why=cwd_in_project errno=0 registered=601]"),
+            "{before}"
+        );
+        std::fs::remove_dir_all(&entry).unwrap();
+        assert_eq!(line_of(&held), before);
+
+        // (c) The pid is reused after the decision: the successor's start and name never
+        // replace the identity the decision met.
+        let entry = peer_entry_at(&table, 4_000_000_107, "701", &root);
+        let held = scan("4000000107 701\n");
+        let before = line_of(&held);
+        std::fs::write(
+            entry.join("stat"),
+            "4000000107 (other) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 999 0",
+        )
+        .unwrap();
+        std::fs::write(entry.join("comm"), "successor\n").unwrap();
+        let after = line_of(&held);
+        assert_eq!(after, before);
+        assert!(
+            after.contains("start=701 comm=codex-acp") && after.contains("registered=701"),
+            "{after}"
+        );
+        assert!(!after.contains("999") && !after.contains("successor"), "{after}");
+        // A name read under a start identity that has since changed is not trusted.
+        assert_eq!(comm_while(&table, 4_000_000_107, "701"), "?");
+        assert_eq!(comm_while(&table, 4_000_000_107, "999"), "successor");
+        std::fs::remove_dir_all(&entry).unwrap();
+
+        // Whole-table view: a candidate whose start cannot be read keeps its pid and reason
+        // with `start=unobserved` and no `registered` (no registry claim exists).
+        std::fs::remove_file(&registry).unwrap();
+        unreadable_neighbor(&table, 4_000_000_108);
+        let whole = fence_scan(&table, &roots);
+        let line = decision_line("startup", &[], &whole, 1, "system");
+        assert!(
+            line.contains("[pid=4000000108 start=unobserved comm=? why=") && !line.contains("registered="),
+            "{line}"
+        );
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    /// A readable, engine-like peer inside `root` with a `comm` file.
+    fn peer_entry_at(
+        table: &std::path::Path,
+        pid: u32,
+        start: &str,
+        root: &std::path::Path,
+    ) -> std::path::PathBuf {
+        peer_entry(table, pid, start, Some(root));
+        let entry = table.join(pid.to_string());
+        std::fs::write(entry.join("comm"), "codex-acp\n").unwrap();
+        entry
+    }
+
+    /// The registry never lists the table: its peers are found by pid alone, so a table
+    /// directory that can be searched but not listed (mode 0333) changes nothing for a
+    /// registered peer, while the whole-table scan of it fails.
+    #[test]
+    fn a_registry_scan_never_lists_the_process_table() {
+        let scratch =
+            std::env::temp_dir().join(format!("engine-nolist-{}", crate::identity().unwrap()));
+        let root = scratch.join("project");
+        let table = fixture::engine_proc(&root);
+        peer_entry(&table, 4_000_000_201, "601", Some(&root));
+        let registry = scratch.join("peers");
+        std::fs::write(&registry, "4000000201 601\n").unwrap();
+        let roots = [root.clone()];
+        std::fs::set_permissions(&table, std::fs::Permissions::from_mode(0o333)).unwrap();
+        let mut named = Vec::new();
+        let registered = visit_registered(&registry, &table, &roots, |c| {
+            named.push(c.pid);
+            false
+        });
+        // A user that ignores directory modes (root) can list it anyway.
+        let listable = std::fs::read_dir(&table).is_ok();
+        let whole = visit_table(&table, &roots, |_| false);
+        std::fs::set_permissions(&table, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(registered.unwrap(), false);
+        assert_eq!(named, [4_000_000_201]);
+        assert_eq!(whole.is_ok(), listable);
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    /// An excluded neighbor that no read of the whole table could rule out (every file
+    /// of it unreadable) cannot hold either real decision, startup or recheck, once the
+    /// scan takes its candidates from the registry; the same table without the registry
+    /// does fence on it. Only scratch files: no process of the host is involved.
+    #[test]
+    fn an_excluded_unreadable_neighbor_cannot_hold_startup_or_recheck() {
+        use cortex_core::{OpenMode, Store};
+        let root =
+            std::env::temp_dir().join(format!("engine-neighbor-{}", crate::identity().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = Store::open(
+            crate::native_runtime::key(&root).unwrap(),
+            OpenMode::Initialize,
+        )
+        .unwrap();
+        let table = fixture::engine_proc(&root);
+        unreadable_neighbor(&table, 4_000_000_301);
+        let open = [("t".to_owned(), "a".to_owned())];
+        let decide = |decision: &str| {
+            store
+                .write(|db| no_engine_process_tx(db, &root, &table, decision, &open))
+                .unwrap()
+        };
+        // The whole-table scan has no way to rule the neighbor out: both decisions fence.
+        assert!(!decide("startup") && !decide("recheck"));
+        // The registry names nobody: the neighbor is not looked at, both decisions clear.
+        std::fs::write(table.join(".peer-registry"), "").unwrap();
+        assert!(decide("startup") && decide("recheck"));
+        // A registered peer that is really there still holds both, and only that peer.
+        peer_entry(&table, 4_000_000_302, "701", Some(&root));
+        std::fs::write(table.join(".peer-registry"), "4000000302 701\n").unwrap();
+        assert!(!decide("startup") && !decide("recheck"));
+        let fence = fence_scan(&table, std::slice::from_ref(&root));
+        assert_eq!(fence.holders.iter().map(|h| h.candidate.pid).collect::<Vec<_>>(), [4_000_000_302]);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2195,7 +2960,7 @@ done
         }
     }
 
-    async fn restart_unregistered_worker(opaque: bool) {
+    async fn restart_unregistered_worker(opaque: bool, excluded_neighbor: bool) {
         let root =
             std::env::temp_dir().join(format!("restart-worker-{}", crate::identity().unwrap()));
         std::fs::create_dir(&root).unwrap();
@@ -2233,6 +2998,12 @@ done
             let cwd = entry.join("cwd");
             std::fs::remove_file(&cwd).unwrap();
             std::fs::write(cwd, "not a symlink").unwrap();
+        }
+        if excluded_neighbor {
+            // A neighbor no read of the whole table could rule out, which the registry
+            // (naming nobody) leaves unlooked-at: startup recovery decides without it.
+            unreadable_neighbor(&proc_root, 4_000_000_401);
+            std::fs::write(proc_root.join(".peer-registry"), "").unwrap();
         }
         runtime.recover_from(&proc_root).await.unwrap();
         if !opaque {
@@ -2315,12 +3086,19 @@ done
 
     #[tokio::test(flavor = "multi_thread")]
     async fn restart_unregistered_worker_with_proven_exit_provisions_exact_replacement() {
-        restart_unregistered_worker(false).await;
+        restart_unregistered_worker(false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn restart_unregistered_worker_with_opaque_peer_fences_without_replacement() {
-        restart_unregistered_worker(true).await;
+        restart_unregistered_worker(true, false).await;
+    }
+
+    /// The startup decision, end to end, with an excluded unreadable neighbor in the
+    /// table: the replacement is provisioned exactly as with a clean table.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restart_unregistered_worker_ignores_an_excluded_unreadable_neighbor() {
+        restart_unregistered_worker(false, true).await;
     }
 
     #[tokio::test]

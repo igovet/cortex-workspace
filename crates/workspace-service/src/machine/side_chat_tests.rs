@@ -406,6 +406,62 @@ async fn the_context_is_bounded_and_filters_credential_like_lines() {
     f.stop().await;
 }
 
+#[tokio::test]
+async fn answered_owner_questions_reach_the_side_chat_context() {
+    let f = Fixture::new("owner-answers").await;
+    let task = f.task("Release handoff").await;
+    let runtime = f.service.state.lock().await.native[&f.project].clone();
+    let (project, task_key) = (f.project.clone(), task.clone());
+    runtime
+        .host
+        .executor
+        .publication(move |store| {
+            let command = json!({"protocol":{"major":1,"minor":8},"requestId":"oa-start",
+                "projectId":project,"actorId":crate::actor(),"operation":"tasks.start","target":task_key,
+                "expectedVersion":"1","ownerEpoch":null,"payload":{}});
+            let started =
+                cortex_core::workspace::start_native(store, &project, &crate::actor(), &command)?;
+            let task = started["task"].as_str().unwrap();
+            store.write(|db| {
+                db.execute(
+                    "INSERT INTO pending_questions(id,task_id,dedup_key,text,status,answer_text,answer_source,created_at,answered_at)
+                     VALUES ('q_answered',?1,'k1','May the local release build count as ready?','answered',
+                        'Accept the local release build','owner','2026-12-06T14:00:00Z','2026-12-06T14:05:00Z')",
+                    [task],
+                )?;
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    let mut git = Git::for_service(&crate::Config {
+        runtime_dir: f.base.join("run"),
+        state_dir: f.state.clone(),
+        allowed_root: f.base.clone(),
+        launch: crate::LaunchSpec::bare(),
+        request_timeout: Duration::from_secs(5),
+        shutdown_timeout: Duration::from_millis(150),
+        event_capacity: 128,
+    })
+    .local_draft();
+    let assembled = assemble(&f.root, &f.state, &f.project, &task, &mut git)
+        .await
+        .unwrap();
+    assert!(
+        assembled.context.contains("<owner_answers>")
+            && assembled.context.contains("ALREADY ANSWERED")
+            && assembled
+                .context
+                .contains("Answer: Accept the local release build"),
+        "{}",
+        assembled.context
+    );
+    f.stop().await;
+}
+
 #[test]
 fn history_keeps_the_newest_entries_and_only_its_own_task() {
     let base = std::env::temp_dir().join(format!("cw-side-chat-cap-{}", std::process::id()));

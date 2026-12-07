@@ -3,7 +3,7 @@ import { engineLabel, ENGINE_KEYS, orderedEfforts, resolveEffort } from "./catal
 import { pathMissing } from "./mcp";
 import { coordinatorAllowed, coordinatorEntry, modelLabel, notOffered, profileConstrained, type PreviewContext } from "./routing-rules";
 
-export const SURFACE_LABELS: Record<SurfaceKey | "connections", string> = { routing: "routing rules", user_defaults: "defaults", auxiliary_models: "auxiliary models", project_ceiling: "project ceiling", mcp_servers: "MCP servers", connections: "connections" };
+export const SURFACE_LABELS: Record<SurfaceKey | "connections", string> = { routing: "routing rules", user_defaults: "defaults", auxiliary_models: "auxiliary models", model_availability: "model availability", project_ceiling: "project ceiling", mcp_servers: "MCP servers", connections: "connections" };
 export const PROFILE_SECTION_LABELS: Record<ProfileSection, string> = { routing: "routing", defaults: "defaults and ceiling", mcp: "MCP usage policy", sessions: "session limits" };
 export const PROFILE_SECTIONS = Object.keys(PROFILE_SECTION_LABELS) as ProfileSection[];
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -58,7 +58,8 @@ export function machineDefaults(machine: Machine): { settings: TaskSettings; che
   const entry = engine ? machine.config.catalogue[engine].models.find(m => (m.routeId ?? m.id) === model) : undefined;
   const allowed = engine && entry ? coordinatorAllowed(machine.config.surfaces.routing, engine, entry.id, entry.efforts) : null;
   const effort = resolveEffort(machineEffort(machine), "", allowed?.length ? allowed : entry?.efforts);
-  return { settings: { model, effort, mode: d.mode, language: d.language }, checkout: d.checkout };
+  // Auto saved as the default replaces the concrete model for new tasks; the picked model stays as the manual route.
+  return { settings: { model, effort, mode: d.mode, language: d.language, ...(d.autoCoordinator ? { coordinator: { ...d.autoCoordinator, mode: "auto" as const } } : {}) }, checkout: d.checkout };
 }
 /**
  * The levels this model reports. Max stays for light work. An unknown model gets a list that says it was not observed. With

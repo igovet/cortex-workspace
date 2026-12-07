@@ -23,6 +23,7 @@ pub const PAYLOAD_ENTRIES: &[&str] = &[
     "agent-sources",
     "assets",
     "policy",
+    "scripts/expect-failure.sh",
     "report-templates",
     "integrations",
     "package-identity.json",

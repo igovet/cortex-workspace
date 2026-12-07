@@ -125,6 +125,15 @@ fn environmental_verifier_outcomes_are_classified_and_real_failures_stay_failure
     assert_eq!(verifier_environment(&full, false), Some("disk_full"));
     let killed = json!({"complete":false,"exit_code":null,"output_truncated":false,"stdout":"Running 246 tests using 1 worker\n","stderr":""});
     assert_eq!(verifier_environment(&killed, false), Some("incomplete"));
+    // The kernel stopped it inside its own memory budget (the runtime's budgeted
+    // slice): the host ran out, so it is rerun and then waited on, never replanned,
+    // whether the shell reported a signal or a plain 137.
+    for oom in [
+        json!({"complete":false,"exit_code":null,"failure":"command_out_of_memory"}),
+        json!({"complete":false,"exit_code":137,"failure":"command_out_of_memory"}),
+    ] {
+        assert_eq!(verifier_environment(&oom, false), Some("out_of_memory"));
+    }
     let refused = json!({"complete":true,"exit_code":1,"output_truncated":false,"stderr":" Image bsd-test-db Built \n",
         "stdout":"not ok 1 - real Nest boundary\n  error: 'connect ECONNREFUSED 127.0.0.1:32770'\n  code: 'ECONNREFUSED'\n"});
     // Without a worker's identical pass on the same bytes this is a real failure.
@@ -596,6 +605,62 @@ fn identical_verification_failures_share_a_failure_key_across_rungs() {
     assert_eq!(keys[0], keys[2]);
     assert_ne!(keys[0], keys[3], "another exit is another failure");
     assert_eq!(keys[0].len(), 64);
+}
+
+/// The retained output of a failed verification command, as the native verifier stores it.
+fn retain_output(s: &Store, key: &str, stdout: &str) {
+    s.write(|db| {
+        db.execute(
+            "INSERT INTO runtime_requests(task_id,actor,request_key,operation,digest,result_json) VALUES ('t','native-verifier-output',?,'native_command_output','d',?)",
+            (
+                format!("out-{key}"),
+                json!({"tool_call_ref":key,"observation":{"stdout":stdout,"stderr":""}}).to_string(),
+            ),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Cortex store t_80f7351c: the same scenario failed a second time and the task went
+/// back to planning for another fix. Now the second failure of one scenario (whatever its
+/// process id and duration) owes a diagnosis; another test of the same command does not.
+#[test]
+fn a_repeated_failing_scenario_owes_a_diagnosis_and_another_test_does_not() {
+    let out = |test: &str, pid: u32, secs: &str| {
+        format!("test {test} ... FAILED\nthread '{test}' ({pid}) panicked at src/a.rs:1:1:\nassertion failed: worker {pid} alive\nStep 1: exit=101, {secs}s\n")
+    };
+    let (_p, s, o, e) = setup();
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET state='VERIFYING' WHERE task_id='t'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    retain_output(&s, "g1", &out("native::restart_recovers", 3829438, "231.17"));
+    verify(&s, &o, &e, "g1", 1);
+    assert!(events(&s, "VERIFICATION_DIAGNOSIS_REQUIRED").is_empty());
+    reverify(&s, false);
+    // Another test fails in the same command: still no diagnosis.
+    retain_output(&s, "g2", &out("auto::journey_reroutes", 51, "84.5"));
+    verify(&s, &o, &e, "g2", 1);
+    assert!(events(&s, "VERIFICATION_DIAGNOSIS_REQUIRED").is_empty());
+    reverify(&s, false);
+    // The first scenario again, with another process id and duration.
+    retain_output(&s, "g3", &out("native::restart_recovers", 1177, "313.69"));
+    verify(&s, &o, &e, "g3", 1);
+    let required = events(&s, "VERIFICATION_DIAGNOSIS_REQUIRED");
+    assert_eq!(required.len(), 1);
+    assert!(required[0]["scenarios"][0]
+        .as_str()
+        .unwrap()
+        .contains("native::restart_recovers"));
+    let failed = events(&s, "VERIFICATION_FAILED");
+    assert_eq!(failed.len(), 3);
+    assert!(failed[0]["failure_scenarios"].is_array());
+    assert_eq!(state(&s), "PLANNING");
 }
 
 /// Defect 14: the coordinator could resubmit the identical verification on an

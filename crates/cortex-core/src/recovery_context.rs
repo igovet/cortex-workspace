@@ -371,8 +371,75 @@ fn decision(row: Value) -> Value {
             "attempt_id":payload["attempt_id"],"report_ref":payload["result"]["report_ref"],"result":"see current_nodes"}),
         _ => clipped_value(payload, EVENT_PAYLOAD_CHARS),
     };
-    json!({"id":row["id"],"type":row["type"],"payload":compact})
+    let mut out = json!({"id":row["id"],"type":row["type"],"id_readable":false,"payload":compact});
+    let refs = evidence_refs(kind, payload);
+    if !refs.is_empty() {
+        out["evidence"] = json!(refs);
+    }
+    if matches!(kind, "VERIFICATION_FAILED" | "VERIFICATION_PASSED") {
+        out["checks_summary"] = verification_checks_summary(payload);
+    }
+    out
 }
+/// What the coordinator can read about an event, as typed references: each names the
+/// tool and its exact argument. The numeric `id` of an event is only a correlation id
+/// (`id_readable:false`); no tool resolves it.
+fn evidence_refs(kind: &str, payload: &Value) -> Vec<Value> {
+    fn is_report_id(s: &str) -> bool {
+        s.len() == 14
+            && s.starts_with("r_")
+            && s[2..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+    fn walk(v: &Value, depth: usize, out: &mut Vec<Value>) {
+        if depth > 3 || out.len() >= 4 {
+            return;
+        }
+        match v {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    match (k.as_str(), v.as_str()) {
+                        ("report_ref" | "previous_report" | "report_id" | "report", Some(id))
+                            if is_report_id(id) =>
+                        {
+                            let r = json!({"tool":"read_report","report_id":id});
+                            if !out.contains(&r) {
+                                out.push(r);
+                            }
+                        }
+                        ("large_output_id", Some(id)) if id.starts_with("lo_") => {
+                            let r = json!({"tool":"read_large_output","large_output_id":id});
+                            if !out.contains(&r) {
+                                out.push(r);
+                            }
+                        }
+                        _ => walk(v, depth + 1, out),
+                    }
+                }
+            }
+            Value::Array(list) => list.iter().take(8).for_each(|v| walk(v, depth + 1, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(payload, 0, &mut out);
+    if kind == "VERIFICATION_FAILED" {
+        // The runtime's own output is not readable from a worker channel; the bounded
+        // failed commands and excerpt are carried inline.
+        out.push(json!({"inline":"verification_failure","note":"failed commands and diagnostics of the latest unresolved failure are in the verification_failure section"}));
+    }
+    out
+}
+/// Bounded command outcomes of a verification event, readable directly in the context.
+fn verification_checks_summary(payload: &Value) -> Value {
+    json!(payload["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(8)
+        .map(|c| json!({"argv":clipped_value(&c["argv"],120),"exit_code":c["exit_code"]}))
+        .collect::<Vec<_>>())
+}
+const EVENT_REFERENCE_GUIDE: &str = "The numeric id of an entry in retained_decisions (and of every runtime event) is a correlation id only: id_readable is false and no read tool accepts it, so never pass it to read_source. Readable evidence is listed in an entry's evidence array, each with its tool and exact argument: {tool:read_report,report_id}, {tool:read_large_output,large_output_id}. read_source takes only a source_ref from list_sources, an answered-question ref from list_sources, or a constraint id followed by :constraint (steering:<n>:constraint for owner steering). An inline marker names a section of this context that already carries the bounded evidence.";
 /// The latest failed runtime verification not followed by a passing one: its revision,
 /// failed commands and the excerpt of what failed
 /// (`completion::verification_diagnostics`). The runtime's full output is not readable
@@ -422,6 +489,7 @@ fn verification_failure(db: &Connection, task: &str) -> CoreResult<Value> {
         .collect();
     Ok(
         json!({"event":id,"revision":failed["revision"],"failed_commands":commands,"diagnostics":diagnostics,
+        "diagnosis_required":crate::lifecycle::diagnosis::coordinator_view(db, task)?,
         "note":"what the runtime's own verification found; the full verifier output is the runtime's record and not readable from a worker channel. Start from these lines instead of rerunning the whole suite."}),
     )
 }
@@ -465,6 +533,23 @@ fn plan_summary(db: &Connection, task: &str, plan: Option<&str>) -> CoreResult<V
             summary["outcomes_verification_order"] = json!("Keep after_verification=true on those deferred outcomes until the runtime records that the preparation passed verification. Delivery remains pending.");
         }
     }
+    // Outcomes the independent review of the plan in force approved as delivered: a
+    // replacement plan may carry each forward (`plan.carried_outcomes`) instead of
+    // listing it in a task's delivers, and needs a delivering task only for new work.
+    let carryable = crate::lifecycle::plan::carry_forward_candidates(db, task)?;
+    if !carryable.is_empty() {
+        summary["carry_forward_available"] = json!(carryable
+            .iter()
+            .map(|c| json!({"id":c["id"],"report_ref":c["report_ref"]}))
+            .collect::<Vec<_>>());
+        summary["carry_forward_note"] = json!(CARRY_FORWARD_NOTE);
+    }
+    if let Some(carried) = plan
+        .get(crate::lifecycle::plan::CARRIED)
+        .filter(|c| c.as_array().is_some_and(|a| !a.is_empty()))
+    {
+        summary["carried_outcomes"] = carried.clone();
+    }
     // The verification commands the next plan owes, verbatim (never clipped): a plan that
     // leaves one out gets it appended by the runtime, so reading them is never required.
     let required = crate::lifecycle::plan::required_verification_view(db, task)?;
@@ -474,6 +559,7 @@ fn plan_summary(db: &Connection, task: &str, plan: Option<&str>) -> CoreResult<V
     }
     Ok(summary)
 }
+const CARRY_FORWARD_NOTE: &str = "outcomes the latest independent review of the plan in force approved as delivered, each with that review's exact report_ref. A replacement plan may list them in plan.carried_outcomes ([{\"id\":...,\"report_ref\":...}]) instead of a task's delivers; only new work needs a delivering task. A carried outcome stays part of the goal: the new plan's own independent review and the final verification still judge it, and an entry that does not match this list is refused (plan_carry_forward_unbound)";
 /// Size above which deferral reasons in `plan_summary.outcomes` are shortened.
 const OUTCOME_BUDGET: usize = 40_000;
 const OUTCOMES_NOTE: &str = "the goal outcomes of the plan in force, verbatim. A new plan (replan, continuation or steering amendment) keeps every one with the same id: repeat its exact statement, or send only {\"id\":...} (plus deferred when no task delivers it) and the runtime fills the recorded statement. A changed statement is refused (plan_outcome_dropped); add a new outcome instead. deferred_by \"runtime\" marks an outcome the runtime kept after a plan dropped it: like every outcome it is still owed, and the task completes only when a final result reports it done or the owner closes the task as is";
@@ -542,7 +628,7 @@ pub fn snapshot_for(
     let mut decisions_f = fetch_decisions(db, task, rows_for(DECISION_BUDGET))?;
     decisions_f.newest_first = decisions_f.newest_first.into_iter().map(decision).collect();
     let decisions = clip("retained_decisions", decisions_f, DECISION_BUDGET,
-        "state, plan, nodes, questions and constraints in this capsule are current; older event rows are not restated", n);
+        "state, plan, nodes, questions and constraints in this capsule are current; older event rows are not restated; an event id is a correlation id, read evidence only through an entry's evidence references", n);
     // Owner constraints: the native runtime records each owner message to a working
     // task as a USER_STEERING event (with its deny-write/allow-write paths); stores of
     // the former runtime carry them as task_events rows. Both are listed, newest first.
@@ -701,7 +787,7 @@ pub fn snapshot_for(
     }
     let mut context = json!({"task":task,"owner_epoch":owner,"state":state,"revision":revision,"original_goal":original_goal,
         "owner_decisions_so_far":owner_answers,
-        "retained_user_messages":messages,"retained_decisions":decisions,"constraints":constraints,"questions":questions,
+        "retained_user_messages":messages,"retained_decisions":decisions,"event_reference_guide":EVENT_REFERENCE_GUIDE,"constraints":constraints,"questions":questions,
         "owner_write_denials":denials,"rule_file_protection":rule_files,"environment":environment(db, task)?,"verification_failure":verification_failure(db, task)?,"investigation_only":investigation_only_note(db, task)?,"obstacles":crate::lifecycle::obstacles::capsule(db, task)?,
         "plan_summary":plan_summary(db, task, plan.as_deref())?,"current_nodes":nodes,"sources":sources,"attempts":attempts,
         "unresolved_commands":unresolved,"command_events_not_restated":command_events.min(COMMAND_EVENT_COUNT_LIMIT),

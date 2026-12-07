@@ -74,7 +74,7 @@ export function EditTask(props: { taskId: string; onClose: () => void }) {
       <MessageComposer label="Task description" placeholder="Describe the task. Tag @files or use /skills." text={text()} onText={setText} files={files} mic={mic} off={off()}
         suggest={current() ? { projectId: current()!.task.projectId, taskId: props.taskId, skills: true } : undefined}
         effect="Saves this task only. It does not start work or change its dependencies."
-        route={<RouteBar combined id="edit-task" disabled={off()} settings={settings()} onChange={patch => setSettings({...settings(),...patch})} />}
+        route={<RouteBar combined auto id="edit-task" disabled={off()} settings={settings()} onChange={patch => setSettings({...settings(),...patch})} />}
         sendKey="mod-enter" send={{label:"Save changes",needs:"edit_task",why:why(),go:() => { void save(); }}} />
         <Show when={hasGit()}><label class="fld"><span class="lab">Checkout</span><select class="inp" aria-label="Task checkout" aria-describedby={worktreeOff() ? "edit-worktree-reason" : undefined} disabled={!!off()} value={checkout()} onChange={e => setCheckout(e.currentTarget.value as "main" | "worktree")}>
           <option value="main">Project folder</option><option value="worktree" disabled={!!worktreeOff()}>Separate worktree{initial.checkout.kind === "worktree" && initial.checkout.existingBranch ? ` on ${initial.checkout.existingBranch}` : ""}</option>

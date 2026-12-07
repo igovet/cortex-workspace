@@ -47,6 +47,40 @@ fn spec(mode: &str, engine: EngineKind) -> LaunchSpec {
         confinement: None,
     }
 }
+/// Claude ACP adapter issue: an owner pause stopped the host's reader at once, so the
+/// adapter's last write while it terminated hit a closed pipe (an unhandled EPIPE,
+/// recorded as a crash). The engine now keeps reading stdout until the process is gone.
+#[tokio::test]
+async fn a_deliberate_stop_keeps_stdout_open_until_the_engine_has_gone() {
+    let mut launch_spec = spec("unused", EngineKind::Claude);
+    launch_spec.executable = PathBuf::from("/bin/sh");
+    launch_spec.args = vec![
+        "-c".into(),
+        // On SIGTERM: finish a write to stdout after a short delay, then exit normally.
+        "trap 'sleep 0.3; echo late; echo wrote >&2; exit 0' TERM; while :; do sleep 0.05; done"
+            .into(),
+    ];
+    let engine = Engine::launch(
+        launch_spec,
+        Arc::new(Policy {
+            calls: AtomicUsize::new(0),
+            option: "yes",
+        }),
+    )
+    .await
+    .unwrap();
+    let diagnostics = engine.diagnostics();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    engine.shutdown().await.unwrap();
+    let snapshot = diagnostics.snapshot();
+    assert!(
+        snapshot.stderr_tail.contains("wrote"),
+        "the late write completed: {snapshot:?}"
+    );
+    assert_eq!(snapshot.exit.as_deref(), Some("exit:0"), "{snapshot:?}");
+    assert_eq!(snapshot.transport_close, Some("host_shutdown"));
+}
+
 async fn launch(mode: &str) -> Engine {
     Engine::launch(
         spec(mode, EngineKind::Codex),

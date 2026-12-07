@@ -299,3 +299,11 @@ exclusive access on the same connection. It authenticates the calling channel
 and applies the tool’s existing authorization. Engines decide when they have
 enough information to send multiple requests. If an engine waits for each
 reply, the transport cannot infer the next tool or its arguments.
+
+## Tool rows are never empty
+
+A collapsed tool row in the Conversation, in a worker page and in Work details shows its target (a path, a command, a report) after the icon. A call with no target shows its readable name instead: the role and MCP prefix are removed and underscores become words (`mcp__codebase-memory-mcp__search_graph` reads `Search Graph`). The shared helpers are `readableToolName` (workspace-domain) and `stepWords` (workspace-ui).
+
+## Tool paths are shown from the project root
+
+Every path a tool row draws (Conversation tool groups, worker activity, Work details, batch members, recorded edits, and paths embedded in a command or title) is shown relative to the project root, with no leading slash or project prefix; the project folder itself reads `.`. The roots are the task's checkout, the project folder and every worktree of the project, the longest first. A path outside all of them, a prefix-sibling folder (`/proj-other` next to `/proj`) and any path when no root is known stay as recorded. Recorded output is never rewritten, and a row's tooltip keeps the full path. A very long path is shortened from the middle, keeping its first folder and file name. One helper (`packages/workspace-ui/src/project-paths.ts`) serves every place, so they cannot disagree.

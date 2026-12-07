@@ -70,6 +70,39 @@ pub fn codex_thread_config() -> String {
         .collect();
     serde_json::json!({ "features": features }).to_string()
 }
+/// The one agent a Cortex OpenCode process runs as (OpenCode's `mode` option).
+pub const OPENCODE_AGENT: &str = "cortex";
+/// The configuration every Cortex-launched OpenCode process runs with, passed in
+/// `OPENCODE_CONFIG_CONTENT` (it layers over the owner's own configuration, which
+/// keeps defining their providers and logins).
+///
+/// - One primary agent, [`OPENCODE_AGENT`]: `build`, `plan` and `title` are disabled
+///   and the two built-in agent plugins are removed, so the session's `mode` option
+///   offers only `cortex`. Without it OpenCode offers `build` and `plan`, the
+///   runtime's mode check refuses the start (`restricted_mode_unavailable`) and
+///   every coordinator or worker launch fails before its first turn.
+/// - Every tool call asks (`session/request_permission`, answered by the runtime's
+///   permission bridge); `task`, `question` and `skill` are denied.
+/// - No update check and no sharing.
+///
+/// The agent has no prompt of its own: the role instructions travel in the turn
+/// text. The result is secret-free and carries no path.
+pub fn opencode_config_content() -> String {
+    serde_json::json!({
+        "autoupdate": false,
+        "share": "disabled",
+        "default_agent": OPENCODE_AGENT,
+        "plugin": ["-opencode.agent", "-opencode.plan"],
+        "agent": {
+            OPENCODE_AGENT: {"mode": "primary"},
+            "build": {"disable": true},
+            "plan": {"disable": true},
+            "title": {"disable": true},
+        },
+        "permission": {"*": "ask", "task": "deny", "question": "deny", "skill": "deny"},
+    })
+    .to_string()
+}
 /// An `invalid_arguments` refusal naming the launch field and a static,
 /// secret-free reason (never a path or value).
 pub(crate) fn invalid(field: &str, reason: &'static str) -> Error {
@@ -174,9 +207,12 @@ impl LaunchSpec {
             return Err(invalid("codex_launcher", "engine_not_codex"));
         }
         let mut env = BTreeMap::new();
-        for key in [
-            "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "USER", "LOGNAME",
-        ] {
+        // The temp variables name the project's scratch (`cortex_core::project_tmp`); the
+        // caller never passes the service's own system temp directory.
+        for key in ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "USER", "LOGNAME"]
+            .into_iter()
+            .chain(cortex_core::project_tmp::VARIABLES)
+        {
             if let Some(v) = self.base_environment.get(key) {
                 let v = if key == "PATH" {
                     v.split(':')
@@ -225,9 +261,14 @@ impl LaunchSpec {
         Ok(env)
     }
     /// The environment a launch actually receives: `environment` plus the
-    /// prepared Codex launcher, if any.
+    /// prepared Codex launcher, if any, or OpenCode's Cortex configuration.
     pub fn launch_environment(&self) -> Result<BTreeMap<String, String>> {
         let mut env = self.environment()?;
+        if self.engine == EngineKind::OpenCode {
+            env.insert("OPENCODE_CONFIG_CONTENT".into(), opencode_config_content());
+            env.insert("OPENCODE_DISABLE_PROJECT_CONFIG".into(), "1".into());
+            env.insert("OPENCODE_DISABLE_AUTOUPDATE".into(), "1".into());
+        }
         if let Some(launcher) = &self.codex_launcher {
             let path = launcher.prepare()?;
             env.insert("CODEX_PATH".into(), path.to_string_lossy().into_owned());
@@ -249,6 +290,83 @@ impl LaunchSpec {
 #[cfg(test)]
 mod launch_diagnostics {
     use super::*;
+    /// OpenCode only offers the `cortex` mode the runtime requires when its Cortex
+    /// configuration is passed at launch; without it a session offers `build` and
+    /// `plan` and the start is refused with `restricted_mode_unavailable`.
+    #[test]
+    fn an_opencode_launch_carries_the_cortex_agent_configuration() {
+        let dir = std::env::temp_dir();
+        let data = dir.join(format!("cortex-opencode-env-{}", std::process::id()));
+        let credentials = data.join("opencode");
+        std::fs::create_dir_all(&credentials).unwrap();
+        let spec = |engine| LaunchSpec {
+            engine,
+            executable: std::env::current_exe().unwrap(),
+            args: vec!["acp".into()],
+            cwd: dir.clone(),
+            native_home: data.clone(),
+            credential_directory: credentials.clone(),
+            base_environment: BTreeMap::new(),
+            codex_launcher: None,
+            confinement: None,
+        };
+        let env = spec(EngineKind::OpenCode).launch_environment().unwrap();
+        let config: serde_json::Value =
+            serde_json::from_str(&env["OPENCODE_CONFIG_CONTENT"]).unwrap();
+        assert_eq!(config["default_agent"], OPENCODE_AGENT);
+        assert_eq!(config["agent"][OPENCODE_AGENT]["mode"], "primary");
+        assert_eq!(config["agent"]["build"]["disable"], true);
+        assert_eq!(config["agent"]["plan"]["disable"], true);
+        assert_eq!(
+            config["plugin"],
+            serde_json::json!(["-opencode.agent", "-opencode.plan"])
+        );
+        assert_eq!(config["permission"]["*"], "ask");
+        assert_eq!(config["permission"]["task"], "deny");
+        assert_eq!(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1");
+        assert_eq!(env["OPENCODE_DISABLE_AUTOUPDATE"], "1");
+        // The native data home still selects the owner's own OpenCode login.
+        assert_eq!(env["XDG_DATA_HOME"], data.to_str().unwrap());
+        // Other engines never see OpenCode's configuration.
+        for engine in [EngineKind::Codex, EngineKind::Claude] {
+            let mut other = spec(engine);
+            other.credential_directory = credentials.clone();
+            let env = other.launch_environment().unwrap();
+            assert!(!env.contains_key("OPENCODE_CONFIG_CONTENT"));
+        }
+        std::fs::remove_dir_all(data).unwrap();
+    }
+    /// Every temp-directory variable the caller supplies reaches the engine (they name the
+    /// project's scratch); anything outside the fixed allowlist still does not.
+    #[test]
+    fn the_project_scratch_temp_variables_reach_the_engine() {
+        let dir = std::env::temp_dir();
+        let data = dir.join(format!("cortex-engine-temp-env-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let scratch = "/work/project/.tmp".to_owned();
+        let mut base_environment: BTreeMap<String, String> = cortex_core::project_tmp::VARIABLES
+            .iter()
+            .map(|name| ((*name).to_owned(), scratch.clone()))
+            .collect();
+        base_environment.insert("UNLISTED_TEMP".into(), "/tmp".into());
+        let spec = LaunchSpec {
+            engine: EngineKind::Claude,
+            executable: std::env::current_exe().unwrap(),
+            args: vec![],
+            cwd: dir.clone(),
+            native_home: data.clone(),
+            credential_directory: data.clone(),
+            base_environment,
+            codex_launcher: None,
+            confinement: None,
+        };
+        let env = spec.launch_environment().unwrap();
+        for name in cortex_core::project_tmp::VARIABLES {
+            assert_eq!(env.get(name), Some(&scratch), "{name}");
+        }
+        assert!(!env.contains_key("UNLISTED_TEMP"));
+        std::fs::remove_dir_all(data).unwrap();
+    }
     #[test]
     fn a_missing_executable_names_its_field_without_a_path() {
         let dir = std::env::temp_dir();

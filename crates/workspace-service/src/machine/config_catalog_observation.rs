@@ -8,7 +8,10 @@ pub(super) struct Observation {
     options: Vec<Value>,
     pub(super) models: Vec<Value>,
     pairs: Vec<(String, String)>,
-    levels: BTreeMap<String, Vec<String>>,
+    pub(super) levels: BTreeMap<String, Vec<String>>,
+    /// Each model's context window in tokens, for engines that report it
+    /// (OpenCode's v2 `limit.context`); absent otherwise.
+    pub(super) contexts: BTreeMap<String, u64>,
 }
 impl Observation {
     /// Whether the select option `id` offers `value`.
@@ -109,7 +112,32 @@ pub(super) fn parse(raw: &Value) -> std::result::Result<Observation, String> {
         models,
         pairs,
         levels,
+        contexts: BTreeMap::new(),
     })
+}
+/// An observation made without a session: the OpenCode v2 catalogue. `models` are
+/// `{value, name}` choices, `levels` each model's own effort values (absent or empty:
+/// none), and the one `mode` the process runs in is a route parameter, as an ACP
+/// session's `mode` option would be.
+pub(super) fn from_catalog(
+    models: Vec<Value>,
+    levels: BTreeMap<String, Vec<String>>,
+    contexts: BTreeMap<String, u64>,
+    mode: &str,
+) -> Observation {
+    let mut options = vec![json!({"id":"mode","name":"Session Mode","type":"select","category":"mode",
+        "currentValue":mode,"options":[{"value":mode,"name":mode}]})];
+    if let Some(first) = models.first() {
+        options.push(json!({"id":"model","name":"Model","type":"select","category":"model",
+            "currentValue":first["value"],"options":models}));
+    }
+    Observation {
+        options,
+        models,
+        pairs: vec![("mode".into(), mode.into())],
+        levels,
+        contexts,
+    }
 }
 pub(super) async fn model_efforts(
     peer: &mut Peer,
@@ -221,7 +249,8 @@ pub(super) fn snapshot(r: &Value, mut observation: Observation) -> Result<Value>
         route["id"] = json!(route_id);
         entries.push(json!({"route":route,"connection_id":r["id"],"label":label,"disambiguated_label":label,
             "evidence":evidence,"catalog_snapshot_id":id,"model_name":model["name"],
-            "model_description":model["description"].as_str().filter(|s| !s.is_empty()),"context_window_tokens":null}));
+            "model_description":model["description"].as_str().filter(|s| !s.is_empty()),
+            "context_window_tokens":observation.contexts.get(value)}));
     }
     let mut counts = BTreeMap::<String, usize>::new();
     for e in &entries {

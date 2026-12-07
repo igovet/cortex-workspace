@@ -45,29 +45,86 @@ it("shows the service role label in the plan, worker list and live status", asyn
   expect(document.querySelector(".ws-working")?.textContent).toContain("Waiting for Frontend / UX developer");
   [...document.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.includes("Plan r3: 0 of 2 done"))!.click();
   expect([...document.querySelectorAll(".timeline .node .who")].map(n => n.textContent)).toEqual(["Frontend / UX developer", "Security investigator"]);
-  expect(panel().querySelector(".work-dock-plan")?.textContent).toContain("Check permissions");
-  expect(panel().querySelector(".work-dock-overview")?.textContent).toContain("Plan r3");
+  // The plan lives with the conversation now, not in Work details.
+  expect(panel().querySelector(".work-dock-overview")?.textContent).not.toContain("Plan r3");
+  expect(bar()!.querySelector(".ws-plan-pop-list")?.textContent).toContain("Check permissions");
 });
 
-it("shows one plan heading and keeps the full objective available in Work details", async () => {
-  const title = "Inspect the existing project sources and record the evidence. ".repeat(8).trim();
-  const state = world([worker()]);
-  state.tasks[0].workerPlan = { revision: 1, note: "Initial plan", nodes: [
-    { id: "inspect", title, who: "general", roleLabel: "Architecture + Documentation developer", workerId: "w" },
+const planButton = () => bar()!.querySelector<HTMLButtonElement>(".ws-plan-fab")!;
+const planStep = (i: number) => bar()!.querySelectorAll<HTMLButtonElement>(".ws-plan-pop-step")[i];
+const stepDialog = () => document.querySelector<HTMLDialogElement>('dialog[data-dialog="Plan step"][open]');
+
+it("shows the plan as a button above the composer with its progress and lists the steps with their state", async () => {
+  const state = world([worker({ id: "w", status: "completed", result: { summary: "Page built", checks: [] } as never }), worker({ id: "w2", role: "backend-dev" })]);
+  state.tasks[0].workerPlan = { revision: 2, note: "Page first", nodes: [
+    { id: "ui", title: "Build the page", who: "general", workerId: "w" },
+    { id: "api", title: "Write the API", who: "general", workerId: "w2", dependencies: ["ui"] },
+    { id: "docs", title: "Document it", who: "general", workerId: null },
   ] };
   await mount(state);
+  const button = planButton();
+  // In the bar pinned above the composer: outside the feed, so it never covers a message or the Latest control.
+  expect(document.querySelector(".timeline")!.contains(button)).toBe(false);
+  expect(button.closest(".task-panel > .dock")).not.toBeNull();
+  expect(button.getAttribute("aria-label")).toBe("Plan r2, 1 of 3 done");
+  expect(button.querySelector(".ws-plan-fab-count")?.textContent).toBe("1/3");
+  const pop = document.getElementById(button.getAttribute("popovertarget")!)!;
+  expect(pop.querySelector(".wt-h")?.textContent).toContain("1 of 3 done");
+  expect(pop.textContent).toContain("Page first");
+  expect([...pop.querySelectorAll(".ws-plan-pop-step .st")].map(s => s.textContent)).toEqual(["Done", "Running", "Pending"]);
+  planStep(1).click(); await settle();
+  const dialog = stepDialog()!;
+  expect(dialog.querySelector("h2")?.textContent).toBe("Plan r2 · Step 2");
+  expect(dialog.querySelector('[aria-label="Depends on"]')?.textContent).toContain("Step 1 · Build the page");
+  dialog.querySelector<HTMLButtonElement>('button[aria-label="Close plan step"]')!.click(); await settle();
+  expect(document.activeElement).toBe(button);
+  planStep(0).click(); await settle();
+  expect(stepDialog()!.querySelector('[aria-label="Result"]')?.textContent).toContain("Page built");
+});
+
+it("shows a plan step's whole objective, scope and dependencies, however long, in a scrollable selectable popup", async () => {
+  const sentence = "Coordinator tool-call quality: the coordinator must correct a refused call silently and retry. ";
+  const objective = `${sentence.repeat(60)}Fix: (1) the coordinator never writes chat prose after a tool error; (2) tool calls succeed on the first attempt. END-OF-OBJECTIVE`;
+  expect(objective.length).toBeGreaterThan(5000);
+  const state = world([worker()]);
+  state.tasks[0].workerPlan = { revision: 2, note: "", nodes: [
+    { id: "first", title: "Finish the issues", who: "general", workerId: null },
+    { id: "quality", title: objective, who: "general", workerId: "w", scope: ["crates/cortex-core/**", "docs/**"], dependencies: ["first"] },
+  ] };
+  await mount(state);
+  // The list shows a short line; the popup shows everything.
+  expect(planStep(1).querySelector(".ws-plan-pop-title")!.textContent!.length).toBeLessThanOrEqual(140);
+  planStep(1).click(); await settle();
+  const dialog = stepDialog()!;
+  const body = dialog.querySelector<HTMLElement>(".dlg-b")!;
+  const shown = body.querySelector('[aria-label="Objective"] .ws-plan-step-objective')!.textContent!.replace(/\s+/g, " ").trim();
+  expect(shown).toBe(objective.replace(/\s+/g, " ").trim());
+  expect(shown.endsWith("END-OF-OBJECTIVE")).toBe(true);
+  expect([...body.querySelectorAll('[aria-label="Scope"] code')].map(c => c.textContent)).toEqual(["crates/cortex-core/**", "docs/**"]);
+  expect(body.querySelector('[aria-label="Depends on"]')?.textContent).toContain("Step 1 · Finish the issues");
+  // Nothing clamps the text: no ellipsis and no clipped preview.
+  expect(body.textContent).not.toContain("…");
+  expect(body.classList.contains("ws-plan-step")).toBe(true);
+  // The feed's own plan expansion opens the same full text.
+  dialog.querySelector<HTMLButtonElement>('button[aria-label="Close plan step"]')!.click(); await settle();
+  [...document.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.includes("Plan r2: 0 of 2 done"))!.click(); await settle();
+  document.querySelectorAll<HTMLButtonElement>(".timeline .ws-plan-node")[1].click(); await settle();
+  expect(stepDialog()!.querySelector(".ws-plan-step-objective")!.textContent).toContain("END-OF-OBJECTIVE");
+});
+
+it("keeps Current workers as the last block of Work details, below every fold", async () => {
+  const state = world([worker({ now: "Running the tests", activity: [{ id: "c", kind: "command", text: "cargo test", command: { state: "running" } } as never] })]);
+  state.tasks[0].workerPlan = { revision: 1, note: "", nodes: [{ id: "ui", title: "Build the page", who: "general", workerId: "w" }] };
+  await mount(state);
   await openDetails();
-  const details = panel().querySelector(".work-dock-overview")!;
-  expect(details.textContent?.match(/Plan r1/g)).toHaveLength(1);
-  expect(details.textContent).toContain("Initial plan");
-  const objective = details.querySelector<HTMLButtonElement>(".work-plan-step")!;
-  objective.focus();
-  objective.click(); await settle();
-  const dialog = document.querySelector<HTMLDialogElement>('dialog[data-dialog="Plan step"][open]')!;
-  expect(dialog.querySelector("h2")?.textContent).toBe("Plan r1 · Step 1");
-  expect(dialog.querySelector(".dlg-b")?.textContent).toBe(title);
-  dialog.querySelector<HTMLButtonElement>("button")!.click(); await settle();
-  expect(document.activeElement).toBe(objective);
+  const overview = panel().querySelector(".work-dock-overview")!;
+  const workers = overview.querySelector(".work-now-workers")!;
+  const folds = overview.querySelector(".work-folds")!;
+  expect(workers).not.toBeNull();
+  expect(folds.compareDocumentPosition(workers) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  const blocks = [...overview.querySelectorAll(".ins-sec, .work-folds")].filter(e => !e.closest(".work-folds") || e === folds);
+  expect(blocks.at(-1)).toBe(workers);
+  expect(overview.textContent).not.toContain("Plan r1");
 });
 
 it("shows a role id without hyphens, as a readable name, wherever a worker is named", async () => {
@@ -101,13 +158,11 @@ it("keeps a plan pinned above the composer before a worker has started", async (
     revision: 3, note: "", nodes: [{ id: "ui", title: "Build the page", who: "frontend-dev", roleLabel: "frontend-dev", workerId: null }],
   };
   await mount(state);
-  const open = bar()?.querySelector(".ws-team-all");
-  expect(open?.getAttribute("aria-label")).toBe("Task plan");
-  expect(open?.textContent?.trim()).toBe("Plan");
+  expect(bar()?.querySelector(".ws-team-all")).toBeNull();
+  expect(planButton().textContent).toBe("Plan0/1");
   expect(bar()?.closest(".task-panel > .dock")).not.toBeNull();
-  await openDetails();
-  expect(panel().querySelector(".work-dock-plan li")?.textContent).toContain("Build the page");
-  expect(panel().querySelector(".work-dock-worker")).toBeNull();
+  expect(planStep(0).textContent).toContain("Build the page");
+  expect(planStep(0).textContent).toContain("Pending");
 });
 
 it("pins one worker's bar above the composer, outside the feed's scroller, naming who works now", async () => {

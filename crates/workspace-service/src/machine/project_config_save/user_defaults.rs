@@ -311,6 +311,22 @@ fn workspace(config: &crate::Config, value: &Value) -> Result<(Option<Vec<u8>>, 
     for (key, default) in [("mode", "guarded"), ("checkout", "main")] {
         doc[key] = value.get(key).cloned().unwrap_or(json!(default));
     }
+    // Auto as the default coordinator mode for new tasks. Absent or null removes it; a malformed choice is refused.
+    match value.get("autoCoordinator") {
+        None | Some(Value::Null) => {
+            doc.as_object_mut().unwrap().remove("auto_coordinator");
+        }
+        Some(auto) => {
+            let strategy = auto["strategy"].as_str().filter(|s| ["fast", "balanced", "quality"].contains(s));
+            let (Some(strategy), Some(escalation)) = (strategy, auto["adaptiveEscalation"].as_bool()) else {
+                return Err(refuse(
+                    "invalid_user_defaults",
+                    "The default Auto mode needs a strategy of fast, balanced or quality and an adaptive escalation flag.",
+                ));
+            };
+            doc["auto_coordinator"] = json!({"strategy":strategy,"adaptiveEscalation":escalation});
+        }
+    }
     Ok((before, encode(&doc, true)))
 }
 pub(crate) fn save(config: &crate::Config, params: &Value) -> Result<Value> {

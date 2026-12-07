@@ -12,6 +12,7 @@ The product contains no Python. The Python runtime (`src/`), its tests, `.venv` 
 - `crates/workspace-protocol`: the Workspace wire contract; its schema is `crates/workspace-protocol/schema/workspace.json`.
 - `crates/workspace-remote`: embedded remote access over `iroh` (host and client halves, pairing links, paired-device registry, tunnel); the host runs inside the Workspace service and is off by default. `crates/workspace-service/src/remote.rs` and `remote_policy.rs` hold its owner-only methods and the closed allowlist of what a paired device may call.
 - `crates/workspace-client`: the machine-service bridge and request allowlist shared by the desktop shell and the Android app (`apps/cortex-workspace-android`).
+- `crates/workspace-slint-ui`: the shared Slint UI (`.slint` sources and Rust glue) of the native Workspace clients; it selects no Slint backend or renderer. `apps/cortex-workspace-slint-desktop` is the native desktop binary (winit backend) and `apps/cortex-workspace-slint-android` the Android `cdylib` with `android_main` (a plain library on the Linux host). They are built in parallel with the Tauri clients until every screen is ported (ADR 0015 in `docs/cortex-workspace/adr/`).
 - `crates/cortex-acp`: the ACP stdio ingress (`cortex-acp`).
 - `crates/cortex-paseo-tools`: the Paseo store readers, Settings, setup and dev tooling (`scripts/cortex-paseo-tools.sh`).
 - `crates/cortex-xtask`: generators, package stamp, pins check, bounded test runner, build driver and the installed real-input gate (`scripts/cortex-xtask.sh`).

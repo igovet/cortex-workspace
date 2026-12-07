@@ -54,7 +54,7 @@ const go = async (text: string) => { (all('nav[aria-label="Settings"] a.snav').f
 const frames = () => new Promise(resolve => setTimeout(resolve, 60));
 const current = () => all('nav[aria-label="Settings"] .snav.sub[aria-current="page"]').map(a => a.textContent);
 
-const SECTIONS = ["Defaults", "Coordinator models", "Models", "Engines and models", "Project ceiling", "Routing", "Auxiliary models", "Profiles", "MCP servers", "Connections"];
+const SECTIONS = ["Defaults", "Coordinator models", "Models", "Engines and models", "Project ceiling", "Routing", "Auxiliary models", "Availability", "Profiles", "MCP servers", "Connections"];
 
 describe("orchestration settings, organised as the Cortex settings panel", () => {
   it("lists the sections in the panel's order and opens Defaults on the bare route", async () => {
@@ -73,7 +73,7 @@ describe("orchestration settings, organised as the Cortex settings panel", () =>
       ["orchestration/defaults", "Defaults", "Defaults"], ["orchestration/coordinator", "Coordinator models", "Coordinator models"], ["orchestration/models", "Models", "Models"], ["orchestration/engines", "Engines and models", "Engines and models"],
       ["orchestration/ceiling", "Project ceiling", "Project ceiling"], ["orchestration/routing?tab=quota", "Routing", "Routing"], ["orchestration/effective", "Route preview", "Routing"],
       ["orchestration/policy", "Defaults", "Defaults"], ["orchestration/tools", "MCP servers", "MCP servers"], ["orchestration/profiles", "Profiles", "Profiles"],
-      ["orchestration/auxiliary", "Auxiliary models", "Auxiliary models"],
+      ["orchestration/auxiliary", "Auxiliary models", "Auxiliary models"], ["orchestration/availability", "Availability", "Availability"],
       ["orchestration/files", "Files and sources", "Routing"], ["connections", "Connections", "Connections"],
     ];
     for (const [path, heading, selected] of cases) {
@@ -130,6 +130,32 @@ describe("orchestration settings, organised as the Cortex settings panel", () =>
     s.receipt(true);
     await settled();
     expect(bar()).toContain("Saved on This machine.");
+  });
+
+  it("Defaults: Auto routing is kept as the default of new tasks, with its strategy and escalation, and Off removes it", async () => {
+    const s = await open(`${M}/orchestration/defaults`);
+    const strategy = (text: string) => all<HTMLButtonElement>('[aria-label="Auto routing for new tasks"] button').find(b => b.textContent === text)!;
+    expect(strategy("Off").getAttribute("aria-current")).toBe("true");
+    expect($('[aria-label="Adaptive escalation for new tasks"]')).toBeNull();
+    strategy("Quality").click();
+    await settled();
+    expect(bar()).toContain("1 unsaved change in defaults");
+    $<HTMLInputElement>('[aria-label="Adaptive escalation for new tasks"]')!.click();
+    await settled();
+    button("Save defaults on This machine")!.click();
+    await settled();
+    expect((last(s).value as UserDefaults).autoCoordinator).toEqual({ mode: "auto", strategy: "quality", adaptiveEscalation: false });
+  });
+
+  it("Defaults: turning Auto routing Off removes the saved default", async () => {
+    const s = await open(`${M}/orchestration/defaults`, world(c => { c.surfaces.user_defaults.autoCoordinator = { mode: "auto", strategy: "fast", adaptiveEscalation: true }; }));
+    const strategy = (text: string) => all<HTMLButtonElement>('[aria-label="Auto routing for new tasks"] button').find(b => b.textContent === text)!;
+    expect(strategy("Fast").getAttribute("aria-current")).toBe("true");
+    strategy("Off").click();
+    await settled();
+    button("Save defaults on This machine")!.click();
+    await settled();
+    expect((last(s).value as UserDefaults).autoCoordinator ?? null).toBeNull();
   });
 
   it("Defaults: clearing an exact route restores its Codex coordinator", async () => {
@@ -530,7 +556,7 @@ describe("orchestration settings, for assistive technology", () => {
     expect($('[aria-labelledby="set-coord-h"] .st')?.textContent).toContain("This model has no tier in Models, so it cannot coordinate.");
     all<HTMLButtonElement>('#m-def-model [role="menuitem"]').find(b => b.textContent?.startsWith("Sonnet"))!.click();
     await settled();
-    expect(all('[aria-labelledby="set-coord-h"] .seg button').map(b => b.textContent)).toEqual(["Extra high"]);
+    expect(all('[aria-labelledby="set-coord-h"] [aria-label="Effort"] button').map(b => b.textContent)).toEqual(["Extra high"]);
     expect(options().map(o => o[0])).toEqual(["Opus", "Sonnet"]);
   });
 
@@ -602,7 +628,7 @@ describe("orchestration settings, for assistive technology", () => {
     expect(document.body.textContent).toContain("Sonnet (Standard)");
     all<HTMLButtonElement>('#m-def-model [role="menuitem"]').find(b => b.textContent?.startsWith("Sonnet"))!.click();
     await settled();
-    expect(all('[aria-labelledby="set-coord-h"] .seg button').map(b => b.textContent)).toEqual(["High", "Extra high"]);
+    expect(all('[aria-labelledby="set-coord-h"] [aria-label="Effort"] button').map(b => b.textContent)).toEqual(["High", "Extra high"]);
   });
 
   it("puts each group heading right under the page title, at level 2", async () => {

@@ -124,15 +124,31 @@ impl Runtime {
     /// (preferably another engine or account), recorded as
     /// `NATIVE_COORDINATOR_ESCALATED`. Later coordinator turns of the task use it
     /// until the owner chooses a model again. `None` when no other model qualifies.
+    ///
+    /// An Auto task never takes the manual alternate below: the route that just
+    /// failed (`current`) is ruled out and the shared availability decision picks
+    /// the cheapest route that keeps the task's requirement among the allowed
+    /// routes no retained hold applies to (`recover_auto_route`). When none does,
+    /// the answer is `None` and the caller stops with its own explicit reason.
     pub(crate) async fn escalate_coordinator(
         &self,
         task: &str,
         current: &SessionRoute,
         reason: &str,
     ) -> CoreResult<Option<SessionRoute>> {
+        match self
+            .recover_auto_route(task, Some((current, reason)))
+            .await?
+        {
+            escalation::Recovery::Moved(route) => return Ok(Some(route)),
+            escalation::Recovery::Stopped => return Ok(None),
+            escalation::Recovery::NotAuto => {}
+        }
+        // Even a manual task's alternate never lands on a route a retained hold applies to.
+        let (holds, _) = self.read_holds().await?;
         let Some(pin) = self
             .routes
-            .alternate_coordinator_pin(&self.host.root, current)?
+            .alternate_coordinator_pin_held(&self.host.root, current, &holds)?
         else {
             return Ok(None);
         };
@@ -227,6 +243,13 @@ impl Runtime {
         let peer_coordination = matches!(role, SessionRole::PeerCoordination { .. });
         let coordinator =
             active_steering || owner_decision || matches!(role, SessionRole::Coordinator);
+        // The one safe checkpoint of an Auto task's route: before this turn's session
+        // exists, never inside a running turn.
+        let route_note = if matches!(role, SessionRole::Coordinator) {
+            self.route_checkpoint(task).await
+        } else {
+            None
+        };
         if coordinator {
             route = self.coordinator_route(task, Some(route)).await?;
             if owner_decision {
@@ -242,11 +265,18 @@ impl Runtime {
                 .await
                 .map_err(|_| CoreError::Refused("native_host_closed"))??
             {
+                // An automatic coordinator starts on a route no retained hold applies to,
+                // not only one with quota left (a sprint member's route was chosen at
+                // materialization, possibly before a hold arrived).
+                let (holds, _) = self.read_holds().await?;
                 self.routes
-                    .automatic_coordinator_health(&self.host.root, &route)?;
+                    .automatic_coordinator_health_held(&self.host.root, &route, &holds)?;
             }
         }
         let mut prompt = prompt.to_owned();
+        if let Some(note) = route_note {
+            prompt.push_str(&format!("\n\n{note}"));
+        }
         if matches!(role, SessionRole::Coordinator) && self.host.workspace_state.is_some() {
             let t = task.to_owned();
             let contract = self

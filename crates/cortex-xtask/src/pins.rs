@@ -16,6 +16,77 @@ const DESKTOPS: [&str; 2] = [DESKTOP, "prototypes/cortex-workspace/desktop"];
 const EDITOR: &str = "packages/workspace-ui";
 const EDITOR_SCOPES: [&str; 2] = ["@codemirror/", "@lezer/"];
 
+/// Native Slint stack (ADR 0015): the shared UI library, the desktop binary and the Android cdylib.
+const SLINT_MEMBERS: [&str; 3] = [
+    "crates/workspace-slint-ui",
+    "apps/cortex-workspace-slint-desktop",
+    "apps/cortex-workspace-slint-android",
+];
+/// Crates that must carry a reviewed exact pin and be declared by a workspace manifest.
+const SLINT_PINS: [&str; 9] = [
+    "slint",
+    "slint-build",
+    "i-slint-backend-testing",
+    "fontique",
+    "zbus",
+    "android-activity",
+    "jni",
+    "android_logger",
+    "log",
+];
+/// Pins that must equal the `slint` pin; the rest of the family is checked in the lock.
+const SLINT_FAMILY_PINS: [&str; 2] = ["slint-build", "i-slint-backend-testing"];
+
+fn is_slint_family(name: &str) -> bool {
+    name == "slint" || name.starts_with("slint-") || name.starts_with("i-slint-")
+}
+
+/// The Slint pins are reviewed exact versions, declared by a manifest, present in the lock, and
+/// the whole Slint crate family in the lock moves with the `slint` pin.
+fn check_slint(
+    pins: &Value,
+    locked: &BTreeSet<(String, String)>,
+    declared: &BTreeSet<String>,
+    members: &[&str],
+    defaults: &[&str],
+    errors: &mut Vec<String>,
+) {
+    for member in SLINT_MEMBERS {
+        if !members.contains(&member) || defaults.contains(&member) {
+            errors.push(format!(
+                "{member}: Slint crate must be a workspace member but not a default member"
+            ));
+        }
+    }
+    for name in SLINT_PINS {
+        let Some(pin) = pins.get(name).and_then(Value::as_str).filter(|v| version_pin(v)) else {
+            errors.push(format!("{name}: Slint stack requires a reviewed exact x.y.z pin"));
+            continue;
+        };
+        if !locked.contains(&(name.to_string(), pin.to_string())) {
+            errors.push(format!("{name}: reviewed pin missing from Cargo.lock"));
+        }
+        if !declared.contains(name) {
+            errors.push(format!("{name}: reviewed pin is not declared by any workspace manifest"));
+        }
+    }
+    let Some(slint) = pins.get("slint").and_then(Value::as_str) else {
+        return;
+    };
+    for name in SLINT_FAMILY_PINS {
+        if pins.get(name).and_then(Value::as_str) != Some(slint) {
+            errors.push(format!("{name}: pin differs from the slint pin"));
+        }
+    }
+    for (name, version) in locked {
+        if is_slint_family(name) && version != slint {
+            errors.push(format!(
+                "{name}: locked {version} differs from the slint pin {slint}"
+            ));
+        }
+    }
+}
+
 fn version_pin(text: &str) -> bool {
     Regex::new(r"^[0-9]+\.[0-9]+\.[0-9]+$")
         .unwrap()
@@ -152,6 +223,7 @@ fn run_checks(root: &Path, errors: &mut Vec<String>) -> Res<()> {
     {
         errors.push("default members must explicitly select headless crates".into());
     }
+    let mut declared: BTreeSet<String> = BTreeSet::new();
     let mut manifests: Vec<(String, Value)> = Vec::new();
     let mut root_dependencies = Value::obj();
     root_dependencies.set(
@@ -200,6 +272,8 @@ fn run_checks(root: &Path, errors: &mut Vec<String>) -> Res<()> {
                 if let Some(reviewed) = pins.get(package).and_then(Value::as_str) {
                     if exact != reviewed {
                         errors.push(format!("{package}: manifest differs from reviewed pin"));
+                    } else {
+                        declared.insert(package.to_string());
                     }
                 }
             }
@@ -238,6 +312,7 @@ fn run_checks(root: &Path, errors: &mut Vec<String>) -> Res<()> {
             errors.push(format!("{package}: reviewed pin missing from Cargo.lock"));
         }
     }
+    check_slint(pins, &locked, &declared, &members, &defaults, errors);
     check_editor(root, errors)?;
     if let Err(error) = crate::engines::validate_lock(root) {
         errors.push(error);
@@ -371,6 +446,67 @@ mod tests {
             "default-members = [\"crates/workspace-protocol\"]",
             &format!("default-members = [\"{APP}\"]"),
             "not a default member",
+        );
+    }
+
+    #[test]
+    fn slint_pins_are_checked_in_a_complete_fixture() {
+        let dir = fixture();
+        assert_eq!(check(&dir.0), Vec::<String>::new());
+        // The reviewed pin and the manifest disagree.
+        drift(
+            &dir.0,
+            "Cargo.toml",
+            "slint = \"1.19.1\"",
+            "slint = \"1.19.0\"",
+            "slint: manifest differs from reviewed pin",
+        );
+        // A Slint dependency stops being an exact pin.
+        drift(
+            &dir.0,
+            "Cargo.toml",
+            "slint = { version = \"=1.19.1\"",
+            "slint = { version = \"^1.19.1\"",
+            "exact =x.y.z",
+        );
+        // A family pin moves away from the slint pin.
+        drift(
+            &dir.0,
+            "Cargo.toml",
+            "i-slint-backend-testing = \"1.19.1\"",
+            "i-slint-backend-testing = \"1.19.0\"",
+            "i-slint-backend-testing: pin differs from the slint pin",
+        );
+        // A reviewed pin is removed.
+        drift(
+            &dir.0,
+            "Cargo.toml",
+            "fontique = \"0.12.0\"\n",
+            "",
+            "fontique: Slint stack requires a reviewed exact x.y.z pin",
+        );
+        // A Slint crate leaves the workspace.
+        drift(
+            &dir.0,
+            "Cargo.toml",
+            "    \"crates/workspace-slint-ui\",\n",
+            "",
+            "crates/workspace-slint-ui: Slint crate must be a workspace member",
+        );
+        // The lock disagrees: a pinned crate is missing, and a family crate drifts.
+        drift(
+            &dir.0,
+            "Cargo.lock",
+            "name = \"zbus\"\nversion = \"5.19.0\"",
+            "name = \"zbus\"\nversion = \"5.18.0\"",
+            "zbus: reviewed pin missing from Cargo.lock",
+        );
+        drift(
+            &dir.0,
+            "Cargo.lock",
+            "name = \"i-slint-core\"\nversion = \"1.19.1\"",
+            "name = \"i-slint-core\"\nversion = \"1.19.0\"",
+            "i-slint-core: locked 1.19.0 differs from the slint pin 1.19.1",
         );
     }
 }

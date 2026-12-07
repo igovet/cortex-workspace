@@ -2,7 +2,7 @@
 
 > Status: migrated from the former ACP reference and rewritten for the Rust-only product on 2026-11-16. The Python test tree (`tests/test_*.py`, `conftest.py`, `pytest.ini`, `.venv`) was removed; Rust, Node and shell checks remain. Claims without a source path are unverified until reviewed.
 
-This page documents the no-paid automated suite and its limits. Use the [fast web loop](verification.md#fast-workspace-web-loop) for functional checks. The [standalone Workspace Dev desktop checks](verification.md#standalone-cortex-workspace-desktop) require exact-archive smoke, a separate owner-host Dev installation and one short authorized paid light-model scenario when the stated packaging, shell, installation or service-integration criteria apply, or the owner requests them. Paid Paseo checks still require an explicit owner request naming `cli` or `desktop` and use the isolated dev Paseo environment. See [verification](verification.md) for per-surface commands.
+This page documents the no-paid automated suite and its limits. Run all functional checks first in the [fast web loop](verification.md#fast-workspace-web-loop), with targeted tests, before any package build; build an archive only after they pass, and fix problems found in a build through the web loop rather than by repeated rebuilds. The [standalone Workspace Dev desktop checks](verification.md#standalone-cortex-workspace-desktop) require exact-archive smoke, a separate owner-host Dev installation and one short authorized paid light-model scenario when the stated packaging, shell, installation or service-integration criteria apply, or the owner requests them. Paid Paseo checks still require an explicit owner request naming `cli` or `desktop` and use the isolated dev Paseo environment. See [verification](verification.md) for per-surface commands.
 
 The suites cover settings-only routing, exact model-policy validation and profile management alongside deterministic DAG scheduling, authenticated file/command/external MCP gateways, mandatory review, exact revision verification, steering, bounded recovery and unfiltered transcript replay. Historical paid qualification used the then-configured routes in an isolated test project; it is not evidence for current settings or a production route. The paid probes were not used in that campaign.
 
@@ -17,9 +17,10 @@ Debug and test builds keep only line tables (`[profile.dev] debug = "line-tables
 | Store, lifecycle, scheduler, routing, recovery, publication | `crates/cortex-core/tests`, unit tests in `crates/cortex-core/src` | `cargo test --locked --offline -p cortex-core` |
 | Engine sessions, MCP gateway, permissions, tool schemas, instruction catalogue | `crates/cortex-engine/tests` | `cargo test --locked --offline -p cortex-engine` |
 | ACP ingress: startup, schema, incoming journeys, Codex runtime and trust | `crates/cortex-acp/tests` | `cargo test --locked --offline -p cortex-acp` |
-| Native host, settings, catalogue, routing, desktop journeys | `crates/workspace-service/tests` | `cargo test --locked --offline -p workspace-service` |
+| Native host, settings, catalogue, routing, desktop journeys | `crates/workspace-service/tests` | `cargo test --locked --offline -p workspace-service` (the four worker-question restart journeys of `native_desktop` need `--features restart-census`, see below) |
 | Remote access: pairing, durable approval and fail-closed revoke (failed registry save), damaged-state refusal, tunnel, refusal, restart, file permissions, link format, version probe and incompatible-version refusal (loopback only, no relay) | `crates/workspace-remote/tests`, `crates/workspace-service/tests/remote.rs` and the `remote_policy` unit tests | `cargo test --locked --offline -p workspace-remote`, `cargo test --locked --offline -p workspace-service --test remote`, `cargo test --locked --offline -p workspace-service --lib remote_policy` |
 | Request allowlist and bridge, desktop and phone profiles; the Android app's native side | `crates/workspace-client`, `apps/cortex-workspace-android/src-tauri` | `cargo test --locked --offline -p workspace-client -p cortex-workspace-android` |
+| Native Slint UI, desktop and Android crates (testing backend, `ElementHandle` queries, no display) | `crates/workspace-slint-ui/tests`, unit tests of `apps/cortex-workspace-slint-desktop` and `apps/cortex-workspace-slint-android` | `cargo test --locked --offline -p workspace-slint-ui -p cortex-workspace-slint-desktop -p cortex-workspace-slint-android`, `cargo test --locked --offline -p cortex-xtask pins` (Slint pins), `scripts/cortex-xtask.sh check-pins` |
 | Workspace wire contract | `crates/workspace-protocol/tests`, `packages/workspace-contract/test.mjs` | `cargo test --locked --offline -p workspace-protocol`, `node packages/workspace-contract/test.mjs` |
 | Paseo store readers, Settings API, setup, channel settings | `crates/cortex-paseo-tools/tests` | `cargo test --locked --offline -p cortex-paseo-tools` |
 | Generators, package identity, runtime payload, markdown links | `crates/cortex-xtask/tests/repo.rs` | `cargo test --locked --offline -p cortex-xtask` |
@@ -28,8 +29,34 @@ Debug and test builds keep only line tables (`[profile.dev] debug = "line-tables
 | Workspace Dev extracted archive (manual, no paid calls) | exact local Dev `.deb` (manifest SHA-256, bundled engines), extracted with private Dev XDG roots and the owner's real HOME, keyring and logins; private Xvfb or the owner's display; XTEST and screenshot; unobserved steps exit 3 | `bash scripts/qualify-dev-deb.sh probe` (host facts, no build), then `bash scripts/qualify-dev-deb.sh smoke --archive newest` or `smoke` (see [desktop verification](verification.md#standalone-cortex-workspace-desktop)); not part of `test-fast` or the installed-package gate |
 | Environment preflight, rule files (no default protection), build hygiene | `native_preflight` unit tests, `crates/cortex-core/tests/steering.rs`, `crates/cortex-core/tests/recovery_context.rs`, the `rule_files_are_writable` test in `native_project`, the `builds` unit tests | `cargo test --locked --offline -p workspace-service --lib -- native_preflight rule_files_are_writable`, `cargo test --locked --offline -p cortex-core --test steering --test recovery_context`, `cargo test --locked --offline -p cortex-xtask --bin cortex-xtask builds` |
 | Workspace busy state | `tests/workspace-busy.test.ts` | its Vitest config `tests/workspace-busy.vitest.config.ts` |
+| Project-local scratch (`.tmp` creation, local Git ignore, temp variables, system-temp refusal, the service's own temp directory, the project observation ignoring `.tmp`) | `project_tmp` unit tests in `crates/cortex-core`, `service_tmp`, `native_command_live`, `native_mcp` and `native_effects` unit tests in `crates/workspace-service`, `scratch_tests` in `crates/cortex-xtask` | `cargo test --locked --offline -p cortex-core --lib project_tmp`, `cargo test --locked --offline -p workspace-service --lib -- service_tmp native_command_live socket_runtime project_scratch`, `cargo test --locked --offline -p cortex-xtask --bin cortex-xtask scratch_tests` |
 
 Run Rust tests under `umask 022` with `~/.cargo/bin/cargo`, `--locked --offline`, GNU `timeout` and sequentially.
+
+The four worker-question restart journeys of `native_desktop` (`question`, `question-term`,
+`question-delayed-exit`, `question-fence`; mandatory in `test-fast`'s `cargo` step) take their
+recovery-fence candidates from a per-journey peer registry, which needs the test-only
+`restart-census` feature: `test-fast` passes `--features workspace-service/restart-census`
+and sets `CORTEX_REQUIRE_RESTART_JOURNEYS=1`, and the optional container test run
+(`packaging/container/build.sh ... test`) passes the feature too. The plain package command
+above still runs the rest of the target and prints `NOT RUN: restart journey ...` for these
+four (never a pass); with `CORTEX_REQUIRE_RESTART_JOURNEYS` set and no feature it fails at
+once. Focused runs:
+
+```bash
+umask 022
+timeout --kill-after=5 900 ~/.cargo/bin/cargo test --locked --offline -p workspace-service --features restart-census --test native_desktop -- worker-question-restart-probe
+timeout --kill-after=5 900 ~/.cargo/bin/cargo test --locked --offline -p workspace-service --features restart-census --test native_desktop -- restart-expected-failures-probe
+timeout --kill-after=5 900 ~/.cargo/bin/cargo test --locked --offline -p workspace-service --features restart-census --lib -- native_recovery::
+```
+
+Both the focused selector and the default run execute each restart journey under one bounded
+runner (60 s, 120 s for `question-fence`), so a stall in the gate itself, including an
+unanswered service RPC or a persistent `stale_version` reply, ends with the restart census.
+`restart-expected-failures-probe` checks that entry against both faults.
+
+See [verification](verification.md) for the registry, the hold and negative-control cases,
+the failure records and what the runtime retains of them.
 
 The default `native_desktop` target runs the external MCP terminal-answer journey
 with scripted Codex and Claude adapter peers. It checks one authorized call, one
@@ -76,7 +103,7 @@ After a service restart, the probe checks that the same execution produces one
 authenticated stage write, preserves the other output, and includes the
 stage-only value in the final synthesis, with no further owner input.
 
-The broker suite forces a random token whose first byte is `-`, then checks that the stdio relay still connects and advertises tools. It also checks an MCP child that exits before `tools/list` and prompt-level error classification.
+The broker suite forces a random token whose first byte is `-`, then checks that the stdio relay still connects and advertises tools. It also checks an MCP child that exits before `tools/list` and prompt-level error classification, and that a relay exits as soon as its broker goes away even while the engine keeps the relay's stdin open (the relay never waits for its blocked stdin read; an engine that waits for that relay would otherwise never exit, and restart recovery would hold the task on the unconfirmed process).
 
 Focused no-paid checks for routing and delegation are the `cortex-core` routing/scheduler tests, the `workspace-service` `routing_management`, `native_routes`, `settings_view`, `defaults_profiles` and `mcp_management` tests, and the `cortex-engine` `instruction_catalogue` and `gateway` tests. They cover configured grants versus session attachments, role/engine filtering, bounded sanitized summaries, composed prompts, source-bound exact model and effort, owner pins, policy/support conflicts before worker prompts, and plan/retry/fix propagation, using fake engines. Scripted reasoning does not establish real-model delegation choices, and none of these establishes rendered settings UI behavior, production migration or a paid engine result. Positive fixtures must write the minimum exact owner policy into disposable project or HOME/XDG roots; no global production template or unknown-model enablement is permitted.
 
@@ -162,7 +189,7 @@ Two wait tests in `native_runtime.rs` (`pump_tests`) advance Tokio virtual time 
 | Step | Directory | Command | Bound |
 | --- | --- | --- | --- |
 | `build` | checkout | `cargo build --locked --offline -p cortex-acp -p cortex-paseo-tools -p workspace-service` | 900 s |
-| `cargo` | checkout | `cargo test --locked --offline` for `workspace-protocol`, `cortex-core`, `cortex-engine`, `workspace-service`, `cortex-acp`, `cortex-paseo-tools`, `cortex-xtask` | 900 s |
+| `cargo` | checkout | `cargo test --locked --offline` for `workspace-protocol`, `cortex-core`, `cortex-engine`, `workspace-service`, `cortex-acp`, `cortex-paseo-tools`, `cortex-xtask` | 1140 s |
 | `desktop` | checkout | `cargo test --locked --offline -p cortex-workspace-desktop --no-default-features` | 900 s |
 | `ui` | `packages/workspace-ui` | `npx --no-install vitest run --testTimeout=60000` | 600 s |
 | `remote` | checkout | `cargo test --locked --offline -p workspace-remote -p workspace-client -p cortex-workspace-android` | 900 s |
@@ -175,13 +202,17 @@ Two wait tests in `native_runtime.rs` (`pump_tests`) advance Tokio virtual time 
 
 On failure, Rust test steps emit at most 32 validated test names from the libtest failure summary. If Cargo identifies an unsuccessful test executable without a test name, the runner reports its basename. These markers supplement the step exit code and timing. Compilation errors and failures without an identifiable test or executable still fail the step.
 
-The earlier Python runner's timing observations (eight pytest workers, batch grouping and the 2026-10 and 2026-11 baselines) described a suite that no longer exists and are not carried forward; no Rust-era whole-suite timing is recorded here, so retain exact counts, skips and exit codes from each run instead.
+The earlier Python runner's timing observations (eight pytest workers, batch grouping and the 2026-10 and 2026-11 baselines) described a suite that no longer exists and are not carried forward; retain exact counts, skips and exit codes from each run instead.
+
+The `cargo` step is the longest one. On an idle 20-core host with a warm target directory its test binaries ran for about 790 s in total: the `native_desktop` journeys about 190 s, `native_sessions` about 155 s, the `workspace-service` unit tests about 90 s (plus their compile), `cortex-acp` `incoming` about 85 s, `worker_roles` about 45 s and `task_facts` about 35 s. A run that also rebuilt the changed crates took 944 s, more than the former 900 s bound. A cold or changed build adds its compile time and a loaded machine slows every binary, so the step is bounded at 1140 s: the runtime's final verifier allows 20 minutes of child execution per command and the step leaves 60 s of that for the runner's own startup and teardown. Run the step alone with `scripts/cortex-xtask.sh test-fast --only cargo` and read its `Step N: exit=…, …s` line for the current duration.
+
+The tests do not depend on the machine's other work. The `native_desktop` and the other service test processes get a private heavy-command admission namespace (`CORTEX_RESOURCE_NAMESPACE`, set before `main` by `tests/support/hermetic.rs`), because the heavy-command slots are otherwise one host-wide lock shared with the running Cortex service and with the verifier that runs the suite. Without it, a verification command of a fixture service (any `*.sh` or build tool) waited behind unrelated builds, reported `NATIVE_RESOURCE_WAITING` with reason `heavy_command_slot` and never started. When a checkpoint wait in `native_desktop` times out, its panic message names the elapsed time and the task's state, nodes and recent events.
 
 ### Nested-sandbox portability
 
 For final runtime verification, use the [bounded verification command groups](verification.md#running-the-suite-inside-a-runtime-sandbox), not the aggregate command. The verifier's current 20-minute per-command deadline does not cover the sum of the suite's step deadlines.
 
-The default suite may itself run inside Cortex's runtime verification sandbox. Lifecycle verification uses a test-only launch seam, not nested bubblewrap; real subprocess outcomes, retention, cancellation and revision checks remain exercised. Production sandbox preparation remains fail-closed and has no bypass. Fixed git-context commands use a separate test-only preparation seam. Tests that execute real bubblewrap assert explicit fail-closed preparation where a user namespace cannot be created, never an inferred pass; set `CORTEX_REQUIRE_NAMESPACE_FIXTURES=1` on a host with unprivileged namespaces to run the positive journeys. See [verification](verification.md#running-the-suite-inside-a-runtime-sandbox).
+The default suite may itself run inside Cortex's runtime verification sandbox. Lifecycle verification uses a test-only launch seam, not a nested sandbox; real subprocess outcomes, retention, cancellation and revision checks remain exercised. Production sandbox preparation remains fail-closed and has no bypass. Fixed git-context commands use a separate test-only preparation seam. Tests that execute a real confined command assert explicit fail-closed preparation where Landlock is unavailable, never an inferred pass. See [verification](verification.md#running-the-suite-inside-a-runtime-sandbox).
 
 ### Release-grade run
 

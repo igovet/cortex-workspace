@@ -647,10 +647,24 @@ export function Workspace(props: WorkspaceProps) {
     onCleanup(dropHover());
     const viewport = window.visualViewport;
     const fit = () => document.documentElement.style.setProperty("--ws-vh", `${Math.round(viewport?.height ?? window.innerHeight)}px`);
+    // An engine that does not resize the layout for the keyboard scrolls the page itself to keep the caret in view, on every key
+    // as the field grows: the whole interface, the feed with it, moved by the keyboard's height and back. The page is exactly as
+    // tall as the viewport (--ws-vh), so it never has anywhere to scroll to: that scroll is put back at once.
+    const still = () => {
+      const page = document.scrollingElement;
+      if (page && (page.scrollTop || page.scrollLeft)) page.scrollTo(0, 0);
+    };
+    const refit = () => { fit(); still(); };
     fit();
-    viewport?.addEventListener("resize", fit);
-    window.addEventListener("resize", fit);
-    onCleanup(() => { viewport?.removeEventListener("resize", fit); window.removeEventListener("resize", fit); document.documentElement.style.removeProperty("--ws-vh"); });
+    viewport?.addEventListener("resize", refit);
+    viewport?.addEventListener("scroll", still);
+    window.addEventListener("resize", refit);
+    window.addEventListener("scroll", still);
+    onCleanup(() => {
+      viewport?.removeEventListener("resize", refit); viewport?.removeEventListener("scroll", still);
+      window.removeEventListener("resize", refit); window.removeEventListener("scroll", still);
+      document.documentElement.style.removeProperty("--ws-vh");
+    });
     phone.attach({ back: phoneBack, openMachineSettings: () => go({ name: "settings", section: "overview", machine: machine().id }) });
     onCleanup(() => phone.attach(null));
   }

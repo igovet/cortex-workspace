@@ -392,6 +392,12 @@ async fn steering_fixture(
                 .as_array_mut()
                 .unwrap()
                 .push(json!("owner_addition"));
+            // A targeted upsert never carries routing: the runtime gives a fresh task
+            // automatic routing and refuses any explicit routing field.
+            let mut third = third.clone();
+            for field in ["complexity", "work_kind", "provider", "model", "model_reason"] {
+                third.as_object_mut().unwrap().remove(field);
+            }
             let routed = json!({"name":"steer_plan","arguments":{"source_request":request,
             "request_key":"amend","expected_plan":snapshot["plan_digest"],
             "changes":{"cancel_tasks":["obsolete"],"upsert_tasks":[third],"add_outcomes":[
@@ -496,7 +502,7 @@ async fn steering_fixture(
                     "request_key":"burst-amendment","expected_plan":snapshot["plan_digest"],
                     "changes":{"upsert_tasks":[{"id":"burst_followup","role":"general",
                         "objective":"Keep the last request in the burst", "dependencies":["work"],
-                        "scope":["burst.txt"],"model":"auto","competencies":["testing"],"delivers":["burst_addition"]}],
+                        "scope":["burst.txt"],"competencies":["testing"],"delivers":["burst_addition"]}],
                         "add_outcomes":[{"id":"burst_addition","statement":"The burst follow-up is delivered"}]}}
             })).await;
             assert_eq!(
@@ -522,7 +528,7 @@ async fn steering_fixture(
                     "request_key":"successive-amendment","expected_plan":snapshot["plan_digest"],
                     "changes":{"upsert_tasks":[{"id":"fourth","role":"general",
                         "objective":"Deliver the later owner requirement", "dependencies":["third"],
-                        "scope":["fourth.txt"],"model":"auto","competencies":["testing"],"delivers":["later_addition"]}],
+                        "scope":["fourth.txt"],"competencies":["testing"],"delivers":["later_addition"]}],
                         "add_outcomes":[{"id":"later_addition","statement":"The later requirement is delivered"}]}}
             })).await;
             assert_eq!(
@@ -707,13 +713,16 @@ pub async fn main() {
         }
     });
     if mode.starts_with('/') {
-        cortex_engine::broker::relay(std::path::Path::new(&mode))
-            .await
-            .unwrap();
-        return;
+        let relayed = cortex_engine::broker::relay(std::path::Path::new(&mode)).await;
+        // Like the shipped relay: end the process, never wait on the blocking stdin read.
+        std::process::exit(i32::from(relayed.is_err()));
     }
-    let _scope_descendant = (mode == "scope-group-fixture").then(||
-        std::process::Command::new("/bin/sleep").arg("120").spawn().unwrap());
+    let _scope_descendant = (mode == "scope-group-fixture").then(|| {
+        std::process::Command::new("/bin/sleep")
+            .arg("120")
+            .spawn()
+            .unwrap()
+    });
     let mut servers = HashMap::new();
     let mut external_entries = HashMap::new();
     // Each session's `session/new` `_meta`, checked by the `session-meta:` prompts.
@@ -2782,8 +2791,7 @@ pub async fn main() {
                 {
                     // Only the fake peer expands fixture markers. Real task inputs, prompts
                     // and retained evidence never need to contain these test values.
-                    let fixture_call = text[5..]
-                        .replace("{fixture-private-a}", "FxT0-X6aeD2x");
+                    let fixture_call = text[5..].replace("{fixture-private-a}", "FxT0-X6aeD2x");
                     let mut params: Value = serde_json::from_str(&fixture_call).unwrap();
                     let expected = params.as_object_mut().unwrap().remove("__fixture_expect");
                     let capture_reply = params
@@ -2898,6 +2906,7 @@ pub async fn main() {
                                 "audit_predecessor_check",
                                 "read_workspace_item",
                                 "release_verification_set",
+                                "coordinator_route_request",
                                 "workspace_task_create_propose",
                                 "workspace_task_edit_propose",
                                 "read_draft",

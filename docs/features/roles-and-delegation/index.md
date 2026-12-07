@@ -149,7 +149,7 @@ specialist and consultant. It is independent of external MCP attachments and
 lists only relevant operation names, not copied schemas. A worker can use an
 offered `command_run` for authorized bounded reads in its actual command namespace;
 Cortex has no separate outside-read/search tool. Read-only/Guarded commands have
-private scratch at `/var/tmp`, not host data. A missing file there proves only
+a private scratch directory in `TMPDIR` below the project's `.tmp`, not host data. A missing file there proves only
 command-environment visibility. For authorized host-only reads/searches, use the
 advertised `outside_command` consent route through a writing specialist with a
 bounded read-only objective, or a granted external reader. A read-only investigator

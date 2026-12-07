@@ -15,6 +15,7 @@ import { contextLine, duration, editedFiles, elapsedOf, isFinished, recordedCoor
 
 import { ReportLink, ReportText } from "./report-links";
 import { ResultText } from "./result-text";
+import { autoText, confidenceText, selectionReason, taskTypeLabel, tierLabel } from "./auto-route";
 import { CopySource, MessageTools } from "./message-copy";
 import { SentMessages } from "./sent";
 import { usePlanningSprint, useTaskRoutes } from "./task-place";
@@ -822,7 +823,15 @@ export function WorkerPane(props: { model: Accessor<SessionModel>; pick: string;
     if (props.pick === CORTEX) return <>
       <div class="d-h"><div class="d-title">Coordinator<span class={`st ${m().view.fact.tone}`}>{m().view.fact.text}</span></div>
         <div class="d-goal">Coordinator for this task. Message it from the composer in Conversation.</div>
-        <div class="d-grid"><Figure label="Model" value={coordinatorRoute()} /><Figure label="Elapsed" value={duration(elapsedOf(session().coordinator, props.now)) || null} /><Figure label="Context" value={contextLine(session().context)} /><Figure label="Usage" value={session().coordinator.usage === null ? null : tokens(session().coordinator.usage!)} /></div></div>
+        <div class="d-grid"><Figure label="Model" value={coordinatorRoute()} /><Figure label="Elapsed" value={duration(elapsedOf(session().coordinator, props.now)) || null} /><Figure label="Context" value={contextLine(session().context)} /><Figure label="Usage" value={session().coordinator.usage === null ? null : tokens(session().coordinator.usage!)} /></div>
+        <Show when={m().view.task.coordinatorResolution}>{r => <div class="d-grid" data-auto-route="">
+          <Figure label="Routing" value={autoText(r())} />
+          <Figure label="Complexity" value={tierLabel(r().resolution?.tier ?? null)} />
+          <Figure label="Task type" value={taskTypeLabel(r().resolution?.intent ?? null)} />
+          <Figure label="Confidence" value={confidenceText(r())} />
+          <Figure label="Why" value={selectionReason(r())} />
+          <Figure label="Escalations" value={r().escalations.length ? String(r().escalations.length) : null} />
+        </div>}</Show></div>
       <CoordinatorFeed model={props.model} />
     </>;
     if (props.pick === VERIFICATION) return <>

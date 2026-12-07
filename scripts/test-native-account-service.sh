@@ -45,7 +45,8 @@ parser=$(command -v apparmor_parser || printf /usr/sbin/apparmor_parser)
 for tool in busybox aa-exec bwrap setpriv cpio qemu-system-x86_64 timeout strip; do
     command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 2; }
 done
-scratch=$(mktemp -d)
+. "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/project-tmp.sh"
+scratch=$(outside_git_scratch nas)
 trap 'rm -rf -- "$scratch"' EXIT
 kernel=$scratch/vmlinuz
 dpkg-deb --fsys-tarfile "$deb" | tar -xOf - -- "./boot/vmlinuz-$7" >"$kernel"

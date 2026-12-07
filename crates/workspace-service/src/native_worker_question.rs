@@ -173,17 +173,24 @@ pub(crate) struct RouteSelection {
     settings: Value,
     pin: Value,
     escalation: Value,
+    /// The escalation is a runtime move of an Auto task (not a manual or degenerate one).
+    escalation_auto: bool,
 }
 
 pub(crate) fn route_selection(db: &rusqlite::Connection, task: &str) -> CoreResult<RouteSelection> {
-    let load = |kind: &str, after_settings: bool| -> CoreResult<Value> {
+    // `after_manual`: only an event newer than the task's latest manual settings
+    // counts. An Auto task never reuses a coordinator pin made while it was manual.
+    let load = |kind: &str, after_settings: bool, after_manual: bool| -> CoreResult<Value> {
         let raw: Option<String> = db
             .query_row(
                 "SELECT payload_json FROM runtime_events WHERE task_id=?1 AND type=?2
              AND (NOT ?3 OR id>coalesce((SELECT max(id) FROM runtime_events
                   WHERE task_id=?1 AND type='NATIVE_TASK_SETTINGS'),0))
+             AND (NOT ?4 OR id>coalesce((SELECT max(id) FROM runtime_events
+                  WHERE task_id=?1 AND type='NATIVE_TASK_SETTINGS'
+                    AND coalesce(json_extract(payload_json,'$.settings.coordinator.mode'),'')<>'auto'),0))
              ORDER BY id DESC LIMIT 1",
-                (task, kind, after_settings),
+                (task, kind, after_settings, after_manual),
                 |r| r.get(0),
             )
             .optional()?;
@@ -192,10 +199,37 @@ pub(crate) fn route_selection(db: &rusqlite::Connection, task: &str) -> CoreResu
             .transpose()?
             .unwrap_or(Value::Null))
     };
+    // The latest move of the coordinator since the owner last changed the task's
+    // settings, and the latest runtime escalation of an Auto task, which survives
+    // a settings edit (a new strategy or toggle) but not a switch to manual mode.
+    // The newer of the two wins.
+    let moved: Option<(i64, String)> = db
+        .query_row(
+            "SELECT id,payload_json FROM runtime_events WHERE task_id=?1
+             AND type='NATIVE_COORDINATOR_ESCALATED'
+             AND id>coalesce((SELECT max(id) FROM runtime_events
+                  WHERE task_id=?1 AND type='NATIVE_TASK_SETTINGS'),0)
+             ORDER BY id DESC LIMIT 1",
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let moved = moved
+        .map(|(id, raw)| Ok::<_, serde_json::Error>((id, serde_json::from_str::<Value>(&raw)?)))
+        .transpose()?;
+    let escalation = match (moved, crate::native_route_request::latest_auto_escalation(db, task)?) {
+        (Some((a, ordinary)), Some((b, auto))) => if a >= b { ordinary } else { auto },
+        (Some((_, ordinary)), None) => ordinary,
+        (None, Some((_, auto))) => auto,
+        (None, None) => Value::Null,
+    };
+    let settings = load("NATIVE_TASK_SETTINGS", false, false)?["settings"].clone();
+    let auto = settings["coordinator"]["mode"] == "auto";
     Ok(RouteSelection {
-        settings: load("NATIVE_TASK_SETTINGS", false)?["settings"].clone(),
-        pin: load("NATIVE_COORDINATOR_ROUTE", false)?,
-        escalation: load("NATIVE_COORDINATOR_ESCALATED", true)?["pin"].clone(),
+        pin: load("NATIVE_COORDINATOR_ROUTE", false, auto)?,
+        settings,
+        escalation: escalation["pin"].clone(),
+        escalation_auto: escalation["auto"] == true,
     })
 }
 
@@ -206,16 +240,58 @@ impl RouteSelection {
         root: &std::path::Path,
         fallback: Option<SessionRoute>,
     ) -> CoreResult<SessionRoute> {
+        let auto = self.settings["coordinator"]["mode"] == "auto";
         if self.escalation.is_object() {
             if let Ok(route) = routes.pinned_route(root, &self.escalation, None) {
                 return Ok(route);
             }
+            // The route the runtime moved an Auto task to is gone: the shared
+            // availability decision chooses again, never an older pin or a manual choice.
+            // The same holds for an automatic sprint member's route.
+            let sprint_member = self.settings["sprintRoute"]["origin"] == "automatic";
+            if (auto || sprint_member) && self.escalation_auto {
+                return Err(CoreError::Refused("native_task_route_unavailable"));
+            }
         }
-        if !self.settings["model"]
+        // An Auto task runs on the route the policy resolved and pinned (its
+        // `model`/`effort` are only the manual fallback). A pin that is no longer
+        // allowed is never replaced by that manual choice, which the policy did not
+        // filter: the caller recovers through the availability decision or stops.
+        if auto && self.pin.is_object() {
+            // Only a pin the policy resolved authorizes the route: one with no
+            // resolution of the task's own (an ordinary manual pin written under the
+            // task's saved settings), one that names no route, and one whose route
+            // does not cover the assessed requirement are not. The caller decides
+            // again on the current holds, reusing the recorded classification, or
+            // stops with the retryable `auto_route_unavailable`.
+            if !crate::native_route_request::resolution_runs(&self.pin["resolution"]) {
+                return Err(CoreError::Refused("auto_route_unavailable"));
+            }
+            return routes
+                .pinned_route(root, &self.pin, None)
+                .map_err(|_| CoreError::Refused("native_task_route_unavailable"));
+        }
+        // An Auto task with no resolved route of its own (the classified route could
+        // not be pinned: every allowed route is held, unavailable or insufficient)
+        // never runs on its saved manual `model`/`effort`, which no automatic rule
+        // filtered. The caller resolves again on the current holds or stops with
+        // this explicit, retryable reason.
+        if auto {
+            return Err(CoreError::Refused("auto_route_unavailable"));
+        }
+        let own_model = self.settings["model"]
             .as_str()
-            .is_some_and(|model| !model.is_empty())
-            && self.pin.is_object()
+            .is_some_and(|model| !model.is_empty());
+        // An automatic sprint member that kept its declared complexity but no route
+        // (none covered it when its tasks were created) is routed at dispatch; with
+        // no pin of the runtime's yet it never starts on the owner's default coordinator.
+        if !own_model
+            && !self.pin.is_object()
+            && self.settings["sprintRoute"]["origin"] == "automatic"
         {
+            return Err(CoreError::Refused("auto_route_unavailable"));
+        }
+        if !own_model && self.pin.is_object() {
             return routes.pinned_route(
                 root,
                 &self.pin,

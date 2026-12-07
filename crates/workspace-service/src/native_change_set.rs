@@ -91,6 +91,8 @@ pub(crate) async fn snapshot(root: PathBuf) -> Snapshot {
                 ":(exclude).cortex-dev",
                 ":(exclude).cortex-dev-owner.json",
                 ":(exclude).cortex-workspace-dev.json",
+                // The runtime's own scratch (`cortex_core::project_tmp`), never a change.
+                ":(exclude).tmp",
             ],
             OUTPUT_LIMIT,
         )
@@ -232,13 +234,14 @@ pub(crate) async fn touched_since(root: PathBuf, since: std::time::SystemTime) -
         return unprovable("clock_unavailable");
     };
     let since = (since.as_secs() as i64, since.subsec_nanos() as i64);
-    const EXCLUDE: [&str; 6] = [
+    const EXCLUDE: [&str; 7] = [
         "--",
         ".",
         ":(exclude).cortex",
         ":(exclude).cortex-dev",
         ":(exclude).cortex-dev-owner.json",
         ":(exclude).cortex-workspace-dev.json",
+        ":(exclude).tmp",
     ];
     let git = |args: &'static [&'static str]| {
         let root = root.clone();

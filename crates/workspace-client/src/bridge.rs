@@ -107,6 +107,7 @@ fn refusal(code: &str) -> Option<&'static str> {
         "native_start_options_unavailable" => "Native Start does not support these saved task options. Nothing was started.",
         "native_worktree_unavailable" => "A separate worktree per task is not available on this machine yet. Edit the task to work in the project folder, then start it. Nothing was started.",
         "native_task_route_unavailable" => "The model saved with this task is not available on any enabled engine connection. Choose another model in the task settings. Nothing was started.",
+        "auto_route_unavailable" => "Auto found no allowed model for this task right now: every candidate is unavailable, held or not capable enough. Nothing was started. Try again when a model is available, or choose a model yourself in the task settings.",
         "native_task_settings_invalid" => "The settings saved with this task are invalid. Choose the model, effort and access mode again. Nothing was started.",
         "native_attachments_unavailable" => "Attachments are not supported by this native action. Nothing was sent.",
         "native_operation_unavailable" => "This control is not available for native execution yet.",
@@ -1450,6 +1451,7 @@ mod tests {
             "native_route_settings_unreadable",
             "native_route_policy_unsupported",
             "native_task_route_unavailable",
+            "auto_route_unavailable",
             "native_task_settings_invalid",
             "native_worktree_unavailable",
         ];

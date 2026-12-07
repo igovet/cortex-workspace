@@ -1178,9 +1178,27 @@ pub fn review_packet_tx(
     let required = |path: &str| attributed(path);
     let total = files.len();
     let mut ordered: Vec<_> = files.iter().collect();
+    // Files an earlier completed review of this task already read at these exact
+    // bytes. A change set larger than one packet is reviewed in slices: the follow-up
+    // review lists the files not yet read first, so what an earlier slice could not
+    // list is no longer beyond the list.
+    let mut done: BTreeSet<&str> = BTreeSet::new();
     if total > REVIEW_PACKET_FILES {
+        for path in files.keys() {
+            if let Some(sha) = content_hashes.get(path) {
+                if super::completion::reviewed_before(db, task, "", path, sha, None)? {
+                    done.insert(path.as_str());
+                }
+            }
+        }
         // Keep the task's own changes in view when the baseline delta is large.
-        ordered.sort_by_key(|(path, _)| (!attributed(path), !last_writes.contains_key(*path)));
+        ordered.sort_by_key(|(path, _)| {
+            (
+                !attributed(path),
+                done.contains(path.as_str()),
+                !last_writes.contains_key(*path),
+            )
+        });
     }
     let listed: Vec<Value> = ordered
         .iter()
@@ -1234,7 +1252,7 @@ pub fn review_packet_tx(
         let unlisted_required = ordered
             .iter()
             .skip(REVIEW_PACKET_FILES)
-            .filter(|(p, _)| required(p))
+            .filter(|(p, _)| required(p) && !done.contains(p.as_str()))
             .count();
         changed["more"] = json!({"count":total - listed.len(),"required":unlisted_required,
             "by_folder":folders.iter().map(|(f, n)| json!({"folder":f,"files":n})).collect::<Vec<_>>(),

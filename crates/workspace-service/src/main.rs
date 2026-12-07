@@ -95,19 +95,32 @@ async fn run() -> std::io::Result<()> {
     // The same shipped binary is the ancestry-authenticated secret-free MCP relay.
     // Its broker validates endpoint ownership/token/engine ancestry before forwarding.
     if args.len() == 1 {
-        return cortex_engine::broker::relay(std::path::Path::new(&args[0]))
-            .await
-            .map_err(|_| std::io::Error::other("native_relay_refused"));
+        let relayed = cortex_engine::broker::relay(std::path::Path::new(&args[0])).await;
+        // End the process here. Returning would drop the runtime, which waits for the
+        // relay's blocking stdin read: with the broker gone and the engine waiting for
+        // this relay's reply, neither side would ever close its pipe and the engine
+        // process (and so its recovery) would stay held forever.
+        if relayed.is_err() {
+            eprintln!("workspace-service: startup_or_service_failed");
+        }
+        std::process::exit(i32::from(relayed.is_err()));
     }
     let extraction = DevExtraction::from_env()?;
     let docker = preflight_mode(&args, extraction.is_some())?;
     let marketplace = matches!(docker, DockerProbe::MarketplaceQualification);
     let checkout = runtime_root(PathBuf::from(&args[1]), extraction.as_ref())?;
+    // Workers of a test-first baseline node run the runtime's assertion helper from here.
+    cortex_core::assignment_brief::set_runtime_root(checkout.clone());
     let mut launch = LaunchSpec::native(checkout)?;
     if let Some(extraction) = &extraction {
         launch = launch.with_dev_extraction(extraction);
     }
     let config = Config::for_user(PathBuf::from(&args[0]), launch)?;
+    // The service's own temporary files, and those of every process that inherits its
+    // environment, live in a private directory of its state directory: orchestration
+    // never writes to the system /tmp or /var/tmp. Work for a project uses that
+    // project's own `.tmp`.
+    workspace_service::service_tmp::adopt(&config.state_dir)?;
     // The owner's tool search path: read from their shell in the background, never
     // blocking or failing start.
     workspace_service::tool_path::start(&config.state_dir);
@@ -134,20 +147,27 @@ async fn run() -> std::io::Result<()> {
     if marketplace {
         println!("qualification_docker_preflight=not_applicable");
     }
-    let service = {
+    let (service, renewal) = {
         let environment =
             workspace_service::native_routes::RouteEnvironment::for_workspace(&config)
                 .map_err(|e| std::io::Error::other(e.code()))?;
         workspace_service::store_locations::configure(&environment.state)
             .map_err(|e| std::io::Error::other(e.code()))?;
-        Service::bind_native(
+        // Route selections renew the authenticated plan and credit evidence they find
+        // due with this reader, independently of the Settings screen.
+        let renewal = Renewal(
+            workspace_service::native_routes::credit_renewal::bind_service(&config)
+                .map_err(|e| std::io::Error::other(e.code()))?,
+        );
+        let service = Service::bind_native(
             config,
             std::sync::Arc::new(workspace_service::native_routes::ConfiguredRoutes {
                 environment,
                 relay: std::env::current_exe()?,
             }),
         )
-        .await?
+        .await?;
+        (service, renewal)
     };
     // Remote access never keeps the service from running: a host that cannot start is
     // reported by `remote.status`.
@@ -160,12 +180,44 @@ async fn run() -> std::io::Result<()> {
     if extraction.is_none() {
         service.start_notifications().await;
     }
+    // Budgeted verification slices of a service that was killed are removed.
+    let _ = tokio::task::spawn_blocking(workspace_service::native_command_budget::sweep_stale).await;
     let server = tokio::spawn(service.clone().serve());
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         result=server=>result.map_err(|_|std::io::Error::other("server_failed"))?,
-        _=term.recv()=>service.stop().await,
-        _=tokio::signal::ctrl_c()=>service.stop().await,
+        _=term.recv()=>{renewal.end();bounded_stop(&service).await},
+        _=tokio::signal::ctrl_c()=>{renewal.end();bounded_stop(&service).await},
+    }
+}
+
+/// Orderly stop within the unit's stop timeout (`TimeoutStopSec=30s`). Commands still
+/// running in budgeted slices are killed first (kernel writes only), so settling them
+/// never waits on a running build; whatever the slower shutdown steps have not finished
+/// when the bound ends is left to the next start, which recovers it from the store.
+async fn bounded_stop(service: &Service) -> std::io::Result<()> {
+    const SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+    workspace_service::native_command_budget::settle_all();
+    match tokio::time::timeout(SHUTDOWN_BOUND, service.stop()).await {
+        Ok(result) => result,
+        Err(_) => {
+            eprintln!("workspace-service: shutdown_bound_reached");
+            Ok(())
+        }
+    }
+}
+
+/// The service's authenticated plan and credit reader for its state root: ended at
+/// shutdown (no pass starts, a running one stops starting reads) and on any exit.
+struct Renewal(PathBuf);
+impl Renewal {
+    fn end(&self) {
+        workspace_service::native_routes::credit_renewal::unbind(&self.0);
+    }
+}
+impl Drop for Renewal {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 

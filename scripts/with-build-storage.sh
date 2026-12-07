@@ -4,6 +4,8 @@ set -Eeuo pipefail
 umask 022
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 . "$root/scripts/build-storage.sh"
+. "$root/scripts/project-tmp.sh"
+caller_tmp=${TMPDIR:-}
 isolated=no
 if [[ ${1:-} == --worktree ]]; then isolated=yes; shift; fi
 [[ $# -gt 0 ]] || { echo 'Usage: with-build-storage.sh [--worktree] COMMAND [ARG ...]' >&2; exit 2; }
@@ -92,7 +94,8 @@ elif [[ ${1##*/} == cargo && ${2:-} == test ]]; then
     # Test fixtures use temp_dir() for private homes and project roots. Keep
     # that tree outside a configured build mount: a mount may itself contain a
     # .cortex marker and must remain rejected by owner_root's ancestry guard.
-    test_tmp=$(mktemp -d -- "/tmp/cortex-test.XXXXXXXX")
+    # Never the system /tmp: the caller's TMPDIR when it is outside Git, else the user's cache.
+    test_tmp=$(outside_git_scratch cortex-test "$caller_tmp")
     chmod 700 -- "$test_tmp"
     export TMPDIR="$test_tmp"
 fi

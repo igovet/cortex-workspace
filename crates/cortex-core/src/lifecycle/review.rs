@@ -849,7 +849,9 @@ pub fn finding_scope_errors(
                 .map(|(id, _)| id.as_str())
                 .collect();
             let hint = match candidates.as_slice() {
-                [] => "no current repair node covers this path".to_owned(),
+                // The defect is real even when no current node owns its files: it must
+                // stay a structured finding (never move it into the summary only).
+                [] => "no current repair node covers this path; keep this defect as a finding and set cross_cutting to true (keep node, files and fix) so the runtime retains it complete and asks the coordinator to replan its repair".to_owned(),
                 [id] => format!("matching current repair node: {id}"),
                 _ => format!("matching current repair nodes: {}", candidates.join(", ")),
             };
@@ -1287,6 +1289,128 @@ fn repair_output_binding_target(node: &str) -> Option<&str> {
 
 fn repair_rebinds_output(node: &str, original: &str) -> bool {
     node.starts_with("_fix_") && repair_output_binding_target(node) == Some(original)
+}
+
+/// Publication authority of a runtime-created review repair, resolved from its
+/// verified lineage when its typed publication names an output the plan still binds
+/// to its original producer.
+///
+/// A reviewer who asks for a document repair need not repeat the typed output claim
+/// (`outputs`); without this the repair publishes an untyped copy and the
+/// authoritative deliverable stays stale. Authority is granted only for the exact
+/// outputs the repair publishes and only when all of these hold: the assignment is a
+/// `_fix_` node of the current revision that a recorded `REVIEW_CHANGES_REQUESTED`
+/// scheduled; its original producer completed; every published output is bound to that
+/// producer or to one of its earlier repairs; and no other repair of that producer is
+/// still open (a concurrent replacement). Any other claim keeps the refusal. The
+/// binding moves to the repair (`TYPED_OUTPUT_AUTHORITY_RESOLVED`), so a replay finds
+/// it already owned. Returns whether the binding now belongs to the repair.
+pub fn resolve_repair_output_authority(
+    db: &rusqlite::Connection,
+    task: &str,
+    assignment: &str,
+    artifacts: &Value,
+) -> CoreResult<bool> {
+    let node: Option<(i64, String)> = db
+        .query_row(
+            "SELECT n.revision,n.node_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+             WHERE n.task_id=? AND n.assignment_ref=? AND n.revision=t.revision AND n.stage='execution'",
+            (task, assignment),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((revision, node)) = node else {
+        return Ok(false);
+    };
+    let Some(base) = repair_output_binding_target(&node)
+        .filter(|_| node.starts_with("_fix_"))
+        .map(str::to_owned)
+    else {
+        return Ok(false);
+    };
+    let scheduled: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events e, json_each(e.payload_json,'$.fixes') f
+         WHERE e.task_id=? AND e.type='REVIEW_CHANGES_REQUESTED'
+         AND json_extract(e.payload_json,'$.revision')=? AND f.value=?)",
+        (task, revision, &node),
+        |r| r.get(0),
+    )?;
+    let producer_done: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?
+         AND stage='execution' AND status='completed')",
+        (task, revision, &base),
+        |r| r.get(0),
+    )?;
+    if !scheduled || !producer_done {
+        return Ok(false);
+    }
+    let requested: Vec<crate::deliverables::Output> = artifacts
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.get("kind").is_some())
+        .map(crate::deliverables::artifact)
+        .collect::<Option<_>>()
+        .unwrap_or_default();
+    if requested.is_empty() {
+        return Ok(false);
+    }
+    let raw: String = db.query_row(
+        "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
+        [task],
+        |r| r.get(0),
+    )?;
+    let mut plan: Value = serde_json::from_str(&raw)?;
+    let Some(bindings) = plan
+        .get_mut("typed_output_bindings")
+        .and_then(Value::as_array_mut)
+    else {
+        return Ok(false);
+    };
+    let mut moved = Vec::new();
+    for output in &requested {
+        let Some(binding) = bindings
+            .iter_mut()
+            .find(|binding| binding_matches(binding, output))
+        else {
+            return Ok(false);
+        };
+        let owner = binding["node"].as_str().unwrap_or_default().to_owned();
+        if owner == node {
+            continue;
+        }
+        if base_node(&owner) != base {
+            return Ok(false);
+        }
+        if owner.starts_with("_fix_") {
+            // A concurrent replacement: another repair of this producer still holds it.
+            let open: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?
+                 AND stage='execution' AND status IN ('pending','running'))",
+                (task, revision, &owner),
+                |r| r.get(0),
+            )?;
+            if open {
+                return Ok(false);
+            }
+        }
+        binding["node"] = json!(node);
+        moved.push(json!({"output":output,"from":owner}));
+    }
+    if moved.is_empty() {
+        return Ok(false);
+    }
+    db.execute(
+        "UPDATE runtime_tasks SET plan_json=? WHERE task_id=?",
+        (plan.to_string(), task),
+    )?;
+    event_tx(
+        db,
+        task,
+        "TYPED_OUTPUT_AUTHORITY_RESOLVED",
+        json!({"assignment_ref":assignment,"node":node,"source":base,"revision":revision,"outputs":moved}),
+    )?;
+    Ok(true)
 }
 /// Lowercased text with whitespace collapsed.
 pub(crate) fn normalize_text(text: &str) -> String {
@@ -1920,6 +2044,41 @@ fn lineage_budget_exhausted_tx(
     }
     Ok(Some((rounds, previous, current.len())))
 }
+/// The reviews of `revision` counted before the cycle counter last restarted
+/// (`REVIEW_CYCLE_RESET`, recorded when a review raised a different problem). The
+/// counter itself (`review_cycle`) keeps numbering review and fix nodes, so the limit
+/// compares `review_cycle - base`.
+pub(super) fn review_cycle_base(
+    db: &rusqlite::Connection,
+    task: &str,
+    revision: i64,
+) -> CoreResult<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce(max(json_extract(payload_json,'$.base')),0) FROM runtime_events
+         WHERE task_id=? AND type='REVIEW_CYCLE_RESET' AND json_extract(payload_json,'$.revision')=?",
+        (task, revision),
+        |r| r.get(0),
+    )?)
+}
+/// Whether `review` raised a finding no earlier change-requesting review of the task
+/// lineage raised (same files and requested fix): a different problem, not the same
+/// one coming back.
+fn raises_new_problem_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    review: &str,
+    result: &Value,
+) -> CoreResult<bool> {
+    let seen: BTreeSet<_> = lineage_reviews_tx(db, task, revision, review)?
+        .into_iter()
+        .filter(|(_, _, earlier)| requests_changes(earlier))
+        .flat_map(|(_, _, earlier)| finding_subjects(&earlier))
+        .collect();
+    Ok(finding_subjects(result)
+        .iter()
+        .any(|finding| !seen.contains(finding)))
+}
 /// The parts of the change a review reports it did not cover, as given in its
 /// `not_covered`.
 fn uncovered(result: &Value) -> Vec<Value> {
@@ -2045,7 +2204,7 @@ fn narrow_review_tx(
         [task],
         |r| r.get(0),
     )?;
-    if cycle > MAX_REVIEW_CYCLES as i64 {
+    if cycle - review_cycle_base(db, task, revision)? > MAX_REVIEW_CYCLES as i64 {
         return Ok(false);
     }
     while db.query_row(
@@ -2637,12 +2796,27 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     } else {
         crate::strategy::review_policy(db, task)?.cycles
     };
-    if cycle >= max_cycles as i64 && !converging {
-        if plan_review {
-            super::sprint_planning::record_changes_tx(db, task, &review, &result)?;
+    // The limit is about the same problem coming back, never about the number of
+    // reviews: when this review raised a problem no earlier review of the lineage raised,
+    // the revision's cycle counter restarts (`REVIEW_CYCLE_RESET`) and the fix round
+    // goes ahead. The lineage budget above still bounds the total, and identical
+    // findings stopped earlier as no progress.
+    if cycle - review_cycle_base(db, task, revision)? >= max_cycles as i64 && !converging {
+        if !plan_review && raises_new_problem_tx(db, task, revision, &review, &result)? {
+            event_tx(
+                db,
+                task,
+                "REVIEW_CYCLE_RESET",
+                json!({"review":review,"revision":revision,"base":cycle,
+                    "reason":"findings_differ","report_ref":result["report_ref"]}),
+            )?;
+        } else {
+            if plan_review {
+                super::sprint_planning::record_changes_tx(db, task, &review, &result)?;
+            }
+            domain::stop_tx(db, task, "review_cycle_limit")?;
+            return Ok(());
         }
-        domain::stop_tx(db, task, "review_cycle_limit")?;
-        return Ok(());
     }
     if plan_review {
         return super::sprint_planning::return_for_revision_tx(db, task, &review, &result);

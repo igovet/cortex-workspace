@@ -802,7 +802,11 @@ task access mode, and coordinator turns use it. An unavailable model refuses wit
 `native_task_settings_invalid`, all before any task is admitted. Sprint tasks inherit the
 sprint's settings and start the same way. Creation-time attachments are retained with the task and delivered to its engine sessions. The desktop service advertises `taskWorktrees: true`. The composer and Edit task require explicit support to enable **Separate worktree**; the standalone incoming ACP host does not admit linked checkouts.
 
-The no-paid `cargo test --locked --offline -p workspace-service --test native_desktop`
+The no-paid `cargo test --locked --offline -p workspace-service --features restart-census --test native_desktop`
+(the feature gives its four worker-question restart journeys their peer registry;
+`test-fast` passes it and requires them, the optional container test run passes it, and
+a build without it runs the rest of the target and prints `NOT RUN` for those journeys,
+never a pass)
 test enters the actual command handler with Rust fake coordinator/worker/reviewer
 processes, a disposable store and real bounded host verification. It asserts
 completion, execution identity, a versioned completion delta, transaction rollback,
@@ -1189,8 +1193,9 @@ An unconfirmed task never leaves the owner without a decision. A native `RECOVER
 
 - `process_exit_pending`: a session of the task is still being stopped (its delegation or capacity reservation is still live). Its own shutdown observation settles it, and a settled reservation republishes the task (capacity reservations are hooked into the change outbox), so the task becomes an ended turn by itself. The conversation shows one quiet line and asks nothing; an Automatic or Hybrid queue waits for it without a hold. When a replan cancelled a live worker and no `LIVE_CANCELLATIONS_SETTLED` covers that cancellation yet, the projection also carries `cancelled_worker_stopping`, and `waitReason` names the still-live cancelled roles as `cancelled_worker_stopping:<roles>` (comma-separated, without `worker-`); the hold is unchanged, and the quiet line reads "Waiting for <role> to stop. The coordinator cancelled it to change the plan."
 - `process_exit_unconfirmed`: the host recorded that the process did not confirm its exit (delegation and
-  reservation `ambiguous`). The running service checks it again by itself on its scheduler passes (on the
-  30-second safety tick and on task changes, in any project that has such an exit), with the same process
+  reservation `ambiguous`). The running service checks it again by itself on its scheduler passes (when the
+  re-check's own backoff falls due, on the 30-second safety tick and on task changes, in any project that
+  has such an exit), with the same process
   evidence startup recovery uses: when no engine process works in the project or a task folder any more,
   it settles the attempt exactly as a restart would (delegation `terminated`, reservation `released` with
   observation `no_engine_process`, one `NATIVE_PROCESS_SETTLED` event with evidence

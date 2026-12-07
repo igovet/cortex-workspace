@@ -13,6 +13,16 @@ bounded by construction and never stops a task for size:
   section that drops rows adds an entry to the top-level `clipping` array
   (`section`, `total`, `included`, `omitted`, `omitted_which`, `how_to_read`),
   so an omission is always visible and nothing is invented.
+- The numeric `id` of a `retained_decisions` entry is a correlation id only; every
+  entry carries `id_readable: false` and no read tool accepts it (`read_source`
+  takes only a `source_ref` from `list_sources` or a constraint id followed by
+  `:constraint`). Readable evidence is listed per entry in `evidence` as typed
+  references with the tool and its exact argument (`read_report` with `report_id`,
+  `read_large_output` with `large_output_id`, or an inline marker naming the
+  context section that already carries the bounded diagnostic, such as
+  `verification_failure`). Verification entries also carry a bounded
+  `checks_summary`. The top-level `event_reference_guide` states this rule. An
+  `invalid_source_ref` or `unknown_source_ref` refusal repeats it.
 - Per-call chatter is not restated in `retained_decisions`: per-command events
   (`NATIVE_COMMAND_*`), per-permission events (`NATIVE_PERMISSION_REQUESTED`,
   `NATIVE_PERMISSION_DECIDED`, `NATIVE_PERMISSION_AUTO_ALLOWED`,
@@ -66,7 +76,7 @@ bounded by construction and never stops a task for size:
   when none exists): exit-code-only GitHub CLI, native Codex and Claude login
   status, whether `sudo -n true` works (`passwordless`) or a password is needed
   (`password_needed`, answered through the owner's password prompt), Docker,
-  free space of the project volume and `/tmp`, display/session variables and the
+  free space of the project volume and of the system temp directory (observation only; nothing is written there), display/session variables and the
   project's Git branch, upstream and change counts. They are facts for planning,
   never blockers. The preflight (`crates/workspace-service/src/native_preflight.rs`)
   runs every probe in parallel within 3 seconds in total with stdin, stdout and

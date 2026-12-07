@@ -2,7 +2,7 @@ import type { Check as WireCheck, Decision as WireDecision, Result as WireResult
 import { emptySession, isAutomaticContinuation } from "./invariants";
 import type { ProjectSlice } from "./port";
 import { descriptionLabel } from "./projections";
-import type { AttachmentRef, Check, CheckOutcome, Connection, Decision, DecisionTarget, Project, Result, Task, TaskStatus } from "./types";
+import type { AttachmentRef, Check, CheckOutcome, Connection, CoordinatorResolution, Decision, DecisionTarget, Project, Result, Task, TaskStatus } from "./types";
 
 /**
  * Wire DTOs to view models. This reads what the runtime already decided; it never runs a transition and never promotes a
@@ -188,7 +188,7 @@ export function mapTask(task: WireTask, context: { projectId: string }, result?:
     ...(task.warnings.includes("waiting_for_files") ? { filesWait: { message: task.waitReason, ...(task.filesWait ? { holder: task.filesWait } : {}) } } : {}),
     ...(task.orchestrationWaits?.length
       ? { orchestrationWaits: task.orchestrationWaits.map(wait => ({ ...wait, revision: Number(wait.revision) })) } : {}),
-    observedPhase:phase, coordinatorRoute: task.coordinatorRoute ?? null, warnings:task.warnings, issue: task.waitReason, executionId: task.executionId, result: mapped, workspaceDigest: mapped?.digest ?? null, acceptance: null,
+    observedPhase:phase, coordinatorRoute: task.coordinatorRoute ?? null, coordinatorResolution: mapCoordinatorResolution(task.coordinatorResolution), warnings:task.warnings, issue: task.waitReason, executionId: task.executionId, result: mapped, workspaceDigest: mapped?.digest ?? null, acceptance: null,
     conflict: "none", merge: null, resolvedBy: null, integration: null, closedAs: closedUnconfirmed ? "unconfirmed" : ownerResolved ? (task.warnings.includes("owner_completed_externally") ? "external" : "as_is") : null, notVerifiedByCortex: ownerResolved || closedUnconfirmed, doneAt: ownerResolved || closedUnconfirmed ? lastConfirmed(task.lastConfirmedAt) : null,
     archive: null, work: "unmerged",
     process: closedUnconfirmed || !known ? "unknown" : status === "working" || status === "needs_you" ? "live" : "stopped",
@@ -213,6 +213,39 @@ export function mapProjectSlice(project: Project, tasks: WireTask[], decisions: 
     return [session];
   });
   return { project, tasks: mapped, sessions };
+}
+/**
+ * The runtime's Adaptive Auto record of a task (`coordinatorResolution`), each field kept only when it has the expected shape.
+ * Anything that is not an Auto record is null: a manual task has none.
+ */
+export function mapCoordinatorResolution(raw: unknown): CoordinatorResolution | null {
+  const obj = (v: unknown): Record<string, unknown> | null => typeof v === "object" && v !== null && !Array.isArray(v) ? v as Record<string, unknown> : null;
+  const text = (v: unknown) => typeof v === "string" && v.length > 0 ? v : null;
+  const num = (v: unknown) => typeof v === "number" && Number.isFinite(v) ? v : null;
+  const r = obj(raw);
+  if (!r || r.mode !== "auto") return null;
+  const strategy = r.strategy === "fast" || r.strategy === "quality" ? r.strategy : "balanced";
+  const res = obj(r.resolution), c = obj(res?.classification), d = obj(res?.difficulty), s = obj(res?.selection);
+  const confidence = num(c?.confidence);
+  const side = (v: unknown) => { const o = obj(v); return { model: text(o?.model), effort: text(o?.effort) }; };
+  return {
+    mode: "auto", strategy, adaptiveEscalation: r.adaptiveEscalation !== false,
+    resolution: res ? {
+      source: text(res.source), strategy: text(res.strategy),
+      intent: text(c?.intent), confidence: confidence !== null && confidence >= 0 && confidence <= 1 ? confidence : null,
+      reasonCodes: Array.isArray(c?.reason_codes) ? (c.reason_codes as unknown[]).filter((x): x is string => typeof x === "string").slice(0, 8) : [],
+      origin: text(c?.origin), tier: text(d?.tier), targetEffort: text(d?.target_effort), capped: d?.capped === true,
+      selection: s ? {
+        engine: text(s.engine), model: text(s.model), effort: text(s.effort), tier: text(s.class), guard: text(s.guard), decidedBy: text(s.decided_by),
+        costBasis: text(s.cost_basis), sufficient: typeof s.sufficient === "boolean" ? s.sufficient : null, usedPercent: num(s.used_percent),
+        creditCovered: s.credit_covered === true,
+        candidates: num(s.candidates), history: text(s.history),
+      } : null,
+    } : null,
+    escalations: Array.isArray(r.escalations) ? r.escalations.flatMap(e => { const o = obj(e); return o ? [{
+      kind: text(o.kind), trigger: text(o.trigger), requestedBy: text(o.requestedBy), reason: text(o.reason), from: side(o.from), to: side(o.to),
+    }] : []; }) : [],
+  };
 }
 /** A permission decision's details, each field kept only when it has the expected shape. */
 function mapPermission(raw: unknown): NonNullable<Decision["permission"]> {

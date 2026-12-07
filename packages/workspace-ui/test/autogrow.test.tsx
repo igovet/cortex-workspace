@@ -124,6 +124,24 @@ describe("autoGrow", () => {
     expect(holder.style.minHeight).toBe("");
   });
 
+  // The feed is the sibling above the dock the field stands in: the folded field gives the feed room, which clamps its position, and
+  // the feed was left short of its end after every key (the whole chat shook while typing on a phone).
+  it("puts a scrolled feed beside the field's dock back after measuring", async () => {
+    const dock = document.body.appendChild(document.createElement("div")), feed = document.createElement("div");
+    document.body.insertBefore(feed, dock);
+    const holder = dock.appendChild(document.createElement("div")), el = holder.appendChild(document.createElement("textarea"));
+    const state = laidOut(el);
+    let top = 900;
+    Object.defineProperty(feed, "scrollTop", { get: () => top, set: (v: number) => { top = v; } });
+    state.measured = () => { top = 700; };
+    const [text, setText] = createSignal("");
+    createRoot(d => { dispose = d; autoGrow(el, text); });
+    await tick();
+    top = 900;
+    el.value = lines(4); setText(el.value);
+    expect(top).toBe(900);
+  });
+
   it("does not fold a field that is at its cap again on every key of a long text", async () => {
     const real = window.getComputedStyle.bind(window);
     vi.spyOn(window, "getComputedStyle").mockImplementation(el => new Proxy(real(el), { get: (target, key) => key === "maxHeight" ? `${CAP}px` : Reflect.get(target, key) }));

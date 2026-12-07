@@ -6,6 +6,30 @@
     "sql": "CREATE TRIGGER runtime_open_commands_update_collision\nBEFORE UPDATE ON runtime_events WHEN OLD.id IS NOT NEW.id\n AND EXISTS(SELECT 1 FROM runtime_events WHERE id=NEW.id\n  AND type IN ('NATIVE_COMMAND_STARTED','NATIVE_COMMAND_FINISHED','NATIVE_COMMAND_RECOVERED'))\nBEGIN\n INSERT INTO runtime_open_commands_dirty\n SELECT task_id FROM runtime_events WHERE id=NEW.id\n ON CONFLICT(task_id) DO NOTHING;\n DELETE FROM runtime_open_commands WHERE start_id=NEW.id;\nEND"
   },
   {
+    "name": "routing_outcomes",
+    "type": "table",
+    "tbl_name": "routing_outcomes",
+    "sql": "CREATE TABLE routing_outcomes (\n id TEXT PRIMARY KEY NOT NULL,\n task_id TEXT NOT NULL REFERENCES tasks(id),\n scope TEXT NOT NULL CHECK(scope IN ('coordinator','worker','review')),\n task_type TEXT NOT NULL, tier TEXT, complexity TEXT,\n engine TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL,\n source TEXT NOT NULL,\n outcome TEXT NOT NULL CHECK(outcome IN ('completed','failed','cancelled','escalated_away')),\n first_pass INTEGER CHECK(first_pass IN (0,1)),\n rework_count INTEGER NOT NULL DEFAULT 0 CHECK(rework_count>=0),\n review_failures INTEGER NOT NULL DEFAULT 0 CHECK(review_failures>=0),\n verification_failures INTEGER NOT NULL DEFAULT 0 CHECK(verification_failures>=0),\n escalations INTEGER NOT NULL DEFAULT 0 CHECK(escalations>=0),\n duration_ms INTEGER CHECK(duration_ms IS NULL OR duration_ms>=0),\n prompts INTEGER CHECK(prompts IS NULL OR prompts>=0),\n tokens_total INTEGER CHECK(tokens_total IS NULL OR tokens_total>=0),\n recorded_at TEXT NOT NULL\n)"
+  },
+  {
+    "name": "routing_outcomes_by_task",
+    "type": "index",
+    "tbl_name": "routing_outcomes",
+    "sql": "CREATE INDEX routing_outcomes_by_task ON routing_outcomes(task_id)"
+  },
+  {
+    "name": "routing_outcomes_cell",
+    "type": "index",
+    "tbl_name": "routing_outcomes",
+    "sql": "CREATE INDEX routing_outcomes_cell ON routing_outcomes(scope,task_type,engine,model,effort,recorded_at)"
+  },
+  {
+    "name": "routing_cells",
+    "type": "table",
+    "tbl_name": "routing_cells",
+    "sql": "CREATE TABLE routing_cells (\n scope TEXT NOT NULL, task_type TEXT NOT NULL, engine TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL,\n weight REAL NOT NULL CHECK(weight>=0), ok REAL NOT NULL CHECK(ok>=0),\n rework REAL NOT NULL CHECK(rework>=0), review_fail REAL NOT NULL CHECK(review_fail>=0),\n token_sum REAL NOT NULL CHECK(token_sum>=0), token_weight REAL NOT NULL CHECK(token_weight>=0),\n duration_sum REAL NOT NULL CHECK(duration_sum>=0), duration_weight REAL NOT NULL CHECK(duration_weight>=0),\n last_at TEXT NOT NULL,\n PRIMARY KEY(scope,task_type,engine,model,effort)\n) WITHOUT ROWID"
+  },
+  {
     "name": "runtime_command_outcomes_ref",
     "type": "index",
     "tbl_name": "runtime_events",

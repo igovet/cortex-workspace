@@ -104,7 +104,7 @@ export const COLUMNS = [
 export type ColumnId = typeof COLUMNS[number]["id"];
 /** The project badge and Active work use the same confirmed Needs you classification. */
 const needsOwnerInSidebar = (view: TaskView) => !view.unknown && view.column === "needs"
-  && view.task.status !== "draft" && view.task.status !== "done";
+  && view.task.status !== "draft" && view.task.status !== "done" && view.task.status !== "paused";
 const STATUS_COLUMN: Record<TaskStatus, ColumnId> = {
   draft: "todo", working: "work", stopping: "work",
   needs_you: "needs", review: "review", ready_to_merge: "merge", done: "done", closed_unverified: "closed_unverified",
@@ -389,7 +389,7 @@ function statusFact(task: Task, filesWait: TaskView["filesWait"], ctx: { target:
     return { text: filesWait.text, tone: "st-warn", icon: "hourglass" };
   }
   if (task.observedPhase === "recovery" && task.process === "live") return { text: interruptedTurn(task.issue) ? "Turn interrupted; waiting for your message" : "Stopped; waiting for your message", tone: "st-warn", icon: "pause" };
-  if (task.observedPhase && task.observedPhase !== "not_started") return {text:plainPhase(task.observedPhase),tone:"st-idle"};
+  if (task.observedPhase && task.observedPhase !== "not_started") return task.status === "paused" || task.observedPhase === "paused" ? {text:plainPhase(task.observedPhase),tone:"st-idle",icon:"pause"} : {text:plainPhase(task.observedPhase),tone:"st-idle"};
   if (task.conflict === "conflict") return { text: `Conflict with ${ctx.target}`, tone: "st-bad", icon: "alert" };
   if (task.conflict === "resolving") return { text: "Resolving the conflict", tone: "st-run", icon: "loader", spin: true };
   if (task.conflict === "failed") return { text: "Automatic resolution failed", tone: "st-bad", icon: "alert" };

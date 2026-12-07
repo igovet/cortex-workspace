@@ -799,12 +799,20 @@ fn new_problems_still_allow_rounds_and_repeated_ones_stop() {
     };
     review_round(&s, &task, 1, 1, "a", &f(5, "bootstrap"));
     review_round(&s, &task, 1, 2, "b", &f(2, "restore"));
+    // The third review raises yet another problem: the cycle counter restarts instead of
+    // stopping, because only the same problem coming back reaches the limit.
     review_round(&s, &task, 1, 3, "c", &f(6, "rollback"));
-    assert_eq!(fixes(&s, &task, 1), 2);
+    assert_eq!(fixes(&s, &task, 1), 3);
+    assert_eq!(count(&s, &task, "AUTOMATIC_CONTINUATION"), 0);
+    let reset = latest(&s, &task, "REVIEW_CYCLE_RESET");
     assert_eq!(
-        latest(&s, &task, "AUTOMATIC_CONTINUATION")["reason"],
-        "review_cycle_limit"
+        (reset["revision"].as_i64(), reset["base"].as_i64()),
+        (Some(1), Some(3))
     );
+    // The fourth review of the revision is the first since the restart.
+    review_round(&s, &task, 1, 4, "d", &f(1, "cleanup"));
+    assert_eq!(fixes(&s, &task, 1), 4);
+    assert_eq!(count(&s, &task, "AUTOMATIC_CONTINUATION"), 0);
     // Revision 2: new problems, one fix round each, even when there are more of them.
     review_round(&s, &task, 2, 1, "d", &f(4, "count"));
     assert_eq!(fixes(&s, &task, 2), 1);

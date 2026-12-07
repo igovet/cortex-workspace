@@ -3,14 +3,18 @@
 # Usage: scripts/cortex-xtask.sh <command> [args...]
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-caller_tmp=${TMPDIR:-/tmp}
+. "$root/scripts/project-tmp.sh"
+# Never the system /tmp: without a caller TMPDIR the project's own .tmp serves.
+caller_tmp=${TMPDIR:-$(project_tmp "$root")}
 . "$root/scripts/build-storage.sh"
 umask 022
 test_tmp=
 if [ "${1:-}" = test-fast ] && [ -n "$build_storage_mount" ]; then
     # Use the caller's writable temporary root, not the build disk's shared
-    # scratch or bare /tmp, which a read-only verifier may not let us write.
-    test_tmp=$(mktemp -d -- "${caller_tmp%/}/ct.XXXXXXXX")
+    # scratch, which a read-only verifier may not let us write.
+    # The suites assert a scratch outside every checkout: the caller's TMPDIR when it is
+    # outside Git, otherwise the user's cache (never the system /tmp).
+    test_tmp=$(outside_git_scratch ct "$caller_tmp")
     trap 'rm -rf --one-file-system -- "$test_tmp"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM

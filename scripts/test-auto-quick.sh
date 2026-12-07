@@ -15,6 +15,7 @@ archive=
 if (( $# == 1 )); then archive=$(realpath -e -- "$1"); fi
 root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd "$root"
+. "$root/scripts/project-tmp.sh"
 
 check_service() (
     [[ $(dpkg-query -W -f='${db:Status-Status}' cortex-workspace) == installed ]]
@@ -27,7 +28,7 @@ check_service() (
         [[ $(dpkg-deb -f "$archive" Package) == cortex-workspace ]]
         [[ $(dpkg-deb -f "$archive" Version) == "$(dpkg-query -W -f='${Version}' cortex-workspace)" ]]
         local binaries
-        binaries=$(mktemp -d)
+        binaries=$(outside_git_scratch aq)
         trap 'rm -rf -- "$binaries"' EXIT
         dpkg-deb --fsys-tarfile "$archive" | tar -x -C "$binaries" ./usr/bin/cortex-workspace ./usr/bin/cortex-workspace-service
         cmp --silent "$binaries/usr/bin/cortex-workspace-service" "/proc/$pid/exe"

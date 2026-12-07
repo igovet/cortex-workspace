@@ -193,20 +193,157 @@ being reported is pruned on the next successful refresh.
 ### Purchased credits at 100% usage
 
 A route at or above 100% plan usage is normally unavailable (`quota_exhausted`). When the
-provider reports available credits for the connection, the route stays usable and ranks
-as hot, so non-hot routes are preferred. Today only Codex exposes this signal: the newest
-rollout `rate_limits.credits` object (`has_credits`, `unlimited`) is read read-only beside
-the usage windows (the balance is never read or stored). Claude exposes no credit signal,
-and an absent or malformed credit object is unknown; both keep the blocking behaviour. A
-`provider_quota_limited` or `engine_quota_exhausted` event does not block a route whose
-credits were observed available after the event; a later refusal, or no credits, blocks.
-Credits supersede only such quota events: every other unexpired hold on the route
-(expired login, rate limit, outage) is still evaluated and keeps blocking. The route menu
-and automatic routing share this one hold decision (`blocked` in
-`crates/workspace-service/src/native_routes/policy.rs`), so they always agree. A decision
-reads the provider observation (including the Codex rollout scan) once per route, shared
-by usage and credits (`usage_state`), and the hold check reads credits only when a
-matching quota event needs them, so a route with no hold events adds no extra scan.
+provider reports credits that are observed to be sufficient for the connection, the route
+stays usable and its plan percentage is not compared (it is neither hot nor unknown; see
+[provider credits](../features/token-and-plan-usage/index.md#provider-credits-and-plan-usage)).
+Today only Codex exposes this signal: the newest rollout `rate_limits.credits` object
+(`has_credits`, `unlimited`, `balance`) is read read-only beside the usage windows. The
+owner decided (2026-12-07) that purchased credits remove the 100% limit while they
+remain, after production routing showed Codex excluded at 100% although credits were
+left, so a lower-ranked model was always chosen. Credits are therefore sufficient when
+the provider reports `unlimited` together with `has_credits`, or `has_credits` with a
+finite positive balance (basis `balance`). Cortex keeps no credit floor (the earlier
+1.0 `MIN_CREDIT_BALANCE` was an unsupported guess and is removed) and invents no
+typical-task amount; a spent balance, an aged credit state, and a contradictory or
+malformed observation are no cover, so the plan's exhaustion applies. This replaces the
+earlier rule that treated a finite balance as `unestablished`. Claude exposes no credit
+signal.
+
+Credits decide usage-based eligibility only; they never lift a provider refusal. A
+`provider_quota_limited` or `engine_quota_exhausted` event, and the live hold of a typed
+`usageLimitExceeded` or `rateLimitExceeded` refusal, are typed provider refusals (never
+a usage percentage). The consultation of 2026-12-06 and the producer trace found no
+rollout-line time that proves the provider observed its credits after a refusal: the
+bundled Codex client (0.166.0) can copy earlier credits into a newer snapshot, and the
+rollout writer dates the line when it writes it. Rollout-credit supersession of
+refusals, which an earlier revision applied in the durable `blocked` filter, the live
+`held` filter, managed admission and the reservation recheck, was therefore removed
+end to end. A refusal ends by expiry and the existing single probe in every path
+(`blocked`, `held` in `policy.rs`; `Attempt::admit` and `ReservationGate::lock_ready` in
+`native_route_hold.rs`), and every other unexpired hold (expired login, outage) keeps
+blocking as before. The rate-then-quota and late-probe counterexamples had only the
+credit-triggered slot removal as their bypass, so they no longer have one: the hold
+keeps the later deadline of its refusals and the probe settles only its own hold.
+The rollout scan keeps each plan window and the credit signal separately, from the
+newest record that reports each within one applicable limit scope, ordered by parsed
+record time and never by file modification time (which only bounds the files read).
+Exhaustion is decided per window, not per selected scope: a window is dropped on its
+own only when expired or out of range, and dropping one never erases another. Every
+live window at 100% from a rollout in either home or from the authenticated CLI usage
+cache (default `codex` scope) excludes the route unless credits observed for that same
+scope cover it; an unidentified record (no string `limit_id`) is its own scope,
+differing scopes are never joined (`scopes` in `native_routes/quota.rs`,
+`usage_refresh::newest_codex`, `RouteResolver::assess`), and another scope's credit-only
+line, even the newest, cannot erase a window's 100% evidence or give it headroom. This
+replaced ranking scopes by the fields that survive filtering, which let an expired or
+foreign window decide for a live one. The bounded file set sorts equal modification
+times by path before taking ten, so it never depends on directory order. A newer null or malformed credit value is an explicit
+unknown observation that displaces older unlimited credits; an absent credit field does
+not. A connection's native and private Codex homes merge per window and for the
+credits by their own newest observation, ties keeping the native home (`quota::codex_homes`
+in `native_routes/quota.rs`), never borrowing from another connection. Record time
+orders observations only; it is not proof of when the provider refreshed anything.
+The authenticated Codex CLI read observes the credits of the same bucket as its windows
+(`credits` of `account/rateLimits/read`); they are cached with the read time. See
+"Credit observation model" below for the precedence rule that replaced merging them with
+rollout credits by time. One unreadable window
+of such a read is dropped alone and keeps its older cached value; a response with no
+readable window is refused. Ranking uses the raw maximum for display only: a scope whose
+hot plan its own credits cover is not a ranking value, other live windows still are, and
+the route is neutral only when nothing comparable remains (`UsageView::ranking`). The flat
+Settings view is one whole usable scope, never a mix of two (`newest_codex_at`).
+For this contract see [provider credits](../features/token-and-plan-usage/index.md#provider-credits-and-plan-usage). Below 95% credits change nothing, from 95% they neutralize the hot
+ranking, at 100% they keep the route eligible on usage alone. A decision reads the
+provider observation (including the Codex rollout scan) once per route, shared by usage
+and credits (`usage_state`).
+
+### Credit observation model
+
+Decided 2026-12-06 after repeated review rounds each found a neighbour of an already
+fixed case (a replayed rollout, an unrecognized bucket, a display flag tied to the
+ranking flag, a menu row built from two reads). Patching examples did not end it, so the
+credit and usage observation became one explicit model with invariants, checked by an
+exhaustive sequence test (`native_routes/credit_tests.rs`, every sequence of up to three
+observations of a closed alphabet through parser, cache, merge and the resolver's one
+assessment, against a reference model written from this contract) and by the review's
+named cases in `tests/native_routes.rs` and `tests/usage_refresh.rs`.
+
+- **I1 Source precedence, per scope id (never joined across scopes).** An authenticated
+  Codex CLI/app-server credit observation is authoritative for its scope (the default
+  `codex` scope). A rollout line supplies credit state only where none is known for that
+  scope; rollout never overrides authenticated state, because the pinned client copies
+  earlier credit flags into later snapshots and a line's time cannot distinguish a fresh
+  report from a replay. T1 rollout unlimited, T2 authenticated no-credits, T3 rollout
+  replays unlimited stays not covered; T2 authenticated unlimited, T3 rollout copied
+  no-credit stays covered. Rollout-only behaviour is unchanged. This replaces the earlier
+  by-time merge of the two sources (`usage_refresh::newest_codex_at`).
+- **I2 Window removal only from a recognized snapshot.** `parse_codex` refuses a bucket
+  that names neither a window key nor `credits` (empty object, unrecognized keys); a
+  credit-only bucket updates credits and, through the reserved `credits_only` key, makes
+  `merge` remove no window; only a bucket naming `primary` or `secondary` (null
+  included) removes a cached window it no longer reports. An individually unreadable
+  window is dropped alone as before.
+- **I3 One snapshot per decision.** `usage_view` returns one `UsageView` with the
+  eligibility, ranking value, raw percentage, display flag and credit state; the menu row,
+  coordinator Auto, worker and review routing and escalation use it and read no second
+  cache or rollout. A hold override stays separate. Outside the decision, the concurrency
+  squeeze after a worker route is selected (`worker_session`) reads the observation once
+  more; it changes no selection or display.
+- **I4 Display separate from ranking.** `UsageView.ranking` and `covered` decide ranking
+  (a wholly covered plan is neutral, an uncovered window of another scope still counts,
+  an uncovered 100% still excludes). `UsageView.raw` and `shown_covered` are display: the
+  flag derives from the scope of the raw maximum (an uncovered window on a tie) and is
+  carried by `Choice.shown_covered` into the coordinator and escalation resolutions and
+  `packages/workspace-ui/src/auto-route.ts`.
+- **I5 Credits are only observed, and expire.** Absent, unknown, contradictory, spent and
+  `none` credits keep the plan's exhaustion; `unlimited`, or a positive balance, with `has_credits` covers. An
+  explicit null differs from an omitted key (null displaces, omitted observes nothing).
+  Authenticated credit state older than `CREDITS_MAX_AGE_SECONDS` (three refresh periods,
+  900 s, the existing cadence) is unknown and does not fall back to a rollout, so a
+  provider that stops reporting credits cannot leave a stale unlimited state standing.
+  The live wire names `hasCredits`, `unlimited` and `balance` follow the documented
+  app-server schema and were checked against a fixture, not a live account; a mismatch
+  reads as unknown, which fails closed.
+- **I6 Routing reads only the cache; one background pass renews it.** Only an
+  authenticated read makes credit state current. Every routing decision (coordinator
+  Auto and escalation, worker and review dispatch, sprint routes, menus and
+  recommendations, the held-route health check, short-text routes) and every projection
+  (resolver loaders, listings, auth views, the Settings read and save validation,
+  including the Auxiliary Models projection) reads only the cached usage and credit
+  evidence and never waits on or calls a provider. Evidence older than 900 s is unknown
+  and not covered, so the existing exhaustion behavior applies (fail closed). Renewal
+  runs only in the background pass of `native_routes/credit_renewal.rs`: the Workspace
+  service asks for a pass at start and every 60 seconds (`TICK`), resolver loads and
+  Settings reads ask as well, per connection one read per 5 minutes
+  (`REFRESH_AFTER_SECONDS = 300`, failures included), per state root one pass at a time,
+  15 seconds apart at the most and 60 seconds long, Codex first, each read under its
+  connection's lock with the cadence judged again on a fresh clock. The cadence is a
+  third of the 900 s expiry (`CREDITS_MAX_AGE_SECONDS = 3 * 300`), so a healthy
+  Workspace renews covered evidence about three times before it can expire. A
+  selection pass captures one observation per connection and one evaluation clock for
+  all models of that account, and typed holds are applied before usage is read. Decision-
+  time renewal (waiting for due connections inside a decision, per-decision budgets and
+  shared waiter claims) was built and removed: every variant added races between a
+  decision's deadline, its filters and the shared read, while the background pass with
+  a ticker gives the same coverage without a decision ever blocking. Known limits:
+  after a cold start with aged evidence, a stopped service, a failing provider or a
+  missing CLI, a covered route is excluded until the next successful read; and the
+  standalone `cortex-acp` stdio agent has no renewer (no adapter or Node discovery for
+  it, no thread, no shutdown reaping): it reads what the Workspace service last wrote
+  and fails closed on evidence older than 900 s, so with no Workspace running covering
+  credits lapse after 900 s. The stdio agent is proven never to start a provider probe
+  by `crates/cortex-acp/tests/stdio_cache_only.rs`.
+- **I7 Windows and credits are separate observations; the cost journal gets only new
+  windows.** An authenticated response whose windows are all unreadable still carries its
+  explicit credit state (and removes and renews no window); the observed-cost journal
+  receives only the weekly windows a response newly supplied, so a credit-only or
+  unreadable-sibling poll can never turn a retained percentage into a sample. A sample
+  carries the span from request sent to response received (no response carries its own
+  observation time); an interval with a prompt inside either sample's span is discarded
+  rather than attributed, and a response never replaces a cache entry observed after its
+  request was sent.
+
+Typed provider refusals and managed admission are outside this model and unchanged.
 
 ### Plan usage ranks at any level
 

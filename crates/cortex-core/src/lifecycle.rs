@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 pub mod automatic;
 pub mod completion;
+pub mod diagnosis;
 pub mod domain;
 pub mod loop_guard;
 pub mod obstacles;
@@ -103,6 +104,13 @@ pub fn event_tx(db: &Connection, task: &str, kind: &str, mut payload: Value) -> 
     let id = db.last_insert_rowid();
     if completed {
         crate::workspace::record_completed_result_tx(db, task, id, &at)?;
+    }
+    // Local routing history is derived from the task's events once it ends. It is
+    // best effort inside its own savepoint and never changes the state transition.
+    if kind == "TASK_STATE_CHANGED" && payload["previous"] != payload["state"] {
+        if let Some(state @ ("COMPLETED" | "FAILED" | "CANCELLED")) = payload["state"].as_str() {
+            crate::store::routing_history::record_best_effort(db, task, state, id);
+        }
     }
     if kind == "NATIVE_COMMAND_STARTED" && payload["channel_id"].is_null() {
         if let Some(run) = payload["verificationRun"]

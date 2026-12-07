@@ -23,8 +23,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The ACP subcommand of the standalone binary.
+/// The ACP subcommand of the standalone binary: the launch a connection records
+/// and every task session starts.
 pub(crate) const ACP: &str = "acp";
+/// The v2 API server subcommand the catalogue read starts: a private HTTP server
+/// on loopback whose `/api/model`, `/api/provider` and `/api/agent` hold the
+/// models, their effort variants and the agents.
+pub(crate) const SERVE: [&str; 5] = ["serve", "--hostname", "127.0.0.1", "--port", "0"];
+/// The environment variable that fixes the v2 server's Basic-auth password
+/// (user `opencode`); without it the server prints a random one.
+pub(crate) const SERVER_PASSWORD: &str = "OPENCODE_SERVER_PASSWORD";
 /// The one agent a Cortex OpenCode process runs as.
 pub(crate) const AGENT: &str = "cortex";
 const PROMPT_FILE: &str = "cortex-opencode-agent.md";
@@ -33,7 +41,8 @@ const CATALOG_PROBE_PROMPT: &str =
     "This OpenCode process only answers a Cortex catalog read; no task is running.";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const OWNER_FILES: [&str; 3] = ["config.json", "opencode.json", "opencode.jsonc"];
-const OWNER_KEYS: [&str; 3] = ["provider", "enabled_providers", "disabled_providers"];
+const PROVIDER_TABLES: [&str; 2] = ["provider", "providers"];
+const OWNER_KEYS: [&str; 4] = ["provider", "providers", "enabled_providers", "disabled_providers"];
 const OWNER_CONFIG_MAX: u64 = 1 << 20;
 const OWNER_FILE_REF_MAX: u64 = 64 << 10;
 const OWNER_PROVIDERS_MAX_CHARS: usize = 64 << 10;
@@ -301,9 +310,11 @@ fn config(prompt: &str) -> Value {
 fn process_environment(prompt: &str, owner: &Value) -> BTreeMap<String, String> {
     let mut config = config(prompt);
     if let Some(owner) = owner.as_object().filter(|o| !o.is_empty()) {
-        if let Some(providers) = owner.get("provider").and_then(Value::as_object) {
-            if !providers.is_empty() {
-                config["provider"] = Value::Object(providers.clone());
+        for table in PROVIDER_TABLES {
+            if let Some(providers) = owner.get(table).and_then(Value::as_object) {
+                if !providers.is_empty() {
+                    config[table] = Value::Object(providers.clone());
+                }
             }
         }
         for key in ["enabled_providers", "disabled_providers"] {
@@ -538,6 +549,15 @@ fn walk(
                 if name == "npm" && !value.as_str().is_some_and(allowed_npm) {
                     return Err(Skip("package_not_allowed"));
                 }
+                // OpenCode 2.x's own provider packages; anything else would be code loaded
+                // on the owner's behalf.
+                if name == "package"
+                    && !value
+                        .as_str()
+                        .is_some_and(|p| p.starts_with("@opencode/ai/providers/") && !p.contains(".."))
+                {
+                    return Err(Skip("package_not_allowed"));
+                }
                 let flagged = secret || name == "headers" || credential_key(name);
                 if let Some(resolved) = walk(value, flagged, ctx, credentials)? {
                     out.insert(name.clone(), resolved);
@@ -602,44 +622,55 @@ pub(crate) fn owner_providers(
     let mut skipped: Vec<(String, String)> =
         problems.into_iter().map(|p| ("*".into(), p)).collect();
     let (mut files, mut imported) = (vec![], vec![]);
-    let mut providers = Map::new();
-    let mut definitions = owner.get("provider").cloned();
-    if definitions.as_ref().is_some_and(|d| !d.is_object()) {
-        skipped.push(("*".into(), "invalid_provider_section".into()));
-        definitions = None;
-    }
-    let mut entries: Vec<(String, Value)> = definitions
-        .and_then(|d| d.as_object().cloned())
-        .map(|m| m.into_iter().collect())
-        .unwrap_or_default();
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
     let ctx = (home, config_dir.as_path(), environ);
-    for (id, definition) in entries {
-        if !provider_id(&id) {
-            skipped.push(("?".into(), "invalid_provider_id".into()));
-            continue;
+    let mut sections = Map::new();
+    // `provider` is the 1.x/2.0 definition table; OpenCode 2.x's own table is `providers`
+    // (`package`, `settings`, `env`, per-model `limit` and `capabilities`). A provider
+    // defined in both is imported from both; OpenCode merges them as it does for the owner.
+    for key in PROVIDER_TABLES {
+        let mut providers = Map::new();
+        let mut definitions = owner.get(key).cloned();
+        if definitions.as_ref().is_some_and(|d| !d.is_object()) {
+            skipped.push(("*".into(), format!("invalid_{key}_section")));
+            definitions = None;
         }
-        if !definition.is_object() {
-            skipped.push((id, "invalid_definition".into()));
-            continue;
-        }
-        let mut credentials = vec![];
-        match walk(&definition, false, &ctx, &mut credentials) {
-            Err(Skip(reason)) => skipped.push((id, reason.into())),
-            Ok(sanitized) => {
-                let paths: Vec<String> = (0..credentials.len())
-                    .map(|i| format!("{credential_dir}/{CREDENTIAL_PREFIX}{}", files.len() + i))
-                    .collect();
-                providers.insert(id.clone(), refer(sanitized.unwrap_or(Value::Null), &paths));
-                files.extend(paths.into_iter().zip(credentials));
-                imported.push(id);
+        let mut entries: Vec<(String, Value)> = definitions
+            .and_then(|d| d.as_object().cloned())
+            .map(|m| m.into_iter().collect())
+            .unwrap_or_default();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (id, definition) in entries {
+            if !provider_id(&id) {
+                skipped.push(("?".into(), "invalid_provider_id".into()));
+                continue;
+            }
+            if !definition.is_object() {
+                skipped.push((id, "invalid_definition".into()));
+                continue;
+            }
+            let mut credentials = vec![];
+            match walk(&definition, false, &ctx, &mut credentials) {
+                Err(Skip(reason)) => skipped.push((id, reason.into())),
+                Ok(sanitized) => {
+                    let paths: Vec<String> = (0..credentials.len())
+                        .map(|i| {
+                            format!("{credential_dir}/{CREDENTIAL_PREFIX}{}", files.len() + i)
+                        })
+                        .collect();
+                    providers.insert(id.clone(), refer(sanitized.unwrap_or(Value::Null), &paths));
+                    files.extend(paths.into_iter().zip(credentials));
+                    if !imported.contains(&id) {
+                        imported.push(id);
+                    }
+                }
             }
         }
+        if !providers.is_empty() {
+            sections.insert(key.to_owned(), Value::Object(providers));
+        }
     }
-    let mut config = Map::new();
-    if !providers.is_empty() {
-        config.insert("provider".into(), Value::Object(providers));
-    }
+    imported.sort();
+    let mut config = sections;
     for key in ["enabled_providers", "disabled_providers"] {
         let Some(value) = owner.get(key) else {
             continue;
@@ -743,7 +774,9 @@ pub(crate) struct Launch {
 /// project grant: `workspace` is a private, read-only, empty directory and `jail_tmp`
 /// the process's scratch. `base` carries the allowlisted caller environment
 /// (`PATH`, `LANG`, ...). `data` is the engine's own data directory
-/// (`$XDG_DATA_HOME/opencode`).
+/// (`$XDG_DATA_HOME/opencode`). `subcommand` is what follows the binary
+/// (the catalogue read runs `serve`, see [`SERVE`]); `extra` joins the process
+/// environment last.
 pub(crate) fn launch(
     binary: &Path,
     home: &Path,
@@ -751,6 +784,8 @@ pub(crate) fn launch(
     workspace: &Path,
     jail_tmp: &Path,
     base: &BTreeMap<String, String>,
+    subcommand: &[&str],
+    extra: &BTreeMap<String, String>,
 ) -> std::io::Result<Launch> {
     private_dir(&jail_tmp.join("xdg-state"))?;
     let prompt = jail_tmp.join(PROMPT_FILE);
@@ -767,6 +802,7 @@ pub(crate) fn launch(
         &owner.config,
     ));
     env.insert("PYTHONDONTWRITEBYTECODE".into(), "1".into());
+    env.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
     env.insert(
         "XDG_STATE_HOME".into(),
         jail_tmp.join("xdg-state").to_string_lossy().into_owned(),
@@ -854,7 +890,10 @@ pub(crate) fn launch(
         }
         None => Command::new(binary),
     };
-    c.arg(ACP).env_clear().envs(&env).current_dir(workspace);
+    c.args(subcommand)
+        .env_clear()
+        .envs(&env)
+        .current_dir(workspace);
     unsafe {
         c.pre_exec(move || rules.enter());
     }

@@ -76,14 +76,12 @@ impl PermissionPolicy for DenyAll {
     }
 }
 
-/// An empty private directory, removed with everything in it when dropped.
+/// An empty private directory below the project's own `.tmp` (never the system `/tmp`),
+/// removed with everything in it when dropped.
 struct Scratch(PathBuf);
 impl Scratch {
-    fn new() -> std::io::Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
-        let path = std::env::temp_dir().join(format!("cortex-short-text-{}", crate::identity()?));
-        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self(path))
+    fn new(project: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self(cortex_core::project_tmp::scratch(project, "short-text")?))
     }
 }
 impl Drop for Scratch {
@@ -116,8 +114,33 @@ fn read_only_mode(options: &Value) -> Option<&'static str> {
     })
 }
 
+/// How often a short text that found the single engine-start slot taken asks again.
+const START_RETRY: Duration = Duration::from_millis(100);
+/// The most a short text waits for that slot: another engine start (a title
+/// draft, the task's own start) normally holds it for a few seconds.
+const START_WAIT: Duration = Duration::from_secs(10);
+
+/// The permit to start one auxiliary engine. A taken engine-start slot is waited
+/// for, bounded by half the run's budget and [`START_WAIT`], because two short
+/// texts of one task (its title and its classification) start together and must
+/// not fail each other; a memory refusal stays an immediate refusal.
+async fn engine_start_slot(
+    budget: Duration,
+) -> Result<crate::native_resources::Permit, &'static str> {
+    let deadline = tokio::time::Instant::now() + START_WAIT.min(budget / 2);
+    loop {
+        match crate::native_resources::auxiliary_engine() {
+            Err("engine_start_busy") if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(START_RETRY).await;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// One prompt on `launch` with `model` and `parameters`. The answer text, or the
 /// reason there is none: `codex_hardening_unavailable`, `no_private_directory`,
+/// `engine_start_busy`, `waiting_for_memory`, `resource_admission_unavailable`,
 /// `engine_unavailable`, `engine_failed`, `no_read_only_mode`, `timeout`,
 /// `permission_requested`, `tool_call`, `model_refused`, `no_answer`.
 pub async fn complete(
@@ -254,17 +277,25 @@ async fn turn(
     if launch.engine == EngineKind::Codex && launch.codex_launcher.is_none() {
         return Err("codex_hardening_unavailable");
     }
-    if !matches!(launch.engine, EngineKind::Codex | EngineKind::Claude) {
+    // OpenCode runs the one `cortex` agent every Cortex launch configures, whose
+    // every tool call asks (`opencode_config_content`): the deny-all policy below
+    // rejects each request, so a tool-using answer is unusable like on the other
+    // engines. It has no read-only mode to select and no side-chat file server.
+    let opencode = launch.engine == EngineKind::OpenCode;
+    if opencode && checkout.is_some() {
         return Err("engine_unavailable");
     }
-    let scratch = Scratch::new().map_err(|_| "no_private_directory")?;
+    // The route was resolved for the project folder: its `.tmp` holds every scratch.
+    let project = launch.cwd.clone();
+    let scratch = Scratch::new(&project).map_err(|_| "no_private_directory")?;
     let claude = launch.engine == EngineKind::Claude;
+    let codex = launch.engine == EngineKind::Codex;
     // A Claude side chat reads in the checkout; everything else works in the scratch.
     let side = checkout.is_some();
     let reading = checkout
         .filter(|_| claude)
         .map(std::path::Path::to_path_buf);
-    if let Some(checkout) = checkout.filter(|_| !claude) {
+    if let Some(checkout) = checkout.filter(|_| codex) {
         let server = crate::side_chat_files::entry(checkout).ok_or("no_file_server")?;
         let launcher = launch
             .codex_launcher
@@ -274,7 +305,7 @@ async fn turn(
     }
     // Codex's code mode does not list MCP tools in any tool description: say where they are.
     let codex_system;
-    let system = if side && !claude {
+    let system = if side && codex {
         codex_system = format!(
             "{system}\n\n{}",
             crate::side_chat_files::codex_cheat_sheet()
@@ -286,9 +317,9 @@ async fn turn(
     let cwd = reading.clone().unwrap_or_else(|| scratch.0.clone());
     launch.cwd = cwd.clone();
     let asked = Arc::new(AtomicBool::new(false));
-    let prompt_dir = Scratch::new().map_err(|_| "no_private_directory")?;
+    let prompt_dir = Scratch::new(&project).map_err(|_| "no_private_directory")?;
     let path = prompt_dir.0.join("model-instructions.md");
-    if !claude {
+    if codex {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
         std::fs::OpenOptions::new()
             .write(true)
@@ -298,11 +329,11 @@ async fn turn(
             .and_then(|mut f| f.write_all(system.as_bytes()))
             .map_err(|_| "no_private_directory")?;
     }
-    let startup = crate::native_resources::auxiliary_engine()?;
+    let startup = engine_start_slot(budget).await?;
     let engine = Engine::launch_with_model_instructions(
         launch,
         Arc::new(DenyAll(asked.clone(), side)),
-        (!claude).then_some(path.as_path()),
+        codex.then_some(path.as_path()),
     )
     .await
     .map_err(|_| "engine_unavailable")?;
@@ -337,11 +368,13 @@ async fn turn(
                     .map_err(|_| "engine_failed")?;
             }
         }
-        let mode = read_only_mode(&session.config_options()).ok_or("no_read_only_mode")?;
-        engine
-            .configure(&session, "mode", mode, step)
-            .await
-            .map_err(|_| "engine_failed")?;
+        if !opencode {
+            let mode = read_only_mode(&session.config_options()).ok_or("no_read_only_mode")?;
+            engine
+                .configure(&session, "mode", mode, step)
+                .await
+                .map_err(|_| "engine_failed")?;
+        }
         let mut text = String::new();
         let mut acted = false;
         // Read and search calls a side chat made, by id; their updates may omit the kind.
@@ -372,6 +405,14 @@ async fn turn(
                 Some("tool_call" | "tool_call_update") => acted = true,
                 _ => {}
             }
+        };
+        // OpenCode has no system-prompt channel here: its instructions lead the turn.
+        let opencode_prompt;
+        let prompt = if opencode {
+            opencode_prompt = format!("{system}\n\n{prompt}");
+            opencode_prompt.as_str()
+        } else {
+            prompt
         };
         let pending = engine.prompt(&session, prompt);
         tokio::pin!(pending);
@@ -418,8 +459,33 @@ async fn turn(
 
 #[cfg(test)]
 mod tests {
-    use super::read_only_mode;
+    use super::{engine_start_slot, read_only_mode};
     use serde_json::json;
+    use std::time::Duration;
+
+    /// A title draft and the task's classification start their engines together and
+    /// share the one engine-start slot: the later one waits for the earlier one's
+    /// start (bounded) instead of failing it, and still reports a slot that stays
+    /// taken as `engine_start_busy`, never as an engine failure.
+    #[tokio::test]
+    async fn a_taken_engine_start_slot_is_waited_for_within_its_bound() {
+        let held = engine_start_slot(Duration::from_secs(20)).await.unwrap();
+        // Held for the whole bound (half of 1 s): the refusal is the slot's own.
+        assert_eq!(
+            engine_start_slot(Duration::from_secs(1)).await.err(),
+            Some("engine_start_busy")
+        );
+        // Released during the wait: the waiter gets the slot.
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(held);
+        });
+        let started = std::time::Instant::now();
+        let permit = engine_start_slot(Duration::from_secs(20)).await;
+        assert!(permit.is_ok());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        release.await.unwrap();
+    }
 
     /// The built-in read-only mode is found in codex-acp's (2.6.0) flat mode list
     /// and in the grouped one it reports once the launcher defines the worker

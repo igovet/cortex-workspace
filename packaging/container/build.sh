@@ -74,7 +74,9 @@ cargo build --release --locked -p workspace-service
 cargo build --release --locked -p cortex-engine --bin fake-engine
 cp /build/cache/target/release/fake-engine /build/artifacts/native-fake-engine
 if [ "${2:-}" = test ]; then
-    CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --workspace
+    # The worker-question restart journeys of workspace-service need their test-only peer
+    # registry (docs/project/verification.md); without the feature they are reported NOT RUN.
+    CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --workspace --features workspace-service/restart-census
 fi
 # Derive versioned runtime library dependencies from the actual ELF binaries.
 mkdir -p debian

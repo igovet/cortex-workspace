@@ -873,6 +873,54 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// The recovery-limit question after exhausted review cycles says what the recorded
+    /// work looks like: the reviewer's words, the remaining findings and the exact
+    /// report to open, bound to the task revision. Without it the owner chose blind.
+    #[test]
+    fn the_recovery_limit_question_carries_findings_and_report_references() {
+        let (root, store) = store();
+        lifecycle::TaskMachine::new(&store)
+            .create("t", "g", "o")
+            .unwrap();
+        store
+            .write(|db| {
+                db.execute("UPDATE runtime_tasks SET state='REVIEWING',revision=2,review_cycle=3 WHERE task_id='t'", [])?;
+                let result = json!({"verdict":"REQUEST_CHANGES","summary":"The proxy chain is not traced.","report_ref":"r_0123456789ab",
+                    "findings":[{"node":"a","files":["x"],"cross_cutting":false,"fix":"Trace the request chain"},
+                                {"node":"a","files":["y"],"cross_cutting":false,"fix":"Document the deployment"}]});
+                db.execute("INSERT INTO runtime_nodes VALUES ('t',2,'_review_3','worker-code-reviewer','Review','[]','[\"**\"]','review','completed','rv',?)",
+                    [result.to_string()])?;
+                let key = lifecycle::loop_guard::key("stop", "", "review_cycle_limit");
+                let history = lifecycle::loop_guard::history(db, "t", &key, false)?;
+                lifecycle::automatic::loop_question_tx(
+                    db, "t", 2, "review_cycle_limit", &history, &[], json!({}),
+                )?;
+                let text: String = db.query_row(
+                    "SELECT text FROM pending_questions WHERE task_id='t' AND status='open'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert!(text.contains("The proxy chain is not traced."), "{text}");
+                assert!(text.contains("Findings: 2 (Trace the request chain; Document the deployment)"), "{text}");
+                assert!(text.contains("r_0123456789ab"), "{text}");
+                let requested: String = db.query_row(
+                    "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='USER_QUESTION_REQUESTED' ORDER BY id DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let requested: Value = serde_json::from_str(&requested)?;
+                assert_eq!(requested["revision"], 2);
+                assert_eq!(requested["targets"], json!([{"kind":"report","reportId":"r_0123456789ab","role":"code-reviewer"}]));
+                assert!(requested["explanation"].as_str().unwrap().contains("Findings: 2"));
+                // The fixed loop options stay the answers; nothing about them changed.
+                assert_eq!(requested["option_ids"], json!(lifecycle::automatic::LOOP_OPTIONS));
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A superseded step of the same task (an earlier revision, cancelled on replan or
     /// on a request for a new result) whose process exit was observed holds nothing: the
     /// new step is claimable. Only an unconfirmed exit keeps holding, and is named so.

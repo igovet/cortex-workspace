@@ -2,6 +2,8 @@
 
 **Status: platform policy. The Ubuntu desktop is implemented and checked in containers with the checks recorded below (no-paid; fake engines). Not verified: a real Ubuntu desktop session and GPU, the different-OS-user connection, paid live runs and a published release. Android has an app (`apps/cortex-workspace-android/`) and a build script, built once as a debug APK on the development machine; it is not verified on a physical device or emulator. macOS and Windows are not implemented. No platform is qualified for release.**
 
+The Tauri stack named below is the one that ships today. [ADR 0015](adr/0015-native-rust-slint-stack.md) supersedes it with native Rust and Slint clients, to replace it once every screen is ported and verified.
+
 First release: Ubuntu execution machine and desktop client. The Android remote client follows the desktop: the owner approved its static mockups and design decisions on 2026-11-17 ([mobile approval](design/mobile-approval.md)), and it is built as the shared interface in a Tauri 2 Android app. It has no local machine and connects only to paired remote machines. Android requires a physical-device qualification, including keyboard, lifecycle, networks and push. Linux WebKitGTK GPU/session behavior must be measured on representative hardware. macOS and Windows are later targets with separate packaging, runtime, security and test qualification; iOS is only a possible future target. A cross-platform shell does not imply local Cortex runtime support. No platform is currently qualified.
 
 ## Desktop build prerequisites (observed 2026-11-05)

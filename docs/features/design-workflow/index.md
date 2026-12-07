@@ -101,7 +101,19 @@ Put image capture and independent visual inspection in separate, dependent plan
 nodes. A read-only node can require up to eight exact checkout-relative PNG
 inputs in `visual_evidence`. Before launch the runtime reads the scoped files
 and checks that they contain decodable pixels within the 4 MiB aggregate
-budget. It checks the selected engine's actual ACP image capability before
+budget (and 8,000,000 pixels per image; both limits are in the tool schema). Images
+that are each valid but together exceed the byte budget are refused as
+`visual_evidence_budget_exceeded`, never as unavailable evidence: the blocked event
+records the required and allowed bytes, the first image that crosses the limit and an
+exact split of the images into bounded batches (`budget.batches`, each within both
+limits; `budget.oversized` names an image that is over the byte limit by itself and
+cannot be batched). The same budget is checked when the plan is accepted
+(`plan_submit` and `steer_plan`): a node whose images that already exist exceed it is
+refused with the same code, the node id and the same diagnostic before any assignment
+is created. Acceptance and dispatch measure file sizes with one shared computation, so
+they cannot disagree. An image that a predecessor node captures later cannot be
+measured at acceptance and is checked at dispatch. The runtime does not split a node
+by itself; the coordinator submits one read-only inspection node per batch. It checks the selected engine's actual ACP image capability before
 opening the reviewer session. The first prompt carries these exact image
 blocks and the path, digest and size of each input. A later prompt in the same
 session refers to the images already sent. The runtime records the binding to

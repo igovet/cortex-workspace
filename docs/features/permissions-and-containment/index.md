@@ -67,6 +67,12 @@ the access mode, and no session gets `bypassPermissions` or `agent-full-access`:
 
 A read-only session whose adapter offers no such mode does not start; the
 `NATIVE_SESSION_START_FAILED` event records `restricted_mode_unavailable`. The
+refusal is deterministic for that adapter build, so it also records a 15-minute
+`ROUTE_UNAVAILABLE` hold for that connection (reason `restricted_mode_unavailable`,
+the role that needed the mode). Automatic routing then moves to a compatible
+connection at once, or pauses with a precise route reason, instead of relaunching
+the same incompatible connection; once the hold lapses the next start probes the
+adapter's modes again. Transient transport failures keep their ordinary retry. The
 chosen mode is recorded as `NATIVE_ACCESS_MODE_CONFIRMED`.
 
 **Claude.** Every Claude session Cortex starts (coordinator, workers, reviewers,
@@ -278,7 +284,7 @@ work, and whether a deletion waits for the user.
 | Behavior | Guarded | Development (fresh-session default) | Auto |
 | --- | --- | --- | --- |
 | Where a writing worker works | project writes; command cwd inside the task tree | host-visible session; eligible non-private host cwd | same as Development |
-| Writing-worker `command_run` | `guarded`: host at real paths under Landlock; writes to the checkout, scratch and tool caches; secrets hidden | `development`: as Guarded plus `/tmp`, `/var/tmp` and an outside cwd; only Cortex stores hidden | unscoped commands run as the owner via `outside_command`, without a sandbox or argv seal; no owner card for eligible deletions or administrative commands |
+| Writing-worker `command_run` | `guarded`: host at real paths under Landlock; writes to the checkout, scratch and tool caches; secrets hidden | `development`: as Guarded plus an outside cwd (no profile writes `/tmp` or `/var/tmp`); only Cortex stores hidden | unscoped commands run as the owner via `outside_command`, without a sandbox or argv seal; no owner card for eligible deletions or administrative commands |
 | `outside_write` | action-specific owner consent | action-specific owner consent | runtime decides automatically |
 | `outside_command` | action-specific owner consent | action-specific owner consent | runs on the full host without an owner card, deletions, administrative commands and live store files included |
 | Eligible writer command requests recognized privilege or has a proven pre-launch sandbox failure | routes through `outside_command`; owner consents | same as Guarded | routes through `outside_command`; Auto decides |
@@ -292,7 +298,7 @@ work, and whether a deletion waits for the user.
 
 Ordinary read-only worker and reviewer commands use `read_only` regardless
 of mode (outside Auto). It runs on the host at the real paths under a Landlock
-ruleset: writes only to a private scratch (TMPDIR), package/build caches and
+ruleset: writes only to a private scratch (TMPDIR, a fresh directory below the project's own `.tmp`), package/build caches and
 devices; the owner's keys and credential stores, the project's secret files and
 the live Cortex stores are unreadable. Runtime verification and program preflight
 use that same profile with the shared network and the existing grants for eligible
@@ -317,7 +323,7 @@ the payload's filesystem effects; this is an owner-trust route, not containment.
 Development is trusted local development, **not a hostile-code sandbox**.
 A Development command runs at the real paths with real HOME, owner devices,
 groups and shared network under Landlock: it writes the writer's checkout, its
-scratch, `/tmp`, `/var/tmp` and the owner's non-sensitive HOME tool directories,
+scratch (below the project's `.tmp`) and the owner's non-sensitive HOME tool directories (never the system `/tmp` or `/var/tmp`),
 honors owner write denials and keeps known runtime/configuration/native engine
 locations and the production Paseo home/profile read-only (see
 [the Landlock command boundary](../../../SECURITY.md#landlock-command-boundary)). Parent protections precede
@@ -355,8 +361,9 @@ In Workspace Auto, ordinary unscoped commands run on the host as the owner,
 including in a linked checkout, with no sandbox, argv seal or owner card. That
 route can delete files, run administrative commands or write to the live store.
 Managed Codex scoped commands do not use this route. Each Auto host invocation
-gets a private directory at `CORTEX_COMMAND_TMPDIR`, which Cortex removes when
-the command ends. No access mode selects Claude `bypassPermissions` or
+gets a private directory at `CORTEX_COMMAND_TMPDIR` (also `TMPDIR`, `TMP`, `TEMP` and the tool-specific temp variables) below the
+project's `.tmp`, which Cortex removes when the command ends; every other access mode does the same for host commands.
+See [project-local scratch](../../../SECURITY.md#project-local-scratch-orchestration-never-writes-the-system-temp). No access mode selects Claude `bypassPermissions` or
 Codex `agent-full-access`, and no Cortex Claude or Codex session has a native
 shell, so commands go through the brokered gateway tools.
 
@@ -611,7 +618,7 @@ Covered by the `workspace-service` Rust tests.
 no silent unsandboxed fallback; Auto runs it on the host. Its effective rules depend
 on [access mode](#access-mode-development-guarded-and-auto).
 Writing workers' Guarded commands use real HOME with writable tool caches; in
-Development they also write `/tmp` and `/var/tmp`. Read-only
+Development the same places (no profile writes `/tmp` or `/var/tmp`). Read-only
 roles always use the read-only profile described in the access-mode table. Both filter Cortex/credential environment
 variables and retain validated owner SSH-agent access and shared network
 and keep the project read-only except for writing workers, who receive the
@@ -740,6 +747,16 @@ owner-local command CLI. This is a user-originated command-control path, not a
 new model tool and not task cancellation: the command runner records and handles
 the request, then reports a stopped command as a failed activity with the reason
 while the worker continues. See [stopping one worker command](../steering-and-questions/index.md#stop-one-worker-command-with-a-reason).
+A worker that repeats a host request (a redelivered tool call, including a
+`command_run` rerouted to the host) while its first launch is still observed is
+never answered `outside_outcome_unknown` and never relaunches the command: with
+`allow_wait` it receives the running `tool_call_ref` of that single launch to pass to
+`command_wait`, otherwise a pending reply bound to the same request whose terminal
+receipt the runtime delivers.
+A refused Cortex tool call keeps its refusal code in the worker's activity record even
+when inline read pages or further blocks follow the refusal in the same reply: the code
+is read from the leading JSON value of the reply text, which is the refusal envelope, so
+the record does not fall back to `engine_reported_failure_without_code`.
 `timeout_seconds` advertises only a minimum of 1 on `command_run` and
 `outside_command`. Ordinary `command_run` defaults to 1800 seconds when timeout is
 omitted (`native_command_handles.rs`); exceptional `outside_command` defaults to 600
@@ -758,7 +775,7 @@ retained output could not be written), or an unexpected runtime exception, is
 exception class (plus an `OSError`'s reason); the traceback goes to the
 engine's stderr log, and the request key is fenced so it is never re-run.
 Automatic verification uses the host-visible `read_only` profile in every mode,
-with networking disabled and private scratch at `/var/tmp`. Inside the checkout,
+with networking disabled and a private scratch below the project's `.tmp`. Inside the checkout,
 only writes to existing Git-ignored directories (such as build and dependency
 directories) can persist; other checkout writes are discarded or refused. Git
 metadata stays read-only. A check cannot establish a pass if it fails, its output

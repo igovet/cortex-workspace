@@ -712,6 +712,9 @@ button:disabled, input:disabled, select:disabled, textarea:disabled, [aria-disab
 button:disabled *, [aria-disabled="true"] *, [data-busy] * { cursor: default; }
 .titlebar, .sidebar, button, summary, label, [role="button"], [role="tab"], [role="option"], [role="menuitem"], [role="treeitem"], [draggable="true"], .ws-resize, .col-h, .kbd { -webkit-user-select: none; user-select: none; }
 a[href]:not([role="tab"]), input, textarea, [contenteditable="true"] { -webkit-user-select: text; user-select: text; }
+/* A dialog sits in the top layer but inherits from the element it was rendered in (a tab, a row or a button), so its body states
+   selection itself: a report opened from there reads and copies like any text. */
+dialog.dlg, dialog.dlg .dlg-b { -webkit-user-select: text; user-select: text; }
 .ws-link-copy { position: fixed; z-index: 1000; inset: auto; margin: 0; left: clamp(8px, calc(var(--x) - 96px), max(8px, calc(100% - 200px))); top: clamp(8px, calc(var(--y) - 76px), max(8px, calc(100% - 84px))); width: min(192px, calc(100% - 16px)); padding: 6px; border-radius: 8px; background: Canvas; color: CanvasText; border: 1px solid GrayText; }
 .ws-link-copy button { display: block; width: 100%; min-height: 44px; color: inherit; }
 .ws-link-copy span:not(:empty) { display: block; padding: 0 6px 4px; }

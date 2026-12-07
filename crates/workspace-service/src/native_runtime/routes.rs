@@ -41,6 +41,75 @@ pub trait NativeRoutes: Send + Sync {
     ) -> CoreResult<crate::native_routes::SelectedRoute> {
         Err(CoreError::Refused("no_auxiliary_route"))
     }
+    /// The route of the one-shot task classifier (auxiliary purpose
+    /// `task_classification`): automatic means the light tier, never promoted.
+    fn classification_route(
+        &self,
+        _root: &Path,
+    ) -> CoreResult<crate::native_routes::SelectedRoute> {
+        Err(CoreError::Refused("no_auxiliary_route"))
+    }
+    /// The automatic coordinator pin `{route_id, parameters, resolution}` for a
+    /// classification (`Classification::to_json`), the strategy (`fast|balanced|
+    /// quality`) and whether escalation can recover an under-estimate. None: no
+    /// automatic route (the task keeps its manual choice).
+    fn auto_coordinator_pin(
+        &self,
+        _root: &Path,
+        _classification: &Value,
+        _strategy: &str,
+        _adaptive: bool,
+        _source: &str,
+    ) -> CoreResult<Option<Value>> {
+        Ok(None)
+    }
+    /// [`Self::auto_coordinator_pin`] for a checkpoint of a running task: `holds`
+    /// are the retained availability holds (`ROUTE_UNAVAILABLE` events), and a route
+    /// one of them applies to is never chosen, exactly as in an escalation decision.
+    fn auto_coordinator_pin_held(
+        &self,
+        root: &Path,
+        classification: &Value,
+        strategy: &str,
+        adaptive: bool,
+        source: &str,
+        _holds: &[Value],
+    ) -> CoreResult<Option<Value>> {
+        self.auto_coordinator_pin(root, classification, strategy, adaptive, source)
+    }
+    /// The decision of [`Self::auto_coordinator_pin_held`] as a pin that is always
+    /// recordable. When no allowed route is selectable at all it is an unresolved
+    /// pin: `route_id` null and no selection, carrying the classification and the
+    /// strategy. Recorded, it keeps the assessed task so the decision can be made
+    /// again on current holds without classifying again, and it ends the authority of
+    /// any provisional or earlier pin of the task. A pin whose selection does not
+    /// cover the requirement is just as unresolved (`resolution_runs`).
+    fn auto_coordinator_resolution_held(
+        &self,
+        root: &Path,
+        classification: &Value,
+        strategy: &str,
+        adaptive: bool,
+        source: &str,
+        holds: &[Value],
+    ) -> CoreResult<Value> {
+        if let Some(pin) =
+            self.auto_coordinator_pin_held(root, classification, strategy, adaptive, source, holds)?
+        {
+            return Ok(pin);
+        }
+        Ok(json!({"route_id":Value::Null,"parameters":{},
+            "resolution":{"v":1,"source":source,"strategy":strategy,
+                "adaptive_escalation":adaptive,"classification":classification,
+                "selection":Value::Null}}))
+    }
+    /// The runtime's decision on one coordinator escalation request: `ask` is
+    /// `{resolution, kind, target_tier?, evidence, prior_changes, trigger?,
+    /// requested_by}` (`RouteResolver::coordinator_escalation`). The reply is
+    /// `{accepted: false, code}` or `{accepted: true, kind, pin, from, to, capability}`.
+    fn coordinator_escalation(&self, _root: &Path, _ask: &Value) -> CoreResult<Value> {
+        Err(CoreError::Refused("route_escalation_unavailable"))
+    }
     /// The nearest allowed coordinator route for a stored task choice that is no
     /// longer allowed: the same model with its effort moved into the allowed range
     /// when the model is still listed, else the default coordinator.
@@ -51,6 +120,20 @@ pub trait NativeRoutes: Send + Sync {
     /// from the owner's routing profile (`RouteResolver::sprint_route`); None
     /// leaves the owner's default coordinator.
     fn sprint_route(&self, _root: &Path, _complexity: &str) -> CoreResult<Option<Value>> {
+        Ok(None)
+    }
+    /// The coordinator pin `{route_id, parameters, resolution}` of an automatic
+    /// sprint member of the declared `complexity` (low, normal, high), decided on the
+    /// retained availability holds `holds` (`RouteResolver::sprint_route_held`): the
+    /// cheapest allowed route whose capability still covers the declared complexity
+    /// and that no hold applies to. None: no such route (the member never takes a
+    /// weaker or unpriced substitute).
+    fn sprint_coordinator_pin_held(
+        &self,
+        _root: &Path,
+        _complexity: &str,
+        _holds: &[Value],
+    ) -> CoreResult<Option<Value>> {
         Ok(None)
     }
     /// The exact coordinator route a task starting with `settings` resolves to, as
@@ -79,6 +162,16 @@ pub trait NativeRoutes: Send + Sync {
         _current: &SessionRoute,
     ) -> CoreResult<Option<Value>> {
         Ok(None)
+    }
+    /// [`Self::alternate_coordinator_pin`] that never offers a route one of the
+    /// retained availability holds (`ROUTE_UNAVAILABLE` events) applies to.
+    fn alternate_coordinator_pin_held(
+        &self,
+        root: &Path,
+        current: &SessionRoute,
+        _holds: &[Value],
+    ) -> CoreResult<Option<Value>> {
+        self.alternate_coordinator_pin(root, current)
     }
     fn worker_route(
         &self,
@@ -158,6 +251,18 @@ pub trait NativeRoutes: Send + Sync {
     /// Automatic coordination respects the same observed quota as automatic worker routing.
     fn automatic_coordinator_health(&self, _root: &Path, _route: &SessionRoute) -> CoreResult<()> {
         Ok(())
+    }
+    /// [`Self::automatic_coordinator_health`] that also refuses a route a retained
+    /// availability hold applies to (`engine_authentication_required` for an
+    /// authentication hold, else `engine_unavailable`): an automatic coordinator
+    /// never starts on a route that is known to be unavailable now.
+    fn automatic_coordinator_health_held(
+        &self,
+        root: &Path,
+        route: &SessionRoute,
+        _holds: &[Value],
+    ) -> CoreResult<()> {
+        self.automatic_coordinator_health(root, route)
     }
     /// One prompt-free catalogue refresh of a registered connection (Python's
     /// per-session `_refresh_catalog_for_session`); true only when a new

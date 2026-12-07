@@ -45,6 +45,7 @@ Each question is sent with a bounded task context read on the machine without an
 | --- | --- |
 | Title and description | 6,000 bytes of description |
 | Runtime state and open obstacle facts (`lifecycle::obstacles::capsule`, without its coordinator instruction) | 3,000 bytes |
+| The owner's answered questions (up to 8, newest first, marked as already answered so the task is not described as waiting for them) | 400 characters per question and per answer |
 | Newest committed reports: title, author and summary of up to 6, and the newest report's body through one bounded cursor page | 600 bytes per summary, 4,000 characters of body |
 | The latest 12 coordinator conversation messages (owner and coordinator text, not worker rows, not tool output) | 1,500 bytes each, 9,000 in all |
 | The task's changed files and diff excerpts against its base revision (the same reader as commit and squash drafts) | 16,000 bytes |

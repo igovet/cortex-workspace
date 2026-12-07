@@ -306,7 +306,14 @@ async fn full_socket_reply_matches_the_frozen_oracle_and_delivers_diagnostics() 
         // an absent user override is still reported as a missing file.
         if let Some(missing) = want["config"]["files"]["missing"].as_array_mut() {
             missing.push(json!("auxiliary-models.json"));
+            missing.push(json!("model-availability.json"));
         }
+        // The model-availability surface (unlimited providers and working
+        // windows) is part of the read contract; absent file means no rules.
+        want["config"]["modelAvailability"] = json!({"pace":[],"providers":[]});
+        want["config"]["surfaces"]["model_availability"] = json!({"rules":[]});
+        want["config"]["revisions"]["model_availability"] = json!(0);
+        want["tokens"]["model_availability"] = json!("absent");
         if let Some(surfaces) = want.get_mut("surfaces").and_then(Value::as_object_mut) {
             surfaces.remove("auxiliary_models");
         }

@@ -134,13 +134,13 @@ See [contained execution](../features/permissions-and-containment/index.md#git-a
 
 ## Nested user namespaces are not a lifecycle-test dependency
 
-Historical (commands now use Landlock, which creates no namespace): a correctly
-enforced host policy could deny a second bubblewrap namespace inside Cortex's sandbox. A lifecycle test then used to end in WAITING_USER instead of
+Historical (commands now use Landlock, which creates no namespace and needs no
+bubblewrap): a correctly
+enforced host policy could deny a second namespace inside Cortex's old sandbox. A lifecycle test then used to end in WAITING_USER instead of
 COMPLETED because its verification command could not launch. Test-only launch
 seams now execute those checks without nesting; production still requires its
-sandbox. Real bubblewrap tests probe once and skip known namespace denial
-explicitly, not as a pass. Unexpected probe errors still fail. Run the
-`requires_bwrap` cases outside nesting for containment evidence; see
+sandbox. Tests that need a real confined command probe once and report a
+Landlock-less kernel explicitly, not as a pass; see
 [verification](verification.md#running-the-suite-inside-a-runtime-sandbox).
 
 The same denial stops a live desktop candidate launched from a worker's

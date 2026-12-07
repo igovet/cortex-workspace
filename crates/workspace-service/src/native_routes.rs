@@ -2,13 +2,28 @@
 //! Selection and consent use owner policy and retained direct-user evidence.
 //! The only owner write is an explicit pre-task language default (Python parity).
 //! The startup-only first-run catalogue facade publishes observed snapshots only.
+pub(crate) mod auto_policy;
+pub(crate) mod availability;
+pub(crate) mod classify;
 mod consent;
 #[cfg(test)]
 mod consent_tests;
+pub(crate) mod cost;
+pub mod credit_renewal;
+#[cfg(test)]
+mod credit_tests;
+mod escalation;
 mod grammar;
 mod grammar_data;
+pub mod history;
+#[cfg(test)]
+mod hold_tests;
 mod policy;
-pub(crate) use policy::{coordinator_models_valid, tier_efforts_valid, COORDINATOR_MODELS};
+#[cfg(test)]
+mod rule_properties;
+pub(crate) use policy::{
+    coordinator_models_valid, tier_efforts_valid, CoordinatorAsk, COORDINATOR_MODELS,
+};
 mod presentation;
 pub(crate) use presentation::russian_note;
 mod quota;
@@ -273,6 +288,7 @@ impl RouteEnvironment {
                 if [".git", ".cortex", ".cortex-dev"]
                     .iter()
                     .any(|m| ancestor.join(m).symlink_metadata().is_ok())
+                    && !cortex_core::project_tmp::path_in_scratch_of(ancestor, &real)
                 {
                     return refuse("connection_storage_under_project");
                 }
@@ -323,47 +339,72 @@ pub(crate) fn read_bytes(path: &Path, private: bool) -> CoreResult<Option<Vec<u8
 /// The newest Codex rollout limits of a connection: its native directory (the
 /// owner's own Codex runs) and its private `CODEX_HOME`, where its confined
 /// sessions keep their rollouts (`view`). Read only; nothing is created.
-pub(crate) fn codex_quota(
+///
+/// Judged at `now`, so a Settings read, or one selection pass, uses one clock for
+/// the age of the credit evidence and the usable-window filter.
+pub(crate) fn codex_quota_at(
     environment: &RouteEnvironment,
     connection: &str,
     home: &Path,
     cache: &Value,
+    now: f64,
 ) -> Value {
-    crate::config_read_model::usage_refresh::newest_codex(
+    crate::config_read_model::usage_refresh::newest_codex_at(
         &codex_rollout_quota(environment, connection, home),
         cache,
+        now,
     )
 }
+std::thread_local! {
+    /// A replacement for the provider-observation read of the current thread.
+    static QUOTA_SNAPSHOTS: std::cell::RefCell<Option<Box<dyn FnMut(&str) -> Value>>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Runs `run` with `reader` answering every provider-observation read of this
+/// thread (it gets the connection id and returns the merged observation the
+/// resolver would have read from the cache and the rollouts). It makes the number
+/// of reads per decision observable and lets a test answer successive reads with
+/// different snapshots. Production never installs one.
+#[doc(hidden)]
+pub fn with_quota_snapshots<T>(
+    reader: impl FnMut(&str) -> Value + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            QUOTA_SNAPSHOTS.with(|slot| slot.borrow_mut().take());
+        }
+    }
+    QUOTA_SNAPSHOTS.with(|slot| *slot.borrow_mut() = Some(Box::new(reader)));
+    let _restore = Restore;
+    run()
+}
+/// The injected observation of `connection`, when a reader is installed.
+pub(crate) fn injected_quota(connection: &str) -> Option<Value> {
+    QUOTA_SNAPSHOTS.with(|slot| slot.borrow_mut().as_mut().map(|reader| reader(connection)))
+}
+/// The two homes are read as one observation under the contract documented in
+/// [`quota`]: every limit scope kept apart (the flat fields are the display view of
+/// one applicable scope), each field from the home that observed it last by record
+/// time, ties keeping the native home, no scope joined with another and no
+/// headroom invented. The CLI usage cache joins the default `codex` scope only.
 fn codex_rollout_quota(environment: &RouteEnvironment, connection: &str, home: &Path) -> Value {
-    let native = quota::codex(home);
     if connection.is_empty()
         || !connection
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        return native;
+        return quota::codex(home);
     }
-    let private = quota::codex(
+    quota::codex_homes(
+        home,
         &environment
             .state
             .join("cortex/engine-private")
             .join(connection)
             .join("codex-home"),
-    );
-    let observed = |w: &Value| {
-        ["primary", "secondary"]
-            .iter()
-            .filter_map(|n| w[n]["observed_at"].as_f64())
-            .fold(f64::NEG_INFINITY, f64::max)
-    };
-    if private.as_object().is_some_and(|m| !m.is_empty())
-        && (native.as_object().is_none_or(|m| m.is_empty())
-            || observed(&private) > observed(&native))
-    {
-        private
-    } else {
-        native
-    }
+    )
 }
 fn private_parents(path: &Path) -> CoreResult<()> {
     for parent in path.parent().into_iter().flat_map(Path::ancestors) {
@@ -480,13 +521,22 @@ impl SelectedRoute {
             cwd: root.to_owned(),
             native_home: self.environment.home.clone(),
             credential_directory,
+            // Never the service's own temp variables: every temp-directory variable of
+            // the session names the project's private `.tmp` (created when the engine
+            // actually starts, see `session_launch`), so a session and everything it
+            // runs stay out of the system /tmp.
             base_environment: std::env::vars()
                 .filter(|(k, _)| {
-                    [
-                        "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "USER", "LOGNAME",
-                    ]
-                    .contains(&k.as_str())
+                    ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "USER", "LOGNAME"]
+                        .contains(&k.as_str())
                 })
+                .chain(
+                    cortex_core::project_tmp::variables(
+                        &root.join(cortex_core::project_tmp::DIRECTORY),
+                    )
+                    .into_iter()
+                    .map(|(name, value)| (name.to_owned(), value.to_string_lossy().into_owned())),
+                )
                 .collect(),
             codex_launcher: None,
             // The filesystem-view experiment is exercised only by synthetic
@@ -509,6 +559,10 @@ impl SelectedRoute {
     pub fn session_launch(&self, root: &Path) -> CoreResult<LaunchSpec> {
         use crate::machine::config_action::catalog_refresh as catalog;
         let mut launch = self.launch(root)?;
+        // The engine starts now: its project-local scratch must exist (private and
+        // ignored by Git locally). A folder that cannot hold it refuses the launch.
+        cortex_core::project_tmp::ensure(root)
+            .map_err(|_| CoreError::Refused("project_scratch_unavailable"))?;
         if launch.engine == EngineKind::Codex
             && catalog::codex_install_shaped(&self.candidate.connection)
         {
@@ -552,6 +606,14 @@ pub struct RouteResolver {
     rules: Value,
     defaults: Value,
     candidates: Vec<Candidate>,
+    /// What this project's own routing history says about each model and effort
+    /// (empty: cold start). Informs selection only; never a rule.
+    history: std::sync::Arc<history::HistoryTable>,
+    /// The owner's unlimited markings and working-time windows (empty: none).
+    availability: availability::Availability,
+    /// A pinned clock for the working-time windows (`with_clock`); `None`: the
+    /// running decision's clock.
+    clock: Option<f64>,
 }
 impl RouteResolver {
     /// First-existing-file precedence, including the channel's project store.
@@ -568,11 +630,17 @@ impl RouteResolver {
         Self::load_with_rules(Some(store_directory), environment)
     }
 
-    /// Machine Settings projects eligible routes without taking a client-provided project path.
+    /// Machine Settings projects eligible routes without taking a client-provided project
+    /// path (the Settings read, and the validation of a Settings save under the
+    /// owner-configuration lock). Like every load it only asks for the background
+    /// renewal and shows what the cache holds.
     pub(crate) fn load_machine(environment: RouteEnvironment) -> CoreResult<Self> {
         Self::load_with_rules(None, environment)
     }
 
+    /// A load never waits for a provider and never reads one: it asks for the
+    /// background renewal and returns. No routing decision or projection waits for a
+    /// provider either: they all read the cache (`credit_renewal`).
     fn load_with_rules(
         store_directory: Option<&Path>,
         environment: RouteEnvironment,
@@ -708,12 +776,27 @@ impl RouteResolver {
                 break;
             }
         }
-        Ok(Self {
+        let availability = availability::load(&environment)?;
+        let resolver = Self {
             environment,
             rules,
             defaults,
             candidates,
-        })
+            history: Default::default(),
+            availability,
+            clock: None,
+        };
+        // Every selection path loads a resolver before it reads any observation: ask
+        // for the background pass that renews the authenticated plan and credit
+        // evidence that is due. Nothing is waited for: the selection that follows reads
+        // the cache as it is.
+        credit_renewal::request(&resolver.environment.state);
+        Ok(resolver)
+    }
+    /// The same resolver reading routing history from `table`.
+    pub fn with_history(mut self, table: std::sync::Arc<history::HistoryTable>) -> Self {
+        self.history = table;
+        self
     }
     fn allowed(&self, c: &Candidate, worker: bool) -> bool {
         let e = c.engine();
@@ -941,23 +1024,44 @@ impl RouteResolver {
     /// Another qualified coordinator route than `connection`/`model`, as a pin: an
     /// eligible owner route with quota left, on another connection (engine or account)
     /// first, then the least used. Used by the no-stop policy to change approach.
-    fn alternate_pin(&self, connection: &str, model: &str) -> CoreResult<Option<Value>> {
+    /// A route a retained availability hold (`holds`) applies to is never offered.
+    fn alternate_pin(
+        &self,
+        connection: &str,
+        model: &str,
+        holds: &cortex_core::routing::Evidence,
+    ) -> CoreResult<Option<Value>> {
+        self.deciding(|| self.alternate_pin_snapshot(connection, model, holds))
+    }
+    fn alternate_pin_snapshot(
+        &self,
+        connection: &str,
+        model: &str,
+        holds: &cortex_core::routing::Evidence,
+    ) -> CoreResult<Option<Value>> {
         let mut options = Vec::new();
         for c in self.candidates.iter().filter(|c| {
             self.allowed(c, false)
+                && self.window_open(c)
                 && self.coordinator_eligible(c)
                 && !c.route_id().is_empty()
                 && !(c.connection_id() == connection && c.model() == model)
+                && self.blocked(c, holds).is_none()
         }) {
-            let (usage, exhausted) = self.usage_state(c)?;
-            if !exhausted {
-                options.push((c.connection_id() == connection, usage.unwrap_or(0.0), c));
+            let view = self.usage_view(c)?;
+            if !view.exhausted {
+                options.push((c.connection_id() == connection, view, c));
             }
         }
-        options.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-        Ok(options
+        // A credit-covered route is on par with the others: it takes the neutral
+        // usage of the rest and does not win or lose on a plan percentage its
+        // credits made irrelevant, while the others keep their usage order.
+        let keys = policy::usage_keys(&options.iter().map(|o| o.1).collect::<Vec<_>>());
+        let mut ranked: Vec<_> = options.into_iter().zip(keys).collect();
+        ranked.sort_by(|a, b| a.0 .0.cmp(&b.0 .0).then_with(|| a.1.total_cmp(&b.1)));
+        Ok(ranked
             .first()
-            .map(|(_, _, c)| json!({"route_id":c.route_id(),"parameters":{}})))
+            .map(|((_, _, c), _)| json!({"route_id":c.route_id(),"parameters":{}})))
     }
     /// Context-free worker selection is used only for preflight. Dispatch supplies retained evidence.
     pub fn worker(&self, role: &str) -> CoreResult<SelectedRoute> {
@@ -1069,9 +1173,28 @@ pub struct ConfiguredRoutes {
 }
 impl ConfiguredRoutes {
     fn resolver(&self, root: &Path) -> CoreResult<RouteResolver> {
+        cost::bind_state(&self.environment.state);
         let key = super::native_runtime::key(root)?;
-        let directory = crate::store_locations::directory(key)?;
-        RouteResolver::load(root, &directory, self.environment.clone())
+        let directory = crate::store_locations::directory(key.clone())?;
+        Ok(
+            RouteResolver::load(root, &directory, self.environment.clone())?
+                .with_history(history::table(&key)),
+        )
+    }
+
+    /// The coordinator route when the wanted one is outside its working-time
+    /// window: the least used other qualified owner route that is inside its own
+    /// (the shared alternate decision, no hold evidence). Refuses with the window
+    /// reason when no route is available now.
+    fn window_alternate(
+        &self,
+        root: &Path,
+        resolver: &RouteResolver,
+    ) -> CoreResult<crate::native_sessions::SessionRoute> {
+        let pin = resolver
+            .alternate_pin("", "", &cortex_core::routing::Evidence::default())?
+            .ok_or(CoreError::Refused(availability::OUTSIDE_HOURS))?;
+        self.session(root, resolver.pinned(&pin, None)?)
     }
 
     fn worker_session(
@@ -1109,6 +1232,12 @@ impl ConfiguredRoutes {
         root: &Path,
         selected: SelectedRoute,
     ) -> CoreResult<crate::native_sessions::SessionRoute> {
+        // A route outside the owner's working-time window for its provider or model
+        // never starts a session: the coordinator and the automatic ladders move to
+        // another model (`availability::OUTSIDE_HOURS` is a blocked route).
+        if !availability::open_now(&selected.environment, selected.engine(), selected.model())? {
+            return refuse(availability::OUTSIDE_HOURS);
+        }
         let key = super::native_runtime::key(root)?;
         let launch = selected.session_launch(root)?;
         let relay = executable_path(&self.relay)?;
@@ -1240,6 +1369,86 @@ impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
             .ok_or(CoreError::Refused("no_auxiliary_route"))
     }
 
+    fn classification_route(&self, root: &Path) -> CoreResult<SelectedRoute> {
+        let resolver = self.resolver(root)?;
+        let choice = resolver.auxiliary_overrides()?;
+        resolver
+            .short_text_route(&choice["task_classification"])
+            .map(|(_, selected)| selected)
+            .ok_or(CoreError::Refused("no_auxiliary_route"))
+    }
+    fn auto_coordinator_pin(
+        &self,
+        root: &Path,
+        classification: &Value,
+        strategy: &str,
+        adaptive: bool,
+        source: &str,
+    ) -> CoreResult<Option<Value>> {
+        self.auto_coordinator_pin_held(root, classification, strategy, adaptive, source, &[])
+    }
+    fn auto_coordinator_pin_held(
+        &self,
+        root: &Path,
+        classification: &Value,
+        strategy: &str,
+        adaptive: bool,
+        source: &str,
+        holds: &[Value],
+    ) -> CoreResult<Option<Value>> {
+        use auto_policy::{Classification, Strategy};
+        cost::bind_state(&self.environment.state);
+        let classification = Classification::from_json(classification)
+            .unwrap_or_else(|| Classification::fallback("classifier_invalid"));
+        let holds = cortex_core::routing::Evidence {
+            unavailable: holds.to_vec(),
+            ..Default::default()
+        };
+        let route = self.resolver(root)?.coordinator_route(&CoordinatorAsk {
+            classification: &classification,
+            strategy: Strategy::parse(strategy).unwrap_or_default(),
+            adaptive,
+            flagship_requested: false,
+            source,
+            holds: Some(&holds),
+        })?;
+        Ok(route.map(|r| {
+            let parameters = r["effort"]
+                .as_str()
+                .map_or_else(|| json!({}), |e| json!({"thought_level":e}));
+            json!({"route_id":r["routeId"],"parameters":parameters,"resolution":r["resolution"]})
+        }))
+    }
+    fn auto_coordinator_resolution_held(
+        &self,
+        root: &Path,
+        classification: &Value,
+        strategy: &str,
+        adaptive: bool,
+        source: &str,
+        holds: &[Value],
+    ) -> CoreResult<Value> {
+        if let Some(pin) =
+            self.auto_coordinator_pin_held(root, classification, strategy, adaptive, source, holds)?
+        {
+            return Ok(pin);
+        }
+        // No route is selectable at all: the assessed task and its requirement are
+        // kept without one (see the trait documentation).
+        use auto_policy::{Classification, Strategy};
+        let classification = Classification::from_json(classification)
+            .unwrap_or_else(|| Classification::fallback("classifier_invalid"));
+        let strategy = Strategy::parse(strategy).unwrap_or_default();
+        let target = auto_policy::target(&classification, strategy, adaptive);
+        let resolution =
+            auto_policy::resolution(source, strategy, adaptive, &classification, &target, None);
+        Ok(json!({"route_id":Value::Null,"parameters":{},"resolution":resolution}))
+    }
+    fn coordinator_escalation(&self, root: &Path, ask: &Value) -> CoreResult<Value> {
+        cost::bind_state(&self.environment.state);
+        let resolver = self.resolver(root)?;
+        resolver.deciding(|| resolver.coordinator_escalation(ask))
+    }
     fn persist_default_language(&self, language: Option<&str>) -> CoreResult<bool> {
         persist_user_language(&self.environment, language)?;
         Ok(true)
@@ -1363,6 +1572,27 @@ impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
     fn sprint_route(&self, root: &Path, complexity: &str) -> CoreResult<Option<Value>> {
         self.resolver(root)?.sprint_route(complexity)
     }
+    fn sprint_coordinator_pin_held(
+        &self,
+        root: &Path,
+        complexity: &str,
+        holds: &[Value],
+    ) -> CoreResult<Option<Value>> {
+        cost::bind_state(&self.environment.state);
+        let holds = cortex_core::routing::Evidence {
+            unavailable: holds.to_vec(),
+            ..Default::default()
+        };
+        let route = self
+            .resolver(root)?
+            .sprint_route_held(complexity, Some(&holds))?;
+        Ok(route.map(|r| {
+            let parameters = r["effort"]
+                .as_str()
+                .map_or_else(|| json!({}), |e| json!({"thought_level":e}));
+            json!({"route_id":r["routeId"],"parameters":parameters,"resolution":r["resolution"]})
+        }))
+    }
     fn select(&self, root: &Path, settings: &Value, id: &str, value: &str) -> CoreResult<Value> {
         self.resolver(root)?.select(root, settings, id, value)
     }
@@ -1403,10 +1633,41 @@ impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
             .iter()
             .find(|c| c.connection_id() == route.connection && c.model() == route.model)
             .ok_or(CoreError::Refused("native_task_route_unavailable"))?;
-        if current.usage_state(candidate)?.1 {
+        if current
+            .deciding(|| current.usage_view(candidate))?
+            .exhausted
+        {
             return refuse("engine_quota_exhausted");
         }
+        if !current.window_open(candidate) {
+            return refuse(availability::OUTSIDE_HOURS);
+        }
         Ok(())
+    }
+    fn automatic_coordinator_health_held(
+        &self,
+        root: &Path,
+        route: &crate::native_sessions::SessionRoute,
+        holds: &[Value],
+    ) -> CoreResult<()> {
+        self.automatic_coordinator_health(root, route)?;
+        let current = self.resolver(root)?;
+        let candidate = current
+            .candidates
+            .iter()
+            .find(|c| c.connection_id() == route.connection && c.model() == route.model)
+            .ok_or(CoreError::Refused("native_task_route_unavailable"))?;
+        let evidence = cortex_core::routing::Evidence {
+            unavailable: holds.to_vec(),
+            ..Default::default()
+        };
+        match current.blocked(candidate, &evidence) {
+            Some(hold) if hold["reason"] == "engine_authentication_required" => {
+                refuse("engine_authentication_required")
+            }
+            Some(_) => refuse("engine_unavailable"),
+            None => Ok(()),
+        }
     }
     fn refresh_catalog(&self, connection: &str) -> bool {
         crate::machine::config_action::catalog_refresh::observe_session_refresh(
@@ -1422,7 +1683,14 @@ impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
     ) -> CoreResult<crate::native_sessions::SessionRoute> {
         // An explicit route choice does not need a resolvable owner default.
         let resolver = self.resolver(root)?;
-        self.session(root, resolver.task_coordinator(settings)?)
+        match self.session(root, resolver.task_coordinator(settings)?) {
+            // The chosen model is outside its working-time window: the task starts on
+            // another available model, never fails on the clock.
+            Err(e) if e.code() == availability::OUTSIDE_HOURS => {
+                self.window_alternate(root, &resolver)
+            }
+            other => other,
+        }
     }
     fn fallback_coordinator(
         &self,
@@ -1435,18 +1703,38 @@ impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
             // Same model, effort moved to the nearest level its range allows.
             same_model["effort"] = json!("");
             if let Ok(selected) = resolver.task_coordinator(&same_model) {
-                return self.session(root, selected);
+                match self.session(root, selected) {
+                    Err(e) if e.code() == availability::OUTSIDE_HOURS => {}
+                    other => return other,
+                }
             }
         }
-        self.session(root, resolver.coordinator()?)
+        match self.session(root, resolver.coordinator()?) {
+            Err(e) if e.code() == availability::OUTSIDE_HOURS => {
+                self.window_alternate(root, &resolver)
+            }
+            other => other,
+        }
     }
     fn alternate_coordinator_pin(
         &self,
         root: &Path,
         current: &crate::native_sessions::SessionRoute,
     ) -> CoreResult<Option<Value>> {
+        self.alternate_coordinator_pin_held(root, current, &[])
+    }
+    fn alternate_coordinator_pin_held(
+        &self,
+        root: &Path,
+        current: &crate::native_sessions::SessionRoute,
+        holds: &[Value],
+    ) -> CoreResult<Option<Value>> {
         let resolver = self.resolver(root)?;
-        resolver.alternate_pin(&current.connection, &current.model)
+        let holds = cortex_core::routing::Evidence {
+            unavailable: holds.to_vec(),
+            ..Default::default()
+        };
+        resolver.alternate_pin(&current.connection, &current.model, &holds)
     }
     fn coordinator_pin(&self, root: &Path, settings: &Value) -> CoreResult<Option<Value>> {
         let resolver = self.resolver(root)?;
@@ -1488,6 +1776,70 @@ fn valid_tiers(v: &Value) -> bool {
     values
         .iter()
         .all(|s| ["flagship", "deep", "standard", "light"].contains(s))
+}
+
+#[cfg(test)]
+mod project_scratch_launch_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// An engine session's environment never carries the service's own temp variables: every
+    /// temp-directory variable names the project's private `.tmp`, which the launch (not the
+    /// effect-free resolution) creates and ignores locally.
+    #[test]
+    fn a_session_launch_names_the_project_scratch_in_every_temp_variable() {
+        let base = std::env::temp_dir().join(format!("route-scratch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, home, credentials) = (base.join("project"), base.join("home"), base.join("cred"));
+        for dir in [&root, &home, &credentials] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        let executable = base.join("engine");
+        std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let record = json!({
+            "id": "cn_000000000001", "engine": "claude-agent-acp",
+            "launch_command": [executable, "acp"], "auth_mode": "native_account",
+            "credential_ref": {"kind": "engine_native_dir", "owned": false, "path": credentials},
+        });
+        let environment = RouteEnvironment {
+            config: home.join(".config"),
+            state: home.join(".local/state"),
+            home: home.clone(),
+            routing_override: None,
+        };
+        let selected = |record: &Value| SelectedRoute {
+            candidate: Candidate { connection: record.clone(), entry: json!({"route":{"engine":record["engine"]}}) },
+            parameters: BTreeMap::new(),
+            basis: "offline_fixture",
+            decision: Value::Null,
+            environment: environment.clone(),
+        };
+        // Resolution alone is effect-free: it names the directory and creates nothing.
+        let resolved = selected(&record).launch(&root).unwrap();
+        assert!(!root.join(".tmp").exists());
+        let tmp = root.join(".tmp").to_string_lossy().into_owned();
+        let env = resolved.environment().unwrap();
+        for name in cortex_core::project_tmp::VARIABLES {
+            assert_eq!(env.get(name), Some(&tmp), "{name}");
+        }
+        // Starting the engine creates the private directory and ignores it locally.
+        let launched = selected(&record).session_launch(&root).unwrap();
+        assert_eq!(launched.cwd, root);
+        let mode = std::fs::metadata(root.join(".tmp")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+        assert!(exclude.contains("/.tmp/"), "{exclude}");
+        // A folder that cannot hold it refuses the launch instead of using the system temp.
+        std::fs::remove_dir_all(root.join(".tmp")).unwrap();
+        std::fs::write(root.join(".tmp"), "").unwrap();
+        assert_eq!(
+            selected(&record).session_launch(&root).err().map(|e| e.code()),
+            Some("project_scratch_unavailable")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 #[cfg(test)]

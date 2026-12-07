@@ -17,6 +17,7 @@ mod outbox;
 pub mod owner_file_leases;
 pub mod publication;
 mod retention;
+pub mod routing_history;
 pub use compaction::{CompactionBudget, CompactionReport};
 pub use retention::expired_closed_archive;
 pub(crate) use retention::quiet as require_quiet_workspace_task;

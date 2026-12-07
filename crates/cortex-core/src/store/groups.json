@@ -1,6 +1,7 @@
 [
   ["large_output_blocks"],
   ["fact_memory"],
+  ["routing_cells", "routing_outcomes"],
   [
     "code_editor_epoch",
     "code_owner_file_leases",

@@ -15,6 +15,7 @@ pub mod ownership;
 pub mod permission_decisions;
 pub mod pipeline;
 pub mod ports;
+pub mod project_tmp;
 pub mod projections;
 pub mod question_narration;
 pub mod recovery_context;

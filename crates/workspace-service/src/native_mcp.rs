@@ -104,6 +104,44 @@ fn without_builtins(raw: &mut Option<Value>) {
     }
 }
 
+/// Longest runtime directory (bytes) that still leaves room for a server's Unix socket
+/// name below it inside `sockaddr_un.sun_path` (108 bytes including the NUL).
+const SOCKET_DIRECTORY_BUDGET: usize = 72;
+
+/// The runtime directory of a built-in server that binds Unix sockets below it: a short
+/// name inside the project's private `.tmp` (`cortex_core::project_tmp`), or, when the
+/// project path is too long for a socket, the owner's per-user runtime directory
+/// (`XDG_RUNTIME_DIR`). Never the system `/tmp` or `/var/tmp`; with neither short enough
+/// the server is withheld (`runtime_directory_unavailable`).
+fn short_runtime(root: &Path, name: &str) -> Result<PathBuf, &'static str> {
+    short_runtime_in(
+        root,
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        name,
+        SOCKET_DIRECTORY_BUDGET,
+    )
+}
+
+fn short_runtime_in(
+    root: &Path,
+    user_runtime: Option<PathBuf>,
+    name: &str,
+    budget: usize,
+) -> Result<PathBuf, &'static str> {
+    let project = cortex_core::project_tmp::ensure(root).map_err(|_| "runtime_directory_unavailable")?;
+    let candidate = project.join(name);
+    if candidate.as_os_str().len() <= budget {
+        return Ok(candidate);
+    }
+    user_runtime
+        .filter(|dir| dir.is_absolute() && dir.is_dir())
+        .map(|dir| dir.join(format!("cortex-{name}")))
+        .filter(|dir| {
+            dir.as_os_str().len() <= budget && !cortex_core::project_tmp::is_system_temp(dir)
+        })
+        .ok_or("runtime_directory_unavailable")
+}
+
 fn invalid() -> CoreError {
     CoreError::Refused("invalid_mcp_registry")
 }
@@ -655,11 +693,11 @@ impl Registry {
         let runtime = if server.built_in && server.name == "codebase-memory-mcp" {
             // CBM binds a Unix socket below CBM_RUNTIME_DIR. Session parents
             // (especially an extracted archive's) can exceed sun_path.
-            Path::new("/tmp").join(format!("cortex-cbm-{}", &id[..24]))
+            short_runtime(root, &format!("cbm-{}", &id[..12]))?
         } else if server.built_in && server.name == "playwright" {
             // Playwright's own driver also creates Unix sockets. Keep every
             // runtime-derived socket path short; Attachment::drop removes it.
-            Path::new("/tmp").join(format!("cortex-pw-{}", &id[..24]))
+            short_runtime(root, &format!("pw-{}", &id[..12]))?
         } else {
             parent.join(format!("external-runtime-{id}"))
         };
@@ -749,7 +787,9 @@ impl Registry {
             Mode::Contained => {
                 // The owner's tool search path: the real host tools stay visible.
                 environment.insert("PATH".into(), owner_path(&executable, &self.home));
-                environment.insert("TMPDIR".into(), runtime.to_string_lossy().into());
+                for (name, value) in cortex_core::project_tmp::variables(runtime) {
+                    environment.insert(name.into(), value.to_string_lossy().into_owned());
+                }
                 for k in std::iter::once("XDG_RUNTIME_DIR")
                     .chain(server.runtime_env.iter().map(String::as_str))
                 {
@@ -1315,6 +1355,45 @@ impl Drop for Attachment {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A socket-binding built-in's runtime directory is a short private directory inside
+    /// the project's `.tmp`; a project path too long for a Unix socket uses the owner's
+    /// per-user runtime directory; with neither it is withheld. Never `/tmp`.
+    #[test]
+    fn socket_runtime_directories_never_use_the_system_temp() {
+        let base = std::env::temp_dir().join(format!("mcp-runtime-{}", std::process::id()));
+        let short = base.join("p");
+        std::fs::create_dir_all(&short).unwrap();
+        // Budgets are explicit so the test does not depend on how long the temp path is.
+        let roomy = 4096;
+        let runtime = short_runtime_in(&short, None, "cbm-0123456789ab", roomy).unwrap();
+        assert_eq!(runtime, short.join(".tmp/cbm-0123456789ab"));
+        let too_long = short.as_os_str().len() + 10;
+        assert_eq!(
+            short_runtime_in(&short, None, "cbm-0123456789ab", too_long),
+            Err("runtime_directory_unavailable")
+        );
+        let user = base.join("r");
+        std::fs::create_dir_all(&user).unwrap();
+        let longer = base.join("project-dir-longer");
+        std::fs::create_dir_all(&longer).unwrap();
+        let fallback_budget = base.as_os_str().len() + 30;
+        let fallback =
+            short_runtime_in(&longer, Some(user.clone()), "pw-0123456789ab", fallback_budget);
+        // A project path past the budget uses the user's runtime directory when that fits.
+        assert_eq!(fallback, Ok(user.join("cortex-pw-0123456789ab")));
+        // The system temp directories are never an acceptable fallback.
+        assert_eq!(
+            short_runtime_in(&short, Some(PathBuf::from("/tmp")), "pw-0123456789ab", 20),
+            Err("runtime_directory_unavailable")
+        );
+        assert_eq!(
+            short_runtime_in(Path::new("/nonexistent-project"), None, "pw-1", roomy),
+            Err("runtime_directory_unavailable")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn registry_grants_and_filters_are_explicit() {
         let raw = json!({"servers":{"s":{"command":"/bin/true","allowed_tools":["read","write"],
@@ -1942,7 +2021,7 @@ mod tests {
                 &channel,
                 &root,
                 &[],
-                Path::new("/tmp"),
+                &root,
                 Path::new("/usr/bin/true"),
                 &credentials,
                 Arc::new(Port),

@@ -295,6 +295,8 @@ const unsupported = (requestId: string): CommandReceipt => ({ requestId, ok: fal
  * the same way but never on that timer. `MACHINE_POLL_MS` is the plain machine settings poll.
  */
 export const GIT_VISIBLE_REFRESH_MS = 30_000, FOCUS_STALE_MS = 10_000, MACHINE_POLL_MS = 300_000;
+/** A page hidden at least this long has its conversation subscriptions closed and read again when it is shown (`resumeConversations`). */
+export const RESUME_AFTER_MS = 5_000;
 export const GIT_BACKGROUND_FETCH_MS = 180_000;
 /** Heavy per-task data is disposable once its task leaves every visible screen. */
 export const INACTIVE_TASK_CACHE_TTL_MS = 60_000;
@@ -480,7 +482,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   type ChosenSettings = { settings: TaskSettings; confirmedAt?: number };
   const chosenSettings = new Map<string, ChosenSettings>();
   const sameSettings = (a: TaskSettings | undefined, b: TaskSettings) =>
-    !!a && a.model === b.model && a.effort === b.effort && a.mode === b.mode && a.language === b.language;
+    !!a && a.model === b.model && a.effort === b.effort && a.mode === b.mode && a.language === b.language
+    && (a.coordinator?.mode ?? "manual") === (b.coordinator?.mode ?? "manual")
+    && (a.coordinator?.mode !== "auto" || (a.coordinator.strategy === b.coordinator?.strategy && a.coordinator.adaptiveEscalation === b.coordinator?.adaptiveEscalation));
   const withChosenSettings = <P extends { tasks?: unknown }>(product: P, began: number): P => {
     if (!chosenSettings.size || !product || typeof product !== "object" || !product.tasks || typeof product.tasks !== "object") return product;
     let tasks = product.tasks as Record<string, { settings?: TaskSettings } | null | undefined>;
@@ -4266,7 +4270,31 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         planBackgroundFetch();
         for (const id of repoRetries.keys()) planRepositoryRetry(id);
       };
+      // A page brought back after a while in the background (a phone app): its conversation subscriptions are not trusted. A
+      // suspended WebView may have missed pushes or lost the socket without a close, and a feed that kept waiting on it showed
+      // nothing new until the task was opened again. Each is closed and read again from the rows held, so nothing is lost or
+      // shown twice; a conversation read in part (`later`) reads the newer rows as its reader nears them.
+      let hiddenAt: number | undefined;
+      const resumeConversations = () => {
+        for (const project of projects) {
+          if (!watched(project.projectId)) continue;
+          for (const [key, watch] of [...follows]) {
+            if (watch.request.projectId !== project.projectId) continue;
+            stopFollow(key); refusedFollows.delete(key);
+            historyChanged(watch.request.taskId);
+          }
+          for (const [taskId, held] of historyReads) if (held.projectId === project.projectId && conversationShown(project.projectId, taskId)) historyChanged(taskId);
+          queueHistories(project);
+        }
+      };
       const back = (event?: Event) => {
+        if (event?.type === "visibilitychange" || event?.type === "pageshow") {
+          if (hidden()) hiddenAt ??= Date.now();
+          else {
+            const was = hiddenAt; hiddenAt = undefined;
+            if (was !== undefined && Date.now() - was >= RESUME_AFTER_MS) resumeConversations();
+          }
+        }
         if (event?.type === "focus") windowFocused = true;
         planGitBackground();
         if (hidden()) { planGit(); planMachine(); return; }
@@ -4284,6 +4312,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       const page = typeof document !== "undefined" ? document : undefined, screen = typeof window !== "undefined" ? window : undefined;
       page?.addEventListener("visibilitychange", back);
       screen?.addEventListener("focus", back);
+      screen?.addEventListener("pageshow", back);
       screen?.addEventListener("blur", away);
       planGit();
       // The startup read usually came first: line up with what it showed.
@@ -4390,6 +4419,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         clearTimeout(machineTimer); machineReads.delete(machineRead);
         page?.removeEventListener("visibilitychange", back);
         screen?.removeEventListener("focus", back);
+        screen?.removeEventListener("pageshow", back);
         screen?.removeEventListener("blur", away);
         stop();
       };

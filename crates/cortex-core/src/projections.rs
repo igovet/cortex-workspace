@@ -536,6 +536,7 @@ fn task_card(
     let mut at = field(&t, "created_at").map(str::to_owned);
     let mut warnings = Vec::new();
     let mut route = None;
+    let mut coordinator_resolution = None;
     let mut automatic_continuation = None;
     let mut draft_binding = None;
     if let Some(execution) = field(&t, "execution_id") {
@@ -718,6 +719,7 @@ fn task_card(
             if let Some(effective) = fallback_route(db, runtime)? {
                 route = Some(effective);
             }
+            coordinator_resolution = coordinator_resolution_of(db, runtime)?;
         }
         if state == "unknown" && warnings.is_empty() {
             warnings.push("contradictory_evidence".into());
@@ -734,6 +736,7 @@ fn task_card(
             files_wait_context = None;
             at = Some(closed_at);
             route = None;
+            coordinator_resolution = None;
             automatic_continuation = None;
             warnings = vec![CONTRADICTORY_EVIDENCE.into(), CLOSED_UNCONFIRMED.into()];
         }
@@ -755,6 +758,7 @@ fn task_card(
         files_wait: files_wait_context,
         last_confirmed_at: at,
         coordinator_route: route,
+        coordinator_resolution,
         automatic_continuation,
         warnings,
         description_availability: None,
@@ -1283,6 +1287,95 @@ fn fallback_route(
         model: model.to_owned(),
         effort,
     }))
+}
+/// The Auto mode of a task and the route the policy resolved for it: the
+/// settings' `coordinator` object and the `resolution` of the latest coordinator
+/// pin. Display only (never authority), bounded, and absent for a manual task.
+fn coordinator_resolution_of(db: &Connection, runtime: &str) -> CoreResult<Option<Value>> {
+    let settings = row(
+        db,
+        "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='NATIVE_TASK_SETTINGS' ORDER BY id DESC LIMIT 1",
+        [runtime],
+    )?;
+    let settings: Value = settings
+        .as_ref()
+        .and_then(|s| field(s, "payload_json"))
+        .and_then(|p| serde_json::from_str(p).ok())
+        .unwrap_or(Value::Null);
+    let mode = &settings["settings"]["coordinator"];
+    if mode["mode"] != "auto" {
+        return Ok(None);
+    }
+    let pin = row(
+        db,
+        "SELECT id,payload_json FROM runtime_events WHERE task_id=? AND type='NATIVE_COORDINATOR_ROUTE' ORDER BY id DESC LIMIT 1",
+        [runtime],
+    )?;
+    let pin_id = pin.as_ref().map_or(0, |p| number(p, "id"));
+    let pin: Value = pin
+        .as_ref()
+        .and_then(|s| field(s, "payload_json"))
+        .and_then(|p| serde_json::from_str(p).ok())
+        .unwrap_or(Value::Null);
+    let mut out = json!({
+        "mode": "auto",
+        "strategy": mode["strategy"],
+        "adaptiveEscalation": mode["adaptiveEscalation"],
+    });
+    // The route the task runs on now: the latest runtime escalation when it is
+    // newer than the pin, with the escalation history (oldest first, bounded).
+    let history = auto_escalations(db, runtime)?;
+    let mut resolution = pin["resolution"].clone();
+    if let Some((id, latest)) = history.last() {
+        if *id > pin_id && latest["pin"]["resolution"].is_object() {
+            resolution = latest["pin"]["resolution"].clone();
+        }
+    }
+    if resolution.is_object() && resolution.to_string().len() <= 4096 {
+        out["resolution"] = resolution;
+    }
+    if !history.is_empty() {
+        let label = |side: &Value| {
+            json!({"model":side["model"],"effort":side["effort"]})
+        };
+        out["escalations"] = Value::Array(
+            history
+                .iter()
+                .map(|(_, e)| {
+                    json!({
+                        "kind": e["kind"],
+                        "trigger": e["trigger"],
+                        "requestedBy": e["requested_by"],
+                        "reason": e["reason"].as_str().map(|r| r.chars().take(240).collect::<String>()),
+                        "from": label(&e["from"]),
+                        "to": label(&e["to"]),
+                    })
+                })
+                .collect(),
+        );
+    }
+    Ok(Some(out))
+}
+/// The runtime escalations of an Auto task that still apply (no later settings
+/// event left Auto mode), oldest first, at most the six newest.
+fn auto_escalations(db: &Connection, runtime: &str) -> CoreResult<Vec<(i64, Value)>> {
+    let mut statement = db.prepare(
+        "SELECT e.id,e.payload_json FROM runtime_events e
+         WHERE e.task_id=?1 AND e.type='NATIVE_COORDINATOR_ESCALATED'
+           AND json_extract(e.payload_json,'$.auto')=1
+           AND NOT EXISTS (SELECT 1 FROM runtime_events s
+                WHERE s.task_id=?1 AND s.type='NATIVE_TASK_SETTINGS' AND s.id>e.id
+                  AND coalesce(json_extract(s.payload_json,'$.settings.coordinator.mode'),'')<>'auto')
+         ORDER BY e.id DESC LIMIT 6",
+    )?;
+    let rows = statement.query_map([runtime], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    let mut out = Vec::new();
+    for item in rows {
+        let (id, raw) = item?;
+        out.push((id, serde_json::from_str(&raw).unwrap_or(Value::Null)));
+    }
+    out.reverse();
+    Ok(out)
 }
 fn observed_route(
     db: &Connection,
@@ -1938,6 +2031,80 @@ mod files_wait_tests {
             }
             Ok(())
         }).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn auto_mode_and_its_resolved_route_are_projected_separately_and_survive_a_new_pin() {
+        let root = std::env::temp_dir().join(format!("auto-projection-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let store = Store::open(
+            crate::ProjectKey::new(&root, crate::StoreChannel::Dev).unwrap(),
+            crate::OpenMode::Initialize,
+        )
+        .unwrap();
+        lifecycle::TaskMachine::new(&store)
+            .create("t", "Work", "owner")
+            .unwrap();
+        store
+            .write(|db| {
+                // A manual task (and one with legacy four-key settings) projects nothing.
+                assert_eq!(super::coordinator_resolution_of(db, "t")?, None);
+                lifecycle::event_tx(db, "t", "NATIVE_TASK_SETTINGS", json!({"settings":{
+                    "model":"m","effort":"","mode":"auto","language":"en"},"activation":"initial"}))?;
+                assert_eq!(super::coordinator_resolution_of(db, "t")?, None);
+                // Auto mode with no resolved route yet: only the mode.
+                lifecycle::event_tx(db, "t", "NATIVE_TASK_SETTINGS", json!({"settings":{
+                    "model":"m","effort":"","mode":"auto","language":"en",
+                    "coordinator":{"mode":"auto","strategy":"quality","adaptiveEscalation":false}},
+                    "activation":"initial"}))?;
+                let shown = super::coordinator_resolution_of(db, "t")?.unwrap();
+                assert_eq!(shown, json!({"mode":"auto","strategy":"quality","adaptiveEscalation":false}));
+                // The provisional pin, then the final one: the latest resolution is shown.
+                lifecycle::event_tx(db, "t", "NATIVE_COORDINATOR_ROUTE", json!({"route_id":"xr_a",
+                    "parameters":{},"resolution":{"source":"auto_provisional"}}))?;
+                lifecycle::event_tx(db, "t", "NATIVE_COORDINATOR_ROUTE", json!({"route_id":"xr_b",
+                    "parameters":{"thought_level":"high"},
+                    "resolution":{"source":"auto","selection":{"model":"sol","effort":"high"}}}))?;
+                let shown = super::coordinator_resolution_of(db, "t")?.unwrap();
+                assert_eq!(shown["resolution"]["source"], "auto");
+                assert_eq!(shown["resolution"]["selection"]["model"], "sol");
+                assert_eq!(shown["strategy"], "quality");
+                assert!(shown.get("escalations").is_none());
+                // A runtime escalation newer than the pin becomes the shown route, with its
+                // history; one made before a switch to manual no longer shows.
+                lifecycle::event_tx(db, "t", "NATIVE_COORDINATOR_ESCALATED", json!({"auto":true,
+                    "kind":"effort","trigger":"request","requested_by":"coordinator",
+                    "reason":"Wider than described.",
+                    "from":{"model":"sol","effort":"high"},"to":{"model":"sol","effort":"xhigh"},
+                    "pin":{"route_id":"xr_b","parameters":{"thought_level":"xhigh"},
+                        "resolution":{"source":"escalation","selection":{"model":"sol","effort":"xhigh"}}}}))?;
+                // An ordinary degenerate-turn move has no `auto` mark and is not part of it.
+                lifecycle::event_tx(db, "t", "NATIVE_COORDINATOR_ESCALATED",
+                    json!({"pin":{"route_id":"xr_x"},"reason":"native_turn_degenerate"}))?;
+                let shown = super::coordinator_resolution_of(db, "t")?.unwrap();
+                assert_eq!(shown["resolution"]["source"], "escalation");
+                assert_eq!(shown["resolution"]["selection"]["effort"], "xhigh");
+                assert_eq!(shown["escalations"].as_array().unwrap().len(), 1);
+                assert_eq!(shown["escalations"][0]["kind"], "effort");
+                assert_eq!(shown["escalations"][0]["requestedBy"], "coordinator");
+                assert_eq!(shown["escalations"][0]["from"]["effort"], "high");
+                assert_eq!(shown["escalations"][0]["to"]["effort"], "xhigh");
+                // A new classification pin after the escalation shows again.
+                lifecycle::event_tx(db, "t", "NATIVE_COORDINATOR_ROUTE", json!({"route_id":"xr_c",
+                    "parameters":{},"resolution":{"source":"auto","selection":{"model":"opus"}}}))?;
+                let shown = super::coordinator_resolution_of(db, "t")?.unwrap();
+                assert_eq!(shown["resolution"]["selection"]["model"], "opus");
+                // Switching the task back to manual settings removes it.
+                lifecycle::event_tx(db, "t", "NATIVE_TASK_SETTINGS", json!({"settings":{
+                    "model":"m","effort":"","mode":"auto","language":"en",
+                    "coordinator":{"mode":"manual","strategy":"balanced","adaptiveEscalation":true}},
+                    "activation":"next_use"}))?;
+                assert_eq!(super::coordinator_resolution_of(db, "t")?, None);
+                Ok(())
+            })
+            .unwrap();
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

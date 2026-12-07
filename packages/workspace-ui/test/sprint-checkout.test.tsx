@@ -50,6 +50,25 @@ it.each(["main", "worktree"] as const)("saves %s for a new sprint using the same
   expect(p.commands.some(c => (c.payload as WorkspaceCommand).type === "start_task")).toBe(false);
 });
 
+it("offers Auto when a sprint is created and saves it as the sprint's mode with the automatic task route", async () => {
+  const { p } = await mount("new?kind=sprint&project=p", true, true, true);
+  const trigger = document.querySelector<HTMLButtonElement>('.c-route-combined > button')!;
+  trigger.click(); await settle();
+  const menu = document.getElementById(trigger.getAttribute("popovertarget")!)!;
+  const choice = (label: string) => [...menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(b => b.querySelector(".grow")?.firstChild?.textContent === label);
+  expect(choice("Auto")?.querySelector(".sub")?.textContent).toContain("each created task gets Auto too");
+  expect([...menu.querySelectorAll(".mi-h-sec")].map(h => h.textContent)).toContain("Manual: planning model");
+  choice("Auto")!.click(); await settle();
+  expect(document.querySelector("[data-route-model]")?.textContent).toBe("Auto");
+  expect([...menu.querySelectorAll(".mi-h-sec")].map(h => h.textContent)).toContain("Default routing strategy");
+  choice("Quality")!.click(); await settle();
+  const area = document.querySelector<HTMLTextAreaElement>(".mc textarea")!;
+  area.value = "Plan the release"; area.dispatchEvent(new Event("input", { bubbles: true })); await settle();
+  named("Start planning").click(); await settle();
+  expect(p.commands.map(c => c.payload)).toContainEqual(expect.objectContaining({ type: "create_sprint", taskRoute: "automatic",
+    settings: expect.objectContaining({ coordinator: { mode: "auto", strategy: "quality", adaptiveEscalation: true } }) }));
+});
+
 it("explains the three sprint choices and shows the service refusal on the sprint", async () => {
   const { p, world } = await mount("new?kind=sprint&project=p");
   const labels = [...document.querySelectorAll('input[name="sprint-run"]')].map(el => el.closest("label")!.textContent);

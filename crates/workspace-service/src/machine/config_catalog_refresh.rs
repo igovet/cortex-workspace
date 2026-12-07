@@ -9,6 +9,8 @@ mod opencode;
 mod producer;
 #[cfg(test)]
 pub(crate) use producer::fixture_catalogue;
+#[cfg(test)]
+pub(in crate::machine) use producer::FakeApi;
 #[path = "config_catalog_startup.rs"]
 pub(crate) mod startup;
 

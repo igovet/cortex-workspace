@@ -441,7 +441,7 @@ pub(super) fn sprint_chat_language(sprint: &Value) -> &'static str {
 /// A sprint saved without `taskRoute` (an older client) keeps the earlier rule:
 /// any saved model applies to every task.
 pub(super) fn owner_sprint_route(sprint: &Value) -> Option<Value> {
-    if sprint["taskRoute"] == "automatic" {
+    if sprint["taskRoute"] == "automatic" || sprint_auto(sprint).is_some() {
         return None;
     }
     sprint["settings"]
@@ -460,10 +460,64 @@ pub(super) fn owner_sprint_route(sprint: &Value) -> Option<Value> {
         })
 }
 
+/// The Auto choice of the sprint (`settings.coordinator`, mode `auto`): the
+/// escalation setting its tasks inherit and the strategy used when the sprint
+/// coordinator declared no complexity. `None` for a sprint that picked a model.
+pub(super) fn sprint_auto(sprint: &Value) -> Option<(&'static str, bool)> {
+    let c = &sprint["settings"]["coordinator"];
+    if c["mode"] != "auto" {
+        return None;
+    }
+    let strategy = match c["strategy"].as_str() {
+        Some("fast") => "fast",
+        Some("quality") => "quality",
+        _ => "balanced",
+    };
+    Some((strategy, c["adaptiveEscalation"].as_bool().unwrap_or(true)))
+}
+
+/// The routing strategy the sprint coordinator picked for one task through its
+/// declared complexity: a small mechanical task runs Fast, a genuinely complex or
+/// risky one Quality, everything else Balanced. A task with no declared complexity
+/// uses the strategy the owner chose for the sprint.
+pub(super) fn auto_strategy(sprint_strategy: &'static str, complexity: Option<&str>) -> &'static str {
+    match complexity {
+        Some("low") => "fast",
+        Some("high") => "quality",
+        Some("normal") => "balanced",
+        _ => sprint_strategy,
+    }
+}
+
+/// Settings of a task created by an Auto sprint: Auto mode too, with the strategy
+/// the sprint coordinator picked for it. No model is pinned; the runtime resolves
+/// the coordinator at Start like for any Auto task.
+pub(super) fn apply_auto_member_settings(
+    options: &mut Value,
+    sprint: &Value,
+    complexity: Option<&str>,
+) -> bool {
+    let Some((sprint_strategy, adaptive)) = sprint_auto(sprint) else {
+        return false;
+    };
+    let mode = sprint["settings"]["mode"].as_str().unwrap_or("guarded");
+    let language = sprint["settings"]["language"].as_str().unwrap_or("auto");
+    options["sprintMemberDefaults"] = json!({"mode":mode,"language":language,
+        "coordinator":{"mode":"auto","strategy":auto_strategy(sprint_strategy, complexity),
+            "adaptiveEscalation":adaptive}});
+    true
+}
+
+/// `unbound`: the declared complexity of a member the runtime was asked to route
+/// but found no route that covers (its provider pool exists, nothing sufficient
+/// is selectable now). It still keeps its automatic origin and complexity with the
+/// task's saved defaults, so it is routed again at dispatch on the then-current
+/// holds and never starts on a weaker default coordinator.
 pub(super) fn apply_automatic_member_settings(
     options: &mut Value,
     sprint: &Value,
     route: Option<&Value>,
+    unbound: Option<&str>,
 ) {
     let mode = sprint["settings"]["mode"].as_str().unwrap_or("guarded");
     let language = sprint["settings"]["language"].as_str().unwrap_or("auto");
@@ -471,8 +525,40 @@ pub(super) fn apply_automatic_member_settings(
         options["settings"] = json!({
             "mode":mode, "language":language, "model":route["routeId"], "effort":route["effort"],
         });
-    } else if sprint["settings"].is_object() {
+        // The member's route was chosen by the runtime from its declared complexity, not
+        // by the owner: keep that origin and the requirement with the task's settings so
+        // a held or unavailable route is replaced through the shared policy (never by an
+        // unpriced or weaker alternate). An owner edit of the settings replaces them, which
+        // makes the route the owner's explicit choice.
+        if let Some(complexity) = route["complexity"]
+            .as_str()
+            .filter(|c| matches!(*c, "low" | "normal" | "high"))
+        {
+            options["settings"]["sprintRoute"] =
+                json!({"origin":"automatic","complexity":complexity});
+        }
+    } else if sprint["settings"].is_object() || unbound.is_some() {
         options["sprintMemberDefaults"] = json!({"mode":mode,"language":language});
+        if let Some(complexity) = unbound.filter(|c| matches!(*c, "low" | "normal" | "high")) {
+            options["sprintMemberDefaults"]["sprintRoute"] =
+                json!({"origin":"automatic","complexity":complexity});
+        }
+    }
+}
+
+/// What the runtime answered for one member's declared complexity: a route that
+/// covers it, or `unmet` (a pool exists, nothing covers the complexity now), or
+/// nothing (no automatic routing applies: the owner's default coordinator).
+pub(super) fn split_decision(decided: Option<Value>) -> (Option<Value>, bool) {
+    match decided {
+        Some(d) if d["unmet"] == true => (None, true),
+        Some(d)
+            if d["routeId"].as_str().is_some_and(|m| !m.is_empty())
+                && d["effort"].as_str().is_some_and(|e| !e.is_empty()) =>
+        {
+            (Some(d), false)
+        }
+        _ => (None, false),
     }
 }
 
@@ -483,6 +569,8 @@ struct Item<'a> {
     depends: Vec<&'a str>,
     checkout: Option<&'a Value>,
     complexity: &'a str,
+    /// The complexity the plan stated, `None` when it left it out.
+    declared: Option<&'a str>,
     produces: Vec<cortex_core::deliverables::Output>,
     consumes: Vec<cortex_core::deliverables::Input>,
 }
@@ -555,6 +643,7 @@ fn ordered(items: &[Value]) -> Result<Vec<Item<'_>>> {
             title,
             depends,
             complexity,
+            declared: item["complexity"].as_str().filter(|_| !item["complexity"].is_null()),
             checkout: item.get("checkout").filter(|c| !c.is_null()),
             produces: cortex_core::deliverables::outputs(item).expect("validated outputs"),
             consumes: cortex_core::deliverables::inputs(item).expect("validated inputs"),
@@ -761,25 +850,24 @@ pub fn materialize_routed(
     // The sprint's route and checkout apply to every task it creates; a sprint-wide
     // checkout wins over a plan item's own.
     let route = owner_sprint_route(&sprint);
+    let auto = sprint_auto(&sprint).is_some();
     // Without an owner-chosen sprint model each task gets the runtime's route
-    // for its complexity, inside the sprint's own mode and language.
-    let assigned: Vec<Option<Value>> = order
+    // for its complexity, inside the sprint's own mode and language. An Auto
+    // sprint leaves the model to Auto itself: its tasks carry the strategy only.
+    let (assigned, unmet): (Vec<Option<Value>>, Vec<bool>) = order
         .iter()
         .map(|item| {
-            if route.is_some() {
-                return None;
+            if route.is_some() || auto {
+                return (None, false);
             }
-            routes(item.complexity).filter(|r| {
-                r["routeId"].as_str().is_some_and(|m| !m.is_empty())
-                    && r["effort"].as_str().is_some_and(|e| !e.is_empty())
-            })
+            split_decision(routes(item.complexity))
         })
-        .collect();
+        .unzip();
     let chat_language = sprint_chat_language(&sprint);
     let options: Vec<Value> = order
         .iter()
-        .zip(&assigned)
-        .map(|(item, assigned)| {
+        .zip(assigned.iter().zip(&unmet))
+        .map(|(item, (assigned, unmet))| {
             let checkout = sprint
                 .get("checkout")
                 .filter(|c| !c.is_null())
@@ -801,8 +889,13 @@ pub fn materialize_routed(
             }
             if let Some(route) = &route {
                 options["settings"] = route.clone();
-            } else {
-                apply_automatic_member_settings(&mut options, &sprint, assigned.as_ref());
+            } else if !apply_auto_member_settings(&mut options, &sprint, item.declared) {
+                apply_automatic_member_settings(
+                    &mut options,
+                    &sprint,
+                    assigned.as_ref(),
+                    unmet.then_some(item.complexity),
+                );
             }
             options
         })

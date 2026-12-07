@@ -1,5 +1,5 @@
 //! Offline Codex CLI prompt renderer, not an ACP/App Server session.
-use super::{trust_override, BASE};
+use super::{BASE, trust_override};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,

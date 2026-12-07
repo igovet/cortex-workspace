@@ -7,7 +7,8 @@ import { A, I } from "./kit";
 import { HELP } from "./orch-help";
 import { MachineCeiling } from "./orch-limits";
 import { Bar, orchTo, Shell, useDefaults, useReadOnly } from "./orch-shared";
-import { Adv, Err, Hint, KeyValues, Pick, Rec, Seg, SetH, Srow } from "./settings-kit";
+import { Adv, Err, Hint, KeyValues, Pick, Rec, Seg, SetH, Srow, Sw } from "./settings-kit";
+import { STRATEGIES } from "./auto-route";
 import { share } from "./stable";
 
 const FALLBACK_EFFORTS = "Not observed: this is a general list.";
@@ -102,6 +103,7 @@ export function Defaults(props: { focus?: "ceiling" }) {
   // Only models of Coordinator models may coordinate (a profile without that list: models with a tier). A saved one outside stays shown, marked.
   const inProfile = (e: EngineKey, id: string) => coordinatorAllowed(c().surfaces.routing, e, id, c().catalogue[e].models.find(x => x.id === id)?.efforts ?? [])?.length !== 0;
   const coord = () => v().coordinator;
+  const auto = () => v().autoCoordinator ?? null;
   const listed = () => !!c().surfaces.routing.coordinatorModels;
   /** The coordinator list in words: each model with its categories. */
   const listWords = () => (c().surfaces.routing.coordinatorModels ?? []).map(x => `${modelLabel(c().catalogue, x.engine, x.model)} (${TIERS.filter(t => x.tiers[t]).map(t => CATEGORY_LABELS[t]).join(", ")})`).join("; ");
@@ -156,6 +158,8 @@ export function Defaults(props: { focus?: "ceiling" }) {
       <div class="surface">
         <Srow t="Model" d="The agent you talk to. Enabled, available models, grouped by engine." r="A strong general model; it plans and checks the work."><Pick id="m-def-model" label="Main model" width="240px" value={coord() ? `${coord()!.engine}|${coord()!.model}` : ""} empty="Choose a model" options={models()} disabled={off()} onPick={pick} /></Srow>
         <Show when={coord()}><Srow t="Effort" d={efforts().outside ? (listed() ? "This model is not in Coordinator models: choose another model." : "This model has no tier in Models: choose another model.") : !efforts().observed ? FALLBACK_EFFORTS : coordinatorAllowed(c().surfaces.routing, coord()!.engine, coord()!.model, []) === null ? "The levels this model reports." : listed() ? "The levels of its ranges in Coordinator models." : "The levels its tiers allow in Models."}><Seg label="Effort" value={resolveEffort(coord()!.effort, coord()!.parameters.thought_level, efforts().levels)} disabled={off()} options={efforts().levels.map(e => ({ id: e, label: effortLabel(e) }))} onChange={effort => set({ coordinator: { ...coord()!, effort } })} /></Srow></Show>
+        <Srow t="Auto routing" d="Instead of one model, new tasks start with Auto: the runtime picks the coordinator's model and effort by the strategy below. Off keeps the model above for every new task."><Seg label="Auto routing for new tasks" value={auto()?.strategy ?? "off"} disabled={off()} options={[{ id: "off", label: "Off" }, ...STRATEGIES.map(s => ({ id: s.id, label: s.label }))] as readonly { id: "off" | "fast" | "balanced" | "quality"; label: string }[]} onChange={id => set({ autoCoordinator: id === "off" ? null : { mode: "auto", strategy: id, adaptiveEscalation: auto()?.adaptiveEscalation ?? true } })} /></Srow>
+        <Show when={auto()}><Srow t="Adaptive escalation" d="Upgrade the coordinator during the task when it needs more."><Sw label="Adaptive escalation for new tasks" checked={auto()!.adaptiveEscalation} disabled={off()} onChange={adaptiveEscalation => set({ autoCoordinator: { ...auto()!, adaptiveEscalation } })} /></Srow></Show>
         <Srow t={workspaceCopy("coordinatorModels")} d={listed() ? (listWords() || "No model is listed, so no task can start.") : "No list yet: the coordinator may use any model with a tier under Engines and models."}><A class="btn btn-line btn-sm" to={orchTo(m().id, "coordinator")}>{listed() ? "Edit" : "Set up"}</A></Srow>
         <Srow t="Status" d="What this resolves to now."><Show when={bound().ok} fallback={<><span class="st st-bad"><I n="x-circle" s={12} />{(bound() as { text: string }).text}</span><Show when={listed()} fallback={<A class="lnk" to={orchTo(m().id, "models")}>Fix in Models</A>}><A class="lnk" to={orchTo(m().id, "coordinator")}>Fix in Coordinator models</A></Show></>}><span class="st st-ok"><I n="check-circle" s={12} />Bound to {(bound() as { route: string }).route}</span></Show></Srow>
       </div>

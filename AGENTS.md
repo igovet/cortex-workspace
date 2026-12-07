@@ -75,6 +75,21 @@ toolchain copy or compilation cache, check free space on the filesystem that
 backs the scratch directory. Reuse compatible inputs and retire a superseded
 run before creating its replacement.
 
+Orchestration never writes to the system `/tmp` or `/var/tmp`. For every project the
+runtime creates a private `.tmp` in the project folder, ignores it locally in
+`.git/info/exclude`, and points `TMPDIR`, `TMP`, `TEMP` and tool-specific temp
+variables of every command and session at a directory inside it. Scripts of this
+repository source `scripts/project-tmp.sh` (`project_tmp`, `project_scratch`). This
+repository's own test suites need a scratch outside every Git work tree (some assert
+a folder in no repository; the store refuses tmpfs), so `outside_git_scratch` and
+`cortex-xtask test-fast` use the caller's `TMPDIR` when it qualifies, otherwise
+`CORTEX_TEST_SCRATCH`, `$XDG_CACHE_HOME/cortex-scratch` or `~/.cache/cortex-scratch`, and
+otherwise keep the runtime's `.tmp` scratch. The owner-storage guards ignore a `.cortex` or
+`.cortex-dev` marker at an ancestor when the path continues through that ancestor's
+top-level `.tmp` or `.cache/cortex-scratch`
+(`cortex_core::project_tmp::path_in_scratch_of`); never the system temp.
+Do not create `.tmp` by hand.
+
 For disposable build and verification worktrees on a configured build mount, launch the complete run through `scripts/with-build-storage.sh --worktree COMMAND [ARG ...]`. Write its report and handoff evidence under `$CORTEX_BUILD_EVIDENCE`. In an existing checkout, `scripts/with-build-storage.sh ~/.cargo/bin/cargo ...` selects the shared compiler cache. Use the normal Dev/Release package launchers for archive builds.
 
 Give each run a private scratch directory and a separate private evidence
@@ -86,7 +101,7 @@ Verify retained package hashes before releasing the scratch copy.
 
 Once the last consumer finishes, remove that run's disposable worktrees,
 extracted packages, copied tools, dependencies and build outputs, including
-those under `/tmp` and `/var/tmp`. Check for remaining processes, mounts and
+those under the project's `.tmp`. Check for remaining processes, mounts and
 dependent runs before removal. Use exact owned paths and unregister temporary
 Git worktrees with Git. Record the retained evidence path, reclaimed space
 and any still-active directory with its cleanup owner. `clean-builds` handles
@@ -185,8 +200,11 @@ surface.
   `~/.config/Paseo-dev` Electron profile, a disposable project, and the Cortex
   runtime launched by that daemon from the explicit absolute checkout plugin
   path. Never use production `~/.paseo` or the production Cortex agent.
-- **Standalone Cortex Workspace:** Check functional changes first in the checkout
-  web loop described in [verification](docs/project/verification.md#fast-workspace-web-loop).
+- **Standalone Cortex Workspace:** Run all functional checks of every change first
+  in the checkout web loop described in [verification](docs/project/verification.md#fast-workspace-web-loop),
+  with targeted no-paid tests, before any build. Build an archive only after they
+  pass, once, and reuse it; reproduce and fix a problem found in a build through
+  the web loop, not by rebuilding after each fix.
   As a final step, build one fresh **Dev channel** desktop archive (`cortex-workspace-dev`)
   only when the change affects packaging and package composition, the Tauri or native
   desktop shell, installation, service startup or service integration, or the
@@ -226,7 +244,7 @@ startup smoke harness (schema-validated launch/protocol surface only, not GUI
 evidence).
 
 The default runner runs its steps one at a time under GNU `timeout`
-(`--kill-after=5`; 900 s for build and cargo, 600 s for npm, 180 s per Paseo
+(`--kill-after=5`; 900 s for build, 1140 s for cargo, 600 s for npm, 180 s per Paseo
 script), passes a 60-second per-test deadline to the Vitest suites, points
 `HOME`/`XDG_*` at a scratch directory and runs cargo `--locked --offline`.
 A missing prerequisite (cargo, npm, installed `node_modules`, GNU `timeout`)

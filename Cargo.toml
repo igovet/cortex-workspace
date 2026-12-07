@@ -13,6 +13,9 @@ members = [
     "apps/cortex-workspace-desktop/src-tauri",
     "apps/cortex-workspace-android/src-tauri",
     "prototypes/cortex-workspace/desktop/src-tauri",
+    "crates/workspace-slint-ui",
+    "apps/cortex-workspace-slint-desktop",
+    "apps/cortex-workspace-slint-android",
 ]
 default-members = ["crates/workspace-protocol"]
 
@@ -28,7 +31,29 @@ rust = "1.99.1"
 tauri-cli = "2.10.1"
 tauri = "2.10.1"
 tauri-build = "2.5.6"
-lock-sha256 = "29eb74b9d93b90996be8ec1fc3efbe54958bb7a36a3fa3f1f75103d2b030b7c9"
+# Native Slint stack (ADR 0015). The i-slint-* family must stay on the slint version.
+slint = "1.19.1"
+slint-build = "1.19.1"
+i-slint-backend-testing = "1.19.1"
+fontique = "0.12.0"
+zbus = "5.19.0"
+android-activity = "0.6.1"
+jni = "0.22.4"
+android_logger = "0.15.1"
+log = "0.4.35"
+lock-sha256 = "42c5442b993fa6b4ca29ee3c44558a99028a65d1863e214b9c1d47bc531cc1aa"
+
+# Shared exact pins for the Slint crates. Members select features; versions live here.
+[workspace.dependencies]
+slint = { version = "=1.19.1", default-features = false }
+slint-build = { version = "=1.19.1" }
+i-slint-backend-testing = { version = "=1.19.1", default-features = false }
+fontique = { version = "=0.12.0", default-features = false }
+zbus = { version = "=5.19.0" }
+android-activity = { version = "=0.6.1", default-features = false }
+jni = "=0.22.4"
+android_logger = "=0.15.1"
+log = "=0.4.35"
 
 # Debug and test builds keep only line tables (file:line backtraces). Full debuginfo
 # made every test binary about 500 MB, 79% of it debug sections, and each change

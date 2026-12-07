@@ -1,0 +1,14 @@
+/**
+ * Test environment gap, not product behavior: jsdom has no layout, so `Range.prototype`
+ * lacks `getClientRects`. CodeMirror measures its selection layer on a timer after a
+ * code view opens and calls it, which logged `TypeError: textRange(...).getClientRects is
+ * not a function` to stderr from whichever test happened to be running (the run itself
+ * passed). An empty list is what a real browser reports for a range with no layout, and
+ * the product code that reads the method (`link-selection.ts`) treats "no measurable
+ * glyph" the same as "no method". Tests that need rectangles define their own and
+ * restore this one; nothing here hides a failing assertion.
+ */
+if (typeof Range !== "undefined" && typeof Range.prototype.getClientRects !== "function") {
+  Range.prototype.getClientRects = () =>
+    ({ length: 0, item: () => null, [Symbol.iterator]: [][Symbol.iterator] }) as unknown as DOMRectList;
+}

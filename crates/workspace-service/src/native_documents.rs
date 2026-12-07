@@ -716,10 +716,22 @@ pub(super) fn execute(
                                 .assignment
                                 .as_deref()
                                 .ok_or(CoreError::Refused("assignment_required"))?;
-                            cortex_core::deliverables::record_ownership_conflict(
-                                db, &i.task, assignment, &owned, artifacts,
-                            )?;
-                            return Ok(None);
+                            // A runtime-created review repair of a typed-output producer
+                            // holds that producer's authority for the exact outputs it
+                            // publishes (verified lineage); every other claim is refused.
+                            if cortex_core::lifecycle::review::resolve_repair_output_authority(
+                                db, &i.task, assignment, artifacts,
+                            )? {
+                                let resolved = worker_outputs(db, i)?.unwrap_or_default();
+                                cortex_core::deliverables::check_output_set(
+                                    &resolved, artifacts, true,
+                                )?;
+                            } else {
+                                cortex_core::deliverables::record_ownership_conflict(
+                                    db, &i.task, assignment, &owned, artifacts,
+                                )?;
+                                return Ok(None);
+                            }
                         }
                         result => result?,
                     }

@@ -14,7 +14,7 @@ fn unreadable<T>() -> CoreResult<T> {
 }
 
 impl ConfigurationReader {
-    /// Read only mode/checkout from the host-selected Workspace channel state.
+    /// Read only mode/checkout/auto_coordinator from the host-selected Workspace channel state.
     /// This root is independent of XDG engine state, never a socket/model input.
     pub fn workspace_defaults(&self, state: &Path) -> CoreResult<Value> {
         if !state.is_absolute()
@@ -72,7 +72,7 @@ impl ConfigurationReader {
         // Do not validate or interpret these display values as runtime authority.
         Ok(Value::Object(
             doc.iter()
-                .filter(|(k, _)| ["mode", "checkout"].contains(&k.as_str()))
+                .filter(|(k, _)| ["mode", "checkout", "auto_coordinator"].contains(&k.as_str()))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
         ))

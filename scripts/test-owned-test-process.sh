@@ -3,7 +3,8 @@
 set -Eeuo pipefail
 umask 022
 scripts=$(cd -- "$(dirname -- "$0")" && pwd -P)
-scratch=$(mktemp -d)
+. "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/project-tmp.sh"
+scratch=$(outside_git_scratch otp)
 . "$scripts/owned-test-process.sh"
 cleanup() {
   stop_owned_test first || :

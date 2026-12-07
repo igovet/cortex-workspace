@@ -1,4 +1,4 @@
-import { presentToolSemantics } from "../shared/tool-presentation.ts";
+import { presentToolSemantics, readableToolName } from "../shared/tool-presentation.ts";
 import { gatewayPresentation } from "../shared/gateway-presentation.ts";
 import type { TranscriptEntry, WorkerEvent } from "./worker-panel-events.ts";
 
@@ -124,5 +124,5 @@ export function nativeRow(event: WorkerEvent): { label: string; summary?: string
     const command = stringField(input, ["command", "cmd"]) ?? semantics.target ?? undefined;
     return { label: "Shell", ...(command ? { summary: command } : {}) };
   }
-  return { label: semantics.action || event.title || "Tool call", ...(semantics.target ? { summary: semantics.target } : {}) };
+  return { label: semantics.action || readableToolName(event.title), ...(semantics.target ? { summary: semantics.target } : {}) };
 }

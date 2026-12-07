@@ -259,7 +259,10 @@ fn without_a_sprint_model_each_task_gets_the_route_of_its_complexity() {
         let (_, _, options) = drafts.iter().find(|d| d.0 == id(key)).unwrap();
         assert_eq!(
             options["settings"],
-            json!({"model":route,"effort":effort,"mode":"auto","language":"en"}),
+            // The runtime's choice keeps its origin and the declared complexity it
+            // answers, so a held route is replaced through the shared policy.
+            json!({"model":route,"effort":effort,"mode":"auto","language":"en",
+                "sprintRoute":{"origin":"automatic","complexity":complexity}}),
             "{key}"
         );
         let record = &saved["tasks"][id(key)]["sprintRoute"];
@@ -288,6 +291,8 @@ fn an_owner_chosen_sprint_model_wins_over_the_automatic_route() {
     for (task, _, options) in env.drafts() {
         assert_eq!(options["settings"]["model"], "connection:model");
         assert_eq!(options["settings"]["effort"], "high");
+        // An explicit sprint choice is never marked automatic.
+        assert!(options["settings"].get("sprintRoute").is_none());
         assert!(saved["tasks"][&task].get("sprintRoute").is_none());
     }
 }
@@ -311,7 +316,10 @@ fn the_planning_model_is_not_a_sprint_model_unless_the_owner_picked_it() {
         routed(&env).unwrap();
         let saved = env.saved();
         let id = |key: &str| task_id("p", "sp", 1, key);
-        for (key, route, effort) in [("t1", "xr_light", "medium"), ("t2", "xr_opus", "high")] {
+        for (key, route, effort, complexity) in [
+            ("t1", "xr_light", "medium", "low"),
+            ("t2", "xr_opus", "high", "high"),
+        ] {
             let (_, _, options) = env.drafts().into_iter().find(|d| d.0 == id(key)).unwrap();
             let record = &saved["tasks"][id(key)];
             if sprint_model {
@@ -320,7 +328,8 @@ fn the_planning_model_is_not_a_sprint_model_unless_the_owner_picked_it() {
             } else {
                 assert_eq!(
                     options["settings"],
-                    json!({"model":route,"effort":effort,"mode":"auto","language":"en"}),
+                    json!({"model":route,"effort":effort,"mode":"auto","language":"en",
+                        "sprintRoute":{"origin":"automatic","complexity":complexity}}),
                     "{key}"
                 );
                 assert_eq!(record["sprintRoute"]["routeId"], route, "{key}");
@@ -354,6 +363,53 @@ fn no_profile_route_leaves_the_task_on_the_default_coordinator() {
             core_workspace::draft_settings(&store, "p", &crate::actor(), &task).unwrap(),
             Some(json!({"mode":"auto","language":"en"})),
         );
+    }
+}
+
+/// An Auto sprint (`settings.coordinator`, mode `auto`) makes every task Auto too: no
+/// model is pinned, and the strategy follows the complexity the sprint coordinator
+/// declared (low Fast, high Quality), else the sprint's own strategy.
+#[test]
+fn an_auto_sprint_creates_auto_tasks_with_the_strategy_the_sprint_coordinator_picked() {
+    for task_route in [Some("automatic"), None] {
+        let env = env("autosprint", 3);
+        reshape(
+            &env,
+            json!({"model":"connection:model","effort":"high","mode":"auto","language":"en",
+                "coordinator":{"mode":"auto","strategy":"fast","adaptiveEscalation":false}}),
+            &[Some("high"), None, Some("normal")],
+        );
+        let mut product = env.saved();
+        if let Some(route) = task_route {
+            product["sprints"][0]["taskRoute"] = json!(route);
+        }
+        settings::write_json(&product_path(&env.state, "p").unwrap(), &product).unwrap();
+        // The runtime's per-complexity route must not be consulted for an Auto sprint.
+        materialize_routed(
+            &env.root,
+            "p",
+            &env.state,
+            &json!({"action":"materialize","sprintId":"sp","planVersion":1}),
+            &|_| panic!("an Auto sprint leaves the model to Auto"),
+        )
+        .unwrap();
+        let saved = env.saved();
+        let store = Store::open(context::key(&env.root).unwrap(), OpenMode::LiveReadOnly).unwrap();
+        let drafts = env.drafts();
+        for (key, strategy) in [("t1", "quality"), ("t2", "fast"), ("t3", "balanced")] {
+            let id = task_id("p", "sp", 1, key);
+            let (_, _, options) = drafts.iter().find(|d| d.0 == id).unwrap();
+            assert!(options.get("settings").is_none(), "{key} pins no model");
+            let expected = json!({"mode":"auto","language":"en",
+                "coordinator":{"mode":"auto","strategy":strategy,"adaptiveEscalation":false}});
+            assert_eq!(options["sprintMemberDefaults"], expected, "{key}");
+            assert_eq!(
+                core_workspace::draft_settings(&store, "p", &crate::actor(), &id).unwrap(),
+                Some(expected),
+                "{key} starts as an Auto task"
+            );
+            assert!(saved["tasks"][&id].get("sprintRoute").is_none(), "{key}");
+        }
     }
 }
 
@@ -1114,30 +1170,30 @@ fn bundled_coordinators_bind_sprint_members_at_materialization_and_dispatch() {
             Some(None),
             false,
             None,
-            ["opus", "gpt-6.2-sol", "gpt-6.2-sol"],
+            ["gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-sol"],
         ),
         (
             Some(Some(20)),
             Some(Some(95)),
             false,
             None,
-            ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-sol"],
+            ["gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-sol"],
         ),
         (
             Some(Some(100)),
             Some(Some(10)),
             false,
             None,
-            ["opus", "sonnet", "sonnet"],
+            ["sonnet", "sonnet", "sonnet"],
         ),
         (
             Some(None),
             None,
             false,
             None,
-            ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-sol"],
+            ["gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-sol"],
         ),
-        (None, Some(None), false, None, ["opus", "sonnet", "sonnet"]),
+        (None, Some(None), false, None, ["sonnet", "sonnet", "sonnet"]),
         (Some(None), Some(None), true, None, ["gpt-6.2-sol"; 3]),
         (
             Some(None),
@@ -1271,7 +1327,9 @@ fn bundled_coordinators_bind_sprint_members_at_materialization_and_dispatch() {
         .unwrap();
         let drafts = env.drafts();
         let product = env.saved();
-        let high_tier = if omit_flagship { "deep" } else { "flagship" };
+        // High complexity starts at Deep, never on a flagship pair: escalation
+        // (not the declared complexity alone) buys a flagship.
+        let high_tier = "deep";
         for ((key, tier, effort), model) in [
             ("t1", high_tier, "high"),
             ("t2", "standard", "medium"),

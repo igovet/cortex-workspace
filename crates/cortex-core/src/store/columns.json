@@ -1,6 +1,15 @@
 {
   "large_output_blocks": ["output_id", "block_index", "digest"],
   "fact_memory": ["sequence", "task_id", "report_id", "revision", "assignment_ref", "attempt_ref", "path", "sha256", "observation", "failure", "failed_check"],
+  "routing_outcomes": [
+    "id", "task_id", "scope", "task_type", "tier", "complexity", "engine", "model", "effort", "source", "outcome",
+    "first_pass", "rework_count", "review_failures", "verification_failures", "escalations", "duration_ms", "prompts",
+    "tokens_total", "recorded_at"
+  ],
+  "routing_cells": [
+    "scope", "task_type", "engine", "model", "effort", "weight", "ok", "rework", "review_fail", "token_sum",
+    "token_weight", "duration_sum", "duration_weight", "last_at"
+  ],
   "code_editor_epoch": ["singleton", "record_version", "epoch"],
   "code_owner_file_leases": [
     "record_version", "checkout", "device", "inode", "path", "holder", "epoch", "token_hash",

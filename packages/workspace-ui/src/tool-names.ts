@@ -4,7 +4,7 @@
  * context-window updates or thinking, is left out of the activity. Nothing is deleted: this is presentation only.
  */
 import type { CommandOutputRef } from "@cortex/workspace-domain";
-import { presentToolSemantics } from "@cortex/workspace-domain/tool-presentation";
+import { presentToolSemantics, readableToolName } from "@cortex/workspace-domain/tool-presentation";
 import { isBatch, requestedReads, toolTarget } from "./tool-details";
 import { chatToolIcon, nativeRow, summarizeToolRun } from "@cortex/workspace-domain/worker-panel-groups";
 import { isHiddenOperation, isPlumbingOperation } from "@cortex/workspace-domain/timeline-visibility";
@@ -103,7 +103,12 @@ export type StepKind = "read" | "edit" | "shell" | "search" | "other";
 type PresentedEvent = Parameters<typeof nativeRow>[0];
 export type StepView = { kind: StepKind; icon: string; label: string; target: string; detail: DisplayStep | null; event?: PresentedEvent; source?: string };
 const ICONS: Record<StepKind, string> = { read: "eye", edit: "pencil", shell: "terminal", search: "search", other: "wrench" };
-const view = (kind: StepKind, label: string, target = "", detail: DisplayStep | null = null): StepView => ({ kind, icon: ICONS[kind], label, target, detail });
+const view = (kind: StepKind, label: string, target = "", detail: DisplayStep | null = null): StepView =>
+  ({ kind, icon: ICONS[kind], label: label.trim() ? label : readableToolName(detail?.title ?? detail?.kind), target, detail });
+/** The words a collapsed row shows after its icon: the call's target when it has one, otherwise its readable name. Never empty. */
+export function stepWords(v: Pick<StepView, "label" | "target">): string {
+  return v.target.trim() || v.label.trim() || "Tool";
+}
 
 export function viewOfDetail(d: DisplayStep): StepView {
   // Adapt only the service's selected display fields, never raw protocol payloads.
@@ -167,7 +172,9 @@ export const tookText = (ms: number) => {
 
 type Step = { sequence: number; text: string; kind: string; at: number | null; error?: boolean; args?: string; output?: string; code?: string; diff?: unknown; toolCallRef?: string; command?: { state: string } | null };
 /** One recorded activity as a step row. */
-export function viewOfActivity(a: Step): StepView {
+export function viewOfActivity(rec: Step): StepView {
+  // The recorded code can carry the role in front of the call's name as the title does.
+  const a = rec.code && bareTitle(rec.code) !== rec.code ? { ...rec, code: bareTitle(rec.code) } : rec;
   const detail = displayStep(a.args) ?? displayStep(a.text);
   const text = bareTitle(a.text);
   return { ...activityView(a, detail, text), source: isToolName(text) ? text : detail?.title ?? (a.code && isToolName(a.code) ? a.code : text) };

@@ -71,6 +71,13 @@ pub fn return_handoff_to_coordinator_tx(db: &Transaction<'_>, task: &str) -> Cor
         .map(|raw| serde_json::from_str::<Value>(raw))
         .transpose()?
         .unwrap_or(Value::Null);
+    let mut blocker = result_value.get("blocker").cloned().unwrap_or(Value::Null);
+    if blocker.is_null() {
+        let refused = crate::deliverables::unresolved_ownership_refusal(db, task, &failed.1)?;
+        if !refused.is_empty() {
+            blocker = crate::deliverables::ownership_blocker(&refused);
+        }
+    }
     event_tx(
         db,
         task,
@@ -79,7 +86,7 @@ pub fn return_handoff_to_coordinator_tx(db: &Transaction<'_>, task: &str) -> Cor
             "reason":"worker_handoff", "revision":revision, "node": failed.0,
             "assignment_ref": failed.1, "channel_role":"coordinator", "role":failed.2,
             "objective":failed.3, "scope":scope_value,
-            "blocker":result_value.get("blocker").cloned()
+            "blocker":blocker
         }),
     )?;
     Ok(true)

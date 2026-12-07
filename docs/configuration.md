@@ -7,10 +7,15 @@ This reference describes configuration the current ACP runtime actually reads. T
 ## Auxiliary models
 
 In Workspace, open **Settings → Orchestration → Auxiliary models** to choose a
-native engine (Claude or Codex), its model and the advertised effort for each
-job: task titles, sprint titles, commit messages (including checkout-level
-commits), squash messages, Push summaries, and translation of worker questions
-for Russian-language tasks. No model generates a separate PR draft: it reuses
+native engine (Claude, Codex or OpenCode), its model and the advertised effort
+for each job. The list holds every enabled, non-denied model of a native
+connection from every engine Cortex has enabled, including OpenCode providers
+such as Nexum, whether or not the owner placed the model in a tier. Jobs: task titles, sprint titles, commit messages (including checkout-level
+commits), squash messages, Push summaries, translation of worker questions
+for Russian-language tasks, and task classification for the Auto coordinator
+(see [coordinator Auto routing](features/routing-and-fallback/index.md#coordinator-auto-routing)).
+When the title and classification jobs resolve to the same route, one call
+answers both. No model generates a separate PR draft: it reuses
 a matching confirmed Push summary or a local template. Interactive side chat
 and questions about a result keep their own routing; local voice transcription
 is configured separately.
@@ -23,17 +28,60 @@ model advertises no effort control, it runs at the engine's default. No
 eligible light route means no generation, not a promotion to a heavier model.
 
 Explicit choices are checked when saved and again when used. Only enabled,
-non-denied models with a tier and a qualified native catalogue route are
-offered; project routing can further restrict what will run. If a saved
+non-denied models with a qualified native catalogue route are offered; a model
+placed in no tier can be chosen explicitly but is never an Automatic candidate.
+Project routing can further restrict what will run. An OpenCode job runs in the
+same tool-free session as the others (every tool request is rejected and makes
+the answer unusable). A model outside its [working hours](#model-availability)
+stays in the list but is not used for a job until its hours open. If a saved
 choice is no longer available, Cortex does not substitute another model. Use
 Automatic or choose another route to restore generation.
 
 The private JSON object stores only overrides, by key: `title`,
-`sprint_title`, `commit`, `squash`, `push`, and `question_translation`.
+`sprint_title`, `commit`, `squash`, `push`, `question_translation`, and
+`task_classification`.
 Each override has `engine`, `model`, and `effort` (null only for routes with
 no effort control). Removing a key restores Automatic for that job. Applying,
 resetting, or switching a routing preset or profile does not replace these
 settings.
+
+## Model availability
+
+In Workspace, open **Settings → Orchestration → Availability** to mark
+providers and models **unlimited** and to give them daily **working hours**.
+The private file `$XDG_CONFIG_HOME/cortex/model-availability.json` holds
+`rules`, each with `scope` (`provider` or `model`), `target`, and `unlimited`
+and/or `window`:
+
+```json
+{"rules":[
+  {"scope":"provider","target":"opencode/nexum","unlimited":true,
+   "window":{"start":"09:00","end":"21:30"}},
+  {"scope":"model","target":"codex-acp/gpt-6.2-sol",
+   "window":{"start":"22:00","end":"06:00"}}
+]}
+```
+
+- A provider is an engine (`claude-agent-acp`, `codex-acp`, `opencode`) or, for
+  OpenCode, one of its providers (`opencode/<provider>`, taken from the model id
+  `provider/model`). A model target is `<engine>/<model id>`.
+- `window.start` and `window.end` are 24-hour `HH:MM` times in the owner's
+  **local** time zone, read from the host. An end before the start runs through
+  midnight (`22:00` to `06:00`). Start and end must differ; a target with no
+  window is always available. A provider's window wins over its models'; a
+  model's own window applies when its provider has none.
+- `unlimited` says the provider or model has no usage limit to ration.
+- The page saves the whole document with a revision check and stores it
+  normalized (provider rules first, then model rules). A rule that sets neither
+  setting, an unknown target, a malformed time or a duplicate is refused
+  (`invalid_model_availability`); a damaged file is shown as a problem, never
+  as an empty writable document, and routing refuses to load until it is
+  repaired, so a window is never silently ignored.
+
+How routing uses it is described in
+[model availability and plan pace](features/routing-and-fallback/index.md#model-availability-and-plan-pace).
+Applying, resetting or switching a routing preset or profile does not replace
+this file.
 
 ## Where configuration lives
 
@@ -56,6 +104,7 @@ release path. Existing configuration is not copied or migrated across channels.
 | Connection registry | `$XDG_CONFIG_HOME/cortex/connections.json` or `~/.config/cortex/connections.json` | User-wide. Managed by `scripts/cortex-paseo-tools.sh` setup commands (`add-connection`, `add-opencode-connection`, `install-engine`), by Settings > Connections (native-account connections only) and by the startup sync for an engine that has no connection; it has no project override. |
 | Connection secrets | `$XDG_CONFIG_HOME/cortex/secrets/<connection-id>` | User-wide private files, written by setup. Native-account credentials can instead be referenced from the existing user engine directory. |
 | Auxiliary models | `$XDG_CONFIG_HOME/cortex/auxiliary-models.json` | Machine-wide native engine, model and effort by job. The install preset supplies initial choices independently of saved routing profiles. |
+| Model availability | `$XDG_CONFIG_HOME/cortex/model-availability.json` | Machine-wide unlimited markings and local working-hours windows by provider or model. Not part of routing profiles. |
 | User defaults and policy ceiling | `$XDG_CONFIG_HOME/cortex/defaults.json` | User-wide base configuration. |
 | Routing rules | `<project>/.cortex/routing.json`, then `$CORTEX_ROUTING`, then `$XDG_CONFIG_HOME/cortex/routing.json` (or `~/.config/cortex/routing.json`) | First existing file wins; files are not merged. The bundled default preset is written only when the file is absent: by setup, at each agent start and by Settings' Apply action. Existing owner files are never overwritten. See [Default preset](#default-preset). |
 | User routing profiles | `$XDG_CONFIG_HOME/cortex/routing-profiles.json` | Saved owner settings: routing, defaults/ceiling, MCP usage policy and connection limits. Activation materializes these user files; project settings are not captured. |
@@ -65,7 +114,7 @@ release path. Existing configuration is not copied or migrated across channels.
 | Paseo launch record | `$XDG_CONFIG_HOME/cortex/paseo-plugin-launch.json` or `~/.config/cortex/paseo-plugin-launch.json` | Owner-private non-secret command, environment and shim metadata written by the setup helper in the environment it describes. A Paseo instance with its own `XDG_CONFIG_HOME` (such as the isolated dev daemon) has its own record and does not use another instance's `~/.config` record. |
 | ssh password dialog (optional, off) | `$XDG_CONFIG_HOME/cortex/ssh-askpass.json` | User-wide, written by hand. See [ssh from workers](#ssh-from-workers). |
 | Worker concurrency | `CORTEX_WORKER_LIMIT` in the runtime process environment | Optional per-task worker ceiling from one to four, with four as the default and hard cap. See [worker scheduling](features/task-lifecycle/index.md#worker-scheduling). |
-| Host resource admission | `CORTEX_MEMORY_CRITICAL_MIB`, `CORTEX_MEMORY_HEAVY_MIB`, `CORTEX_HEAVY_COMMAND_AUTO_MAX`, `CORTEX_HEAVY_COMMAND_LIMIT` in the runtime process environment | Memory floors default to 512 MiB and 1536 MiB. The automatic ceiling defaults to four and accepts one through eight. A fixed limit overrides automatic sizing. See [host memory and heavy commands](features/task-lifecycle/index.md#host-memory-and-heavy-commands). |
+| Host resource admission | `CORTEX_MEMORY_CRITICAL_MIB`, `CORTEX_MEMORY_HEAVY_MIB`, `CORTEX_HEAVY_COMMAND_AUTO_MAX`, `CORTEX_HEAVY_COMMAND_LIMIT`, `CORTEX_RESOURCE_NAMESPACE` in the runtime process environment | Memory floors default to 512 MiB and 1536 MiB. The automatic ceiling defaults to four and accepts one through eight. A fixed limit overrides automatic sizing. `CORTEX_RESOURCE_NAMESPACE` gives one process its own heavy-command slots instead of the per-user shared ones (used by isolated test processes). See [host memory and heavy commands](features/task-lifecycle/index.md#host-memory-and-heavy-commands). |
 | Task and report store | `$XDG_STATE_HOME/cortex/projects/` for Release and the separate Workspace Dev state root | Per-project SQLite and published Markdown. See [channel paths](project/storage.md#where-the-database-lives-and-how-it-moves). |
 
 Workspace's `project.config.read` editor now reads project routing and the saved project ceiling in Rust, with unchanged editor fields and revision tokens. It never substitutes user/environment routing for an absent project override or initializes a missing store. Pre-save MCP discovery (`config.mcp.discover`) now lists tools through a contained Rust subprocess without saving a server or invoking a tool. Project saves (`project.config.save`) now also run in Rust, retaining revision conflicts, aggregated validation, routing bytes and project-default-preserving ceiling transactions. Machine-wide saves and the selected metadata/profile/reset actions now also run in Rust; unqualified activation/preset shapes and unported setup/catalog/keyring producers retain Python; see the [native machine boundary](cortex-workspace/local-task-execution.md#native-machine-boundary).
@@ -1024,7 +1073,13 @@ writing configuration or dispatching work.
   coordinator's judgement that the node meets the condition, and only for a
   listed kind when `preferred_for` is non-empty. On other nodes it is an
   ordinary candidate of its tier; retries and fixes ignore hints and so the
-  condition too. Like `preferred_for`, a non-empty `preferred_when` needs the
+  condition too. A condition such as "for implementation use this model only if
+  Codex is unavailable" is therefore honoured by ranking, not parsed: while a
+  Codex route that lists the work kind in `preferred_for` is usable (including a
+  Codex plan at 100% that purchased credits cover, see
+  [provider credits](features/token-and-plan-usage/index.md#provider-credits-and-plan-usage)),
+  it ranks ahead of the conditional model; the conditional model serves the work only
+  once Codex is unavailable (exhausted without credits, held, disabled). Like `preferred_for`, a non-empty `preferred_when` needs the
   model in an explicit `models.auto` list. In Settings both work-kind lists
   are chosen from the work-kind vocabulary, never typed, and the condition
   is a text field next to the preferred-work switches.
@@ -1220,10 +1275,34 @@ For prompts the agent cannot answer (a key passphrase, a password, a new host-ke
 
 ## Temporary files and engine updates
 
-Cortex keeps its temporary files in `/var/tmp`, which is on disk. On many hosts `/tmp` is a tmpfs, which lives in
-RAM and swap. Every entry point points `TMPDIR` at `/var/tmp` when it is unset or is `/tmp`
-itself. An explicit `TMPDIR` is kept: a sandbox's own scratch, an isolated
-test run, or your own choice. Child processes inherit it.
+Cortex never writes temporary files to the system `/tmp` or `/var/tmp`. On many hosts `/tmp` is a tmpfs, which lives in
+RAM and swap, and both directories are shared with every other program. Instead:
+
+- **Work on a project** (commands, engine sessions, verification, built-in MCP servers) uses the project's own
+  `.tmp` directory. The runtime creates it with private permissions (`0700`) when it is missing, makes Git ignore
+  it locally through the repository's `.git/info/exclude` (a linked worktree uses the common repository's file; a
+  project whose `.gitignore` already ignores `.tmp/`, or that is in no repository, needs nothing), and sets
+  `TMPDIR`, `TMP`, `TEMP`, `TEMPDIR`, `GOTMPDIR`, `SQLITE_TMPDIR`, `DOCKER_TMPDIR`, `npm_config_tmp` and
+  `CLAUDE_CODE_TMPDIR` for every process it starts. A command gets its own fresh directory inside `.tmp`, removed
+  when it ends; an engine session gets `.tmp` itself. You never create or ignore it yourself, no tracked file
+  changes, and the project observation, change records and review digests do not count it. A project folder that
+  cannot hold it (for example a `.tmp` that is a file or a link) stops the launch instead of falling back to `/tmp`.
+- **The service itself** points its own `TMPDIR` at a private `tmp` directory in its state directory at start;
+  children inherit it, and entries older than a day (left by a service that was killed) are removed.
+- **No command can write the system temp**: the Guarded, Development, read-only and verification command
+  profiles no longer include `/tmp` and `/var/tmp` among their writable paths. In Workspace Auto an unscoped host
+  command runs as you without a sandbox, so only its environment and the worker instructions steer it.
+- A program that hard-codes `/tmp` regardless of the temp variables is outside this rule, as is anything you run
+  yourself in a terminal.
+
+This repository's own test suites assert that their scratch lies outside every project (storage below a directory holding
+`.git`, `.cortex` or `.cortex-dev` is refused, and the store refuses tmpfs), so `scripts/cortex-xtask.sh test-fast` and the
+helper scripts use your `TMPDIR` when it qualifies (a configured `cortex.buildMount` tmp does), otherwise
+`CORTEX_TEST_SCRATCH`, otherwise `$XDG_CACHE_HOME/cortex-scratch` or `~/.cache/cortex-scratch` when those lie outside every
+Git work tree, and otherwise keep the project's `.tmp` scratch. The owner-storage nesting guards ignore a `.cortex` or
+`.cortex-dev` marker at an ancestor when the path continues through that ancestor's top-level `.tmp` or its
+`.cache/cortex-scratch` (a home directory that is itself a Cortex project keeps working); a `.git` marker always counts.
+See `scripts/project-tmp.sh`.
 
 At every start Cortex installs, in the background through npm, each npm
 engine's manifest-pinned adapter (`pinned-dependencies.json`
@@ -1450,7 +1529,26 @@ retry diversification, engine affinity and engine order.
 There is no configuration field for this. Unknown usage is
 unavailable, not hot. Audit usage status reports active or unavailable, with
 the hot threshold and the observed candidate percentages. Exhaustion at 100%
-is still a hard exclusion, unless the provider reports purchased credits for that
-connection: such a route stays eligible and work continues on the credits. Unknown
-or absent credit information does not lift the exclusion. Usage ranking never replaces a confirmed user
+is still a hard exclusion, judged per window (an expired or invalid window is dropped
+on its own and never hides another window, whether it comes from a rollout in either
+home or from the authenticated CLI usage cache), unless the provider's observed credits
+for that connection and that window's own limit scope (another scope's, or an
+unidentified, credit line never applies, for rollout and CLI windows alike) are sufficient, which its own `unlimited` signal or a positive purchased balance (with `has_credits`) is
+establishes, as the provider last reported them (an authenticated CLI read is authoritative for the
+credits of its default `codex` scope and a rollout line never overrides it, so rollout
+credits apply there only while no authenticated state is known; authenticated state older
+than 900 s is unknown and covers nothing; no routing decision or projection waits for or calls a provider, so a
+route whose covering credits aged out stays excluded until the next read; the Workspace service's background
+pass renews the evidence (a request at start and every 60 seconds, once per connection per 5 minutes,
+independently of the Settings screen), while the `cortex-acp` stdio agent renews nothing and fails closed on
+aged evidence; a response with no recognizable rate-limit
+snapshot is ignored and never removes a window;
+a covered scope's 100% is not a ranking value, while an uncovered percentage of another
+scope still is, and the displayed usage stays the raw maximum):
+such a route stays eligible and work continues on the credits. Purchased credits count: a finite positive
+balance (`has_credits` true) lifts the 100% exclusion like `unlimited` while it remains
+(the route menu shows `quota.credits: sufficient` with `credits_basis` `balance`); a
+spent balance, unknown, contradictory or absent credit information does not. Credits never lift a typed provider refusal (a live or durable
+quota or rate hold): it ends by expiry and its single probe; see
+[holds](features/token-and-plan-usage/index.md#holds). Usage ranking never replaces a confirmed user
 model request. See [routing priority](features/routing-and-fallback/index.md#user-requested-flagship-route).

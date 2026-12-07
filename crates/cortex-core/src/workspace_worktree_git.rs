@@ -834,10 +834,19 @@ impl Worktree {
             "--untracked-files=all",
             "--ignore-submodules=none",
         ]))?;
+        // The runtime's own scratch root (`.tmp`, see `project_tmp`) is created in every
+        // checkout a command runs in and is ignored locally. While it holds nothing it is
+        // not local work; any content in it still counts.
+        let scratch_root_empty = std::fs::symlink_metadata(self.path.join(".tmp"))
+            .is_ok_and(|m| m.is_dir())
+            && std::fs::read_dir(self.path.join(".tmp")).is_ok_and(|mut d| d.next().is_none());
+        let local_work = status
+            .split(|b| *b == 0)
+            .any(|r| !r.is_empty() && !(scratch_root_empty && r == b"!! .tmp/"));
         if index
             .split(|b| *b == 0)
             .any(|r| !r.is_empty() && !r.starts_with(b"H "))
-            || !status.is_empty()
+            || local_work
         {
             return refuse("worktree_dirty");
         }

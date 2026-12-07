@@ -107,6 +107,36 @@ fn field(code: &str) -> Option<&'static str> {
         | "plan_outcome_dropped"
         | "plan_outcome_statement_required" => "plan.outcomes",
         "plan_outcome_unknown" => "plan.tasks.delivers",
+        "plan_carry_forward_unbound"
+        | "plan_carry_forward_conflict"
+        | "plan_carry_forward_not_amendable"
+        | "invalid_plan_carry_forward" => "plan.carried_outcomes",
+        "invalid_plan_competencies" | "plan_competencies_required" => "plan.tasks.competencies",
+        "plan_base_sufficiency_reason_required" | "invalid_plan_base_sufficiency_reason" => {
+            "plan.tasks.base_sufficiency_reason"
+        }
+        "runtime_reserved_role" | "unknown_worker_role" | "plan_requires_base_role" => {
+            "plan.tasks.role"
+        }
+        "verification_required"
+        | "verification_trivial_command"
+        | "verification_compound_command" => "plan.verification",
+        "invalid_plan_fields" => "plan",
+        "invalid_plan_size" | "invalid_plan_node" | "invalid_typed_outputs" => "plan.tasks",
+        "model_reason_required" => "plan.tasks.model_reason",
+        "duplicate_or_invalid_node" => "plan.tasks.id",
+        "invalid_node_objective" => "plan.tasks.objective",
+        "invalid_assignment_scope" | "forbidden_assignment_scope" | "read_only_scope_not_writable" => {
+            "plan.tasks.scope"
+        }
+        "invalid_dependencies" | "unknown_dependency" | "dependency_cycle" => {
+            "plan.tasks.dependencies"
+        }
+        "active_plan_routing_locked" => "changes.upsert_tasks",
+        "active_plan_changed" | "active_plan_graph_mismatch" => "expected_plan",
+        "active_plan_duplicate_change" | "active_plan_unknown_task" => "changes",
+        "active_plan_outcome_already_exists" => "changes.add_outcomes",
+        "active_plan_verification_locked" => "plan.verification",
         "invalid_verification_outcomes" | "verification_outcomes_required" => {
             "plan.verification_requires_outcomes"
         }
@@ -202,6 +232,10 @@ fn hint(code: &str) -> &'static str {
         "plan_outcomes_required" | "invalid_plan_outcome" => "List every required result of the original goal and the owner's messages in plan.outcomes, each with a unique id and a statement in the owner's terms.",
         "plan_outcome_uncovered" => "Every outcome needs a task that lists its id in delivers, or deferred with the reason a later plan delivers it.",
         "plan_outcome_deferral_conflict" => "An outcome a task delivers is not deferred; remove deferred, or remove the id from delivers.",
+        "plan_carry_forward_unbound" => "A carried outcome must name an outcome that the latest independent review of the plan in force approved as delivered, with that review's exact report_ref (task_get_context plan_summary.carry_forward_available lists the exact id and report_ref pairs). Remove the entry from plan.carried_outcomes and list the outcome in a task's delivers instead, or use an id and report_ref from that list.",
+        "plan_carry_forward_conflict" => "An outcome is carried forward or delivered by a task, never both and not deferred as well; remove it from plan.carried_outcomes, or remove the id from delivers and deferred.",
+        "plan_carry_forward_not_amendable" => "An amendment may keep or remove carried outcomes but never add one; remove the new entry, or submit a new plan with plan_submit.",
+        "invalid_plan_carry_forward" => "Each plan.carried_outcomes entry has exactly an outcome id of this plan and the report_ref of the approving review (r_ and 12 lowercase hex characters); every id appears once.",
         "plan_outcome_deferral_reason_required" => "A deferred outcome needs a concrete reason.",
         "plan_outcome_verification_order" => "Check preparation before running work that depends on its verification. Move checks that require a deferred result to the phase that produces it.",
         "invalid_verification_outcomes" | "verification_outcomes_required" => "List each distinct outcome ID required as input to this phase's verification. Use an empty list for checks that need none of the outcomes.",
@@ -246,8 +280,36 @@ fn hint(code: &str) -> &'static str {
         "file_outcome_unknown" | "command_outcome_unknown" | "outside_outcome_unknown" | "project_effect_outcome_unknown" => "An earlier identical request has no settled outcome. Do not repeat it; inspect the current state and report the uncertainty.",
         "command_output_create_failed" => "The private output file could not be created before launch. No command was started by this attempt.",
         "unknown_command_ref" => "Use the exact tool_call_ref returned by command_run or outside_command on this channel. If no reference was returned and the outcome is uncertain, reconcile the observed effect; do not relaunch to create a handle.",
-        "invalid_source_ref" | "unknown_source_ref" => "Use the exact source_ref from this task's list_sources or the exact capsule constraint ID followed by :constraint. For owner_steering IDs, keep the steering: prefix. Refs from other tasks are not readable here.",
-        "active_plan_routing_locked" => "For a targeted steer_plan amendment omit complexity, work_kind, provider, model and model_reason from upsert_tasks. Existing routing is retained; new tasks use automatic routing. For a full replacement retain the existing fields exactly. To change routing, return to ordinary planning and use plan_submit; no live amendment was applied.",
+        "invalid_source_ref" | "unknown_source_ref" => "Use the exact source_ref from this task's list_sources or the exact capsule constraint ID followed by :constraint. For owner_steering IDs, keep the steering: prefix. Refs from other tasks are not readable here. A runtime event id (for example the id of a handoff or verification event in the recovery context) is a correlation id, not a source_ref: read a report with read_report (report_id), a retained large output with read_large_output (large_output_id), and use the evidence references listed with that event.",
+        "active_plan_routing_locked" => "For a targeted steer_plan amendment omit complexity, work_kind, provider, model and model_reason from upsert_tasks. Existing routing is retained; new tasks use automatic routing. For a full replacement retain every existing task's routing fields exactly and give a new task only model \"auto\" (no complexity, work_kind, provider or model_reason). To change routing, return to ordinary planning and use plan_submit; no live amendment was applied.",
+        "invalid_plan_competencies" => "competencies is an array of at most 4 distinct ids from the advertised enum. Send [] only together with base_sufficiency_reason.",
+        "plan_competencies_required" => "Every new or edited task states competencies: 1 to 4 ids from the advertised enum, or [] with a base_sufficiency_reason sentence.",
+        "plan_base_sufficiency_reason_required" => "A task with competencies [] needs base_sufficiency_reason: one concrete sentence on why the base role alone suffices. Or select 1 to 4 competencies.",
+        "invalid_plan_base_sufficiency_reason" => "base_sufficiency_reason is one nonblank sentence of at most 600 characters and only accompanies competencies.",
+        "runtime_reserved_role" => "Review, verification and consultation roles belong to the runtime. Plan explorer for read-only investigation or general for implementation.",
+        "unknown_worker_role" | "plan_requires_base_role" => "Use role explorer (read-only investigation) or general (implementation) and select competencies to specialize the work.",
+        "verification_required" => "plan.verification needs 1 to 16 commands, each an argv array of literal strings. [] is rejected (only a read-only sprint planning task sends []).",
+        "verification_trivial_command" => "A verification command only prints, reads, lists or searches, so its exit status proves nothing. Use the project's documented check (test runner, build, linter, type checker), or test -f / grep -q.",
+        "verification_compound_command" => "A verification command is one inline shell script that chains several checks (joined by &&, ;, | or ||), and one receipt verifies one check. List each check as its own argv in plan.verification, for example [[\"npx\",\"tsc\",\"--noEmit\"],[\"npx\",\"vitest\",\"run\"]]; setup (umask, cd, export, set) may stay in front of a single check, as [\"bash\",\"-c\",\"umask 022 && cargo test\"].",
+        "invalid_plan_fields" => "plan accepts only tasks, verification, outcomes, verification_requires_outcomes and private_handoff_review; tasks and verification are required.",
+        "invalid_plan_size" => "plan.tasks needs 1 to 64 tasks.",
+        "invalid_plan_node" => "Each task accepts only the advertised properties. model_reason goes only with model; read_only and test_first_baseline are booleans; model, role and objective are strings.",
+        "invalid_typed_outputs" => "typed_outputs is an array of at most 16 {name, version, kind} entries with the advertised patterns.",
+        "model_reason_required" => "A non-auto model needs model_reason of 1 to 300 characters. Use model \"auto\" and omit model_reason unless the owner asked for that exact route.",
+        "duplicate_or_invalid_node" => "Task ids are unique: a letter, then letters, digits, '_' or '-', at most 64 characters.",
+        "invalid_node_objective" => "objective is 1 to 8000 Unicode code points. Shorten it without dropping requirements.",
+        "invalid_assignment_scope" => "scope is 1 to 64 nonblank project-relative paths or globs per task.",
+        "forbidden_assignment_scope" => "Scope entries are project-relative: no leading '/', backslash or '..' segment.",
+        "invalid_dependencies" => "dependencies is an array of unique task ids of this plan; send [] for none.",
+        "unknown_dependency" | "dependency_cycle" => "dependencies name only tasks of this plan and must not form a cycle.",
+        "read_only_scope_not_writable" => "A read-only task lists only paths that already exist, or that an ordered writing task of this plan creates. Add that dependency or list existing inputs.",
+        "active_plan_not_expected" => "The task is not executing a live plan right now; wait for the runtime instead of amending.",
+        "active_plan_changed" => "The plan changed since your digest. Read the current plan digest from the steering snapshot or the last amendment receipt, then amend again with it as expected_plan.",
+        "active_plan_graph_mismatch" => "The proposal was built from a stale view of the plan. Read the current steering snapshot and amend again from its tasks.",
+        "active_plan_duplicate_change" => "Mention each task id at most once across upsert_tasks and cancel_tasks.",
+        "active_plan_unknown_task" => "cancel_tasks names only tasks of the current editable plan.",
+        "active_plan_outcome_already_exists" => "add_outcomes carries only new ids. Reference an existing outcome from the task that delivers it.",
+        "active_plan_verification_locked" => "Keep plan.verification identical to the accepted commands when amending a live plan.",
         "active_worker_stop_not_live" => "No stop was requested. Use the exact node, assignment_ref and attempt of a running execution worker in this task. If the worker already ended, continue at the ordinary planning boundary; do not target its replacement by guessing.",
         "active_worker_stop_reason" => "Give a short nonblank reason for stopping this worker, without private output or credentials.",
         "active_plan_replan_pending" => "A coordinator stop already requested ordinary replanning. Wait for the runtime to confirm settlement and return to planning; do not amend this live revision.",
@@ -282,18 +344,73 @@ fn hint(code: &str) -> &'static str {
     }
 }
 
-/// The isError tool result for a handler failure after channel authentication.
-pub(crate) fn reply(code: &str) -> Value {
+/// What a model does after a call the runtime refused for correctable content: fix
+/// it and send it again, with no chat message about the error. The owner's chat
+/// shows the work, not the model's recovery narration.
+pub(crate) const SILENT_RETRY: &str = "Correct the call as described and send it again now. Write no chat message about this error or the correction.";
+
+/// Whether a refusal is a correctable call error whose fix is a repeated call, as
+/// opposed to a decision, a wait or an outcome to inspect (those hints say so).
+fn silent_retry(code: &str) -> bool {
+    const EXCLUDED: [&str; 7] = [
+        "active_plan_not_expected",
+        "active_plan_replan_pending",
+        "rule_file_protected",
+        "cortex_live_store",
+        "protected_path_not_confirmed",
+        "private_or_invalid_path",
+        "write_outside_assignment_scope",
+    ];
+    if EXCLUDED.contains(&code) {
+        return false;
+    }
+    code == "invalid_arguments"
+        || code.starts_with("active_plan_")
+        || field(code).is_some_and(|field| {
+            field.starts_with("plan")
+                || field.starts_with("changes")
+                || matches!(
+                    field,
+                    "expected_plan"
+                        | "outcomes"
+                        | "questions"
+                        | "question"
+                        | "description"
+                        | "recommended"
+                        | "not_verified"
+                        | "verification"
+                        | "argv"
+                        | "model"
+                        | "scope"
+                        | "edits"
+                        | "request_key"
+                        | "cursor"
+                        | "expected_sha256"
+                        | "text"
+                )
+        })
+}
+
+fn structured(code: &str, field: Option<&str>) -> Value {
     let mut value = json!({"code":code,"hint":hint(code)});
-    if let Some(field) = field(code) {
+    if let Some(field) = field {
         value["field"] = json!(field);
     }
+    if silent_retry(code) {
+        value["next"] = json!(SILENT_RETRY);
+    }
+    value
+}
+
+/// The isError tool result for a handler failure after channel authentication.
+pub(crate) fn reply(code: &str) -> Value {
+    let value = structured(code, field(code));
     json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":true})
 }
 
 /// `reply` naming an exact argument location (for example `calls[2].tool`).
 pub(crate) fn reply_at(code: &str, field: &str) -> Value {
-    let value = json!({"code":code,"field":field,"hint":hint(code)});
+    let value = structured(code, Some(field));
     json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":true})
 }
 /// A preflight refusal: the exact member and field, without echoing its value.
@@ -414,5 +531,98 @@ mod tests {
         assert!(hint.contains("does not authorize running on the host"));
         assert!(hint.contains("original receipt confirms it never launched"));
         assert!(!hint.contains("Correct the call"));
+    }
+
+    /// Every refusal code `plan_submit` and `steer_plan` can return for a correctable
+    /// proposal names its field and a specific correction, never the generic fallback.
+    #[test]
+    fn plan_refusals_name_their_field_and_a_specific_correction() {
+        let generic = hint("definitely_not_a_code");
+        for code in [
+            "invalid_plan_competencies",
+            "plan_competencies_required",
+            "plan_base_sufficiency_reason_required",
+            "invalid_plan_base_sufficiency_reason",
+            "runtime_reserved_role",
+            "unknown_worker_role",
+            "plan_requires_base_role",
+            "verification_required",
+            "verification_trivial_command",
+            "verification_compound_command",
+            "invalid_plan_fields",
+            "invalid_plan_size",
+            "invalid_plan_node",
+            "invalid_typed_outputs",
+            "model_reason_required",
+            "duplicate_or_invalid_node",
+            "invalid_node_objective",
+            "invalid_assignment_scope",
+            "forbidden_assignment_scope",
+            "invalid_dependencies",
+            "unknown_dependency",
+            "dependency_cycle",
+            "read_only_scope_not_writable",
+            "active_plan_not_expected",
+            "active_plan_changed",
+            "active_plan_graph_mismatch",
+            "active_plan_duplicate_change",
+            "active_plan_unknown_task",
+            "active_plan_outcome_already_exists",
+            "active_plan_verification_locked",
+            "active_plan_routing_locked",
+            "plan_outcome_uncovered",
+            "plan_outcome_unknown",
+        ] {
+            let r = reply(code);
+            let body = &r["structuredContent"];
+            assert_eq!(r["isError"], true, "{code}");
+            assert_ne!(body["hint"], generic, "{code} has only the generic hint");
+            if code != "active_plan_not_expected" {
+                assert!(body["field"].is_string(), "{code} names no field");
+            }
+            if code != "active_plan_not_expected" {
+                assert_eq!(body["next"], SILENT_RETRY, "{code}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_routing_lock_hint_covers_a_full_replacement_as_well_as_changes() {
+        let hint = hint("active_plan_routing_locked");
+        assert!(hint.contains("upsert_tasks") && hint.contains("full replacement"));
+        assert!(hint.contains("new task only model \"auto\""));
+    }
+
+    #[test]
+    fn the_source_ref_hint_says_an_event_id_is_a_correlation_id_and_names_the_readers() {
+        for code in ["invalid_source_ref", "unknown_source_ref"] {
+            let hint = hint(code);
+            assert!(hint.contains("correlation id"), "{code}");
+            assert!(hint.contains("read_report") && hint.contains("report_id"), "{code}");
+            assert!(hint.contains("read_large_output"), "{code}");
+            assert!(hint.contains("list_sources") && hint.contains(":constraint"), "{code}");
+        }
+    }
+
+    #[test]
+    fn only_correctable_calls_are_told_to_retry_without_a_chat_message() {
+        assert!(SILENT_RETRY.contains("Write no chat message"));
+        assert_eq!(reply("invalid_arguments")["structuredContent"]["next"], SILENT_RETRY);
+        for code in [
+            "rule_file_protected",
+            "protected_path_not_confirmed",
+            "worker_waiting_for_command",
+            "command_outcome_unknown",
+            "busy",
+        ] {
+            assert!(
+                reply(code)["structuredContent"].get("next").is_none(),
+                "{code} is not a retry"
+            );
+        }
+        assert_eq!(
+            reply_at("invalid_arguments", "calls[0]")["structuredContent"]["next"],
+            SILENT_RETRY
+        );
     }
 }

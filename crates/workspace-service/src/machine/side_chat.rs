@@ -341,7 +341,28 @@ fn current_facts(
     Ok(facts)
 }
 
-/// Runtime facts, reports and the latest conversation of the task's newest execution.
+/// The owner's answered questions, newest first. The conversation page does not carry
+/// them, so without this the model reports a question as still open after the owner
+/// answered it.
+fn owner_answers_text(answers: &[cortex_core::recovery_context::OwnerAnswer]) -> String {
+    if answers.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from(
+        "Questions the owner has ALREADY ANSWERED, newest first. The task no longer waits for these answers:\n",
+    );
+    for a in answers {
+        text.push_str(&format!(
+            "- {} Question: {} Answer: {}\n",
+            a.answered_at,
+            short_text::limited(&a.question, 400),
+            short_text::limited(&a.answer, 400)
+        ));
+    }
+    text
+}
+
+/// Runtime facts, reports and the latest conversation of the task's newest execution."}]
 fn runtime_context(root: &Path, project: &str, task: &str, out: &mut String) -> Result<()> {
     use cortex_core::store::documents::Publisher;
     let Some(store) = context::open(root, OpenMode::LiveReadOnly)? else {
@@ -368,7 +389,7 @@ fn runtime_context(root: &Path, project: &str, task: &str, out: &mut String) -> 
         );
         return Ok(());
     };
-    let (mut facts, capsule, messages) = store
+    let (mut facts, capsule, messages, answers) = store
         .read(|db| {
             let state: Option<String> = db
                 .query_row("SELECT state FROM runtime_tasks WHERE task_id=?", [&runtime], |r| {
@@ -410,7 +431,8 @@ fn runtime_context(root: &Path, project: &str, task: &str, out: &mut String) -> 
                 .map(|(kind, text, _)| (kind, text))
                 .collect();
             let facts = current_facts(db, &runtime, state.as_deref(), &mut capsule)?;
-            Ok((facts, capsule, messages))
+            let answers = cortex_core::recovery_context::owner_answers(db, &runtime)?;
+            Ok((facts, capsule, messages, answers))
         })
         .map_err(context::core)?;
     if capsule["open"] == true || capsule.as_object().is_some_and(|m| m.len() > 1) {
@@ -419,6 +441,7 @@ fn runtime_context(root: &Path, project: &str, task: &str, out: &mut String) -> 
         ));
     }
     section(out, "task_state", &cut(&facts, MAX_FACTS));
+    section(out, "owner_answers", &owner_answers_text(&answers));
     let publisher = Publisher::new(&store);
     if let Ok(catalogue) = publisher.immutable_reports(&runtime, None, MAX_REPORTS) {
         let mut reports = String::new();

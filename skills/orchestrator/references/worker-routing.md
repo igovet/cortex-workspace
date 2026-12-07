@@ -47,6 +47,21 @@ kind, rather than the role default: this includes layout, styling, markup,
 responsive layout, UI components and visual polish. Follow the live plan schema
 and routing menu for the field, eligibility and any conditional preference.
 
+## Coordinator route
+
+In an Auto task the runtime chooses this coordinator's model and effort from the
+assessed difficulty and may change them between turns. When the work proves
+clearly harder than that assessment (much wider than described, contradictory
+worker results, an architectural problem, plan refusals you cannot resolve at
+this level), ask with `coordinator_route_request`. It only requests: the runtime
+decides against the owner's policy, the task's escalation setting, provider
+limits and cost, and answers at once. Ask for a higher effort before another
+model, and for a higher tier only when the work needs it; cite the reports or
+worker results that show why. After an accepted answer, record your progress in
+the task and end the turn: the next turn starts on the new route from the
+retained task state. A refusal is final for that request; keep working on the
+current route. Never ask for a route to save effort on work you can do now.
+
 ## Execution profiles
 
 Use the read-only investigator for evidence, diagnosis and design options,

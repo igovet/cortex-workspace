@@ -28,6 +28,10 @@ pub struct TaskProjection {
     pub files_wait: Option<FilesWait>,
     pub last_confirmed_at: Option<String>,
     pub coordinator_route: Option<RouteLabel>,
+    /// Adaptive Auto: the task's coordinator mode and the route the policy
+    /// resolved, with its classification and reason. Display only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_resolution: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automatic_continuation: Option<serde_json::Value>,
     pub warnings: Vec<String>,

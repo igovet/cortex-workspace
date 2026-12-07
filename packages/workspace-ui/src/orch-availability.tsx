@@ -1,0 +1,99 @@
+import { For, Show } from "solid-js";
+import { engineLabel, SURFACE_LABELS, type AvailabilityProvider, type AvailabilityWindow, type ModelAvailability, type PaceRow } from "@cortex/workspace-domain";
+import { useWs } from "./ctx";
+import { availabilityProblems, crossesMidnight, ruleOf, windowProblem, withRule, type RulePatch, type RuleScope } from "./availability-rules";
+import { Bar, Shell, useReadOnly } from "./orch-shared";
+import { Err, SetH, Srow, Sw } from "./settings-kit";
+import { useDraft } from "./settings-state";
+
+const EMPTY: ModelAvailability = { rules: [] };
+const DEFAULT_WINDOW: AvailabilityWindow = { start: "09:00", end: "18:00" };
+const providerName = (p: AvailabilityProvider) => p.provider.startsWith("opencode/") ? `OpenCode · ${p.provider.slice("opencode/".length)}` : engineLabel(p.engine);
+const percent = (n: number) => `${Math.round(n * 10) / 10}%`;
+const resets = (epoch: number) => new Date(epoch * 1000).toLocaleString(undefined, { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+
+/**
+ * Which providers and models are unlimited, and the daily hours (the owner's local 24-hour time) each may be used. A
+ * provider's hours win over its models'; a model's own hours apply when its provider has none. Outside its hours a model is
+ * not chosen for any new work; unlimited models take the work only when a limited plan cannot carry it.
+ */
+export function Availability() {
+  const ws = useWs(), readOnly = useReadOnly();
+  const m = () => ws.machine(), config = () => m().config, view = () => config().modelAvailability;
+  const revision = () => config().revisions.model_availability;
+  const off = () => readOnly() ?? view()?.problem ?? (revision() === undefined ? "These settings have not been read from the machine." : undefined);
+  const d = useDraft<ModelAvailability>({
+    key: () => `${m().id}:model_availability`, saved: () => config().surfaces.model_availability ?? EMPTY,
+    name: () => SURFACE_LABELS.model_availability, where: () => m().name, revision: () => revision() ?? 0,
+    commit: (value, base) => ws.run({ type: "save_surface", machineId: m().id, surface: "model_availability", value, revision: base ?? revision() ?? 0 }),
+    problems: value => off() ? [{ path: "model_availability", message: off()! }] : availabilityProblems(value),
+    stays: to => to.name === "settings" && to.machine === m().id && to.section === "orchestration" && to.page === "availability",
+    saveNote: () => `Saved on ${m().name}.`,
+  });
+  const set = (scope: RuleScope, target: string, patch: RulePatch) => d.set(withRule(d.value(), scope, target, patch));
+
+  /** Unlimited switch, then the daily hours: a switch for "only during these hours" and the two 24-hour times. */
+  const Rule = (props: { scope: RuleScope; target: string; label: string; unlimitedNote?: string }) => {
+    const rule = () => ruleOf(d.value(), props.scope, props.target);
+    const window = () => rule()?.window ?? null;
+    const id = `${props.scope}-${props.target.replace(/[^a-zA-Z0-9]+/g, "-")}`;
+    const time = (edge: "start" | "end") => <input type="time" class="inp tnum" id={`${id}-${edge}`} aria-label={`${props.label}: ${edge === "start" ? "from" : "until"} (24-hour, local time)`}
+      value={window()?.[edge] === "24:00" ? "23:59" : window()?.[edge] ?? ""} disabled={!!off()}
+      onChange={e => { const w = window(); if (w && e.currentTarget.value) set(props.scope, props.target, { window: { ...w, [edge]: e.currentTarget.value } }); }} />;
+    return <>
+      <Srow t="Unlimited" d={props.unlimitedNote ?? "No usage limit to ration. Plans with a limit are used first while they can carry the work."}>
+        <Sw label={`${props.label}: unlimited`} checked={!!rule()?.unlimited} disabled={off()} onChange={on => set(props.scope, props.target, { unlimited: on })} />
+      </Srow>
+      <Srow t="Only during set hours" d="Available between two local times each day. Outside them new work goes to another model. Off means always available.">
+        <Sw label={`${props.label}: working hours`} checked={!!window()} disabled={off()} onChange={on => set(props.scope, props.target, { window: on ? DEFAULT_WINDOW : null })} />
+      </Srow>
+      <Show when={window()}>{w =>
+        <Srow t="Hours" d={crossesMidnight(w()) ? "The window runs through midnight." : undefined}>
+          <span class="row">{time("start")}<span class="muted">to</span>{time("end")}</span>
+          <Show when={windowProblem(w())}>{message => <span class="ws-err" data-problem="">{message()}</span>}</Show>
+          <Err problems={availabilityProblems(d.value())} path={`${props.scope}:${props.target}`} />
+        </Srow>
+      }</Show>
+    </>;
+  };
+
+  const Pace = (props: { row: PaceRow }) => <div class="srow" data-pace={props.row.connection}>
+    <span>
+      <span class="t">{engineLabel(props.row.engine)} · weekly limit {percent(props.row.used)} used</span>
+      <span class="d">Resets {resets(props.row.resetsAt)}, in {Math.round(props.row.daysLeft * 10) / 10} days. {percent(props.row.remaining)} left, about {percent(props.row.dailyBudget)} a day.
+        Expected use {percent(props.row.expectedDaily)} a day, {props.row.observedDays === null ? "the default share of a seven-day week (about 14%)" : `from the last ${Math.round(props.row.observedDays * 10) / 10} days observed`}.</span>
+      <Show when={props.row.recent.some(day => day.used > 0)}><span class="d">Recent days: {props.row.recent.map(day => `${day.date.slice(5)} ${percent(day.used)}`).join(", ")}.</span></Show>
+    </span>
+    <span class="ctl"><span class={props.row.recommendation === "use_plan" ? "chip" : "chip st-warn"}>{props.row.recommendation === "use_plan" ? "Plan can carry today's work" : "Prefer unlimited models"}</span></span>
+  </div>;
+
+  return <Shell section="availability" title="Availability" lead="Mark providers and models unlimited and set the hours each may be used, in your local 24-hour time." bar={<Bar d={d} />}>
+    <Show when={view()} fallback={<p role="status">Availability settings have not been read from this machine.</p>}>
+      <Show when={view()?.problem} fallback={<>
+        <Show when={view()!.pace.length}>
+          <section class="set-grp" aria-label="Plan pace">
+            <SetH title="Plan pace" />
+            <p class="set-rec" role="status">Routing uses these only when unlimited models compete with a limited plan: a plan that can carry today's work goes first, one that cannot goes after the unlimited models.</p>
+            <div class="surface"><For each={view()!.pace}>{row => <Pace row={row} />}</For></div>
+          </section>
+        </Show>
+        <For each={view()!.providers}>{provider =>
+          <section class="set-grp" aria-label={providerName(provider)}>
+            <SetH title={providerName(provider)} count={provider.models.length} />
+            <div class="surface"><Rule scope="provider" target={provider.provider} label={providerName(provider)} /></div>
+            <details class="set-adv">
+              <summary>Models of {providerName(provider)}</summary>
+              <For each={provider.models}>{model =>
+                <div class="surface" role="group" aria-label={model.model}>
+                  <Srow t={<span class="mono">{model.model}</span>} d={model.open ? undefined : "Closed now: outside its hours."} />
+                  <Rule scope="model" target={`${provider.engine}/${model.model}`} label={model.model} unlimitedNote="Only this model has no usage limit." />
+                </div>
+              }</For>
+            </details>
+          </section>
+        }</For>
+        <Show when={!view()!.providers.length}><p role="status">No enabled provider or model has been observed on this machine yet.</p></Show>
+      </>}>{problem => <p role="alert">{problem()}</p>}</Show>
+    </Show>
+  </Shell>;
+}

@@ -3214,7 +3214,10 @@ impl Git {
                     self.run(&path, args(&["apply", "-R"]), true, Some(patch))
                         .await?;
                 } else if !self
-                    .success(&path, &["ls-files", "--error-unmatch", "--", name])
+                    .success(
+                        &path,
+                        &["ls-files", "--error-unmatch", "--", &format!(":(literal){name}")],
+                    )
                     .await?
                 {
                     // unlink the link itself, never follow an untracked symlink.
@@ -3238,7 +3241,7 @@ impl Git {
                             "--staged",
                             "--worktree",
                             "--",
-                            name,
+                            &format!(":(literal){name}"),
                         ]),
                     )
                     .await?;

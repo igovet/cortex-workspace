@@ -357,6 +357,55 @@ try {
   const workerShot=await call("Page.captureScreenshot",{format:"png"},sessionId);
   await writeFile(resolve(out,"mock-worker.png"),Buffer.from(workerShot.data,"base64"),{mode:0o600});
   console.log("No-engine worker mock opened and accepted text; screenshot saved.");
+  // Coordinator Auto on the real production UI and port, over scripted data: a test-only catalogue and a resolved route, no
+  // engine, account or service. It proves the control and its rendering; the runtime is covered by the targeted source tests.
+  await call("Page.navigate",{url:new URL("/__webdev-worker?view=coordinator",url).href},sessionId);
+  const menuExpr="document.querySelector('[aria-label=\"Task settings\"][popover]')";
+  const itemExpr=label=>`[...${menuExpr}.querySelectorAll('[role="menuitem"]')].find(b=>b.querySelector('.grow')?.firstChild?.textContent===${JSON.stringify(label)})`;
+  const pressAt=async expression => {
+    let point=null;
+    for(let i=0;i<100;i++) {
+      point=await evaluate(`(() => {const e=${expression};if(!e)return null;const r=e.getBoundingClientRect();return r.width && r.height ? {x:r.x+r.width/2,y:r.y+r.height/2}:null})()`);
+      if(point) break;
+      await delay(100);
+    }
+    if(!point) throw Error("Coordinator pointer target unavailable: "+expression);
+    await call("Input.dispatchMouseEvent",{type:"mousePressed",button:"left",clickCount:1,...point},sessionId);
+    await call("Input.dispatchMouseEvent",{type:"mouseReleased",button:"left",clickCount:1,...point},sessionId);
+  };
+  const until=async (expression,failure) => {
+    for(let i=0;i<150;i++) { if(await evaluate(expression)) return; await delay(100); }
+    throw Error(failure);
+  };
+  await until(`!!${menuExpr}?.querySelector('[role="menuitem"]') && document.querySelector('[data-route-model]')?.textContent==='Auto'`,"Coordinator section did not render Auto for the scripted task");
+  const openMenu=async () => {
+    if(await evaluate(`${menuExpr}.matches(':popover-open')`)) return;
+    await pressAt(`document.querySelector('[popovertarget="'+${menuExpr}.id+'"]')`);
+    await until(`${menuExpr}.matches(':popover-open')`,"Coordinator menu did not open");
+  };
+  await openMenu();
+  const headings=await evaluate(`[...${menuExpr}.querySelectorAll('.mi-h')].map(h=>h.textContent)`);
+  for(const heading of ["Coordinator","Routing strategy"]) if(!headings.includes(heading)) throw Error("Coordinator section is missing: "+heading);
+  const chosen=await evaluate(`[...${menuExpr}.querySelectorAll('[role="menuitem"]')].map(b=>({label:b.querySelector('.grow')?.firstChild?.textContent,checked:!!b.querySelector('.i-check')}))`);
+  for(const label of ["Auto","Balanced","Adaptive escalation"]) if(!chosen.some(i=>i.label===label && i.checked))
+    throw Error(`Auto, Balanced and Adaptive escalation are not shown as chosen: ${JSON.stringify(chosen)}`);
+  if(await evaluate(`(${itemExpr("Classifier")}).querySelector('.sub').textContent`)!=="6 Luna, Low" || await evaluate(`(${itemExpr("Model pool")}).querySelector('.sub').textContent`)!=="Coordinator models (1)")
+    throw Error("Classifier or model pool are not shown");
+  await pressAt(itemExpr("Quality"));
+  await until("displayFixture.savedSettings().some(s=>s.coordinator?.mode==='auto' && s.coordinator.strategy==='quality' && s.coordinator.adaptiveEscalation===true)","The Quality strategy was not saved with adaptive escalation on");
+  await until(`document.querySelector('[data-route-effort]')?.textContent==='Quality'`,"The chosen strategy is not shown on the control");
+  await openMenu();
+  await pressAt(itemExpr("Adaptive escalation"));
+  await until("displayFixture.savedSettings().some(s=>s.coordinator?.strategy==='quality' && s.coordinator.adaptiveEscalation===false)","Turning adaptive escalation off was not saved");
+  console.log("Coordinator Auto control observed over scripted data: section, strategy, escalation, classifier and pool shown; Quality and escalation-off saved.");
+  const autoShot=await call("Page.captureScreenshot",{format:"png"},sessionId);
+  await writeFile(resolve(out,"coordinator-auto.png"),Buffer.from(autoShot.data,"base64"),{mode:0o600});
+  const closedToggle="document.querySelector('.titlebar button[aria-label=\"Work panel\"][aria-pressed=false]')";
+  if(await evaluate(`Boolean(${closedToggle})`)) await pressAt(closedToggle);
+  await until("!!document.querySelector('[data-auto-route]')","The resolved Auto route did not render in the task's run details");
+  const route=(await evaluate("document.querySelector('[data-auto-route]').textContent")).replace(/\s+/g,"");
+  for(const part of ["Autorouting","Resolvedmodel6Sol","Selectionreason","Classificationconfidence92%"]) if(!route.includes(part)) throw Error("Resolved Auto route is missing: "+part);
+  console.log("Resolved Auto route (model, selection reason, confidence) rendered from scripted data.");
 } finally {
   eventsController.abort();
   ws?.close();

@@ -1,40 +1,40 @@
-//! Plan-window refresh for Codex and Claude, on demand when settings are read.
+//! Plan-window and credit refresh for Codex and Claude: the service's reader of the
+//! authenticated account state that settings and route selection rely on.
 //!
-//! A settings read never waits for it. Each read asks for one pass, which runs in
-//! the background unless a pass is already running or one started less than
-//! [`PASS_FLOOR`] ago; nothing runs between reads, so with no window reading the
-//! settings (nothing on screen shows the limits) no engine CLI is ever started.
+//! Neither a settings read nor a route selection ever waits for it or reads a
+//! provider: they use the cache as it is (`native_routes::credit_renewal`). The
+//! service asks for one pass at start and every [`credit_renewal::TICK`] after
+//! that, and each settings read and each loaded resolver asks for one as well; a
+//! pass runs in the background unless one is already running or one started less
+//! than [`credit_renewal::PASS_FLOOR_SECONDS`] ago.
 //! Inside a pass each connection is read at most once per five minutes
-//! (`usage_refresh::refresh`), one after another, so connections are staggered
-//! rather than read at once. The app's own settings reads are lined up with that
-//! five-minute snapshot, so each of them finds a due connection and the next one,
-//! moments later, shows its fresh limits. Both reads are free and start no model
-//! turn: Claude Code's local `/usage` and the Codex app server's
+//! (`usage_refresh::refresh_observed`, failures included), one after another and
+//! Codex first, so connections are staggered rather than read at once and one
+//! connection's failure never gates another. A pass stops starting reads when it is
+//! told to stop (shutdown) or after [`credit_renewal::PASS_BUDGET`]. The reader
+//! belongs to the Workspace service ([`service_renewer`]); the standalone ACP stdio
+//! agent reads the cache it writes and starts no read. Both reads are free and start
+//! no model turn: Claude Code's local `/usage` and the Codex app server's
 //! `account/rateLimits/read`. Each runs the verified native CLI of the qualified
 //! adapter with the user's real `HOME` and the connection's own native directory
 //! (`CLAUDE_CONFIG_DIR`/`CODEX_HOME`): the account a session uses, never a copied
 //! credential or a login. Nothing is written when no verified CLI exists.
 use crate::{
     config_read_model::{usage_refresh, ConfigurationReader},
-    native_routes::RouteEnvironment,
+    native_routes::{credit_renewal, RouteEnvironment},
 };
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
     io::{BufRead, BufReader, Read, Write},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{mpsc, Mutex, OnceLock},
+    sync::{atomic::AtomicBool, atomic::Ordering, mpsc, Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
 
-/// Shortest time between the starts of two passes for one state root, however
-/// often the settings are read.
-const PASS_FLOOR: Duration = Duration::from_secs(15);
 /// One read, including the CLI's exit.
 const RUN_BUDGET: Duration = Duration::from_secs(20);
-const OFF: &str = "CORTEX_WORKSPACE_USAGE_REFRESH";
 const CLAUDE_ARGS: [&str; 7] = [
     "-p",
     "/usage",
@@ -45,99 +45,143 @@ const CLAUDE_ARGS: [&str; 7] = [
     "--no-session-persistence",
 ];
 
-#[derive(Default)]
-struct Slot {
-    running: bool,
-    started: Option<Instant>,
-}
-fn passes() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Slot>> {
-    static PASSES: OnceLock<Mutex<BTreeMap<PathBuf, Slot>>> = OnceLock::new();
-    PASSES
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
 fn now() -> Option<f64> {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .ok()
         .map(|d| d.as_secs_f64())
 }
-/// Whether a settings read starts a pass, given when the last one started.
-fn pass_due(running: bool, since_start: Option<Duration>) -> bool {
-    !running && since_start.is_none_or(|d| d >= PASS_FLOOR)
+/// The moment a response is received (the same clock, read again after the read).
+fn received() -> Option<f64> {
+    now()
 }
 
-/// Note a settings read: start one background pass when one is due. Returns at once.
-pub(super) fn ensure(config: &crate::Config, env: &RouteEnvironment) {
-    if std::env::var(OFF).is_ok_and(|v| matches!(v.trim(), "off" | "0" | "false" | "no")) {
-        return;
+/// The reader of one state root: the verified native CLIs (found by `locate`) and
+/// the account directories its connection registry names.
+struct CliReader {
+    env: RouteEnvironment,
+    locate: credit_renewal::Locate,
+    /// An engine whose CLI could not be found, and when: not looked for again for a
+    /// minute (finding it verifies the adapter).
+    missing: Mutex<std::collections::BTreeMap<&'static str, Instant>>,
+}
+const ENGINES: [&str; 2] = ["codex-acp", "claude-agent-acp"];
+const MISSING_FOR: Duration = Duration::from_secs(60);
+impl CliReader {
+    /// `(engine, connection id, native account directory)` of every connection that
+    /// may be read, Codex first (its credit evidence is what routing waits for).
+    fn targets(&self) -> Vec<(&'static str, String, PathBuf)> {
+        let Ok(reader) = ConfigurationReader::new(self.env.clone()) else {
+            return vec![];
+        };
+        let mut found = vec![];
+        for engine in ENGINES {
+            if let Ok(targets) = reader.usage_targets(engine) {
+                found.extend(targets.into_iter().map(|(id, dir)| (engine, id, dir)));
+            }
+        }
+        found
     }
-    let key = env.state.clone();
-    {
-        let mut table = passes();
-        let slot = table.entry(key.clone()).or_default();
-        if !pass_due(slot.running, slot.started.map(|s| s.elapsed())) {
+    /// The verified CLI of `engine`, looked for at most once a minute while absent.
+    fn cli(&self, engine: &'static str) -> Option<PathBuf> {
+        let mut missing = self.missing.lock().unwrap_or_else(|e| e.into_inner());
+        if missing
+            .get(engine)
+            .is_some_and(|at| at.elapsed() < MISSING_FOR)
+        {
+            return None;
+        }
+        let found = (self.locate)(engine);
+        if found.is_none() {
+            missing.insert(engine, Instant::now());
+        } else {
+            missing.remove(engine);
+        }
+        found
+    }
+}
+impl credit_renewal::Renewer for CliReader {
+    fn connections(&self) -> Vec<String> {
+        self.targets().into_iter().map(|(_, id, _)| id).collect()
+    }
+    fn due(&self, id: &str) -> bool {
+        now().is_some_and(|now| !usage_refresh::checked_recently(&self.env.state, id, now))
+    }
+    fn read(&self, id: &str, stop: &AtomicBool) {
+        let env = &self.env;
+        let Some(now) = now() else {
+            return;
+        };
+        if stop.load(Ordering::SeqCst) || usage_refresh::checked_recently(&env.state, id, now) {
             return;
         }
-        slot.running = true;
-        slot.started = Some(Instant::now());
-    }
-    let done = |key: &PathBuf| {
-        if let Some(slot) = passes().get_mut(key) {
-            slot.running = false;
-        }
-    };
-    let (config, env) = (config.clone(), env.clone());
-    let spawned = std::thread::Builder::new()
-        .name("usage-refresh".into())
-        .spawn({
-            let key = key.clone();
-            move || {
-                let _ =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pass(&config, &env)));
-                done(&key);
-            }
-        });
-    if spawned.is_err() {
-        done(&key);
-    }
-}
-
-fn pass(config: &crate::Config, env: &RouteEnvironment) {
-    let Ok(reader) = ConfigurationReader::new(env.clone()) else {
-        return;
-    };
-    for engine in ["claude-agent-acp", "codex-acp"] {
-        let Ok(targets) = reader.usage_targets(engine) else {
-            continue;
+        let Some((engine, _, directory)) = self
+            .targets()
+            .into_iter()
+            .find(|(_, target, _)| target == id)
+        else {
+            return;
         };
-        let mut cli: Option<Option<PathBuf>> = None;
-        for (id, directory) in targets {
-            let Some(now) = now() else { return };
-            if usage_refresh::checked_recently(&env.state, &id, now) {
-                continue;
-            }
-            // Resolve (and verify) the CLI once per pass, and only when a read is due.
-            let Some(binary) = cli
-                .get_or_insert_with(|| super::engine_connection::native_cli(config, engine))
-                .clone()
-            else {
-                break;
-            };
-            let cwd = env.state.join("cortex/quota/cli-cwd");
-            let _ = usage_refresh::refresh(&env.state, &id, now, || {
+        let Some(binary) = self.cli(engine) else {
+            return;
+        };
+        let cwd = env.state.join("cortex/quota/cli-cwd");
+        // `now` only schedules the read. Once the connection's lock is held the cadence
+        // is judged on a fresh clock (a probe a peer completed while this read looked
+        // for its CLI is recent, not a reason to read again), the request starts then,
+        // and the response is stamped with the time it is received, after the CLI has
+        // answered, because the provider's snapshot is somewhere inside the request.
+        // `stop` ends a running child (its whole process group) and reaps it, so the
+        // lock is never released while the provider the read started is alive.
+        // A connection another process holds is read by that process; nothing is
+        // waited for here, and a failed read is checked again after the cadence.
+        let _ = usage_refresh::refresh_clocked(
+            &env.state,
+            id,
+            now,
+            || received().unwrap_or(now),
+            || stop.load(Ordering::SeqCst),
+            |started| {
                 cortex_core::store::locks::private_directory(&cwd, true).ok()?;
                 if engine == "codex-acp" {
-                    let response = codex(&binary, &env.home, &directory, &cwd, None)?;
-                    usage_refresh::parse_codex(&response, now)
+                    let response = codex_until(&binary, &env.home, &directory, &cwd, None, stop)?;
+                    usage_refresh::parse_codex(&response, started)
                 } else {
-                    let out = claude(&binary, &env.home, &directory, &cwd, None)?;
-                    usage_refresh::parse_claude(&out, now)
+                    let out = claude_until(&binary, &env.home, &directory, &cwd, None, stop)?;
+                    usage_refresh::parse_claude(&out, started)
                 }
-            });
-        }
+            },
+        );
     }
+}
+fn reader(
+    env: &RouteEnvironment,
+    locate: credit_renewal::Locate,
+) -> Arc<dyn credit_renewal::Renewer> {
+    Arc::new(CliReader {
+        env: env.clone(),
+        locate,
+        missing: Mutex::new(Default::default()),
+    })
+}
+/// The Workspace service's reader: its own configuration finds the native CLIs.
+pub(crate) fn service_renewer(
+    config: &crate::Config,
+    env: &RouteEnvironment,
+) -> Arc<dyn credit_renewal::Renewer> {
+    let config = config.clone();
+    reader(
+        env,
+        Arc::new(move |engine| super::engine_connection::native_cli(&config, engine)),
+    )
+}
+
+/// Note a settings read: bind the service's reader for this state root when none is
+/// bound yet (the service binds it at start) and start one background pass when one
+/// is due. Returns at once.
+pub(super) fn ensure(config: &crate::Config, env: &RouteEnvironment) {
+    credit_renewal::bind_if_absent(&env.state, || service_renewer(config, env));
+    credit_renewal::request(&env.state);
 }
 
 /// Cleared environment with only the native account's own variables, an empty
@@ -182,7 +226,14 @@ fn end(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// A stop flag that is never set: the reads that nothing can cancel.
+#[cfg(test)]
+static NEVER: AtomicBool = AtomicBool::new(false);
+/// How often a running read looks at its stop flag.
+const STOP_POLL: Duration = Duration::from_millis(50);
+
 /// One bounded `claude -p /usage` run: stdout of a successful exit, else `None`.
+#[cfg(test)]
 pub(crate) fn claude(
     binary: &Path,
     home: &Path,
@@ -190,6 +241,21 @@ pub(crate) fn claude(
     cwd: &Path,
     view: Option<&cortex_engine::filesystem_view::Confinement>,
 ) -> Option<Vec<u8>> {
+    claude_until(binary, home, directory, cwd, view, &NEVER)
+}
+
+/// [`claude`] that ends its child and returns `None` as soon as `stop` is set.
+pub(crate) fn claude_until(
+    binary: &Path,
+    home: &Path,
+    directory: &Path,
+    cwd: &Path,
+    view: Option<&cortex_engine::filesystem_view::Confinement>,
+    stop: &AtomicBool,
+) -> Option<Vec<u8>> {
+    if stop.load(Ordering::SeqCst) {
+        return None;
+    }
     let mut command = command(binary, home, cwd, view)?;
     command
         .args(CLAUDE_ARGS)
@@ -213,7 +279,9 @@ pub(crate) fn claude(
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            Ok(None) if Instant::now() < deadline && !stop.load(Ordering::SeqCst) => {
+                std::thread::sleep(STOP_POLL)
+            }
             _ => break None,
         }
     };
@@ -230,6 +298,7 @@ pub(crate) fn claude(
 /// Server carries the same non-persistent layers as every Cortex-launched one, so
 /// the owner's plugin marketplaces are not synced (a `git ls-remote` to each
 /// configured remote source) every time the limits are read.
+#[cfg(test)]
 pub(crate) fn codex(
     binary: &Path,
     home: &Path,
@@ -237,10 +306,35 @@ pub(crate) fn codex(
     cwd: &Path,
     view: Option<&cortex_engine::filesystem_view::Confinement>,
 ) -> Option<Value> {
-    codex_exchange(command(binary, home, cwd, view)?, home, directory)
+    codex_until(binary, home, directory, cwd, view, &NEVER)
 }
 
-fn codex_exchange(mut command: Command, _home: &Path, directory: &Path) -> Option<Value> {
+/// [`codex`] that ends its child and returns `None` as soon as `stop` is set.
+pub(crate) fn codex_until(
+    binary: &Path,
+    home: &Path,
+    directory: &Path,
+    cwd: &Path,
+    view: Option<&cortex_engine::filesystem_view::Confinement>,
+    stop: &AtomicBool,
+) -> Option<Value> {
+    codex_exchange_until(command(binary, home, cwd, view)?, home, directory, stop)
+}
+
+#[cfg(test)]
+fn codex_exchange(command: Command, home: &Path, directory: &Path) -> Option<Value> {
+    codex_exchange_until(command, home, directory, &NEVER)
+}
+
+fn codex_exchange_until(
+    mut command: Command,
+    _home: &Path,
+    directory: &Path,
+    stop: &AtomicBool,
+) -> Option<Value> {
+    if stop.load(Ordering::SeqCst) {
+        return None;
+    }
     command
         .args(crate::native_codex_runtime::BASE)
         .arg("app-server")
@@ -279,10 +373,17 @@ fn codex_exchange(mut command: Command, _home: &Path, directory: &Path) -> Optio
         .iter()
         .try_for_each(|r| writeln!(stdin, "{r}"))
         .and_then(|_| stdin.flush());
-    let response = written.ok().and_then(|_| {
-        received
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .ok()
+    let response = written.ok().and_then(|_| loop {
+        // Wait for the answer in short steps so that `stop` ends the read at once.
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || stop.load(Ordering::SeqCst) {
+            break None;
+        }
+        match received.recv_timeout(left.min(STOP_POLL)) {
+            Ok(v) => break Some(v),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+        }
     });
     drop(stdin);
     end(&mut child);
@@ -292,20 +393,19 @@ fn codex_exchange(mut command: Command, _home: &Path, directory: &Path) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     #[test]
-    fn a_pass_runs_only_on_a_read_and_never_more_often_than_the_floor() {
+    fn a_pass_runs_only_on_demand_and_never_more_often_than_the_floor() {
         // A connection is read at most every five minutes; passes start at most every 15 seconds.
-        assert_eq!(PASS_FLOOR, Duration::from_secs(15));
+        assert_eq!(credit_renewal::PASS_FLOOR_SECONDS, 15.0);
         assert_eq!(usage_refresh::REFRESH_AFTER_SECONDS, 300.0);
-        // The first read starts one; a read while it runs, or within the floor of its start, does not.
-        assert!(pass_due(false, None));
-        assert!(!pass_due(true, None));
-        assert!(!pass_due(true, Some(PASS_FLOOR * 10)));
-        assert!(!pass_due(
-            false,
-            Some(PASS_FLOOR - Duration::from_millis(1))
-        ));
-        assert!(pass_due(false, Some(PASS_FLOOR)));
+        // The first request starts one; a request while it runs, or within the floor of its start, does not.
+        let floor = credit_renewal::PASS_FLOOR_SECONDS;
+        assert!(credit_renewal::pass_due(false, None));
+        assert!(!credit_renewal::pass_due(true, None));
+        assert!(!credit_renewal::pass_due(true, Some(floor * 10.0)));
+        assert!(!credit_renewal::pass_due(false, Some(floor - 0.001)));
+        assert!(credit_renewal::pass_due(false, Some(floor)));
     }
     /// Settings read continuously (a window showing the limits), so passes start PASS_FLOOR apart, through the real `refresh` gate: each connection is read
     /// again five minutes and at most one pass (plus the reads before it) after its
@@ -348,10 +448,10 @@ mod tests {
                 reads.entry(id).or_default().push(at);
                 now += read;
             }
-            now += PASS_FLOOR.as_secs_f64();
+            now += credit_renewal::PASS_FLOOR_SECONDS;
         }
         let _ = std::fs::remove_dir_all(&state);
-        let worst = PASS_FLOOR.as_secs_f64() + read * ids.len() as f64;
+        let worst = credit_renewal::PASS_FLOOR_SECONDS + read * ids.len() as f64;
         for id in ids {
             let times = &reads[id];
             assert!(times.len() >= 11, "{id}: {times:?}");

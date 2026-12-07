@@ -136,6 +136,61 @@ async fn record_start_failure(
     })?)
     .await
 }
+/// How long a connection stays out of route selection after the engine offered none
+/// of the restricted modes a session needs. The refusal is deterministic for that
+/// engine build, so the next start must not repeat it on the same connection; the
+/// hold lapses after this window (or when the connection is replaced) and the next
+/// start probes the engine's modes again.
+const RESTRICTED_MODE_HOLD_MINUTES: i64 = 15;
+
+/// Record that `connection` cannot start a session in the restricted mode this role
+/// needs, as an availability hold (`ROUTE_UNAVAILABLE`), so automatic routing moves to
+/// a compatible connection at once instead of relaunching the same incompatible one.
+/// Applies to coordinator and worker starts alike; a transient transport failure never
+/// records it.
+async fn record_restricted_mode_hold(
+    executor: &Arc<StoreExecutor>,
+    credential: &Credential,
+    connection: &str,
+    engine: &str,
+    model: &str,
+    role: &str,
+) -> CoreResult<()> {
+    let channel = credential.channel_id.clone();
+    let (connection, engine, model, role) = (
+        connection.to_owned(),
+        engine.to_owned(),
+        model.to_owned(),
+        role.to_owned(),
+    );
+    receive(executor.write(move |db| {
+        let task: String = db.query_row(
+            "SELECT task_id FROM trusted_channels WHERE channel_id=?",
+            [&channel],
+            |r| r.get(0),
+        )?;
+        let expires_at: String = db.query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now',?)",
+            [format!("+{RESTRICTED_MODE_HOLD_MINUTES} minutes")],
+            |r| r.get(0),
+        )?;
+        let observed_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        lifecycle::event_tx(
+            db,
+            &task,
+            "ROUTE_UNAVAILABLE",
+            json!({
+                "connection_id":connection,"engine":engine,"observed_model":model,
+                "reason":"restricted_mode_unavailable","role":role,"channel_id":channel,
+                "observed_at_ms":observed_at_ms,"expires_at":expires_at,
+            }),
+        )?;
+        Ok(())
+    })?)
+    .await
+}
 /// Writes `<store>/<task>/.native-diagnostics/<channel>-start-<attempt>.log`
 /// (0600, never replaced). Returns its name, SHA-256 and size.
 fn write_start_diagnostics(
@@ -1656,6 +1711,24 @@ impl NativeHost {
                 attempt.limited(limit, credential.channel_id.clone());
             }
             let recorded = record_start_failure(&self.executor, &credential, failure).await;
+            // The same refusal would repeat on this connection: hold it out of route
+            // selection now so the next start goes to a compatible route.
+            if !deciding
+                && phase == "access_mode"
+                && !bound
+                && matches!(error, Error::Refused("restricted_mode_unavailable"))
+                && observation == ProcessObservation::ConfirmedExited
+            {
+                let _ = record_restricted_mode_hold(
+                    &self.executor,
+                    &credential,
+                    &route.connection,
+                    engine_kind.name(),
+                    &route.model,
+                    &identity.role,
+                )
+                .await;
+            }
             settle(
                 &self.executor,
                 credential.clone(),
@@ -1736,6 +1809,12 @@ impl NativeHost {
             refusal_is_degenerate: std::sync::atomic::AtomicBool::new(false),
             dispatched_prompts: std::sync::atomic::AtomicI64::new(0),
             provider_refusal: Default::default(),
+            ledger: crate::native_routes::cost::Subject::new(
+                &route.connection,
+                engine_kind.name(),
+                &route.model,
+                route.parameters.get("thought_level").map(String::as_str),
+            ),
         })
     }
 
@@ -2020,6 +2099,8 @@ pub struct SessionDriver {
     refusal_is_degenerate: std::sync::atomic::AtomicBool,
     dispatched_prompts: std::sync::atomic::AtomicI64,
     provider_refusal: std::sync::Mutex<Option<cortex_engine::ProviderLimit>>,
+    /// The route this session runs on, for the observed-cost journal.
+    ledger: Option<crate::native_routes::cost::Subject>,
 }
 
 /// A dispatched prompt is banked once, even when an outer runtime select drops
@@ -2035,6 +2116,7 @@ struct PromptUsage<'a> {
     reason: Option<String>,
     tokens: Option<Value>,
     failed: bool,
+    ledger: Option<crate::native_routes::cost::Subject>,
 }
 
 impl PromptUsage<'_> {
@@ -2049,7 +2131,16 @@ impl PromptUsage<'_> {
         );
         let reason = self.reason.take();
         let (basis, tokens) = match self.tokens.take() {
-            Some(tokens) => ("engine_reported", tokens.to_string()),
+            Some(tokens) => {
+                // Best effort and machine-level: the observed-cost journal outlives
+                // the task's own usage rows.
+                if let Some(subject) = &self.ledger {
+                    if let Some(total) = crate::notifier::progress::token_total(&tokens) {
+                        subject.record(total);
+                    }
+                }
+                ("engine_reported", tokens.to_string())
+            }
             None => ("unknown", "{}".into()),
         };
         let failed = self.failed;
@@ -2286,6 +2377,8 @@ impl SessionDriver {
             display_language::Stream::new(display_locale)
         };
         let mut question_narration = QuestionNarration::default();
+        // Only the owner's coordinator chat (the one with a selected language).
+        let mut recovery = RecoveryNarration::coordinator(language.is_some());
         let brief = match language {
             Some(language) => {
                 let directive =
@@ -2333,6 +2426,7 @@ impl SessionDriver {
             reason: None,
             tokens: None,
             failed: true,
+            ledger: self.ledger.clone(),
         };
         let worker_attempt = usage.attempt.clone();
         let guidance_ids: Vec<Value> = guidance.iter().map(|g| g["guidance_id"].clone()).collect();
@@ -2570,9 +2664,11 @@ impl SessionDriver {
                                     ) {
                                         Vec::new()
                                     } else if tripped { vec![params] } else {
-                                        question_narration
-                                            .push(params, self.policy.turn_guard.question_published())
-                                            .into_iter().flat_map(|update| display_language.push(update)).collect()
+                                        recovery
+                                            .push(params)
+                                            .into_iter()
+                                            .flat_map(|params| question_narration.push(params, self.policy.turn_guard.question_published()))
+                                            .flat_map(|update| display_language.push(update)).collect()
                                     };
                                     for update in visible {
                                         compacted |= self.record_prompt_update(update, handoff, &mut reply_chunk, reply_turn.as_deref()).await?;
@@ -2619,9 +2715,13 @@ impl SessionDriver {
                     } else if tripped {
                         vec![params]
                     } else {
-                        question_narration
-                            .push(params, self.policy.turn_guard.question_published())
+                        recovery
+                            .push(params)
                             .into_iter()
+                            .flat_map(|params| {
+                                question_narration
+                                    .push(params, self.policy.turn_guard.question_published())
+                            })
                             .flat_map(|update| display_language.push(update))
                             .collect()
                     };
@@ -2642,9 +2742,13 @@ impl SessionDriver {
                     if suppress_reconciling_coordinator_prose(reconciling_coordinator, handoff, &params) {
                         continue;
                     }
-                    for update in question_narration
-                        .push(params, self.policy.turn_guard.question_published())
+                    for update in recovery
+                        .push(params)
                         .into_iter()
+                        .flat_map(|params| {
+                            question_narration
+                                .push(params, self.policy.turn_guard.question_published())
+                        })
                         .flat_map(|update| display_language.push(update))
                     {
                         compacted |= self.record_prompt_update(
@@ -2652,8 +2756,17 @@ impl SessionDriver {
                         ).await?;
                     }
                 }
-                let mut visible: Vec<_> = question_narration
-                    .finish()
+                // Held recovery prose belongs to a turn that ended without a retry: it is
+                // the coordinator's actual message, so it is released unchanged.
+                let mut released: Vec<Value> = Vec::new();
+                for params in recovery.finish() {
+                    released.extend(
+                        question_narration
+                            .push(params, self.policy.turn_guard.question_published()),
+                    );
+                }
+                released.extend(question_narration.finish());
+                let mut visible: Vec<_> = released
                     .into_iter()
                     .flat_map(|update| display_language.push(update))
                     .collect();
@@ -2720,6 +2833,7 @@ impl SessionDriver {
                             reason: None,
                             tokens: None,
                             failed: true,
+                            ledger: self.ledger.clone(),
                         };
                         let correction =
                             crate::native_instructions::chat_language_correction(language, &text);
@@ -3975,6 +4089,73 @@ impl QuestionNarration {
     }
 }
 
+/// A coordinator whose tool call was refused corrects it and calls again; the
+/// owner's chat shows no recovery narration such as "Removing work_kind and
+/// retrying". Chat prose written after a failed tool call and before the
+/// coordinator's next tool call is held. The next call drops it. The end of the
+/// turn, or a message too long to be a retry note, releases it unchanged, so a real
+/// explanation is never lost. Instructions and error replies already tell the
+/// model not to narrate; this keeps the feed clean when it does anyway.
+#[derive(Default)]
+struct RecoveryNarration {
+    enabled: bool,
+    failed: bool,
+    held: Vec<Value>,
+    held_bytes: usize,
+}
+
+impl RecoveryNarration {
+    /// Longest chat prose held as a possible retry note.
+    const MAX_HELD: usize = 600;
+
+    fn coordinator(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ..Self::default()
+        }
+    }
+
+    fn push(&mut self, params: Value) -> Vec<Value> {
+        if !self.enabled {
+            return vec![params];
+        }
+        let update = &params["update"];
+        match update["sessionUpdate"].as_str() {
+            Some("tool_call_update") => {
+                self.failed |= update["status"] == "failed";
+                vec![params]
+            }
+            Some("tool_call") => {
+                self.failed = false;
+                self.held.clear();
+                self.held_bytes = 0;
+                vec![params]
+            }
+            Some("agent_message_chunk") if update["content"]["type"] == "text" && self.failed => {
+                let length = update["content"]["text"].as_str().map_or(0, str::len);
+                if self.held_bytes + length > Self::MAX_HELD {
+                    // Substantive prose, not a retry note: show it in order.
+                    self.failed = false;
+                    self.held_bytes = 0;
+                    let mut visible = std::mem::take(&mut self.held);
+                    visible.push(params);
+                    return visible;
+                }
+                self.held_bytes += length;
+                self.held.push(params);
+                Vec::new()
+            }
+            _ => vec![params],
+        }
+    }
+
+    fn finish(&mut self) -> Vec<Value> {
+        self.failed = false;
+        self.held_bytes = 0;
+        std::mem::take(&mut self.held)
+    }
+}
+
 /// During reconciliation, the coordinator's ordinary streamed prose is only a
 /// draft. Publishing it would make a failed or retried synthesis look like a
 /// second final answer. Runtime-owned synthesis/answer results are delivered by
@@ -4048,6 +4229,79 @@ mod reconciling_delivery_tests {
             vec![second]
         );
         assert!(filter.finish().is_empty());
+    }
+
+    fn prose(id: &str, text: &str) -> Value {
+        json!({"sessionId":"s","update":{
+            "sessionUpdate":"agent_message_chunk","messageId":id,
+            "content":{"type":"text","text":text}
+        }})
+    }
+    fn call(id: &str) -> Value {
+        json!({"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":id,"status":"pending"}})
+    }
+    fn call_update(id: &str, status: &str) -> Value {
+        json!({"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":id,"status":status}})
+    }
+
+    #[test]
+    fn recovery_prose_after_a_failed_call_is_dropped_when_the_coordinator_calls_again() {
+        let mut filter = RecoveryNarration::coordinator(true);
+        // Before any failure the coordinator's prose is shown as written.
+        let intro = prose("m0", "Checking the plan.");
+        assert_eq!(filter.push(intro.clone()), vec![intro]);
+        let first = call("c1");
+        assert_eq!(filter.push(first.clone()), vec![first]);
+        let failed = call_update("c1", "failed");
+        assert_eq!(filter.push(failed.clone()), vec![failed]);
+        // The owner's screenshots: "Removing work_kind and retrying", "Need to add delivers".
+        assert!(filter.push(prose("m1", "Removing work_kind ")).is_empty());
+        assert!(filter.push(prose("m1", "and retrying.")).is_empty());
+        let retry = call("c2");
+        assert_eq!(filter.push(retry.clone()), vec![retry]);
+        assert!(filter.finish().is_empty(), "the retry dropped the note");
+        // The repeated call succeeded; later prose is an ordinary message again.
+        let done = call_update("c2", "completed");
+        assert_eq!(filter.push(done.clone()), vec![done]);
+        let answer = prose("m2", "The plan is accepted.");
+        assert_eq!(filter.push(answer.clone()), vec![answer]);
+    }
+
+    #[test]
+    fn prose_after_a_failed_call_is_released_when_no_call_follows() {
+        let mut filter = RecoveryNarration::coordinator(true);
+        filter.push(call_update("c1", "failed"));
+        let note = prose("m1", "I cannot read that file; it does not exist.");
+        assert!(filter.push(note.clone()).is_empty());
+        assert_eq!(filter.finish(), vec![note]);
+        assert!(filter.finish().is_empty());
+    }
+
+    #[test]
+    fn a_long_explanation_after_a_failed_call_is_shown_in_order() {
+        let mut filter = RecoveryNarration::coordinator(true);
+        filter.push(call_update("c1", "failed"));
+        let head = prose("m1", "First part. ");
+        assert!(filter.push(head.clone()).is_empty());
+        let long = prose("m1", &"x".repeat(RecoveryNarration::MAX_HELD));
+        assert_eq!(filter.push(long.clone()), vec![head, long]);
+        // The failure is behind it: later chunks are not held.
+        let more = prose("m1", "More.");
+        assert_eq!(filter.push(more.clone()), vec![more]);
+        assert!(filter.finish().is_empty());
+    }
+
+    #[test]
+    fn a_completed_call_or_a_worker_stream_never_holds_prose() {
+        let mut filter = RecoveryNarration::coordinator(true);
+        filter.push(call_update("c1", "completed"));
+        let note = prose("m1", "Done reading.");
+        assert_eq!(filter.push(note.clone()), vec![note]);
+        let mut worker = RecoveryNarration::coordinator(false);
+        worker.push(call_update("c1", "failed"));
+        let text = prose("m1", "Retrying.");
+        assert_eq!(worker.push(text.clone()), vec![text]);
+        assert!(worker.finish().is_empty());
     }
 
     fn message() -> Value {
@@ -4261,6 +4515,18 @@ struct CorePolicy {
     guidance_read_idle: Arc<tokio::sync::Notify>,
 }
 impl CorePolicy {
+    /// Record one refused coordinator `plan_submit` (after its write rolled back).
+    /// Best effort: a failure to record never changes the refusal the coordinator sees.
+    async fn record_plan_refusal(&self, task: &str, code: &'static str) {
+        let task = task.to_owned();
+        if let Ok(write) = self
+            .executor
+            .write(move |db| crate::native_route_request::plan_refused_tx(db, &task, code))
+        {
+            let _ = write.await;
+        }
+    }
+
     fn worktree_receipt(&self) -> Option<Value> {
         self.worktree.as_ref().map(|id| {
             json!({
@@ -4666,6 +4932,7 @@ impl GatewayCore for CorePolicy {
         ) || name == crate::native_related::TOOL
             || crate::native_task_proposals::supports(name)
             || name == crate::native_release_verification::TOOL
+            || name == crate::native_route_request::TOOL
             || crate::native_documents::supports(name)
             || crate::native_access::supports(name)
             || crate::native_sprint_plan::supports(name)
@@ -5737,6 +6004,19 @@ impl CorePolicy {
                     result.map(crate::native_sources::reply),
                 );
             }
+            if name == crate::native_route_request::TOOL {
+                let result = crate::native_route_request::execute(
+                    self.executor.clone(),
+                    self.credential.clone(),
+                    self.routes.clone(),
+                    self.logical.clone(),
+                    arguments,
+                )
+                .await;
+                return crate::native_tool_errors::outcome(
+                    result.map(crate::native_sources::reply),
+                );
+            }
             if crate::native_sprint_revision::supports(&name) {
                 return crate::native_sprint_revision::execute(
                     self.executor.clone(),
@@ -6358,6 +6638,22 @@ impl CorePolicy {
                         let key = arguments["request_key"]
                             .as_str()
                             .ok_or(CoreError::Refused("invalid_request_key"))?;
+                        // A plan whose visual inspection can never fit the input budget is
+                        // refused here, before any assignment exists. A replay of a recorded
+                        // request is answered from its receipt, never re-measured.
+                        if matches!(name.as_str(), "plan_submit" | "steer_plan") && i.role == "coordinator" {
+                            let recorded: bool = db.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?)",
+                                (&i.task, &c.channel_id, key), |r| r.get(0),
+                            )?;
+                            if !recorded {
+                                if let Some(reply) = crate::native_visual_evidence::plan_preflight_reply(
+                                    &execution_root, &name, &arguments,
+                                ) {
+                                    return Ok(reply);
+                                }
+                            }
+                        }
                         match name.as_str() {
                             "steer_plan" | "steer_worker" => lifecycle::steering::active_action_tx(db, &i, &c.channel_id, &name, &arguments),
                             "plan_submit" if i.role == "coordinator" => {
@@ -6457,6 +6753,9 @@ impl CorePolicy {
                     | "plan_outcome_deferral_reason_required"),
                 )) if outcome_plan.is_some() => {
                     let i = self.identity(true).await?;
+                    if outcome_relief {
+                        self.record_plan_refusal(&i.task, code).await;
+                    }
                     let plan = outcome_plan.unwrap_or_default();
                     let c = self.credential.clone();
                     let expected = channel.clone();
@@ -6496,6 +6795,15 @@ impl CorePolicy {
                 {
                     return Ok(content_refusal("steering amendment", error, None))
                 }
+                // A refused plan counts toward the repeated-refusal escalation trigger.
+                Err(error)
+                    if outcome_relief
+                        && channel.role == "coordinator"
+                        && crate::native_route_request::counts_as_plan_refusal(error.code()) =>
+                {
+                    self.record_plan_refusal(&channel.task, error.code()).await;
+                    return Err(tool_error(error));
+                }
                 other => other.map_err(tool_error)?,
             };
             if synthesis || value["isError"] == true {
@@ -6522,6 +6830,7 @@ fn content_refusal(what: &str, error: CoreError, plan: Option<&Value>) -> Value 
     }
     let hint = match code {
         "verification_trivial_command" => " A verification command only prints, reads, lists or searches (echo, cat, ls, a grep or rg without -q, find, true, read-only git and the like), so its exit status cannot prove the work. Use the project's documented check (test runner, build, linter, type checker) or another command that exits nonzero when the result is wrong; a file test (test -f path, [ -s path ]) or a quiet search (grep -q pattern path) is such a check.",
+        "verification_compound_command" => " A verification command is one inline shell script that chains several checks, and one receipt verifies one check. List each check as its own argv in the verification array (for example [\"npx\",\"tsc\",\"--noEmit\"] and [\"npx\",\"vitest\",\"run\"]); setup (umask, cd, export, set) may stay in front of a single check.",
         "verification_executable_unavailable" => " A verification program was not found on the command search path that worker commands and the final verifier use (the project's own tool directories, then the owner's PATH); use a program that is installed there.",
         "read_only_scope_not_writable" => " A read-only step names a path that does not exist and that no dependent writer creates.",
         "plan_outcomes_required" | "invalid_plan_outcome" => " plan.outcomes lists every required result of the original goal and the owner's messages, each with a unique id and a statement in the owner's terms.",
@@ -6540,6 +6849,7 @@ fn content_refusal(what: &str, error: CoreError, plan: Option<&Value>) -> Value 
         "code": code,
         "recorded": false,
         "message": format!("No {what} was recorded ({code}).{hint} Correct the proposal and submit it again."),
+        "next": crate::native_tool_errors::SILENT_RETRY,
     });
     // The items to fix, named (uncovered, unknown_delivers, ...), like the outcome refusals.
     if let (Some(plan), true) = (
@@ -6602,6 +6912,20 @@ fn outcome_refusal(
             "missing_outcomes":previous.as_ref().map(|p| lifecycle::plan::dropped_outcomes(p, plan)).unwrap_or_default(),
             "message":"Nothing was recorded. The plan in force names these goal outcomes and the new plan drops or rewords them (missing_outcomes, verbatim). Keep each with its exact id and statement, or send only {\"id\":...} (plus deferred when no task delivers it) and the runtime fills the recorded statement; add a new outcome instead of rewording one. Submit the corrected plan again now; after three identical refusals the runtime keeps the missing outcomes itself (deferred, still owed)."})
     };
+    let mut value = value;
+    // Outcomes the plan in force's approved review already delivered need no delivering
+    // task: the exact pairs a replacement plan may carry forward.
+    if code == "plan_outcome_uncovered" {
+        let carryable = lifecycle::plan::carry_forward_candidates(db, task)?;
+        if !carryable.is_empty() {
+            value["carry_forward_available"] = json!(carryable
+                .iter()
+                .map(|c| json!({"id":c["id"],"report_ref":c["report_ref"]}))
+                .collect::<Vec<_>>());
+            value["carry_forward_hint"] = json!("An outcome listed in carry_forward_available was approved as delivered by the independent review of the plan in force: put its id and report_ref in plan.carried_outcomes instead of a task's delivers, and list in delivers only the work this plan newly assigns.");
+        }
+    }
+    value["next"] = json!(crate::native_tool_errors::SILENT_RETRY);
     Ok(
         json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":true}),
     )
@@ -6659,6 +6983,7 @@ fn gap_reply(
                     "code":"synthesis_gaps_undisclosed",
                     "recorded":false,
                     "required_not_verified":names,
+                    "next":crate::native_tool_errors::SILENT_RETRY,
                     "message":"Nothing was recorded. List each current unresolved check in not_verified using its exact name and a concrete blocker; names from an older revision do not close current gaps. Correct the proposal and submit again."
                 }),
                 true,
@@ -6702,6 +7027,7 @@ fn gap_reply(
             json!({
                 "code":"synthesis_disclosure_in_text",
                 "recorded":false,
+                "next":crate::native_tool_errors::SILENT_RETRY,
                 "message":"Nothing was recorded. Put verification-gap disclosures only in not_verified and remove the duplicate disclosure section from text, then submit the corrected proposal."
             }),
             true,

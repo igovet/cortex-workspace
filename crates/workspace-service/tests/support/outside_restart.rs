@@ -296,7 +296,7 @@ pub(super) async fn run() {
     for mode in ["pre", "post"] {
         // The build mount can give TMPDIR a path too long for a Unix socket.
         // The fixture owns and removes this exact mode-0700 directory.
-        let base = Project::new_at(Path::new("/tmp"), "outside-restart");
+        let base = Project::new_at(&crate::scratch::scratch_parent(), "outside-restart");
         let base = &base.0;
         std::fs::create_dir(base.join("project")).unwrap();
         std::fs::create_dir(base.join("effects")).unwrap();

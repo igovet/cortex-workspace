@@ -2313,6 +2313,9 @@ async fn sprint_owner_writes_survive_sustained_contention() {
                 .any(|row| row["id"] == sprint && row["planning"] == "created");
             assert!(ready, "desktop sprint preflight must succeed while saturated");
             let result = svc.workspace(draft.clone()).await;
+            // The acknowledgement time is the draft call's own: taken before the
+            // separate sprint link below, which is not part of the bounded reply.
+            let acknowledged = start.elapsed();
             if let Ok(receipt) = &result {
                 if receipt["outcome"] == "recorded" {
                     call(&svc, "product.task", &project_id, json!({
@@ -2320,17 +2323,21 @@ async fn sprint_owner_writes_survive_sustained_contention() {
                     })).await;
                 }
             }
-            vec![(false, draft, result, start.elapsed())]
+            vec![(false, draft, result, acknowledged)]
         });
         let svc = service.clone();
         requests.spawn(async move {
+            // Each acknowledgement is stamped right after its own awaited call, before
+            // the next request is prepared.
             let result = svc.control_execution(update.clone()).await;
+            let model_acknowledged = start.elapsed();
             let mut effort = update.clone();
             effort["requestId"] = json!(format!("load-effort-{index}"));
             effort["settings"]["effort"] = json!("high");
-            let model = (true, update, result, start.elapsed());
+            let model = (true, update, result, model_acknowledged);
             let result = svc.control_execution(effort.clone()).await;
-            vec![model, (true, effort, result, start.elapsed())]
+            let effort_acknowledged = start.elapsed();
+            vec![model, (true, effort, result, effort_acknowledged)]
         });
     }
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -2363,6 +2370,10 @@ async fn sprint_owner_writes_survive_sustained_contention() {
     let mut counts = [0; 2];
     let mut busy = [0; 2];
     let mut max = [Duration::ZERO; 2];
+    // Reply timestamps are taken inside each request task, immediately after the
+    // call being acknowledged returns, so the bound below is measured from the
+    // writer release and does not depend on when this test collects the replies or
+    // on the separate sprint link.
     tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(reply) = requests.join_next().await {
             for reply in reply.unwrap() {

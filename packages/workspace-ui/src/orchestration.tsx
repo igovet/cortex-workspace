@@ -2,6 +2,7 @@ import { Match, Show, Switch } from "solid-js";
 import { useWs } from "./ctx";
 import { CoordinatorModels } from "./orch-coordinator";
 import { AuxiliaryModels } from "./orch-auxiliary";
+import { Availability } from "./orch-availability";
 import { Defaults } from "./orch-defaults";
 import { ProjectCeiling } from "./orch-limits";
 import { Tools } from "./orch-mcp";
@@ -26,6 +27,7 @@ export function Orchestration(props: { page?: OrchestrationPage; server?: string
     <Match when={props.page === "engines"}><EnginesModels /></Match>
     <Match when={props.page === "ceiling"}><ProjectCeiling /></Match>
     <Match when={props.page === "auxiliary"}><AuxiliaryModels /></Match>
+    <Match when={props.page === "availability"}><Availability /></Match>
     <Match when={props.page === "routing"}><Routing tab={props.tab} /></Match>
     <Match when={props.page === "effective"}><RoutePreview /></Match>
     <Match when={props.page === "policy"}><Show when={ws.settings.scope()} fallback={<Defaults focus="ceiling" />}><ProjectCeiling /></Show></Match>

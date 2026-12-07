@@ -322,6 +322,44 @@ has no effect on durable ordering or the storage format. On Linux, WAL activity
 in a verified home store can wake the reader for writes from other processes.
 Every reader keeps its [periodic fallback](../cortex-workspace/consistency-and-recovery.md#native-desktop-reads).
 
+## Routing history
+
+An additive group of two tables records local routing outcomes: `routing_outcomes`
+(one row per routed coordinator segment or worker or review assignment, with
+role scope, task type, tier, engine, model, effort, outcome, first-pass flag,
+rework, review, verification and escalation counts, and optional duration,
+prompt count and tokens) and `routing_cells` (decayed aggregates per scope, task
+type, engine, model and effort). Like the other groups it is installed only by a
+writable Initialize open with `CREATE TABLE IF NOT EXISTS`; the store format
+stays 12 and a store without the tables stays valid. Read-only and inspection
+opens leave it untouched, and reading history from a store without the group
+returns nothing.
+
+Outcomes are derived from the task's own recorded events when it reaches
+`COMPLETED`, `FAILED` or `CANCELLED`, in the same transaction as that state
+change but in a separate savepoint, so a recording failure cannot affect the
+state change. Recording a task again replaces its rows and corrects the cells by
+the difference. Infrastructure failures and owner-stopped work are recorded as
+`cancelled` and add nothing to the cells.
+
+A coordinator is recorded per segment, not per task. Segments are bounded by the
+recorded route pins and escalations, and a segment counts only if the coordinator
+was actually dispatched on it. Verification failures and review change requests
+count only inside the segment where they happened. A segment ended by an
+effort or model escalation is a failed observation with one escalation. A
+segment ended by an availability switch, an owner pick or a legacy switch is
+`cancelled`, so a provider loss is not capability evidence. The final segment is
+first-pass only if it had no failures of its own, so a replacement that finishes
+without rework is a success, and a terminal failure with an infrastructure class
+is `cancelled`. Unknown tokens and durations stay
+NULL, never 0. Cells decay with a 30-day half-life. Deleting a task removes its
+raw outcome rows; the aggregated cells remain. The policy that reads them is
+described in [routing history](../features/routing-and-fallback/index.md#routing-history).
+
+The observed-cost journal used for relative model cost is not part of the project
+store. It is a private machine-level file; see
+[observed relative cost](../features/token-and-plan-usage/index.md#observed-relative-cost-per-model-and-effort).
+
 ## Attempt tree listings
 
 Each worker attempt records a project observation when it starts and when it

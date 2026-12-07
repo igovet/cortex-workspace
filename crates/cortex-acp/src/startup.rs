@@ -178,6 +178,7 @@ pub(crate) fn owner_root(folder: &Path, home: &Path) -> CoreResult<()> {
             && [".git", ".cortex", ".cortex-dev"]
                 .iter()
                 .any(|marker| current.join(marker).symlink_metadata().is_ok())
+            && !cortex_core::project_tmp::path_in_scratch_of(&current, folder)
         {
             return Err(failure("connection_storage_under_project"));
         }
@@ -568,6 +569,16 @@ mod tests {
         ));
         // The effective HOME may itself be a repository.
         owner_root(&root.join("project/config/cortex"), &root.join("project")).unwrap();
+        // The runtime's own scratch (`<project>/.tmp`) is not project storage: a fixture or
+        // verification run inside it is accepted, while a project folder next to it, a nested
+        // `.tmp` and a project nested inside the scratch are still refused.
+        owner_root(&root.join("project/.tmp/command-1/config/cortex"), &root).unwrap();
+        assert!(owner_root(&root.join("project/src/.tmp/config/cortex"), &root).is_err());
+        fs::create_dir_all(root.join("project/.tmp/command-2/inner/.git")).unwrap();
+        assert!(matches!(
+            owner_root(&root.join("project/.tmp/command-2/inner/config/cortex"), &root),
+            Err(CoreError::Refused("connection_storage_under_project"))
+        ));
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

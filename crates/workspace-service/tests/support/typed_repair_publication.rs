@@ -479,6 +479,205 @@ fn evidence_for_map_is_read_by_the_author_of_its_replacement() -> CoreResult<()>
     Ok(())
 }
 
+/// A reviewer asks for a document repair without a typed output claim. The repair is
+/// the runtime-created continuation of the producer, so its publication of exactly the
+/// producer's output resolves from that lineage: the authoritative deliverable is the
+/// corrected report and no stale-publication cycle follows. Another node's claim and a
+/// replay are unaffected.
+#[test]
+fn review_repair_without_an_output_claim_resolves_authority_from_its_lineage() -> CoreResult<()> {
+    let output = json!({"name":"guide","version":"1","kind":"markdown"});
+    let (_root, store, task) = fixture("guide", json!([output]))?;
+    let task = task.as_str();
+    let owner = Worker::start(&store, task, "guide")?;
+    let (draft, _) = owner.draft(&store, "Original guide.")?;
+    let prior = owner.publish(&store, &draft, &json!([output]))?;
+    owner.finish(&store, &prior)?;
+    // An unrelated sibling never acquires the producer's authority.
+    let sibling = Worker::start(&store, task, "evidence")?;
+    let (other, _) = sibling.draft(&store, "Observation.")?;
+    assert_eq!(
+        sibling.publish(&store, &other, &json!([output])).unwrap_err().code(),
+        "deliverable_output_wrong_node"
+    );
+    request_changes(
+        &store,
+        task,
+        1,
+        json!([{"node":"guide","files":["docs/guide.md"],"cross_cutting":false,"fix":"Update the guide."}]),
+    )?;
+    let fix = "_fix_1_guide";
+    assert_eq!(brief(&store, task, fix)?["sprint_deliverables"]["produces"], json!([]));
+    let repair = Worker::start(&store, task, fix)?;
+    let (draft, bytes) = repair.draft(&store, "Corrected guide.")?;
+    let corrected = repair.publish(&store, &draft, &json!([output]))?;
+    assert_eq!(corrected["artifacts"], json!([output]));
+    assert_eq!(corrected["sha256"], digest(bytes.as_bytes()));
+    repair.finish(&store, &corrected)?;
+    store.read(|db| {
+        let binding: String = db.query_row(
+            "SELECT json_extract(plan_json,'$.typed_output_bindings[0].node') FROM runtime_tasks WHERE task_id=?",
+            [task],
+            |r| r.get(0),
+        )?;
+        assert_eq!(binding, fix);
+        let count = |kind: &str| -> i64 {
+            db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id=? AND type=?",
+                (task, kind),
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count("TYPED_OUTPUT_AUTHORITY_RESOLVED"), 1);
+        // Only the sibling's own refused claim is a conflict; the repair recorded none.
+        assert_eq!(count("DELIVERABLE_OUTPUT_OWNERSHIP_CONFLICT"), 1);
+        Ok(())
+    })?;
+    assert_eq!(
+        store.read(|db| deliverables::producer_issue(&store, db, task, false))?,
+        None
+    );
+    Ok(())
+}
+
+/// A review repair whose typed publication is refused (its lineage cannot be verified)
+/// completes with an untyped copy. The runtime fails that attempt into the existing
+/// coordinator handoff immediately, before any review of the stale binding; a repair
+/// whose authority resolves, and a node that never claimed the output, are unaffected.
+#[test]
+fn refused_repair_publication_raises_the_coordinator_requirement_immediately() -> CoreResult<()> {
+    let output = json!({"name":"guide","version":"1","kind":"markdown"});
+    let (_root, store, task) = fixture("guide", json!([output]))?;
+    let task = task.as_str();
+    let owner = Worker::start(&store, task, "guide")?;
+    let (draft, _) = owner.draft(&store, "Original guide.")?;
+    let prior = owner.publish(&store, &draft, &json!([output]))?;
+    owner.finish(&store, &prior)?;
+    request_changes(
+        &store,
+        task,
+        1,
+        json!([{"node":"guide","files":["docs/guide.md"],"cross_cutting":false,"fix":"Update the guide."}]),
+    )?;
+    let lineage = |revision: i64| {
+        store.write(|db| {
+            db.execute(
+                "UPDATE runtime_events SET payload_json=json_set(payload_json,'$.revision',?)
+                 WHERE task_id=? AND type='REVIEW_CHANGES_REQUESTED'",
+                (revision, task),
+            )?;
+            Ok(())
+        })
+    };
+    let status = |node: &str| -> String {
+        store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT status FROM runtime_nodes WHERE task_id=? AND node_id=?",
+                    (task, node),
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    };
+    let count = |kind: &str| -> i64 {
+        store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE task_id=? AND type=?",
+                    (task, kind),
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    };
+    let repair = Worker::start(&store, task, "_fix_1_guide")?;
+    let (draft, _) = repair.draft(&store, "Corrected guide.")?;
+    lineage(99)?;
+    assert_eq!(
+        repair.publish(&store, &draft, &json!([output])).unwrap_err().code(),
+        "deliverable_output_wrong_node"
+    );
+    assert_eq!(count("HANDOFF_COORDINATOR_REQUIRED"), 0);
+    lineage(1)?;
+    let untyped = repair.publish(&store, &draft, &json!([]))?;
+    repair.finish(&store, &untyped)?;
+    // The attempt failed into the handoff; no review of the stale binding was scheduled.
+    assert_eq!(status("_fix_1_guide"), "failed");
+    assert_eq!(count("WORKER_FAILED"), 1);
+    let raised = store.write(|db| {
+        cortex_core::lifecycle::obstacles::return_handoff_to_coordinator_tx(db, task)
+    })?;
+    assert!(raised);
+    let required: Value = store.read(|db| {
+        let raw: String = db.query_row(
+            "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='HANDOFF_COORDINATOR_REQUIRED'",
+            [task],
+            |r| r.get(0),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    })?;
+    assert_eq!(required["node"], "_fix_1_guide");
+    assert_eq!(required["blocker"]["kind"], "other_role_work");
+    assert!(required["blocker"]["detail"].as_str().unwrap().contains("guide v1"));
+    assert_eq!(count("DELIVERABLE_OUTPUT_OWNERSHIP_CONFLICT"), 1);
+    // A repeated pass raises nothing new.
+    assert!(!store.write(|db| {
+        cortex_core::lifecycle::obstacles::return_handoff_to_coordinator_tx(db, task)
+    })?);
+    assert_eq!(count("HANDOFF_COORDINATOR_REQUIRED"), 1);
+    Ok(())
+}
+
+/// A repair whose first typed claim was refused but whose lineage verifies on the retry
+/// owns the output, so the earlier refusal does not fail the attempt.
+#[test]
+fn repair_that_later_owns_its_output_is_not_escalated() -> CoreResult<()> {
+    let output = json!({"name":"guide","version":"1","kind":"markdown"});
+    let (_root, store, task) = fixture("guide", json!([output]))?;
+    let task = task.as_str();
+    let owner = Worker::start(&store, task, "guide")?;
+    let (draft, _) = owner.draft(&store, "Original guide.")?;
+    let prior = owner.publish(&store, &draft, &json!([output]))?;
+    owner.finish(&store, &prior)?;
+    request_changes(
+        &store,
+        task,
+        1,
+        json!([{"node":"guide","files":["docs/guide.md"],"cross_cutting":false,"fix":"Update the guide."}]),
+    )?;
+    let lineage = |revision: i64| {
+        store.write(|db| {
+            db.execute(
+                "UPDATE runtime_events SET payload_json=json_set(payload_json,'$.revision',?)
+                 WHERE task_id=? AND type='REVIEW_CHANGES_REQUESTED'",
+                (revision, task),
+            )?;
+            Ok(())
+        })
+    };
+    let repair = Worker::start(&store, task, "_fix_1_guide")?;
+    let (draft, _) = repair.draft(&store, "Corrected guide.")?;
+    lineage(99)?;
+    assert_eq!(
+        repair.publish(&store, &draft, &json!([output])).unwrap_err().code(),
+        "deliverable_output_wrong_node"
+    );
+    lineage(1)?;
+    let corrected = repair.publish(&store, &draft, &json!([output]))?;
+    repair.finish(&store, &corrected)?;
+    let status: String = store.read(|db| {
+        Ok(db.query_row(
+            "SELECT status FROM runtime_nodes WHERE task_id=? AND node_id='_fix_1_guide'",
+            [task],
+            |r| r.get(0),
+        )?)
+    })?;
+    assert_eq!(status, "completed");
+    Ok(())
+}
+
 #[test]
 fn blocked_repair_routes_conflicting_publication_to_one_writer() -> CoreResult<()> {
     let output = json!({"name":"writing-skills","version":"1","kind":"markdown"});
@@ -500,6 +699,21 @@ fn blocked_repair_routes_conflicting_publication_to_one_writer() -> CoreResult<(
     )?;
     let repair = Worker::start(&store, task, "_fix_1_writing")?;
     let (draft, _) = repair.draft(&store, "The policy now specifies the corrected behavior.")?;
+    // A repair whose review lineage cannot be verified gets no publication authority
+    // (the review record names another revision while it publishes), so the refusal and
+    // the independent-review recovery below stay covered. The verified-lineage case is
+    // `review_repair_without_an_output_claim_resolves_authority_from_its_lineage`.
+    let lineage = |revision: i64| {
+        store.write(|db| {
+            db.execute(
+                "UPDATE runtime_events SET payload_json=json_set(payload_json,'$.revision',?)
+                 WHERE task_id=? AND type='REVIEW_CHANGES_REQUESTED'",
+                (revision, task),
+            )?;
+            Ok(())
+        })
+    };
+    lineage(99)?;
     assert_eq!(
         repair
             .publish(&store, &draft, &json!([output]))
@@ -507,7 +721,21 @@ fn blocked_repair_routes_conflicting_publication_to_one_writer() -> CoreResult<(
             .code(),
         "deliverable_output_wrong_node"
     );
+    lineage(1)?;
     let corrected = repair.publish(&store, &draft, &json!([]))?;
+    // The runtime fails a repair refused its output into the coordinator handoff at once
+    // (`refused_repair_publication_raises_the_coordinator_requirement_immediately`). This
+    // test follows the path after the coordinator already declined that handoff for the
+    // assignment, where the independent review reroutes the conflicting publication.
+    store.write(|db| {
+        lifecycle::event_tx(
+            db,
+            task,
+            "HANDOFF_COORDINATOR_FALLBACK",
+            json!({"reason":"deliverable_output_requires_producer","revision":1,
+                "node":"_fix_1_writing","assignment_ref":"_fix_1_writing"}),
+        )
+    })?;
     repair.finish(&store, &corrected)?;
     review_result(
         &store,

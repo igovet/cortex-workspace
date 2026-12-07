@@ -1,9 +1,59 @@
-//! Settings-only route menu and deterministic policy ranking (Python rank v15).
+//! Settings-only route menu and deterministic policy ranking (rank v16: the
+//! v15 order with observed cost as the usage tie-break, see `auto_policy`).
 use super::{contains, read, refuse, Candidate, RouteResolver, SelectedRoute, WorkerRouteContext};
 use cortex_core::{routing::Evidence, CoreError, CoreResult};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+/// One request for an automatic coordinator route (`RouteResolver::coordinator_route`).
+pub(crate) struct CoordinatorAsk<'a> {
+    pub classification: &'a super::auto_policy::Classification,
+    pub strategy: super::auto_policy::Strategy,
+    /// Whether escalation can recover an under-estimate.
+    pub adaptive: bool,
+    /// The user explicitly asked for a flagship pair.
+    pub flagship_requested: bool,
+    /// Recorded in the resolution: `auto`, `sprint`, ...
+    pub source: &'a str,
+    /// The retained availability holds the choice must respect (a held route is
+    /// never picked). `None` only where no task evidence exists yet: the first
+    /// resolution of a task and a sprint's route.
+    pub holds: Option<&'a Evidence>,
+}
+/// The selectable pairs of the coordinator pool (`RouteResolver::coordinator_pairs`).
+pub(super) struct CoordinatorPairs<'a> {
+    /// The route and effort name of each choice (`None`: the route has no effort selector).
+    pub pairs: Vec<(&'a Candidate, Option<&'static str>)>,
+    pub choices: Vec<super::auto_policy::Choice>,
+    /// Pairs of providers that are exhausted right now.
+    pub blocked: Vec<super::auto_policy::Choice>,
+}
+/// The effort an automatic worker or review route would run at on one tier, and
+/// what the pair is worth against what the role's own tier asks.
+#[derive(Clone, Debug)]
+struct Planned {
+    /// `None`: the route has no effort selector.
+    effort: Option<String>,
+    /// The effort the work was planned at (complexity, ladder, review target).
+    target: String,
+    capability: u32,
+    required: u32,
+    /// The effort is not below the planned target (a route without an effort
+    /// selector has no effort to fall short).
+    floor_met: bool,
+    /// Every sufficient effort of the pair's model on this placement has an observed
+    /// cost. The chosen effort being priced is not enough: a priced winner among
+    /// unpriced siblings was never compared with them (the cold-start rule keeps the
+    /// lowest sufficient effort then), so it must not stand for a fully observed tier.
+    fully_priced: bool,
+}
+impl Planned {
+    /// The pair reaches what the role's tier asks and does not run below the
+    /// planned effort.
+    fn sufficient(&self) -> bool {
+        self.capability >= self.required && self.floor_met
+    }
+}
 const TIERS: [&str; 4] = ["flagship", "deep", "standard", "light"];
 const EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
 const KINDS: [&str; 13] = [
@@ -247,15 +297,248 @@ fn provider_unavailability(event: &Value) -> Option<&'static str> {
 pub(super) fn hot(used: Option<f64>) -> bool {
     used.is_some_and(|n| n >= 95.0)
 }
-/// The provider's purchased-credit state in one observation: `Some((available,
-/// observed_at))`, or `None` when the observation carries no credit signal.
-fn credits_in(observation: &Value) -> Option<(bool, f64)> {
+
+/// What one selection pass observes of the providers: the cached observation of
+/// each connection, read once however many models of that account the pass ranks,
+/// and the one clock every window and every credit of the pass is judged on.
+struct Pass {
+    now: f64,
+    observed: std::collections::BTreeMap<String, Value>,
+}
+thread_local! {
+    /// The selection pass running on this thread (`RouteResolver::deciding`); `None`
+    /// for a projection or a passive reader, which reads the cache as it finds it.
+    static PASS: std::cell::RefCell<Option<Pass>> = const { std::cell::RefCell::new(None) };
+}
+/// Ends the selection pass of this thread, also when the decision panics.
+struct PassScope;
+impl Drop for PassScope {
+    fn drop(&mut self) {
+        PASS.with(|pass| *pass.borrow_mut() = None);
+    }
+}
+/// The clock of the running pass, else the system clock.
+fn pass_now() -> f64 {
+    PASS.with(|pass| pass.borrow().as_ref().map(|p| p.now))
+        .unwrap_or_else(now)
+}
+/// The same clock for the working-time windows (`availability`), so a decision
+/// judges every route's window on the one instant it judges its usage on.
+pub(super) fn pass_clock() -> f64 {
+    pass_now()
+}
+/// The observation of `connection` this pass already read.
+fn pass_observation(connection: &str) -> Option<Value> {
+    PASS.with(|pass| {
+        pass.borrow()
+            .as_ref()
+            .and_then(|p| p.observed.get(connection).cloned())
+    })
+}
+fn pass_remember(connection: &str, observation: &Value) {
+    PASS.with(|pass| {
+        if let Some(p) = pass.borrow_mut().as_mut() {
+            p.observed
+                .insert(connection.to_owned(), observation.clone());
+        }
+    });
+}
+/// The limit scopes of one provider observation: each entry of its `scopes` list
+/// (a Codex rollout read, its CLI cache windows joined to the default scope only),
+/// else the observation itself as the one undivided scope.
+pub(super) fn scopes_of(observation: &Value) -> Vec<&Value> {
+    match observation["scopes"].as_array() {
+        Some(scopes) => scopes.iter().collect(),
+        None => vec![observation],
+    }
+}
+/// A provider credit balance as observed: a finite JSON number, or a plain decimal
+/// string (digits with an optional fraction and an optional leading minus).
+/// Anything else (absent, null, empty, `NaN`, `inf`, exponent or hex forms,
+/// other types) is not a valid observation and yields `None`, never a number.
+fn credit_balance(balance: &Value) -> Option<f64> {
+    let parsed = match balance {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => {
+            let digits = s.trim().strip_prefix('-').unwrap_or_else(|| s.trim());
+            let (whole, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
+            let plain = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+            (plain(whole) && plain(fraction)).then(|| s.trim().parse().ok())?
+        }
+        _ => None,
+    };
+    parsed.filter(|b| b.is_finite())
+}
+/// What one provider observation says about purchased credits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum CreditKind {
+    /// The provider reports `unlimited` (consistent with `has_credits`): its own
+    /// authoritative signal that usage past the plan is not capped by a balance.
+    Unlimited,
+    /// `has_credits` with a finite positive balance: purchased credits that remain.
+    /// The amount itself is not retained; while the balance is positive these credits
+    /// lift the plan's 100% limit (see [`Credits::covers_unbounded`]).
+    Balance,
+    /// The provider reports no credits (`has_credits` false, no positive balance).
+    None,
+}
+/// A typed credit observation. It carries no time: a rollout line's timestamp is
+/// when the line was written, not proof of when the provider observed its credits,
+/// so credits decide usage-based eligibility only and never lift a provider refusal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Credits {
+    pub kind: CreditKind,
+}
+impl Credits {
+    /// Whether these credits establish that a route can keep working past a full
+    /// plan for an operation with no reliable token or cost bound (every operation
+    /// Cortex routes: coordinator, worker, review and escalation turns, and the
+    /// short auxiliary calls, none of which carries an enforced token cap).
+    ///
+    /// The provider's `unlimited` signal does, and so does a purchased balance that
+    /// the provider reports as present and positive (`has_credits` with a finite
+    /// balance above zero): the owner's decision is that purchased credits remove the
+    /// plan's 100% limit while they remain, so such a route stays eligible. Cortex
+    /// keeps no credit floor and invents no per-task amount. When the balance is spent
+    /// the provider reports no credits (or the observation ages out, or is
+    /// contradictory or absent), and the plan's own exhaustion applies again.
+    pub fn covers_unbounded(self) -> bool {
+        matches!(self.kind, CreditKind::Unlimited | CreditKind::Balance)
+    }
+}
+/// The provider's purchased-credit observation, or `None` when there is no usable
+/// signal: no credit object, non-boolean flags, or a contradictory combination
+/// (`unlimited` without `has_credits`; a positive balance with `has_credits`
+/// false; `has_credits` with a missing, malformed, non-finite or non-positive
+/// balance). `None` never covers a route: it keeps the plan's own exhaustion.
+fn credits_in(observation: &Value) -> Option<Credits> {
     let k = &observation["credits"];
     let (Some(has), Some(unlimited)) = (k["has_credits"].as_bool(), k["unlimited"].as_bool())
     else {
         return None;
     };
-    Some((has || unlimited, k["observed_at"].as_f64().unwrap_or(0.0)))
+    let balance = credit_balance(&k["balance"]);
+    let kind = match (has, unlimited) {
+        (true, true) => CreditKind::Unlimited,
+        (false, true) => return None,
+        (false, false) => match balance {
+            Some(b) if b > 0.0 => return None,
+            _ => CreditKind::None,
+        },
+        (true, false) => match balance {
+            Some(b) if b > 0.0 => CreditKind::Balance,
+            _ => return None,
+        },
+    };
+    Some(Credits { kind })
+}
+/// The credit state of one observation for display: `sufficient` (the provider's
+/// `unlimited` signal, or a positive purchased balance: the plan's 100% limit does
+/// not block the route), `none` (the provider reports no credits), or `unknown` (no
+/// usable signal, see [`credits_in`]). [`credit_basis`] says which of the two
+/// sufficient kinds it is.
+pub(super) fn credit_state(observation: &Value) -> &'static str {
+    match credits_in(observation).map(|c| c.kind) {
+        Some(CreditKind::Unlimited | CreditKind::Balance) => "sufficient",
+        Some(CreditKind::None) => "none",
+        None => "unknown",
+    }
+}
+/// What the credits of one observation consist of, for routing diagnostics:
+/// `unlimited`, `balance` (a positive purchased balance), `none` or `unknown`.
+pub(super) fn credit_basis(observation: &Value) -> &'static str {
+    match credits_in(observation).map(|c| c.kind) {
+        Some(CreditKind::Unlimited) => "unlimited",
+        Some(CreditKind::Balance) => "balance",
+        Some(CreditKind::None) => "none",
+        None => "unknown",
+    }
+}
+/// One provider observation of a route's connection as a routing decision
+/// uses it. The real plan percentage and the credit coverage stay separate: a
+/// covered route's percentage is still reported as observed, but it is not a
+/// ranking value (see [`UsageView::ranked`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct UsageView {
+    /// The highest plan usage the provider reported over every live window (`None`:
+    /// not observed, never zero). It is the display value only: ranking uses
+    /// [`UsageView::ranking`].
+    pub raw: Option<f64>,
+    /// The highest usage over the live windows that are comparable: a hot window
+    /// covered by credits of its own scope is not (see `covered`), every other live
+    /// window is. `None` when no window is observed or every one is covered.
+    pub ranking: Option<f64>,
+    /// Sufficient purchased provider credits were observed for every scope whose
+    /// plan is hot and no other live window remains (`ranking` is `None`), so the
+    /// plan percentage is irrelevant to whether and how well the route can work: it
+    /// is neither hot nor unknown, and it is not compared. A covered scope next to
+    /// an uncovered live window of another scope is not covered: that window ranks.
+    pub covered: bool,
+    /// At or above 100% plan usage with no sufficient credits.
+    pub exhausted: bool,
+    /// For display only: the window that sets `raw` (an uncovered one on a tie) is
+    /// hot and its own scope's credits cover it. Unlike `covered` it does not say
+    /// whether the route ranks: an uncovered window of another scope can still
+    /// rank it while this window's credits explain why it does not block the route.
+    pub shown_covered: bool,
+    /// The credit state (see [`credit_state`]) of the scope of the window that sets
+    /// `raw`, observed in the same snapshot as every other field.
+    pub credits: &'static str,
+    /// What those credits consist of (see [`credit_basis`]): `unlimited`, `balance`,
+    /// `none` or `unknown`. Diagnostics only.
+    pub credit_basis: &'static str,
+}
+
+impl UsageView {
+    /// Nothing observed: for a route excluded before its provider is looked at (a
+    /// typed availability hold), which is never ranked on it.
+    pub(super) fn unobserved() -> Self {
+        Self {
+            raw: None,
+            ranking: None,
+            covered: false,
+            exhausted: false,
+            shown_covered: false,
+            credits: "unknown",
+            credit_basis: "unknown",
+        }
+    }
+    /// The value a route is ranked by: the real usage, or `None` for a covered
+    /// route, which carries no comparable plan usage. Callers that compare usage
+    /// must treat `None` from a covered route as "not applicable" and drop the
+    /// usage comparison for the whole comparison (see [`usage_comparable`]).
+    pub fn ranked(self) -> Option<f64> {
+        if self.covered {
+            None
+        } else {
+            self.ranking
+        }
+    }
+}
+/// The plan-usage sort key of each route of one comparison. A covered route's
+/// plan percentage is moot, and comparing it to a real percentage would let it
+/// win or lose on a number its credits made irrelevant; it takes the neutral
+/// usage of the routes that can be compared instead (their lower median, see
+/// `auto_policy::neutral_usage`). The keys are scalars, so the order is total,
+/// and the other routes keep their usage order among themselves whether or not a
+/// covered one is compared with them. An unknown usage keys as zero, as before.
+pub(super) fn usage_keys(views: &[UsageView]) -> Vec<f64> {
+    let neutral = super::auto_policy::neutral_usage(
+        views
+            .iter()
+            .filter(|v| !v.covered)
+            .filter_map(|v| v.ranking),
+    );
+    views
+        .iter()
+        .map(|v| {
+            if v.covered {
+                neutral.unwrap_or(0.0)
+            } else {
+                v.ranking.unwrap_or(0.0)
+            }
+        })
+        .collect()
 }
 fn now() -> f64 {
     std::time::SystemTime::now()
@@ -656,96 +939,362 @@ impl RouteResolver {
     pub(super) fn coordinator_eligible(&self, c: &Candidate) -> bool {
         self.coordinator_efforts(c).is_none_or(|e| !e.is_empty())
     }
-    /// The automatic route of one sprint task: its complexity names a tier
-    /// (low: light, normal: standard, high: flagship, then the next tiers),
-    /// that tier's coordinator models are ranked by provider usage (an
-    /// exhausted route is skipped, a hot one goes last, and a known cool route
-    /// outranks unknown usage. Equal readings follow configured order. The
-    /// effort follows task complexity inside that
-    /// tier's coordinator range. The models come from the coordinator list, or
-    /// from the worker tiers for a legacy profile without one. `None` when no
-    /// model of any of those tiers is usable.
-    pub fn sprint_route(&self, complexity: &str) -> CoreResult<Option<Value>> {
-        let order: &[&str] = match complexity {
-            "low" => &["light", "standard", "deep"],
-            "high" => &["flagship", "deep"],
-            _ => &["standard", "deep", "light"],
+    /// The automatic coordinator route of one task: the cheapest `(model, effort)`
+    /// pair, among the owner's coordinator models, whose capability covers the
+    /// assessed difficulty (`auto_policy`). Models come from the coordinator
+    /// list, or from the worker tiers for a legacy profile without one. An
+    /// exhausted provider is skipped and a hot one goes last. `None` when no
+    /// model is usable.
+    pub(crate) fn coordinator_route(&self, ask: &CoordinatorAsk) -> CoreResult<Option<Value>> {
+        self.deciding(|| self.coordinator_route_snapshot(ask))
+    }
+    fn coordinator_route_snapshot(&self, ask: &CoordinatorAsk) -> CoreResult<Option<Value>> {
+        use super::auto_policy as auto;
+        let target = auto::target(ask.classification, ask.strategy, ask.adaptive);
+        let CoordinatorPairs { pairs, choices, .. } =
+            self.coordinator_pairs(&ask.classification.intent, ask.holds)?;
+        let Some(selection) = auto::select(
+            &choices,
+            &target,
+            ask.strategy,
+            auto::Constraints {
+                flagship_requested: ask.flagship_requested,
+                ..Default::default()
+            },
+        ) else {
+            return Ok(None);
         };
-        for tier in order {
-            let mut options = Vec::new();
-            for c in self.candidates.iter().filter(|c| {
-                self.allowed(c, false)
-                    && !c.route_id().is_empty()
-                    && self.coordinator_placed(c).contains(tier)
-            }) {
-                let Ok(efforts) = self.coordinator_permitted(c, tier) else {
+        let (c, effort) = pairs[selection.index];
+        let choice = &choices[selection.index];
+        let chosen = auto::Chosen {
+            engine: c.engine(),
+            model: c.model(),
+            effort,
+            class: choice.class,
+            used_percent: choice.shown_percent(),
+            credit_covered: choice.shown_covered,
+        };
+        let resolution = auto::resolution(
+            ask.source,
+            ask.strategy,
+            ask.adaptive,
+            ask.classification,
+            &target,
+            Some((&selection, &chosen)),
+        );
+        Ok(Some(json!({"routeId":c.route_id(),"engine":c.engine(),
+            "model":c.model(),"connectionId":c.connection_id(),"tier":target.tier_name(),
+            "effort":effort,"usedPercent":choice.shown_percent(),"creditCovered":choice.shown_covered,
+            "resolution":resolution})))
+    }
+    /// Every selectable `(model, effort)` pair of the coordinator pool, already
+    /// filtered by the hard rules (owner allow-list, effort ranges, exhausted
+    /// providers). `blocked` holds the pairs of exhausted providers, which no
+    /// decision may choose but which explain a refusal.
+    ///
+    /// `holds` are the retained availability holds (`ROUTE_UNAVAILABLE`) of the
+    /// decision: a route one of them still applies to is blocked exactly as the
+    /// worker path blocks it (`blocked`), so no decision picks it. `None` is used
+    /// only where no task evidence exists yet (the first resolution).
+    pub(super) fn coordinator_pairs(
+        &self,
+        intent: &str,
+        holds: Option<&Evidence>,
+    ) -> CoreResult<CoordinatorPairs<'_>> {
+        use super::auto_policy as auto;
+        let costs = super::cost::table(&self.environment.state);
+        let mut pairs: Vec<(&Candidate, Option<&'static str>)> = Vec::new();
+        let mut choices: Vec<auto::Choice> = Vec::new();
+        let mut blocked: Vec<auto::Choice> = Vec::new();
+        // The owner's unlimited/limited plan-pace balance, one class per pool route.
+        let pace_class: BTreeMap<String, u8> = {
+            let pool: Vec<&Candidate> = self
+                .candidates
+                .iter()
+                .filter(|c| {
+                    self.allowed(c, false) && self.window_open(c) && !c.route_id().is_empty()
+                })
+                .collect();
+            pool.iter()
+                .zip(self.pace_classes(&pool))
+                .map(|(c, class)| (c.route_id().to_owned(), class))
+                .collect()
+        };
+        for (index, c) in self
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                self.allowed(c, false) && self.window_open(c) && !c.route_id().is_empty()
+            })
+        {
+            let placed = self.coordinator_placed(c);
+            let mut placements: Vec<(usize, Vec<usize>)> = Vec::new();
+            for tier in &placed {
+                let (Some(t), Ok(efforts)) =
+                    (auto::tier_index(tier), self.coordinator_permitted(c, tier))
+                else {
                     continue;
                 };
-                if efforts.is_empty() {
-                    continue;
-                }
-                let (usage, exhausted) = self.usage_state(c)?;
-                if exhausted {
-                    continue;
-                }
-                options.push((c, usage, efforts));
+                placements.push((
+                    t,
+                    efforts
+                        .iter()
+                        .filter_map(|e| auto::effort_index(e))
+                        .collect(),
+                ));
             }
-            options.sort_by(|a, b| {
-                hot(a.1)
-                    .cmp(&hot(b.1))
-                    .then_with(|| match (a.1, b.1) {
-                        (Some(a), Some(b)) => a.total_cmp(&b),
-                        (Some(_), None) => std::cmp::Ordering::Less,
-                        (None, Some(_)) => std::cmp::Ordering::Greater,
-                        (None, None) => std::cmp::Ordering::Equal,
-                    })
-                    .then_with(|| {
-                        let position = |c: &Candidate| {
-                            self.coordinator_list().and_then(|list| {
-                                list.iter().position(|entry| {
-                                    entry["engine"] == c.engine() && entry["model"] == c.model()
-                                })
-                            })
-                        };
-                        position(a.0).cmp(&position(b.0))
-                    })
-            });
-            if let Some((c, usage, efforts)) = options.into_iter().next() {
-                let target = EFFORTS[complexity_effort_index(complexity)];
-                let effort = super::presentation::nearest_effort(&efforts, Some(target))
-                    .unwrap_or(target)
-                    .to_owned();
-                return Ok(Some(json!({"routeId":c.route_id(),"engine":c.engine(),
-                    "model":c.model(),"connectionId":c.connection_id(),"tier":tier,
-                    "effort":effort,"complexity":complexity,"usedPercent":usage})));
+            let offers_effort = c.entry["route"]["supported_parameters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|p| p[0] == "thought_level");
+            // A route the coordinator profile places nowhere is no pair of this pool: its
+            // provider is not read.
+            if placed.is_empty()
+                || (offers_effort && placements.iter().all(|(_, efforts)| efforts.is_empty()))
+            {
+                continue;
+            }
+            // A typed availability hold excludes the route before any usage is read: a
+            // held pair is only kept (as blocked) to explain a refusal, and neither its
+            // usage nor its credits can change that.
+            let held = holds.is_some_and(|e| self.blocked(c, e).is_some());
+            let view = if held {
+                UsageView::unobserved()
+            } else {
+                self.usage_view(c)?
+            };
+            let position = self
+                .coordinator_list()
+                .and_then(|list| {
+                    list.iter()
+                        .position(|e| e["engine"] == c.engine() && e["model"] == c.model())
+                })
+                .unwrap_or(index);
+            let mut push = |class: usize, effort: usize, name: Option<&'static str>| {
+                let choice = auto::Choice {
+                    group: index,
+                    class,
+                    effort,
+                    used: view.ranking,
+                    shown: view.raw,
+                    covered: view.covered,
+                    shown_covered: view.shown_covered,
+                    position,
+                    cost: name.and_then(|e| costs.cost(c.engine(), c.model(), e)),
+                    history: self.history.stat(
+                        "coordinator",
+                        intent,
+                        c.engine(),
+                        c.model(),
+                        name.unwrap_or("default"),
+                    ),
+                    pace: pace_class.get(c.route_id()).copied().unwrap_or(0),
+                };
+                if view.exhausted || held {
+                    blocked.push(choice);
+                } else {
+                    choices.push(choice);
+                    pairs.push((c, name));
+                }
+            };
+            if offers_effort {
+                let all: BTreeSet<usize> = placements.iter().flat_map(|(_, e)| e.clone()).collect();
+                for effort in all {
+                    if let Some(class) = auto::class_of(&placements, effort) {
+                        push(class, effort, Some(auto::EFFORTS[effort]));
+                    }
+                }
+            } else if let Some(class) = placed.iter().filter_map(|t| auto::tier_index(t)).max() {
+                // No effort selector: the pair runs at its highest placed tier's natural effort.
+                push(class, auto::natural_effort(class), None);
             }
         }
-        Ok(None)
+        Ok(CoordinatorPairs {
+            pairs,
+            choices,
+            blocked,
+        })
     }
-    /// Provider-reported purchased credits for a route's connection: `Some(true)`
-    /// when the provider says credits are available (or unlimited) and `Some(false)`
-    /// when it says none; `None` is unknown (no observation, or an engine that
-    /// exposes no credit signal; only Codex rollouts carry one today). Returns the
-    /// observation time with the state.
-    pub(super) fn credits(&self, c: &Candidate) -> CoreResult<Option<(bool, f64)>> {
-        if c.engine() != "codex-acp" {
-            return Ok(None);
+    /// The automatic route of one sprint task: its declared complexity (low,
+    /// normal, high) is a synthetic classification (Light, Standard, Deep) for
+    /// the shared `coordinator_route`. High work starts at Deep, not on a
+    /// flagship; escalation is armed.
+    ///
+    /// With no listed model at all (no automatic pool) the answer is `None` and the
+    /// task keeps the owner's default coordinator. With a pool in which nothing covers
+    /// the complexity right now (weaker models only, or every provider exhausted) the
+    /// answer is `{"unmet": true, "complexity"}`: the task is still an automatic
+    /// member, routed again at dispatch on the holds then in force, and it never
+    /// starts on a weaker or unpriced default instead.
+    pub fn sprint_route(&self, complexity: &str) -> CoreResult<Option<Value>> {
+        self.deciding(|| {
+            if let Some(route) = self.sprint_route_held(complexity, None)? {
+                return Ok(Some(route));
+            }
+            let intent = super::auto_policy::Classification::declared(complexity).intent;
+            let pool = self.coordinator_pairs(&intent, None)?;
+            Ok((!pool.pairs.is_empty() || !pool.blocked.is_empty())
+                .then(|| json!({"unmet":true,"complexity":complexity})))
+        })
+    }
+    /// [`Self::sprint_route`] decided on the retained availability holds `holds`
+    /// (`ROUTE_UNAVAILABLE` events): a route one of them applies to is never chosen,
+    /// and the declared complexity stays the capability floor, so a held route is
+    /// replaced by the cheapest route that still covers it (or by none), never by a
+    /// weaker one.
+    pub fn sprint_route_held(
+        &self,
+        complexity: &str,
+        holds: Option<&Evidence>,
+    ) -> CoreResult<Option<Value>> {
+        let classification = super::auto_policy::Classification::declared(complexity);
+        let route = self.coordinator_route(&CoordinatorAsk {
+            classification: &classification,
+            strategy: super::auto_policy::Strategy::Balanced,
+            adaptive: true,
+            flagship_requested: false,
+            source: "sprint",
+            holds,
+        })?;
+        // A route that does not cover the declared complexity is no route (the
+        // strongest pair that exists is not an answer for the member).
+        Ok(route
+            .filter(|r| r["resolution"]["selection"]["covers"] == true)
+            .map(|mut r| {
+                r["complexity"] = json!(complexity);
+                r
+            }))
+    }
+    /// Run one routing decision as one selection pass over the provider evidence.
+    ///
+    /// A decision never waits for a provider and never reads one: it ranks what the
+    /// cache holds (evidence past its lifetime is unknown, so it covers nothing and
+    /// the existing exhaustion behavior applies; the background pass in
+    /// `credit_renewal` is the only thing that renews it). Within the pass every
+    /// connection is observed once, whatever number of its models are ranked, and
+    /// every window and credit is judged on the pass's one clock, so two models of one
+    /// account can never be ranked on different generations of its evidence. A
+    /// decision nested in another one (a sprint route, a preview) belongs to the
+    /// outer pass.
+    ///
+    /// Loaders and projections that do not come through here read the cache as they
+    /// find it, on the system clock.
+    pub(super) fn deciding<T>(&self, run: impl FnOnce() -> CoreResult<T>) -> CoreResult<T> {
+        if PASS.with(|pass| pass.borrow().is_some()) {
+            return run();
         }
-        Ok(credits_in(&self.cached_windows(c)?))
+        PASS.with(|pass| {
+            *pass.borrow_mut() = Some(Pass {
+                now: now(),
+                observed: Default::default(),
+            });
+        });
+        let _scope = PassScope;
+        run()
     }
     /// One provider observation of a route's connection, read once for a decision:
     /// the plan usage and whether the route is exhausted (at or above 100% usage
     /// with no provider credits available; credits that are available are spent
     /// instead of blocking). Credits come from the same observation as the usage,
     /// so a decision never reads the provider state twice.
-    pub(super) fn usage_state(&self, c: &Candidate) -> CoreResult<(Option<f64>, bool)> {
+    pub(super) fn usage_view(&self, c: &Candidate) -> CoreResult<UsageView> {
         let cached = self.cached_windows(c)?;
-        let usage = self.usage_in(c, &cached);
-        let covered = c.engine() == "codex-acp"
-            && credits_in(&cached).is_some_and(|(available, _)| available);
-        Ok((usage, usage.is_some_and(|u| u >= 100.0) && !covered))
+        Ok(self.assess(c, &cached))
     }
-    fn cached_windows(&self, c: &Candidate) -> CoreResult<Value> {
+    /// The usage decision over every live window of one observation, and the
+    /// credit state to display with it.
+    ///
+    /// Exhaustion is judged per window, never per selected scope. A window is
+    /// dropped on its own only when it is expired or invalid (see
+    /// [`Self::live_windows`]); dropping one never erases another. Every window
+    /// that remains is judged against the credits observed for its own limit scope
+    /// only: provider credits that remain (the provider's `unlimited` signal or
+    /// a positive purchased balance, see [`Credits::covers_unbounded`]) make that
+    /// scope's hot percentage irrelevant (neither excluded, demoted nor ranked at
+    /// an invented value), while absent, unknown, contradictory or empty (spent)
+    /// credits, and credits of any other scope, keep the real exhaustion.
+    /// A route is `covered` only when every hot window is covered; it is
+    /// exhausted when any window at or above 100% is not. The raw maximum is the
+    /// display value; the ranking value is the maximum over the windows that are
+    /// not covered hot ones, so a covered 100% never ranks a route while an
+    /// uncovered percentage of another applicable scope still does.
+    fn assess(&self, c: &Candidate, cached: &Value) -> UsageView {
+        let codex = c.engine() == "codex-acp";
+        let (mut raw, mut ranking): (Option<f64>, Option<f64>) = (None, None);
+        let (mut any_hot, mut all_hot_covered, mut exhausted) = (false, true, false);
+        // The window shown with its credit state: the hottest (the displayed
+        // percentage), an uncovered one first on a tie.
+        let mut shown: Option<(f64, bool, &'static str, &'static str, bool)> = None;
+        for scope in scopes_of(cached) {
+            let covers = codex && credits_in(scope).is_some_and(Credits::covers_unbounded);
+            let live = self.live_windows(c, scope);
+            // A scope whose hot plan its own credits cover is moot as a whole: none of
+            // its percentages is a ranking value. Every other live window is, wherever
+            // its scope is.
+            let moot = covers && live.iter().any(|u| hot(Some(*u)));
+            for used in live {
+                raw = Some(raw.map_or(used, |old| old.max(used)));
+                if hot(Some(used)) {
+                    any_hot = true;
+                    all_hot_covered &= covers;
+                }
+                if !moot {
+                    ranking = Some(ranking.map_or(used, |old| old.max(used)));
+                }
+                exhausted |= used >= 100.0 && !covers;
+                let (state, basis) = if codex {
+                    (credit_state(scope), credit_basis(scope))
+                } else {
+                    ("unknown", "unknown")
+                };
+                if shown.is_none_or(|(most, uncovered, ..)| (used, !covers) > (most, uncovered)) {
+                    shown = Some((used, !covers, state, basis, covers && hot(Some(used))));
+                }
+            }
+        }
+        let (credits, credit_basis, shown_covered) = shown.map_or_else(
+            || {
+                if codex {
+                    (credit_state(cached), self::credit_basis(cached), false)
+                } else {
+                    ("unknown", "unknown", false)
+                }
+            },
+            |(_, _, state, basis, covered)| (state, basis, covered),
+        );
+        UsageView {
+            raw,
+            ranking,
+            covered: any_hot && all_hot_covered && ranking.is_none(),
+            exhausted,
+            shown_covered,
+            credits,
+            credit_basis,
+        }
+    }
+    /// The ranking usage (`None` when unknown or covered, see [`UsageView::ranked`])
+    /// and whether the route is exhausted. Use [`Self::usage_view`] where a covered
+    /// route must be told from an unknown one.
+    pub(super) fn usage_state(&self, c: &Candidate) -> CoreResult<(Option<f64>, bool)> {
+        let view = self.usage_view(c)?;
+        Ok((view.ranked(), view.exhausted))
+    }
+    /// The observation of one connection: the pass's own when this pass already read
+    /// it, else the cache read now (and kept for the rest of the pass).
+    pub(super) fn cached_windows(&self, c: &Candidate) -> CoreResult<Value> {
+        if let Some(seen) = pass_observation(c.connection_id()) {
+            return Ok(seen);
+        }
+        let fresh = self.read_observation(c)?;
+        pass_remember(c.connection_id(), &fresh);
+        Ok(fresh)
+    }
+    fn read_observation(&self, c: &Candidate) -> CoreResult<Value> {
+        if let Some(snapshot) = super::injected_quota(c.connection_id()) {
+            return Ok(snapshot);
+        }
         let cache = read(
             &self
                 .environment
@@ -759,7 +1308,15 @@ impl RouteResolver {
             c.connection["credential_ref"]["path"]
                 .as_str()
                 .map(std::path::Path::new)
-                .map(|home| super::codex_quota(&self.environment, c.connection_id(), home, &cache))
+                .map(|home| {
+                    super::codex_quota_at(
+                        &self.environment,
+                        c.connection_id(),
+                        home,
+                        &cache,
+                        pass_now(),
+                    )
+                })
                 .unwrap_or(json!({}))
         } else {
             cache
@@ -767,18 +1324,20 @@ impl RouteResolver {
         Ok(cached)
     }
     pub(super) fn usage(&self, c: &Candidate) -> CoreResult<Option<f64>> {
-        Ok(self.usage_in(c, &self.cached_windows(c)?))
+        Ok(self.usage_state(c)?.0)
     }
-    fn usage_in(&self, c: &Candidate, cached: &Value) -> Option<f64> {
-        let mut used: Option<f64> = None;
-        if let Some(windows) = cached.as_object() {
+    /// The usable plan percentages of one limit scope's windows: a window is
+    /// dropped on its own when it is expired, out of range or not of this route.
+    fn live_windows(&self, c: &Candidate, windows: &Value) -> Vec<f64> {
+        let mut live = Vec::new();
+        if let Some(windows) = windows.as_object() {
             for (name, w) in windows {
                 if name.contains("overage")
                     || c.engine() == "claude-agent-acp" && name == "five_hour"
                 {
                     continue;
                 }
-                if w["resets_at"].as_f64().is_some_and(|t| t <= now()) {
+                if w["resets_at"].as_f64().is_some_and(|t| t <= pass_now()) {
                     continue;
                 }
                 let association = self.rules["quota_windows"][c.engine()]
@@ -792,41 +1351,30 @@ impl RouteResolver {
                     .as_f64()
                     .filter(|n| n.is_finite() && *n >= 0.0 && *n <= 100.0)
                 {
-                    used = Some(used.map_or(n, |old| old.max(n)));
+                    live.push(n);
                 }
             }
         }
-        used
+        live
     }
     /// The one availability-hold decision shared by the route menu and every
     /// automatic route choice: the newest unexpired hold that still applies to this
     /// exact route, or `None` when the route is free of holds.
     ///
     /// `evidence.unavailable` carries every unexpired event newest first, so all of
-    /// them are evaluated. A quota-limit event is skipped only when the provider's
-    /// credits for this connection were observed available after the event (the
-    /// credits are spent instead of blocking); that never hides an authentication,
-    /// rate-limit or outage hold, which keeps blocking on its own terms. Credits
-    /// that are unavailable, unknown or observed before the quota event leave the
-    /// quota hold in force.
-    fn blocked<'a>(&self, c: &Candidate, evidence: &'a Evidence) -> Option<&'a Value> {
-        // The provider observation is read only when a matching quota event needs
-        // it (never on the no-hold path), and at most once per decision.
-        let mut credits: Option<Option<(bool, f64)>> = None;
+    /// them are evaluated. A quota-limit event is a typed provider refusal, not a
+    /// usage percentage, so provider credits never skip it: a rollout line proves
+    /// neither that the provider observed its credits after the refusal nor for
+    /// which scope (the pinned Codex client can copy earlier credits into a newer
+    /// snapshot). It ends by expiry and the existing probe. Usage-based eligibility
+    /// is separate ([`Self::usage_view`]). A hold of another connection, or of
+    /// another model, never applies here.
+    pub(super) fn blocked<'a>(&self, c: &Candidate, evidence: &'a Evidence) -> Option<&'a Value> {
         evidence.unavailable.iter().find(|v| {
             if v["connection_id"] != c.connection_id()
                 || (!v["model"].is_null() && v["model"] != c.model())
             {
                 return false;
-            }
-            if provider_unavailability(v) == Some("quota_exhausted") {
-                let at = v["observed_at_ms"].as_f64().map(|ms| ms / 1000.0);
-                let credits = *credits.get_or_insert_with(|| self.credits(c).ok().flatten());
-                if let (Some((true, seen)), Some(at)) = (credits, at) {
-                    if seen > at {
-                        return false;
-                    }
-                }
             }
             // A successful native login recheck records an observed timestamp on
             // the exact connection. It clears only an older auth hold, never a
@@ -869,6 +1417,9 @@ impl RouteResolver {
         attrs
     }
     pub fn previews(&self, plan: &Value, evidence: &Evidence) -> CoreResult<Value> {
+        self.deciding(|| self.previews_snapshot(plan, evidence))
+    }
+    fn previews_snapshot(&self, plan: &Value, evidence: &Evidence) -> CoreResult<Value> {
         let mut result = Vec::new();
         for n in plan["tasks"]
             .as_array()
@@ -968,17 +1519,28 @@ impl RouteResolver {
         Ok(json!(result))
     }
     pub fn menu(&self, evidence: &Evidence) -> CoreResult<Value> {
+        self.deciding(|| self.menu_snapshot(evidence))
+    }
+    fn menu_snapshot(&self, evidence: &Evidence) -> CoreResult<Value> {
         let mut menu = json!({"tiers":{"flagship":[],"deep":[],"standard":[],"light":[]},"roles":{},"role_work_kinds":{},
             "quota_window_policy":{"unmapped":"conservative_shared","rules":self.rules.get("quota_windows").cloned().unwrap_or(json!({}))},
             "affinity":{},"affinity_not_eligible":{},"affinity_source":{},"preferred":{},"preferred_when":{},
             "flagship":{"routes":[],"request_names":{},"rule":"escalation, or an exact route the user explicitly asked for in this task"},"stretch":[]});
         let mut eligible = BTreeSet::new();
-        for c in self.candidates.iter().filter(|c| self.allowed(c, true)) {
+        for c in self
+            .candidates
+            .iter()
+            .filter(|c| self.allowed(c, true) && self.window_open(c))
+        {
             let label = label(c);
             let p = self.policy(c);
             let placed = self.placed(c);
             let reason = self.automatic(c);
-            let (usage, exhausted) = self.usage_state(c)?;
+            // One provider snapshot per row: eligibility, band, usage and credit
+            // state all come from this assessment (a hold override stays separate).
+            let view = self.usage_view(c)?;
+            let exhausted = view.exhausted;
+            let (credits, raw_usage) = (view.credits, view.raw);
             let blocked = self.blocked(c, evidence);
             for tier in &placed {
                 let state = blocked
@@ -995,11 +1557,28 @@ impl RouteResolver {
                             "available".into()
                         }
                     });
+                let band = if view.covered {
+                    "covered"
+                } else if view.raw.is_none() {
+                    "unknown"
+                } else if hot(view.ranking) {
+                    "hot"
+                } else {
+                    "cool"
+                };
+                let mut quota = json!({"band":band,"used_percent":raw_usage});
+                // Only an observed provider credit signal is shown; absence adds nothing.
+                if credits != "unknown" {
+                    quota["credits"] = json!(credits);
+                }
+                if credits == "sufficient" {
+                    quota["credits_basis"] = json!(view.credit_basis);
+                }
                 menu["tiers"][*tier].as_array_mut().unwrap().push(json!({"route":label,"engine":c.engine(),"model":c.model(),
                     "connection_id":c.connection_id(),"efforts":self.permitted(c,tier)?,"state":state,
                     "auto_eligible":reason.is_none(),"auto_reason":reason.unwrap_or("eligible"),"superseded_by":null,
                     "tier_source":"configured","tiers":placed,"selection":"listed","policy":self.attrs(c),
-                    "quota":{"band":if usage.is_none(){"unknown"}else if hot(usage){"hot"}else{"cool"},"used_percent":usage}}));
+                    "quota":quota}));
             }
             if placed.contains(&"flagship") {
                 menu["flagship"]["routes"]
@@ -1084,15 +1663,111 @@ impl RouteResolver {
                 "pinned_effort_unavailable"
             });
         }
+        let selected_effort = match effort {
+            Some(e) => Some(e.to_owned()),
+            None => {
+                // The recorded capability rule: the worker's tier is its class, so the
+                // capability is the tier's points plus the effort's rank, measured
+                // against what the role's own tier asks at the planned effort.
+                let plan = self.planned_effort(c, tier, &permitted, &decision, escalated, kind);
+                decision["selection"] = json!({"rule":"cheapest_sufficient",
+                    "cost_basis":decision["cost_basis"].as_str().unwrap_or("prior"),
+                    "tier":tier,"effort":plan.effort,"target_effort":plan.target,
+                    "capability":plan.capability,"required":plan.required,
+                    "sufficient":plan.sufficient()});
+                plan.effort
+            }
+        };
+        let mut selected = self.selected(
+            c,
+            selected_effort.map_or(json!({}), |e| json!({"thought_level":e})),
+            basis,
+        )?;
+        decision["chosen"] = json!(label(c));
+        decision["chosen_connection_id"] = json!(c.connection_id());
+        decision["tier"] = json!(tier);
+        decision["rank_version"] = json!(16);
+        selected.decision = decision;
+        Ok(selected)
+    }
+    /// The effort one model runs at among its sufficient efforts (`sufficient`,
+    /// lowest first): the lowest one at cold start, and with observed costs the one
+    /// with the lowest observed cost per first-pass success. Every sufficient effort
+    /// whose cost is observed competes (cost is measured per pair; a higher effort
+    /// can be the cheaper one per success), costs within the tie band count as equal
+    /// and then the lower effort wins, and an effort that history shows keeps
+    /// needing rework gives way to one that does not. The lowest effort is the
+    /// default and needs no observation: when it has no observed cost nothing can
+    /// be compared and the lowest SUFFICIENT effort stands (never an insufficient
+    /// lower one). `None` only when nothing is sufficient.
+    fn cheapest_effort<'a>(
+        &self,
+        c: &Candidate,
+        kind: &str,
+        sufficient: &[&'a String],
+    ) -> Option<&'a String> {
+        use super::auto_policy as auto;
+        let lowest = *sufficient.first()?;
+        let costs = super::cost::table(&self.environment.state);
+        let scope = if kind == "review" { "review" } else { "worker" };
+        // `(effort, observed cost per first-pass success, history says it keeps
+        // needing rework)`: a pair without reliable history is at the neutral prior.
+        let priced = |e: &'a String| -> Option<(&'a String, f64, bool)> {
+            let base = costs.cost(c.engine(), c.model(), e)?;
+            let stat = self.history.stat(scope, kind, c.engine(), c.model(), e);
+            let success = stat
+                .filter(auto::HistoryStat::reliable)
+                .map_or(auto::HISTORY_PRIOR, |h| h.p_ok);
+            Some((
+                e,
+                base / success.max(0.2),
+                stat.is_some_and(|h| h.demotes()),
+            ))
+        };
+        // Nothing can be compared without the lowest effort's cost: cold start.
+        if priced(lowest).is_none() {
+            return Some(lowest);
+        }
+        let mut rows: Vec<_> = sufficient.iter().filter_map(|e| priced(*e)).collect();
+        if rows.iter().any(|(_, _, weak)| !weak) {
+            rows.retain(|(_, _, weak)| !weak);
+        }
+        let cheapest = rows
+            .iter()
+            .map(|(_, cost, _)| *cost)
+            .fold(f64::INFINITY, f64::min);
+        // `rows` keeps the lowest-first order, so the first within the tie band of
+        // the cheapest is the lowest effort that costs about the same.
+        rows.iter()
+            .find(|(_, cost, _)| *cost <= cheapest * (1.0 + auto::COST_TIE))
+            .map(|(e, _, _)| *e)
+    }
+    /// The effort an automatic worker or review route runs at, the target it
+    /// was planned from and what that pair is worth: the complexity's effort (or
+    /// the model's own ladder), a review's rerun target when higher, then the
+    /// cheapest sufficient effort the model permits that is not below the target
+    /// (see `cheapest_effort`; the lowest at cold start) and whose
+    /// capability (the tier's points plus the effort's rank) still reaches what the
+    /// role's own tier asks at that target. A model that cannot reach it runs at the
+    /// lowest permitted effort not below the target (else its strongest) and the
+    /// plan says it is not sufficient.
+    fn planned_effort(
+        &self,
+        c: &Candidate,
+        tier: &str,
+        permitted: &[String],
+        decision: &Value,
+        escalated: bool,
+        kind: &str,
+    ) -> Planned {
+        use super::auto_policy as auto;
         let ladder = self.policy(c)["effort_ladder"]
             .as_array()
             .cloned()
             .unwrap_or_default();
         let complexity = decision["complexity"].as_str().unwrap_or("normal");
         let index = complexity_effort_index(complexity);
-        let target = if let Some(effort) = effort {
-            effort
-        } else if !ladder.is_empty()
+        let target = if !ladder.is_empty()
             && self.policy(c)["tier_efforts"][self.effort_tier(c, tier)].is_null()
             && (tier == "light" || kind_in(&self.policy(c)["also_standard_for"], kind))
         {
@@ -1106,34 +1781,50 @@ impl RouteResolver {
         // what the model permits (its floor up to its maximum).
         let position = |e: &str| EFFORTS.iter().position(|v| *v == e).unwrap_or(0);
         let target = match decision["review_route"]["effort_target"].as_str() {
-            Some(review)
-                if effort.is_none() && kind == "review" && position(review) > position(target) =>
-            {
+            Some(review) if kind == "review" && position(review) > position(target) => {
                 EFFORTS[position(review)]
             }
             _ => target,
         };
-        let selected_effort = effort.map(str::to_owned).or_else(|| {
-            permitted
+        let class = auto::tier_index(tier).unwrap_or(1);
+        // The role's own class: its tier at the planned effort is the requirement.
+        let role_class = decision["role_tier"]
+            .as_str()
+            .and_then(|t| TIERS.iter().position(|v| *v == t))
+            .map_or(class, |p| 3 - p);
+        let required = auto::capability(role_class, auto::effort_index(target).unwrap_or(4));
+        let worth = |e: &str| auto::capability(class, auto::effort_index(e).unwrap_or(4));
+        let rank = |e: &str| EFFORTS.iter().position(|v| *v == e).unwrap_or(0);
+        let mut sufficient: Vec<&String> = permitted
+            .iter()
+            .filter(|e| rank(e) >= rank(target) && worth(e) >= required)
+            .collect();
+        sufficient.sort_by_key(|e| rank(e));
+        let effort = self
+            .cheapest_effort(c, kind, &sufficient)
+            // The requirement is out of reach on this tier: the effort follows the
+            // work's own target (the lowest not below it, else the strongest).
+            .or_else(|| permitted.iter().find(|e| rank(e) >= rank(target)))
+            .or_else(|| permitted.last())
+            .cloned();
+        let capability = effort.as_deref().map_or_else(
+            || auto::capability(class, auto::natural_effort(class)),
+            worth,
+        );
+        let floor_met = effort.as_deref().is_none_or(|e| rank(e) >= rank(target));
+        let costs = super::cost::table(&self.environment.state);
+        let fully_priced = !sufficient.is_empty()
+            && sufficient
                 .iter()
-                .min_by_key(|e| {
-                    let i = EFFORTS.iter().position(|v| v == &e.as_str()).unwrap_or(0);
-                    let t = EFFORTS.iter().position(|v| v == &target).unwrap_or(0);
-                    i.abs_diff(t)
-                })
-                .cloned()
-        });
-        let mut selected = self.selected(
-            c,
-            selected_effort.map_or(json!({}), |e| json!({"thought_level":e})),
-            basis,
-        )?;
-        decision["chosen"] = json!(label(c));
-        decision["chosen_connection_id"] = json!(c.connection_id());
-        decision["tier"] = json!(tier);
-        decision["rank_version"] = json!(15);
-        selected.decision = decision;
-        Ok(selected)
+                .all(|e| costs.cost(c.engine(), c.model(), e).is_some());
+        Planned {
+            effort,
+            target: target.to_owned(),
+            capability,
+            required,
+            floor_met,
+            fully_priced,
+        }
     }
     pub fn choose(
         &self,
@@ -1154,6 +1845,26 @@ impl RouteResolver {
     }
 
     pub(super) fn choose_with_context(
+        &self,
+        role: &str,
+        node: &Value,
+        evidence: &Evidence,
+        escalated: bool,
+        previous_engine: Option<&str>,
+        context: &mut WorkerRouteContext,
+    ) -> CoreResult<SelectedRoute> {
+        self.deciding(|| {
+            self.choose_snapshot(
+                role,
+                node,
+                evidence,
+                escalated,
+                previous_engine,
+                &mut *context,
+            )
+        })
+    }
+    fn choose_snapshot(
         &self,
         role: &str,
         node: &Value,
@@ -1206,23 +1917,29 @@ impl RouteResolver {
                 .filter(|c| {
                     label(c) == route
                         && self.allowed(c, true)
+                        && self.window_open(c)
                         && self.blocked(c, evidence).is_none()
                 })
                 .collect();
             let mut matches = Vec::new();
             for c in candidates {
-                let (u, exhausted) = self.usage_state(c)?;
-                if !exhausted {
-                    matches.push((c, u));
+                let view = self.usage_view(c)?;
+                if !view.exhausted {
+                    matches.push((c, view));
                 }
             }
-            matches.sort_by(|a, b| {
-                hot(a.1)
-                    .cmp(&hot(b.1))
-                    .then_with(|| a.1.unwrap_or(0.0).total_cmp(&b.1.unwrap_or(0.0)))
+            // A credit-covered account is neither hot nor compared on its plan
+            // percentage: it takes the neutral usage of the others.
+            let keys = usage_keys(&matches.iter().map(|(_, v)| *v).collect::<Vec<_>>());
+            let mut ranked: Vec<_> = matches.into_iter().zip(keys).collect();
+            ranked.sort_by(|a, b| {
+                hot(a.0 .1.ranked())
+                    .cmp(&hot(b.0 .1.ranked()))
+                    .then_with(|| a.1.total_cmp(&b.1))
             });
-            let (c, _) = matches
+            let (c, _) = ranked
                 .first()
+                .map(|(m, _)| m)
                 .ok_or(CoreError::Refused("user_requested_route_unavailable"))?;
             let tier =
                 matching_tier(c).ok_or(CoreError::Refused("user_requested_route_unavailable"))?;
@@ -1289,21 +2006,25 @@ impl RouteResolver {
             for c in self.candidates.iter().filter(|c| {
                 label(c) == route
                     && self.allowed(c, true)
+                    && self.window_open(c)
                     && self.blocked(c, evidence).is_none()
                     && (kind != "implementation_frontend_design" || Some(c.engine()) == affinity)
             }) {
-                let (usage, exhausted) = self.usage_state(c)?;
-                if !exhausted {
-                    candidates.push((c, usage));
+                let view = self.usage_view(c)?;
+                if !view.exhausted {
+                    candidates.push((c, view));
                 }
             }
-            candidates.sort_by(|a, b| {
-                hot(a.1)
-                    .cmp(&hot(b.1))
-                    .then_with(|| a.1.unwrap_or(0.0).total_cmp(&b.1.unwrap_or(0.0)))
+            let keys = usage_keys(&candidates.iter().map(|(_, v)| *v).collect::<Vec<_>>());
+            let mut ranked: Vec<_> = candidates.into_iter().zip(keys).collect();
+            ranked.sort_by(|a, b| {
+                hot(a.0 .1.ranked())
+                    .cmp(&hot(b.0 .1.ranked()))
+                    .then_with(|| a.1.total_cmp(&b.1))
             });
-            let (c, _) = candidates
+            let (c, _) = ranked
                 .first()
+                .map(|(m, _)| m)
                 .ok_or(CoreError::Refused("pinned_route_unavailable"))?;
             let tier = matching_tier(c).ok_or(CoreError::Refused("policy_missing"))?;
             if tier == "flagship" && !escalated {
@@ -1326,8 +2047,9 @@ impl RouteResolver {
             return self.resolved(c, tier, effort, "auto:pin", decision, escalated, kind);
         }
         let listed = |c: &Candidate| kind_in(&self.policy(c)["preferred_for"], kind);
-        let allowed_automatically =
-            |c: &Candidate| self.allowed(c, true) && self.automatic(c).is_none();
+        let allowed_automatically = |c: &Candidate| {
+            self.allowed(c, true) && self.window_open(c) && self.automatic(c).is_none()
+        };
         let base_role_tier = node_tier(node, role, complexity, false);
         let mut role_tier = node_tier(node, role, complexity, escalated);
         // The owner names the senior consultant's models explicitly (Preferred work:
@@ -1345,6 +2067,8 @@ impl RouteResolver {
             self.placed(c).contains(&tier) || tier == "standard" && stretches(c)
         };
         let supported = |c: &Candidate, tier: &str| self.permitted(c, tier).is_ok();
+        // A live hold is a typed provider refusal of its exact route. Provider
+        // credits never lift it: it ends by expiry and the single probe.
         let held = |c: &Candidate| {
             context
                 .held
@@ -1354,6 +2078,10 @@ impl RouteResolver {
         let mut usable = Vec::new();
         let mut unavailable = Vec::new();
         let mut non_availability_block = false;
+        // Routes whose hot plan percentage is moot because purchased provider credits
+        // cover them. Their usage is `None` in `usable` (it is not a ranking value), but
+        // they are not unknown ones: the usage comparison of the other routes stays on.
+        let mut credit_covered_routes: BTreeSet<String> = BTreeSet::new();
         for c in self
             .candidates
             .iter()
@@ -1367,16 +2095,19 @@ impl RouteResolver {
                 non_availability_block = true;
                 continue;
             }
-            // The same hold decision as the route menu: a quota event superseded by
-            // newer available credits is skipped, every other hold still blocks.
+            // The same hold decision as the route menu: every unexpired provider
+            // refusal still blocks, whatever credits the rollout shows.
             let blocked = self.blocked(c, evidence);
             let (usage, availability) = if let Some(event) = blocked {
                 (None, provider_unavailability(event))
             } else if strict && held(c) {
                 (None, Some("provider_hold"))
             } else {
-                let (usage, exhausted) = self.usage_state(c)?;
-                (usage, exhausted.then_some("quota_exhausted"))
+                let view = self.usage_view(c)?;
+                if view.covered {
+                    credit_covered_routes.insert(c.route_id().to_owned());
+                }
+                (view.ranked(), view.exhausted.then_some("quota_exhausted"))
             };
             if let Some(reason) = availability {
                 unavailable.push(
@@ -1428,9 +2159,12 @@ impl RouteResolver {
                         && self.blocked(c, evidence).is_none()
                         && !held(c)
                 }) {
-                    let (usage, exhausted) = self.usage_state(c)?;
-                    if !exhausted {
-                        alternatives.push((tier, c, usage));
+                    let view = self.usage_view(c)?;
+                    if !view.exhausted {
+                        if view.covered {
+                            credit_covered_routes.insert(c.route_id().to_owned());
+                        }
+                        alternatives.push((tier, c, view.ranked()));
                     }
                 }
             }
@@ -1554,15 +2288,153 @@ impl RouteResolver {
                 usable = preferred;
             }
         }
-        for tier in order {
-            let mut candidates: Vec<_> = usable
+        let costs = super::cost::table(&self.environment.state);
+        // The role's own tier is what every pair's capability is measured against.
+        decision["role_tier"] = json!(TIERS[role_tier]);
+        let pool_of = |tier: &str| -> Vec<_> {
+            usable
                 .iter()
                 .filter(|(c, _)| failover || serves(c, tier) && (!strict || supported(c, tier)))
                 .cloned()
-                .collect();
-            if candidates.is_empty() {
+                .collect()
+        };
+        let plan_at = |c: &Candidate, tier: &str| -> Option<Planned> {
+            let permitted = self.permitted(c, tier).ok()?;
+            Some(self.planned_effort(c, tier, &permitted, &decision, escalated, kind))
+        };
+        // The first tier of the owner's order that holds a sufficient pair; when no
+        // tier does, the first tier with any candidate (it runs its strongest pair).
+        let mut sufficient_tier = None;
+        let mut first_tier = None;
+        for tier in order.iter().copied() {
+            let pool = pool_of(tier);
+            if pool.is_empty() {
                 continue;
             }
+            first_tier.get_or_insert(tier);
+            if pool
+                .iter()
+                .any(|(c, _)| plan_at(c, tier).is_some_and(|p| p.sufficient()))
+            {
+                sufficient_tier = Some(tier);
+                break;
+            }
+        }
+        let Some(chosen_tier) = sufficient_tier.or(first_tier) else {
+            return refuse("no_available_route");
+        };
+        for tier in order {
+            let tier: &'static str = tier;
+            if tier != chosen_tier {
+                continue;
+            }
+            let mut candidates: Vec<_> = pool_of(tier);
+            // Every pair is a model at one effort: the effort each candidate would
+            // run at on this tier, and whether that pair is sufficient.
+            let mut options: BTreeMap<String, (&'static str, Planned)> = BTreeMap::new();
+            for (c, _) in &candidates {
+                if let Some(p) = plan_at(c, tier) {
+                    options.insert(c.route_id().to_owned(), (tier, p));
+                }
+            }
+            let sufficient_in = |options: &BTreeMap<String, (&'static str, Planned)>,
+                                 c: &Candidate| {
+                options
+                    .get(c.route_id())
+                    .is_some_and(|(_, p)| p.sufficient())
+            };
+            // A pair that cannot reach the requirement never competes with one that can.
+            if candidates.iter().any(|(c, _)| sufficient_in(&options, c)) {
+                candidates.retain(|(c, _)| sufficient_in(&options, c));
+            }
+            // With every sufficient pair priced from observed consumption, the pairs
+            // of the other permitted tiers compete as well: a model at a higher
+            // effort in another tier can be the cheaper sufficient one. Without
+            // full observation (cold start) only the first viable tier competes.
+            let mut cross_tier = false;
+            if !failover {
+                let tie = (1.0 + super::auto_policy::COST_TIE).ln();
+                let mut all_priced = true;
+                let mut wider = Vec::new();
+                let mut wider_options = BTreeMap::new();
+                for (c, usage) in &usable {
+                    let mut sufficient_somewhere = false;
+                    // Every sufficient pair of the route must have an observed cost for
+                    // the comparison to count: an unpriced pair is the cold-start one.
+                    let mut route_priced = true;
+                    let mut best: Option<(i64, usize, &'static str, Planned)> = None;
+                    for (position, t) in order.iter().copied().enumerate() {
+                        if !(serves(c, t) && (!strict || supported(c, t))) {
+                            continue;
+                        }
+                        let Some(p) = plan_at(c, t).filter(Planned::sufficient) else {
+                            continue;
+                        };
+                        sufficient_somewhere = true;
+                        // A placement whose sufficient efforts are not all observed was
+                        // decided at cold start (its lowest sufficient effort), however
+                        // its chosen effort happens to be priced.
+                        if !p.fully_priced {
+                            route_priced = false;
+                            continue;
+                        }
+                        // The same price the effort choice and the candidate order use:
+                        // observed cost, scaled by the reliable first-pass rate of this
+                        // pair (a pair without reliable history is unscaled).
+                        let Some(cost) = p.effort.as_deref().and_then(|e| {
+                            let base = costs.cost(c.engine(), c.model(), e)?;
+                            let success = self
+                                .history
+                                .stat(
+                                    if kind == "review" { "review" } else { "worker" },
+                                    kind,
+                                    c.engine(),
+                                    c.model(),
+                                    e,
+                                )
+                                .filter(super::auto_policy::HistoryStat::reliable)
+                                .map_or(super::auto_policy::HISTORY_PRIOR, |h| h.p_ok);
+                            Some(base * super::auto_policy::HISTORY_PRIOR / success.max(0.2))
+                        }) else {
+                            route_priced = false;
+                            continue;
+                        };
+                        let bucket = (cost.max(1e-12).ln() / tie).floor() as i64;
+                        if best
+                            .as_ref()
+                            .is_none_or(|(b, at, _, _)| (bucket, position) < (*b, *at))
+                        {
+                            best = Some((bucket, position, t, p));
+                        }
+                    }
+                    if !sufficient_somewhere {
+                        continue;
+                    }
+                    let Some((_, _, t, p)) = best.filter(|_| route_priced) else {
+                        all_priced = false;
+                        break;
+                    };
+                    wider_options.insert(c.route_id().to_owned(), (t, p));
+                    wider.push((*c, *usage));
+                }
+                let differs = wider.len() != candidates.len()
+                    || wider.iter().any(|(c, _)| {
+                        options.get(c.route_id()).map(|(t, _)| *t)
+                            != wider_options.get(c.route_id()).map(|(t, _)| *t)
+                    });
+                // A single route competes with itself across tiers: distinct sufficient
+                // pairs on one route are compared like pairs of different routes.
+                if all_priced && !wider.is_empty() && differs {
+                    candidates = wider;
+                    options = wider_options;
+                    cross_tier = true;
+                }
+            }
+            let option_tiers: BTreeSet<&str> = options
+                .values()
+                .map(|(t, _)| *t)
+                .chain(std::iter::once(tier))
+                .collect();
             let preferred: Vec<_> = candidates
                 .iter()
                 .filter(|(c, _)| purpose(c))
@@ -1594,7 +2466,7 @@ impl RouteResolver {
                         config["tiers"].as_object().is_some_and(|models| {
                             models.iter().any(|(model, ts)| {
                                 let p = &config["policy"][model];
-                                tiers(ts).contains(tier)
+                                tiers(ts).iter().any(|t| option_tiers.contains(t))
                                     && (!strict || kind_in(&p["preferred_for"], kind))
                                     && if p["preferred_when"].is_null()
                                         || kind == "implementation_frontend_design"
@@ -1617,14 +2489,114 @@ impl RouteResolver {
             } else {
                 candidates.clone()
             };
-            let usage_active =
-                !usage_scope.is_empty() && usage_scope.iter().all(|(_, u)| u.is_some());
+            // A credit-covered route has no comparable usage, but it does not switch the
+            // comparison off for the others: it takes the neutral usage of the routes
+            // that can be compared (like the coordinator and short-text paths), so the
+            // other accounts keep their usage order. Unknown usage (no observation, no
+            // credits) still disables the comparison, and so does a scope with nothing
+            // comparable in it.
+            let is_covered = |c: &Candidate| credit_covered_routes.contains(c.route_id());
+            let usage_active = !usage_scope.is_empty()
+                && usage_scope
+                    .iter()
+                    .all(|(c, u)| u.is_some() || is_covered(c))
+                && usage_scope.iter().any(|(_, u)| u.is_some());
+            let neutral_usage = super::auto_policy::neutral_usage(
+                usage_scope
+                    .iter()
+                    .filter(|(c, _)| !is_covered(c))
+                    .filter_map(|(_, u)| *u),
+            );
+            // The usage sort key of a candidate in the scope: its real plan usage, or the
+            // neutral usage for a covered route (0 when nothing is comparable).
+            let usage_key = |x: &(&Candidate, Option<f64>)| -> f64 {
+                if usage_active
+                    && usage_scope
+                        .iter()
+                        .any(|(c, _)| c.route_id() == x.0.route_id())
+                {
+                    if is_covered(x.0) {
+                        neutral_usage.unwrap_or(0.0)
+                    } else {
+                        x.1.unwrap_or(0.0)
+                    }
+                } else {
+                    0.0
+                }
+            };
+            // Cheapest sufficient: when every candidate in the usage scope has a
+            // calibrated observed cost at the effort it would run at, the cheaper
+            // one wins before plan usage is considered (costs within 10% are one
+            // bucket). Without full observation nothing changes (cold start).
+            // What this project's own history says about the candidate at the effort
+            // it would run at, for this kind of work (none: cold start).
+            let history_of = |c: &Candidate| -> Option<super::auto_policy::HistoryStat> {
+                let (_, plan) = options.get(c.route_id())?;
+                self.history.stat(
+                    if kind == "review" { "review" } else { "worker" },
+                    kind,
+                    c.engine(),
+                    c.model(),
+                    plan.effort.as_deref().unwrap_or("default"),
+                )
+            };
+            // Observed cost per first-pass success: a candidate without reliable
+            // history is taken at the neutral prior, so with no history anywhere the
+            // order is exactly the observed-cost order.
+            let cost_of = |c: &Candidate| -> Option<f64> {
+                let (_, plan) = options.get(c.route_id())?;
+                let base = costs.cost(c.engine(), c.model(), plan.effort.as_deref()?)?;
+                let success = history_of(c)
+                    .filter(super::auto_policy::HistoryStat::reliable)
+                    .map_or(super::auto_policy::HISTORY_PRIOR, |h| h.p_ok);
+                Some(base / success.max(0.2))
+            };
+            // Candidates that keep needing rework for this kind of work go after the
+            // others of the same preference, never ahead of a hard rule.
+            let weak: BTreeSet<String> = candidates
+                .iter()
+                .filter(|(c, _)| history_of(c).is_some_and(|h| h.demotes()))
+                .map(|(c, _)| c.route_id().to_owned())
+                .collect();
+            let weak_active = !weak.is_empty() && weak.len() < candidates.len();
+            let scope_costs: Vec<(String, f64)> = usage_scope
+                .iter()
+                .filter_map(|(c, _)| cost_of(c).map(|v| (c.route_id().to_owned(), v)))
+                .collect();
+            let cost_active = !usage_scope.is_empty()
+                && usage_scope.len() > 1
+                && scope_costs.len() == usage_scope.len();
+            let bucket = |c: &Candidate| -> i64 {
+                scope_costs
+                    .iter()
+                    .find(|(id, _)| id == c.route_id())
+                    .filter(|_| cost_active)
+                    .map_or(0, |(_, v)| {
+                        (v.max(1e-12).ln() / (1.0 + super::auto_policy::COST_TIE).ln()).floor()
+                            as i64
+                    })
+            };
+            decision["cost_basis"] = json!(if cost_active { "observed" } else { "prior" });
+            // Plan pace: when this pool mixes unlimited and plan-limited routes, a plan
+            // whose weekly limit covers the work goes before the unlimited routes and one
+            // that does not goes after them (`availability::pace_classes`). Every class is
+            // zero when the owner marked nothing unlimited, so nothing else changes.
+            let pace_class: BTreeMap<String, u8> = {
+                let routes: Vec<&Candidate> = candidates.iter().map(|(c, _)| *c).collect();
+                routes
+                    .iter()
+                    .zip(self.pace_classes(&routes))
+                    .map(|(c, class)| (c.route_id().to_owned(), class))
+                    .collect()
+            };
+            let paced = |c: &Candidate| pace_class.get(c.route_id()).copied().unwrap_or(0);
             let key = |(c, u): &(&Candidate, Option<f64>)| {
                 (
                     u8::from(!(provider_active && Some(c.engine()) == provider)),
                     u8::from(!(purpose_active && purpose(c))),
                     u8::from(!(hint_active && (hint == label(c) || hint == c.engine()))),
                     u8::from(hot(*u)),
+                    paced(c),
                     u8::from(
                         !(escalated
                             && !failover
@@ -1637,19 +2609,11 @@ impl RouteResolver {
                 key(a)
                     .cmp(&key(b))
                     .then_with(|| {
-                        let usage = |x: &(&Candidate, Option<f64>)| {
-                            if usage_active
-                                && usage_scope
-                                    .iter()
-                                    .any(|(c, _)| c.route_id() == x.0.route_id())
-                            {
-                                x.1.unwrap_or(0.0)
-                            } else {
-                                0.0
-                            }
-                        };
-                        usage(a).total_cmp(&usage(b))
+                        let is_weak = |c: &Candidate| weak_active && weak.contains(c.route_id());
+                        is_weak(a.0).cmp(&is_weak(b.0))
                     })
+                    .then_with(|| bucket(a.0).cmp(&bucket(b.0)))
+                    .then_with(|| usage_key(a).total_cmp(&usage_key(b)))
                     .then_with(|| {
                         self.candidates
                             .iter()
@@ -1677,16 +2641,29 @@ impl RouteResolver {
                 } else if a.3 != b.3 {
                     "quota"
                 } else if a.4 != b.4 {
-                    "diversify"
+                    "plan_pace"
                 } else if a.5 != b.5 {
+                    "diversify"
+                } else if a.6 != b.6 {
                     "affinity"
-                } else if usage_active && candidates[0].1 != candidates[1].1 {
+                } else if weak_active
+                    && weak.contains(candidates[0].0.route_id())
+                        != weak.contains(candidates[1].0.route_id())
+                {
+                    "history"
+                } else if cost_active && bucket(candidates[0].0) != bucket(candidates[1].0) {
+                    "cost"
+                } else if usage_active && usage_key(&candidates[0]) != usage_key(&candidates[1]) {
                     "used_percent"
                 } else {
                     "engine_order"
                 }
             };
             decision["decided_by"] = json!(decided_by);
+            if weak_active {
+                decision["history"] =
+                    json!({"applied":true,"demoted":weak.iter().collect::<Vec<_>>()});
+            }
             decision["used_percent_compared"] = json!(usage_active);
             decision["role_tier"] = json!(TIERS[role_tier]);
             if hint != "auto"
@@ -1726,16 +2703,298 @@ impl RouteResolver {
             decision["affinity"] = json!({"work_kind":kind,"engine":affinity,"source":if configured{"routing.json"}else{"default"}});
             decision["purpose"] = json!({"work_kind":kind,"status":if purpose_active{"honoured"}else if preferred.is_empty(){"none"}else{"ignored:near_quota_limit"},
                 "preferred":preferred.iter().map(|(c,_)|label(c)).collect::<Vec<_>>()});
-            decision["usage"] = json!({"compared":usage_active,"active":usage_active,"status":if usage_active{"active"}else if configured_preferred{"not_applied:owner_preferred_unavailable"}else{"unavailable"},
+            // Routes whose hot plan percentage is moot because provider credits cover
+            // them: the usage comparison is dropped for the scope, not faked.
+            let credit_covered: Vec<String> = usage_scope
+                .iter()
+                .filter(|(c, _)| is_covered(c))
+                .map(|(c, _)| label(c))
+                .collect();
+            decision["usage"] = json!({"compared":usage_active,"active":usage_active,"credit_covered":credit_covered,"status":if usage_active{"active"}else if !credit_covered.is_empty(){"not_applied:credit_covered"}else if configured_preferred{"not_applied:owner_preferred_unavailable"}else{"unavailable"},
                 "scope":if purpose_active{"preferred"}else if configured_preferred{"none"}else{"all"},"threshold":95,"role":"tie_breaker"});
-            decision["candidates"]=json!(candidates.iter().map(|(c,u)|json!({"route":label(c),"connection_id":c.connection_id(),"used_percent":u})).collect::<Vec<_>>());
+            decision["pair_scope"] = json!(if cross_tier { "cross_tier" } else { "tier" });
+            decision["candidates"]=json!(candidates.iter().map(|(c,u)|json!({"route":label(c),"connection_id":c.connection_id(),"used_percent":u,
+                "tier":options.get(c.route_id()).map(|(t,_)| *t),
+                "effort":options.get(c.route_id()).and_then(|(_,p)| p.effort.clone())})).collect::<Vec<_>>());
             let basis = if failover {
                 "auto:availability_failover"
             } else {
                 "auto"
             };
+            let tier = options.get(c.route_id()).map_or(tier, |(t, _)| *t);
             return self.resolved(c, tier, None, basis, decision, escalated, kind);
         }
         refuse("no_available_route")
+    }
+}
+#[cfg(test)]
+mod credit_tests {
+    use super::{credit_balance, credit_state, credits_in, CreditKind, Credits};
+    use serde_json::{json, Value};
+    fn seen(credits: Value) -> Value {
+        json!({"primary":{"used":100.0},"credits":credits})
+    }
+    /// Provider-shaped rollout `rate_limits.credits` objects (`has_credits`,
+    /// `unlimited`, `balance` as a decimal string) through the one sufficiency rule:
+    /// the provider's consistent `unlimited` signal and a finite positive purchased
+    /// balance both cover the work (the balance lifts the plan's 100% limit while it
+    /// remains); no credits, an empty or contradictory balance and an unreadable
+    /// observation never do.
+    #[test]
+    fn unlimited_and_a_positive_purchased_balance_cover_the_work() {
+        let credits = |has: Value, unlimited: Value, balance: Value| {
+            seen(json!({"has_credits":has,"unlimited":unlimited,"balance":balance}))
+        };
+        let table: Vec<(&str, Value, &str)> = vec![
+            // A finite positive balance: no floor, however large or small.
+            (
+                "one credit",
+                credits(json!(true), json!(false), json!("1.0")),
+                "sufficient",
+            ),
+            (
+                "integer balance",
+                credits(json!(true), json!(false), json!("1")),
+                "sufficient",
+            ),
+            (
+                "large balance",
+                credits(json!(true), json!(false), json!("42809.5")),
+                "sufficient",
+            ),
+            (
+                "huge balance",
+                credits(json!(true), json!(false), json!("99999999")),
+                "sufficient",
+            ),
+            (
+                "numeric balance",
+                credits(json!(true), json!(false), json!(2.5)),
+                "sufficient",
+            ),
+            (
+                "padded",
+                credits(json!(true), json!(false), json!(" 3.0 ")),
+                "sufficient",
+            ),
+            (
+                "tiny balance",
+                credits(json!(true), json!(false), json!("0.001")),
+                "sufficient",
+            ),
+            // Contradictory: the provider says it has credits and an empty balance.
+            (
+                "presence, zero balance",
+                credits(json!(true), json!(false), json!("0")),
+                "unknown",
+            ),
+            (
+                "presence, negative balance",
+                credits(json!(true), json!(false), json!("-5.0")),
+                "unknown",
+            ),
+            (
+                "provider says none",
+                credits(json!(false), json!(false), json!("0")),
+                "none",
+            ),
+            (
+                "none, no balance",
+                credits(json!(false), json!(false), json!(null)),
+                "none",
+            ),
+            (
+                "none, malformed balance",
+                credits(json!(false), json!(false), json!("lots")),
+                "none",
+            ),
+            (
+                "none despite a balance",
+                credits(json!(false), json!(false), json!("50")),
+                "unknown",
+            ),
+            (
+                "unlimited",
+                credits(json!(true), json!(true), json!(null)),
+                "sufficient",
+            ),
+            (
+                "unlimited with a balance",
+                credits(json!(true), json!(true), json!("3")),
+                "sufficient",
+            ),
+            (
+                "unlimited with a malformed balance",
+                credits(json!(true), json!(true), json!("n/a")),
+                "sufficient",
+            ),
+            (
+                "unlimited without has_credits",
+                credits(json!(false), json!(true), json!(null)),
+                "unknown",
+            ),
+            (
+                "presence without a balance",
+                credits(json!(true), json!(false), json!(null)),
+                "unknown",
+            ),
+            (
+                "presence, empty balance",
+                credits(json!(true), json!(false), json!("")),
+                "unknown",
+            ),
+            (
+                "presence, malformed balance",
+                credits(json!(true), json!(false), json!("lots")),
+                "unknown",
+            ),
+            (
+                "presence, NaN",
+                credits(json!(true), json!(false), json!("NaN")),
+                "unknown",
+            ),
+            (
+                "presence, inf",
+                credits(json!(true), json!(false), json!("inf")),
+                "unknown",
+            ),
+            (
+                "presence, infinity",
+                credits(json!(true), json!(false), json!("-Infinity")),
+                "unknown",
+            ),
+            (
+                "presence, exponent",
+                credits(json!(true), json!(false), json!("1e9")),
+                "unknown",
+            ),
+            (
+                "presence, hex",
+                credits(json!(true), json!(false), json!("0x10")),
+                "unknown",
+            ),
+            (
+                "presence, fraction only",
+                credits(json!(true), json!(false), json!(".5")),
+                "unknown",
+            ),
+            (
+                "presence, boolean balance",
+                credits(json!(true), json!(false), json!(true)),
+                "unknown",
+            ),
+            (
+                "presence, object balance",
+                credits(json!(true), json!(false), json!({"v":5})),
+                "unknown",
+            ),
+            (
+                "flag not boolean",
+                seen(json!({"has_credits":"yes","unlimited":false,"balance":"9"})),
+                "unknown",
+            ),
+            (
+                "unlimited not boolean",
+                seen(json!({"has_credits":true,"unlimited":1,"balance":"9"})),
+                "unknown",
+            ),
+            ("missing flags", seen(json!({"balance":"9"})), "unknown"),
+            ("null credits", seen(json!(null)), "unknown"),
+            (
+                "no credits object",
+                json!({"primary":{"used":100.0}}),
+                "unknown",
+            ),
+        ];
+        for (name, observation, state) in table {
+            assert_eq!(credit_state(&observation), state, "{name}");
+            assert_eq!(
+                credits_in(&observation).is_some_and(Credits::covers_unbounded),
+                state == "sufficient",
+                "{name}"
+            );
+        }
+    }
+    /// A credit observation carries no time of its own and a timestamp in the
+    /// object changes nothing: only the provider's flags decide.
+    #[test]
+    fn a_credit_observation_time_decides_nothing() {
+        let credits = |extra: Value| {
+            let mut k = json!({"has_credits":true,"unlimited":true});
+            k.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            json!({"credits":k})
+        };
+        for extra in [
+            json!({}),
+            json!({"observed_at": 1_794_477_600.0}),
+            json!({"observed_at": -5.0}),
+        ] {
+            let c = credits_in(&credits(extra)).unwrap();
+            assert_eq!(c.kind, CreditKind::Unlimited);
+            assert!(c.covers_unbounded());
+        }
+    }
+    /// A positive purchased balance covers the work, whatever its size, and is
+    /// reported as its own basis; the unlimited signal keeps its basis.
+    #[test]
+    fn a_positive_purchased_balance_covers_the_work_and_names_its_basis() {
+        for balance in [
+            "0.000001",
+            "1",
+            "1.0",
+            "15",
+            "1000",
+            "42809.5",
+            "1000000000",
+        ] {
+            let c = credits_in(&seen(
+                json!({"has_credits":true,"unlimited":false,"balance":balance}),
+            ))
+            .unwrap();
+            assert_eq!(c.kind, CreditKind::Balance, "{balance}");
+            assert!(c.covers_unbounded(), "{balance}");
+            assert_eq!(
+                super::credit_basis(&seen(
+                    json!({"has_credits":true,"unlimited":false,"balance":balance})
+                )),
+                "balance"
+            );
+        }
+        assert_eq!(
+            super::credit_basis(&seen(
+                json!({"has_credits":true,"unlimited":true,"balance":null})
+            )),
+            "unlimited"
+        );
+        // A spent balance does not cover: the provider reports no credits.
+        for spent in [
+            json!({"has_credits":false,"unlimited":false,"balance":"0"}),
+            json!({"has_credits":true,"unlimited":false,"balance":"0"}),
+            json!({"has_credits":true,"unlimited":false,"balance":"-1"}),
+        ] {
+            let observation = seen(spent.clone());
+            assert!(
+                !credits_in(&observation).is_some_and(Credits::covers_unbounded),
+                "{spent}"
+            );
+        }
+    }
+    #[test]
+    fn credit_balance_reads_only_finite_plain_decimals() {
+        assert_eq!(credit_balance(&json!("12.50")), Some(12.5));
+        assert_eq!(credit_balance(&json!(0)), Some(0.0));
+        for bad in [
+            json!(null),
+            json!(""),
+            json!("-"),
+            json!("1."),
+            json!("1,5"),
+            json!("1 000"),
+            json!([1]),
+        ] {
+            assert_eq!(credit_balance(&bad), None, "{bad}");
+        }
     }
 }

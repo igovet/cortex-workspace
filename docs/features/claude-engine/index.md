@@ -275,6 +275,25 @@ The installed 0.78.0/SDK 0.3.270 option paths are verified locally. That inspect
 and scripted protocol tests do not establish real-model or GUI qualification for
 the pinned version.
 
+## Tool names and pause teardown
+
+This engine reports a bare Cortex tool name (`project_edit`) as unavailable, and it rejects a
+call whose arguments are not valid JSON before Cortex sees it; neither change anything. Claude
+sessions are therefore told that every Cortex tool is called by its full engine name
+`mcp__cortex__<name>` and that an unparseable call is resent with valid escaping or split
+into smaller calls. The `project_edit` schema describes the escaping of quotes, backslashes
+and line breaks and carries a second example with quoted, multi-line code. Cortex cannot
+change the engine's own pre-dispatch messages. A malformed call still writes nothing, and the
+edit authorization checks are unchanged.
+
+When the host stops an engine deliberately (an owner pause, a service stop), it keeps reading
+and discarding the adapter's stdout until the process has exited, bounded by the supervised
+termination (SIGTERM, then SIGKILL after two seconds), instead of closing the pipe at once.
+The adapter's last writes while it terminates then never meet a closed pipe, so an expected
+pause no longer records an unhandled `EPIPE` and a nonzero exit. An unexpected transport
+break (the reader ends on its own, an invalid frame, a failed write) is still recorded as
+one.
+
 ## Pinned install requirements (manual recipe placeholder)
 
 Settings > Connections > Download engine installs the manifest-pinned claude-agent-acp into Cortex's owned engine root and needs no install record (see [engine install records](../../configuration.md#engine-install-records)). The record below describes an adapter installed outside Cortex (the former Python API for recording it was removed; the Rust runtime verifies the manifest-pinned or bundled install natively). An operator who has

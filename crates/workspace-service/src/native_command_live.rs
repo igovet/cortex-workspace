@@ -10,10 +10,14 @@
 //!   secret files and the live Cortex stores are unreadable;
 //! - Guarded: the checkout (or the granted paths in it), scratch and the owner's
 //!   tool directories; the same hidden set;
-//! - Development: as Guarded plus the shared `/tmp` and `/var/tmp`; only the live
-//!   Cortex stores are hidden;
+//! - Development: as Guarded; only the live Cortex stores are hidden;
 //! - Auto (only where a command still takes a profile): as Development with a
 //!   writable `.cortex` directory whose live store files stay hidden.
+//!
+//! No profile grants the system `/tmp` or `/var/tmp`: orchestration never writes there.
+//! Every command's scratch is a private directory below the project's own `.tmp`
+//! (`cortex_core::project_tmp`), and `TMPDIR`, `TMP`, `TEMP` and the tool-specific
+//! temp variables point at it.
 //!
 //! Control paths (engine and Cortex configuration, owner write denials, the
 //! service executable) stay read-only in every profile. A writer's granted
@@ -31,7 +35,6 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs, io,
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
@@ -53,8 +56,6 @@ pub(crate) struct Sandbox {
 fn unavailable(reason: &str) -> io::Error {
     io::Error::other(format!("native_command_sandbox_unavailable: {reason}"))
 }
-
-const SHARED_TEMP_DIRS: &[&str] = &["/tmp", "/var/tmp"];
 
 impl Sandbox {
     pub(crate) fn prepare(
@@ -176,14 +177,13 @@ impl Sandbox {
             secrets,
             before_write,
             timings,
-            SHARED_TEMP_DIRS.iter().map(Path::new),
         );
         timings.insert("preparation_ms", started.elapsed().as_millis() as u64);
         result
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build<'a>(
+    fn build(
         root: &Path,
         profile: Profile,
         writes: &[PathBuf],
@@ -192,7 +192,6 @@ impl Sandbox {
         secrets: Option<&[PathBuf]>,
         before_write: &mut dyn FnMut() -> io::Result<()>,
         timings: &mut BTreeMap<&'static str, u64>,
-        shared_temp_dirs: impl IntoIterator<Item = &'a Path>,
     ) -> io::Result<Self> {
         let millis = |since: Instant| since.elapsed().as_millis() as u64;
         let root = root.canonicalize()?;
@@ -234,9 +233,6 @@ impl Sandbox {
             !project.iter().any(|w| real.starts_with(w))
         }));
         grants.extend(policy::tool_caches(&environment, &root, profile)?);
-        if profile.wide() {
-            grants.extend(shared_temp_dirs.into_iter().map(Path::to_path_buf));
-        }
         grants.extend(native_sandbox::devices());
         let mut hidden = native_sandbox::live_stores(&root);
         let strict_hidden = native_sandbox::store_backups(&hidden);
@@ -284,11 +280,9 @@ impl Sandbox {
         hidden.extend(store_roots);
         // The scratch is this preparation's only mutation; it needs live authority.
         before_write()?;
-        let scratch = std::env::temp_dir().join(format!(
-            "cortex-command-{}",
-            crate::native_effects::identity().map_err(|_| unavailable("scratch_identity"))?
-        ));
-        fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+        // Private and project-local: never the system /tmp or /var/tmp.
+        let scratch = cortex_core::project_tmp::scratch(&root, "command")
+            .map_err(|_| unavailable("scratch_unavailable"))?;
         grants.push(scratch.clone());
         let ruled = Instant::now();
         let rules = native_sandbox::Sandbox::host(&HostPolicy {
@@ -343,8 +337,8 @@ impl Sandbox {
                 );
             }
         }
-        for variable in ["TMPDIR", "TMP", "TEMP"] {
-            environment.insert(variable.into(), scratch.clone().into_os_string());
+        for (variable, value) in cortex_core::project_tmp::variables(&scratch) {
+            environment.insert(variable.into(), value);
         }
         environment
             .entry("LANG".into())
@@ -470,8 +464,9 @@ impl Sandbox {
             // not credentials, so the credential name filter does not apply to them.
             let hardware =
                 crate::native_command_sandbox::devices::hardware_variable(&key.to_string_lossy());
-            let prepared = ["HOME", "TMPDIR", "TMP", "TEMP", "PATH", "LANG"]
+            let prepared = ["HOME", "PATH", "LANG"]
                 .iter()
+                .chain(cortex_core::project_tmp::VARIABLES.iter())
                 .any(|k| key == std::ffi::OsStr::new(k));
             if prepared || hardware || !secret(&key.to_string_lossy()) && (!auth || ssh_agent) {
                 command.env(key, value);
@@ -548,19 +543,8 @@ pub(crate) fn command_path(
 /// Existing ignored directories only; never private paths or aliases. No hooks,
 /// filters or filesystem monitors run during this Git catalogue query.
 pub(crate) fn ignored_directories(root: &Path) -> io::Result<Vec<PathBuf>> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let temp = std::env::temp_dir().join(format!(
-        "cortex-ignored-{}",
-        crate::native_effects::identity().map_err(|_| unavailable("scratch_identity"))?
-    ));
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)?;
-    // Unlink only this owned spool; the open file remains private during the query.
-    fs::remove_file(&temp)?;
+    // An anonymous in-memory spool: the query writes to no path, never the system /tmp.
+    let mut file = cortex_core::project_tmp::anonymous_spool()?;
     let mut child = Command::new("/usr/bin/git")
         .args([
             "-c",
@@ -578,6 +562,7 @@ pub(crate) fn ignored_directories(root: &Path) -> io::Result<Vec<PathBuf>> {
         ])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
+        .env("TMPDIR", std::env::temp_dir())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -854,15 +839,9 @@ cat "$1/source" >/dev/null"#,
     }
 
     #[test]
-    fn development_writes_the_whole_checkout_and_shares_system_temp_dirs() {
-        assert_eq!(SHARED_TEMP_DIRS, ["/tmp", "/var/tmp"]);
+    fn development_writes_the_whole_checkout_but_never_the_system_temp_dirs() {
         let f = Fixture::new();
         let root = f.root();
-        // Model both system temp roots without requiring writes to the real ones.
-        let shared = [f.0.join("shared-tmp"), f.0.join("shared-var-tmp")];
-        for dir in &shared {
-            fs::create_dir(dir).unwrap();
-        }
         let environment = BTreeMap::from([
             ("HOME".into(), f.0.join("home").into_os_string()),
             ("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()),
@@ -876,24 +855,62 @@ cat "$1/source" >/dev/null"#,
             None,
             &mut || Ok(()),
             &mut BTreeMap::new(),
-            shared.iter().map(PathBuf::as_path),
         ) else {
             assert!(!capability());
             eprintln!("Landlock unavailable: Development rule check not run");
             return;
         };
+        // A refused write creates nothing: the probes name fresh system temp paths.
         run(
             &s,
             r#"put "$1/src/new.rs"
 put "$1/new-top-level"; cat "$1/new-top-level" >/dev/null
 mkdir "$1/newdir"; put "$1/newdir/x"
 cat "$1/.env" "$2/.ssh/id_ed25519" >/dev/null
-for d in "$3" "$4"; do
-    t=$(mktemp -p "$d" cortex-dev-probe.XXXXXX)
-    rm -f "$t"
-done"#,
-            &[&root, &f.0.join("home"), &shared[0], &shared[1]],
+deny put "/tmp/cortex-must-not-exist-$$"
+deny put "/var/tmp/cortex-must-not-exist-$$"
+deny mktemp -p /tmp cortex-dev-probe.XXXXXX"#,
+            &[&root, &f.0.join("home")],
         );
+    }
+
+    /// Every profile's scratch is a private directory below the project's own `.tmp`, and
+    /// every temp variable names it, so a command's temporary files never reach `/tmp`.
+    #[test]
+    fn every_profile_works_in_a_project_local_scratch_with_all_temp_variables() {
+        let f = Fixture::new();
+        let root = f.root();
+        for profile in [
+            Profile::ReadOnly,
+            Profile::Guarded,
+            Profile::Development,
+            Profile::Auto,
+        ] {
+            let Ok(s) = f.prepare(profile, &[root.clone()], &[]) else {
+                assert!(!capability());
+                eprintln!("Landlock unavailable: project scratch check not run");
+                return;
+            };
+            assert!(s.scratch().starts_with(root.join(".tmp")), "{profile:?}");
+            assert!(!cortex_core::project_tmp::is_system_temp(s.scratch()));
+            let names = cortex_core::project_tmp::VARIABLES.join(" ");
+            run(
+                &s,
+                &format!(
+                    r#"for v in {names}; do eval "p=\${{$v}}"; test "$p" = "$2" || exit 31; done
+put "$2/scratch-file"
+t=$(mktemp); case "$t" in "$2"/*) ;; *) exit 32;; esac
+d=$(mktemp -d); case "$d" in "$1/.tmp/command-"*) ;; *) exit 33;; esac"#
+                ),
+                &[&root, s.scratch()],
+            );
+            let scratch = s.scratch().to_owned();
+            drop(s);
+            assert!(!scratch.exists(), "scratch is removed with the sandbox");
+        }
+        // The setup also made the directory private and ignored it for Git.
+        let mode = fs::metadata(root.join(".tmp")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 
     #[test]

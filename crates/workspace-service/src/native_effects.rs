@@ -4,7 +4,11 @@ use crate::{
     native_command_live::{command_path, ignored_directories, Profile, Sandbox},
 };
 use cortex_core::{
-    lifecycle::completion::{test_fast_failure_line, EvidenceSnapshot},
+    lifecycle::completion::{
+        admit_restart_record, canonical_restart_record, is_test_fast_argv, test_fast_failure_line,
+        EvidenceSnapshot, RestartAdmission, RestartRecordSource, MAX_RESTART_RECORDS,
+        RESTART_RECORD_PREFIX,
+    },
     lifecycle::release_qualification::{RustFailure, MAX_RUST_FAILURES, RUST_FAILURE_PREFIX},
     CoreError, CoreResult,
 };
@@ -48,6 +52,9 @@ pub(super) struct Output {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     test_fast_failures: String,
+    /// Bounded restart failure records (`RESTART_RECORD_PREFIX`) kept from the full
+    /// stream of both pipes, whatever the raw prefix retained; empty when none.
+    pub(super) restart_failures: String,
     pub(super) rust_test_failures: Vec<RustFailure>,
 }
 impl Output {
@@ -60,12 +67,15 @@ const DRAIN: Duration = Duration::from_secs(30);
 async fn drain(
     mut stream: impl AsyncRead + Unpin,
     limit: usize,
-    retain_test_fast_failures: bool,
+    scan: Scan,
 ) -> std::io::Result<(Vec<u8>, bool, TestFastFailures)> {
     let mut kept = Vec::new();
     let mut buffer = vec![0; 64 * 1024];
     let mut truncated = false;
-    let mut stages = TestFastFailures::default();
+    let mut stages = TestFastFailures {
+        scan,
+        ..TestFastFailures::default()
+    };
     loop {
         let n = stream.read(&mut buffer).await?;
         if n == 0 {
@@ -74,30 +84,60 @@ async fn drain(
         let take = n.min(limit - kept.len());
         kept.extend_from_slice(&buffer[..take]);
         truncated |= take < n;
-        if retain_test_fast_failures {
+        if scan != Scan::Off {
             stages.push(&buffer[..n]);
         }
     }
     Ok((kept, truncated, stages))
 }
 
-/// Collect only bounded stage records while draining verifier stderr, including
-/// after the raw prefix fills. Raw output and its completeness are unchanged.
+/// What `drain` collects from a pipe besides its raw prefix.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Scan {
+    /// Nothing (an ordinary command).
+    Off,
+    /// Restart failure records only (the stdout of a test-fast run).
+    RestartOnly,
+    /// Stage records, Rust failures and restart records (the stderr of a test-fast run).
+    #[default]
+    Full,
+}
+
+/// Collect only bounded stage, Rust-failure and restart records while draining a
+/// verifier pipe, including after the raw prefix fills. Raw output and its
+/// completeness are unchanged.
 #[derive(Default)]
 struct TestFastFailures {
+    scan: Scan,
     line: Vec<u8>,
     overlong: bool,
+    /// The overlong line began with the restart marker (its content was not kept).
+    overlong_restart: bool,
     records: String,
     count: usize,
     rust: Vec<RustFailure>,
+    /// Distinct well-formed restart records, at most `MAX_RESTART_RECORDS`. When more
+    /// arrive, a more important record (see `restart_record_rank`) displaces the least
+    /// important kept one; the loss is counted either way.
+    restart: Vec<String>,
+    /// The priority rank of each kept record, parallel to `restart`.
+    restart_ranks: Vec<u8>,
+    restart_dropped: usize,
+    restart_rejected: usize,
+}
+
+fn begins_with_restart_marker(head: &[u8], more: &[u8]) -> bool {
+    let marker = RESTART_RECORD_PREFIX.as_bytes();
+    head.iter()
+        .chain(more)
+        .take(marker.len())
+        .copied()
+        .eq(marker.iter().copied())
 }
 
 impl TestFastFailures {
     fn push(&mut self, bytes: &[u8]) {
         for part in bytes.split_inclusive(|b| *b == b'\n') {
-            if self.count == 40 && self.rust.len() == MAX_RUST_FAILURES {
-                return;
-            }
             let end = part.ends_with(b"\n");
             let fragment = &part[..part.len() - usize::from(end)];
             if !self.overlong {
@@ -105,32 +145,93 @@ impl TestFastFailures {
                     self.line.extend_from_slice(fragment);
                 } else {
                     self.overlong = true;
+                    self.overlong_restart = begins_with_restart_marker(&self.line, fragment);
                 }
             }
             if end {
-                if !self.overlong {
-                    if let Ok(line) = std::str::from_utf8(&self.line) {
-                        if self.count < 40 && test_fast_failure_line(line) {
-                            self.records.push_str(line);
-                            self.records.push('\n');
-                            self.count += 1;
-                        } else if let Some(failure) = line
-                            .strip_prefix(RUST_FAILURE_PREFIX)
-                            .and_then(|json| serde_json::from_str::<RustFailure>(json).ok())
-                            .filter(RustFailure::valid)
-                        {
-                            if self.rust.len() < MAX_RUST_FAILURES && !self.rust.contains(&failure)
-                            {
-                                self.rust.push(failure);
-                            }
+                if self.overlong {
+                    self.restart_rejected += usize::from(self.overlong_restart);
+                } else {
+                    let finished = std::mem::take(&mut self.line);
+                    match std::str::from_utf8(&finished) {
+                        Ok(line) => self.line_done(line),
+                        Err(_) => {
+                            self.restart_rejected +=
+                                usize::from(begins_with_restart_marker(&finished, &[]));
                         }
                     }
+                    self.line = finished;
                 }
                 self.line.clear();
                 self.overlong = false;
+                self.overlong_restart = false;
             }
         }
     }
+
+    fn line_done(&mut self, line: &str) {
+        if line.starts_with(RESTART_RECORD_PREFIX) {
+            // Only the typed canonical form of a record a test may write is kept: never the
+            // input text, and never a `capture_overflow`/`excerpt_overflow` note, which only
+            // the runtime writes.
+            match canonical_restart_record(line, RestartRecordSource::Producer) {
+                None => self.restart_rejected += 1,
+                Some(record) => match admit_restart_record(
+                    &mut self.restart,
+                    &mut self.restart_ranks,
+                    record,
+                    MAX_RESTART_RECORDS,
+                ) {
+                    RestartAdmission::Duplicate | RestartAdmission::Kept => {}
+                    RestartAdmission::Displaced | RestartAdmission::Dropped => {
+                        self.restart_dropped += 1;
+                    }
+                },
+            }
+        } else if self.scan == Scan::Full {
+            if self.count < 40 && test_fast_failure_line(line) {
+                self.records.push_str(line);
+                self.records.push('\n');
+                self.count += 1;
+            } else if let Some(failure) = line
+                .strip_prefix(RUST_FAILURE_PREFIX)
+                .and_then(|json| serde_json::from_str::<RustFailure>(json).ok())
+                .filter(RustFailure::valid)
+            {
+                if self.rust.len() < MAX_RUST_FAILURES && !self.rust.contains(&failure) {
+                    self.rust.push(failure);
+                }
+            }
+        }
+    }
+}
+
+/// The restart records of both pipes as retained text: distinct records in order
+/// (stdout first), at most `MAX_RESTART_RECORDS`, then one line saying how many valid
+/// records did not fit and how many marked lines were refused (hostile, garbled or
+/// overlong). Empty when neither pipe carried the marker.
+fn restart_text(first: &TestFastFailures, second: &TestFastFailures) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    let mut ranks: Vec<u8> = Vec::new();
+    let mut dropped = first.restart_dropped + second.restart_dropped;
+    for record in first.restart.iter().chain(&second.restart) {
+        match admit_restart_record(&mut kept, &mut ranks, record.clone(), MAX_RESTART_RECORDS) {
+            RestartAdmission::Duplicate | RestartAdmission::Kept => {}
+            RestartAdmission::Displaced | RestartAdmission::Dropped => dropped += 1,
+        }
+    }
+    let rejected = first.restart_rejected + second.restart_rejected;
+    let mut text = String::new();
+    for record in &kept {
+        text.push_str(record);
+        text.push('\n');
+    }
+    if dropped > 0 || rejected > 0 {
+        text.push_str(&format!(
+            "{RESTART_RECORD_PREFIX}capture_overflow dropped={dropped} rejected={rejected}\n"
+        ));
+    }
+    text
 }
 async fn capture(
     cmd: Command,
@@ -169,13 +270,28 @@ pub(super) async fn capture_limited(
         }
     })?;
     let pid = child.id().ok_or_else(refused)?;
+    // A runtime-run command shares the service's cgroup: when memory runs out the kernel
+    // takes it before the service (and `OOMPolicy=continue` keeps the unit up).
+    let _ = crate::native_command_scope::prefer_as_oom_victim(pid);
     #[cfg(test)]
     let _ = PROCESS_SPAWN_OBSERVER.try_with(|observe| observe(cmd.as_std()));
-    let out = tokio::spawn(drain(child.stdout.take().unwrap(), limit, false));
+    let out = tokio::spawn(drain(
+        child.stdout.take().unwrap(),
+        limit,
+        if retain_test_fast_failures {
+            Scan::RestartOnly
+        } else {
+            Scan::Off
+        },
+    ));
     let err = tokio::spawn(drain(
         child.stderr.take().unwrap(),
         OUTPUT.min(limit),
-        retain_test_fast_failures,
+        if retain_test_fast_failures {
+            Scan::Full
+        } else {
+            Scan::Off
+        },
     ));
     let status = tokio::select! {
         s = tokio::time::timeout(deadline, child.wait()) => match s {
@@ -221,13 +337,14 @@ pub(super) async fn capture_limited(
     })
     .await;
     match drained {
-        Ok(Ok(((stdout, a, _), (stderr, b, test_fast)))) => Ok(Output {
+        Ok(Ok(((stdout, a, out_scan), (stderr, b, test_fast)))) => Ok(Output {
             code,
             complete: code.is_some() && !a && !b,
             truncated: a || b,
             failure: failure.or((a || b).then_some("command_output_limit")),
             stdout,
             stderr,
+            restart_failures: restart_text(&out_scan, &test_fast),
             test_fast_failures: test_fast.records,
             rust_test_failures: test_fast.rust,
         }),
@@ -242,6 +359,7 @@ pub(super) async fn capture_limited(
                 stdout: vec![],
                 stderr: vec![],
                 test_fast_failures: String::new(),
+                restart_failures: String::new(),
                 rust_test_failures: Vec::new(),
             })
         }
@@ -255,6 +373,8 @@ fn command(root: &Path, argv: &[String]) -> Command {
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", "/nonexistent")
         .env("LANG", "C.UTF-8")
+        // The service's own private temp directory (`service_tmp`), never the system /tmp.
+        .env("TMPDIR", std::env::temp_dir())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_OPTIONAL_LOCKS", "0");
@@ -450,9 +570,7 @@ async fn verify_in(
 }
 
 fn is_test_fast(argv: &[String]) -> bool {
-    matches!(argv, [program, action, ..]
-        if Path::new(program).file_name().and_then(|s| s.to_str()) == Some("cortex-xtask.sh")
-            && action == "test-fast")
+    is_test_fast_argv(argv.iter().map(String::as_str))
 }
 
 async fn verify_with_deadline(
@@ -506,19 +624,59 @@ async fn verify_with_deadline(
 }
 
 pub(super) async fn run_verifier(
-    command: Command,
+    mut command: Command,
     root: PathBuf,
     argv: &[String],
     cancel: tokio::sync::watch::Receiver<bool>,
     deadline: Duration,
 ) -> CoreResult<Value> {
+    // The command runs in its own budgeted slice when the host offers one, so a runaway
+    // build is OOM-killed there alone and its receipt says so (see
+    // `native_command_budget`). Without one it runs as before.
+    // A new slice is not started on a host that already reports memory pressure: wait
+    // for headroom, bounded (`native_resources::SLICE_HEADROOM_WAIT`), then start anyway.
+    let headroom = crate::native_resources::slice_headroom(&cancel).await;
+    let budget = tokio::task::spawn_blocking(crate::native_command_budget::acquire)
+        .await
+        .ok()
+        .flatten();
+    if let Some(budget) = &budget {
+        budget.join_on_exec(&mut command);
+    }
+    let limit = budget.as_ref().map(|budget| budget.limit());
     let result = capture_limited(command, deadline, cancel, OUTPUT, is_test_fast(argv)).await;
+    let oom = match budget {
+        Some(budget) => tokio::task::spawn_blocking(move || budget.finish())
+            .await
+            .ok()
+            .filter(|outcome| outcome.oom_killed),
+        None => None,
+    };
     let receipt = match result {
         Ok(o) => {
-            let mut observation = json!({"complete":o.complete,"exit_code":o.code,"output_truncated":o.truncated,
-                "failure":o.failure,"stdout":String::from_utf8_lossy(&o.stdout),"stderr":String::from_utf8_lossy(&o.stderr)});
+            let mut stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+            let mut failure = o.failure;
+            let complete = o.complete && oom.is_none();
+            if let Some(outcome) = oom {
+                // The kernel killed a process of this command in its own budget: say so
+                // instead of a bare signal, so retry follows the recorded outcome.
+                stderr.push_str(&crate::native_command_budget::oom_notice(
+                    outcome,
+                    limit.unwrap_or_default(),
+                ));
+                failure = Some("command_out_of_memory");
+            }
+            let mut observation = json!({"complete":complete,"exit_code":o.code,"output_truncated":o.truncated,
+                "failure":failure,"stdout":String::from_utf8_lossy(&o.stdout),"stderr":stderr});
+            if let Some((waited, reason)) = headroom {
+                observation["memory_wait"] =
+                    json!({"waited_ms":waited.as_millis() as u64,"reason":reason});
+            }
             if !o.test_fast_failures.is_empty() {
                 observation["test_fast_failures"] = json!(o.test_fast_failures);
+            }
+            if !o.restart_failures.is_empty() {
+                observation["restart_failures"] = json!(o.restart_failures);
             }
             observation
         }
@@ -633,7 +791,7 @@ pub(super) async fn checkout_preflight(
     }
     for argv in &commands {
         if let Some(spec) = crate::native_shared_verification::selection(argv)? {
-            crate::native_shared_verification::preflight(&spec).await?;
+            crate::native_shared_verification::preflight(&root, &spec).await?;
             continue;
         }
         cargo_target_preflight(root.clone(), Some(logical.clone()), argv).await?;
@@ -696,7 +854,7 @@ async fn verification_preflight_checks(
 ) -> CoreResult<()> {
     for argv in cortex_core::lifecycle::plan::verification(verification)? {
         if let Some(spec) = crate::native_shared_verification::selection(&argv)? {
-            crate::native_shared_verification::preflight(&spec).await?;
+            crate::native_shared_verification::preflight(&root, &spec).await?;
             continue;
         }
         // A launcher (`timeout 900 cargo ...`) finds its program on the same search
@@ -1295,12 +1453,19 @@ pub(crate) async fn no_repository(root: &Path) -> bool {
     }
 }
 /// The private stores and dev markers at the top of a project; never project content.
-const PRIVATE_TOP: [&str; 4] = [
+const PRIVATE_TOP: [&str; 5] = [
     ".cortex",
     ".cortex-dev",
     ".cortex-dev-owner.json",
     ".cortex-workspace-dev.json",
+    // The runtime's per-project scratch (`cortex_core::project_tmp`): every command's
+    // temporary files live here, so it is never project content.
+    cortex_core::project_tmp::DIRECTORY,
 ];
+/// The runtime scratch below the project folder `rel` names (empty: the folder itself).
+fn is_project_scratch(rel: &[u8], name: &[u8]) -> bool {
+    rel.is_empty() && name == cortex_core::project_tmp::DIRECTORY.as_bytes()
+}
 pub(crate) fn plain_listing_excludes(name: &[u8], top: bool, is_dir: bool) -> bool {
     (top && PRIVATE_TOP.iter().any(|t| t.as_bytes() == name))
         || (is_dir && matches!(name, b".cortex" | b".cortex-dev"))
@@ -1376,11 +1541,12 @@ async fn git_listing_with_ignored_limit(
     ignored_output_limit: Option<usize>,
 ) -> CoreResult<Listing> {
     let root = root.to_owned();
-    const EXCLUDE: [&str; 4] = [
+    const EXCLUDE: [&str; 5] = [
         ":(exclude).cortex",
         ":(exclude).cortex-dev",
         ":(exclude).cortex-dev-owner.json",
         ":(exclude).cortex-workspace-dev.json",
+        ":(exclude).tmp",
     ];
     let pathspec = |base: &[&'static str]| -> Vec<&'static str> {
         let mut v = base.to_vec();
@@ -1621,6 +1787,7 @@ async fn observe_listed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cortex_core::lifecycle::completion::restart_failure_record;
 
     #[test]
     fn cargo_observe_uses_private_target_without_a_checkout_grant() {
@@ -1783,6 +1950,58 @@ mod tests {
             .unwrap();
         assert!(status.success(), "git {args:?}");
     }
+    /// The runtime's per-project scratch (`.tmp` at the project top) is never project
+    /// content: creating it and everything a command leaves in it changes no digest,
+    /// manifest or ignored digest, whether or not Git already ignores it; a nested `.tmp`
+    /// stays project content, and an empty scratch is not an empty project directory.
+    #[tokio::test]
+    async fn the_project_scratch_is_never_project_content() {
+        let f = Fixture::new();
+        // A plain folder (no repository).
+        let plain = f.0.join("plain");
+        std::fs::create_dir_all(plain.join("src")).unwrap();
+        std::fs::write(plain.join("src/a.rs"), "fn a() {}").unwrap();
+        let d0 = observe_digest(plain.clone()).await.unwrap();
+        let scratch = cortex_core::project_tmp::scratch(&plain, "command").unwrap();
+        std::fs::create_dir_all(scratch.join("target/debug")).unwrap();
+        std::fs::write(scratch.join("target/debug/out"), "build").unwrap();
+        assert_eq!(observe_digest(plain.clone()).await.unwrap(), d0);
+        let (snapshot, manifest) = observe_manifest(plain.clone()).await.unwrap();
+        assert_eq!(snapshot.project_digest.as_deref(), Some(d0.as_str()));
+        assert_eq!(manifest.unwrap().keys().collect::<Vec<_>>(), ["src/a.rs"]);
+        assert!(plain_paths(&plain).unwrap().windows(4).all(|w| w != b".tmp"));
+        // A nested `.tmp` is ordinary project content.
+        std::fs::create_dir_all(plain.join("web/.tmp")).unwrap();
+        std::fs::write(plain.join("web/.tmp/note"), "kept").unwrap();
+        assert_ne!(observe_digest(plain.clone()).await.unwrap(), d0);
+
+        // A Git repository, with the local ignore rule and without it (an unwritable
+        // exclude file), including the ignored-files digest and the empty-directory walk.
+        let repo = f.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_cmd(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("tracked.txt"), "tracked").unwrap();
+        git_cmd(&repo, &["add", "tracked.txt"]);
+        git_cmd(&repo, &["commit", "-qm", "base"]);
+        let before = observe(repo.clone()).await.unwrap();
+        std::fs::create_dir(repo.join(".tmp")).unwrap();
+        let empty_scratch = observe(repo.clone()).await.unwrap();
+        assert_eq!(empty_scratch.project_digest, before.project_digest, "empty scratch");
+        let scratch = cortex_core::project_tmp::scratch(&repo, "command").unwrap();
+        std::fs::write(scratch.join("file"), "x").unwrap();
+        let ignored_locally = observe(repo.clone()).await.unwrap();
+        assert_eq!(ignored_locally.project_digest, before.project_digest);
+        assert_eq!(ignored_locally.ignored_digest, before.ignored_digest);
+        // Without any ignore rule the exclusions still hide it.
+        std::fs::write(repo.join(".git/info/exclude"), "").unwrap();
+        std::fs::write(scratch.join("file"), "changed").unwrap();
+        std::fs::create_dir_all(scratch.join("empty/dir")).unwrap();
+        let unlisted = observe(repo.clone()).await.unwrap();
+        assert_eq!(unlisted.project_digest, before.project_digest);
+        assert_eq!(unlisted.ignored_digest, before.ignored_digest);
+        assert!(!unlisted.incomplete);
+    }
+
     #[tokio::test]
     async fn symlinks_submodules_large_and_ignored_files_are_observable_not_fatal() {
         use std::os::unix::fs::{symlink, PermissionsExt};
@@ -1847,6 +2066,9 @@ mod tests {
         std::fs::write(base.join("big"), vec![7u8; 18 * 1024 * 1024]).unwrap();
         assert_ne!(observe_both().await.0, before);
         // Mode changes and ignored-file changes are seen (ignored ones in their own digest).
+        // The baseline mode is fixed so the test does not depend on the ambient umask.
+        std::fs::set_permissions(base.join("real"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
         let (before, ignored_before) = observe_both().await;
         std::fs::set_permissions(base.join("real"), std::fs::Permissions::from_mode(0o600))
             .unwrap();
@@ -2082,6 +2304,9 @@ mod tests {
         std::fs::create_dir_all(base.join("docs/notes")).unwrap();
         std::fs::write(base.join("docs/notes/a.md"), "one").unwrap();
         std::fs::write(base.join("top.txt"), "top").unwrap();
+        // The baseline mode is fixed so the test does not depend on the ambient umask.
+        std::fs::set_permissions(base.join("top.txt"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
         std::os::unix::fs::symlink("top.txt", base.join("link")).unwrap();
         let (snapshot, manifest) = observe_manifest(base.clone()).await.unwrap();
         assert!(!snapshot.incomplete && !snapshot.metadata_only && !snapshot.cap_reached);
@@ -2546,6 +2771,48 @@ mod tests {
         );
     }
 
+    /// A confined verifier cannot be wrapped by `systemd-run`: it moves itself into its
+    /// budgeted slice in `pre_exec` and its Landlock ruleset still applies afterwards.
+    #[tokio::test]
+    async fn a_confined_verifier_runs_in_a_budgeted_slice_when_the_host_offers_one() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("checkout");
+        let home = fixture.0.join("account");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        git_cmd(&root, &["init"]);
+        std::fs::write(root.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+        if !sandbox_available(&root).await {
+            return;
+        }
+        let Some(probe) = tokio::task::spawn_blocking(crate::native_command_budget::acquire)
+            .await
+            .unwrap()
+        else {
+            eprintln!("skipped: no user manager or delegated cgroup");
+            return;
+        };
+        drop(probe);
+        let environment = BTreeMap::from([
+            ("HOME".into(), home.clone().into_os_string()),
+            ("PATH".into(), "/usr/bin:/bin".into()),
+        ]);
+        let argv = [
+            "/bin/sh".into(),
+            "-c".into(),
+            "cat /proc/self/cgroup; if touch \"$HOME/unapproved\" 2>/dev/null; then exit 86; fi"
+                .into(),
+        ];
+        let (_keep, cancel) = tokio::sync::watch::channel(false);
+        let receipt = verify_in(root, &argv, cancel, Some(environment))
+            .await
+            .unwrap();
+        let stdout = receipt["observation"]["stdout"].as_str().unwrap();
+        assert!(clean_verifier_receipt(&receipt, stdout), "{receipt}");
+        assert!(stdout.contains("cortexverify"), "ran in a budgeted slice: {stdout}");
+        assert!(!home.join("unapproved").exists(), "the ruleset still applies");
+    }
+
     #[tokio::test]
     async fn sandboxed_verifier_retains_only_bounded_output() {
         let f = Fixture::new();
@@ -2638,6 +2905,515 @@ mod tests {
             r.test_fast_failures,
             "test-fast: step=28 stage=paseo-display exit=23\n"
         );
+    }
+
+    const RESTART_HOLDER: &str =
+        "restart-failure: holder pid=4001 start=111 comm=codex-acp why=cwd_unreadable errno=13";
+
+    #[test]
+    fn restart_scanner_keeps_distinct_valid_records_and_counts_every_refusal() {
+        let mut scan = TestFastFailures::default();
+        // A record split across reads, then the same record again.
+        scan.push(b"restart-failure: holder pid=4001 start=111 comm=codex-");
+        scan.push(b"acp why=cwd_unreadable errno=13\n");
+        scan.push(format!("{RESTART_HOLDER}\n").as_bytes());
+        // Refused: a path in a field, an overlong line in one read, an overlong line
+        // across reads, invalid UTF-8; and a line that merely mentions the marker.
+        scan.push(b"restart-failure: holder pid=1 start=2 comm=/etc/passwd\n");
+        scan.push(
+            format!(
+                "restart-failure: snapshot opaque=1 why={}\n",
+                "w".repeat(700)
+            )
+            .as_bytes(),
+        );
+        scan.push(b"restart-failure: snapshot opaque=1 why=");
+        scan.push(&[b'w'; 400]);
+        scan.push(&[b'w'; 400]);
+        scan.push(b"\n");
+        scan.push(b"restart-failure: holder pid=1 start=2 why=\xff\xfe\n");
+        scan.push(b"note restart-failure: holder pid=1 start=2\n");
+        scan.push(b"test-fast: step=1 stage=ui exit=1\n");
+        assert_eq!(scan.restart, [RESTART_HOLDER]);
+        assert_eq!((scan.restart_dropped, scan.restart_rejected), (0, 4));
+        assert_eq!(scan.records, "test-fast: step=1 stage=ui exit=1\n");
+
+        // The stdout scan keeps restart records only.
+        let mut only = TestFastFailures {
+            scan: Scan::RestartOnly,
+            ..TestFastFailures::default()
+        };
+        only.push(format!("test-fast: step=1 stage=ui exit=1\n{RESTART_HOLDER}\n").as_bytes());
+        assert_eq!((only.records.as_str(), only.restart.len()), ("", 1));
+
+        // More distinct records than the bound: the first ones stay, the rest is counted.
+        for pid in 0..20 {
+            scan.push(format!("restart-failure: holder pid={pid} start=1\n").as_bytes());
+        }
+        assert_eq!(scan.restart.len(), MAX_RESTART_RECORDS);
+        assert_eq!(scan.restart[0], RESTART_HOLDER);
+        assert_eq!(scan.restart_dropped, 9);
+        let text = restart_text(&only, &scan);
+        assert_eq!(text.lines().count(), MAX_RESTART_RECORDS + 1);
+        assert_eq!(
+            text.lines().last().unwrap(),
+            "restart-failure: capture_overflow dropped=9 rejected=4"
+        );
+        assert!(text.lines().all(restart_failure_record));
+        assert_eq!(
+            restart_text(&TestFastFailures::default(), &TestFastFailures::default()),
+            ""
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_retains_restart_records_after_both_streams_fill() {
+        let f = Fixture::new();
+        let c = command(
+            &f.0,
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                concat!(
+                    "awk 'BEGIN {for (i=0;i<30000;i++) ",
+                    "print \"test result: ok. 35 passed; 0 failed; 0 ignored\"}'; ",
+                    "printf '%s\\n' 'restart-failure: deadline what=restart_signal_deadline'; ",
+                    "head -c 1048577 /dev/zero | tr '\\0' x >&2; ",
+                    "printf '\\n%s\\n' 'restart-failure: holder pid=4001 start=111 comm=codex-acp why=cwd_unreadable errno=13' ",
+                    "'restart-failure: holder pid=1 start=2 comm=/home/user/.ssh/id_rsa' ",
+                    "'test-fast: step=1 stage=cargo exit=101' >&2; exit 1"
+                )
+                .into(),
+            ],
+        );
+        let (_cancel, receiver) = tokio::sync::watch::channel(false);
+        let r = capture_limited(c, Duration::from_secs(20), receiver, OUTPUT, true)
+            .await
+            .unwrap();
+        // Both raw prefixes are full and carry no record; both records survive.
+        assert!(r.truncated && !r.complete);
+        assert_eq!((r.stdout.len(), r.stderr.len()), (OUTPUT, OUTPUT));
+        assert!(!String::from_utf8_lossy(&r.stdout).contains("restart-failure"));
+        assert_eq!(
+            r.restart_failures,
+            "restart-failure: deadline what=restart_signal_deadline\n".to_owned()
+                + RESTART_HOLDER
+                + "\nrestart-failure: capture_overflow dropped=0 rejected=1\n"
+        );
+        assert_eq!(
+            r.test_fast_failures,
+            "test-fast: step=1 stage=cargo exit=101\n"
+        );
+        // An ordinary (non test-fast) capture never reads the marker.
+        let c = command(
+            &f.0,
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf 'restart-failure: deadline what=x\\n'".into(),
+            ],
+        );
+        let (_cancel, receiver) = tokio::sync::watch::channel(false);
+        let r = capture_limited(c, Duration::from_secs(10), receiver, OUTPUT, false)
+            .await
+            .unwrap();
+        assert_eq!(r.restart_failures, "");
+    }
+
+    /// The two real consumers together: the verifier capture of a `test-fast` run whose
+    /// raw prefixes are full, then the runtime's `verification_diagnostics` over the
+    /// retained receipt. Forty long matching lines come first and exhaust the excerpt
+    /// budget on their own; the holder records still lead the excerpt.
+    #[tokio::test]
+    async fn saturated_noisy_hostile_restart_failure_reaches_the_runtime_excerpt() {
+        let f = Fixture::new();
+        let script = concat!(
+            "awk 'BEGIN {s=\"\"; for (j=0;j<310;j++) s=s \"n\"; ",
+            "for (i=0;i<40;i++) print \"warning: unit-test fixture path failed validation \" s}'; ",
+            "awk 'BEGIN {for (i=0;i<30000;i++) print \"test result: ok. 35 passed; 0 failed; 0 ignored\"}'; ",
+            "printf '%s\\n' 'thread main panicked at tests/native_desktop.rs:1:1:' ",
+            "'restart-failure: deadline what=restart_signal_deadline state=RECOVERING_native_session_outcome_unknown' ",
+            "'restart-failure: summary view=registry decisions=3 startup_fenced=1 recheck_clear=1 settled_events=0' ",
+            "'restart-failure: holder pid=4001 start=111 comm=codex-acp why=cwd_unreadable errno=13 seen=startup_fenced now=alive' ",
+            "'restart-failure: holder pid=9 start=9 why=$(cat_/etc/shadow) token=sk-secret' ",
+            "'restart-failure: snapshot opaque=1 who=owned_blocker'; ",
+            "head -c 1048577 /dev/zero | tr '\\0' x >&2; ",
+            "printf '\\n%s\\n' 'Step 1: exit=101, 533.92s' 'test-fast: step=1 stage=cargo exit=101' >&2; exit 1"
+        );
+        let argv = [
+            "/repo/scripts/cortex-xtask.sh".to_owned(),
+            "test-fast".into(),
+            "--only".into(),
+            "cargo".into(),
+        ];
+        let (_cancel, receiver) = tokio::sync::watch::channel(false);
+        let receipt = run_verifier(
+            command(&f.0, &["/bin/sh".into(), "-c".into(), script.into()]),
+            f.0.clone(),
+            &argv,
+            receiver,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt["observation"]["exit_code"], 1);
+        assert_eq!(receipt["observation"]["output_truncated"], true);
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE runtime_requests(task_id, actor, operation, result_json)")
+            .unwrap();
+        db.execute(
+            "INSERT INTO runtime_requests VALUES ('task', 'native-verifier-output', 'native_command_output', ?)",
+            [receipt.to_string()],
+        )
+        .unwrap();
+        let checks = [json!({
+            "argv": argv,
+            "complete": false,
+            "exit_code": 1,
+            "failure": "command_output_limit",
+            "receipt_ref": receipt["tool_call_ref"]
+        })];
+        let diagnostics =
+            cortex_core::lifecycle::completion::verification_diagnostics(&db, "task", &checks)
+                .unwrap();
+        let excerpt = diagnostics[0]["excerpt"].as_str().unwrap();
+        let lines: Vec<&str> = excerpt.lines().collect();
+        assert_eq!(
+            &lines[..6],
+            [
+                "test-fast: step=1 stage=cargo exit=101",
+                "restart-failure: deadline what=restart_signal_deadline state=RECOVERING_native_session_outcome_unknown",
+                "restart-failure: summary view=registry decisions=3 startup_fenced=1 recheck_clear=1 settled_events=0",
+                "restart-failure: holder pid=4001 start=111 comm=codex-acp why=cwd_unreadable errno=13 seen=startup_fenced now=alive",
+                "restart-failure: snapshot opaque=1 who=owned_blocker",
+                "restart-failure: excerpt_overflow dropped=0 rejected=1",
+            ],
+            "{excerpt}"
+        );
+        // The earlier matching noise keeps what is left of the budget, and nothing hostile leaks.
+        assert!(lines.len() > 12 && lines[6..].iter().all(|l| l.starts_with("warning:")));
+        assert!(excerpt.chars().count() <= 4000 && lines.len() <= 40);
+        for leaked in ["shadow", "secret", "/etc"] {
+            assert!(!excerpt.contains(leaked), "{leaked} leaked");
+        }
+    }
+
+    /// Both layers saturated at once: the raw prefixes are full, the capture keeps 12 of 20
+    /// distinct records and refuses 3 hostile lines, and the excerpt lists only 11. The
+    /// final note carries the capture's counts and the excerpt's own: 8 + 1 dropped, 3 rejected.
+    #[tokio::test]
+    async fn both_layers_loss_counts_survive_into_the_final_excerpt_note() {
+        let f = Fixture::new();
+        let script = concat!(
+            "head -c 1048577 /dev/zero | tr '\\0' x; echo; ",
+            "i=1; while [ $i -le 20 ]; do echo \"restart-failure: holder pid=$i start=1\"; i=$((i+1)); done; ",
+            "printf '%s\\n' 'restart-failure: holder pid=1 start=2 token=sk-secret' ",
+            "'restart-failure: bogus x=1' 'restart-failure: /usr/bin/x'; ",
+            "head -c 1048577 /dev/zero | tr '\\0' x >&2; ",
+            "printf '\\n%s\\n' 'test-fast: step=1 stage=cargo exit=101' >&2; exit 1"
+        );
+        let argv = [
+            "/repo/scripts/cortex-xtask.sh",
+            "test-fast",
+            "--only",
+            "cargo",
+        ];
+        let receipt = run_script(&f, &argv, script).await;
+        let excerpt = diagnostic_excerpt(&receipt, &argv);
+        let records: Vec<&str> = excerpt
+            .lines()
+            .filter(|l| l.starts_with(RESTART_RECORD_PREFIX))
+            .collect();
+        assert_eq!(records.len(), MAX_RESTART_RECORDS, "{excerpt}");
+        assert_eq!(
+            *records.last().unwrap(),
+            "restart-failure: excerpt_overflow dropped=9 rejected=3",
+            "{excerpt}"
+        );
+        assert!(!excerpt.contains("capture_overflow"), "{excerpt}");
+    }
+
+    /// The credential-shaped value a test prints in otherwise valid record fields.
+    const SENTINEL: &str = "sk-FAKE0123456789abcdef";
+
+    /// Twenty short distinct valid records and nothing malformed: the capture keeps 12 and
+    /// counts 8 drops, and the excerpt lists 11 plus the one merged note (9 dropped).
+    #[tokio::test]
+    async fn drop_only_overflow_reserves_the_note_inside_the_restart_budget() {
+        let f = Fixture::new();
+        let script = concat!(
+            "i=1; while [ $i -le 20 ]; do echo \"restart-failure: holder pid=$i start=1\"; i=$((i+1)); done; ",
+            "printf '%s\\n' 'test-fast: step=1 stage=cargo exit=101' >&2; exit 1"
+        );
+        let argv = [
+            "/repo/scripts/cortex-xtask.sh",
+            "test-fast",
+            "--only",
+            "cargo",
+        ];
+        let receipt = run_script(&f, &argv, script).await;
+        let excerpt = diagnostic_excerpt(&receipt, &argv);
+        let records: Vec<&str> = excerpt
+            .lines()
+            .filter(|l| l.starts_with(RESTART_RECORD_PREFIX))
+            .collect();
+        assert_eq!(records.len(), MAX_RESTART_RECORDS, "{excerpt}");
+        assert_eq!(
+            *records.last().unwrap(),
+            "restart-failure: excerpt_overflow dropped=9 rejected=0",
+            "{excerpt}"
+        );
+        assert!(!excerpt.contains("capture_overflow"), "{excerpt}");
+    }
+
+    /// Contention between the classes through both real consumers: fourteen history holders
+    /// fill the stdout capture before the decision-bound records (the stalled deadline, the
+    /// latest fence's membership, a saved final look and the latest fence's holder) arrive on
+    /// stderr. The capture keeps all four and gives up only history; the excerpt does the same
+    /// under its own bounds; a duplicate and a contradictory look are counted, not listed.
+    #[tokio::test]
+    async fn decision_bound_records_displace_history_in_the_capture_and_the_excerpt() {
+        const DEADLINE: &str =
+            "restart-failure: deadline what=held_peer_exit_after_gate_removed state=unknown";
+        const FENCE: &str =
+            "restart-failure: fence state=fenced last=recheck:fenced@15 named=1 more=0 after=0";
+        const LOOK: &str =
+            "restart-failure: look pid=4101 registered=200 now=unknown why=stat_unreadable";
+        const LATEST: &str = "restart-failure: holder pid=9000 start=779000 why=cwd_in_project seen=recheck_fenced latest=yes";
+        let f = Fixture::new();
+        let script = format!(
+            "i=0; while [ $i -lt 14 ]; do echo \"restart-failure: holder pid=$((1000+i)) start=1 why=cwd_in_project seen=startup_fenced\"; i=$((i+1)); done; \
+             printf '%s\\n' '{DEADLINE}' '{FENCE}' '{LOOK}' '{LATEST}' '{LOOK}' \
+             'restart-failure: look pid=4101 registered=200 now=alive why=zombie' \
+             'test-fast: step=1 stage=cargo exit=101' >&2; exit 1"
+        );
+        let argv = [
+            "/repo/scripts/cortex-xtask.sh",
+            "test-fast",
+            "--only",
+            "cargo",
+        ];
+        let receipt = run_script(&f, &argv, &script).await;
+        let holders: Vec<String> = (0..8)
+            .map(|i| {
+                format!(
+                    "restart-failure: holder pid={} start=1 why=cwd_in_project seen=startup_fenced",
+                    1000 + i
+                )
+            })
+            .collect();
+        // Capture: history 1000..=1007 stay in arrival order, then the four records that
+        // displaced the four newest history holders; 2 + 4 dropped, 1 refused.
+        assert_eq!(
+            receipt["observation"]["restart_failures"],
+            format!(
+                "{}\n{DEADLINE}\n{FENCE}\n{LOOK}\n{LATEST}\nrestart-failure: capture_overflow dropped=6 rejected=1\n",
+                holders.join("\n")
+            )
+        );
+        // Excerpt: the decision-bound records and the latest holder are listed, then history
+        // up to the bound (7 of 8); everything it gave up is in the one merged note.
+        let excerpt = diagnostic_excerpt(&receipt, &argv);
+        let records: Vec<&str> = excerpt
+            .lines()
+            .filter(|l| l.starts_with(RESTART_RECORD_PREFIX))
+            .collect();
+        assert_eq!(records.len(), MAX_RESTART_RECORDS, "{excerpt}");
+        for kept in [DEADLINE, FENCE, LOOK, LATEST] {
+            assert!(records.contains(&kept), "{kept} lost from:\n{excerpt}");
+        }
+        assert_eq!(records[0], holders[0]);
+        assert!(
+            records.contains(&holders[6].as_str()) && !records.contains(&holders[7].as_str()),
+            "{excerpt}"
+        );
+        assert_eq!(
+            *records.last().unwrap(),
+            "restart-failure: excerpt_overflow dropped=7 rejected=1",
+            "{excerpt}"
+        );
+        assert!(
+            !excerpt.contains("capture_overflow") && !excerpt.contains("zombie"),
+            "{excerpt}"
+        );
+    }
+
+    /// The unconfirmed release of the owned blocker and an unknown peer with an oversized
+    /// registered start (`registered=unknown`) are canonical records through the real capture
+    /// and the real excerpt, while the oversized decimal itself is refused, never retained.
+    #[tokio::test]
+    async fn an_unconfirmed_release_and_an_unknown_registered_start_survive_the_capture() {
+        const DEADLINE: &str = "restart-failure: deadline what=owned_blocker_release_unreaped state=owned_blocker_alive";
+        const LOOK: &str = "restart-failure: look pid=4001 registered=111 now=alive why=match";
+        const UNKNOWN: &str = "restart-failure: look pid=4002 registered=unknown now=unknown why=registered_unparseable";
+        const OVERSIZED: &str = "restart-failure: look pid=4002 registered=18446744073709551616 now=unknown why=registered_unparseable";
+        let f = Fixture::new();
+        let script = format!(
+            "printf '%s\\n' '{DEADLINE}' '{LOOK}' '{UNKNOWN}' '{OVERSIZED}' \
+             'test-fast: step=1 stage=cargo exit=101' >&2; exit 1"
+        );
+        let argv = [
+            "/repo/scripts/cortex-xtask.sh",
+            "test-fast",
+            "--only",
+            "cargo",
+        ];
+        let receipt = run_script(&f, &argv, &script).await;
+        assert_eq!(
+            receipt["observation"]["restart_failures"],
+            format!("{DEADLINE}\n{LOOK}\n{UNKNOWN}\nrestart-failure: capture_overflow dropped=0 rejected=1\n")
+        );
+        let excerpt = diagnostic_excerpt(&receipt, &argv);
+        for kept in [DEADLINE, LOOK, UNKNOWN] {
+            assert!(excerpt.lines().any(|l| l == kept), "{kept} lost from:\n{excerpt}");
+        }
+        assert!(!excerpt.contains("18446744073709551616"), "{excerpt}");
+    }
+
+    /// A raw marker line inside the three-line context of a panic heading is never copied:
+    /// the canonical record and the neighbouring ordinary lines survive, the sentinel does not.
+    #[tokio::test]
+    async fn raw_marker_in_panic_context_never_reaches_the_excerpt() {
+        let f = Fixture::new();
+        let script = format!(
+            "printf '%s\\n' \
+             'thread main panicked at tests/x.rs:1:1:' \
+             'restart-failure: holder pid=4001 start=111 comm=codex-acp why={SENTINEL}' \
+             'ordinary context after the marker' \
+             'restart-failure: bogus x=1' >&2; \
+             printf '%s\\n' 'test-fast: step=1 stage=cargo exit=101' >&2; exit 1"
+        );
+        let argv = [
+            "/repo/scripts/cortex-xtask.sh",
+            "test-fast",
+            "--only",
+            "cargo",
+        ];
+        let receipt = run_script(&f, &argv, &script).await;
+        let excerpt = diagnostic_excerpt(&receipt, &argv);
+        assert!(
+            excerpt.contains("restart-failure: holder pid=4001 start=111 comm=codex-acp why=other"),
+            "{excerpt}"
+        );
+        assert!(
+            excerpt.contains("ordinary context after the marker"),
+            "{excerpt}"
+        );
+        assert!(excerpt.contains("panicked at"), "{excerpt}");
+        assert!(
+            !excerpt.contains("FAKE") && !excerpt.contains("sk-"),
+            "{excerpt}"
+        );
+        assert!(!excerpt.contains("bogus"), "{excerpt}");
+    }
+
+    async fn run_script(f: &Fixture, argv: &[&str], script: &str) -> Value {
+        let (_cancel, receiver) = tokio::sync::watch::channel(false);
+        run_verifier(
+            command(&f.0, &["/bin/sh".into(), "-c".into(), script.into()]),
+            f.0.clone(),
+            &argv.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>(),
+            receiver,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn diagnostic_excerpt(receipt: &Value, argv: &[&str]) -> String {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE runtime_requests(task_id, actor, operation, result_json)")
+            .unwrap();
+        db.execute(
+            "INSERT INTO runtime_requests VALUES ('task', 'native-verifier-output', 'native_command_output', ?)",
+            [receipt.to_string()],
+        )
+        .unwrap();
+        let checks = [json!({
+            "argv": argv,
+            "complete": true,
+            "exit_code": 1,
+            "failure": null,
+            "receipt_ref": receipt["tool_call_ref"]
+        })];
+        cortex_core::lifecycle::completion::verification_diagnostics(&db, "task", &checks)
+            .unwrap()
+            .first()
+            .map(|d| d["excerpt"].as_str().unwrap().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// Both real consumers over a credential-shaped value in fields whose syntax is valid:
+    /// the capture keeps a typed record without it, and the runtime's excerpt lists that
+    /// record, never the raw line the test printed (which stays in the raw prefix).
+    #[tokio::test]
+    async fn a_credential_shaped_value_in_a_valid_field_never_reaches_the_excerpt() {
+        let f = Fixture::new();
+        let script = format!(
+            "printf '%s\\n' \
+             'restart-failure: deadline what=restart_signal_deadline state={SENTINEL}' \
+             'restart-failure: holder pid=4001 start=111 comm=codex-acp why={SENTINEL} now={SENTINEL} who=owned_blocker' \
+             'restart-failure: holder pid=4002 start=222 comm=sk-FAKE0123456 why=cwd_in_project' \
+             'restart-failure: summary view={SENTINEL} decisions=1' \
+             'restart-failure: capture_overflow dropped=0 rejected=0' \
+             'restart-failure: excerpt_overflow dropped=0 rejected=0' \
+             'restart-failure: holder pid=4003 start={SENTINEL}' \
+             'error: ordinary failure' >&2; \
+             printf '%s\\n' 'test-fast: step=1 stage=cargo exit=101' >&2; exit 1"
+        );
+        let argv = [
+            "/repo/scripts/cortex-xtask.sh",
+            "test-fast",
+            "--only",
+            "cargo",
+        ];
+        let receipt = run_script(&f, &argv, &script).await;
+        assert_eq!(
+            receipt["observation"]["restart_failures"],
+            "restart-failure: deadline what=restart_signal_deadline state=unclassified\n\
+             restart-failure: holder pid=4001 start=111 comm=codex-acp why=other now=unknown who=owned_blocker\n\
+             restart-failure: holder pid=4002 start=222 comm=other why=cwd_in_project\n\
+             restart-failure: summary view=other decisions=1\n\
+             restart-failure: capture_overflow dropped=0 rejected=3\n"
+        );
+        let excerpt = diagnostic_excerpt(&receipt, &argv);
+        assert_eq!(
+            excerpt,
+            "test-fast: step=1 stage=cargo exit=101\n\
+             restart-failure: deadline what=restart_signal_deadline state=unclassified\n\
+             restart-failure: holder pid=4001 start=111 comm=codex-acp why=other now=unknown who=owned_blocker\n\
+             restart-failure: holder pid=4002 start=222 comm=other why=cwd_in_project\n\
+             restart-failure: summary view=other decisions=1\n\
+             restart-failure: excerpt_overflow dropped=0 rejected=3\n\
+             error: ordinary failure\n"
+        );
+        assert!(!excerpt.contains("FAKE") && !excerpt.contains("sk-"));
+    }
+
+    /// A command that is not a `test-fast` run keeps no restart capture and promotes no
+    /// record: its output is ordinary text.
+    #[tokio::test]
+    async fn a_command_other_than_test_fast_gets_no_restart_priority() {
+        let f = Fixture::new();
+        let script = format!(
+            "printf '%s\\n' \
+             'restart-failure: holder pid=4001 start=111 comm=codex-acp why={SENTINEL}' \
+             'restart-failure: summary view=registry decisions=1' \
+             'error: boom'; exit 1"
+        );
+        for argv in [
+            ["/bin/sh", "-c", "false"],
+            ["/repo/scripts/cortex-xtask.sh", "check-generated", ""],
+            ["/repo/scripts/other.sh", "test-fast", ""],
+        ] {
+            let receipt = run_script(&f, &argv, &script).await;
+            assert!(
+                receipt["observation"].get("restart_failures").is_none(),
+                "{argv:?}"
+            );
+            let excerpt = diagnostic_excerpt(&receipt, &argv);
+            assert_eq!(excerpt, "error: boom\n", "{argv:?}: {excerpt}");
+        }
     }
 
     #[tokio::test]
@@ -3553,6 +4329,7 @@ fn empty_directories_parallel(
                             if [".git", ".cortex", ".cortex-dev"]
                                 .iter()
                                 .any(|n| name.as_bytes() == n.as_bytes())
+                                || is_project_scratch(&rel, name.as_bytes())
                             {
                                 continue;
                             }
@@ -3628,6 +4405,7 @@ fn empty_directories_ordered(
             if [".git", ".cortex", ".cortex-dev"]
                 .iter()
                 .any(|n| name.as_bytes() == n.as_bytes())
+                || is_project_scratch(&rel, name.as_bytes())
             {
                 continue;
             }
@@ -3709,6 +4487,7 @@ fn ignored_entry(
     if name
         .split('/')
         .any(|c| [".cortex", ".cortex-dev", ".git"].contains(&c))
+        || name.split('/').next() == Some(cortex_core::project_tmp::DIRECTORY)
     {
         return Some(());
     }

@@ -175,9 +175,15 @@ fn defaults(v: &Value, workspace: &Value) -> Value {
     } else {
         Value::Null
     };
-    json!({"coordinator":choice,"routeDefault":route,"language":or(&r["language"],json!("auto")),
+    let mut out = json!({"coordinator":choice,"routeDefault":route,"language":or(&r["language"],json!("auto")),
         "mode":workspace.get("mode").unwrap_or(&json!("guarded")),"checkout":workspace.get("checkout").unwrap_or(&json!("main")),
-        "ceiling":ceiling(&v["ceiling"]),"preserved":or(&v["preserved_keys"],json!([]))})
+        "ceiling":ceiling(&v["ceiling"]),"preserved":or(&v["preserved_keys"],json!([]))});
+    // Auto as the default coordinator mode for new tasks: a Workspace-owned choice, absent until it is set.
+    if let Some(auto) = workspace.get("auto_coordinator").filter(|a| a.is_object()) {
+        out["autoCoordinator"] = json!({"mode":"auto","strategy":or(&auto["strategy"],json!("balanced")),
+            "adaptiveEscalation":auto["adaptiveEscalation"].as_bool().unwrap_or(true)});
+    }
+    out
 }
 pub(super) fn mcp(v: &Value) -> Value {
     json!(rows(&v["servers"]).map(|e| {

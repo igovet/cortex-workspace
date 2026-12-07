@@ -3,6 +3,13 @@ const cp = require("child_process");
 const readline = require("readline");
 const http = require("http");
 const crypto = require("crypto");
+const os = require("os");
+const path = require("path");
+
+// Scratch lives in the user's cache, never the system /tmp or /var/tmp (the Playwright socket
+// directory must stay short, so no deep project path is used either).
+const scratchBase = path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "cortex-scratch");
+fs.mkdirSync(scratchBase, { recursive: true, mode: 0o700 });
 
 const [engines] = process.argv.slice(2);
 if (!engines) throw new Error("usage: probe-bundled-mcp-e2e.js /absolute/engines");
@@ -46,7 +53,7 @@ const initialized = { jsonrpc: "2.0", method: "notifications/initialized" };
 const summarize = (x) => x.replies.map((reply) => ({ id: reply.id, result: reply.result && { serverInfo: reply.result.serverInfo, tools: reply.result.tools?.length, content: reply.result.content?.[0]?.text?.slice(0, 700) } }));
 
 (async () => {
-  root = fs.mkdtempSync("/tmp/cortex-mcp-e2e-");
+  root = fs.mkdtempSync(path.join(scratchBase, "mcp-e2e-"));
   fs.chmodSync(root, 0o700);
   fs.writeFileSync(`${root}/index.html`, "<!doctype html><h1 id='known'>Cortex MCP E2E Heading</h1>", { mode: 0o600 });
   for (const name of ["long-runtime", "out", "profile"]) fs.mkdirSync(`${root}/${name}`, { mode: 0o700 });
@@ -57,7 +64,7 @@ const summarize = (x) => x.replies.map((reply) => ({ id: reply.id, result: reply
   server = http.createServer((req, res) => { res.writeHead(200, { "content-type": "text/html" }); res.end(fs.readFileSync(`${root}/index.html`)); });
   await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
   const url = `http://127.0.0.1:${server.address().port}/`;
-  pwSocketDir = fs.mkdtempSync("/tmp/cw-pw-");
+  pwSocketDir = fs.mkdtempSync(path.join(scratchBase, "pw-"));
   fs.chmodSync(pwSocketDir, 0o700);
   const pw = await rpc(`${engines}/node/bin/node`, [`${engines}/node_modules/@playwright/mcp/cli.js`, "--headless", "--isolated", "--browser", "chromium", "--executable-path", `${engines}/mcp/chromium/chrome-headless-shell`], { HOME: `${root}/profile`, TMPDIR: `${root}/long-runtime`, PLAYWRIGHT_MCP_OUTPUT_DIR: `${root}/out`, PWTEST_SOCKETS_DIR: pwSocketDir, XDG_CACHE_HOME: `${root}/long-runtime`, XDG_CONFIG_HOME: `${root}/profile` }, [initialize("pw"), initialized, { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "browser_navigate", arguments: { url } } }, { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "browser_tabs", arguments: { action: "select", index: 0 } } }, { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "browser_snapshot", arguments: {} } }, { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "browser_take_screenshot", arguments: {} } }]);
   const snapshot = fs.readdirSync(`${root}/out`).find((name) => name.endsWith(".yml"));

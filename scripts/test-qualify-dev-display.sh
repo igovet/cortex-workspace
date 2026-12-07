@@ -3,7 +3,8 @@
 set -Eeuo pipefail
 umask 022
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-fixture=$(mktemp -d)
+. "$root/scripts/project-tmp.sh"
+fixture=$(outside_git_scratch qdd)
 trap 'rm -rf -- "$fixture"' EXIT
 mkdir "$fixture/bin"
 for tool in dirname id; do ln -s "$(command -v "$tool")" "$fixture/bin/$tool"; done

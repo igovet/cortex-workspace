@@ -118,8 +118,22 @@ It keeps row identities and scroll offsets separately. A cached conversation
 retains its paging cursors. After eviction, reopening at the latest reply
 reads the normal initial window. Reopening at an earlier row uses its
 service-issued page cursor to read at most three nearby pages before restoring
-the offset. **Show newer** extends the restored range one page at a time.
-**Go to latest** opens the normal initial window at the end.
+the offset. The newer rows after a restored range are read without a click:
+as the reader's viewport comes within one viewport of the end of the drawn rows,
+the restored range is extended one page at a time (once for the rows shown), and
+a reader at the very end of it is taken to the normal initial window at the end.
+The strip at the end is quiet skeleton shapes; its **Show newer** button is for
+screen readers and the keyboard, and only a failed read shows a visible message
+with **Retry**. The **Latest** pill is the one control that goes to the end.
+
+A page shown again after the app was in the background for five seconds or more
+(a phone app brought back) closes its conversation subscriptions and reads them
+again from the rows held, so nothing is missed or shown twice. The feed ignores
+the scroll position the engine resets while the page is hidden or just shown
+again, and puts the end (when following) or the row being read back, until the
+reader touches the feed. On a phone the page scroll the keyboard causes is put
+back at once, and the composer's measuring of its height restores the scroll
+position of the feed beside it, so typing does not move the feed.
 
 ## Proposed budgets pending acceptance
 
@@ -571,3 +585,223 @@ board was installed. A separate replay showed tool rows and a changed decision
 revision in the marker batch. The DOM contained the instrumented trial's text
 at 68.1–71.0 ms, and the first positive capture ended at 90.4 ms. These are
 individual traces, separate from the comparison above.
+
+## Native Slint foundation baseline (2026-12-04 to 2026-12-05)
+
+This section compares the three Slint renderers on one synthetic scene and
+records a baseline of the current Tauri desktop, so later budgets for the native
+clients can be set against measurements. It is a diagnostic, not a qualification:
+the Slint scenes are not the Concept E screens, and the Tauri figures come from a
+private Xvfb without a GPU.
+
+**Host and builds.** Intel Core i5-14600K (20 logical CPUs), NVIDIA GeForce RTX
+4060 Ti (driver 595.99.02), Ubuntu 26.04.1, Linux 7.0.0-44, Rust 1.99.1, Slint
+1.19.1, WebKitGTK 2.52.6, Mesa 26.0.8 (llvmpipe, LLVM 21.1.8). Slint release
+builds of `cortex-workspace-slint-desktop`: the default features (femtovg and
+software renderers) 28.9 MB, and with the opt-in `skia` feature 41.2 MB. Tauri:
+the Dev-channel archive built 2026-12-04 (`cortex-workspace-dev` 22.9 MB plus
+`cortex-workspace-service-dev` 85.3 MB, archive SHA-256
+`72bd7f713ac13b9e24c3b95f15f6140443539b41756a73b3120d6250c300b270`), extracted
+into a fresh private directory and run unmodified. The host is shared with other
+jobs, so every sample passed a quiet gate and was accepted only if no compiler or
+linker process ran before or after it, the one-minute load average stayed below
+6 and the host CPU busy share over the measured window stayed below 25 %. The
+accepted Slint samples ran at a median load of 0.91 (0.45–5.88) and a median host
+busy share of 3.7 % (2.7–10.4 %); the accepted Tauri windows at 2.9–8.6 %. All 30
+X11 and 29 of 30 Wayland first attempts were accepted; the one rejected sample
+(Wayland, software, idle, run 3: a compiler started during the window) was
+repeated. An earlier pass of 2026-12-04 on a loaded host (no quiet X11 sample,
+6 of 30 quiet Wayland samples, median load 8.1 and 8.9) is superseded; its rows
+are kept in `previous-2026-12-04/` and are not used below.
+
+**Method.** Five runs per cell, the three renderers visited in a rotating order
+per run. Scenes: *idle* is a static 1000×700 window, 30 s of CPU read from
+`/proc` after a 2 s settle; *list* is a synthetic 5,000-row list scrolled by a
+Slint animation for one 12 s loop. *First frame* is the time from process start
+to the first completed frame. CPU is a percentage of one core. RSS and PSS come
+from `smaps_rollup` after the scene. Two private display sessions were used and
+neither touched the owner's session. **X11** is an authenticated Xvfb with no
+window manager; it has no GPU, so the GL renderers run on Mesa llvmpipe, which
+rasterises on the CPU inside the measured process. **Wayland** is a second,
+headless `gnome-shell` on its own bus and runtime directory, whose clients use
+the host's NVIDIA GPU through EGL (the binary logs the GL renderer string for each
+run). Skia is built offline only after its prebuilt binaries were fetched once
+and private `-dev` symlinks for freetype and fontconfig were added, so it stays a
+non-default feature. Medians are shown, with the range in parentheses. Tail
+values are per-run maxima: the median of the five per-run maxima is not the
+worst frame observed, which is the upper end of the range.
+
+| Renderer, display | First frame (ms) | Idle PSS (MB) | List: redraw rate (Hz) | List: interval p95 (ms) | List: CPU per redraw (ms) |
+|---|---:|---:|---:|---:|---:|
+| femtovg, X11 / llvmpipe | 119 (118–198) | 109 (108–109) | 62.4 (62.4–62.4) | 16.04 (16.04–16.04) | 9.25 (9.24–9.43) |
+| software, X11 | 78 (68–79) | 24 (23–24) | 62.4 (62.4–62.4) | 16.05 (16.04–16.05) | 1.32 (1.28–1.36) |
+| skia, X11 / llvmpipe | 307 (257–368) | 151 (150–152) | 62.3 (62.2–62.3) | 16.13 (16.12–16.14) | 9.84 (9.75–9.88) |
+| femtovg, Wayland / NVIDIA | 166 (156–168) | 82 (82–83) | 59.0 (0.6–60.0) | 16.86 (16.81–35.57) | 1.18 (1.07–12.50) |
+| software, Wayland | 78 (77–88) | 23 (23–23) | 60.0 (60.0–421.5) | 16.80 (0.02–16.81) | 1.40 (0.04–1.58) |
+| skia, Wayland / NVIDIA | 258 (247–288) | 138 (138–139) | 59.7 (0.9–59.8) | 16.82 (16.82–18.67) | 1.09 (1.06–9.17) |
+
+On Wayland, three of the fifteen list runs (the three renderers' run 4, one per
+renderer) are compositor artifacts: femtovg redrew at 0.6 Hz, skia at 0.9 Hz and
+software free-ran at 421.5 Hz, because the private headless compositor stopped
+(or never throttled) frame callbacks for that window. Those runs measure the
+compositor, not the renderer; they are kept in the ranges and the medians still
+describe the other four runs. An earlier Wayland pass without any pointer input
+showed the same stall for both GL renderers; the matrix therefore sends one click
+and a 2 px pointer wiggle during list runs. On the X11 list scene the per-run
+maximum frame interval had a median of 16.1 ms for femtovg (largest observed
+16.4), 16.2 ms for software (16.2) and 20.6 ms for skia (21.7); skia was the only
+renderer with an interval above 17 ms there. On Wayland the median per-run maxima
+were 35.2 ms (femtovg, largest 35.6), 18.9 ms (software, 19.6) and 36.8 ms (skia,
+50.8), including the artifact runs.
+
+**Idle CPU needs the right method.** The `--measure` mode of the binary polls with
+a 2 ms timer, so its idle CPU (0.57–0.77 % on X11 for every renderer, 0.43–0.63 %
+on Wayland) is mostly that timer. Run without `--measure` and read from `/proc`
+by a separate script (X11, five 30 s windows each), the static window used 0.00 %
+of a core with femtovg and software, and 0.13 % with skia (0.10–0.13). Without
+the harness the idle RSS was 137 MB for femtovg (47 threads, the llvmpipe
+workers), 29 MB for software (6 threads) and 179 MB for skia (12 threads).
+
+**Tauri baseline.** The extracted Dev archive's desktop and its own service ran on
+a private Xvfb (no GPU, so WebKitGTK composites in software) with a private session
+bus, home and Dev XDG roots, a disposable Git project and no engine. Two
+scenarios, five accepted runs each, medians with ranges. *Home* is the empty Home
+screen (no project, no task). *Seeded* is the checkout's `scripts/web-dev-seed.mjs`
+fixture, run unmodified against the service with the service stopped during
+seeding: three synthetic tasks of 1,200 transcript rows each. The script opens
+two of them with real pointer clicks and measures each for 30 s: *completed* is
+"Synthetic history 0" (finished, no animation) and *working* is "Synthetic
+history 1" (in the Working state, so its conversation ends in an animated
+"Working…" indicator). The service itself keeps the transcript paged; the page
+opens at the latest message.
+
+| Metric | Home | Seeded, completed task open | Seeded, working task open |
+|---|---|---|---|
+| Window mapped, after exec | 430 ms (429–576) | 435 ms (428–493) | same process start |
+| First non-blank frame, after exec | 535 ms (531–678) | 533 ms (530–600) | same process start |
+| Idle CPU, desktop plus WebKit web and network processes, 30 s | 0.30 % (0.27–0.30) | 7.2 % (6.9–7.3); 1.3 % desktop, 5.9 % web | 48.7 % (47.4–49.4); 5.6 % desktop, 43.1 % web |
+| Memory, the same three processes (RSS counts shared WebKitGTK and JavaScriptCore libraries more than once) | RSS 615 MB (615–615), PSS 401 MB (401–401) | RSS 657 MB (650–657), PSS 441 MB (435–443) | RSS 687 MB (675–687), PSS 473 MB (462–474) |
+| The service, a separate process | 1.03 % CPU (1.00–1.07), PSS 24.0 MB | 0.67 % CPU, PSS 45.2 MB | 0.13 % CPU, PSS 45.5 MB |
+
+The first-frame figures are polled through screen capture at about 100 ms
+granularity, so they are upper bounds, not an instrumented first paint. The
+mapped and first-frame times are the same process start for the two seeded views.
+The working indicator is the notable cost: with software compositing the spinner
+alone keeps the web process at 43 % of a core, about seven times the cost of the
+same transcript without it. This was measured on Xvfb without a GPU, so it
+reflects the software path, not a GPU desktop.
+
+**Scrolling the long conversation in the Tauri window.** WebKitGTK exposes no
+frame counters to a process outside the page, and the Dev build has no page
+telemetry hook, so the frame observation is a **measured in-window screen-capture
+proxy**, not instrumented page frame times. In the working-task view of the
+seeded fixture, `xdotool` sent real wheel events (X11 buttons 4 and 5) to the
+conversation column of the actual Tauri window while `ffmpeg` captured that
+column (1168×698 px, scaled to 292×200 gray) at a steady 60 Hz (capture
+interval p50 16.67 ms, largest 19.8 ms over 20 probes). The capture starts
+1 s before the first wheel event. That idle second finds every pixel that changes
+without input (an animated indicator); those pixels are masked from all later
+comparisons. A pair of consecutive capture frames counts as *moved* only if the
+later frame is the earlier frame shifted vertically (best shift within ±100
+analysis rows, matched with less than 0.6 times the error of the unshifted
+frames, unshifted difference above 0.05 gray levels), so text that changes in
+place or an indicator the mask missed does not count. A moved-frame interval is
+never below the 16.7 ms capture interval, and a frame produced between two
+captures is invisible. Each probe is a burst of wheel clicks: 120 clicks 25 ms
+apart up through the history, 120 clicks back down, and 240 clicks 8 ms apart up.
+A fourth probe per run is a **no-input control**: the same capture and duration
+without any wheel event. A probe counts only if it exited successfully and its
+analysis agrees with its expectation (a wheel probe must show scrolling, the
+control must not); otherwise the whole attempt is rejected and repeated. All 15
+accepted runs passed on their first attempt: 15 of 15 wheel probes scrolled the
+view (each had at least 116 moved frames and none showed a shifted pair in its idle
+second), and 5 of 5 controls showed none. Five runs, median (range) where a
+range is shown:
+
+| Wheel input | Changed-frame rate | Share of capture frames that changed | Changed interval p50 / p95 / p99 | Worst changed interval (median of five per-run worst; largest) | Intervals over 50 ms | Tree CPU while scrolling |
+|---|---:|---:|---|---|---:|---:|
+| up, 120 clicks, 25 ms | 55.9 Hz (54.6–57.5) | 0.93 (0.91–0.96) | 16.67 / 33.31 / 33.35 ms | 50 ms (largest 51) | 2 of 5 probes, one each | 61 % (60–65) |
+| down, 120 clicks, 25 ms | 55.6 Hz (55.0–57.2) | 0.93 (0.92–0.95) | 16.67 / 33.33 / 33.34 ms | 33 ms (largest 50) | 1 of 5 probes | 58 % (55–59) |
+| up, 240 clicks, 8 ms | 54.8 Hz (53.9–56.7) | 0.91 (0.90–0.95) | 16.67 / 33.33 / 33.36 ms | 50 ms (largest 67) | 3 of 5 probes (4 intervals) | 61 % (58–62) |
+| no input (control) | 0 moved frames in 5 of 5 | n/a | n/a | n/a | n/a | 50 % (45–52) |
+
+So, at the capture's 16.7 ms resolution, the view moved on a median of 91–93 % of
+capture frames between the first and last moved frame for every wheel input, mostly at
+16.7 ms spacing and with occasional 33 ms gaps (two captured frames' time). The
+longest gap in any probe was 67 ms (one probe); the 217–267 ms stall in every
+upward probe that an earlier pass of this measurement reported did not recur,
+and its cause was never isolated, so it should be treated as unexplained rather
+than as a property of the app. The proxy counts moved frames, not the cost of
+any single frame, and it does not show how much of a frame's time the app spent
+before the compositor produced it.
+
+Two observations limit what the animated working indicator contributes. With no
+input, the web process and the desktop used 45–52 % of a core (the indicator and
+the rest of the idle view), yet not a single captured frame of the conversation
+column changed (0 of about 420 frames in each of 5 controls, no animation mask
+needed). This is consistent with the indicator's pixel change staying below both
+the 0.05 gray-level frame threshold and the per-pixel mask threshold at the
+292×200 analysis size (an inference; the capture was not examined at full size). The
+wheel results therefore are not inflated by the indicator in this capture, but the
+control cannot show that the masking would have caught it: that is covered by a
+synthetic self-test (`.design-evidence/s01/perf/scripts/selftest-scroll.sh`),
+which shows that a spinner-only capture would have passed the earlier
+"more than 30 changed frames" criterion and is rejected by this one. The share of
+moved pairs whose best shift moves the content down is 0.54–0.59 for wheel up and
+0.33–0.43 for wheel down: a weak direction signal that agrees with the input, but
+the text column repeats a similar structure for each message, so it does not
+measure the scrolled distance. For reference, the container scroll gate of
+2026-11-10 (the same WebKitGTK 2.52.6, software GL, a 300-turn fake conversation
+of 5,939 DOM nodes, 1440×900; see [Scrolling, recorded](#scrolling-recorded))
+gave a wheel frame p50 of 16 ms, p95 of 18 ms and a worst frame of 21 ms over 182
+frames. The Slint list scene is a different workload (a linear animation over
+5,000 rows, no input) measured without a capture proxy, so no frame comparison
+between the two stacks is supported by these numbers; the Slint frame intervals
+are the window's own redraw intervals and the Tauri intervals are 60 Hz screen
+captures.
+
+**What the numbers support.**
+
+- On the GPU path (Wayland, NVIDIA) femtovg and skia cost about the same per
+  redraw (1.18 and 1.09 ms of CPU), and software costs 1.40 ms. On the no-GPU path
+  (X11, llvmpipe) software is about 7× cheaper than femtovg (1.32 against 9.25
+  ms); skia costs 9.84 ms and is the only renderer with a frame interval above
+  17 ms in the five quiet runs (per-run maximum up to 21.7 ms).
+- Startup is fastest with software (78 ms on both displays), then femtovg
+  (119–166 ms), then skia (258–307 ms). Idle memory follows the same order: PSS
+  23–24 MB, 82–109 MB, 138–151 MB.
+- The static Slint window used 0.00 % idle CPU with femtovg and software, against
+  0.30 % for the whole Tauri process tree on its empty Home screen. Idle PSS was
+  24 MB (software), 82–109 MB (femtovg) and 138–151 MB (skia), against 401 MB for
+  Tauri's three processes (435–474 MB with a 1,200-row transcript open). Those are
+  not equal screens: the Slint window has no data, no service connection and no
+  text-heavy content, and a populated Slint client will use more.
+- In the Tauri window an animated working indicator under software compositing
+  held the web and desktop processes at 49 % of a core, and the completed transcript view used
+  7 % of a core at rest (0.30 % on the empty Home screen). A native client should
+  budget its working indicator and any idle redraw explicitly.
+- Skia adds 12 MB to the binary, needs a network fetch of prebuilt libraries
+  when it is first built, and gave no frame-time or CPU advantage on the GPU path.
+
+**Proposed policy for the desktop client (not implemented in the skeleton).** Use
+femtovg as the default renderer, and select the Slint software renderer when the
+GL context is a software rasteriser (the GL renderer string contains `llvmpipe`)
+or cannot be created, for example in a virtual machine or over a remote session.
+The skeleton does not do this yet: it honours an explicit `--renderer` choice,
+and Slint's own fallback applies only when renderer creation fails, not when GL
+initialisation succeeds on llvmpipe, so the port has to add the check. Both
+renderers are in the default build, so the offline `--locked` build and the
+binary stay at 28.9 MB. Do not make skia a default feature. For Android, these desktop numbers do not decide the
+renderer: the Android spike APK was built with Skia and needed a libc++ shim, and
+femtovg and the software renderer were not measured on a device.
+
+**Not measured.** Rendering on a real GPU under X11; a scale factor above 1 or a
+larger window (the software renderer's cost grows with pixel count); the Concept E
+screens, text-heavy content and keystroke-to-glyph latency; instrumented page frame
+times in the Tauri window (only the capture proxy above exists) and the Tauri
+window on a GPU desktop; Android frame times for any renderer; power use. The raw
+rows, scripts, logs and screenshots are in the git-ignored
+`.design-evidence/s01/perf/` directory (`results`, `logs`, `scripts` and a README
+that lists the commands); `results/tauri-evidence.txt` records the archive,
+binary and fixture hashes, and the rejected samples are in the `*-rejected.csv`
+files.

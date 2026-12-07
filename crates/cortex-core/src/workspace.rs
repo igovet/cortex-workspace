@@ -346,11 +346,28 @@ fn saved_settings(options: &Value) -> CoreResult<Option<Value>> {
 
 /// Batch-created sprint members can inherit mode and language even when no
 /// model was selected. Owner draft settings still use the full wire schema.
+/// A member the runtime routes automatically but found no covering route for yet
+/// also keeps its automatic origin and declared complexity (`sprintRoute`, the
+/// `SprintRouteSettings` contract), so Start decides its route on the holds then in
+/// force; the owner's explicit choices never carry it.
 fn sprint_member_defaults(options: &Value) -> CoreResult<Option<&Value>> {
     let Some(settings) = options.get("sprintMemberDefaults") else {
         return Ok(None);
     };
-    if !settings.as_object().is_some_and(|fields| fields.len() == 2)
+    let route = settings.get("sprintRoute");
+    // An Auto sprint hands each member `coordinator` (mode `auto`, the strategy the
+    // sprint coordinator picked for it): the runtime then resolves the member's model
+    // at Start, exactly as for an Auto task.
+    let auto = settings.get("coordinator");
+    let fields = settings.as_object().map_or(0, |fields| fields.len());
+    if fields != 2 + usize::from(route.is_some()) + usize::from(auto.is_some())
+        || route.is_some_and(|route| {
+            workspace_protocol::validate("SprintRouteSettings", route).is_err()
+        })
+        || auto.is_some_and(|auto| {
+            auto["mode"] != "auto"
+                || workspace_protocol::validate("CoordinatorSettings", auto).is_err()
+        })
         || !matches!(
             settings["mode"].as_str(),
             Some("development" | "guarded" | "auto")

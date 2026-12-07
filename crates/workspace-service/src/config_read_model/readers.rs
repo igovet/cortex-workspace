@@ -1,7 +1,7 @@
 //! Completed connection/MCP metadata and advisory usage/context producers.
 //! No revalidation write, engine credential read, quota lock, CLI run or authorization.
 use super::{parse_connections, settings_view, usage_windows, ConfigurationReader, ENGINES};
-use crate::native_routes::{codex_quota, read_bytes};
+use crate::native_routes::{codex_quota_at, read_bytes};
 use cortex_core::{CoreError, CoreResult};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -156,7 +156,8 @@ impl ConfigurationReader {
                             diagnostics.push(diagnostic(id, "quota_cache", "cache_unavailable"));
                             json!({})
                         });
-                        let windows = codex_quota(&self.environment, id, &home, &cache);
+                        // The flat view is the newest usable scope, cache included.
+                        let windows = codex_quota_at(&self.environment, id, &home, &cache, now);
                         usage_windows(engine, &windows, now)
                     }
                     None => {

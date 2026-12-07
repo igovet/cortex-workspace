@@ -1,6 +1,13 @@
-import type { AuxiliaryModelChoice, AuxiliaryModelOverrides } from "@cortex/workspace-contract";
+import type { AuxiliaryModelChoice, AuxiliaryModelOverrides, AvailabilityRule, AvailabilityWindow, CoordinatorSettings, ModelAvailability } from "@cortex/workspace-contract";
 
-export type { AuxiliaryModelChoice, AuxiliaryModelOverrides };
+export type { AuxiliaryModelChoice, AuxiliaryModelOverrides, AvailabilityRule, AvailabilityWindow, CoordinatorSettings, ModelAvailability };
+/** A provider Settings offers availability rules for: an engine, or one OpenCode provider (`opencode/nexum`), with its enabled models. */
+export type AvailabilityProvider = { provider: string; engine: EngineKey; models: { model: string; unlimited: boolean; open: boolean }[] };
+/** One plan-limited connection's weekly limit and what routing makes of it. Percentages are of the weekly limit. */
+export type PaceRow = {
+  engine: EngineKey; connection: string; window: string; used: number; remaining: number; resetsAt: number; daysLeft: number; dailyBudget: number;
+  expectedDaily: number; observedDays: number | null; enoughToday: boolean; lastsUntilReset: boolean; recommendation: "use_plan" | "prefer_unlimited"; recent: { date: string; used: number }[];
+};
 export type Connection = "connected" | "disconnected";
 export type EngineId = "claude" | "codex" | "opencode";
 export type PairedDevice = { id: string; name: string; paired: string; lastSeen: string | null };
@@ -50,6 +57,8 @@ export type RouteDefault = { routeId: string; connectionId: string; model: strin
 export type UserDefaults = {
   coordinator: CoordinatorChoice | null; routeDefault: RouteDefault | null; language: TaskSettings["language"]; mode: TaskSettings["mode"]; checkout: "worktree" | "main";
   ceiling: Ceiling; preserved: string[];
+  /** Auto as the coordinator of every new task, kept instead of a concrete model. Workspace-owned; absent when a concrete model is the default. */
+  autoCoordinator?: CoordinatorSettings | null;
 };
 export type McpEnv = { name: string; stored: boolean; action: SecretAction; value: string };
 export type McpTool = { name: string; description: string; hint: "read" | "destructive" | null };
@@ -68,7 +77,7 @@ export type McpServer = {
 export type ProjectMcp = { servers: McpServer[]; overrides: Record<string, boolean>; problem?: string };
 export type SecretAction = "keep" | "replace" | "remove";
 export type RoleAccess = "writing" | "read_only" | "consultant";
-export type Surfaces = { routing: RoutingRules; user_defaults: UserDefaults; mcp_servers: McpServer[]; auxiliary_models?: AuxiliaryModelOverrides };
+export type Surfaces = { routing: RoutingRules; user_defaults: UserDefaults; mcp_servers: McpServer[]; auxiliary_models?: AuxiliaryModelOverrides; model_availability?: ModelAvailability };
 export type SurfaceKey = keyof Surfaces | "project_ceiling";
 export type McpPolicy = Omit<McpServer, "command" | "args" | "env" | "handTools" | "unsupportedKeys" | "problem" | "containment">;
 /** A profile never holds project settings, MCP commands, arguments, environment or credentials. */
@@ -83,10 +92,11 @@ export type PresetDifference = { id: string; file: string; path: string; kind: "
 export type PresetReviewBasis = { shippedRevision: string; revisions: { routing: string; user_defaults: string } };
 export type PresetReview = { state: "none" | "review" | "reviewed" | "comparison"; entries: PresetDifference[]; total: number; revisions?: { routing: string; user_defaults: string }; shippedRevision?: string; problem?: string };
 export type MachineConfig = {
-  revisions: Record<Exclude<SurfaceKey, "auxiliary_models">, number> & Partial<Record<"auxiliary_models", number>>; surfaces: Surfaces; projects: Record<string, { routing?: RoutingRules; ceiling?: Ceiling; mcp?: ProjectMcp; revisions?: Partial<Record<SurfaceKey,number>> }>;
+  revisions: Record<Exclude<SurfaceKey, "auxiliary_models" | "model_availability">, number> & Partial<Record<"auxiliary_models" | "model_availability", number>>; surfaces: Surfaces; projects: Record<string, { routing?: RoutingRules; ceiling?: Ceiling; mcp?: ProjectMcp; revisions?: Partial<Record<SurfaceKey,number>> }>;
   active: string | null; interrupted: boolean; unavailable: string | null; profiles: Profile[];
   presetReview?: PresetReview;
   auxiliaryModels?: { options: (Pick<AuxiliaryModelChoice, "engine" | "model"> & { efforts: AuxiliaryModelChoice["effort"][] })[]; automatic: AuxiliaryModelChoice | null; problem?: string };
+  modelAvailability?: { providers: AvailabilityProvider[]; pace: PaceRow[]; problem?: string };
   catalogue: Record<EngineKey, EngineCatalogue>; quotaObserved: Record<EngineKey, { window: string; percent: number; windowMinutes?: number; connectionId?: string }[]>;
   mcpObserved: Record<string, McpObservation>; setup: Record<EngineKey, EngineSetup>; files: ConfigFiles;
 };
@@ -239,6 +249,8 @@ export type Task = {
   orchestrationWaits?: { node: string | null; revision: number; assignmentRef: string | null; reason: string; nextActor: string; resumeWhen: string; recheckAt?: string | null }[];
   /** Confirmed runtime route, separate from editable task settings. */
   coordinatorRoute?: { model: string; effort: string } | null;
+  /** Adaptive Auto: the task's coordinator mode and the route the runtime resolved for it, with why. Display only. */
+  coordinatorResolution?: CoordinatorResolution | null;
   /** The owner's `deny-write` paths in force for this task (runtime facts), with when each was set; Remove lifts one. */
   writeDenials?: { path: string; setAt: number | null }[];
   /** What the task spent and since when it has made no progress, as the machine read them from its runtime records. */
@@ -265,7 +277,24 @@ export type TaskSpend = {
   authIncident?: { engine: EngineKey; model?: string | null; connectionId?: string | null; at: number } | null;
 };
 /** The route and access of one task. Machine defaults fill a new task; changing them here never touches other tasks. */
-export type TaskSettings = { model: string; effort: string; mode: "development" | "guarded" | "auto"; language: "auto" | "en" | "ru" };
+export type TaskSettings = { model: string; effort: string; mode: "development" | "guarded" | "auto"; language: "auto" | "en" | "ru"; coordinator?: CoordinatorSettings };
+/** One runtime move of an Auto coordinator to another effort or model, as the runtime recorded it. */
+export type CoordinatorEscalation = { kind: string | null; trigger: string | null; requestedBy: string | null; reason: string | null; from: { model: string | null; effort: string | null }; to: { model: string | null; effort: string | null } };
+/**
+ * What Adaptive Auto chose for a task's coordinator, read from the runtime's records: the mode, and (once resolved) the
+ * classification, the difficulty tier and target effort, and the selected route with the rule that decided it. Every field
+ * is optional because an older or partial record may lack it; nothing here is authority.
+ */
+export type CoordinatorResolution = {
+  mode: "auto"; strategy: CoordinatorSettings["strategy"]; adaptiveEscalation: boolean;
+  resolution: {
+    source: string | null; strategy: string | null;
+    intent: string | null; confidence: number | null; reasonCodes: string[]; origin: string | null;
+    tier: string | null; targetEffort: string | null; capped: boolean;
+    selection: { engine: string | null; model: string | null; effort: string | null; tier: string | null; guard: string | null; decidedBy: string | null; costBasis: string | null; sufficient: boolean | null; usedPercent: number | null; creditCovered: boolean; candidates: number | null; history: string | null } | null;
+  } | null;
+  escalations: CoordinatorEscalation[];
+};
 export type PlanComplexity = "low" | "normal" | "high";
 /** `complexity` lets the runtime pick a tier and model for the task when the sprint names no model. */
 export type PlanItem = { key: string; description: string; dependsOn: string[]; checkout?: CheckoutChoice; title?: string; acceptance?: string; complexity?: PlanComplexity };
@@ -466,7 +495,8 @@ export type Message = {
   /** File names only. Nothing here reads a file. */
   attachments?: AttachmentInput[]; mock?: true;
 };
-export type PlanNode = { id: string; title: string; who: string; roleLabel?: string; competencies?: string[]; workerId: string | null };
+/** One accepted plan step. `title` is the node's whole objective; `scope` and `dependencies` (node ids) arrive with a live plan. */
+export type PlanNode = { id: string; title: string; who: string; roleLabel?: string; competencies?: string[]; scope?: string[]; dependencies?: string[]; workerId: string | null };
 /** What the runtime's stop question names that the desktop can open: the task holding the files, the review report, the denied path. */
 export type DecisionTarget = { kind: "task"; taskId: string; title: string } | { kind: "report"; reportId: string; role: string } | { kind: "rule"; path: string };
 export type Decision = {

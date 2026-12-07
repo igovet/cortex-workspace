@@ -188,6 +188,26 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             }
         }));
     }
+    if role == "coordinator" {
+        tools.push(json!({
+            "name":"coordinator_route_request",
+            "title":"Request a stronger coordinator route",
+            "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
+            "description":"Ask the runtime to run this task's coordinator on a more capable route from your next turn on: a higher effort, another model, or a higher tier. Use it when the work proves clearly harder than it first looked: much wider than described, contradictory worker results, an architectural problem, or plan refusals you cannot resolve at this level. You only request; the runtime decides against the owner's policy, the task's escalation setting, allowed tiers and efforts, provider limits and cost, and answers at once with accepted or refused and a code. A route never changes in the middle of a turn: after an accepted answer, record your progress in the task and end the turn, and the next turn starts on the new route from the retained task state. A task whose coordinator the owner chose explicitly is never changed.",
+            "inputSchema":{"type":"object","additionalProperties":false,
+                "required":["request_key","target","reason"],
+                "properties":{
+                    "request_key":{"type":"string","minLength":1,"maxLength":128,"description":"Stable key for this request. Reuse it only to replay the same call."},
+                    "target":{"type":"string","enum":["effort","model","tier"],"description":"effort: the same model at a higher effort. model: a different, more capable model. tier: the tier named by target_tier."},
+                    "target_tier":{"type":"string","enum":["standard","deep","flagship"],"description":"Required with target tier and omitted otherwise. flagship is the Frontier tier."},
+                    "reason":{"type":"string","minLength":1,"maxLength":1000,"description":"One or two English sentences saying what you learned that the first assessment did not know."},
+                    "evidence":{"type":"array","minItems":1,"maxItems":8,"description":"Exact published report ids or worker result references that show why. Required for the flagship tier and for a repeated model or tier request.",
+                        "items":{"type":"string","minLength":1,"maxLength":256}}
+                },
+                "allOf":[{"if":{"properties":{"target":{"const":"tier"}}},"then":{"required":["target_tier"]}}]
+            }
+        }));
+    }
     if role == "coordinator" && stage == Some("handoff") {
         tools.retain(|t| {
             t["name"] == "handoff_retry"
@@ -276,11 +296,25 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
         let role = &mut node["properties"]["role"];
         *role = json!({"type":"string","minLength":1,"maxLength":80,
             "description":"Use explorer or general for new nodes or role changes. An existing node may keep its exact role from the steering snapshot."});
+        // A targeted upsert never carries routing: the runtime keeps an existing
+        // node's routing and gives fresh nodes automatic routing, and refuses any
+        // explicit routing field (`active_plan_routing_locked`). Close the item
+        // schema so the advertised shape matches what the runtime accepts.
         let mut upsert_node = node.clone();
-        upsert_node["required"]
-            .as_array_mut()
-            .ok_or(Error::Forbidden)?
-            .retain(|field| field != "model");
+        {
+            let forbidden = ["complexity", "work_kind", "provider", "model", "model_reason"];
+            upsert_node["required"]
+                .as_array_mut()
+                .ok_or(Error::Forbidden)?
+                .retain(|field| !forbidden.iter().any(|name| field == name));
+            let properties = upsert_node["properties"]
+                .as_object_mut()
+                .ok_or(Error::Forbidden)?;
+            for name in forbidden {
+                properties.remove(name);
+            }
+            upsert_node["additionalProperties"] = json!(false);
+        }
         plan["properties"]["outcomes"]["description"] = json!("Keep every previous outcome with its original id and statement. You can omit the statement for a known id. A dropped or rewritten outcome refuses the whole amendment; repeating a refused amendment does not apply it. Prefer targeted changes to carry prior outcomes automatically.");
         let mut outcome = plan["properties"]["outcomes"]["items"].clone();
         outcome["required"] = json!(["id", "statement"]);
@@ -771,6 +805,80 @@ fn coordinator_chooses_release_verification_itself() {
 }
 
 #[test]
+fn the_coordinator_requests_a_stronger_route_and_the_runtime_decides() {
+    let tools = catalogue("coordinator", None, None).unwrap();
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == "coordinator_route_request")
+        .unwrap();
+    let schema = &tool["inputSchema"];
+    let ok = json!({"request_key":"k","target":"effort","reason":"Wider than described."});
+    assert!(validate(schema, &ok).is_ok());
+    let tier = json!({"request_key":"k","target":"tier","target_tier":"deep",
+        "reason":"Cross-module.","evidence":["r_0123456789ab"]});
+    assert!(validate(schema, &tier).is_ok());
+    // An unknown tier, target or evidence list is refused. (The runtime itself refuses
+    // a tier request without target_tier, or a target_tier with another target.)
+    assert!(validate(
+        schema,
+        &json!({"request_key":"k","target":"tier","target_tier":"light","reason":"x"})
+    )
+    .is_err());
+    assert!(validate(schema, &json!({"request_key":"k","target":"max","reason":"x"})).is_err());
+    assert!(validate(schema, &json!({"request_key":"k","target":"model"})).is_err());
+    assert!(validate(
+        schema,
+        &json!({"request_key":"k","target":"model","reason":"x","evidence":[]})
+    )
+    .is_err());
+    assert!(validate(
+        schema,
+        &json!({"request_key":"k","target":"model","reason":"x","model":"opus"})
+    )
+    .is_err());
+    // The tool is the coordinator's alone, and never part of a narrowed stage.
+    for stage in [Some("active_steering"), Some("handoff"), Some("peer_coordination")] {
+        let narrowed = catalogue("coordinator", None, stage).unwrap();
+        assert!(
+            !narrowed.iter().any(|t| t["name"] == "coordinator_route_request"),
+            "{stage:?}"
+        );
+    }
+    let worker = catalogue("worker", Some("worker-general"), None).unwrap();
+    assert!(!worker.iter().any(|t| t["name"] == "coordinator_route_request"));
+}
+
+/// First-attempt success: the plan tool ships a complete valid call whose outcome is
+/// covered by a task's `delivers`, and says so where the model reads the contract.
+#[test]
+fn plan_submit_advertises_a_valid_example_that_covers_its_outcomes() {
+    let tools = catalogue("coordinator", None, None).unwrap();
+    let tool = tools.iter().find(|t| t["name"] == "plan_submit").unwrap();
+    let example = &tool["inputSchema"]["examples"][0];
+    assert!(validate(&tool["inputSchema"], example).is_ok());
+    let plan = &example["plan"];
+    for outcome in plan["outcomes"].as_array().unwrap() {
+        assert!(
+            plan["tasks"].as_array().unwrap().iter().any(|task| task["delivers"]
+                .as_array()
+                .is_some_and(|ids| ids.contains(&outcome["id"]))),
+            "example outcome {} is not delivered",
+            outcome["id"]
+        );
+    }
+    let description = tool["description"].as_str().unwrap();
+    assert!(description.contains("every id in plan.outcomes appears in some task's delivers"));
+    let delivers = plan["tasks"][0]["delivers"].clone();
+    assert!(delivers.is_array());
+    let property = &tool["inputSchema"]["properties"]["plan"]["properties"]["tasks"]["items"]
+        ["properties"]["delivers"]["description"];
+    assert!(property
+        .as_str()
+        .unwrap()
+        .contains("Every outcome of the plan must be named by at least one task here"));
+}
+
+#[test]
 fn release_verification_does_not_depend_on_the_handoff_stage() {
     let has = |stage: Option<&str>, name: &str| {
         catalogue("coordinator", None, stage)
@@ -805,6 +913,22 @@ fn live_steering_advertises_targeted_changes_without_promising_replan_fallback()
         validate(schema, &args).is_ok(),
         "targeted changes may omit routing"
     );
+    // The targeted item schema is closed and never exposes routing fields, so
+    // each one the runtime refuses is also rejected before the call is sent.
+    let item = &schema["properties"]["changes"]["properties"]["upsert_tasks"]["items"];
+    assert_eq!(item["additionalProperties"], false);
+    for field in ["complexity", "work_kind", "provider", "model", "model_reason"] {
+        assert!(item["properties"].get(field).is_none(), "{field} advertised");
+        assert!(
+            !item["required"].as_array().unwrap().iter().any(|f| f == field),
+            "{field} required"
+        );
+        let mut routed = args.clone();
+        routed["changes"]["upsert_tasks"][0][field] = json!("high");
+        assert!(validate(schema, &routed).is_err(), "{field} accepted");
+    }
+    // The documented example validates as written.
+    assert!(validate(schema, &tool["inputSchema"]["examples"][0]).is_ok());
     args["changes"]["add_outcomes"][0] = json!({"id":"followup"});
     assert!(validate(schema, &args).is_err());
     args["changes"] = json!({});

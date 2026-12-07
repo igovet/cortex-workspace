@@ -12,4 +12,7 @@ async fn main() {
         eprintln!("cortex MCP relay refused");
         std::process::exit(65)
     }
+    // Exit here: dropping the runtime would wait for the blocking stdin read, which
+    // only ends when the engine closes its pipe, and the engine waits for this relay.
+    std::process::exit(0)
 }

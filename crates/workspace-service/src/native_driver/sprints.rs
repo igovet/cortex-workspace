@@ -314,6 +314,9 @@ fn start_reason(code: &str) -> String {
         "maintenance_busy" => {
             "Maintenance was running when the queue tried to start this task."
         }
+        "auto_route_unavailable" => {
+            "No allowed coordinator route covers this task's declared complexity right now. The queue decides again when a route is available, or edit the task to choose a model yourself."
+        }
         "service_stopping" | "native_host_closed" => {
             "The service was stopping when the queue tried to start this task."
         }
@@ -1547,6 +1550,9 @@ struct Slot {
     last: Option<tokio::time::Instant>,
     live: bool,
     pending: bool,
+    /// When the live re-check of this project's unconfirmed session exits is next owed
+    /// (its own backoff), so the pass that settles an exit is not left to the safety tick.
+    recheck: Option<tokio::time::Instant>,
 }
 impl Schedule {
     /// The projects that exist now: a new one is due at once, a gone one is forgotten.
@@ -1589,6 +1595,10 @@ impl Schedule {
             if slot.live && slot.last.is_some_and(|at| now >= at + SAFETY_TICK) {
                 slot.pending = true;
             }
+            if slot.recheck.is_some_and(|at| now >= at) {
+                slot.recheck = None;
+                slot.pending = true;
+            }
             if slot.pending && slot.last.is_none_or(|at| now >= at + PASS_FLOOR) {
                 slot.pending = false;
                 due.push(name.clone());
@@ -1601,6 +1611,42 @@ impl Schedule {
         if let Some(slot) = self.projects.get_mut(project) {
             slot.last = Some(now);
             slot.live = live;
+            slot.recheck = None;
+        }
+    }
+    /// A pass of `project` ended at `now` and the recovery re-check of its unconfirmed
+    /// session exits names `recheck` as its next deadline (`None`: nothing unconfirmed).
+    /// The project is passed then, not only on the next safety tick. The runtime keeps a
+    /// deadline until a scan settles or advances it, so a deadline that is reported is
+    /// still owed. What the scheduler needs is the pass outcome, not the clock:
+    ///
+    /// - A successful pass (`succeeded`) owes the re-check whether its deadline is still
+    ///   ahead or expired while the pass ran (the pass began before it, so recovery
+    ///   correctly did not scan). It is passed again at the deadline, and never sooner than
+    ///   `PASS_FLOOR` after this pass: `max(deadline, now + PASS_FLOOR)`.
+    /// - A failed pass keeps only a deadline still ahead. One already expired is the
+    ///   deadline the pass was woken for, left behind because the pass failed before the
+    ///   re-check advanced it. Rearming that instant would make the pass floor the retry
+    ///   interval under a persistent store error; the project is left to the safety tick
+    ///   (a failed pass counts as live) like any other failed pass.
+    pub(crate) fn after_pass(
+        &mut self,
+        project: &str,
+        live: bool,
+        recheck: Option<std::time::Instant>,
+        succeeded: bool,
+        now: tokio::time::Instant,
+    ) {
+        self.passed(project, live, now);
+        let owed = recheck.map(tokio::time::Instant::from_std).and_then(|at| {
+            if succeeded {
+                Some(at.max(now + PASS_FLOOR))
+            } else {
+                (at > now).then_some(at)
+            }
+        });
+        if let Some(slot) = self.projects.get_mut(project) {
+            slot.recheck = owed;
         }
     }
     /// When the loop must look again without any wake: a deferred wake past its floor, or a
@@ -1608,14 +1654,34 @@ impl Schedule {
     pub(crate) fn next(&self) -> Option<tokio::time::Instant> {
         self.projects
             .values()
-            .filter_map(|slot| match (slot.pending, slot.live, slot.last) {
-                (true, _, None) => Some(tokio::time::Instant::now()),
-                (true, _, Some(at)) => Some(at + PASS_FLOOR),
-                (false, true, Some(at)) => Some(at + SAFETY_TICK),
-                _ => None,
+            .filter_map(|slot| {
+                let base = match (slot.pending, slot.live, slot.last) {
+                    (true, _, None) => Some(tokio::time::Instant::now()),
+                    (true, _, Some(at)) => Some(at + PASS_FLOOR),
+                    (false, true, Some(at)) => Some(at + SAFETY_TICK),
+                    _ => None,
+                };
+                [base, slot.recheck].into_iter().flatten().min()
             })
             .min()
     }
+}
+/// Records the end of one pass of `project` in the schedule: whether it has a sprint in
+/// motion (a failed pass counts as live: it is looked at again on the safety tick, never
+/// dropped) and when the runtime's own re-check of its unconfirmed session exits next
+/// falls due, so a settled exit continues its task at that backoff and not on the next
+/// safety tick.
+pub(crate) fn finish_pass(
+    schedule: &mut Schedule,
+    project: &str,
+    runtime: &Runtime,
+    outcome: io::Result<bool>,
+    jobs_live: bool,
+    now: tokio::time::Instant,
+) {
+    let succeeded = outcome.is_ok();
+    let live = outcome.unwrap_or(true) || jobs_live;
+    schedule.after_pass(project, live, runtime.exit_recheck_due(), succeeded, now);
 }
 /// A service event that can move a sprint on: a runtime task change of that project.
 fn task_event(event: &Value) -> Option<&str> {
@@ -1694,6 +1760,118 @@ mod schedule_tests {
         assert_eq!(s.due(last + SAFETY_TICK), vec!["r".to_owned()]);
     }
     #[test]
+    fn an_unconfirmed_exit_recheck_is_passed_when_due_not_on_the_safety_tick() {
+        let mut s = Schedule::default();
+        s.known(["p"]);
+        let now = tokio::time::Instant::now();
+        assert_eq!(s.due(now), vec!["p".to_owned()]);
+        let due = now + Duration::from_secs(15);
+        s.after_pass("p", true, Some(due.into_std()), true, now);
+        assert_eq!(
+            s.next(),
+            Some(due),
+            "the re-check falls due before the safety tick"
+        );
+        assert!(s.due(due - Duration::from_millis(1)).is_empty());
+        assert_eq!(s.due(due), vec!["p".to_owned()]);
+        // A pass ends the owed re-check; its own backoff names the next one.
+        s.after_pass("p", true, None, true, due);
+        assert_eq!(s.next(), Some(due + SAFETY_TICK));
+        // Nothing unconfirmed: no timer beyond the ordinary ones.
+        s.after_pass("p", true, None, true, due);
+        assert_eq!(s.next(), Some(due + SAFETY_TICK));
+        // A project with nothing in motion and nothing unconfirmed has no timer at all.
+        s.after_pass("p", false, None, true, due);
+        assert_eq!(s.next(), None, "no extra wake when nothing is unconfirmed");
+    }
+    #[test]
+    fn a_failed_pass_never_rearms_an_expired_recheck_deadline() {
+        let mut s = Schedule::default();
+        s.known(["p"]);
+        let now = tokio::time::Instant::now();
+        assert_eq!(s.due(now), vec!["p".to_owned()]);
+        let first = now + Duration::from_secs(15);
+        s.after_pass("p", true, Some(first.into_std()), true, now);
+        assert_eq!(s.due(first), vec!["p".to_owned()]);
+        // The pass woken for that deadline failed before the re-check moved it: the
+        // runtime still reports the instant it was woken for, now expired.
+        let failed = first + PASS_FLOOR;
+        s.after_pass("p", true, Some(first.into_std()), false, failed);
+        assert_eq!(
+            s.next(),
+            Some(failed + SAFETY_TICK),
+            "the failure fallback is the safety tick, not an immediate wake"
+        );
+        // A persistent store error: every failed pass leaves the project to the safety
+        // tick, so the retries are exactly as far apart as before the re-check timer.
+        let mut at = failed;
+        for _ in 0..4 {
+            assert!(s
+                .due(at + SAFETY_TICK - Duration::from_millis(1))
+                .is_empty());
+            at += SAFETY_TICK;
+            assert_eq!(s.due(at), vec!["p".to_owned()]);
+            s.after_pass("p", true, Some(first.into_std()), false, at);
+            assert_eq!(s.next(), Some(at + SAFETY_TICK));
+        }
+        // A deadline still ahead is kept, and a later successful re-check settles.
+        let ahead = at + Duration::from_secs(30) - Duration::from_secs(10);
+        s.after_pass("p", true, Some(ahead.into_std()), false, at);
+        assert_eq!(s.next(), Some(ahead));
+        assert_eq!(s.due(ahead), vec!["p".to_owned()]);
+        s.after_pass("p", false, None, true, ahead);
+        assert_eq!(s.next(), None, "settled: nothing owed any more");
+    }
+    /// A pass that began just before the owed deadline (recovery correctly did not scan)
+    /// and ended after it still owes the re-check: it is passed again at the pass floor,
+    /// not on the 30-second safety tick. A failed pass in the same timing keeps the
+    /// safety-tick fallback.
+    #[test]
+    fn a_successful_pass_crossing_the_recheck_deadline_keeps_it_owed_at_the_pass_floor() {
+        let at_end = |ok: bool, deadline_after_start: Duration, took: Duration| {
+            let mut s = Schedule::default();
+            s.known(["p"]);
+            let start = tokio::time::Instant::now();
+            assert_eq!(s.due(start), vec!["p".to_owned()]);
+            let deadline = start + deadline_after_start;
+            let end = start + took;
+            s.after_pass("p", true, Some(deadline.into_std()), ok, end);
+            (s, end, deadline)
+        };
+        let ms = Duration::from_millis;
+        // Began 1 ms before the deadline, ran 500 ms: the deadline expired during the pass.
+        let (mut s, end, deadline) = at_end(true, ms(1), ms(501));
+        assert!(deadline < end);
+        assert!(s.next().unwrap() <= end + PASS_FLOOR);
+        assert_eq!(s.next(), Some(end + PASS_FLOOR));
+        assert!(s.due(end + PASS_FLOOR - ms(1)).is_empty(), "never inside the floor");
+        assert_eq!(s.due(end + PASS_FLOOR), vec!["p".to_owned()]);
+        // The later successful re-check settles it and clears the deadline.
+        s.after_pass("p", false, None, true, end + PASS_FLOOR);
+        assert_eq!(s.next(), None, "settled: nothing owed any more");
+        // The failed pass in the same timing falls back to the safety tick.
+        let (s, end, _) = at_end(false, ms(1), ms(501));
+        assert_eq!(s.next(), Some(end + SAFETY_TICK));
+        // A deadline that falls inside the floor after the pass is held to the floor.
+        let (s, end, deadline) = at_end(true, ms(600), ms(500));
+        assert!(deadline > end && deadline < end + PASS_FLOOR);
+        assert_eq!(s.next(), Some(end + PASS_FLOOR));
+        // A deadline beyond the floor is kept exactly, for either outcome.
+        for ok in [true, false] {
+            let (s, _, deadline) = at_end(ok, Duration::from_secs(15), ms(500));
+            assert_eq!(s.next(), Some(deadline));
+        }
+        // Control: nothing owed. A live project waits for the safety tick, an idle one for nothing.
+        let mut s = Schedule::default();
+        s.known(["p"]);
+        let now = tokio::time::Instant::now();
+        assert_eq!(s.due(now), vec!["p".to_owned()]);
+        s.after_pass("p", true, None, true, now);
+        assert_eq!(s.next(), Some(now + SAFETY_TICK));
+        s.after_pass("p", false, None, true, now);
+        assert_eq!(s.next(), None);
+    }
+    #[test]
     fn only_runtime_task_changes_count_as_task_events() {
         let delta = |kind: &str| json!({"type":"native_delta","projectId":"p","batch":{"changes":[{"kind":kind}]}});
         assert_eq!(task_event(&delta("task")), Some("p"));
@@ -1748,12 +1926,15 @@ impl Service {
             for (project, runtime) in native.iter().filter(|(k, _)| due.contains(k)) {
                 let first = seen.insert(project.clone());
                 // One project's unreadable state must not stop the others; it is looked at again on the safety tick.
-                let live = self
-                    .sprint_pass(project, runtime, &mut jobs, first)
-                    .await
-                    .unwrap_or(true)
-                    || jobs.0.keys().any(|(p, _)| p == project);
-                schedule.passed(project, live, tokio::time::Instant::now());
+                let outcome = self.sprint_pass(project, runtime, &mut jobs, first).await;
+                finish_pass(
+                    &mut schedule,
+                    project,
+                    runtime,
+                    outcome,
+                    jobs.0.keys().any(|(p, _)| p == project),
+                    tokio::time::Instant::now(),
+                );
             }
             let next = schedule.next();
             tokio::select! {
@@ -2532,6 +2713,12 @@ impl Service {
                 "effort":settings["effort"].as_str().unwrap_or(""),
                 "mode":settings["mode"].as_str().filter(|m| cortex_core::access::MODES.contains(m)).unwrap_or("guarded"),
                 "language":settings["language"].as_str().filter(|l| matches!(*l, "auto" | "en" | "ru")).unwrap_or("auto")});
+            // An Auto sprint plans on the coordinator Auto resolves at Start (the saved
+            // model stays its manual fallback), like an Auto task.
+            let auto = &settings["coordinator"];
+            if auto["mode"] == "auto" && workspace_protocol::validate("CoordinatorSettings", auto).is_ok() {
+                payload["settings"]["coordinator"] = auto.clone();
+            }
         }
         let request = format!("sprint-planning-{}", crate::identity()?);
         let created = runtime

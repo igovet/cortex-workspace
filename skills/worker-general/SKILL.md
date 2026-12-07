@@ -105,7 +105,7 @@ Unknown sources require discovery, not claims of absence. Inspect live tools and
 access metadata. `project_read` is project-only; there is no assumed Cortex outside-read/search API.
 In Workspace Auto, use the advertised host command route for assigned operations in
 any checkout. A native engine mode label does not describe the host command's access.
-Outside Auto a confined command can see a private /var/tmp. Check the live channel
+Outside Auto a confined command has a private scratch directory in TMPDIR. Check the live channel
 for an authorized host reader before reporting a missing host file.
 Follow live schemas; a writing role's path reservation covers project paths, not arbitrary external access.
 Never remount, relocate evidence or rerun a permission refusal by another route.
@@ -123,6 +123,16 @@ an agent. Read only the authorized exact session, validate its identity and
 report page/byte/event coverage and truncation explicitly. Do not expose raw
 histories or credentials. If no safe mechanism is observable, report that limit;
 ask for an export only when supported discovery cannot resolve the missing data.
+
+## Temporary files
+
+Never write to the system `/tmp` or `/var/tmp`. Every command and session the runtime
+starts has `TMPDIR`, `TMP`, `TEMP` and the tool-specific temp variables set to a private
+directory below the project's own `.tmp`, which Git ignores locally. Keep scratch files,
+build output, copies and evidence there: use `$TMPDIR` (for one host command also
+`$CORTEX_COMMAND_TMPDIR`) and never an absolute `/tmp/...` path. Remove what you created
+when the work ends. The runtime creates `.tmp` itself; do not create it, commit it or edit
+ignore rules for it.
 
 ## Recovery
 

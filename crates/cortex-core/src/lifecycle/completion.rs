@@ -540,6 +540,44 @@ fn trivial_script(script: &str) -> bool {
     }
     trivial_command(&argv)
 }
+/// Why an inline `sh`/`bash` script that ends in one check was still judged trivial
+/// because of its program word: a tilde or an expansion in the program is not
+/// literal, so the runtime cannot tell which program produced the exit status.
+/// `None` when the script is not of that form or the program word is acceptable.
+/// Diagnostic only; it never changes `trivial_command`.
+pub fn unsupported_program_word(argv: &[String]) -> Option<String> {
+    let script = inline_shell_script(command_words(argv))?;
+    let commands = shell_script(script)?;
+    let (last, setup) = commands.split_last()?;
+    // The setup must be accepted for the program word to be the only reason.
+    let setup_ok = setup.iter().all(|command| {
+        matches!(
+            command.first().map(|w| w.raw.as_str()),
+            Some("umask" | "cd" | "export" | "set")
+        )
+    });
+    if !setup_ok {
+        return None;
+    }
+    let words: Vec<String> = last.iter().map(|w| w.text.clone()).collect();
+    let head = command_words(&words).first()?;
+    let literal = head
+        .strip_prefix("$HOME/")
+        .or_else(|| head.strip_prefix("${HOME}/"))
+        .unwrap_or(head);
+    let shown: String = head.chars().take(80).collect();
+    if literal.starts_with('~') || literal.contains("/~") {
+        Some(format!(
+            "the program word `{shown}` starts with a tilde, which this check form does not accept as literal; use the absolute path in the same form (`umask NNN && timeout ... /home/<user>/... args`) and keep the original receipt"
+        ))
+    } else if literal.contains(['$', '*', '?', '~']) {
+        Some(format!(
+            "the program word `{shown}` contains an expansion (`$`, `*`, `?` or `~`); only a literal program, or a leading `$HOME/` when the script does not set HOME, is accepted; use the absolute path"
+        ))
+    } else {
+        None
+    }
+}
 /// A `grep`/`rg` run in quiet mode (`-q`, `--quiet`, `--silent`, or a short-option
 /// cluster with `q`) with a pattern: it prints nothing and exits nonzero when the
 /// pattern is absent, so its status is an assertion. Help, version and file-listing
@@ -627,6 +665,117 @@ pub fn observes_check_revision(argv: &[String]) -> bool {
         || inline_shell_script(command_words(argv)).is_some_and(|s| !s.is_empty())
 }
 
+/// The segments of an inline shell script split at its command separators (`;`,
+/// newline, `&&`, `||`, `|`, a lone `&`), outside quotes. A `&` that belongs to a
+/// redirection (`2>&1`, `&>`) is not a separator. Diagnostic only.
+fn script_segments(script: &str) -> Vec<String> {
+    let chars: Vec<char> = script.chars().collect();
+    let (mut parts, mut current) = (Vec::new(), String::new());
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    let mut flush = |current: &mut String| {
+        let part = current.trim();
+        if !part.is_empty() {
+            parts.push(part.to_owned());
+        }
+        current.clear();
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        match quote {
+            Some(q) => {
+                current.push(c);
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    if let Some(next) = chars.get(i + 1) {
+                        current.push(*next);
+                        i += 1;
+                    }
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    current.push(c);
+                }
+                '\\' => {
+                    current.push(c);
+                    if let Some(next) = chars.get(i + 1) {
+                        current.push(*next);
+                        i += 1;
+                    }
+                }
+                '&' if matches!(current.chars().last(), Some('>' | '<'))
+                    || chars.get(i + 1) == Some(&'>') =>
+                {
+                    current.push(c);
+                }
+                ';' | '\n' | '|' | '&' => {
+                    flush(&mut current);
+                    if matches!(c, '|' | '&') && chars.get(i + 1) == Some(&c) {
+                        i += 1;
+                    }
+                }
+                _ => current.push(c),
+            },
+        }
+        i += 1;
+    }
+    flush(&mut current);
+    parts
+}
+/// The individual checks an inline `sh`/`bash` script chains: two or more commands
+/// besides its setup (`umask`, `cd`, `export`, `set`), joined by `&&`, `;`, a pipe,
+/// `||` or similar. One receipt can verify one check, so such a script verifies none
+/// of them. Each entry names a check by its program and first operand only (never
+/// its other arguments). `None` when the argv is not such a script.
+pub fn compound_checks(argv: &[String]) -> Option<Vec<String>> {
+    let script = inline_shell_script(command_words(argv))?;
+    let checks: Vec<String> = script_segments(script)
+        .into_iter()
+        .filter_map(|segment| {
+            let words: Vec<String> = segment.split_whitespace().map(str::to_owned).collect();
+            let words = command_words(&words);
+            let head = words.first()?;
+            if matches!(base(head), "umask" | "cd" | "export" | "set") {
+                return None;
+            }
+            let name: Vec<String> = words
+                .iter()
+                .take(2)
+                .map(|w| w.chars().take(40).collect::<String>())
+                .collect();
+            Some(name.join(" "))
+        })
+        .collect();
+    (checks.len() >= 2).then_some(checks)
+}
+/// The diagnostic for a compound check: names the individual checks one receipt
+/// cannot bind and shows the split (one argv per check, each cited on its own check).
+pub fn compound_checks_diagnostic(checks: &[String]) -> String {
+    let argv = |check: &str| {
+        let words: Vec<String> = check
+            .split_whitespace()
+            .map(|w| serde_json::to_string(w).unwrap_or_default())
+            .collect();
+        format!("[{}]", words.join(","))
+    };
+    let named = checks
+        .iter()
+        .take(6)
+        .map(|c| format!("`{c}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = checks.len().saturating_sub(6);
+    format!(
+        "the cited command is one inline shell script that chains {} checks ({named}{}), and one receipt verifies one check, so none of them is verified. Run each check as its own command call with one argv per check, for example {} and then {}, and cite each receipt on its own check; keep the original receipt",
+        checks.len(),
+        if more > 0 { format!(" and {more} more") } else { String::new() },
+        argv(&checks[0]),
+        argv(&checks[1]),
+    )
+}
 pub(super) fn unproved_inline_shell(argv: &[String]) -> bool {
     inline_shell_script(command_words(argv)).is_some_and(|s| !s.is_empty()) && trivial_command(argv)
 }
@@ -706,8 +855,67 @@ pub fn trivial_command(argv: &[String]) -> bool {
     })
 }
 #[cfg(test)]
+mod compound_check_tests {
+    use super::*;
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+    /// One receipt verifies one check: a script chaining several names each of them
+    /// (program and first operand only) and shows the split, one argv per check.
+    #[test]
+    fn a_compound_shell_check_names_its_individual_checks_and_the_split() {
+        for (script, expected) in [
+            ("npx tsc --noEmit && npx vitest run", vec!["npx tsc", "npx vitest"]),
+            ("umask 022; cargo check; cargo test --lib", vec!["cargo check", "cargo test"]),
+            ("cargo test | tee out.log", vec!["cargo test", "tee out.log"]),
+            ("cargo fmt --check || cargo test", vec!["cargo fmt", "cargo test"]),
+            ("cd web && npm run lint && npm test", vec!["npm run", "npm test"]),
+            ("cargo test 2>&1 && cargo clippy", vec!["cargo test", "cargo clippy"]),
+            ("grep -q 'a && b' f && cargo test", vec!["grep -q", "cargo test"]),
+        ] {
+            let found = compound_checks(&argv(&["bash", "-c", script]));
+            assert_eq!(found, Some(expected.iter().map(|s| s.to_string()).collect()), "{script}");
+        }
+        let diagnostic = compound_checks_diagnostic(&["npx tsc".into(), "npx vitest".into()]);
+        assert!(diagnostic.contains("chains 2 checks (`npx tsc`, `npx vitest`)"), "{diagnostic}");
+        assert!(
+            diagnostic.contains("[\"npx\",\"tsc\"] and then [\"npx\",\"vitest\"]")
+                && diagnostic.contains("one argv per check"),
+            "{diagnostic}"
+        );
+    }
+    /// A single check behind setup commands, a direct argv and a quoted separator are
+    /// not compound.
+    #[test]
+    fn one_check_is_not_compound() {
+        for words in [
+            argv(&["bash", "-c", "umask 022 && cargo test"]),
+            argv(&["sh", "-c", "export A=1; cd web; npm test"]),
+            argv(&["bash", "-c", "grep -q 'a && b' notes.txt"]),
+            argv(&["bash", "-c", "cargo test 2>&1"]),
+            argv(&["cargo", "test"]),
+            argv(&["bash", "scripts/check.sh"]),
+        ] {
+            assert_eq!(compound_checks(&words), None, "{words:?}");
+        }
+    }
+}
+#[cfg(test)]
 mod evidence_policy_tests {
     use super::*;
+    /// Test-first baselines: the assertion that the inner run failed as planned is a
+    /// script file in scope, an ordinary check. An inverted inline shell (`! cmd`) or a
+    /// bare nonzero run is not one.
+    #[test]
+    fn a_baseline_assertion_script_file_is_a_check_but_an_inverted_inline_shell_is_not() {
+        let argv = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!trivial_command(&argv(&["bash", "scripts/assert-baseline.sh"])));
+        assert!(!trivial_command(&argv(&[
+            "timeout", "600", "sh", "tools/assert-failure.sh", "--", "cargo", "test",
+        ])));
+        assert!(trivial_command(&argv(&["sh", "-c", "! cargo test"])));
+        assert!(trivial_command(&argv(&["sh", "-c", "cargo test; test $? -ne 0"])));
+    }
     #[test]
     fn wrappers_searches_git_and_script_files_classify_by_real_command() {
         for argv in [
@@ -840,6 +1048,29 @@ mod evidence_policy_tests {
             "bash".into(),
             "scripts/check.sh".into()
         ]));
+    }
+    /// A home-relative runner after `timeout` is not a literal program word, so the
+    /// run stays unverified; the refusal names the tilde and the absolute form that
+    /// does verify, instead of a generic "cannot verify".
+    #[test]
+    fn a_tilde_program_word_is_named_and_the_absolute_form_verifies() {
+        let argv = |script: &str| vec!["bash".to_owned(), "-c".into(), script.into()];
+        let tilde = argv("umask 022 && /usr/bin/timeout --kill-after=5 900 ~/.cargo/bin/cargo test --locked");
+        assert!(trivial_command(&tilde));
+        let reason = unsupported_program_word(&tilde).expect("names the program word");
+        assert!(reason.contains("~/.cargo/bin/cargo") && reason.contains("tilde"), "{reason}");
+        assert!(reason.contains("absolute path"), "{reason}");
+        let absolute = argv("umask 022 && /usr/bin/timeout --kill-after=5 900 /home/user/.cargo/bin/cargo test --locked");
+        assert!(!trivial_command(&absolute));
+        assert_eq!(unsupported_program_word(&absolute), None);
+        let variable = argv("umask 022 && $CHECK test");
+        assert!(trivial_command(&variable));
+        assert!(unsupported_program_word(&variable)
+            .is_some_and(|r| r.contains("expansion")));
+        // Other reasons for a trivial command are not misattributed to the program word.
+        assert_eq!(unsupported_program_word(&argv("umask 022; ls")), None);
+        assert_eq!(unsupported_program_word(&argv("cargo test | tail -5")), None);
+        assert_eq!(unsupported_program_word(&["cargo".into(), "test".into()]), None);
     }
 }
 fn latest(db: &rusqlite::Connection, task: &str, kind: &str) -> CoreResult<Option<(i64, Value)>> {
@@ -1099,7 +1330,10 @@ fn schedule_review_tx(
         [task],
         |r| r.get(0),
     )?;
-    if cycle > MAX_REVIEW_CYCLES as i64 {
+    // The limit counts reviews since the cycle counter last restarted: a review that
+    // raised a different problem than every earlier one restarts it
+    // (`REVIEW_CYCLE_RESET`), so only the same problem coming back reaches the limit.
+    if cycle - super::review::review_cycle_base(db, task, revision)? > MAX_REVIEW_CYCLES as i64 {
         domain::stop_tx(db, task, "review_cycle_limit")?;
         return Ok(());
     }
@@ -1228,7 +1462,13 @@ pub fn review_coverage_missing_tx(
     assignment: &str,
     result: &Value,
 ) -> CoreResult<Vec<Value>> {
-    let settled = settled_unread_tx(db, task)?;
+    // A follow-up review slice exists to cover what the review before it left unread,
+    // so the files settled as unread by that lineage are required of it again.
+    let settled = if followup_slice(db, task, assignment)? {
+        BTreeSet::new()
+    } else {
+        settled_unread_tx(db, task)?
+    };
     Ok(coverage_gaps(db, task, assignment, result)?
         .into_iter()
         .filter(|(_, sha)| !sha.as_ref().is_some_and(|key| settled.contains(key)))
@@ -1452,12 +1692,12 @@ mod review_coverage_status_tests {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch("
             CREATE TABLE runtime_tasks(task_id TEXT, revision INTEGER, state TEXT);
-            CREATE TABLE runtime_nodes(task_id TEXT, revision INTEGER, assignment_ref TEXT, stage TEXT, status TEXT);
+            CREATE TABLE runtime_nodes(task_id TEXT, revision INTEGER, node_id TEXT, assignment_ref TEXT, stage TEXT, status TEXT);
             CREATE TABLE trusted_channels(task_id TEXT, assignment_id TEXT, channel_id TEXT, revoked_at TEXT);
             CREATE TABLE runtime_events(id INTEGER PRIMARY KEY, task_id TEXT, type TEXT, payload_json TEXT);
             CREATE TABLE runtime_requests(task_id TEXT, operation TEXT, actor TEXT, request_key TEXT, result_json TEXT);
             INSERT INTO runtime_tasks VALUES('t',1,'REVIEWING');
-            INSERT INTO runtime_nodes VALUES('t',1,'a','review','running');
+            INSERT INTO runtime_nodes VALUES('t',1,'_review_1','a','review','running');
             INSERT INTO trusted_channels VALUES('t','a','channel',NULL);
         ").unwrap();
         db
@@ -1968,7 +2208,7 @@ fn file_coverage(
 /// `review_lines` for that file. Its reviewer saw these exact bytes, so a later
 /// review round need not read them again; any change produces new bytes and needs
 /// a fresh read.
-fn reviewed_before(
+pub(super) fn reviewed_before(
     db: &rusqlite::Connection,
     task: &str,
     assignment: &str,
@@ -2216,9 +2456,15 @@ pub fn review_change_set_limits_tx(
         &changed["more"]["count"]
     };
     if let Some(more) = beyond.as_i64().filter(|n| *n > 0) {
-        limits.push(json!({"name":"Changed files beyond the review list","outcome":"unverified",
+        let mut limit = json!({"name":BEYOND_LIST_LIMIT,"outcome":"unverified",
             "blocker":format!("{more} changed files beyond the review list were not read individually by the reviewer; inspect the folders named in the review packet."),
-            "source":"runtime"}));
+            "source":"runtime"});
+        // Only files the task is known to own are a required-coverage gap; a count of
+        // unattributed changes is context and stays a disclosed limit.
+        if attributed || incomplete {
+            limit[REQUIRED_GAP] = json!(more);
+        }
+        limits.push(limit);
     }
     {
         // Unread after this assignment's own refusals, or settled for these exact
@@ -2238,9 +2484,10 @@ pub fn review_change_set_limits_tx(
                 .collect::<Vec<_>>()
                 .join(", ");
             let more = unread.len().saturating_sub(10);
-            limits.push(json!({"name":"Changed files the reviewer did not read","outcome":"unverified",
+            limits.push(json!({"name":UNREAD_LIMIT,"outcome":"unverified",
                 "blocker":format!("{} changed files were still unread after repeated coverage refusals (in this review or an earlier review of the same bytes) and are not reviewed: {shown}{}; inspect them directly.",
                     unread.len(), if more > 0 { format!(" and {more} more") } else { String::new() }),
+                REQUIRED_GAP:unread.len(),
                 "paths":unread.iter().take(50).collect::<Vec<_>>(),"source":"runtime"}));
         }
     }
@@ -2287,12 +2534,74 @@ pub fn review_change_set_limits_tx(
     }
     Ok(limits)
 }
+/// Names of the runtime limits an approval carries for changed files it did not
+/// cover, and the field marking a limit that is a gap in *required* coverage (the
+/// number of required files it names). An approval with such a limit is never
+/// recorded as approved (`partial_coverage_tx`).
+const UNREAD_LIMIT: &str = "Changed files the reviewer did not read";
+const BEYOND_LIST_LIMIT: &str = "Changed files beyond the review list";
+const REQUIRED_GAP: &str = "required_files";
 /// How many times a review result may be refused for unread required files before
-/// the runtime records it anyway, with every file it still did not read disclosed as
-/// an `unverified` limit (owner store 2026-11-21: one review was refused five times
-/// for 32 small generated SVG files and the task waited on the owner). A refusal is
-/// a chance to read, never a loop.
+/// the runtime stops refusing it (owner store 2026-11-21: one review was refused
+/// five times for 32 small generated SVG files and the task waited on the owner). A
+/// refusal is a chance to read, never a loop. An approval that still leaves required
+/// files unread is then recorded as INCOMPLETE, not as an approval: it goes to a
+/// follow-up review of just those files and then to the owner
+/// (`partial_coverage_tx`), and never reaches verification as approved.
 const COVERAGE_REFUSALS: i64 = 2;
+/// Turns an approval whose review left required changed files uncovered into an
+/// INCOMPLETE review that names them (`not_covered`, blocker `tool_unavailable`, so
+/// the runtime schedules one follow-up review slice for them and then asks the owner
+/// for an explicit scope exception). The reviewer's own verdict stays on the result as
+/// `reviewer_verdict`. Returns whether the result was converted.
+fn partial_coverage_tx(result: &mut Value, limits: &[Value]) -> bool {
+    let gaps: Vec<&Value> = limits
+        .iter()
+        .filter(|l| l[REQUIRED_GAP].as_u64().is_some_and(|n| n > 0))
+        .collect();
+    if gaps.is_empty() {
+        return false;
+    }
+    let not_covered: Vec<Value> = gaps
+        .iter()
+        .map(|gap| {
+            let (item, reason) = if gap["name"] == UNREAD_LIMIT {
+                let paths: Vec<&str> = gap["paths"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let shown = paths.iter().take(10).copied().collect::<Vec<_>>().join(", ");
+                let count = gap[REQUIRED_GAP].as_u64().unwrap_or(0);
+                let more = (count as usize).saturating_sub(paths.iter().take(10).count());
+                (
+                    "Required changed files the review did not read".to_owned(),
+                    format!("{count} required changed files were still unread after repeated coverage refusals: {shown}{}",
+                        if more > 0 { format!(" and {more} more") } else { String::new() }),
+                )
+            } else {
+                (
+                    "Required changed files beyond the review list".to_owned(),
+                    format!("{} required changed files were not in the review's individual file list, so the review could not read them",
+                        gap[REQUIRED_GAP].as_u64().unwrap_or(0)),
+                )
+            };
+            json!({"item":item,"blocker":"tool_unavailable","reason":reason})
+        })
+        .collect();
+    result["reviewer_verdict"] = result["verdict"].take();
+    result["verdict"] = json!("INCOMPLETE");
+    result["review_partial_coverage"] = json!(true);
+    result["not_covered"] = json!(not_covered);
+    true
+}
+/// Whether `assignment` is the follow-up review slice of an earlier review of this
+/// task (`REVIEW_RERUN`): its required files are not excused by earlier refusals.
+fn followup_slice(db: &rusqlite::Connection, task: &str, assignment: &str) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events e JOIN runtime_nodes n
+           ON n.task_id=e.task_id AND n.node_id=json_extract(e.payload_json,'$.rerun')
+           WHERE e.task_id=? AND e.type='REVIEW_RERUN' AND n.assignment_ref=?)",
+        (task, assignment),
+        |r| r.get(0),
+    )?)
+}
 fn coverage_settled(db: &rusqlite::Connection, task: &str, assignment: &str) -> CoreResult<bool> {
     let refused: i64 = db.query_row(
         "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='WORKER_RESULT_REFUSED'
@@ -2729,7 +3038,8 @@ pub fn record_result_tx(
     waits::check_mutation_tx(db, task, assignment)?;
     let row:Option<(i64,String,String,Option<String>,String)>=db.query_row("SELECT revision,stage,status,result_json,node_id FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
         (task,assignment),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
-    let (rev, stage, status, old,node) = row.ok_or(CoreError::Refused("stale_assignment_result"))?;
+    let (rev, stage, status, old, node) =
+        row.ok_or(CoreError::Refused("stale_assignment_result"))?;
     if rev != revision {
         return refuse("stale_assignment_result");
     }
@@ -2815,7 +3125,7 @@ pub fn record_result_tx(
                 task,
                 "REVIEW_COVERAGE_REQUIRED",
                 json!({"assignment_ref":assignment,"missing":missing,
-                    "message":"Read every listed changed file marked required with project_read before submitting this verdict, or submit INCOMPLETE naming each part you cannot reach with its blocker."}),
+                    "message":"Read every listed changed file marked required with project_read before submitting this verdict, or submit INCOMPLETE naming each part you cannot reach with its blocker. A verdict recorded with required files still unread after repeated refusals is recorded as INCOMPLETE, never as an approval."}),
             )?;
         }
         return refuse(code);
@@ -2839,6 +3149,22 @@ pub fn record_result_tx(
                         && c["replacement_review"]["status"] != "pending"
                 })
             }));
+    // A runtime-created review repair that was refused the typed output it was
+    // scheduled to replace has produced an untyped copy, never the deliverable. Only the
+    // coordinator can rebind that output, so the attempt fails into the existing handoff
+    // now instead of reaching another review of a binding already known to be stale.
+    // The coordinator's recorded decision for this assignment ends the escalation.
+    let failed = failed
+        || (stage == "execution"
+            && node.starts_with("_fix_")
+            && !crate::deliverables::unresolved_ownership_refusal(db, task, assignment)?
+                .is_empty()
+            && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='HANDOFF_COORDINATOR_FALLBACK'
+                 AND json_extract(payload_json,'$.assignment_ref')=?)",
+                (task, assignment),
+                |r| r.get::<_, bool>(0),
+            )?);
     // Passed worker checks are not promoted into final verification evidence.
     if stage == "review" {
         if !["APPROVE", "REQUEST_CHANGES", "BLOCK", "INCOMPLETE"]
@@ -2929,6 +3255,17 @@ pub fn record_result_tx(
                     "REVIEW_CHANGE_SET_LIMITED",
                     json!({"assignment_ref":assignment,"limits":limits}),
                 )?;
+                // Required files left uncovered keep the gate closed: the result is
+                // recorded as INCOMPLETE naming them, never as an approval.
+                if !plan_review && partial_coverage_tx(&mut result, &limits) {
+                    event_tx(
+                        db,
+                        task,
+                        "REVIEW_PARTIAL_COVERAGE",
+                        json!({"assignment_ref":assignment,"not_covered":result["not_covered"],
+                            "message":"The review approved a change whose required files it did not all read. It is recorded as INCOMPLETE and not approved: a follow-up review covers the unread files, and the owner decides about any that stay unread."}),
+                    )?;
+                }
                 match result["checks"].as_array_mut() {
                     Some(checks) => checks.extend(limits),
                     None => result["checks"] = json!(limits),
@@ -3476,6 +3813,11 @@ pub fn verifier_environment(observation: &Value, worker_passed: bool) -> Option<
     ) {
         return None;
     }
+    // The kernel stopped the command inside its own memory budget (the host, not the
+    // reviewed work, ran out): the runtime reruns it once and then waits.
+    if failure == Some("command_out_of_memory") {
+        return Some("out_of_memory");
+    }
     if observation["complete"] != true {
         return Some(match failure {
             Some("command_output_unavailable") => "output_unavailable",
@@ -3687,6 +4029,8 @@ fn environment_words(reason: &str, ru: bool) -> &'static str {
         ("not_executable", true) => "программу там нельзя запустить",
         ("program_not_found", false) => "the program is not found there",
         ("program_not_found", true) => "программа там не найдена",
+        ("out_of_memory", false) => "it ran out of its memory budget and was stopped",
+        ("out_of_memory", true) => "ей не хватило выделенной памяти, и её остановили",
         ("disk_full", false) => "the disk is full",
         ("disk_full", true) => "диск заполнен",
         ("disk_quota", false) => "the disk quota is exceeded",
@@ -3845,18 +4189,30 @@ pub fn verification_diagnostics(
         if check["complete"] == true && check["exit_code"] == 0 {
             continue;
         }
-        let output: Option<String> = db
+        let output: Option<(String, String)> = db
             .query_row(
                 "SELECT coalesce(json_extract(result_json,'$.observation.test_fast_failures'),'')||char(10)||
                         coalesce(json_extract(result_json,'$.observation.stdout'),'')||char(10)||
-                        coalesce(json_extract(result_json,'$.observation.stderr'),'')
+                        coalesce(json_extract(result_json,'$.observation.stderr'),''),
+                        coalesce(json_extract(result_json,'$.observation.restart_failures'),'')
                  FROM runtime_requests WHERE task_id=? AND actor='native-verifier-output'
                  AND operation='native_command_output' AND json_extract(result_json,'$.tool_call_ref')=? LIMIT 1",
                 (task, check["receipt_ref"].as_str().unwrap_or("")),
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let excerpt = failure_excerpt(output.as_deref().unwrap_or(""));
+        let (ordinary, captured) = output.unwrap_or_default();
+        // Restart records are priority evidence only from the verifier capture of a
+        // `test-fast` run, and only the typed form the capture retained. Any other
+        // command's output, and the raw prefix of a `test-fast` run, never promotes one.
+        let test_fast = check["argv"]
+            .as_array()
+            .is_some_and(|argv| is_test_fast_argv(argv.iter().map(|a| a.as_str().unwrap_or(""))));
+        let excerpt = if test_fast {
+            build_excerpt(&ordinary, Some(&captured))
+        } else {
+            build_excerpt(&format!("{ordinary}\n{captured}"), None)
+        };
         if excerpt.is_empty() {
             continue;
         }
@@ -3866,6 +4222,23 @@ pub fn verification_diagnostics(
 }
 const DIAGNOSTIC_LINES: usize = 40;
 const DIAGNOSTIC_CHARS: usize = 4000;
+mod restart_record;
+pub use restart_record::{
+    admit_restart_record, canonical_restart_record, restart_record_rank, RestartAdmission,
+    RestartRecordSource,
+};
+
+/// Whether `argv` is a `test-fast` run of the xtask launcher: the one command whose
+/// verifier capture keeps restart failure records.
+pub fn is_test_fast_argv<'a>(argv: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut argv = argv.into_iter();
+    matches!(
+        (argv.next(), argv.next()),
+        (Some(program), Some("test-fast"))
+            if std::path::Path::new(program).file_name().and_then(|s| s.to_str())
+                == Some("cortex-xtask.sh")
+    )
+}
 
 /// Recognize a bounded test-fast stage and exit record.
 pub fn test_fast_failure_line(line: &str) -> bool {
@@ -3888,9 +4261,143 @@ pub fn test_fast_failure_line(line: &str) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')))
 }
 
+/// Marker of one restart failure record: a bounded, single-line account of why a
+/// worker-question restart journey stalled. A test prints these lines (one fact each)
+/// where it fails; the verifier capture (`native_effects`) keeps them from the full
+/// output stream and [`failure_excerpt`] lists them right after the stage records,
+/// before any other matching line, so earlier noise can never crowd them out.
+///
+/// Format, one record per line, ASCII only, at most [`RESTART_RECORD_MAX_BYTES`] bytes:
+/// `restart-failure: <kind> <key>=<value> ...` with single spaces between tokens, a
+/// `kind` from [`RESTART_RECORD_KINDS`] and at most [`RESTART_RECORD_MAX_FIELDS`]
+/// fields. A key comes from [`RESTART_RECORD_KEYS`] and occurs once; a value is 1 to
+/// 48 characters of `A-Z a-z 0-9 _ . : @ + -`. Syntax is not the safeguard: every record
+/// is parsed by its kind into a typed value (numbers are integers; `what`, `state`,
+/// `view`, `comm`, `why`, `seen`, `now`, `who`, `reason` and `at` are closed labels,
+/// anything else becoming `other`/`unclassified`) and only the canonical serialization of
+/// that value is retained, so no input text is ever copied (see `restart_record`). A line
+/// that does not parse (unknown kind or key, a missing required field, a non-numeric
+/// number, a `comm` over 15 characters) is dropped. Kinds: `deadline` (what stalled:
+/// `what`, `state`), `summary` (requires `view`; the contemporaneous decision counts
+/// `startup_*`/`recheck_*`, `decisions`, `settled_events`, `last`), `fence` (which
+/// holders the latest recorded fencing decision itself named, never rebuilt from other
+/// lines: `state=none`, or `state=fenced` with its `last` decision, `named` holders of its
+/// own list, `more` it counted without naming and `after`, the decisions logged since, so a
+/// later clear is explicit), `look` (a wait's own final look at one owned peer, saved from
+/// the poll that failed, not a later sample: numeric `pid`, its `registered` start or
+/// `unknown`, and a `now`/`why` pair that must be one the classifier can give: `alive`
+/// with `match`; `departed` with `no_process`, `zombie` or `start_mismatch`; `unknown`
+/// with `stat_unreadable`, `stat_unparseable`, `registered_unparseable` or `pid_mismatch`;
+/// any other pair is dropped), `no_decision` and
+/// `log_unreadable` (explicitly no observation, never a clear decision), `holder`
+/// (requires numeric `pid` and `start`, which may be `unobserved` when the process's
+/// start identity could not be read; `registered`, the registry's expected start; `comm`,
+/// `why`, `errno`, `seen`, `now`, `who`, and `latest=yes` when the latest fencing
+/// decision's own list named it), `overflow` (`listed`, `not_listed`, `not_named`,
+/// `not_looked`), `snapshot` (taken at the deadline, never what a decision saw: `opaque`,
+/// `pid`, `who`, `reason`, `at`). `capture_overflow` and `excerpt_overflow` are written by
+/// the runtime itself (`dropped`, `rejected`) and are refused when a test prints them.
+/// When a bounded capture or excerpt cannot keep every record, the decision-bound ones
+/// (`deadline`, `summary`, `fence`, `look`, `no_decision`, `log_unreadable`) are kept
+/// before the holders the latest fence named, those before the holders of earlier
+/// decisions, and those before `overflow` and `snapshot`; records of one priority keep
+/// arrival order and the first to arrive.
+/// Records are priority evidence only from the verifier capture of a `test-fast` run
+/// ([`is_test_fast_argv`]); the cargo stage stays the existing
+/// `test-fast: step=N stage=cargo exit=N` record.
+pub const RESTART_RECORD_PREFIX: &str = "restart-failure: ";
+/// Longest restart record, prefix included.
+pub const RESTART_RECORD_MAX_BYTES: usize = 280;
+/// Most fields of one restart record.
+pub const RESTART_RECORD_MAX_FIELDS: usize = 16;
+/// Most distinct restart records one capture keeps (and one excerpt lists).
+pub const MAX_RESTART_RECORDS: usize = 12;
+/// Characters of the excerpt reserved for restart records; the other failure lines keep
+/// the rest of [`DIAGNOSTIC_CHARS`].
+const RESTART_EXCERPT_CHARS: usize = 2400;
+/// Characters reserved for the merged `excerpt_overflow` note (at most 93 with 20-digit counts).
+const RESTART_NOTE_RESERVE: usize = 96;
+/// Record kinds a producer may emit, then the two the runtime writes.
+pub const RESTART_RECORD_KINDS: [&str; 11] = [
+    "deadline",
+    "summary",
+    "fence",
+    "look",
+    "no_decision",
+    "log_unreadable",
+    "holder",
+    "overflow",
+    "snapshot",
+    "capture_overflow",
+    "excerpt_overflow",
+];
+/// Field keys a restart record may carry.
+pub const RESTART_RECORD_KEYS: [&str; 34] = [
+    "registered",
+    "what",
+    "state",
+    "view",
+    "decisions",
+    "startup_clear",
+    "startup_fenced",
+    "startup_unreadable",
+    "recheck_clear",
+    "recheck_fenced",
+    "recheck_unreadable",
+    "settled_events",
+    "last",
+    "pid",
+    "start",
+    "comm",
+    "why",
+    "errno",
+    "seen",
+    "now",
+    "who",
+    "listed",
+    "not_listed",
+    "not_named",
+    "opaque",
+    "reason",
+    "at",
+    "dropped",
+    "rejected",
+    "latest",
+    "named",
+    "more",
+    "after",
+    "not_looked",
+];
+
+/// Whether a line is a restart failure record candidate (carries the marker), valid or not.
+pub fn restart_record_candidate(line: &str) -> bool {
+    line.starts_with(RESTART_RECORD_PREFIX)
+}
+
+/// Whether a line is a well-formed restart failure record (see [`RESTART_RECORD_PREFIX`]):
+/// it parses by its kind (any of [`RESTART_RECORD_KINDS`]). Anything else carrying the
+/// marker is hostile or garbled and is never retained. This validates the format only;
+/// what a consumer retains is [`canonical_restart_record`].
+pub fn restart_failure_record(line: &str) -> bool {
+    canonical_restart_record(line, RestartRecordSource::Any).is_some()
+}
+
 /// The lines of a command's output that say what failed (see
 /// [`verification_diagnostics`]); empty when nothing matches.
+///
+/// `text` is read as a `test-fast` capture stream: its restart records are priority
+/// evidence. [`verification_diagnostics`] applies that only to the capture of a
+/// `test-fast` run and treats any other command's output as ordinary text.
 pub fn failure_excerpt(text: &str) -> String {
+    build_excerpt(text, Some(text))
+}
+
+/// The excerpt of `ordinary` output lines, with the restart records of `priority` (the
+/// retained capture text of a `test-fast` run) listed first. When `priority` is given,
+/// marker lines of `ordinary` are never copied or promoted: only the typed canonical
+/// form of a record in `priority` is. Without it every line is ordinary text.
+fn build_excerpt(ordinary: &str, priority: Option<&str>) -> String {
+    let text = ordinary;
     let marks = [
         "panicked at",
         "assertion",
@@ -3911,6 +4418,39 @@ pub fn failure_excerpt(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let mut stages = Vec::new();
     let mut seen_stages = BTreeSet::new();
+    let mut restart: Vec<String> = Vec::new();
+    let mut seen_restart = BTreeSet::new();
+    let mut rejected = 0usize;
+    // Loss counts of the capture layer, merged into the one final note so that neither
+    // layer's dropped/rejected counts are lost when both record caps are hit.
+    let mut capture_dropped = 0usize;
+    let mut capture_rejected = 0usize;
+    for line in priority.into_iter().flat_map(str::lines) {
+        if !restart_record_candidate(line) {
+            continue;
+        }
+        // A well-formed record is listed once, in its canonical form; a garbled or
+        // hostile one is only counted, never copied.
+        match canonical_restart_record(line, RestartRecordSource::Capture) {
+            Some(record) if record.starts_with("restart-failure: capture_overflow ") => {
+                let count = |key: &str| {
+                    record
+                        .split(' ')
+                        .find_map(|f| f.strip_prefix(key))
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(0)
+                };
+                capture_dropped = capture_dropped.saturating_add(count("dropped="));
+                capture_rejected = capture_rejected.saturating_add(count("rejected="));
+            }
+            Some(record) => {
+                if seen_restart.insert(record.clone()) {
+                    restart.push(record);
+                }
+            }
+            None => rejected += 1,
+        }
+    }
     let mut keep = BTreeSet::new();
     for (i, line) in lines.iter().enumerate() {
         if test_fast_failure_line(line) {
@@ -3919,7 +4459,12 @@ pub fn failure_excerpt(text: &str) -> String {
             }
             continue;
         }
-        if line.starts_with("test result: ok.") {
+        if priority.is_some() && restart_record_candidate(line) {
+            continue;
+        }
+        // A passing test line is never failure evidence, even when its name contains a
+        // mark such as `failed` (`test failed_verification_case ... ok`).
+        if line.starts_with("test result: ok.") || line.ends_with(" ... ok") {
             continue;
         }
         let failing_step =
@@ -3935,13 +4480,101 @@ pub fn failure_excerpt(text: &str) -> String {
         }
     }
     let mut excerpt = String::new();
-    for i in stages.into_iter().chain(keep).take(DIAGNOSTIC_LINES) {
+    let mut taken = 0usize;
+    let mut room = true;
+    for i in stages {
         let line: String = lines[i].chars().take(300).collect();
-        if excerpt.chars().count() + line.chars().count() + 1 > DIAGNOSTIC_CHARS {
+        if taken == DIAGNOSTIC_LINES
+            || excerpt.chars().count() + line.chars().count() + 1 > DIAGNOSTIC_CHARS
+        {
+            room = false;
             break;
         }
         excerpt.push_str(&line);
         excerpt.push('\n');
+        taken += 1;
+    }
+    let rejected = rejected.saturating_add(capture_rejected);
+    if room && (!restart.is_empty() || rejected > 0 || capture_dropped > 0) {
+        // Restart records come right after the stage records and have their own budget,
+        // so neither earlier noise nor many records can hide the other. A short list fits
+        // whole; a long or noisy one leaves room for the line that says what was left out.
+        let total: usize = restart.iter().map(|r| r.len() + 1).sum();
+        // Any loss at either layer means the note is owed, so its line and characters are
+        // reserved inside the restart budget (and the global one) before listing records.
+        let whole = restart.len() <= MAX_RESTART_RECORDS
+            && total <= RESTART_EXCERPT_CHARS
+            && rejected == 0
+            && capture_dropped == 0
+            && taken + restart.len() <= DIAGNOSTIC_LINES
+            && excerpt.chars().count() + total <= DIAGNOSTIC_CHARS;
+        let (most, chars, reserve) = if whole {
+            (MAX_RESTART_RECORDS, RESTART_EXCERPT_CHARS, 0)
+        } else {
+            (
+                MAX_RESTART_RECORDS - 1,
+                RESTART_EXCERPT_CHARS - RESTART_NOTE_RESERVE,
+                RESTART_NOTE_RESERVE,
+            )
+        };
+        // The records that fit are chosen by priority (decision-bound evidence, then the
+        // latest fence's holders, then history, then counts and the snapshot; arrival order
+        // within one priority) and listed in arrival order, so a long list or a long line
+        // can only cost the least important record, never the one that explains the stall.
+        let mut by_priority: Vec<usize> = (0..restart.len()).collect();
+        by_priority.sort_by_key(|&i| (restart_record_rank(&restart[i]), i));
+        let (mut listed, mut listed_chars) = (0usize, 0usize);
+        let (base_lines, base_chars) = (taken, excerpt.chars().count());
+        let mut chosen = vec![false; restart.len()];
+        for i in by_priority {
+            let line = &restart[i];
+            if listed == most
+                || listed_chars + line.len() + 1 > chars
+                || base_lines + listed + usize::from(reserve > 0) >= DIAGNOSTIC_LINES
+                || base_chars + listed_chars + line.len() + 1 + reserve > DIAGNOSTIC_CHARS
+            {
+                break;
+            }
+            chosen[i] = true;
+            listed += 1;
+            listed_chars += line.len() + 1;
+        }
+        for (line, _) in restart.iter().zip(&chosen).filter(|(_, c)| **c) {
+            excerpt.push_str(line);
+            excerpt.push('\n');
+            taken += 1;
+        }
+        let dropped = (restart.len() - listed).saturating_add(capture_dropped);
+        if dropped > 0 || rejected > 0 {
+            let note = format!(
+                "{RESTART_RECORD_PREFIX}excerpt_overflow dropped={dropped} rejected={rejected}"
+            );
+            if taken < DIAGNOSTIC_LINES
+                && excerpt.chars().count() + note.len() + 1 <= DIAGNOSTIC_CHARS
+            {
+                excerpt.push_str(&note);
+                excerpt.push('\n');
+                taken += 1;
+            }
+        }
+    }
+    if room {
+        for i in keep {
+            // The one emission point for ordinary lines: on the priority path a line that
+            // carries the raw marker is never copied, however it entered `keep`.
+            if priority.is_some() && restart_record_candidate(lines[i]) {
+                continue;
+            }
+            let line: String = lines[i].chars().take(300).collect();
+            if taken == DIAGNOSTIC_LINES
+                || excerpt.chars().count() + line.chars().count() + 1 > DIAGNOSTIC_CHARS
+            {
+                break;
+            }
+            excerpt.push_str(&line);
+            excerpt.push('\n');
+            taken += 1;
+        }
     }
     excerpt
 }
@@ -3969,6 +4602,45 @@ mod failure_excerpt_tests {
         assert!(!excerpt.contains("0 failed"));
         assert!(!excerpt.contains("/private/path"));
         assert!(!excerpt.contains("exit=0"));
+    }
+
+    #[test]
+    fn passing_test_lines_do_not_crowd_out_the_failure_that_follows() {
+        // Many passing tests with a mark in their name come first; the failure and its
+        // message lines come last.
+        let mut output = "test failed_verification_case_x ... ok\n".repeat(80);
+        for line in [
+            "test restart::case ... FAILED",
+            "thread 'main' (1) panicked at tests/x.rs:1:1:",
+            "restart signal deadline: no resumed settlement",
+            "error: census holder pid=42 start=999 comm=codex-acp why=cwd_unreadable",
+            "test-fast: step=1 stage=cargo exit=101",
+        ] {
+            output.push_str(line);
+            output.push('\n');
+        }
+        let excerpt = failure_excerpt(&output);
+        assert!(!excerpt.contains("... ok"), "{excerpt}");
+        for kept in [
+            "test-fast: step=1 stage=cargo exit=101",
+            "test restart::case ... FAILED",
+            "panicked at tests/x.rs:1:1:",
+            "restart signal deadline",
+            "error: census holder pid=42 start=999 comm=codex-acp why=cwd_unreadable",
+        ] {
+            assert!(excerpt.contains(kept), "{kept} missing from {excerpt}");
+        }
+        // Unrelated limits are unchanged: a long failing line is still cut at 300 characters.
+        let long = format!("error: {}\n", "x".repeat(500));
+        assert_eq!(
+            failure_excerpt(&long)
+                .lines()
+                .next()
+                .unwrap()
+                .chars()
+                .count(),
+            300
+        );
     }
 
     #[test]
@@ -4019,6 +4691,648 @@ mod failure_excerpt_tests {
             failure_excerpt(&output),
             "test result: FAILED. 0 passed; 1 failed\nStep 2: exit=101, 2.0s\n"
         );
+    }
+
+    const DEADLINE: &str =
+        "restart-failure: deadline what=restart_signal_deadline state=RECOVERING_native_session_outcome_unknown";
+    const SUMMARY: &str = "restart-failure: summary view=registry decisions=3 startup_fenced=1 recheck_clear=1 settled_events=0 last=recheck:clear@1700000030";
+    const HOLDER: &str = "restart-failure: holder pid=4001 start=111 comm=codex-acp why=cwd_unreadable errno=13 seen=startup_fenced+recheck_fenced now=alive who=owned_blocker";
+    const SNAPSHOT: &str = "restart-failure: snapshot opaque=1 pid=4001 who=owned_blocker";
+
+    #[test]
+    fn restart_record_format_accepts_the_documented_shape_only() {
+        for ok in [
+            DEADLINE,
+            SUMMARY,
+            HOLDER,
+            SNAPSHOT,
+            "restart-failure: no_decision reason=none_logged settled_events=0",
+            "restart-failure: log_unreadable reason=errno_13",
+            "restart-failure: overflow listed=6 not_listed=234 not_named=892",
+            "restart-failure: capture_overflow dropped=3 rejected=2",
+            "restart-failure: holder pid=1 start=2",
+        ] {
+            assert!(restart_failure_record(ok), "{ok}");
+        }
+        let long_value = "v".repeat(49);
+        let many = format!(
+            "restart-failure: summary view=a {}",
+            RESTART_RECORD_KEYS[1..18]
+                .iter()
+                .map(|k| format!("{k}=1"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let overlong = format!("{HOLDER} why={}", "w".repeat(RESTART_RECORD_MAX_BYTES));
+        for bad in [
+            "restart-failure: holder pid=1 start=2 comm=evil/../bin",
+            "restart-failure: holder pid=1 start=2 why=$(id)",
+            "restart-failure: holder pid=1 start=2 why=\"quoted\"",
+            "restart-failure: holder pid=1 start=2 why=a;b",
+            "restart-failure: holder pid=1 start=2  why=double_space",
+            "restart-failure: holder pid=1 start=2 path=/home/user",
+            "restart-failure: holder pid=1 pid=2 start=2",
+            "restart-failure: holder pid=1 start=2 cmdline=x",
+            "restart-failure: holder pid=x start=2",
+            "restart-failure: holder start=2",
+            "restart-failure: holder pid=1 start=2 errno=EACCES",
+            "restart-failure: holder pid=1 start=2 comm=sixteen_chars_xx",
+            "restart-failure: holder pid=1 start=2 why=",
+            "restart-failure: holder pid=1 start=2 why=caf\u{e9}",
+            "restart-failure: summary decisions=3",
+            "restart-failure: command pid=1 start=2",
+            "restart-failure:holder pid=1 start=2",
+            "restart-failure: ",
+            "error: restart-failure: holder pid=1 start=2",
+            "restart-failure: holder pid=1 start=2 why=cwd_unreadable\r",
+        ] {
+            assert!(!restart_failure_record(bad), "{bad:?}");
+        }
+        assert!(!restart_failure_record(&format!(
+            "restart-failure: holder pid=1 start=2 why={long_value}"
+        )));
+        assert!(!restart_failure_record(&many), "{many}");
+        assert!(!restart_failure_record(&overlong));
+    }
+
+    #[test]
+    fn restart_records_survive_earlier_matching_noise() {
+        // Forty long matching lines would exhaust the 4,000 characters on their own; the
+        // records, the cargo stage and a share of the ordinary failure lines all remain.
+        let noise = format!(
+            "warning: unit-test fixture path failed validation {}\n",
+            "n".repeat(310)
+        )
+        .repeat(40);
+        let output = format!(
+            "{noise}thread 'main' panicked at tests/native_desktop.rs:1:1:\n{DEADLINE}\n{SUMMARY}\n{HOLDER}\n{SNAPSHOT}\ntask: RECOVERING\nStep 1: exit=101, 533.92s\ntest-fast: step=1 stage=cargo exit=101\n"
+        );
+        let excerpt = failure_excerpt(&output);
+        let lines: Vec<&str> = excerpt.lines().collect();
+        assert_eq!(
+            &lines[..5],
+            [
+                "test-fast: step=1 stage=cargo exit=101",
+                DEADLINE,
+                SUMMARY,
+                HOLDER,
+                SNAPSHOT
+            ]
+        );
+        assert!(excerpt.chars().count() <= DIAGNOSTIC_CHARS && lines.len() <= DIAGNOSTIC_LINES);
+        // The ordinary failures still get the remaining budget (not only the records).
+        assert!(lines.len() > 8, "{excerpt}");
+        assert!(
+            lines[5..].iter().all(|l| l.starts_with("warning:")),
+            "{excerpt}"
+        );
+        assert!(!excerpt.contains("excerpt_overflow"));
+        // Without the records the same output is the unchanged excerpt of ordinary lines.
+        let plain = failure_excerpt(&noise);
+        assert!(plain.lines().all(|l| l.starts_with("warning:")));
+        assert_eq!(plain.lines().count(), 13);
+    }
+
+    #[test]
+    fn hostile_and_overflowing_restart_records_are_counted_never_copied() {
+        let mut output = String::new();
+        for pid in 0..30 {
+            output.push_str(&format!(
+                "restart-failure: holder pid={} start={} comm=codex-acp why=cwd_unreadable errno=13\n",
+                4000 + pid,
+                100 + pid
+            ));
+            // Exact duplicates are listed once.
+            output.push_str(&format!(
+                "restart-failure: holder pid={} start={} comm=codex-acp why=cwd_unreadable errno=13\n",
+                4000 + pid,
+                100 + pid
+            ));
+        }
+        for hostile in [
+            "restart-failure: holder pid=1 start=2 comm=/home/user/.ssh/id_rsa",
+            "restart-failure: holder pid=1 start=2 why=$(cat_/etc/shadow)",
+            "restart-failure: holder pid=1 start=2 token=ghp_secret",
+            "restart-failure: /usr/bin/codex-acp --api-key sk-secret",
+            "restart-failure: holder pid=9 start=9 why=\u{1b}[31m",
+        ] {
+            output.push_str(hostile);
+            output.push('\n');
+        }
+        output.push_str("test-fast: step=1 stage=cargo exit=101\n");
+        let excerpt = failure_excerpt(&output);
+        let records: Vec<&str> = excerpt
+            .lines()
+            .filter(|l| l.starts_with(RESTART_RECORD_PREFIX))
+            .collect();
+        assert!(records.len() <= MAX_RESTART_RECORDS, "{excerpt}");
+        assert!(records.iter().all(|l| restart_failure_record(l)));
+        assert_eq!(
+            records[0],
+            "restart-failure: holder pid=4000 start=100 comm=codex-acp why=cwd_unreadable errno=13"
+        );
+        assert_eq!(
+            *records.last().unwrap(),
+            "restart-failure: excerpt_overflow dropped=19 rejected=5"
+        );
+        assert_eq!(records.len(), MAX_RESTART_RECORDS);
+        assert!(excerpt.starts_with("test-fast: step=1 stage=cargo exit=101\n"));
+        for leaked in ["/home", "shadow", "secret", "ghp_", "api-key", "\u{1b}"] {
+            assert!(!excerpt.contains(leaked), "{leaked} leaked");
+        }
+    }
+
+    #[test]
+    fn raw_marker_lines_in_panic_context_are_never_emitted() {
+        let sentinel = "sk-FAKE0123456789abcdef";
+        let raw = format!("restart-failure: holder pid=4001 start=1 why={sentinel}");
+        let output = format!(
+            "thread 'main' panicked at tests/x.rs:1:1:\n{raw}\nordinary context line\nanother context line\ntest-fast: step=1 stage=cargo exit=101\n"
+        );
+        let excerpt = failure_excerpt(&output);
+        assert!(
+            !excerpt.contains("FAKE") && !excerpt.contains("sk-"),
+            "{excerpt}"
+        );
+        assert!(
+            excerpt.contains("restart-failure: holder pid=4001 start=1 why=other"),
+            "{excerpt}"
+        );
+        assert!(excerpt.contains("ordinary context line"), "{excerpt}");
+        assert!(excerpt.contains("panicked at"), "{excerpt}");
+        // Without a priority capture the same lines are ordinary text, unchanged.
+        let plain = build_excerpt(&output, None);
+        assert!(plain.contains(sentinel), "{plain}");
+    }
+
+    #[test]
+    fn restart_section_respects_its_budgets_for_every_loss_combination() {
+        for records in 0..=30usize {
+            for rejects in 0..=5usize {
+                let mut output = String::new();
+                for pid in 0..records {
+                    output.push_str(&format!("restart-failure: holder pid={pid} start=1\n"));
+                }
+                for r in 0..rejects {
+                    output.push_str(&format!("restart-failure: bogus x={r}\n"));
+                }
+                output.push_str("test-fast: step=1 stage=cargo exit=101\n");
+                let excerpt = failure_excerpt(&output);
+                let lines: Vec<&str> = excerpt
+                    .lines()
+                    .filter(|l| l.starts_with(RESTART_RECORD_PREFIX))
+                    .collect();
+                let chars: usize = lines.iter().map(|l| l.len() + 1).sum();
+                let ctx = format!("records={records} rejects={rejects}: {excerpt}");
+                assert!(lines.len() <= MAX_RESTART_RECORDS, "{ctx}");
+                assert!(chars <= RESTART_EXCERPT_CHARS, "{ctx}");
+                assert!(excerpt.chars().count() <= DIAGNOSTIC_CHARS, "{ctx}");
+                let lossy = records > MAX_RESTART_RECORDS || rejects > 0;
+                if lossy {
+                    let listed = records.min(MAX_RESTART_RECORDS - 1);
+                    assert_eq!(lines.len(), listed + 1, "{ctx}");
+                    assert_eq!(
+                        *lines.last().unwrap(),
+                        format!(
+                            "restart-failure: excerpt_overflow dropped={} rejected={rejects}",
+                            records - listed
+                        ),
+                        "{ctx}"
+                    );
+                } else {
+                    assert_eq!(lines.len(), records, "{ctx}");
+                    assert!(!excerpt.contains("excerpt_overflow"), "{ctx}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn verification_lists_restart_records_from_the_capture_even_when_the_raw_text_lost_them() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE runtime_requests(task_id, actor, operation, result_json)")
+            .unwrap();
+        // The raw prefix kept only noise; the capture carried the records.
+        let observation = json!({
+            "tool_call_ref": "exact-receipt",
+            "observation": {
+                "stdout": format!("error: {}\n", "n".repeat(500)).repeat(30),
+                "stderr": "",
+                "test_fast_failures": "test-fast: step=1 stage=cargo exit=101\n",
+                "restart_failures": format!("{DEADLINE}\n{HOLDER}\n")
+            }
+        });
+        db.execute(
+            "INSERT INTO runtime_requests VALUES ('task', 'native-verifier-output', 'native_command_output', ?)",
+            [observation.to_string()],
+        )
+        .unwrap();
+        let checks = [json!({
+            "argv": ["scripts/cortex-xtask.sh", "test-fast", "--only", "cargo"],
+            "complete": false,
+            "exit_code": 1,
+            "failure": "command_output_limit",
+            "receipt_ref": "exact-receipt"
+        })];
+        let diagnostics = verification_diagnostics(&db, "task", &checks).unwrap();
+        let excerpt = diagnostics[0]["excerpt"].as_str().unwrap();
+        assert!(
+            excerpt.starts_with(&format!(
+                "test-fast: step=1 stage=cargo exit=101\n{DEADLINE}\n{HOLDER}\nerror: "
+            )),
+            "{excerpt}"
+        );
+    }
+
+    /// A harmless credential-shaped value that no closed label or integer can carry.
+    const SENTINEL: &str = "sk-FAKE0123456789abcdef";
+
+    fn canonical(line: &str) -> Option<String> {
+        canonical_restart_record(line, RestartRecordSource::Producer)
+    }
+
+    #[test]
+    fn records_are_reserialized_from_typed_fields_never_copied() {
+        // Format-compatible fields (right alphabet and length) holding the sentinel:
+        // every free-text field maps to a closed label, nothing of the input survives.
+        for (line, want) in [
+            (
+                format!("restart-failure: holder pid=4001 start=111 comm={SENTINEL} why={SENTINEL} now={SENTINEL} who={SENTINEL}"),
+                None,
+            ),
+            (
+                format!("restart-failure: holder pid=4001 start=111 comm=sk-FAKE0123456 why={SENTINEL} seen=startup_fenced+{SENTINEL} now={SENTINEL} who={SENTINEL}"),
+                Some("restart-failure: holder pid=4001 start=111 comm=other why=other seen=startup_fenced now=unknown who=unknown"),
+            ),
+            (
+                format!("restart-failure: deadline what={SENTINEL} state={SENTINEL}"),
+                Some("restart-failure: deadline what=unclassified state=unclassified"),
+            ),
+            (
+                format!("restart-failure: deadline what=answered_delivery_after_20s state=task_RECOVERING_{SENTINEL}"),
+                Some("restart-failure: deadline what=answered_delivery_after_20s state=task_RECOVERING_other"),
+            ),
+            (
+                format!("restart-failure: summary view={SENTINEL}+registry decisions=3 last=startup:fenced@17"),
+                Some("restart-failure: summary view=registry+other decisions=3 last=startup:fenced@17"),
+            ),
+            (
+                format!("restart-failure: snapshot at={SENTINEL} reason=unobservable_{SENTINEL} who={SENTINEL}"),
+                Some("restart-failure: snapshot at=other who=unknown reason=unobservable_other"),
+            ),
+            (
+                format!("restart-failure: no_decision reason={SENTINEL}"),
+                Some("restart-failure: no_decision reason=other"),
+            ),
+            (
+                format!("restart-failure: log_unreadable reason={SENTINEL} settled_events=unreadable"),
+                Some("restart-failure: log_unreadable reason=other settled_events=unreadable"),
+            ),
+        ] {
+            let got = canonical(&line);
+            assert_eq!(got.as_deref(), want, "{line}");
+            assert!(!got.unwrap_or_default().contains("FAKE"));
+        }
+        // Numbers are integers: a leading zero is normalized, a sentinel in a number drops it.
+        assert_eq!(
+            canonical("restart-failure: holder pid=0004001 start=00111 errno=13").as_deref(),
+            Some("restart-failure: holder pid=4001 start=111 errno=13")
+        );
+        for bad in [
+            format!("restart-failure: holder pid={SENTINEL} start=1"),
+            format!("restart-failure: holder pid=1 start={SENTINEL}"),
+            format!("restart-failure: holder pid=1 start=2 errno={SENTINEL}"),
+            format!("restart-failure: overflow listed={SENTINEL}"),
+            format!("restart-failure: summary view=registry last={SENTINEL}"),
+            "restart-failure: holder pid=99999999999999999999999 start=1".to_owned(),
+        ] {
+            assert_eq!(canonical(&bad), None, "{bad}");
+        }
+        // A start that could not be observed stays a holder: PID and reason are kept.
+        assert_eq!(
+            canonical("restart-failure: holder pid=4001 start=unobserved registered=111 why=cwd_unreadable").as_deref(),
+            Some("restart-failure: holder pid=4001 start=unobserved registered=111 why=cwd_unreadable")
+        );
+        assert_eq!(
+            canonical(
+                "restart-failure: snapshot at=decision pid=4006 who=unknown reason=cwd_unreadable"
+            )
+            .as_deref(),
+            Some(
+                "restart-failure: snapshot at=decision pid=4006 who=unknown reason=cwd_unreadable"
+            )
+        );
+    }
+
+    #[test]
+    fn malformed_unknown_and_runtime_only_records_are_dropped() {
+        for bad in [
+            "restart-failure: command pid=1 start=2",
+            "restart-failure: holder pid=1",
+            "restart-failure: holder pid=1 start=2 comm=sk-FAKE0123456789abcdef",
+            "restart-failure: holder pid=1 start=2 secret=x",
+            "restart-failure: deadline state=none",
+            "restart-failure: summary decisions=1",
+            "restart-failure: capture_overflow dropped=1",
+            "restart-failure: capture_overflow dropped=0 rejected=0",
+            "restart-failure: excerpt_overflow dropped=0 rejected=0",
+        ] {
+            assert_eq!(canonical(bad), None, "{bad}");
+        }
+        // The capture's own note passes only from the capture; the excerpt's never does.
+        let note = "restart-failure: capture_overflow dropped=3 rejected=2";
+        assert_eq!(
+            canonical_restart_record(note, RestartRecordSource::Capture).as_deref(),
+            Some(note)
+        );
+        assert!(canonical_restart_record(
+            "restart-failure: excerpt_overflow dropped=0 rejected=0",
+            RestartRecordSource::Capture
+        )
+        .is_none());
+        assert!(restart_failure_record(
+            "restart-failure: excerpt_overflow dropped=0 rejected=0"
+        ));
+    }
+
+    fn receipt_db(argv: Value, observation: Value) -> (rusqlite::Connection, [Value; 1]) {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE runtime_requests(task_id, actor, operation, result_json)")
+            .unwrap();
+        let receipt = json!({"tool_call_ref": "exact-receipt", "observation": observation});
+        db.execute(
+            "INSERT INTO runtime_requests VALUES ('task', 'native-verifier-output', 'native_command_output', ?)",
+            [receipt.to_string()],
+        )
+        .unwrap();
+        let check = json!({"argv": argv, "complete": false, "exit_code": 1, "failure": null,
+            "receipt_ref": "exact-receipt"});
+        (db, [check])
+    }
+
+    #[test]
+    fn capture_to_excerpt_never_carries_a_sentinel_from_a_compatible_field() {
+        // What the capture retained (typed already) and, separately, what the raw prefix
+        // of the same run still holds: a sentinel in an otherwise valid record.
+        let raw = format!(
+            "restart-failure: holder pid=7 start=8 comm=codex-acp why={SENTINEL} now=alive\n\
+             restart-failure: deadline what=restart_signal_deadline state={SENTINEL} failed\n\
+             error: ordinary failure\n"
+        );
+        let captured = canonical(&format!(
+            "restart-failure: holder pid=7 start=8 comm=codex-acp why={SENTINEL} now=alive"
+        ))
+        .unwrap();
+        let (db, checks) = receipt_db(
+            json!(["scripts/cortex-xtask.sh", "test-fast", "--only", "cargo"]),
+            json!({"stdout": raw, "stderr": "", "test_fast_failures":
+                "test-fast: step=1 stage=cargo exit=101\n", "restart_failures": format!("{captured}\n")}),
+        );
+        let diagnostics = verification_diagnostics(&db, "task", &checks).unwrap();
+        let excerpt = diagnostics[0]["excerpt"].as_str().unwrap();
+        assert_eq!(
+            excerpt,
+            "test-fast: step=1 stage=cargo exit=101\n\
+             restart-failure: holder pid=7 start=8 comm=codex-acp why=other now=alive\n\
+             error: ordinary failure\n"
+        );
+        assert!(!excerpt.contains("FAKE") && !excerpt.contains("sk-"));
+    }
+
+    #[test]
+    fn only_the_test_fast_capture_promotes_restart_records() {
+        let record = "restart-failure: holder pid=7 start=8 comm=codex-acp why=cwd_in_project";
+        let observation = json!({"stdout": format!("{record}\nerror: boom\n"), "stderr": "",
+            "restart_failures": format!("{record}\n")});
+        // Another command, even one whose receipt carries a capture field: ordinary text.
+        for argv in [
+            json!(["/bin/sh", "-c", "false"]),
+            json!(["cargo", "test"]),
+            json!(["scripts/other.sh", "test-fast"]),
+            json!(["scripts/cortex-xtask.sh", "check-generated"]),
+            json!([]),
+        ] {
+            let (db, checks) = receipt_db(argv.clone(), observation.clone());
+            let diagnostics = verification_diagnostics(&db, "task", &checks).unwrap();
+            let excerpt = diagnostics[0]["excerpt"].as_str().unwrap();
+            assert_eq!(excerpt, "error: boom\n", "{argv}: {excerpt}");
+        }
+        // test-fast: the capture's record is listed once; the raw prefix line is not copied.
+        let (db, checks) = receipt_db(json!(["scripts/cortex-xtask.sh", "test-fast"]), observation);
+        let diagnostics = verification_diagnostics(&db, "task", &checks).unwrap();
+        assert_eq!(
+            diagnostics[0]["excerpt"].as_str().unwrap(),
+            format!("{record}\nerror: boom\n")
+        );
+        // Raw-prefix records without a capture are not promoted either.
+        let (db, checks) = receipt_db(
+            json!(["scripts/cortex-xtask.sh", "test-fast"]),
+            json!({"stdout": format!("{record}\nerror: boom\n"), "stderr": ""}),
+        );
+        let diagnostics = verification_diagnostics(&db, "task", &checks).unwrap();
+        assert_eq!(diagnostics[0]["excerpt"].as_str().unwrap(), "error: boom\n");
+        assert!(is_test_fast_argv([
+            "/repo/scripts/cortex-xtask.sh",
+            "test-fast",
+            "--only"
+        ]));
+        assert!(!is_test_fast_argv(["cortex-xtask.sh"]));
+    }
+
+    const FENCE: &str =
+        "restart-failure: fence state=fenced last=recheck:fenced@15 named=1 more=0 after=0";
+    const LOOK: &str =
+        "restart-failure: look pid=4101 registered=200 now=unknown why=stat_unreadable";
+    const LATEST: &str = "restart-failure: holder pid=9000 start=779000 why=cwd_in_project seen=recheck_fenced latest=yes";
+    const OVERFLOW: &str = "restart-failure: overflow listed=5 not_listed=3 not_named=0";
+
+    fn history(i: usize) -> String {
+        format!(
+            "restart-failure: holder pid={} start=1 why=cwd_in_project seen=startup_fenced",
+            1000 + i
+        )
+    }
+
+    #[test]
+    fn records_rank_decision_evidence_then_latest_holders_then_history_then_counts() {
+        let rank = restart_record_rank;
+        for decision_bound in [
+            DEADLINE,
+            SUMMARY,
+            FENCE,
+            LOOK,
+            "restart-failure: no_decision reason=none_logged",
+            "restart-failure: log_unreadable reason=errno_13",
+        ] {
+            assert_eq!(rank(decision_bound), 0, "{decision_bound}");
+        }
+        assert_eq!(rank(LATEST), 1);
+        assert_eq!(rank(&history(0)), 2);
+        assert_eq!(rank(HOLDER), 2);
+        assert_eq!(rank(OVERFLOW), 3);
+        assert_eq!(rank(SNAPSHOT), 3);
+        // Not a record: last.
+        assert_eq!(
+            rank("restart-failure: look pid=0 registered=1 now=alive why=match"),
+            u8::MAX
+        );
+        assert_eq!(rank("error: boom"), u8::MAX);
+        // Every look verdict pair the classifier gives is a record; the others are not.
+        assert!(restart_failure_record(
+            "restart-failure: look pid=1 registered=unknown now=unknown why=pid_mismatch"
+        ));
+        assert!(!restart_failure_record(
+            "restart-failure: look pid=1 registered=1 now=alive why=zombie"
+        ));
+    }
+
+    /// Contention between the classes in the excerpt: sixteen records, the decision-bound
+    /// and the latest-fence ones arriving last, behind eight history holders, a snapshot and
+    /// the overflow counts. In arrival order the first eleven would keep none of the evidence
+    /// that explains the stall; by priority the excerpt keeps all of it, and loses only the
+    /// least important records.
+    #[test]
+    fn decision_bound_evidence_survives_a_full_excerpt_behind_history_and_incidental_records() {
+        let mut records: Vec<String> = (0..8).map(history).collect();
+        records.push(OVERFLOW.to_owned());
+        records.push(SNAPSHOT.to_owned());
+        for late in [DEADLINE, SUMMARY, FENCE, LOOK, LATEST, "restart-failure: holder pid=9001 start=779001 why=cwd_in_project seen=recheck_fenced latest=yes"] {
+            records.push(late.to_owned());
+        }
+        assert_eq!(records.len(), 16);
+        // Negative control: the arrival-order selection of the earlier excerpt.
+        let by_arrival = &records[..MAX_RESTART_RECORDS - 1];
+        assert!(!by_arrival
+            .iter()
+            .any(|r| r == FENCE || r == LOOK || r == LATEST));
+        let output = format!(
+            "{}\ntest-fast: step=1 stage=cargo exit=101\n",
+            records.join("\n")
+        );
+        let excerpt = failure_excerpt(&output);
+        let lines: Vec<&str> = excerpt
+            .lines()
+            .filter(|l| l.starts_with(RESTART_RECORD_PREFIX))
+            .collect();
+        assert_eq!(lines.len(), MAX_RESTART_RECORDS, "{excerpt}");
+        for kept in [DEADLINE, SUMMARY, FENCE, LOOK, LATEST] {
+            assert!(lines.contains(&kept), "{kept} lost from:\n{excerpt}");
+        }
+        assert!(excerpt.contains("pid=9001 "), "{excerpt}");
+        // The cost falls on the least important: the snapshot and counts first, then the
+        // newest history holders; the five oldest history holders remain, in arrival order.
+        assert!(
+            !lines.contains(&OVERFLOW) && !lines.contains(&SNAPSHOT),
+            "{excerpt}"
+        );
+        assert!(
+            lines.contains(&history(4).as_str()) && !lines.contains(&history(5).as_str()),
+            "{excerpt}"
+        );
+        assert_eq!(lines[0], history(0), "records are listed in arrival order");
+        assert_eq!(
+            *lines.last().unwrap(),
+            "restart-failure: excerpt_overflow dropped=5 rejected=0",
+            "{excerpt}"
+        );
+        assert!(excerpt.starts_with("test-fast: step=1 stage=cargo exit=101\n"));
+        // The ordinary path is unchanged: records that all fit are listed whole, in order.
+        let few = format!("{DEADLINE}\n{FENCE}\n{LOOK}\n{}\n{OVERFLOW}\n", history(0));
+        let excerpt = failure_excerpt(&few);
+        assert_eq!(
+            excerpt,
+            format!("{DEADLINE}\n{FENCE}\n{LOOK}\n{}\n{OVERFLOW}\n", history(0))
+        );
+    }
+
+    #[test]
+    fn character_pressure_costs_the_least_important_record_not_the_decision_evidence() {
+        // Long holder lines (about 250 bytes) crowd the 2,400-character restart budget.
+        let long = |i: usize| {
+            format!(
+                "restart-failure: holder pid={} start={} registered={} comm=cortex-workspac why=stat_unparseable errno=4294967295 seen=startup_fenced+startup_unreadable+recheck_clear now=unknown who=registered_peer",
+                4_000_000_000u64 + i as u64,
+                10_000_000_000_000_000_000u64 + i as u64,
+                10_000_000_000_000_000_000u64 + i as u64,
+            )
+        };
+        let mut records: Vec<String> = (0..9).map(long).collect();
+        records.push(DEADLINE.to_owned());
+        records.push(FENCE.to_owned());
+        records.push(LOOK.to_owned());
+        assert!(
+            records.iter().all(|r| restart_failure_record(r)),
+            "{records:?}"
+        );
+        let excerpt = failure_excerpt(&records.join("\n"));
+        for kept in [DEADLINE, FENCE, LOOK] {
+            assert!(
+                excerpt.lines().any(|l| l == kept),
+                "{kept} lost from:\n{excerpt}"
+            );
+        }
+        let restart_chars: usize = excerpt
+            .lines()
+            .filter(|l| l.starts_with(RESTART_RECORD_PREFIX))
+            .map(|l| l.len() + 1)
+            .sum();
+        assert!(restart_chars <= RESTART_EXCERPT_CHARS, "{excerpt}");
+        assert!(excerpt.chars().count() <= DIAGNOSTIC_CHARS);
+        assert!(excerpt.contains("excerpt_overflow dropped="), "{excerpt}");
+        // Only holders were lost.
+        assert!(
+            excerpt.contains("pid=4000000000 ") && !excerpt.contains("pid=4000000008 "),
+            "{excerpt}"
+        );
+    }
+
+    #[test]
+    fn admission_keeps_the_first_of_a_priority_and_lets_a_more_important_record_displace_the_least()
+    {
+        let (mut kept, mut ranks) = (Vec::new(), Vec::new());
+        let mut admit = |record: &str| {
+            admit_restart_record(
+                &mut kept,
+                &mut ranks,
+                record.to_owned(),
+                MAX_RESTART_RECORDS,
+            )
+        };
+        for i in 0..MAX_RESTART_RECORDS {
+            assert_eq!(admit(&history(i)), RestartAdmission::Kept);
+        }
+        // An exact duplicate costs nothing; an equal-priority newcomer is dropped (the first
+        // to arrive stay); a lower one is dropped.
+        assert_eq!(admit(&history(3)), RestartAdmission::Duplicate);
+        assert_eq!(admit(&history(40)), RestartAdmission::Dropped);
+        assert_eq!(admit(SNAPSHOT), RestartAdmission::Dropped);
+        // A more important record displaces the latest of the least important kept ones,
+        // and the next displaces the one before it.
+        assert_eq!(admit(LOOK), RestartAdmission::Displaced);
+        assert_eq!(admit(FENCE), RestartAdmission::Displaced);
+        assert_eq!(admit(LATEST), RestartAdmission::Displaced);
+        // Decision-bound records are never displaced by a flood of lesser ones.
+        for i in 100..140 {
+            assert_eq!(admit(&history(i)), RestartAdmission::Dropped);
+        }
+        assert_eq!(admit(OVERFLOW), RestartAdmission::Dropped);
+        let _ = admit;
+        assert_eq!(kept.len(), MAX_RESTART_RECORDS);
+        assert_eq!(kept.len(), ranks.len());
+        assert_eq!(&kept[MAX_RESTART_RECORDS - 3..], [LOOK, FENCE, LATEST]);
+        assert_eq!(kept[0], history(0));
+        assert_eq!(kept[MAX_RESTART_RECORDS - 4], history(8));
+        assert!(!kept.contains(&history(9)));
+        // A full set of decision-bound records keeps the first to arrive.
+        let (mut kept, mut ranks) = (Vec::new(), Vec::new());
+        for i in 0..MAX_RESTART_RECORDS + 3 {
+            let look = format!(
+                "restart-failure: look pid={} registered=1 now=alive why=match",
+                4000 + i
+            );
+            let admission = admit_restart_record(&mut kept, &mut ranks, look, MAX_RESTART_RECORDS);
+            assert_eq!(admission == RestartAdmission::Kept, i < MAX_RESTART_RECORDS);
+        }
     }
 }
 
@@ -4279,6 +5593,12 @@ pub fn record_verification_tx(
             .cloned()
             .unwrap_or_default();
         verification["failure_key"] = json!(verification_failure_key(db, task, &checks)?);
+        // The scenario that failed inside each command (the failing test and a stable
+        // marker): the identity of a repeated failure, kept across plans and retries.
+        let scenarios = super::diagnosis::scenario_records(db, task, &checks)?;
+        if !scenarios.is_empty() {
+            verification["failure_scenarios"] = json!(scenarios);
+        }
         let diagnostics = verification_diagnostics(db, task, &checks)?;
         if !diagnostics.is_empty() {
             verification["diagnostics"] = json!(diagnostics);
@@ -4399,6 +5719,10 @@ pub fn record_verification_tx(
                 [task],
             )?;
         }
+        // A scenario that fails a second time owes a diagnosis before another fix is
+        // chosen: the next accepted plan starts with a read-only diagnostic worker
+        // (`diagnosis`). History is the whole task, so a new plan or a retry keeps it.
+        super::diagnosis::record_required_tx(db, task, revision, verification_event)?;
         // Each rung of the strategy ladder gets its own direct repairs: past them the
         // stop is a continuation that changes approach (escalated routes, the senior
         // consultant, another role), never a stop for the owner.
@@ -4989,8 +6313,12 @@ pub fn complete_tx(
             if let Some(checks) = v["checks"].as_array() {
                 let mut runs = assignment_runs(db, task, assignment.as_deref(), snapshot)?;
                 super::worker_checks::accept_recorded_bindings(db, task, checks, &mut runs)?;
-                let mut current =
-                    super::worker_checks::reevaluate_recorded(checks, &runs, v["project_digest"].as_str(), stage == "review")?;
+                let mut current = super::worker_checks::reevaluate_recorded(
+                    checks,
+                    &runs,
+                    v["project_digest"].as_str(),
+                    stage == "review",
+                )?;
                 if let Some(a) = assignment.as_deref() {
                     super::worker_checks::attribute_foreign(db, task, a, &mut current, &runs)?;
                 }
@@ -5040,8 +6368,10 @@ pub fn complete_tx(
                         }
                         continue;
                     }
-                    if stage == "review" && check["outcome"] == "unverified"
-                        && check["diagnostic_for"].is_string() && check["diagnostic_for"] == now["diagnostic_for"]
+                    if stage == "review"
+                        && check["outcome"] == "unverified"
+                        && check["diagnostic_for"].is_string()
+                        && check["diagnostic_for"] == now["diagnostic_for"]
                         && now["outcome"] == "unverified"
                     {
                         continue;

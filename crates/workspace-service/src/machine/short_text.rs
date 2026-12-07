@@ -509,6 +509,7 @@ pub(super) fn save_title(
 }
 
 /// The title job: a model title, else the fallback label, saved in the background.
+#[cfg(test)]
 pub(super) fn title_job(
     state: &Path,
     project: &str,
@@ -518,10 +519,125 @@ pub(super) fn title_job(
     owner_titled: impl Fn() -> bool,
     budget: Duration,
 ) -> Value {
-    let (answer, route) = generate(state, "title", &title_prompt(description), chosen, budget);
-    let (title, reason) = match answer.map(|a| title_of(&a).ok_or("unusable_answer")) {
-        Ok(Ok(title)) => (title, None),
-        Ok(Err(reason)) | Err(reason) => (fallback_title(description), Some(reason)),
+    title_job_with(
+        state,
+        project,
+        task,
+        description,
+        chosen,
+        owner_titled,
+        budget,
+        None,
+    )
+}
+
+/// A draft of an Auto task whose title and task classification share one
+/// auxiliary route: one model call answers both.
+pub(super) struct Combined {
+    key: String,
+    attachments: Vec<(String, u64)>,
+    language: String,
+}
+
+/// The combined request for a draft, or `None` (an ordinary title call) when
+/// the draft is not an Auto task, or its title and classification routes differ.
+pub(super) fn combined_for(
+    config: &crate::Config,
+    root: &Path,
+    project: &str,
+    task: &str,
+    description: &str,
+) -> Option<Combined> {
+    use crate::native_routes::{classify, RouteResolver};
+    let store = context::open(root, cortex_core::OpenMode::LiveReadOnly)
+        .ok()??;
+    let settings = cortex_core::workspace::draft_settings(&store, project, &crate::actor(), task)
+        .ok()??;
+    if settings["coordinator"]["mode"] != "auto" {
+        return None;
+    }
+    let files =
+        cortex_core::workspace::draft_attachments(&store, project, &crate::actor(), task).ok()?;
+    let attachments: Vec<(String, u64)> = files
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| {
+            (
+                f["name"].as_str().unwrap_or("file").to_owned(),
+                f["size"].as_u64().unwrap_or(0),
+            )
+        })
+        .collect();
+    let environment = super::config_read::environment(config).ok()?;
+    let directory = context::directory(root).ok()?;
+    let resolver = RouteResolver::load(root, &directory, environment).ok()?;
+    let choices = resolver.auxiliary_overrides().ok()?;
+    let (_, classifier) = resolver.short_text_route(&choices["task_classification"])?;
+    let (_, title) = resolver.short_text_route(&choices["title"])?;
+    if classifier.engine() != title.engine()
+        || classifier.model() != title.model()
+        || classifier.parameters != title.parameters
+    {
+        return None;
+    }
+    let effort = classifier.parameters.get("thought_level").map(String::as_str);
+    let label = classify::route_label(classifier.engine(), classifier.model(), effort);
+    Some(Combined {
+        key: classify::key(description, &attachments, &label),
+        attachments,
+        language: settings["language"].as_str().unwrap_or("auto").to_owned(),
+    })
+}
+
+/// [`title_job`] with an optional combined classification: the one answer is the
+/// title and the task's difficulty. A valid classification is cached under the
+/// key Start uses, so Start needs no model call of its own; an answer without
+/// one is an ordinary failed title.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn title_job_with(
+    state: &Path,
+    project: &str,
+    task: &str,
+    description: &str,
+    chosen: std::result::Result<Chosen, &'static str>,
+    owner_titled: impl Fn() -> bool,
+    budget: Duration,
+    combined: Option<Combined>,
+) -> Value {
+    use crate::native_routes::{auto_policy, classify};
+    let prompt = match &combined {
+        Some(c) => auto_policy::classifier_prompt(
+            &bounded(description, MAX_DESCRIPTION),
+            &c.attachments,
+            &c.language,
+            true,
+        ),
+        None => title_prompt(description),
+    };
+    let (answer, route) = generate(state, "title", &prompt, chosen, budget);
+    let (title, reason) = if let Some(c) = &combined {
+        let parsed = answer
+            .as_ref()
+            .ok()
+            .and_then(|a| auto_policy::Classification::parse(a).ok());
+        let title = parsed
+            .as_ref()
+            .and_then(|p| p.title.as_deref())
+            .and_then(title_of);
+        if let Some(parsed) = parsed {
+            classify::put(c.key.clone(), parsed);
+        }
+        match (title, answer) {
+            (Some(title), _) => (title, None),
+            (None, Err(reason)) => (fallback_title(description), Some(reason)),
+            (None, Ok(_)) => (fallback_title(description), Some("unusable_answer")),
+        }
+    } else {
+        match answer.map(|a| title_of(&a).ok_or("unusable_answer")) {
+            Ok(Ok(title)) => (title, None),
+            Ok(Err(reason)) | Err(reason) => (fallback_title(description), Some(reason)),
+        }
     };
     let saved = save_title(
         state,
@@ -1423,7 +1539,8 @@ pub(super) async fn run(
                         .is_err()
                             || owner_titled(&root, &project, &task_for_job).unwrap_or(true)
                     };
-                    title_job(
+                    let combined = combined_for(&config, &root, &project, &task_for_job, &description);
+                    title_job_with(
                         &state,
                         &project,
                         &task_for_job,
@@ -1431,6 +1548,7 @@ pub(super) async fn run(
                         chosen,
                         owner,
                         RUN_BUDGET,
+                        combined,
                     )
                 })?;
             }

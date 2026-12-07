@@ -38,6 +38,9 @@ pub trait PermissionPolicy: Send + Sync + 'static {
 }
 pub const TERMINAL_PROMPT_GRACE: Duration = Duration::from_secs(10);
 const EVENT_QUEUE_CAPACITY: usize = 256;
+/// How long a deliberately stopped engine's stdout is still read and discarded: the
+/// supervised termination (SIGTERM, then SIGKILL after 2 s) plus a margin.
+const TERMINATION_DRAIN: Duration = Duration::from_millis(3500);
 pub enum PermissionDecision {
     Cancelled,
     Selected(String),
@@ -959,6 +962,18 @@ impl Engine {
             let _ = terminal.send(Event::TransportClosed);
             // EOF is not process absence: request supervised termination.
             let _ = reader_inner.shutdown.send(true);
+            if reason == "shutdown" {
+                // A deliberate stop (an owner pause, a service stop): keep reading and
+                // discarding stdout until the process has gone, so the adapter's last
+                // writes while it terminates never meet a closed pipe (an unhandled
+                // EPIPE in the adapter was recorded as a crash). Bounded by the
+                // supervised termination (SIGTERM, then SIGKILL after 2 s).
+                let mut sink = [0u8; 8192];
+                let drain = async {
+                    while matches!(reader.read(&mut sink).await, Ok(n) if n > 0) {}
+                };
+                let _ = tokio::time::timeout(TERMINATION_DRAIN, drain).await;
+            }
         });
         Ok(Self {
             inner,

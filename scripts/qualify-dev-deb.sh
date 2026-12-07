@@ -10,6 +10,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd "$root"
 export PATH="$HOME/.cargo/bin:$PATH"
 . "$root/scripts/build-storage.sh"
+. "$root/scripts/project-tmp.sh"
 builds="$root/.workspace-build"
 local_dev="$builds/local-dev"
 package=cortex-workspace-dev
@@ -233,7 +234,7 @@ local_host_facts() {
     done
     printf '\n'
     printf 'display: x11=%s wayland=%s session=%s\n' "${DISPLAY:-none}" "${WAYLAND_DISPLAY:-none}" "${XDG_SESSION_TYPE:-unknown}"
-    for path in "$root" /tmp; do
+    for path in "$root" "${TMPDIR:-$root}"; do
         free=$(df -Ph -- "$path" | awk 'NR==2 {print $4}') || free=unknown
         printf 'free %s: %s\n' "$path" "${free:-unknown}"
     done
@@ -334,7 +335,8 @@ case ${1:-} in
         [[ $# == 3 && $2 == --archive ]] || { usage >&2; exit 2; }
         archive_arg "$3"
         new_evidence
-        scratch=$(mktemp -d "${build_tmp:-/tmp}/cwq.XXXXXXXX")
+        # Never the system /tmp: the build disk's tmp, the caller's TMPDIR outside Git, or the cache.
+        scratch=$(outside_git_scratch cwq "${build_tmp:-}")
         trap 'rm -rf --one-file-system -- "$scratch"' EXIT
         snapshot_dev_archive
         run_bundled_gate
@@ -360,7 +362,7 @@ case ${1:-} in
         [[ $askpass == no || -n ${SUDO_ASKPASS:-} ]] || die '--askpass requires SUDO_ASKPASS.'
         archive_arg "$2"
         new_evidence
-        scratch=$(mktemp -d "${build_tmp:-/tmp}/cwq.XXXXXXXX")
+        scratch=$(outside_git_scratch cwq "${build_tmp:-}")
         trap 'rm -rf --one-file-system -- "$scratch"' EXIT
         snapshot_dev_archive
         # A root-owned helper may be granted narrowly in sudoers.  The helper
@@ -476,7 +478,7 @@ fi
 for name in dpkg-deb jq sha256sum setsid; do have "$name" || die "Missing required host tool: $name."; done
 
 new_evidence
-scratch=$(mktemp -d "${build_tmp:-/tmp}/cwq.XXXXXXXX")
+scratch=$(outside_git_scratch cwq "${build_tmp:-}")
 prefix_root=
 prefix="$scratch/p"
 declare -a groups=()
@@ -600,7 +602,11 @@ if inside_project "$scratch" || ! store_filesystem "$scratch"; then
     unpacked=$(dpkg-deb --fsys-tarfile "$candidate_deb" | wc -c) || die 'Could not size the archive.'
     # Allow room for settings, sockets and live scenario data.
     required=$((unpacked + 134217728))
-    for base in "${XDG_RUNTIME_DIR:-/run/user/$uid}" /tmp /var/tmp; do
+    # Outside the project and never the system /tmp or /var/tmp: the user's runtime
+    # directory, then a private directory of the user's cache.
+    cache_scratch=${XDG_CACHE_HOME:-$HOME/.cache}/cortex-scratch
+    (umask 077; mkdir -p -- "$cache_scratch")
+    for base in "${XDG_RUNTIME_DIR:-/run/user/$uid}" "$cache_scratch"; do
         [[ -d $base && $(realpath -e -- "$base") == "$base" ]] || continue
         inside_project "$base" && continue
         store_filesystem "$base" || continue
@@ -642,7 +648,7 @@ light=$(jq -er --arg route "$light_spec" '
         and (.model | type == "string" and test("^[A-Za-z0-9._-]{1,80}$"))
         and (.tiers.light.min | type == "string" and test("^[a-z0-9_-]{1,30}$"))
         and ($route == "" or ((.engine + "/" + .model + ":" + .tiers.light.min) == $route))
-        and (.engine as $engine | ($rules.providers | index($engine)) != null)
+        and (.engine as $engine | ($rules.providers == null or ($rules.providers | index($engine)) != null))
         and (.engine as $engine | .model as $model | ($rules.enabled[$engine] | index($model)) != null)
         and (([.model, (.engine + "/" + .model), (.engine + "/*")] - ($rules.deny // [])) | length == 3)
     ) | [.engine, .model, .tiers.light.min]] | first | @tsv

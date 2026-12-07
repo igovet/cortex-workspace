@@ -13,6 +13,8 @@ use cortex_core::{
 };
 use serde_json::{json, Value};
 
+mod review_carry;
+
 fn text<'a>(v: &'a Value, field: &str) -> CoreResult<&'a str> {
     v[field]
         .as_str()
@@ -150,6 +152,9 @@ fn validate_result_with(
             return Err(CoreError::Refused("review_findings_reference"));
         }
         if !relief.allow_review_findings_scope && !errors.files.is_empty() {
+            // Keep the refused repair findings with the refusal record so the correction
+            // retry cannot silently drop one of them (see `review_carry`).
+            review_carry::stash(&c.channel_id, findings);
             refusal_details(&c.channel_id, "review_findings_scope", errors.files);
             return Err(CoreError::Refused("review_findings_scope"));
         }
@@ -283,6 +288,15 @@ fn validate_result_with(
                 binding.get("checkout") == run.receipt.get("checkout")
                     && (binding.get("checkout").is_none() || binding["cwd"] == run.receipt["cwd"])
             });
+            // Diagnostics only: a retained observation that no longer binds is stale,
+            // not missing. It never verifies the check.
+            if run.work_set.is_none() {
+                if let Some(observation) = store
+                    .read(|db| worker_checks::work_set_observation(db, &i.task, reference))?
+                {
+                    run.receipt["work_set_observation"] = observation;
+                }
+            }
         }
     }
     // Retain only this attempt's observed failures/pending receipts, including
@@ -751,7 +765,7 @@ fn unresolved_check_items(checks: &[Value], runs: &[lifecycle::worker_checks::Ru
         }
         let label = check_text(check["name"].as_str().unwrap_or("check"), 80);
         let reference = check_text(check["tool_call_ref"].as_str().unwrap_or("no receipt"), 160);
-        let reason = match (check["outcome"].as_str(), check["evidence_gap"].as_str()) {
+        let reason: String = match (check["outcome"].as_str(), check["evidence_gap"].as_str()) {
             (Some("not_run"), _) => "the check was not run",
             (_, Some("revision_mismatch")) => {
                 "the receipt does not bind to the current checkout or work set"
@@ -760,7 +774,45 @@ fn unresolved_check_items(checks: &[Value], runs: &[lifecycle::worker_checks::Ru
                 "this or a later matching command has no complete result; inspect its status"
             }
             (_, Some("trivial_command")) => {
-                "the cited command cannot establish a verification pass"
+                // Name the unsupported program word when that is the cause, so a
+                // home-relative runner is not mistaken for a command that cannot verify.
+                let argv: Option<Vec<String>> = runs
+                    .iter()
+                    .find(|r| r.receipt["tool_call_ref"] == check["tool_call_ref"])
+                    .and_then(|r| {
+                        Some(
+                            r.receipt["argv"]
+                                .as_array()?
+                                .iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect(),
+                        )
+                    });
+                // Several checks chained in one inline shell script: name them and
+                // show the split, one argv per check.
+                if let Some(checks) = argv
+                    .as_deref()
+                    .and_then(lifecycle::completion::compound_checks)
+                {
+                    items.push(format!(
+                        "{label} [{reference}]: {}",
+                        check_text(&lifecycle::completion::compound_checks_diagnostic(&checks), 600)
+                    ));
+                    continue;
+                }
+                let detail = argv
+                    .as_deref()
+                    .and_then(lifecycle::completion::unsupported_program_word);
+                match detail {
+                    Some(detail) => {
+                        items.push(format!(
+                            "{label} [{reference}]: the cited command ran, but it cannot establish a verification pass: {}",
+                            check_text(&detail, 400)
+                        ));
+                        continue;
+                    }
+                    None => "the cited command cannot establish a verification pass",
+                }
             }
             (
                 _,
@@ -772,7 +824,8 @@ fn unresolved_check_items(checks: &[Value], runs: &[lifecycle::worker_checks::Ru
                 ),
             ) => "the cited receipt is missing, ambiguous, duplicated or outside this attempt",
             _ => "the retained evidence does not verify the check",
-        };
+        }
+        .to_owned();
         items.push(format!("{label} [{reference}]: {reason}"));
     }
     items
@@ -1955,6 +2008,15 @@ fn report_structure(store: &Store, i: &Identity, args: &Value) -> CoreResult<Opt
         json!({"status":STRUCTURE_INCOMPLETE,"missing":missing,"refusals":refused}),
     ))
 }
+/// The `open_failed_check` correction. A planned test-first baseline is established
+/// through the runtime's assertion helper, never by a raw nonzero run.
+fn open_failed_check_hint() -> String {
+    let helper = cortex_core::assignment_brief::baseline_guidance()["usage"]
+        .as_str()
+        .unwrap_or(cortex_core::assignment_brief::BASELINE_HELPER)
+        .to_owned();
+    format!("The listed checks are open. Inspect their receipts first. If the receipt proves a safe local repair, you may rerun the exact command under the same accepted scope. Do not blindly repeat opaque shells or commands with unknown external effects (including an HTTP conflict): retain the original failed receipt and submit assignment_outcome failed with blocker.kind and a concrete blocker.detail when safe repair is not established. A replacement must have its own receipt and must never be reported as a pass for the original check. For partial work, set objective_status partial and name the unfinished parts in remaining. If the failure is the planned test-first baseline (your assignment asks you to show a regression failing before the fix; the plan node has test_first_baseline), the raw nonzero run is not the baseline's check: run the same test through the runtime's assertion helper, `{helper}`, naming the expected failing test and failure text with --match (and the exact status with --exit); it keeps the output and exits 0 only when the run failed as named, and it exits nonzero when the test passes or fails differently. Run the helper directly and cite its passing receipt as the baseline check. The source fix and the later passing regression stay with the dependent nodes.")
+}
 /// The worker-facing reply to a correctable refusal: its code and what to change.
 /// Nothing was recorded or published; the channel stays active.
 /// `missing` names the exact missing sections for `report_sections_missing`.
@@ -1963,7 +2025,12 @@ pub(super) fn refusal_reply_with(code: &str, missing: Option<Vec<String>>) -> Va
 }
 
 pub(super) fn submission_refusal(code: &str, missing: Option<Vec<String>>, reviewer: bool) -> Value {
+    let open_failed_hint;
     let hint = match code {
+        "open_failed_check" => {
+            open_failed_hint = open_failed_check_hint();
+            open_failed_hint.as_str()
+        }
         "deliverable_output_missing" => "Publish every output assigned to this node in one write_report call, then submit that report_id. See sprint_deliverables.produces in the assignment. If publication is genuinely blocked, submit an inline failed result with its blocker.",
         "deliverable_output_duplicate" => "Keep one artifact for each assigned name and version and retry publication on this assignment.",
         "deliverable_output_wrong_node" => "Publish only this node's assigned outputs. Compare each artifact name, version and kind with sprint_deliverables.produces in the assignment.",
@@ -1977,18 +2044,17 @@ pub(super) fn submission_refusal(code: &str, missing: Option<Vec<String>>, revie
         "required_reports_unread" => "Read the listed missing character ranges on this assignment with direct read_report calls. For a whole report, continue with next_cursor from your last linked page, or start at the beginning if no page is linked. For a required section, use start for each missing range and follow next_cursor through its exclusive end. Then submit again. If the exact report is unavailable, tell the coordinator what is blocked.",
         "review_predecessor_reports_required" => "The refusal's inline_reads holds the current pages of the required reports the runtime read for you; they count as read, so submit again. Any report still listed in missing and not in inline_reads: read each required predecessor report listed in missing (your review packet's predecessor_reports; optional_reports are not required) through its final page with read_report. A report the runtime cannot read is not required and is retained on your result instead. This review stays active in this session; then submit again.",
         "review_coverage_unfinished" => "The not_covered parts listed in missing name no dead end, so you can still cover them. Review each one now in this session, then submit again; keep in not_covered only parts you cannot reach yourself, each with its blocker.",
-        "review_file_coverage_required" => "The refusal's inline_reads holds the current pages of the changed files listed in missing that the runtime read for you on this channel; they count as read, so submit the same review again. For a file still listed in missing and not fully delivered (its entry has next_offset), or not delivered at all, read it yourself: the changed files listed in missing were not read completely in their current state. Read them with project_read in this session, up to 8 files per read_batch call as inline project_read items, and submit again (for a file with review_lines in the review packet, reading those line ranges of its current bytes is enough); a part you genuinely cannot reach goes in not_covered with its blocker under verdict INCOMPLETE. After repeated refusals the result is recorded with every file still unread disclosed as unverified.",
+        "review_file_coverage_required" => "The refusal's inline_reads holds the current pages of the changed files listed in missing that the runtime read for you on this channel; they count as read, so submit the same review again. For a file still listed in missing and not fully delivered (its entry has next_offset), or not delivered at all, read it yourself: the changed files listed in missing were not read completely in their current state. Read them with project_read in this session, up to 8 files per read_batch call as inline project_read items, and submit again (for a file with review_lines in the review packet, reading those line ranges of its current bytes is enough); a part you genuinely cannot reach goes in not_covered with its blocker under verdict INCOMPLETE. After repeated refusals an approval that still leaves required files unread is recorded as INCOMPLETE naming them, never as an approval: a follow-up review reads those files, and the owner decides about any that stay unread.",
         "review_block_findings_required" => "A BLOCK must name each confirmed problem in findings. Name them, or finish the review and choose the verdict your evidence supports.",
         "review_findings_reference" => "Correct the listed finding details and submit again in this review session. Use an exact execution node, recorded repair, or key or member id from the sprint proposal being reviewed. For type=evidence choose a current node in evidence_finding_targets, use files=[], cross_cutting=false, and a specific request in fix. Describe unfinished goals in the report. When missing work prevents review, submit INCOMPLETE with not_covered, its actual blocker, and reason. A report_ref or check_id must belong to that node. File repairs require safe project-relative paths.",
         "sprint_review_findings_required" => "A sprint proposal review requesting changes needs at least one finding. Name the affected plan key or revision member id and describe the concrete fix. Use an empty files list for a finding about the proposal alone. If you found no problem requiring changes, use the verdict your evidence supports.",
-        "review_findings_scope" => "Use an exact current execution node for an executed-work finding. Ordinary repair findings must list safe project-relative repair targets in files; supporting paths go in evidence_files and do not widen repair scope. For a finding that only records execution evidence and must not create a repair, set type to evidence, keep the current node, and files may be []. Consult repair_scopes in the review packet; do not use a historical or proposal-only node for execution evidence.",
+        "review_findings_scope" => "Use an exact current execution node for an executed-work finding. Ordinary repair findings must list safe project-relative repair targets in files; supporting paths go in evidence_files and do not widen repair scope. For a finding that only records execution evidence and must not create a repair, set type to evidence, keep the current node, and files may be []. Consult repair_scopes in the review packet; do not use a historical or proposal-only node for execution evidence. A real defect in a file that no current repair node covers stays a structured finding: keep its node, files and fix and set cross_cutting to true so the runtime retains it complete and asks the coordinator to replan its repair. Never drop it from findings or keep it only in the summary; the runtime carries a refused repair finding forward if a resubmission omits it.",
         "review_not_covered_required" => "not_covered goes with verdict INCOMPLETE only, and INCOMPLETE needs at least one not_covered part with its blocker.",
         "review_private_handoff_check_invalid" => "Use check_id only once, for the matching private_handoff_review ID in the review packet. Use its ID as item and tool_unavailable as blocker. Report every unread file separately.",
         "assignment_blocker_required" => "A failed assignment needs blocker: the dead end (kind and concrete detail) you cannot clear within your role and permissions. If you can still finish the work, finish it and submit the completed result instead.",
         "tool_blocker_evidence_required" => "For tool_unavailable, name the exact tool, operation or host capability in blocker.capability. In blocker.detail, describe how you observed its absence or the refusal it returned, and why you cannot proceed with the tools you have. If the remaining work is still possible, continue in this session.",
         "objective_partial_blocker_required" => "objective_status partial (with the undone parts in remaining) is accepted only at a dead end, as assignment_outcome failed with its blocker. Finish the remaining parts listed in missing in this session and submit objective_status complete; only a part you genuinely cannot do goes back as a failed assignment.",
         "review_goal_coverage_required" => "An approval answers, in goal_coverage, every outcome of the review packet goal (listed in missing) exactly once: delivered true only when the reviewed work delivers it as the goal states it. Approving a stage that leaves an outcome undelivered is fine: report it as delivered false.",
-        "open_failed_check" => "The listed checks are open. Inspect their receipts first. If the receipt proves a safe local repair, you may rerun the exact command under the same accepted scope. Do not blindly repeat opaque shells or commands with unknown external effects (including an HTTP conflict): retain the original failed receipt and submit assignment_outcome failed with blocker.kind and a concrete blocker.detail when safe repair is not established. A replacement must have its own receipt and must never be reported as a pass for the original check. For partial work, set objective_status partial and name the unfinished parts in remaining.",
         "invalid_replacement_proposal" => "A replacement proposal must name one criterion, a distinct verified exit-0 receipt on the current checkout, and a concrete reason. The runtime keeps the original failed evidence; correct the proposal or submit assignment_outcome failed with a blocker. Only the independent reviewer can decide equivalence.",
         "failed_check_repair_required" => "A project check failed. Repair the cause in your scope and rerun only when the receipt establishes that the exact command is safe and has no unknown external effect. Otherwise retain the current failed receipt and submit assignment_outcome failed with a concrete blocker. Never turn an opaque or externally-conflicted command into passed evidence.",
         "omitted_failed_check" => "A failed check run that an earlier submission cited is missing (each is named in missing by its tool_call_ref). Cite each again as a failed check; a verified exact passing rerun cited as passed under the same name closes it. At a genuine dead end, submit assignment_outcome \"failed\" with its blocker.",
@@ -2072,6 +2138,12 @@ pub(super) fn record_refusal(
         let mut detail=json!({"channel_id":c.channel_id,"attempt":i.attempt,"assignment_ref":i.assignment,"code":code});
         if let Some(missing) = missing.filter(|m| !m.is_empty()) {
             detail["missing"] = json!(missing.iter().take(32).collect::<Vec<_>>());
+        }
+        if code == "review_findings_scope" {
+            let refused = review_carry::take(&c.channel_id);
+            if !refused.is_empty() {
+                detail["refused_findings"] = json!(refused);
+            }
         }
         if code == "command_not_settled" {
             let pending = pending_commands(db, &i.task, &c.channel_id, superseded_commands)?;
@@ -2277,6 +2349,8 @@ pub(super) fn submit(
     else {
         return first;
     };
+    // The relieved submission is recorded instead of the refusal: drop its stash.
+    let _ = review_carry::take(&credential.channel_id);
     let outcome = submit_once(
         store,
         credential,
@@ -2843,7 +2917,21 @@ fn submit_once(
     evidence
         .artifacts
         .insert(report.report_id.clone(), observed.sha256);
+    // A repair finding that an earlier scope refusal of this attempt named and this
+    // accepted submission no longer covers stays a finding (cross-cutting), so the
+    // lifecycle layer retains it complete instead of leaving it in the summary only.
+    let carried = review_carry::carried(store, &i, args)?;
+    if !carried.is_empty() {
+        checks.push(json!({"name":"Review finding carried forward","outcome":"unverified",
+            "blocker":format!("{} repair finding(s) named in a refused review submission were not repeated in the accepted one; the runtime kept them as cross-cutting findings.", carried.len()),
+            "source":"runtime"}));
+    }
     let mut result = args.clone();
+    if !carried.is_empty() {
+        let mut findings = args["findings"].as_array().cloned().unwrap_or_default();
+        findings.extend(carried);
+        result["findings"] = json!(findings);
+    }
     result["checks"] = json!(checks);
     let object = result
         .as_object_mut()
@@ -3498,7 +3586,11 @@ mod refusal_limit_tests {
             let demo = validate("inventory_doc", &["episodes/sound-demo/dialogue-manifest.json", "episodes/sound-demo/checks.json","series/voice-casting/lock-v1.md"], json!([]))?;
             assert_eq!(demo.files.len(),3);
             assert!(demo.files[..2].iter().all(|item| item.ends_with("(matching current repair node: mix_demo)")));
-            assert!(demo.files[2].ends_with("(no current repair node covers this path)"));
+            assert!(
+                demo.files[2].contains("(no current repair node covers this path; keep this defect as a finding and set cross_cutting to true"),
+                "{}",
+                demo.files[2]
+            );
             let inventory = validate("sfx_library",&["docs/SOUND-INVENTORY.md"],json!([]))?;
             assert!(inventory.files[0].ends_with("(matching current repair node: inventory_doc)"));
             let packages = validate("inventory_doc",&["package.json","database/package.json"],json!([]))?;

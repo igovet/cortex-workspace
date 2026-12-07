@@ -243,11 +243,12 @@ pub(crate) async fn recent_observation(
 pub(super) fn folder_signal(root: &Path) -> Option<String> {
     use sha2::Digest;
     use std::os::unix::fs::MetadataExt;
-    const EXCLUDE: [&str; 4] = [
+    const EXCLUDE: [&str; 5] = [
         ":(exclude).cortex",
         ":(exclude).cortex-dev",
         ":(exclude).cortex-dev-owner.json",
         ":(exclude).cortex-workspace-dev.json",
+        ":(exclude).tmp",
     ];
     let head = signal_git(root, &["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])?;
     let mut stage = vec!["ls-files", "--stage", "-z", "--", "."];

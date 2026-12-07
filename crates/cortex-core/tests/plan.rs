@@ -471,6 +471,36 @@ fn a_plan_whose_verification_checks_nothing_is_refused() {
         );
     }
 }
+/// Several checks chained in one inline shell script cannot be one verification
+/// command (one receipt verifies one check): the plan is refused with its own code
+/// naming the split, and one check behind setup commands is still accepted.
+#[test]
+fn a_plan_verification_that_chains_several_checks_is_refused_as_compound() {
+    let base = proposal();
+    for argv in [
+        json!(["sh", "-c", "npx tsc --noEmit && npx vitest run"]),
+        json!(["bash", "-c", "umask 022; cargo check; cargo test"]),
+        json!(["bash", "-c", "cargo test | tee out.log"]),
+        json!(["bash", "-c", "cargo fmt --check || cargo test"]),
+    ] {
+        let mut p = base.clone();
+        p["verification"] = json!([argv]);
+        assert_eq!(
+            plan::validate(&p).unwrap_err().code(),
+            "verification_compound_command",
+            "{argv}"
+        );
+    }
+    let mut p = base.clone();
+    p["verification"] = json!([["bash", "-c", "umask 022 && cargo test"]]);
+    assert!(plan::validate(&p).is_ok());
+    // A single trivial command keeps the generic refusal.
+    p["verification"] = json!([["sh", "-c", "echo ok"]]);
+    assert_eq!(
+        plan::validate(&p).unwrap_err().code(),
+        "verification_trivial_command"
+    );
+}
 /// A read-only assertion is a real check for a plan that creates files: a file
 /// test or a quiet search exits nonzero when the result is wrong.
 #[test]
@@ -784,4 +814,254 @@ fn owed_verification_is_visible_and_appended_by_the_runtime_never_refused() {
         json!([["cargo", "test"], argv])
     );
     assert_eq!(events, 1);
+}
+
+/// A published, approved independent review of `revision` with the given goal coverage.
+fn approved_review(s: &cortex_core::Store, node: &str, revision: i64, verdict: &str, coverage: Value) {
+    let digest = "d".repeat(64);
+    s.write(|db| {
+        db.execute(
+            "INSERT OR IGNORE INTO reports VALUES ('r_aaaaaaaaaaaa','t','report','review.md','now')",
+            [],
+        )?;
+        db.execute(
+            "INSERT OR IGNORE INTO editions(report_id,title,summary,author,updated_at,digest,size_bytes)
+             SELECT 'r_aaaaaaaaaaaa','Review','s','a','now',?,1
+             WHERE NOT EXISTS(SELECT 1 FROM editions WHERE report_id='r_aaaaaaaaaaaa')",
+            [&digest],
+        )?;
+        let result = json!({"verdict":verdict,"report_ref":"r_aaaaaaaaaaaa","report_digest":digest,
+            "goal_coverage":coverage,"checks":[]});
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES ('t',?,?,'worker-code-reviewer','Review','[]','[]','review','completed',?,?)",
+            (revision, node, format!("assignment-{node}"), result.to_string()),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn two_outcomes() -> Value {
+    json!([{"id":"a","statement":"A is done"},{"id":"b","statement":"B is done"}])
+}
+
+/// A repair plan carries forward only outcomes whose delivery the latest independent
+/// review of the plan in force approved, bound to that review's exact retained report;
+/// everything else still needs a delivering task.
+#[test]
+fn a_repair_plan_carries_forward_only_outcomes_an_approved_review_delivered() {
+    let p = Project::new();
+    let s = p.open();
+    TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
+    planning(&s);
+    let mut first = proposal();
+    first["outcomes"] = two_outcomes();
+    first["tasks"][0]["delivers"] = json!(["a", "b"]);
+    s.write(|db| plan::accept_tx(db, "t", "c", "k1", &first))
+        .unwrap();
+    let repair = |carried: Value, delivers: Value| {
+        let mut next = proposal();
+        next["outcomes"] = json!([{"id":"a"},{"id":"b"}]);
+        next["tasks"][0]["delivers"] = delivers;
+        next["carried_outcomes"] = carried;
+        next
+    };
+    let entry = |id: &str, report: &str| json!({"id":id,"report_ref":report});
+    let code = |plan: &Value, key: &str| {
+        s.write(|db| plan::accept_tx(db, "t", "c", key, plan))
+            .map(|_| "accepted")
+            .unwrap_or_else(|e| e.code())
+    };
+    planning(&s);
+    // No review of the plan in force: nothing is carried on trust.
+    assert!(s
+        .read(|db| plan::carry_forward_candidates(db, "t"))
+        .unwrap()
+        .is_empty());
+    let carry_a = repair(json!([entry("a", "r_aaaaaaaaaaaa")]), json!(["b"]));
+    assert_eq!(code(&carry_a, "k2"), "plan_carry_forward_unbound");
+    // Without carrying, the uncovered outcome is still refused; the structure is checked.
+    assert_eq!(
+        code(&repair(json!([]), json!(["b"])), "k3"),
+        "plan_outcome_uncovered"
+    );
+    assert_eq!(
+        plan::validate(&repair(json!([entry("ghost", "r_aaaaaaaaaaaa")]), json!(["b"])))
+            .unwrap_err()
+            .code(),
+        "plan_outcome_unknown"
+    );
+    for bad in [
+        json!([{"id":"a","report_ref":"review"}]),
+        json!([entry("a", "r_aaaaaaaaaaaa"), entry("a", "r_aaaaaaaaaaaa")]),
+        json!([{"id":"a","report_ref":"r_aaaaaaaaaaaa","extra":1}]),
+    ] {
+        assert_eq!(
+            plan::validate(&repair(bad, json!(["b"])))
+                .unwrap_err()
+                .code(),
+            "invalid_plan_carry_forward"
+        );
+    }
+    // A review that did not approve carries nothing.
+    let delivered = json!([{"id":"a","delivered":true},{"id":"b","delivered":false}]);
+    approved_review(&s, "_review_1", 1, "REQUEST_CHANGES", delivered.clone());
+    assert!(s
+        .read(|db| plan::carry_forward_candidates(db, "t"))
+        .unwrap()
+        .is_empty());
+    assert_eq!(code(&carry_a, "k4"), "plan_carry_forward_unbound");
+    // The latest review approves: only the outcome it reported delivered is available.
+    approved_review(&s, "_review_2", 1, "APPROVE", delivered);
+    let available = s
+        .read(|db| plan::carry_forward_candidates(db, "t"))
+        .unwrap();
+    assert_eq!(available.len(), 1);
+    assert_eq!(available[0]["id"], "a");
+    assert_eq!(available[0]["report_ref"], "r_aaaaaaaaaaaa");
+    let capsule = s
+        .read(|db| cortex_core::recovery_context::snapshot(db, "t"))
+        .unwrap();
+    assert_eq!(
+        capsule["plan_summary"]["carry_forward_available"],
+        json!([{"id":"a","report_ref":"r_aaaaaaaaaaaa"}])
+    );
+    // Another report, an outcome the review did not deliver, and a task that also
+    // delivers (or defers) the carried outcome are all refused.
+    assert_eq!(
+        code(&repair(json!([entry("a", "r_bbbbbbbbbbbb")]), json!(["b"])), "k5"),
+        "plan_carry_forward_unbound"
+    );
+    assert_eq!(
+        code(
+            &repair(
+                json!([entry("a", "r_aaaaaaaaaaaa"), entry("b", "r_aaaaaaaaaaaa")]),
+                json!([])
+            ),
+            "k6"
+        ),
+        "plan_carry_forward_unbound"
+    );
+    assert_eq!(
+        code(
+            &repair(json!([entry("a", "r_aaaaaaaaaaaa")]), json!(["a", "b"])),
+            "k7"
+        ),
+        "plan_carry_forward_conflict"
+    );
+    // The diagnosis of an uncovered plan does not list a carried outcome as uncovered.
+    let diagnosis = plan::outcome_diagnosis(&repair(json!([entry("a", "r_aaaaaaaaaaaa")]), json!([])));
+    assert_eq!(diagnosis["uncovered"], json!(["b"]));
+    // The exact approved outcome is carried: only the new work delivers.
+    assert_eq!(code(&carry_a, "k8"), "accepted");
+    let stored: Value = s
+        .read(|db| {
+            let raw: String = db.query_row(
+                "SELECT plan_json FROM runtime_tasks WHERE task_id='t'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(serde_json::from_str(&raw)?)
+        })
+        .unwrap();
+    let carried = &stored["carried_outcomes"][0];
+    assert_eq!(carried["id"], "a");
+    assert_eq!(carried["report_ref"], "r_aaaaaaaaaaaa");
+    assert_eq!(carried["report_digest"], "d".repeat(64));
+    assert_eq!(carried["review_node"], "_review_2");
+    assert_eq!(carried["plan_revision"], 1);
+    assert_eq!(stored["tasks"][0]["delivers"], json!(["b"]));
+    assert_eq!(stored["outcomes"][0]["statement"], "A is done");
+    // The new revision has no review of its own yet: the old receipt is not replayed.
+    planning(&s);
+    assert!(s
+        .read(|db| plan::carry_forward_candidates(db, "t"))
+        .unwrap()
+        .is_empty());
+    assert_eq!(code(&carry_a, "k9"), "plan_carry_forward_unbound");
+}
+
+/// An amendment of an active plan keeps or releases a carried outcome, never adds one.
+#[test]
+fn an_amendment_keeps_or_releases_carried_outcomes_but_never_adds_one() {
+    let p = Project::new();
+    let s = p.open();
+    TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
+    planning(&s);
+    let mut first = proposal();
+    first["outcomes"] = two_outcomes();
+    first["tasks"][0]["delivers"] = json!(["a", "b"]);
+    s.write(|db| plan::accept_tx(db, "t", "c", "k1", &first))
+        .unwrap();
+    planning(&s);
+    approved_review(
+        &s,
+        "_review_1",
+        1,
+        "APPROVE",
+        json!([{"id":"a","delivered":true},{"id":"b","delivered":false}]),
+    );
+    let mut repair = proposal();
+    repair["outcomes"] = json!([{"id":"a"},{"id":"b"}]);
+    repair["tasks"][0]["delivers"] = json!(["b"]);
+    repair["carried_outcomes"] = json!([{"id":"a","report_ref":"r_aaaaaaaaaaaa"}]);
+    s.write(|db| plan::accept_tx(db, "t", "c", "k2", &repair))
+        .unwrap();
+    let stored = || -> Value {
+        s.read(|db| {
+            let raw: String = db.query_row(
+                "SELECT plan_json FROM runtime_tasks WHERE task_id='t'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(serde_json::from_str(&raw)?)
+        })
+        .unwrap()
+    };
+    let amend = |plan: Value| {
+        let raw: String = s
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT plan_json FROM runtime_tasks WHERE task_id='t'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        let args = json!({"expected_plan":format!("{:x}", sha2::Sha256::digest(raw.as_bytes())),"plan":plan});
+        s.write(|db| plan::amend_active_tx(db, "t", &args))
+            .map(|_| ())
+            .map_err(|e| e.code())
+    };
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    // The editable view carries the entry, so a plain amendment stays covered.
+    let mut editable = plan::steerable_plan(&stored()).unwrap();
+    assert_eq!(editable["carried_outcomes"][0]["id"], "a");
+    editable["tasks"][0]["objective"] = json!("Work, refined");
+    assert_eq!(amend(editable.clone()), Ok(()));
+    assert_eq!(stored()["carried_outcomes"][0]["review_node"], "_review_1");
+    // A full replacement that says nothing about carried outcomes keeps them.
+    let mut silent = editable.clone();
+    silent.as_object_mut().unwrap().remove("carried_outcomes");
+    silent["tasks"][0]["objective"] = json!("Work, refined again");
+    assert_eq!(amend(silent), Ok(()));
+    assert_eq!(stored()["carried_outcomes"][0]["id"], "a");
+    // A task that now delivers the carried outcome releases it explicitly.
+    let mut released = editable.clone();
+    released["carried_outcomes"] = json!([]);
+    released["tasks"][0]["delivers"] = json!(["a", "b"]);
+    assert_eq!(amend(released), Ok(()));
+    assert!(stored().get("carried_outcomes").is_none());
+    // An amendment cannot add a carried outcome: acceptance of a plan binds it.
+    let mut added = plan::steerable_plan(&stored()).unwrap();
+    added["tasks"][0]["delivers"] = json!(["b"]);
+    added["carried_outcomes"] = json!([{"id":"a","report_ref":"r_aaaaaaaaaaaa"}]);
+    assert_eq!(amend(added), Err("plan_carry_forward_not_amendable"));
 }

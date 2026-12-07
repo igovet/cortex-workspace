@@ -1,5 +1,6 @@
 # Local Codex configuration and runtime state must never be released.
 .codex/
+.codex-attachments/
 .cortex/
 .cortex-dev/
 .cortex-dev-owner.json
@@ -29,8 +30,7 @@ target/
 /.cortex/
 
 # Vitest cache written at the repository root when the prototype tests run from here.
-/node_modules/.vite/
-/node_modules/.vitest-cache/
+node_modules
 
 # Standalone mock prototype build and local render evidence.
 prototypes/cortex-workspace/desktop/node_modules/
@@ -46,5 +46,13 @@ prototypes/cortex-workspace/node_modules/
 /tmp/
 /.cortex/
 
+# The orchestration runtime's private scratch directory (every command and session works in
+# it; the runtime also ignores it locally in .git/info/exclude for any project). Unanchored so
+# a scratch folder created below a subfolder (a command started from a nested directory) is
+# ignored too.
+.tmp/
+
 # Self-hosted relay deployment secrets/environment
 /deploy/relay/.env
+
+.cargo/

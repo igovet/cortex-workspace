@@ -29,7 +29,8 @@ else
     [[ -r $headers/sqlite3.h ]] || { echo "SQLite header is not readable" >&2; exit 2; }
 fi
 src=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-scratch=$(mktemp -d)
+. "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/project-tmp.sh"
+scratch=$(outside_git_scratch ocdb)
 trap 'rm -rf -- "$scratch"' EXIT
 
 build_peer() {

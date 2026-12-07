@@ -442,11 +442,17 @@ fn owner_reason(paused: &Value) -> Value {
     paused["reason"].clone()
 }
 
+/// An Auto task whose coordinator pool has no route the retained holds, the
+/// capability requirement and the strategy allow: it pauses on this reason (never
+/// on its manual model) and resolves again when the holds change.
+pub const AUTO_ROUTE_UNAVAILABLE: &str = "auto_route_unavailable";
+
 pub fn route_blocked(reason: &str) -> bool {
     matches!(
         reason,
         "native_route_authorization_unavailable"
             | "native_task_route_unavailable"
+            | AUTO_ROUTE_UNAVAILABLE
             | "no_available_route"
             | NO_MODEL_LISTED_FOR_WORK_KIND
             | "pinned_route_unavailable"
@@ -458,8 +464,13 @@ pub fn route_blocked(reason: &str) -> bool {
             | "authorization_required"
             | "connection_unavailable"
             | "native_route_executable_unavailable"
+            | MODEL_OUTSIDE_WORKING_HOURS
     )
 }
+
+/// A route whose provider or model is outside the owner's working-time window
+/// right now: a blocked route like an unavailable one, so the ladders move on.
+pub const MODEL_OUTSIDE_WORKING_HOURS: &str = "model_outside_working_hours";
 
 /// Dispatched effects of this task whose outcome is not known (no complete or settled
 /// receipt), as the coordinator's uncertainty record. Bounded to 32 entries.
@@ -744,7 +755,7 @@ fn work_verdict(reason: &str) -> bool {
 /// worker failure the sandbox caused, or a verification whose every failing command
 /// failed for its environment (no complete output, a timeout, exit 126 or 127). Such
 /// a stop never takes a rung of the ladder.
-fn infrastructure_stop(
+pub(super) fn infrastructure_stop(
     db: &Connection,
     task: &str,
     revision: i64,
@@ -910,15 +921,10 @@ fn stop_fingerprint(
         }
         "verification_failed" => {
             if let Some((_, failed)) = latest(db, task, "VERIFICATION_FAILED")? {
-                let mut checks: Vec<String> = failed["checks"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|c| !(c["complete"] == true && c["exit_code"] == 0))
-                    .map(|c| format!("{} => {}", c["argv"], c["exit_code"]))
-                    .collect();
-                checks.sort();
-                items = checks;
+                // Each failing check with the scenario that failed inside it (the
+                // failing test and a stable marker): another test of the same command
+                // is another failure, the same test with another process id is not.
+                items = super::diagnosis::failure_items(&failed);
             }
         }
         "worker_failed" => {
@@ -1154,9 +1160,9 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
         let ru = domain::task_language_tx(db, task)? == "ru";
         let name = task_name(db, task)?;
         let text = if ru {
-            format!("Задача «{name}» остановлена: наблюдение проекта превысило лимит путей. Подтверждённых остановок драйвера: {observed}. Уточните область проекта или выберите повторную проверку.")
+            format!("Задача «{name}» остановлена: наблюдение проекта превысило лимит путей. Подтверждённых остановок драйвера: {observed}. Уточните область проекта, выберите повторную проверку или разрешите настройку Git: Cortex сам выполнит её один раз.")
         } else {
-            format!("Task \"{name}\" stopped because project observation exceeded the path limit. Confirmed driver stops: {observed}. Narrow the project scope or choose a single retry.")
+            format!("Task \"{name}\" stopped because project observation exceeded the path limit. Confirmed driver stops: {observed}. Narrow the project scope, choose a single retry, or authorize the Git setup, which Cortex runs itself once.")
         };
         let attempt = question_attempt(db, task, &history.key)?;
         details["path_observation"] = json!({"reason":reason,"driver_stops":observed});
@@ -1593,20 +1599,30 @@ const INTERRUPTION_OPTIONS_RU: [&str; 3] = [
 ];
 const GOAL_OPTIONS_EN: [&str; 3] = [LOOP_OPTIONS_EN[0], LOOP_OPTIONS_EN[1], LOOP_OPTIONS_EN[3]];
 const GOAL_OPTIONS_RU: [&str; 3] = [LOOP_OPTIONS_RU[0], LOOP_OPTIONS_RU[1], LOOP_OPTIONS_RU[3]];
-const PATH_OPTIONS: [&str; 4] = [
+/// `git_setup` authorizes one runtime-owned recovery action before the re-check: the
+/// host initializes Git in the verified project folder when it is in no repository and
+/// adds local ignore rules (`.git/info/exclude`) for generated folders, then repeats the
+/// observation once (`PROJECT_GIT_SETUP`). It is listed before the last option, which
+/// stays the recommended one.
+const PATH_OPTIONS: [&str; 5] = [
     "retry_now",
+    GIT_SETUP_CHOICE,
     "other_approach",
     "accept_unverified",
     "retry_later",
 ];
-const PATH_OPTIONS_EN: [&str; 4] = [
+/// The owner's answer that authorizes the runtime Git setup for a path-limit stop.
+pub const GIT_SETUP_CHOICE: &str = "git_setup";
+const PATH_OPTIONS_EN: [&str; 5] = [
     "Retry now: re-check the current project folder once",
+    "Set up Git: initialize Git here, ignore generated folders, then re-check once",
     LOOP_OPTIONS_EN[1],
     LOOP_OPTIONS_EN[2],
     LOOP_OPTIONS_EN[3],
 ];
-const PATH_OPTIONS_RU: [&str; 4] = [
+const PATH_OPTIONS_RU: [&str; 5] = [
     "Повторить сейчас: один раз перепроверить текущую папку проекта",
+    "Настроить Git: инициализировать Git здесь, игнорировать генерируемые папки и один раз перепроверить",
     LOOP_OPTIONS_RU[1],
     LOOP_OPTIONS_RU[2],
     LOOP_OPTIONS_RU[3],
@@ -1696,7 +1712,7 @@ pub(crate) fn task_name(db: &Connection, task: &str) -> CoreResult<String> {
 /// The loop's recovery budget is exhausted and the failure cannot be disclosed.
 /// The runtime asks the owner using the task language and retained recovery
 /// evidence. It applies the answer itself ([`owed`], [`resume_tx`]).
-fn loop_question_tx(
+pub(super) fn loop_question_tx(
     db: &Transaction<'_>,
     task: &str,
     revision: i64,
@@ -1757,10 +1773,25 @@ fn loop_question_tx(
             strategies.join(", ")
         )
     };
+    // A review or verification limit says what the recorded work looks like: the
+    // reviewer's summary, the remaining findings and the exact report to open. The
+    // question is bound to the task revision and carries the same targets the stop
+    // question does, so the owner never decides without the findings.
+    let mut details = details;
+    let mut work = String::new();
+    if reason.starts_with("review_") || reason == "verification_failed" {
+        if let Ok(notice) = super::stop_notice::explain_tx(db, task, reason, ru) {
+            work = format!(" {}", notice.what);
+            details["owner_notice"] = json!({
+                "headline":notice.headline,"explanation":notice.what,"targets":notice.targets,
+                "revision":revision,
+            });
+        }
+    }
     let text = if ru {
-        format!("Задача «{name}»: {failure}{detail}. Лимит восстановления исчерпан.{recovery} Как продолжить? Вопрос №{attempt}.")
+        format!("Задача «{name}»: {failure}{detail}. Лимит восстановления исчерпан.{recovery}{work} Как продолжить? Вопрос №{attempt}.")
     } else {
-        format!("Task \"{name}\": {failure}{detail}. The recovery limit was reached.{recovery} How should it continue? Question {attempt}.")
+        format!("Task \"{name}\": {failure}{detail}. The recovery limit was reached.{recovery}{work} How should it continue? Question {attempt}.")
     };
     runtime_question_tx(
         db, task, revision, reason, history, items, details, &text, attempt, ru,
@@ -2004,6 +2035,7 @@ pub(crate) fn runtime_question_tx(
     )?;
     details["owner_question"] = json!(question);
     details["loop_attempt"] = json!(attempt);
+    let details_notice = details["owner_notice"].clone();
     let id = event_tx(db, task, "AUTOMATIC_CONTINUATION", details)?;
     super::loop_guard::broken_tx(
         db,
@@ -2018,14 +2050,21 @@ pub(crate) fn runtime_question_tx(
         json!([]),
         json!({"stop":reason,"question_id":question,"attempt":attempt,"items":items}),
     )?;
-    event_tx(
-        db,
-        task,
-        "USER_QUESTION_REQUESTED",
-        json!({"question_id":question,"question":text,"options":options,"recommended":stored.iter().position(|o| o["recommended"]==true).map(|i| i+1),"option_ids":option_ids,
-            "resume_state":"RECOVERING","revision":revision,"blocker":reason,
-            "runtime_loop":{"key":history.key,"attempt":attempt,"continuation_event":id,"stop":reason},"asked_by":"runtime"}),
-    )?;
+    let mut requested = json!({"question_id":question,"question":text,"options":options,"recommended":stored.iter().position(|o| o["recommended"]==true).map(|i| i+1),"option_ids":option_ids,
+        "resume_state":"RECOVERING","revision":revision,"blocker":reason,
+        "runtime_loop":{"key":history.key,"attempt":attempt,"continuation_event":id,"stop":reason},"asked_by":"runtime"});
+    // The work-level description and its report targets, when the stop has them.
+    if let (Some(payload), Some(notice)) = (
+        requested.as_object_mut(),
+        details_notice.as_object(),
+    ) {
+        for key in ["headline", "explanation", "targets"] {
+            if let Some(value) = notice.get(key) {
+                payload.insert(key.into(), value.clone());
+            }
+        }
+    }
+    event_tx(db, task, "USER_QUESTION_REQUESTED", requested)?;
     domain::state_tx(db, task, TaskState::WaitingUser, Some(reason))?;
     Ok(TaskState::WaitingUser)
 }
@@ -2166,6 +2205,7 @@ fn apply_loop_answer(evidence: &mut Value, answer: Option<(String, i64)>) -> Vec
             format!("{round} and gave this direction for the next plan: \"{words}\". Plan the work along it; do not repeat the approaches that failed.")
         }
         "other_approach" => format!("{round} and asked for a different approach. Choose one that none of the failed attempts used."),
+        GIT_SETUP_CHOICE => format!("{round} and authorized the runtime to set up Git in the project folder (initialize it when it is in no repository and ignore generated folders) before one re-check. Do not ask the owner to do this setup by hand."),
         "accept_unverified" => format!("{round} and accepted the failure as a disclosed unverified limit. Do not repair it again; finish the remaining work and submit the final result. The runtime lists the limit under Not verified; never report it as passed."),
         _ => format!("{round} and asked to try again: a new round of strategies starts. {}", strategy_instruction("repair")),
     };
@@ -2447,7 +2487,7 @@ pub fn resume_tx(db: &Transaction<'_>, task: &str, event: i64) -> CoreResult<Opt
         )
         && matches!(
             evidence["owner_choice"].as_str(),
-            None | Some("retry_now") | Some("retry_later")
+            None | Some("retry_now") | Some("retry_later") | Some(GIT_SETUP_CHOICE)
         )
         && evidence["revision"] == revision
         && uncertainty.is_empty()

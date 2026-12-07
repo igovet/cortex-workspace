@@ -5,13 +5,38 @@ this is not a recommendation to copy logins, move the database or enable new rou
 
 ## Current Rust launch boundaries
 
-- **Task and short text:** the engine starts directly as the owner. Verified
-  binary selection and ACP mode checks are not an OS filesystem jail.
+- **Task and short text:** the engine starts directly as the owner (`opencode acp`).
+  Every launch carries Cortex's OpenCode configuration in `OPENCODE_CONFIG_CONTENT`
+  (`cortex_engine::environment::opencode_config_content`): the one primary agent
+  `cortex` (no prompt of its own; role instructions travel in the turn text),
+  `build`, `plan` and `title` disabled, the two built-in agent plugins removed,
+  every tool call asking, `task`, `question` and `skill` denied, plus
+  `OPENCODE_DISABLE_PROJECT_CONFIG=1` and `OPENCODE_DISABLE_AUTOUPDATE=1`. It layers
+  over the owner's own configuration, which keeps defining their providers and
+  logins. Without it OpenCode 2.4.5 offers only `build` and `plan`, so the runtime's
+  mode check refused every start with `restricted_mode_unavailable` and the
+  coordinator or worker launch was retried until the task blocked. Verified binary
+  selection and ACP mode checks are not an OS filesystem jail.
 - **Catalogue:** the separate verified launch runs on the host under Landlock:
   writes only to its private scratch, the OpenCode data directory (not `bin`)
   and the owner's tool directories; the owner's keys and credential stores stay
   unreadable (OpenCode's own sign-in excepted). Its configuration comes from
   Cortex's import (`XDG_CONFIG_HOME` points at the scratch), not the owner's files.
+  It reads the **v2 API**, not an ACP session: the launch is `opencode serve --hostname
+  127.0.0.1 --port 0` with a random Basic-auth password in
+  `OPENCODE_SERVER_PASSWORD`. Once `/api/agent` lists the `cortex` agent (the
+  configuration has settled, about 0.7 s), one `GET /api/model` (read until two
+  consecutive answers agree) and one `GET /api/provider` give every model, its
+  effort `variants` and its `limit.context`. A model is offered as
+  `provider/model` with the efforts `variants` plus `default`, exactly the `effort`
+  values an ACP session reports for it. The context window is published as the
+  entry's `context_window_tokens`. The former catalogue switched an ACP session to
+  every model in turn (one confirmed `session/set_config_option` per model, 191 for
+  the owner's configuration) and failed entirely when one switch was not echoed.
+  A catalogue read takes about 1.6 s against the installed 2.4.5. A server whose
+  agent list never shows `cortex` still refuses the snapshot
+  (`opencode_cortex_mode_not_advertised`), and an install whose `/api/info` version is
+  not qualified is refused.
 - **Version check:** a separate Landlock probe uses a throwaway HOME and writes
   only its scratch. It does not need a native database grant.
 
@@ -57,7 +82,7 @@ The connection references your own OpenCode login in place: it is never copied, 
 The catalog fills the way it does for the other engines:
 
 - on each session open, from the `configOptions` OpenCode reports;
-- on demand, with `refresh-catalog`, which opens a prompt-free session inside a read-only jail.
+- on demand, with `refresh-catalog`, which starts a prompt-free `opencode serve` inside the catalogue jail and reads its v2 API (see above); no session, prompt or model switch is involved.
 
 Efforts are read per model, because OpenCode offers different effort values per model and none at all for some. The Paseo Routing editor offers each OpenCode model's own observed levels for pins, floors, caps and ladders; a model that reports no effort selector offers only engine default or neutral, and a model not yet observed shows a marked global fallback (see [settings controls](../../configuration.md#manage-settings-in-paseo)).
 
@@ -77,6 +102,7 @@ Cortex builds OpenCode's whole configuration itself. It passes that configuratio
 - **Built-in agent plugins removed.** `plugin` holds only removals: `-opencode.agent` and `-opencode.plan`. Those built-in plugins create `build`, `plan` and OpenCode's helper agents (`general`, `explore`, `compaction`, `title`, `summary`). No plugin is loaded. See [native logins](#native-logins-and-the-2020-catalog-snapshot) for why.
 - **Permissions.** `"*": "ask"`: every native tool call becomes an ACP `session/request_permission` that Cortex's permission bridge answers. `task` (its `subagent` tool), `question` and `skill` are denied, which removes those tools.
 - **Your providers, nothing else of yours.** `autoupdate` is off and `share` is disabled. No model or MCP server is configured. Provider definitions come from your configuration; OpenCode reads your native logins itself (below). The model is set per session through `session/set_config_option`, confirm-or-fail. MCP servers are passed only on `session/new`.
+- **Both provider tables.** The catalogue imports the owner's `provider` table (1.x style, `npm` package) and OpenCode 2.x's own `providers` table (`package`, `settings`, `env`, per-model `limit` and `capabilities`). A `providers` entry must name a first-party `@opencode/ai/providers/` package; anything else is skipped as `package_not_allowed`. A provider defined in both tables is imported once.
 
 OpenCode also reads your `~/.config/opencode` and the project's `opencode.json`/`.opencode/`. The jail hides the first behind an empty private tmpfs. `OPENCODE_DISABLE_PROJECT_CONFIG=1` turns off the second. `OPENCODE_DISABLE_AUTOUPDATE=1` is always set.
 
@@ -246,6 +272,12 @@ The table records the no-paid qualification observations.
 | Structured auth/quota failure classification | Not observed; such failures surface as ordinary engine errors |
 | Owner's custom providers and native logins | Works on installed 2.0.20 with the native `opencode.db` once the built-in agent plugins are removed (qualification test and owner-account catalog refresh); no alternate database |
 | OpenCode desktop browser tools | Unavailable in ACP |
+
+## Custom providers with context limits and modalities (Nexum example)
+
+OpenCode applies its own defaults to a model the owner's configuration does not describe: context 200,000, output 32,000, tools on, input text and image. These are defaults, not provider facts. Put the provider's published values in the model entry (`providers.<id>.models.<model>.limit`/`capabilities` for 2.x, `provider.<id>.models.<model>.limit`/`modalities` for the 1.x table; keep both while Cortex's catalogue still reads the 1.x table). Take them from the provider's own `GET <baseURL>/models` and documentation; where neither publishes a value, observe it (a one-image prompt per model) or leave it unset rather than guessing.
+
+For the Nexum Router (`https://dialagram.me/router/v1`, one flat plan, no Cortex-side usage meter) on 2026-12-06: its `/models` publishes `context_window`, `context_length` and `max_input_tokens`, all 200,000, for each of its 13 models, and no output limit or modality. A one-image prompt (left half blue, right half yellow) through `opencode acp` was answered correctly by the 12 named models and refused by `nexum-router`, the router alias, which answered that it saw no image. The provider's guide also states a 200,000-token window; an earlier hand-written 1,000,000 / 384,000 for `deepseek-v4.1-flash` contradicted both. The owner's configuration now carries `limit.context` 200,000 for all 13, input `text`/`image` for the 12 and `text` only for `nexum-router`. The 32,000 output limit is OpenCode's default, written out because the schema requires it.
 
 ## Evidence and limits
 

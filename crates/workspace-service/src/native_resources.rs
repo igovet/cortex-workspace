@@ -503,8 +503,34 @@ async fn receive<T>(receiver: tokio::sync::oneshot::Receiver<CoreResult<T>>) -> 
         .map_err(|_| CoreError::Refused("native_host_closed"))?
 }
 
+/// Environment variable that gives one process its own admission namespace. The slots are
+/// otherwise shared by every Cortex process of this user, which is the point for the
+/// service; a test process or an isolated service sets it so that its heavy commands never
+/// queue behind unrelated work on the host (host memory and pressure gates still apply).
+pub const NAMESPACE_ENV: &str = "CORTEX_RESOURCE_NAMESPACE";
+
+fn namespace_for(euid: u32, private: Option<&str>) -> String {
+    let namespace = format!("cortex.resource.v1.{euid}");
+    match private {
+        // Only plain name characters reach the abstract socket address.
+        Some(suffix)
+            if !suffix.is_empty()
+                && suffix.len() <= 64
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) =>
+        {
+            format!("{namespace}.{suffix}")
+        }
+        _ => namespace,
+    }
+}
+
 fn admission_namespace() -> String {
-    let namespace = format!("cortex.resource.v1.{}", unsafe { libc::geteuid() });
+    let namespace = namespace_for(
+        unsafe { libc::geteuid() },
+        std::env::var(NAMESPACE_ENV).ok().as_deref(),
+    );
     // Unit tests still contend within the process, but not with other test
     // binaries or the running service for this user.
     #[cfg(test)]
@@ -539,6 +565,53 @@ pub(super) async fn shared_command(
             changed = cancel.changed() => { if changed.is_err() { return Err(CoreError::Refused("owner_stopped")); } }
         }
     }
+}
+
+/// How long starting a new budgeted verification slice waits for memory headroom
+/// before it starts anyway (`native_command_budget`). The wait uses the same host
+/// observations as launch admission (`Limits::pressure` for heavy work: PSI stalls, the
+/// quiet window after a stall and the available-memory floors), so a build is never
+/// piled onto a host that is already stalling. It is bounded so verification can never
+/// wait forever on a host that stays busy: the slice's own memory limit and the
+/// aggregate budget still protect the service after the bound.
+pub(crate) const SLICE_HEADROOM_WAIT: Duration = Duration::from_secs(30);
+
+/// Wait, bounded by [`SLICE_HEADROOM_WAIT`], while the host reports memory pressure for
+/// heavy work. `None` when no wait was needed; otherwise how long it waited and the last
+/// pressure reason seen (the wait also ends when the caller cancels).
+pub(crate) async fn slice_headroom(
+    cancel: &tokio::sync::watch::Receiver<bool>,
+) -> Option<(Duration, &'static str)> {
+    headroom_wait(
+        Limits::host(),
+        Host::sample,
+        SLICE_HEADROOM_WAIT,
+        Duration::from_millis(500),
+        cancel,
+    )
+    .await
+}
+
+async fn headroom_wait(
+    limits: Limits,
+    source: impl Fn() -> Host,
+    bound: Duration,
+    poll: Duration,
+    cancel: &tokio::sync::watch::Receiver<bool>,
+) -> Option<(Duration, &'static str)> {
+    let started = Instant::now();
+    let mut reason = None;
+    loop {
+        match limits.pressure(source().memory, Work::Heavy) {
+            None => break,
+            Some(seen) => reason = Some(seen),
+        }
+        if *cancel.borrow() || started.elapsed() >= bound {
+            break;
+        }
+        tokio::time::sleep(poll).await;
+    }
+    reason.map(|reason| (started.elapsed(), reason))
 }
 
 /// Existing authority is rechecked while queued and immediately after admission.
@@ -908,9 +981,9 @@ mod tests {
             Some("heavy_command_slot")
         );
         drop(fetch);
-        assert!(try_background_fetch(quiet(), limits, &namespace)
-            .unwrap()
-            .is_some());
+        assert!(
+            eventually(|| try_background_fetch(quiet(), limits, &namespace).unwrap()).is_some()
+        );
         drop(build);
         for host in [
             sample(1, 0.0, 8, Some(0.0)),
@@ -946,7 +1019,7 @@ mod tests {
         drop(first);
         assert_eq!(acquire(constrained).err(), Some("heavy_command_slot"));
         drop(second);
-        assert!(acquire(constrained).is_ok());
+        assert!(eventually(|| acquire(constrained).ok()).is_some());
     }
 
     #[test]
@@ -992,7 +1065,7 @@ mod tests {
         ));
         assert!(sprint_limit(limits, healthy) > 0);
         drop(running);
-        assert!(admit(healthy, Work::Heavy).is_ok());
+        assert!(eventually(|| admit(healthy, Work::Heavy).ok()).is_some());
         assert!(matches!(
             admit(observe(20, 11.0, 12.0), Work::Light),
             Err("memory_critical")
@@ -1062,6 +1135,44 @@ some avg10=24.0
             cgroup_memory("0::/parent/../child\n", root).map(|m| m.available_kib),
             None
         );
+    }
+
+    /// Run `attempt` until it yields `Some`, for at most five seconds. A released slot is a
+    /// closed socket, but a process forked by a parallel test still holds a copy of it until
+    /// it executes, so a bind right after a release can fail (a probe with other threads
+    /// forking saw a rebind fail in about four of ten rounds). The service's own waiters retry
+    /// every few hundred milliseconds for the same reason.
+    fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
+        let started = Instant::now();
+        loop {
+            if let Some(value) = attempt() {
+                return Some(value);
+            }
+            if started.elapsed() > Duration::from_secs(5) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_private_namespace_separates_slots_from_the_host_wide_ones() {
+        let shared = namespace_for(1000, None);
+        assert_eq!(shared, "cortex.resource.v1.1000");
+        let private = namespace_for(1000, Some("test.4242"));
+        assert_ne!(private, shared);
+        // A heavy command of the private namespace is admitted while the shared slot is held.
+        let held = bind_slot(&format!("{shared}.unit.{}", std::process::id()), "command.0")
+            .unwrap()
+            .unwrap();
+        let name = format!("{private}.unit.{}", std::process::id());
+        let own = bind_slot(&name, "command.0").unwrap();
+        assert!(own.is_some(), "the private namespace must not see the shared holder");
+        drop((held, own));
+        // Unusable suffixes fall back to the shared namespace rather than a malformed address.
+        for bad in ["", "a b", "x/y", &"z".repeat(65)] {
+            assert_eq!(namespace_for(1000, Some(bad)), shared, "{bad:?}");
+        }
     }
 
     #[test]
@@ -1153,9 +1264,12 @@ some avg10=24.0
             .unwrap()
             .is_ok());
         drop(permit);
-        assert!(try_admit(sample, limits, Work::Heavy, &namespace)
-            .unwrap()
-            .is_ok());
+        assert!(
+            eventually(|| try_admit(sample, limits, Work::Heavy, &namespace)
+                .unwrap()
+                .ok())
+            .is_some()
+        );
         assert!(
             Work::command(&[
                 "bash".into(),
@@ -1166,5 +1280,62 @@ some avg10=24.0
         assert!(
             Work::command(&["sh".into(), "-c".into(), "sleep 1; printf ok".into()]) == Work::Light
         );
+    }
+
+    /// A new budgeted slice waits while the host reports memory pressure for heavy work,
+    /// for at most the bound, and starts at once on a host with headroom.
+    #[tokio::test]
+    async fn a_new_slice_waits_for_memory_headroom_within_a_bound() {
+        let limits = Limits {
+            critical_kib: 512,
+            heavy_kib: 1024,
+            slots: Some(1),
+            auto_max: DEFAULT_AUTO_MAX,
+        };
+        let host = |available| Host {
+            memory: Memory {
+                available_kib: Some(available),
+                ..Memory::default()
+            },
+            ..Host::default()
+        };
+        let (_keep, cancel) = tokio::sync::watch::channel(false);
+        let poll = Duration::from_millis(2);
+        // Headroom: no wait is recorded.
+        assert_eq!(
+            headroom_wait(limits, || host(4096), Duration::from_secs(5), poll, &cancel).await,
+            None
+        );
+        // Pressure that never lifts: the wait ends at its bound with the last reason.
+        let started = Instant::now();
+        let (waited, reason) =
+            headroom_wait(limits, || host(100), Duration::from_millis(40), poll, &cancel)
+                .await
+                .unwrap();
+        assert_eq!(reason, "memory_critical");
+        assert!(waited >= Duration::from_millis(40), "{waited:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Pressure that lifts: the slice starts as soon as the host recovers.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let recovering = || {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            host(if n < 3 { 800 } else { 4096 })
+        };
+        let (waited, reason) =
+            headroom_wait(limits, recovering, Duration::from_secs(5), poll, &cancel)
+                .await
+                .unwrap();
+        assert_eq!(reason, "memory_headroom");
+        assert!(waited < Duration::from_secs(5));
+        // A cancelled caller stops waiting at once.
+        let (stop, cancelled) = tokio::sync::watch::channel(true);
+        let began = Instant::now();
+        assert!(
+            headroom_wait(limits, || host(100), Duration::from_secs(30), poll, &cancelled)
+                .await
+                .is_some()
+        );
+        assert!(began.elapsed() < Duration::from_secs(5));
+        drop(stop);
     }
 }

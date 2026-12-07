@@ -19,6 +19,19 @@ extern "C" fn private_home() {
         return;
     }
     unsafe {
+        // Keep the owner's cache locations (names only; nothing is read or written there)
+        // so a fixture needing a short disk-backed root outside every project can still
+        // find `~/.cache/cortex-scratch` (see `scratch.rs`).
+        for (key, real) in [
+            ("HOME", "CORTEX_TEST_REAL_HOME"),
+            ("XDG_CACHE_HOME", "CORTEX_TEST_REAL_XDG_CACHE_HOME"),
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                if std::env::var_os(real).is_none() {
+                    std::env::set_var(real, value);
+                }
+            }
+        }
         let mut template = std::env::temp_dir()
             .join("cw-test-home-XXXXXX")
             .into_os_string()
@@ -47,6 +60,18 @@ extern "C" fn private_home() {
                 .unwrap();
             }
             std::env::set_var(key, path);
+        }
+        // The service under test shares the host-wide heavy-command slots with the real
+        // Cortex service, the verifier that runs this suite and every other test process
+        // of this user (an abstract-socket lock per user). A busy host then queued the
+        // fixture's own verification command behind unrelated builds, so it never started.
+        // A private admission namespace keeps the fixture's slots its own; the host memory
+        // and pressure gates still apply.
+        if std::env::var_os("CORTEX_RESOURCE_NAMESPACE").is_none() {
+            std::env::set_var(
+                "CORTEX_RESOURCE_NAMESPACE",
+                format!("test.{}", std::process::id()),
+            );
         }
         REMOVE.store(
             Box::into_raw(Box::new(base)) as usize,

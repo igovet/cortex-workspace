@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { emptyWorkspace, mapTask, type Task, type WorkspaceState } from "@cortex/workspace-domain";
-import { buildIndex, decisionOf, humanStatus, inboxItems, interruptedTurn, nothingToCommit, readyLabel, readyStep, refusalReason, sideWord, stopReason } from "../src/selectors";
+import { buildIndex, decisionOf, rowIcon, humanStatus, inboxItems, interruptedTurn, nothingToCommit, readyLabel, readyStep, refusalReason, sideWord, stopReason } from "../src/selectors";
 import { GENERIC_STATUS } from "../src/status-text";
 import { acceptBlocked } from "../src/review-model";
 import { stateChip, sessionModel } from "../src/session-model";
@@ -74,6 +74,9 @@ describe("paused tasks", () => {
     expect(decisionOf(v).kind).toBe("Paused");
     const summary = buildIndex(state({ status: "paused", process: "stopped", executionId: "e" }), Date.now()).summaries.get("p")!;
     expect(summary.counts.work).toBe(0);
+    // Paused is not a question: its row keeps the pause icon and the project badge does not count it as Needs you.
+    expect(rowIcon(v)).toBe("pause");
+    expect(summary.signal?.badge).toBeUndefined();
   });
 });
 

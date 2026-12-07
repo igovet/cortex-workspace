@@ -324,7 +324,8 @@ fn npm_is_killed_at_its_bound_and_leaves_staging_for_the_next_pass() {
     fs::remove_dir_all(&base).unwrap();
 }
 
-fn opencode_host(base: &Path) -> Host {
+/// A fake OpenCode whose `serve` "starts" the loopback v2 API on `port`.
+fn opencode_host(base: &Path, port: u16) -> Host {
     for directory in [
         "home",
         "config/cortex",
@@ -348,21 +349,14 @@ fn opencode_host(base: &Path) -> Host {
         fs::Permissions::from_mode(0o600),
     )
     .unwrap();
-    let script = r##"#!/bin/sh
+    let script = format!(
+        r##"#!/bin/sh
 if [ "$1" = "--version" ]; then echo "opencode 2.0.19"; exit 0; fi
-while IFS= read -r line; do
- id=${line#*\"id\"}
- id=${id#*:}
- id=${id%%,*}
- id=${id%%\}*}
- id=${id# }
- case "$line" in
- *initialize*) printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"agentInfo":{"version":"2.0.19"}}}' ;;
- *session/new*) printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"s1","configOptions":[{"id":"mode","name":"Mode","type":"select","category":"mode","currentValue":"cortex","options":[{"value":"cortex","name":"Cortex"}]},{"id":"model","name":"Model","type":"select","category":"model","currentValue":"m-a","options":[{"value":"m-a","name":"Model A"}]}]}}' ;;
- *) printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":{"configOptions":[{"id":"mode","name":"Mode","type":"select","category":"mode","currentValue":"cortex","options":[{"value":"cortex","name":"Cortex"}]},{"id":"model","name":"Model","type":"select","category":"model","currentValue":"m-a","options":[{"value":"m-a","name":"Model A"}]}]}}' ;;
- esac
-done
-"##;
+[ "$1" = serve ] || exit 90
+echo "server listening on http://127.0.0.1:{port}"
+exec sleep 120
+"##
+    );
     let binary = base.join("home/.opencode/bin/opencode");
     fs::write(&binary, script).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
@@ -389,7 +383,8 @@ fn opencode_is_discovered_onboarded_and_observed_natively_without_the_owners_bin
     }
     let base = std::env::temp_dir().join(format!("cw-inst-oc-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
-    let host = opencode_host(&base);
+    let api = super::super::catalog_refresh::FakeApi::start("cortex", 1, None);
+    let host = opencode_host(&base, api.port);
     let folder = base.join("config/cortex").canonicalize().unwrap();
     // Discovery names the sandbox-probed version.
     let view = host.discovery().unwrap();

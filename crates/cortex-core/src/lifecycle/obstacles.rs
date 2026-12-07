@@ -782,6 +782,16 @@ pub fn node_signals(db: &Connection, task: &str, assignment: &str) -> CoreResult
             s.blocker_detail = text(&blocker["detail"]);
         }
     }
+    if s.blocker_kind.is_none() {
+        // A repair refused the typed output it was scheduled to replace has no worker
+        // blocker, but the runtime recorded one when it failed the attempt.
+        let refused = crate::deliverables::unresolved_ownership_refusal(db, task, assignment)?;
+        if !refused.is_empty() {
+            let blocker = crate::deliverables::ownership_blocker(&refused);
+            s.blocker_kind = text(&blocker["kind"]);
+            s.blocker_detail = text(&blocker["detail"]);
+        }
+    }
     for key in ["summary", "error", "reason"] {
         s.texts.extend(text(&result[key]));
     }

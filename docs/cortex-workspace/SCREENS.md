@@ -58,7 +58,8 @@ A created sprint keeps **New task** in its title band. Open **⋯** for sprint a
   as one line saying it was hidden, and its retained text stays in the store. The same holds for a
   message that opens with an engine reminder block (`<system-reminder>`) or carries two of them; a
   reply that only mentions the tag or the capsule once inside its own prose stays visible.
-- Work details opens with the current state or owner decision, the recorded phase and up to three current workers. Open Workers for the full roster and earlier attempts. Expand the plan for its steps, checks for their sources and outcomes, or Run details for routing, access, spend and usage. Informational checks retain their recorded outcomes in the evidence list. Below the workers, Write denials lists the owner's `deny-write` paths in force for the task, each with when it was set and Remove, which lifts that one denial only.
+- Work details opens with the current state or owner decision and the recorded phase. Open Workers for the full roster and earlier attempts. Expand checks for their sources and outcomes, or Run details for routing, access, spend and usage. Informational checks retain their recorded outcomes in the evidence list. Below the folds, Write denials lists the owner's `deny-write` paths in force for the task, each with when it was set and Remove, which lifts that one denial only. Up to three current workers are always the last block, so a running command appearing under a worker moves nothing above it.
+- The task plan is not in Work details. A Plan button with the plan's progress (`done/total`) sits in the bar just above the composer; it opens the list of steps with their state, and a step opens a dialog with its whole objective, scope, dependencies, state and, once finished, the worker's result.
 - Selecting an option only prepares the choice; Send answer submits it. The owner may choose an option,
   add their own words and attach files: writing does not clear the option and choosing does not clear the
   words, and all of it is the one answer (the option's label, a blank line, the words, with the files);
@@ -894,12 +895,13 @@ Ten sidebar sub-items sit under the machine's Orchestration item, in this order:
 | 5 | Project ceiling | Project ceiling | `project_ceiling` | Shown (required) |
 | 6 | Routing | Routing | `routing` | Shown |
 | 7 | Auxiliary models | (Workspace only) | `auxiliary_models` | Hidden |
-| 8 | Profiles | Profiles | Profile commands (at once) | Hidden |
-| 9 | MCP servers | MCP servers | `mcp_servers` | Shown |
-| 10 | Connections | Connections | `connections` (commands at once) | Hidden |
+| 8 | Availability | (Workspace only) | `model_availability` | Hidden |
+| 9 | Profiles | Profiles | Profile commands (at once) | Hidden |
+| 10 | MCP servers | MCP servers | `mcp_servers` | Shown |
+| 11 | Connections | Connections | `connections` (commands at once) | Hidden |
 
 - Deliberate difference from the Paseo panel: the Paseo panel shows its workspace picker above every section. Workspace shows the Project picker only on sections that take a project scope. Auxiliary models are machine-wide. Coordinator models has no Paseo counterpart: the Paseo panel keeps `coordinator_models` as a key it preserves without editing.
-- Engine connections is no longer a separate top-level machine item; Connections is section 10. The `section: "connections"` route stays, so existing links keep working.
+- Engine connections is no longer a separate top-level machine item; Connections is section 11. The `section: "connections"` route stays, so existing links keep working.
 - The bare Orchestration route opens Defaults. Existing deep links resolve: `defaults` opens Defaults; `coordinator` opens Coordinator models; `models` opens Models; `routing` with tab `roles`, `kinds`, `quota` or `rules` opens Routing, scrolled to the matching group; `effective` opens Route preview; `policy` opens Defaults › Machine ceiling under machine scope, or Project ceiling under project scope; `tools` opens MCP servers; `profiles` opens Profiles; `files` opens Files and sources.
 - Secondary pages are not in the sidebar. Each opens from a link in the section named, and has a "Back to <section>" link: Route preview (from Routing and from Engines and models); Files and sources (from Routing, from the Defaults notice about kept keys, and from the invalid-routing and migration strips); MCP server add and edit pages (from MCP servers).
 - The Overview page is removed. Its needs-attention list moves to the top of Defaults.
@@ -1014,7 +1016,21 @@ effort picker limited to that model's advertised levels. Automatic shows the
 machine's current light choice or explains that none is eligible. A stale
 saved choice can be replaced or reset to Automatic without clearing other
 jobs. Changes use their own revision-checked save and do not modify the active
-preset or profile. See [Auxiliary models](../configuration.md#auxiliary-models).
+preset or profile. The picker lists every enabled model of every engine,
+including OpenCode providers. See [Auxiliary models](../configuration.md#auxiliary-models).
+
+### 7a. Availability (`availability`)
+
+Title "Availability". One group per enabled provider (an engine, or an OpenCode
+provider such as "OpenCode · nexum"): an **Unlimited** switch, an **Only during
+set hours** switch with two 24-hour time fields (local time; an end before the
+start is shown as running through midnight), and under "Models of …" the same
+three controls for each model, a model outside its hours marked "Closed now". A
+window whose start equals its end is a problem on its row and blocks the save.
+A "Plan pace" group above shows each plan-limited connection's weekly usage,
+reset, expected daily use, recent days and whether routing prefers the plan or the
+unlimited models. Own revision-checked save labelled "Save model availability on
+<machine>"; machine-wide. See [Model availability](../configuration.md#model-availability).
 
 ### 8. Profiles
 

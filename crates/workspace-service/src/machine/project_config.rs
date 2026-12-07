@@ -71,7 +71,10 @@ pub(super) fn owner_folder(config: &crate::Config) -> Result<PathBuf> {
                 ))
             }
         }
-        if ancestor != folder && ancestor != home {
+        if ancestor != folder
+            && ancestor != home
+            && !cortex_core::project_tmp::path_in_scratch_of(ancestor, &folder)
+        {
             for marker in [".git", ".cortex", ".cortex-dev"] {
                 if ancestor.join(marker).symlink_metadata().is_ok() {
                     return Err(refuse("connection_storage_under_project",format!("{} is nested under {}, which contains a '{marker}' project marker; connection storage must be user-scoped, never inside any project workspace.",folder.display(),ancestor.display())));

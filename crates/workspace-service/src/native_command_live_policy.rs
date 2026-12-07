@@ -360,6 +360,7 @@ fn query(root: &Path, args: &[&str]) -> io::Result<Option<String>> {
         .args(args)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
+        .env("TMPDIR", std::env::temp_dir())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .stdin(Stdio::null())
@@ -375,17 +376,8 @@ fn query(root: &Path, args: &[&str]) -> io::Result<Option<String>> {
 }
 fn s_output(c: &mut Command) -> io::Result<Option<String>> {
     // Spool instead of a pipe: neither a large reply nor a child can deadlock preparation.
-    let name = std::env::temp_dir().join(format!(
-        "cortex-git-query-{}",
-        crate::native_effects::identity().map_err(|_| unavailable("scratch_identity"))?
-    ));
-    let mut spool = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&name)?;
-    fs::remove_file(name)?;
+    // The spool is anonymous and in memory: no path, never the system /tmp.
+    let mut spool = cortex_core::project_tmp::anonymous_spool()?;
     let mut child = c.stdout(spool.try_clone()?).spawn()?;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

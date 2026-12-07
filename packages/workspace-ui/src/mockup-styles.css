@@ -147,6 +147,8 @@ button.chip:hover, a.chip:hover { background: var(--bg-hover); color: var(--fg);
 .mi[aria-disabled="true"]:hover { background: none; }
 .mi .sub { display: block; font-size: var(--t-cap); line-height: 16px; color: var(--fg-3); }
 .mi-h { padding: 6px 8px 4px; font-size: var(--t-cap); color: var(--fg-3); }
+/* A named group of a menu: its title reads as a heading, so one group does not run into the next. */
+.mi-h-sec { font-weight: 600; color: var(--fg-2); letter-spacing: .02em; padding-top: 8px; }
 .mi-sep { height: 1px; margin: 4px 0; background: var(--line-strong); }
 
 .mi-danger, .mi-danger .i { color: var(--danger); }

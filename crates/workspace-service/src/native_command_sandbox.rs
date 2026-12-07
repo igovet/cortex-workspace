@@ -1,7 +1,8 @@
 //! Worker command profiles. Every profile runs the command on the host at its real
 //! paths under a Landlock ruleset; see `native_command_live` and `native_sandbox`.
 //! There is no namespace or mount view and no unconfined fallback: a ruleset that
-//! cannot be prepared refuses the launch.
+//! cannot be prepared refuses the launch. No profile writes the system `/tmp` or
+//! `/var/tmp`: a command's scratch is a private directory below the project's `.tmp`.
 pub(crate) use crate::native_command_live::policy;
 pub(crate) use crate::native_command_live::Sandbox;
 #[path = "native_command_devices.rs"]
@@ -23,13 +24,6 @@ pub(crate) enum Profile {
     /// Development plus a writable `.cortex`/`.cortex-dev` whose live store files
     /// stay hidden.
     Auto,
-}
-
-impl Profile {
-    /// Development and Auto also write the shared `/tmp` and `/var/tmp`.
-    pub(crate) fn wide(self) -> bool {
-        matches!(self, Self::Development | Self::Auto)
-    }
 }
 
 fn unavailable(reason: &str) -> io::Error {

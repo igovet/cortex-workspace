@@ -113,6 +113,7 @@ export const STATUS_TEXT: Record<string, string> = {
   native_route_authorization_unavailable: "The engine for this step is not authorised",
   native_route_executable_unavailable: "The engine program for this step is not installed",
   native_task_route_unavailable: "The engine for this task is not available",
+  auto_route_unavailable: "Auto has no allowed model for this task right now. It tries again when one is available",
   engine_authentication_required: "The engine needs you to sign in",
   engine_quota_exhausted: "The engine's usage limit has been reached",
   engine_unavailable: "The engine is not available",

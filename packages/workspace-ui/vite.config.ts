@@ -18,6 +18,6 @@ export default defineConfig({
     dedupe: ["solid-js"],
   },
   build: { outDir: at("dist"), emptyOutDir: true, rolldownOptions: { output: workspaceOutput } },
-  test: { root: at("."), include: ["test/**/*.test.{ts,tsx}"] },
+  test: { root: at("."), include: ["test/**/*.test.{ts,tsx}"], setupFiles: [at("test-setup.ts")] },
   clearScreen: false,
 });

@@ -473,6 +473,7 @@ fn efforts_at(state: &Path, registry: &Value, home: Option<&Path>) -> Result<Val
             && [".git", ".cortex", ".cortex-dev"]
                 .iter()
                 .any(|k| ancestor.join(k).symlink_metadata().is_ok())
+            && !cortex_core::project_tmp::path_in_scratch_of(ancestor, state)
         {
             return Err(refuse(
                 "connection_storage_under_project",

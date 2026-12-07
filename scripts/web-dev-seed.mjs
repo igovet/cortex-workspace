@@ -1,13 +1,16 @@
 // Private, synthetic fixture. The store is modified only while its service is stopped.
 import {createConnection} from "node:net";
 import {readdir, realpath, readFile, writeFile, lstat, stat, mkdir} from "node:fs/promises";
-import {resolve, join, relative, isAbsolute, dirname} from "node:path";
+import {resolve, join, relative, isAbsolute, dirname, basename} from "node:path";
 import {DatabaseSync} from "node:sqlite";
 import {setTimeout as delay} from "node:timers/promises";
 
 const scratch = await realpath(process.env.WEBDEV_SCRATCH || "");
 const root = await realpath(resolve(scratch, "projects/example"));
-if (!scratch.startsWith("/tmp/cortex-web-dev.") || !root.startsWith(scratch + "/"))
+// The run's scratch is made by scripts/web-dev.sh (outside_git_scratch): a `wd.` directory
+// outside every checkout, never the system /tmp or /var/tmp.
+if (!/^wd\.[A-Za-z0-9]{8}$/.test(basename(scratch)) || /^\/(var\/)?tmp(\/|$)/.test(scratch)
+    || !root.startsWith(scratch + "/"))
   throw Error("A private web-dev run is required");
 const seedFile = resolve(scratch, "seed.json");
 const quote = s => "'" + s.replaceAll("'", "''") + "'";

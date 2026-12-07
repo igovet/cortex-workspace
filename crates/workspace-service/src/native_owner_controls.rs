@@ -43,6 +43,10 @@ pub(crate) fn worker_display_competencies(
 }
 
 /// Read-only preview of the accepted execution nodes, even before dispatch.
+///
+/// Each node carries its whole objective (`title`), scope and dependencies: the plan-step
+/// popup shows them in full. The accepted plan already bounds these fields, so no preview clip
+/// is applied here; an earlier 400-character clip cut objectives off mid-sentence in the popup.
 fn worker_plan(
     plan: &Value,
     revision: i64,
@@ -57,11 +61,17 @@ fn worker_plan(
         .filter_map(|node| {
             let id = node["id"].as_str()?;
             let role = node["role"].as_str()?;
-            let title = node["objective"]
-                .as_str()?
-                .chars()
-                .take(400)
-                .collect::<String>();
+            let title = node["objective"].as_str()?;
+            let strings = |key: &str| {
+                node[key]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+            };
+            let scope = strings("scope");
+            let dependencies = strings("dependencies");
             let modules = node["competencies"]
                 .as_array()
                 .into_iter()
@@ -71,7 +81,8 @@ fn worker_plan(
             let who = role.strip_prefix("worker-").unwrap_or(role);
             let label = display_label(who, modules.iter().copied());
             Some(json!({"id":id,"title":title,"who":who,"roleLabel":label,
-            "competencies":modules,"workerId":assignments.get(id)}))
+            "competencies":modules,"scope":scope,"dependencies":dependencies,
+            "workerId":assignments.get(id)}))
         })
         .collect::<Vec<_>>();
     if nodes.is_empty() {
@@ -141,11 +152,16 @@ fn validate(r: &Value) -> CoreResult<()> {
         }
         Some("task_settings") => {
             let s = &r["settings"];
+            // Four required keys, plus the optional Auto coordinator mode.
+            let coordinator = s.get("coordinator");
             if s.as_object().is_none_or(|m| {
-                m.len() != 4
-                    || m.keys()
-                        .any(|k| !["model", "effort", "mode", "language"].contains(&k.as_str()))
-            }) || s["model"].as_str().is_none_or(|s| s.len() > 512)
+                m.len() != 4 + usize::from(coordinator.is_some())
+                    || m.keys().any(|k| {
+                        !["model", "effort", "mode", "language", "coordinator"].contains(&k.as_str())
+                    })
+            }) || coordinator
+                .is_some_and(|c| workspace_protocol::validate("CoordinatorSettings", c).is_err())
+                || s["model"].as_str().is_none_or(|s| s.len() > 512)
                 || s["effort"].as_str().is_none_or(|s| s.len() > 128)
                 || !matches!(s["language"].as_str(), Some("auto" | "en" | "ru"))
             {
@@ -319,9 +335,28 @@ impl Runtime {
             self.host.root.clone(),
             r["settings"].clone(),
         );
-        tokio::task::spawn_blocking(move || routes.task_route(&root, &settings))
-            .await
-            .map_err(|_| CoreError::Refused("native_task_route_unavailable"))??;
+        tokio::task::spawn_blocking(move || {
+            // An Auto task is qualified as Auto: it needs an automatic route, never its
+            // manual choice (which is only its fallback and may be stale or unavailable).
+            let coordinator = &settings["coordinator"];
+            if coordinator["mode"] == "auto" {
+                let probe = crate::native_routes::auto_policy::Classification::fallback(
+                    "classifier_unavailable",
+                )
+                .to_json();
+                let strategy = coordinator["strategy"].as_str().unwrap_or("balanced");
+                let adaptive = coordinator["adaptiveEscalation"].as_bool().unwrap_or(true);
+                if matches!(
+                    routes.auto_coordinator_pin(&root, &probe, strategy, adaptive, "auto_provisional"),
+                    Ok(Some(_))
+                ) {
+                    return Ok(());
+                }
+            }
+            routes.task_route(&root, &settings).map(|_| ())
+        })
+        .await
+        .map_err(|_| CoreError::Refused("native_task_route_unavailable"))??;
         executor.owner_publication(move |store| store.write(|db| {
             // Preparation does not hold the general control lock. Recheck
             // the exact execution binding as well as the owner before commit.
@@ -2464,6 +2499,19 @@ mod tests {
         assert_eq!(preview["nodes"][2]["roleLabel"], "Developer");
         assert!(worker_plan(&Value::Null, 0, &std::collections::HashMap::new()).is_null());
 
+        // The popup shows the whole objective, scope and dependencies: nothing is clipped.
+        let long = format!("{} Fix: (1) the end is kept.", "Objective text. ".repeat(400));
+        let preview = worker_plan(
+            &json!({"tasks":[{"id":"q","role":"worker-general","objective":long,
+                "scope":["crates/a/**","docs/**"],"dependencies":["ui","scan"]}]}),
+            2,
+            &std::collections::HashMap::new(),
+        );
+        assert!(long.chars().count() > 6000);
+        assert_eq!(preview["nodes"][0]["title"], long.as_str());
+        assert_eq!(preview["nodes"][0]["scope"], json!(["crates/a/**", "docs/**"]));
+        assert_eq!(preview["nodes"][0]["dependencies"], json!(["ui", "scan"]));
+
         // No current plan tables are needed to label an already delivered historical attempt.
         let db = rusqlite::Connection::open_in_memory().unwrap();
         assert_eq!(
@@ -3164,5 +3212,51 @@ impl NativeHost {
         self.commands.lock().await.remove(&reference);
         recorded?;
         Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+mod auto_settings_tests {
+    use super::*;
+
+    fn request(settings: Value) -> Value {
+        json!({"projectId":"p","executionId":"e","requestId":"r","action":"task_settings",
+            "settings":settings})
+    }
+    fn base() -> Value {
+        json!({"model":"m","effort":"high","mode":"auto","language":"en"})
+    }
+
+    #[test]
+    fn legacy_four_key_settings_stay_valid() {
+        assert!(validate(&request(base())).is_ok());
+    }
+
+    #[test]
+    fn the_optional_coordinator_mode_is_accepted_only_in_its_closed_shape() {
+        let with = |coordinator: Value| {
+            let mut s = base();
+            s["coordinator"] = coordinator;
+            validate(&request(s))
+        };
+        for strategy in ["fast", "balanced", "quality"] {
+            assert!(with(json!({"mode":"auto","strategy":strategy,"adaptiveEscalation":true})).is_ok());
+        }
+        assert!(with(json!({"mode":"manual","strategy":"balanced","adaptiveEscalation":false})).is_ok());
+        for bad in [
+            json!({"mode":"auto"}),
+            json!({"mode":"auto","strategy":"cheapest","adaptiveEscalation":true}),
+            json!({"mode":"smart","strategy":"fast","adaptiveEscalation":true}),
+            json!({"mode":"auto","strategy":"fast","adaptiveEscalation":"yes"}),
+            json!({"mode":"auto","strategy":"fast","adaptiveEscalation":true,"model":"opus"}),
+            json!("auto"),
+            Value::Null,
+        ] {
+            assert_eq!(with(bad.clone()).unwrap_err().code(), "invalid_settings", "{bad}");
+        }
+        // An unknown fifth key is still refused.
+        let mut s = base();
+        s["routing"] = json!("x");
+        assert_eq!(validate(&request(s)).unwrap_err().code(), "invalid_settings");
     }
 }

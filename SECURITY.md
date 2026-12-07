@@ -222,8 +222,19 @@ its own process group, killed after 20 seconds; its output is bounded to 1 MiB,
 stderr is discarded and raw output is never stored or logged. A Claude result is
 trusted only when its JSON proves a local command with zero turns, cost and
 tokens; any other shape is discarded. Reads are rate-limited to once per
-connection per five minutes under a nonblocking lock, only while settings are
-being read, and write only the owner-only `<state>/cortex/quota` cache.
+connection per five minutes (failures included) under a nonblocking lock, to one
+background pass per fifteen seconds and state root, and write only the owner-only
+`<state>/cortex/quota` cache. Only the Workspace service runs them: it asks for a pass
+at start and every 60 seconds, and a settings read or a resolver load asks as well, so a
+headless service keeps a credit-backed route covered (credit evidence is judged
+on its age: older than 900 s it is unknown and covers nothing). No routing decision and
+no projection (the loader, the Settings read and save, listings, auth views) waits for
+a provider or reads one: they read only the cache, and a read that is late or failed
+leaves the route excluded exactly as without credits. The standalone `cortex-acp`
+stdio agent binds no reader, runs no provider read, discovers no adapter for it and
+starts no background work: it reads whatever the Workspace service last wrote for
+the same user state root and fails closed once that evidence is older than 900 s
+(credit state never crosses accounts). The service stops its reads at shutdown.
 `CORTEX_WORKSPACE_USAGE_REFRESH=off` disables them.
 
 Native project-file writes distinguish hash conflicts, missing/partial read
@@ -1591,6 +1602,35 @@ session requests read-only/plan mode, refuses unavailable configuration, and clo
 at its 30-second deadline or output limit. This is not hostile-code isolation.
 Owner renames and purge tombstones are checked under the same durable product lock
 before applying a title. No task execution or owner-default update is implied.
+For a draft whose coordinator is Auto, the naming call can also classify the task: the
+same bounded call then carries the description and the names and sizes (never the
+contents) of up to 20 attachments, and its answer also holds the difficulty scores. When
+the title and classification choices resolve to different routes, or Start finds no cached
+result, a separate one-shot classification call runs after Start in its own disposable
+session with the same isolation, sends the same description and attachment names and
+sizes to the selected auxiliary engine account, and is bounded to 20 seconds. The
+prompt carries only that text and a fixed instruction to treat it as data to measure; it
+names no model, quota, setting, project file, credential or earlier conversation. Neither
+path advertises tools or grants write access (the session is read-only, and a tool call
+or permission request ends it as a failed classification), and a failed or late
+classification selects a safe route, never a heavier one. When no allowed Auto route
+remains for a task (all are held, unavailable or not capable enough), the task is refused
+or stops with `auto_route_unavailable` and resolves again when it is continued; its saved
+manual model is never used in its place. A route that does not cover the assessed
+requirement, a provisional route after a contrary classification and a manual pin recorded
+under the task's Auto settings authorize nothing: only a resolution of the policy whose
+selection covers the requirement (or a runtime move decided against it) starts a coordinator.
+An automatic sprint member whose declared complexity no route covered when its tasks were
+created is routed on that complexity when it starts, and never on the owner's default.
+The coordinator of an Auto task has one extra tool, `coordinator_route_request`, to ask
+for a higher effort, a more capable model or a higher tier. It only records a request
+(target, reason and evidence references to the task's own reports or worker results; it
+never names a route, account or engine). The runtime decides it again at the start of the
+coordinator's next turn, against the task's current settings, the retained availability
+holds and the owner's routing policy, and applies a move only at that checkpoint, never
+inside a running turn. A request the policy cannot meet, or one that adaptive escalation
+makes unavailable, is refused with a code and changes nothing. The tool is not offered to
+workers, consultants or the narrowed handoff, active-steering and peer-coordination turns.
 Sprint planning runs as a read-only runtime task in the project folder, bound at Start to the sprint
 planning policy, a trusted host option no command, plan or model tool can set. Its coordinator, reviewers
 and read-only specialists run read-only as in every task; the runtime additionally refuses any plan with a
@@ -2307,8 +2347,8 @@ a read-only or review channel is not offered a route it could never be granted. 
 unbounded host searches. Host-history discovery must establish a supported
 read-only route and exact session identity, without resumption, creation,
 credential access or production mutation; unavailable or incomplete evidence stays
-explicit. Read-only/Guarded commands mount private scratch at `/var/tmp`, so an in-command
-missing-file error cannot establish host absence. The existing `outside_command`
+explicit. Read-only/Guarded commands run with a private scratch directory in `TMPDIR` (below
+the project's own `.tmp`), so an in-command missing-file error cannot establish host absence. The existing `outside_command`
 consent route supports authorized bounded host-only reads, but only writing
 workers receive it; read-only roles must report the capability gap. No mounts,
 authorization checks or coordinator execution rights are widened. These are
@@ -2421,9 +2461,9 @@ because its license could not be established. See
 
 Ordinary read-only worker commands use `read_only` in every mode. Automatic
 verification uses the same host-visible profile with the host network (shared with every command view).
-The profile restricts writes and uses a private PID namespace and private
-`/var/tmp`. Host `/tmp`, allowed tool caches and the verifier's existing
-writable ignored-directory grants are not private outputs. Neither route is
+The profile restricts writes to a private scratch directory below the project's own
+`.tmp`; the system `/tmp` and `/var/tmp` are not writable. Allowed tool caches and the
+verifier's existing writable ignored-directory grants are not private outputs. Neither route is
 hostile-code isolation. The deletion classifier
 is lexical: it recognises `rm` and the other common deletion commands, but not deletions
 hidden inside scripts, interpreters or build tools.
@@ -3526,7 +3566,48 @@ native execute tools in any mode. The explicit `outside_command` route can run o
 user’s read and write permissions, including for a coordinator. Guarded and
 Development require owner approval of that exact call. Native reads and web
 fetches still follow the applicable access-mode rules.
-Workspace Auto host commands can use a fresh private directory per invocation through `CORTEX_COMMAND_TMPDIR`. The runtime cleans that directory after the command. A shared `/var/tmp` path, even with a shell PID in its name, does not establish file ownership for an explicit deletion.
+Every host command, in every access mode, gets a fresh private directory per invocation below the project's `.tmp`; `TMPDIR`, `TMP`, `TEMP` and the tool-specific temp variables and `CORTEX_COMMAND_TMPDIR` name it. The runtime cleans that directory after the command. A shared `/var/tmp` path, even with a shell PID in its name, does not establish file ownership for an explicit deletion.
+
+#### Project-local scratch: orchestration never writes the system temp
+
+The system `/tmp` and `/var/tmp` are shared with every program of the user and on many hosts
+memory-backed, so orchestration never writes there. For every project it works on, the runtime
+(`cortex_core::project_tmp`):
+
+- creates `<project>/.tmp` with mode `0700` when it is missing, and refuses a symlink, a
+  non-directory or a directory another user owns (the launch then fails closed, never falling
+  back to the system temp);
+- makes Git ignore it *locally*: one rule in the repository's `info/exclude` (shared by linked
+  worktrees), never an edit of a tracked file, and nothing when the project's own `.gitignore`
+  already ignores it or the folder is in no repository;
+- points `TMPDIR`, `TMP`, `TEMP`, `TEMPDIR`, `GOTMPDIR`, `SQLITE_TMPDIR`, `DOCKER_TMPDIR`,
+  `npm_config_tmp` and `CLAUDE_CODE_TMPDIR` of every engine session at `.tmp`, and those of every
+  command at its own fresh `0700` directory inside it, removed when the command ends;
+- excludes the top-level `.tmp` from the project observation, the per-command change record
+  and the board facts, so scratch churn never changes a digest, a check binding or a review
+  scope (the exclusion is by name at the project top, so a nested `.tmp` stays project content);
+- exempts the scratch from the owner-storage nesting guards (`connection_storage_under_project`,
+  in `cortex-acp` startup and the Workspace service's route, project-configuration and catalogue
+  checks): a project marker (`.git`, `.cortex`, `.cortex-dev`) at an ancestor is ignored only when
+  the path continues through that ancestor's top-level `.tmp` or its `.cache/cortex-scratch` (the
+  user-level scratch of a home directory that is itself a project), so this repository's own tests
+  and verification, which run inside a scratch, can create fixture storage there. A marker at any
+  other ancestor, a nested `.tmp` and a project nested inside the scratch still refuse; owner
+  storage is never placed there by Cortex itself;
+- removes `/tmp` and `/var/tmp` from every Landlock profile (Guarded, Development, read-only,
+  verification), so a command that ignores its temp variables fails with a permission error;
+- keeps tiny Git helper output in an anonymous in-memory file (`memfd`), never a path, and
+  points the service's own temp directory (`TMPDIR` of the service and of every child that
+  inherits it) at a private directory of its state directory (`service_tmp`, stale entries
+  older than a day removed at start).
+
+What this does not claim: in Workspace Auto an unscoped host command runs directly as the
+owner with no sandbox, so there the rule is enforced by its environment and the worker
+instructions only; third-party programs that hard-code `/tmp` (the bundled codebase-memory
+server's search scratch, Codex's built-in `:workspace` profile, which lists `/tmp` as
+writable) are not changed. A built-in server that binds a Unix socket uses a short directory
+inside `.tmp`, or the user's `XDG_RUNTIME_DIR` when the project path is too long for a socket,
+and is withheld when neither fits.
 
 The Workspace session prompt derives host-command guidance from the served channel catalogue. A linked checkout selects the working directory. The runtime evaluates access on each call.
 
@@ -3933,7 +4014,7 @@ closed (`native_command_sandbox_unavailable`). Per profile:
 |---|---|---|
 | Read-only roles, verification | private scratch (TMPDIR), verification's ignored-directory grants, package/build caches, `/dev` | owner keys and credential stores, project secret files (`.env*`, `.npmrc` ...), live Cortex stores |
 | Guarded writer | its checkout (or granted paths), scratch, the owner's non-sensitive HOME tool directories, `/dev` | the same set, except inside the writer's checkout |
-| Development writer | as Guarded plus `/tmp` and `/var/tmp` | the live Cortex stores outside the writer's checkout |
+| Development writer | as Guarded (no profile grants `/tmp` or `/var/tmp`) | the live Cortex stores outside the writer's checkout |
 
 Engine and Cortex configuration, the service executable and owner write denials
 stay read-only. The owner's keys and credential stores are SSH private keys (not
@@ -4112,7 +4193,15 @@ writing worker's command that needs root runs on the host instead (next section)
 
 Unconfined ACP engine launches use a transient user scope when the full property set is supported. A confined engine or MCP server keeps its existing confinement launcher. For uncontained MCP servers, a custom D-Bus or runtime endpoint or arbitrary registry environment uses the direct route. The scope client uses the owner’s manager connection, removes unrequested transport keys and its generated invocation identifier before exec, and disables systemd argument expansion.
 
-Each supervised command also runs in its own transient systemd user scope (`systemd-run --user --scope`, bound to the service unit), a sibling of the service cgroup, with `MemoryHigh` at 60% and `MemoryMax` at 75% of RAM and `OOMPolicy=continue`. A runaway command is throttled or OOM-killed alone and cannot stall the service; the command settles as a normal failed command (`failure: out_of_memory`, with an "out of memory (N GB)" line in its output) and the task continues. The Landlock ruleset is unchanged. Without a usable `systemd-run` (no user bus) commands launch directly in the service cgroup as before.
+Each supervised command also runs in its own transient systemd user scope (`systemd-run --user --scope`, bound to the service unit), a sibling of the service cgroup, with `MemoryHigh` at 60% and `MemoryMax` at 75% of RAM and `OOMPolicy=continue`. A runaway command is throttled or OOM-killed alone and cannot stall the service; the command settles as a normal failed command (`failure: out_of_memory`, with an "out of memory (N GB)" line in its output) and the task continues. The Landlock ruleset is unchanged. Without a usable `systemd-run` (no user bus) commands launch directly in the service cgroup as before. A runtime-run verification command cannot be wrapped by `systemd-run` (its Landlock ruleset is entered in its own `pre_exec`), so both shipped user units set `OOMPolicy=continue` (a kernel OOM kill of one such child no longer stops the service) and the command gets a budgeted transient user slice instead: the runtime asks the user manager for `cortexverify<pid>x<n>.slice` (`MemoryMax` 70% of RAM, `MemoryHigh`, no swap, low CPU weight, bound to the service unit), opens that slice's `cgroup.procs` before the fork, and the child writes `0` to the already open descriptor in `pre_exec`, after which a write to an open descriptor is not subject to its ruleset. The slice is a resource-accounting boundary only: the child's Landlock confinement, environment and credentials are unchanged and no new path is granted. All active slices together are budgeted 80% of RAM. A kernel OOM kill inside a slice settles that command alone (`failure: command_out_of_memory`, an incomplete observation that the runtime reruns once and then waits on, never replans), the slice is killed (`cgroup.kill`) and stopped when the command ends or the service receives SIGTERM, and slices left by a killed service are swept at the next start. Without a user manager or a delegated memory cgroup the command runs unbudgeted with its `oom_score_adj` raised to 800, which only makes the kernel prefer it and grants no access. A service stop on SIGTERM is bounded to 20 seconds so it completes inside `TimeoutStopSec=30s`; unfinished steps are recovered from the store at the next start.
+
+The owner's `Set up Git` answer to a project-observation path-limit question authorizes exactly one runtime-owned action per stop: `git init` in the verified project folder when it is in no repository, local ignore rules for generated folders in that repository's `info/exclude`, and one repeated observation. It writes no tracked file, never touches a repository other than the folder's own, and is recorded as `PROJECT_GIT_SETUP`. The ignore set is decided by rule, without another question: the well-known generated folders, directories the project's own `.gitignore` already matches (Git decides; no rule is written for them and they do not count toward a parent's size), and any other untracked directory that holds no tracked file and no nested checkout and at least 20,000 entries over all levels (the smallest such directory; the project folder itself is never ignored). Rules go only into `info/exclude`; the recorded `PROJECT_GIT_SETUP` lists the size-based ones (`heavy`) and how many directories the `.gitignore` already matched (`gitignored`). Ignore rules are not access controls and grant nothing.
+
+A runtime-created review repair of a typed-output producer receives publication authority only for the exact outputs it publishes, only while the plan binds them to that producer or its earlier repairs, and never for an output bound to another node or held by another open repair (`TYPED_OUTPUT_AUTHORITY_RESOLVED`). When such a repair is refused the output anyway (its lineage cannot be verified, or another node or open repair holds it), it fails into the existing coordinator handoff at once instead of completing with an untyped copy that review would find stale: the runtime records the failed attempt with an `other_role_work` blocker naming the outputs and raises `HANDOFF_COORDINATOR_REQUIRED`, and only the coordinator can rebind the output (`deliverable_output_requires_producer`). Nodes that are not review repairs, unrelated output claims and concurrent stale replacements are refused as before, and the escalation grants no authority.
+
+A plan task may carry the optional boolean `test_first_baseline`. It grants nothing and changes no scope or route: the runtime only adds the baseline guidance and the path of its assertion helper (`scripts/expect-failure.sh`, shipped in the runtime payload) to that node's assignment, and the `open_failed_check` correction names the same helper. The helper runs the inner command with the worker's own confinement and exits 0 only when that command failed (with the exact status when given) and its output holds every named failure text; a passing, differently failing or unnamed run exits nonzero. The failed inner run is never reported as a pass.
+
+A new budgeted verification slice waits, bounded to 30 seconds, while the host's memory-pressure observations (`/proc/pressure/memory`, `MemAvailable` and the heavy-work floors used for launch admission) report pressure, and then starts anyway: the wait delays a start and never removes the slice's own memory limit. A wait is recorded on the receipt as `memory_wait`.
 
 <a id="owner-password-for-sudo-askpass-and-host-rerouting"></a>
 
@@ -4220,8 +4309,8 @@ token or CLI login was used.
 
 
 Automatic verification has the same private-path isolation and a completely
-read-only project except its scratch (`HOME`/`TMPDIR`/`TMP`/`TEMP`) and private
-`/var/tmp`. Sandbox absence is a hard
+read-only project except its scratch (`HOME`/`TMPDIR`/`TMP`/`TEMP`, a private directory
+below the project's `.tmp`). Sandbox absence is a hard
 failure. Complete command bytes, exit status, timeout/cancellation and project
 digest are retained. A successful MCP envelope alone cannot certify a check: a
 passed worker check requires its own complete successful gateway-command receipt of

@@ -168,6 +168,13 @@ function humanize(value: string): string {
     .replace(/\b\w/g, (char) => char.toUpperCase()) || "Tool";
 }
 
+/** A call's name for a person: no role or MCP prefix, words instead of underscores (`mcp__codebase-memory-mcp__search_graph` is `Search Graph`). Never empty. */
+export function readableToolName(text: string | null | undefined): string {
+  const raw = String(text ?? "").trim().replace(/^(?:orchestrator|worker-[a-z0-9-]+):\s+/i, "");
+  const mcp = raw.match(/^mcp(?:__|\.)(?:.+?)(?:__|\.)([A-Za-z0-9_-]+)(?:\s|$)/i);
+  return humanize(mcp?.[1] ?? raw.split(/\s+/, 1)[0] ?? "");
+}
+
 function operationName(input: ToolPresentationInput): string {
   const envelope = record(input.rawInput ?? input.input);
   const raw = String(envelope.server === "cortex" && typeof envelope.tool === "string"

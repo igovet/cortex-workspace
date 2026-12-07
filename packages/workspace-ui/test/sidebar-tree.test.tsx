@@ -181,9 +181,10 @@ it("lists owner-action rows once across standalone work and sprint modes", async
     decision("withdrawn", { withdrawn: true }), decision("unconfirmed")];
   const port = await mount(s, `/m/${LOCAL_MACHINE_ID}`);
   const badge = () => document.querySelector(".sidebar .proj .sig")?.textContent;
-  expect(badge()).toBe("Needs you 7");
+  // A task the owner paused is listed but is not a pending question, so it is not counted.
+  expect(badge()).toBe("Needs you 6");
   await showActive();
-  expect(badge()).toBe("Needs you 7");
+  expect(badge()).toBe("Needs you 6");
   const shown = () => [...active()!.querySelectorAll<HTMLAnchorElement>('.task-row[href*="/t/"]')].map(a => a.href.split("/").pop()).sort();
   const expected = ["running-question", "idle-question", "standalone-question", "permission-only", "continuation", "paused-by-you", "coarse-owner-wait", "failed", "cancelled", "suspended",
     "unavailable", "withdrawn", "working", "review", "merge"].sort();

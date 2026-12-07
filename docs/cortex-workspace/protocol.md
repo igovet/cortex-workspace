@@ -237,6 +237,21 @@ and the surface's revision token. Machine `config.save` takes
 tokens from the read. A missing purpose means Automatic; the service checks a
 new exact engine/model/effort and refuses stale writes. The revision and save
 surface are not project-scoped. See [Auxiliary models](../configuration.md#auxiliary-models).
+`AuxiliaryModelChoice.engine` also accepts `opencode` (wire 1.27).
+
+**Model availability settings.** Machine `config.read` also returns
+`config.surfaces.model_availability` (the saved `ModelAvailability`: `rules` of
+`AvailabilityRule` `{scope, target, unlimited?, window?}` with an
+`AvailabilityWindow` `{start, end}` of 24-hour `HH:MM` local times),
+`config.modelAvailability` (`providers`: each enabled provider with its models
+and whether each is open now; `pace`: each plan-limited connection's weekly
+usage, reset, expected daily use and recommendation; or `problem`) and the
+surface's revision token. Machine `config.save` takes
+`surface: "model_availability"`, `value: ModelAvailability` and the tokens from
+the read; a rule that sets nothing, an unknown target, a window whose start
+equals its end or a duplicate is refused with `invalid_model_availability`, and
+a stale write with `revision_conflict`. Not project-scoped. See
+[Model availability](../configuration.md#model-availability).
 
 **Action acknowledgement and refresh.** The window settles receipts before projection synchronization.
 Task/sprint actions reread only their project and show Updating confirmed state separately; registry

@@ -42,11 +42,11 @@ import { usePlanningSprint, useTaskRoutes } from "./task-place";
 import { conversationReadOf, createFirstView, orderedConversationOf, type FirstRead } from "./first-view";
 import { EdgeStrip, ReserveSkeleton, FirstViewNotice, LoadingStrip, Skeleton, unreachable } from "./skeleton";
 import { firstCard, revealDecision, revealIntent, revealKey, settleReveal } from "./reveal-intent";
-import { createEdgeApproach, nearEdge } from "./edge-pager";
+import { createEdgeApproach, nearEdge, nearEnd } from "./edge-pager";
 import { createRowSlots, sameItems } from "./row-slots";
 import { createHistoryWindow, historyPosition, saveHistoryPosition, type HistoryPosition } from "./history-window";
 import { SideChat } from "./side-chat";
-import { taskAt, hasTaskPanelDestination, WorkDock, WorkFold, workDockId } from "./work-dock";
+import { taskAt, hasTaskPanelDestination, WorkDock, workDockId } from "./work-dock";
 import type { Ws } from "./ctx";
 
 type TaskRoute = Extract<Route, { name: "task" }>;
@@ -132,37 +132,58 @@ function Brief(props: { m: SessionModel; active: boolean }) {
   </div>;
 }
 
-function Plan(props: { m: SessionModel; compact?: boolean }) {
+type PlanNodeOf = NonNullable<SessionModel["session"]["plan"]>["nodes"][number];
+const planWorker = (m: SessionModel, n: PlanNodeOf) => m.workers.find(w => w.id === n.workerId);
+/** A plan step's state in words, from the worker the runtime assigned to it. */
+function planStepFace(w: Worker | undefined): { text: string; tone: string; icon: string; spin?: boolean } {
+  if (!w) return { text: "Pending", tone: "st-idle", icon: "hourglass" };
+  const f = workerState(w);
+  return { text: w.status === "completed" && f.tone === "st-ok" ? "Done" : (w.status === "pending" || w.status === "not_started") && !w.waitLabel && !w.resourceWait ? "Pending" : w.status === "working" && f.spin ? "Running" : f.label, tone: f.tone, icon: f.icon, spin: f.spin };
+}
+
+/**
+ * One plan step in full: its whole objective, scope, dependencies, state and the worker's result. Nothing here is clipped; the
+ * dialog body scrolls for a long objective and its text can be selected and copied.
+ */
+function PlanStepReader(props: { m: SessionModel; index: number | undefined; onClose: () => void }) {
+  const plan = () => props.m.session.plan;
+  const node = () => props.index === undefined ? undefined : plan()?.nodes[props.index];
+  const worker = () => { const n = node(); return n ? planWorker(props.m, n) : undefined; };
+  const face = () => planStepFace(worker());
+  const stepOf = (id: string) => { const i = plan()?.nodes.findIndex(n => n.id === id) ?? -1; return i < 0 ? undefined : { number: i + 1, title: plan()!.nodes[i].title }; };
+  const result = () => { const w = worker(); return w && isFinished(w) ? w.result?.summary?.trim() : undefined; };
+  return <Modal open={!!node()} onClose={props.onClose} label="Plan step" class="ws-report-reader ws-plan-step-reader">
+    <div class="dlg-h"><h2>Plan r{plan()?.revision} · Step {(props.index ?? 0) + 1}</h2><button class="ib" aria-label="Close plan step" onClick={() => props.onClose()}><I n="x" /></button></div>
+    <div class="dlg-b ws-plan-step">
+      <Show when={node()}>{n => <>
+        <div class="ws-plan-step-meta">
+          <span class={`st ${face().tone}`}><I n={face().icon} s={14} class={face().spin ? "spin" : undefined} />{face().text}</span>
+          <span class="who">{workerLabel({ role: n().who, roleLabel: n().roleLabel ?? worker()?.roleLabel })}</span>
+        </div>
+        <section class="ws-plan-step-sec" aria-label="Objective"><h3 class="ws-plan-step-h">Objective</h3>
+          <div class="ws-plan-step-objective"><ResultText breaks text={n().title} /></div></section>
+        <Show when={n().scope?.length}><section class="ws-plan-step-sec" aria-label="Scope"><h3 class="ws-plan-step-h">Scope</h3>
+          <ul class="ws-plan-step-list"><For each={n().scope}>{path => <li><code>{path}</code></li>}</For></ul></section></Show>
+        <Show when={n().dependencies?.length}><section class="ws-plan-step-sec" aria-label="Depends on"><h3 class="ws-plan-step-h">Depends on</h3>
+          <ul class="ws-plan-step-list"><For each={n().dependencies}>{id => <li><Show when={stepOf(id)} fallback={<code>{id}</code>}>{s =>
+            <><span class="tnum">Step {s().number}</span> · {s().title}</>}</Show></li>}</For></ul></section></Show>
+        <Show when={result()}>{text => <section class="ws-plan-step-sec" aria-label="Result"><h3 class="ws-plan-step-h">Result</h3>
+          <ResultText breaks text={text()} /></section>}</Show>
+      </>}</Show>
+    </div>
+  </Modal>;
+}
+
+function Plan(props: { m: SessionModel }) {
   const worker = (id: string | null) => props.m.workers.find(w => w.id === id);
   const plan = () => props.m.session.plan!;
-  const label = (w: Worker | undefined) => {
-    if (!w) return { text: "Pending", tone: "st-idle", icon: "hourglass" };
-    const f = workerState(w);
-    return { text: w.status === "completed" && f.tone === "st-ok" ? "Done" : (w.status === "pending" || w.status === "not_started") && !w.waitLabel && !w.resourceWait ? "Pending" : w.status === "working" && f.spin ? "Running" : f.label, tone: f.tone, icon: f.icon, spin: f.spin };
-  };
-  const [detail, setDetail] = createSignal<{ heading: string; objective: string }>();
-  const openStep = (index: number, objective: string) => setDetail({ heading: `Plan r${plan().revision} · Step ${index + 1}`, objective });
-  const reader = <Modal open={!!detail()} onClose={() => setDetail(undefined)} label="Plan step" class="ws-report-reader">
-    <div class="dlg-h"><h2>{detail()?.heading}</h2><button class="ib" aria-label="Close plan step" onClick={() => setDetail(undefined)}><I n="x" /></button></div>
-    <div class="dlg-b"><ResultText breaks text={detail()?.objective} /></div>
-  </Modal>;
-  if (props.compact) return <>
-    <Show when={plan().note}><p class="work-dock-plan-note">{plan().note}</p></Show>
-    <ol class="work-dock-plan"><For each={plan().nodes}>{(n, i) => {
-      const state = () => label(worker(n.workerId));
-      return <li><button type="button" class="work-plan-step" aria-haspopup="dialog" onClick={() => openStep(i(), n.title)}>
-        <span class="work-dock-plan-number tnum" aria-hidden="true">{i() + 1}</span>
-        <span class="trunc">{n.title}</span>
-        <span class={`st ${state().tone}`}>{state().text}</span>
-      </button></li>;
-    }}</For></ol>{reader}
-  </>;
+  const [detail, setDetail] = createSignal<number>();
   return <div class="surface">
     <Show when={plan().note}><p class="ws-plan-note">{plan().note}</p></Show>
     <div class="ws-plan-scroll"><For each={plan().nodes}>{(n, i) => {
-      const f = () => label(worker(n.workerId));
+      const f = () => planStepFace(worker(n.workerId));
       const long = () => n.title.length > 160;
-      return <button type="button" class="node ws-plan-node" aria-haspopup="dialog" onClick={() => openStep(i(), n.title)}>
+      return <button type="button" class="node ws-plan-node" aria-haspopup="dialog" onClick={() => setDetail(i())}>
         <span class="ws-plan-meta">
           <span class={`st ${f().tone}`}><I n={f().icon} s={14} class={f().spin ? "spin" : undefined} />{f().text}</span>
           <span class="who">{workerLabel({ role: n.who, roleLabel: n.roleLabel ?? worker(n.workerId)?.roleLabel })}</span>
@@ -170,8 +191,41 @@ function Plan(props: { m: SessionModel; compact?: boolean }) {
         <span class="ws-plan-objective">{long() ? briefLine(n.title, 160) : n.title}</span>
         <Show when={long()}><span class="lnk ws-plan-toggle">Show full objective</span></Show>
       </button>;
-    }}</For></div>{reader}
+    }}</For></div><PlanStepReader m={props.m} index={detail()} onClose={() => setDetail(undefined)} />
   </div>;
+}
+
+/**
+ * The task plan, kept with the conversation instead of the Work details panel: a compact button in the bar just above the
+ * composer, so it never covers a message or the Latest control, reads "done N of M". It opens a list of the steps with their
+ * state; a step opens its full detail.
+ */
+function PlanMenu(props: { m: SessionModel }) {
+  const menu = () => `m-plan-${props.m.view.id}`;
+  const plan = () => props.m.session.plan!;
+  const [detail, setDetail] = createSignal<number>();
+  let trigger: HTMLButtonElement | undefined;
+  const summary = () => `Plan r${plan().revision}, ${props.m.planDone} of ${props.m.planTotal} done`;
+  // Focus returns to the plan button, which stays in place, when the step dialog closes.
+  const open = (index: number, el: Element) => { trigger?.focus({ preventScroll: true }); closePop(el); setDetail(index); };
+  return <>
+    <button type="button" ref={trigger} class="btn btn-sm ws-plan-fab" popovertarget={menu()} aria-haspopup="dialog" aria-label={summary()} data-tooltip={summary()}>
+      <I n="list" s={14} /><span class="ws-plan-fab-label">Plan</span><span class="tnum ws-plan-fab-count">{props.m.planDone}/{props.m.planTotal}</span>
+    </button>
+    <Pop id={menu()} class="pop-up ws-plan-pop" align="up" label="Task plan">
+      <div class="wt-h"><I n="list" s={14} class="faint" />Plan r{plan().revision}<span class="r tnum">{props.m.planDone} of {props.m.planTotal} done</span></div>
+      <Show when={plan().note}><p class="ws-plan-pop-note">{plan().note}</p></Show>
+      <ol class="ws-plan-pop-list"><For each={plan().nodes}>{(n, i) => {
+        const f = () => planStepFace(planWorker(props.m, n));
+        return <li><button type="button" class="ws-plan-pop-step" aria-haspopup="dialog" onClick={e => open(i(), e.currentTarget)}>
+          <span class="ws-plan-pop-number tnum" aria-hidden="true">{i() + 1}</span>
+          <span class="ws-plan-pop-title">{briefLine(n.title, 140)}</span>
+          <span class={`st ${f().tone}`}><I n={f().icon} s={12} class={f().spin ? "spin" : undefined} />{f().text}</span>
+        </button></li>;
+      }}</For></ol>
+    </Pop>
+    <PlanStepReader m={props.m} index={detail()} onClose={() => setDetail(undefined)} />
+  </>;
 }
 
 function WorkerRow(props: { w: Worker; now: number; selected: boolean; onPick: (el: Element) => void }) {
@@ -277,7 +331,8 @@ function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number
         </button>;
       }}</Show>
       <Show when={!props.questionWaiting && others() > 0}><span class="ws-team-more tnum">+{others()} working</span></Show>
-      <Show when={hasWorkers() || hasPlan()}><button type="button" class="btn btn-sm ws-team-all"
+      <Show when={hasPlan() && !planning()}><PlanMenu m={props.m} /></Show>
+      <Show when={hasWorkers() || (planning() && hasPlan())}><button type="button" class="btn btn-sm ws-team-all"
         popovertarget={planning() ? menu() : undefined} aria-haspopup={planning() ? "dialog" : undefined}
         aria-controls={planning() ? undefined : workDockId(props.m.view.id)}
         aria-expanded={planning() ? undefined : dockOpen()} aria-label={menuLabel()} aria-description={hasWorkers() ? teamSummary() : undefined} data-tooltip={hasWorkers() ? teamSummary() : undefined}
@@ -892,6 +947,25 @@ export function Conversation(props: {
       ws.store.loadEarlierHistory(m().view.id, ws.panels.showAllTools);
     });
   };
+  /** A conversation reopened where it was left ends in the later strip: newer rows exist and are not drawn. They are read here
+   *  without a click, as the reader's viewport comes within reach of the strip (one page at a time, so the rows on screen stay
+   *  put), or in one step to the latest part when the reader is at the very end. One read per boundary and set of rows shown;
+   *  a failed read waits for its Retry. */
+  let pendingLater = false, laterAsked = "";
+  const checkLater = () => {
+    if (pendingLater) return;
+    pendingLater = true;
+    queueMicrotask(() => {
+      pendingLater = false;
+      const later = props.model()?.session.historyLater;
+      if (disposed || !visibleScreen() || props.hidden || !scroller?.clientHeight || later?.state !== "available") return;
+      if (!nearEnd(scroller, scroller.querySelector(".ws-later"))) return;
+      const asked = `${historyKey()}|${later.until}|${ids().length}`;
+      if (asked === laterAsked) return;
+      laterAsked = asked;
+      ws.store.loadLaterHistory(m().view.id, follow.following());
+    });
+  };
   onCleanup(() => { disposed = true; });
   // The first-read gate applies to the runtime feed, not to the sprint's already available content.
   const first = createTaskFirstView(ws, props.model, "conversation", model => conversationReads(ws, model));
@@ -918,6 +992,7 @@ export function Conversation(props: {
   const follow = createFollow(() => scroller, () => (runtimeVisible() ? ids().length - older() : 0) + (saved?.count() ?? 0), undefined, () => {
     syncWindow();
     checkEarlier();
+    checkLater();
   }, { reserve: () => reserve, keep: more });
   const saveBookmark = () => {
     windowed.cancelRestore();
@@ -1179,6 +1254,7 @@ export function Conversation(props: {
       follow.onScroll(syncWindow);
       measureCoordinator();
       checkEarlier(true);
+      checkLater();
     }}>
       <div class="tl-in">
         {/* The sprint's brief and saved answers are part of the conversation: while its first reads are out, only the skeleton shows. */}
@@ -1263,12 +1339,18 @@ export function Conversation(props: {
             <div class="divide" role="separator">{(entry(id) as Extract<TimelineEntry, { kind: "divider" }>).text}</div>
           </Match>
         </Switch></>}</windowed.Feed>
-        <Show when={m().session.historyLater}>{later => <div class="ws-later">
-          <Show when={later().state !== "loading"} fallback={<LoadingStrip label="Loading newer conversation…" />}>
-            <Show when={later().state === "failed"}><p role="alert">Newer conversation could not be read.</p></Show>
-            <button type="button" class="lnk" onClick={() => ws.store.loadLaterHistory(m().view.id)}>Show newer</button>
-            <button type="button" class="lnk" onClick={jumpLatest}>Go to latest</button>
-          </Show>
+        {/* Newer rows are read as the reader nears them (checkLater): before and while that happens the strip is the same quiet
+            skeleton as the earlier edge, its words and Show newer being for screen readers and the keyboard. Only a failed read
+            says so, with Retry; the Latest pill below goes to the end. */}
+        <Show when={m().session.historyLater}>{later => <div class="ws-later" data-follow-skip="">
+          <Switch>
+            <Match when={later().state === "loading"}><LoadingStrip label="Loading newer conversation…" /></Match>
+            <Match when={later().state === "failed"}>
+              <div class="answered" role="alert"><I n="alert" s={14} /><span>Newer conversation could not be read.</span>
+                <button type="button" class="lnk" onClick={() => ws.store.loadLaterHistory(m().view.id)}>Retry</button></div>
+            </Match>
+            <Match when={true}><EdgeStrip note="Newer conversation is not shown." label="Show newer" onShow={() => ws.store.loadLaterHistory(m().view.id)} /></Match>
+          </Switch>
         </div>}</Show>
         <Show when={!props.sprintFeed && factsReady()}><SentMessages place={sentHere()} /></Show>
         <Show when={factsReady() && !hasResultHistory() && !!held() && !planning() && m().view.task.result}>{result => {
@@ -1667,14 +1749,7 @@ function WorkOverview(props: { model: Accessor<SessionModel>; now: number; route
           <I n="users" s={14} /><span class="work-fold-label">Workers</span>
           <span class="work-fold-value">{props.model().workers.length}</span><I n="chevron-right" s={12} />
         </button>
-      } plan={
-        <Show when={props.model().session.plan}>{plan =>
-          <WorkFold label={`Plan r${plan().revision}`} icon="list" value={`${props.model().planDone} of ${props.model().planTotal} done`}>
-            <Plan m={props.model()} compact />
-          </WorkFold>
-        }</Show>
-      } />
-      <WriteDenials m={props.model()} />
+      } extra={<WriteDenials m={props.model()} />} />
     </Show>
     <FirstViewNotice view={first} />
   </section>;

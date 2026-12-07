@@ -125,6 +125,33 @@ touched, selected with the narrowest `cargo test` filter and a bounded timeout:
 umask 022 && timeout --kill-after=5 600 ~/.cargo/bin/cargo test --locked --offline -p <crate> [--test <file>] [<name filter>]
 ```
 
+The native Slint crates (`workspace-slint-ui`, `cortex-workspace-slint-desktop`,
+`cortex-workspace-slint-android`; ADR 0015 in `docs/cortex-workspace/adr/`)
+build and test on the Linux host without a display, next to the Tauri clients:
+
+```
+umask 022 && timeout 900 ~/.cargo/bin/cargo build --locked --offline -p workspace-slint-ui -p cortex-workspace-slint-desktop -p cortex-workspace-slint-android
+umask 022 && timeout 900 ~/.cargo/bin/cargo test --locked --offline -p workspace-slint-ui -p cortex-workspace-slint-desktop -p cortex-workspace-slint-android
+```
+
+Their tests run on Slint's testing backend and query the UI through `ElementHandle` by
+accessible label. That API needs element ids in the generated code, which
+`crates/workspace-slint-ui/build.rs` emits in every non-release profile; a release-profile
+test run needs `SLINT_EMIT_DEBUG_INFO=1`. The Slint pins (`slint`, `slint-build`,
+`i-slint-backend-testing`, `fontique` and the Android and D-Bus helpers) are checked by
+`scripts/cortex-xtask.sh check-pins` (manifest exactness, `Cargo.lock` agreement and one
+version for the whole `slint`/`i-slint-*` family) and by
+`cargo test --locked --offline -p cortex-xtask pins`.
+
+First use on a machine needs the network once: run `cargo fetch --locked` with network access
+to fill the registry cache; every later `--locked --offline` build and test then works from
+that cache. The build needs no `libfontconfig` development package (the `fontconfig-dlopen`
+feature is enabled through the `fontique` dependency of `workspace-slint-ui`). The optional
+`skia` feature of the desktop crate (`--features skia`) additionally downloads prebuilt
+`skia-bindings` binaries during its build script and links `-lfreetype -lfontconfig`; without
+the `-dev` packages, point the linker at private symlinks to the runtime libraries:
+`cargo rustc --locked --offline -p cortex-workspace-slint-desktop --features skia --bin cortex-workspace-slint-desktop -- -L native=<dir with libfreetype.so and libfontconfig.so>`.
+
 Changes to a shared contract include its cross-cutting checks: advertised tool
 schemas and the Codex cheat sheet (`cargo test -p cortex-engine` and
 `cargo test -p workspace-service --lib native_instructions`), profile and
@@ -296,6 +323,204 @@ these cases with real namespaces (see above) with:
 umask 022 && CORTEX_REQUIRE_NAMESPACE_FIXTURES=1 timeout 1500 cargo test --locked --offline -p workspace-service --test native_desktop -- command-restart-probe
 ```
 
+The worker-question restart journeys kill and restart the real service the same way
+and are strict: every SIGKILL journey (immediate and delayed peer exit) must deliver
+one matching exact answer to the replacement worker and one corresponding resumed
+settlement, with no duplicate, and the SIGTERM journey stays the exact-delivery
+control. No host condition turns a missing delivery into a pass.
+
+*Boundary.* The production recovery fence counts every engine-like process of the
+user on the machine and is not changed by tests. These journeys do not depend on a
+private PID namespace (its support inside the verifier's own confinement cannot be
+observed) and do not filter the shared process table either. Instead each journey owns a
+*peer registry*: a file in its fixture in which every real peer the journey launches (the
+engine peers the restarted service's predecessor started, each registering its own exact
+identity before it does anything) or spawns (the held peer below) records one
+`<pid> <start>` line, `start` being `/proc/<pid>/stat` field 22. The journey starts the
+service with `CORTEX_RESTART_PEER_REGISTRY=<file>`. A service built with the test-only
+`restart-census` feature then takes its recovery-fence candidates from that file alone,
+at both the startup decision and the running-service recheck: membership is established
+from the registry before any file of a process is read, so the process table is never
+listed and an unregistered process (readable or not) can neither hold nor clear a
+decision. Each registered identity then meets the production rules unchanged (user,
+engine-like command line, working directory in the project; an unreadable stat, command
+line or working directory still holds the decision; a pid whose start identity changed was
+reused and is not the peer; an exited peer is not a candidate), through the same scan,
+assessment, recovery, delivery and settlement code. A missing, unreadable or malformed
+registry holds the decision, and a set variable is never ignored. The log line says
+`view=registry`; shipped builds neither enable the feature nor read the variable. The
+registry file outlives the service, so the restarted service reads the same record. The
+`test-fast` cargo step passes `--features workspace-service/restart-census` and sets
+`CORTEX_REQUIRE_RESTART_JOURNEYS=1`; a focused run needs `--features restart-census`.
+Without the feature the ordinary `native_desktop` run still works: it runs everything
+else and prints `NOT RUN: restart journey ...` for each of these four (never a pass), the
+explicit probes below exit 2 before anything starts, and with
+`CORTEX_REQUIRE_RESTART_JOURNEYS` set the run fails at once, so a gate cannot go green
+without them. The optional container test run (`packaging/container/build.sh ... test`)
+passes the feature as well. Each journey asserts that every decision it logged has
+`view=registry` and that every process any decision named is a peer the journey
+registered, so nothing outside the journey took part in the result. The opaque
+working-directory and command-line predicates are tested separately against synthetic
+process tables (scratch files, no real process), including an excluded neighbor whose
+every file is unreadable: it holds both decisions in a whole-table scan and neither of
+them once the registry names nobody (`native_recovery` unit tests, and one re-check test
+in `native_controls`).
+
+Run them with `worker-question-restart-probe` (every journey, including the hold case
+`question-fence`) or `worker-question-restart-probe=<journey>` for exactly one of
+`question`, `question-term`, `question-delayed-exit`, `question-fence`; an empty or
+unknown name exits 2 before anything starts, and the summary names only what ran.
+Immediate and delayed SIGKILL and SIGTERM must each deliver the exact answer once to the
+replacement, with one matching resumed settlement. `question-fence` holds one real,
+readable, engine-like peer of the fixture checkout (its command line names `codex-acp`,
+its working directory is the project root; nothing is hidden and no opaque host process
+is launched) through the restart and registers it by its exact identity. It is under a
+cleanup guard from spawn, is ready only when its live child has that command line and
+working directory (within 10 seconds), and is checked for exit while it is waited for.
+The test requires the startup decision and a running-service recheck to name that exact
+process (pid with start identity, reason `cwd_in_project`) in the service log, no
+replacement and no delivery while it holds, and then releases only that peer and requires
+one exact answer and one settlement. The blocker is spawned and registered before the
+owned pre-restart registry is frozen, so it is one of the owned peers every wait of the
+journey looks at. Its release is confirmed only by reaping the child and then reading its
+exact identity `departed`; when it is not (the child could not be collected in time,
+collecting it failed, there was no child, or the reaped identity does not read `departed`)
+the failure is a `deadline` named `owned_blocker_release_unreaped`,
+`owned_blocker_release_reap_failed`, `owned_blocker_release_no_child` or
+`owned_blocker_release_not_departed`, with a `look` at that exact pid and registered start
+from the one look taken after the reap, raised while the peer is still the owned blocker.
+A release with no child of its own does not remove the peer's gate (there is nothing to
+end), so a hand-detached child, kept by a kill-and-reap guard, is still alive for the
+checked look in every scheduling order.
+The delayed-exit journey requires a decision to name
+one of its held old peers. The selectable negative control
+`worker-question-restart-probe=question-fence-held` never releases the blocker and must
+exit nonzero; it is never part of the run-all mode.
+`restart-expected-failures-probe` asserts the expected failures itself, so no shell
+inversion is needed: empty and unknown selectors exit 2 with no output; the negative
+control exits 101 and is accepted only when its failure is the `answered_delivery`
+deadline, reached after both fences were witnessed (the summary counts a startup and a
+recheck fence and the `holder` record carries `seen=startup_fenced+recheck_fenced`) with
+the owned blocker still alive, tied to one pid and start identity, and with the stalled
+wait's own final `look` at that exact pid and registered start reading `alive`/`match`,
+a record apart from the `holder` a decision named; the same output with the precondition
+wait's label (`owned_blocker_not_named`), without the recheck fence, without that final
+look or without the holder record is refused as a lookalike; and the runtime's excerpt
+keeps both the holder and the look.
+
+Every restart journey runs under one bounded runner that the focused selector and the
+default run (the `cargo` step of `test-fast`) share, with an enclosing limit of 60 s
+(120 s for `question-fence`). Every journey wait ends 8 seconds before that limit, and
+the enclosing timeout reports the same records before the journey's fixture is torn down,
+so a stall reports itself in the gate that actually runs. The waits that can stall (the
+question and the restart signals, the delivery of the answer, the service becoming
+reachable and the project activating after the restart, the held old peers exiting once
+their gate is removed, the owned blocker being named, every service RPC of the journey
+such as `decisions.list` and `decisions.answer`, and the `stale_version` retry of the
+answer) each panic through the same diagnostic, labelled by what stalled. The limits
+are not extended: nothing here lengthens the `cargo` step. `restart-expected-failures-probe`
+also runs the entry the default run uses (`restart-default-entry-probe`) against a service
+stand-in that never answers and one that answers `stale_version` for ever, and requires
+each to exit 101 within the journey limit with the `deadline` record naming the stalled
+wait (`rpc_workspace_unanswered`, `decisions_answer_stale_version`) and the summary and
+snapshot records.
+
+*Failure records and what is retained.* A stalled journey prints ordinary stderr
+lines in the form `restart-failure: <kind> <key>=<value> ...`. Each record kind is parsed
+into its typed fields and then canonically reserialized; this validation, not a character
+alphabet, is the safeguard against retaining untrusted text. Invalid or hostile records
+are counted, not copied. The records describe, among other facts, the stalled `deadline`,
+a `summary` (or `no_decision`/`log_unreadable`), the latest fence's membership (`fence`),
+the waiting journey's own final `look`s at its owned old peers, holder evidence, overflow
+and the deadline snapshot. A holder record identifies a process and decision reason, including
+the decision(s) that named it. For registered peers, `start` is the observed start
+identity, or `start=unobserved` when it could not be read; `registered` separately
+retains the registry's expected start. Registered-stat failures remain distinct as
+`stat_unreadable` and `stat_unparseable`. The `now` field is `alive` only when the
+process stat is readable and its start identity matches, `departed` only with evidence
+of exit, zombie state or identity mismatch, and `unknown` when the stat is unreadable or
+unparseable.
+
+At most five distinct holders are listed (identity is pid, start, registered start and
+reason), so the slots go first to the holders named by the latest fencing decision (the
+last `outcome=fenced` decision, even when a clear one follows it) in identity order, and
+only then to holders of earlier decisions in identity order. A fencing decision that named
+nobody reserves nothing and no holder is rebuilt from older lines; a holder without a
+numeric pid takes no slot. Whatever does not fit is counted in the `overflow` record
+(`not_listed` and `not_named`), never listed. The render shares one budget of 12 records,
+so the capture never has to drop one: `deadline`, the decision `summary`, `fence`, the
+final `look`s, then the holders and `overflow`, then the snapshot header and its peers; the
+holders and the snapshot's peers take the room the earlier records leave.
+
+*Latest-fence membership.* The `fence` record states which holders the latest recorded
+fencing decision itself named, apart from what any wait observed: `state=none` when no
+fencing decision was logged, otherwise `state=fenced`, its `last=<kind>:fenced@<at>`,
+`named` (holders in the decision's own list), `more` (counted but not named) and `after`
+(decisions logged since, so a later clear is explicit: `after=1` with `last=...:clear@...`
+in the summary). A holder that the decision's list named carries `latest=yes`; one that
+does not is history. `named=0` is an explicit empty fence, and `named` greater than the
+`latest=yes` holders listed is an explicit omission or overflow. Nothing is reconstructed
+from earlier decisions: the same history with a latest fence naming A alone and one naming
+A and B differs in `fence` and in B's `latest` marker.
+
+*Owned old peers and their final looks.* The restart journeys that register peers freeze
+the exact owned pre-restart registry after the old service is gone and before the restarted
+one can register a replacement. Only a peer whose departure is already confirmed is left
+out; an `unknown` or `alive` peer is owed a confirmed departure, whoever else is known
+alive, and a separate positive `alive` look qualifies the delayed-exit fixture. Every poll of
+the restart signal and answered-delivery waits and the post-release exit wait looks at the
+set and saves what it saw; a satisfied wait discards it, and a deadline reports the saved
+looks of its last failed poll, never a later resample, as `look` records: numeric `pid`, the
+`registered` start (or `unknown` when it is not a number) and a `now`/`why` pair that must be
+one the classifier gives (`alive`/`match`; `departed` with `no_process`, `zombie` or
+`start_mismatch`; `unknown` with `stat_unreadable`, `stat_unparseable`,
+`registered_unparseable` or `pid_mismatch`). Any other pair, a zero or oversize pid or a
+non-numeric start is dropped, never relabelled. A registered start is a number only when it
+is a decimal that fits a `u64`, through one conversion shared by the classifier, the look
+records and the holder records: an all-digit start above `u64::MAX` (for example
+`18446744073709551616`) is an unknown identity, so its peer keeps its pid in a look that
+reads `registered=unknown now=unknown why=registered_unparseable` (never a departure) and a
+holder with such a start is listed as `start=unobserved`. A look is evidence of the wait, not of the
+gate: being alive is not holding it, and a peer in no fencing decision still has its look.
+At most three looks are listed (peers that did not confirmably leave first) and the rest are
+counted as `not_looked` in `overflow`.
+
+A failing `test-fast` run has a capture stage and a final excerpt. Capture scans the full
+stdout and stderr streams (not just the stored raw prefix), retains up to 12 distinct
+valid typed records and counts omitted or rejected marked lines. When more arrive than fit,
+the records are kept by priority, not only by arrival: the decision-bound ones (`deadline`,
+`summary`, `fence`, `look`, `no_decision`, `log_unreadable`) first, then the holders marked
+`latest=yes`, then the holders of earlier decisions, then `overflow` and `snapshot`; a more
+important newcomer displaces the newest of the least important kept records, records of one
+priority keep the first to arrive, exact duplicates cost nothing, and every loss is counted.
+The excerpt applies the same order inside its line and character budgets and lists what it
+keeps in arrival order. On the priority-enabled
+test-fast path, raw marker lines are never copied from ordinary output into the final
+excerpt, including lines selected as panic context; restart evidence appears only as
+canonical records reserialized from typed values. The excerpt puts the cargo stage
+record first, followed by restart records within their 12-line and character budgets,
+then other matching output. If either capture or excerpt omits or rejects records, the
+excerpt reserves a line and character space for one merged `excerpt_overflow dropped=N
+rejected=M` note; its counts sum losses and rejections across both layers. The final
+excerpt does not include a separate capture-overflow note. Ordinary output excerpts
+without priority capture remain byte-identical to their prior behavior; commands run
+outside `test-fast` retain only ordinary output. The excerpt consumer also ignores
+passing `... ok` test lines so their names cannot crowd failures out.
+`restart_census.rs` exercises the real validator and excerpt, including holder state,
+distinct startup/recheck stat reasons, the latest fence's holder surviving five older
+identities and overflow, the fence membership (none, empty, overflow, a later clear, and the
+same history with a latest fence naming A against A and B), the final looks and every
+verdict pair the classifier can and cannot give, the budget under pressure, and noisy or
+hostile input. `native_effects` runs the real capture and `cortex-core` the real excerpt
+over a contention case (history first, decision-bound records last), and `native_desktop`
+runs the owned-set construction (an unknown peer beside a known-alive one that departs), the
+real release predicate and wait, the saved looks against a later resample, the real
+census entry point, the release of an owned blocker that is not a confirmed reap (the
+exact pid, registered start and post-reap look reaching the capture validator and the
+excerpt), and an oversized registered start beside a known live peer and one that fits.
+`test-fast --only` and `--skip` refuse an empty step list, and an empty selection after
+both filters (for example `--only cargo --skip cargo`) is an error outside `--list`.
+
 These are not exhaustive crash-phase/disk-pressure, outside-command descendant
 settlement or engine-session recovery gates.
 
@@ -322,7 +547,8 @@ scripts/cortex-xtask.sh test-fast
 - The runner is the Rust `cortex-xtask test-fast` command. It runs its steps one at
   a time, never in parallel, in the same checkout, each under GNU
   `timeout --kill-after=5`: `build` (900 s: `cargo build --locked --offline -p
-  cortex-acp -p cortex-paseo-tools -p workspace-service`), `cargo` (900 s: the
+  cortex-acp -p cortex-paseo-tools -p workspace-service`), `cargo` (1140 s, about 790 s of
+  test binaries on an idle host, see [the test matrix](test-matrix.md#the-non-paid-default-command): the
   headless crates `workspace-protocol`, `cortex-core`, `cortex-engine`,
   `workspace-service`, `cortex-acp`, `cortex-paseo-tools` and `cortex-xtask`),
   `desktop` (900 s: `cortex-workspace-desktop --no-default-features`), `remote`
@@ -342,7 +568,20 @@ scripts/cortex-xtask.sh test-fast
   `npm ci` in the named directory first. See
   [the default command](test-matrix.md#the-non-paid-default-command).
 - `HOME` and `TMPDIR` of the invoking shell must lie outside every git repository
-  (ancestors included), or storage guards produce false failures.
+  (ancestors included), or storage guards produce false failures. The orchestration
+  runtime points `TMPDIR` of every command at a directory inside the checkout's own
+  `.tmp` (it never uses the system `/tmp`), which is inside Git: `test-fast` detects
+  that and gives its steps a scratch `tmp` directory next to their scratch account in the
+  first qualifying directory of `CORTEX_TEST_SCRATCH`, `$XDG_CACHE_HOME/cortex-scratch` and
+  `~/.cache/cortex-scratch` (writable, outside every Git work tree). The owner-storage guards
+  ignore a `.cortex` or `.cortex-dev` marker at an ancestor when the path continues through that
+  ancestor's top-level `.tmp` or its `.cache/cortex-scratch`, so a home directory that is itself
+  a Cortex project still works; a `.git` marker always counts. When no candidate qualifies the
+  runtime's `.tmp` scratch is kept (suites that need a folder in no Git repository then fail). Through
+  `scripts/cortex-xtask.sh` or `scripts/with-build-storage.sh` a configured `cortex.buildMount`
+  supplies a `TMPDIR` that qualifies when no ancestor of the mount holds a marker. `scripts/web-dev.sh` and the test scripts do the same through
+  `outside_git_scratch` in `scripts/project-tmp.sh`. A direct `cargo test` run needs the
+  same: `export TMPDIR=$(. scripts/project-tmp.sh; outside_git_scratch cortex-test)`.
 - Nothing in this suite can reach a paid engine (see
   `docs/project/test-matrix.md`): the paid probes refuse to run without
   both `--i-authorize-paid-call` and `--approval-ref`, and the `cortex-acp` tests use
@@ -698,6 +937,13 @@ must be handed to the Desktop QA owner after final stamping.
 
 ### Fast Workspace web loop
 
+Every functional check of a Workspace change (service, UI, routing behavior and
+so on) runs here first, together with the targeted no-paid automated tests, and
+before any package is built. A Dev archive, Release `.deb` or APK is built only
+after these checks pass. A problem found later in a build or desktop
+qualification is reproduced and fixed through this loop and targeted tests, not
+by rebuilding packages after each fix.
+
 From the checkout, with the pinned Rust toolchain, Node 22.20 or newer with
 `node:sqlite`, installed `packages/workspace-ui/node_modules`, Git and a local
 Chrome/Chromium:
@@ -753,6 +999,25 @@ isolation or delivery. Run these focused substitutes from the checkout:
 (umask 022; timeout --kill-after=5 600 "$HOME/.cargo/bin/cargo" test --locked --offline -j 2 -p workspace-service --test service native_history_follow_is_private_bounded_and_reopens_only_from_its_bound_cursor)
 ```
 
+Coordinator Auto cannot be reached through the seeded service: the private run has
+no connected engine catalogue, so the production UI offers no coordinator model
+control, and the bridge refuses engine execution (which stays refused). The
+same scripted fixture therefore also serves `/__webdev-worker?view=coordinator`:
+the production Workspace and port over a test-only catalogue (two models, a
+Coordinator models list, a classifier choice), an Auto task and its recorded
+resolved route, with no engine, account or service. The smoke opens it, opens
+the task's coordinator menu by pointer and requires the Coordinator and Routing
+strategy sections with Auto, Balanced and Adaptive escalation chosen and the
+classifier and model pool shown; it then selects Quality and turns escalation
+off, requires each saved setting at the scripted transport, and requires the
+resolved route (model, selection reason, confidence) in Run details. The
+screenshot is `coordinator-auto.png`. This proves the control and its
+rendering, not what the runtime resolves or escalates: routing, classification,
+escalation and restart behavior are checked by the targeted source tests
+(`native_routes`, `native_runtime` journeys, `native_desktop`) and the exact-archive
+desktop qualification stays a separate, later gate. Report the browser step as
+passed only when the Coordinator lines above were observed.
+
 The bridge also does not support native
 file-picker/save-copy operations and many desktop actions. A browser screenshot
 is not an installed WebKitGTK, native-shell or real-input qualification.
@@ -795,7 +1060,10 @@ for that boundary. Do not copy credentials or use owner projects or stores.
 In the installed desktop window, **Ctrl+Shift+F12** opens the local WebKit inspector through GTK, including in the Release package. Check that the inspector displays the current document and that closing it returns to the same Workspace window. Plain F12 in the code editor remains Go to definition.
 
 
-Use the [fast web loop](#fast-workspace-web-loop) for functional checks first.
+Run all functional checks first in the [fast web loop](#fast-workspace-web-loop)
+with targeted tests, before any build. Build an archive only after they pass,
+and build it once and reuse it. If qualification finds a problem, reproduce and
+fix it through the web loop and targeted tests; do not rebuild after every fix.
 As a final step, build and qualify one fresh Dev desktop archive when the change
 affects packaging or package composition, the Tauri/native desktop shell, installation,
 service startup or service integration, or when the owner asks. UI-only and
@@ -835,6 +1103,32 @@ See the [installed desktop real-input gate](#installed-desktop-real-input-gate)
 for the separate disposable installation check. Retain the archive SHA-256,
 installation evidence, the smoke and drive evidence directories, and the paid
 approval reference with the qualification result.
+
+**Adaptive Auto scenario driver.** `scripts/qualify-dev-auto-driver.mjs` is the
+foreground driver for the Auto coordinator scenario (`scenario-ui` registers a
+disposable project and creates and starts one Auto task through the rendered
+window with XTEST input, then observes the project's private store). It exits 0
+only when the verdict in `scripts/qualify-dev-auto-verdict.mjs` passes, and it
+writes `route-pins.json`, `verdict.json` and screenshots to `CWQ_EVIDENCE` either
+way. The default `--expect=classified` requires exactly one task in the project,
+state `COMPLETED`, an Auto coordinator mode, and a final coordinator pin whose
+source is `auto` and whose classification origin is `llm` (the light auxiliary
+classifier answered): a real confidence above zero, a task type, no `classifier_*`
+or fast-path reason code, and a resolved engine, model and effort that match the
+pinned launch effort and are recorded as sufficient. A fast-path, cache or
+fallback resolution, an escalation as the last pin, a pending, failed, cancelled
+or blocked task, zero pins, zero or several tasks and a missed deadline all fail.
+The prompt must be longer or more involved than the fast path accepts, so a
+classifier call actually occurs. The fallback is kept as a separate outcome:
+`verdict.json` reports `fallback:<category>` with the safe category the runtime
+records (`classifier_no_route`, `classifier_launch_failed`,
+`classifier_engine_error`, `classifier_timeout` or `classifier_invalid`), and
+`--expect=fallback` is the negative control that passes only for such a recorded
+category on a completed task. The driver reads recorded store rows; it does not
+read rendered text, so the resolution shown in the window is evidenced by the
+screenshot of the task's Run details, not by an automated text check.
+`node --test scripts/qualify-dev-auto-verdict.test.mjs` runs the no-paid cases of
+the verdict, including the negative ones.
 
 - `probe` prints host facts and never fails on a gap: tools, display and
   session variables, exit codes of `gh auth status`, `codex login status`,
@@ -1377,8 +1671,8 @@ For the [service broadcast diagnostic](../cortex-workspace/performance.md#native
 repeat the following once per medium. Set `scratch` to a private, empty,
 disposable directory physically on that medium. Check the backing device with
 `lsblk`; the probe checks that its SQLite database and WAL use the expected
-device. The fake-engine fixture requires working local bubblewrap and
-namespaces; missing isolation fails the probe. Use no installed service,
+device. The fake-engine fixture requires a kernel with Landlock enabled;
+missing isolation fails the probe. Use no installed service,
 production project or paid engine.
 
 ```sh

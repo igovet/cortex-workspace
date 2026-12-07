@@ -163,7 +163,6 @@ async fn monitor_outside_command(
     let rule = waiting.rule.clone();
     let decider = waiting.decider.clone();
     let mut launched = false;
-    let scratch_parent = std::env::temp_dir();
     let result = {
         let pending = crate::native_commands::outside_capture(
             executor.clone(),
@@ -177,7 +176,6 @@ async fn monitor_outside_command(
             writing_assignment,
             waiting,
             &mut launched,
-            &scratch_parent,
         );
         tokio::pin!(pending);
         let authority = async {
@@ -425,6 +423,31 @@ fn defer_outside_reply_tx(
     Ok(deferred_outside_reply(key))
 }
 
+/// The reply for a repeated, still-unsettled outside request of the same attempt:
+/// the tracked running reference once the exact launch is observed and waitable,
+/// else the pending reply bound to this request. Never a relaunch.
+fn in_flight_outside_reply_tx(
+    db: &rusqlite::Transaction<'_>,
+    task: &str,
+    channel: &str,
+    attempt: &str,
+    key: &str,
+    saved: &Value,
+) -> CoreResult<Value> {
+    let reference = saved["handle"]["reference"]
+        .as_str()
+        .filter(|r| saved["handle"].is_object() && saved["tool_call_ref"] == *r);
+    match reference {
+        Some(reference) if saved["wait_supported"] == true => {
+            let mut reply = json!({"state":"running","tool_call_ref":reference,
+                "complete":false,"settled":false});
+            crate::native_commands::suggest_wait(&mut reply, reference);
+            Ok(reply)
+        }
+        _ => defer_outside_reply_tx(db, task, channel, attempt, key),
+    }
+}
+
 async fn defer_outside_reply(
     executor: &StoreExecutor,
     credential: &Credential,
@@ -520,6 +543,15 @@ async fn execute_as(
             }
             if n=="outside_command" && saved["reply_deferred"] == true && saved["origin_attempt"] == i.attempt {
                 return Ok((mode,None,Some(crate::native_sources::reply(deferred_outside_reply(&k))),who,false,writing_assignment,worker,i.task));
+            }
+            if n=="outside_command" && saved["origin_attempt"] == i.attempt {
+                // The same attempt repeats a request whose monitor is still observing it
+                // (an engine redelivery or an automatic command_run reroute). The effect
+                // was admitted exactly once: never relaunch it and never leave the worker
+                // guessing. Answer with the tracked running reference when the launch is
+                // observed, otherwise with a pending reply bound to the same request.
+                let reply = in_flight_outside_reply_tx(db, &i.task, &c.channel_id, &i.attempt, &k, &saved)?;
+                return Ok((mode,None,Some(crate::native_sources::reply(reply)),who,false,writing_assignment,worker,i.task));
             }
             if saved["complete"]!=true {return Err(CoreError::Refused("outside_outcome_unknown"));}
             return Ok((mode,None,Some(saved["reply"].clone()),who,false,writing_assignment,worker,i.task));
@@ -937,6 +969,40 @@ pub(super) async fn admit_protected(
 mod deferred_reply_tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn repeated_in_flight_request_gets_a_tracked_reply_not_outcome_unknown() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../../cortex-core/src/store/schema.sql"))
+            .unwrap();
+        let db = db.transaction().unwrap();
+        db.execute_batch("INSERT INTO tasks VALUES ('t','/project','now');
+            INSERT INTO runtime_tasks(task_id,state,revision,goal,created_at,updated_at)
+              VALUES ('t','EXECUTING',1,'work','now','now');
+            INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-backend-dev','Work','[]','[]','execution','running','a',NULL);
+            INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,attempt_id,assignment_id,owner_epoch,issued_at)
+              VALUES ('channel','fixture','t','thread','worker','attempt','a',1,'now');").unwrap();
+        let saved = json!({"origin_attempt":"attempt","complete":false,"wait_supported":true,
+            "tool_call_ref":"native-command:live","handle":{"reference":"native-command:live"}});
+        db.execute("INSERT INTO runtime_requests VALUES ('t','request','channel','outside_command','digest',?)",
+            [saved.to_string()]).unwrap();
+        // Launch observed and waitable: the tracked running reference.
+        let reply = in_flight_outside_reply_tx(&db, "t", "channel", "attempt", "request", &saved).unwrap();
+        assert_eq!(reply["state"], "running");
+        assert_eq!(reply["tool_call_ref"], "native-command:live");
+        assert_eq!(reply["wait_supported"], true);
+        assert_eq!(reply["next_action"], "command_wait");
+        // Not waitable or not yet launched: a pending reply bound to the request.
+        for unsettled in [
+            json!({"origin_attempt":"attempt","complete":false}),
+            json!({"origin_attempt":"attempt","complete":false,"tool_call_ref":"native-command:live",
+                "handle":{"reference":"native-command:live"}}),
+        ] {
+            let reply = in_flight_outside_reply_tx(&db, "t", "channel", "attempt", "request", &unsettled).unwrap();
+            assert_eq!(reply["state"], "pending");
+            assert_eq!(reply["request_key"], "request");
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn worker_reads_the_same_receipt_after_a_long_admission_wait() {

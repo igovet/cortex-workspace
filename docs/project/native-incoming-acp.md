@@ -1395,10 +1395,12 @@ before admitting a payload and refuses unavailable setup
 fallback except the consent-backed host route. Managed Codex and linked-worktree
 commands use the read-only profile at the real checkout with their cwd confined to it.
 
-Read-only commands write only a private scratch (TMPDIR), explicit write grants
+Read-only commands write only a private scratch (TMPDIR, a fresh directory below the
+project's own `.tmp`, see `cortex_core::project_tmp`), explicit write grants
 (verification's ignored directories) and package/build caches; Guarded writers
 also write their checkout and the owner's non-sensitive HOME tool directories;
-Development adds `/tmp` and `/var/tmp`. Read-only roles and Guarded cannot read
+Development writes the same places. No profile writes the system `/tmp` or `/var/tmp`:
+`TMPDIR`, `TMP`, `TEMP` and the tool-specific temp variables name the scratch. Read-only roles and Guarded cannot read
 the owner's keys and credential stores or the project's secret files; every
 profile hides the live Cortex stores outside a writer's checkout. Control paths
 and owner write denials stay read-only. A writer's checkout is an open write tree

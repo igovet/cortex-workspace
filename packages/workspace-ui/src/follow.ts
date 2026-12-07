@@ -24,6 +24,9 @@ const RESERVE_SCREENS = 8, RESERVE_PAGES = 4, RESERVE_MOST = 60;
 const STILL_MS = 200;
 /** How long after a wheel notch or a touch the engine may still be animating the scroll it started. */
 const WHEEL_MS = 400;
+/** How long after a page is shown again (a phone app brought back from the background) the engine's own moves of the feed are
+ *  undone, and the moments within it at which the feed's place is put back while it has no height yet. */
+const RESUME_MS = 1500, RESUME_STEPS = [0, 50, 200, 600];
 
 type Feed = { scrollTo(node: Element, block?: ScrollLogicalPosition): void };
 /** Each mounted feed's controller, by its scroller, so a control outside the feed scrolls it through its controller. */
@@ -56,7 +59,9 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
   // The reading anchor is a row and its place in the content (from the content's top, not the viewport's): rows put or grown
   // above it move that place, the reader's own scrolling does not. Taken against the viewport, an anchor remembered before a
   // scroll the engine had not reported yet undid that scroll when rows arrived above it (the feed stood still for a frame).
-  let seen = size(), anchor: { node: Element; offset: number } | undefined;
+  // `top` is the scroll position the row was taken at: with the row's place it says where the reader was, so a position the engine
+  // reset (see `resume`) can be put back.
+  let seen = size(), anchor: { node: Element; offset: number; top: number } | undefined;
   // A pointer is down in the feed (`pressing`), and that press is on the feed's own scrollbar (`dragging`). Only a scrollbar
   // press holds the feed still: a click or a text selection in the rows leaves following as it is.
   let pressing = false, dragging = false;
@@ -90,7 +95,23 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
       }
       node = candidate && candidate.bottom > y ? candidate.node : children[first] ?? node;
     }
-    anchor = node ? { node, offset: offsetOf(box, node, y) } : undefined;
+    anchor = node ? { node, offset: offsetOf(box, node, y), top: box.scrollTop } : undefined;
+  };
+  // The page was hidden and is shown again. A phone's engine may lay the feed out at no height while the app is in the background
+  // and clamp its scroll position to the top, with a scroll event nobody asked for: taken as the reader's, the feed left the end
+  // (or the place being read) and sat at the start of what was drawn, where the next earlier read began. Until the reader touches
+  // the feed again, that move is undone: the end is pinned while following, else the reading place is put back.
+  let resumed = -Infinity, hiddenNow = typeof document !== "undefined" && document.hidden;
+  const reading = () => dragging || intent > resumed || wheeled > resumed;
+  const resuming = () => hiddenNow || (performance.now() - resumed < RESUME_MS && !reading());
+  const restorePlace = () => {
+    const box = el();
+    if (!box || disposed || !box.clientHeight || pendingTop !== undefined || reading()) return;
+    if (following()) { if (!atEnd(box)) box.scrollTop = bottom(box); return; }
+    if (!anchor?.node.isConnected) return;
+    const now = offsetOf(box, anchor.node, box.getBoundingClientRect().top);
+    const want = Math.max(0, Math.min(bottom(box), anchor.top + (now - anchor.offset)));
+    if (Math.abs(want - box.scrollTop) > 1) { const keep = anchor; box.scrollTop = want; anchor = { ...keep, offset: now, top: box.scrollTop }; }
   };
   const reserveOf = () => { const r = edge?.reserve(); return r?.isConnected ? r : undefined; };
   const heightOf = (r: HTMLElement) => { const h = parseFloat(r.style.height); return Number.isFinite(h) ? h : r.getBoundingClientRect().height; };
@@ -192,6 +213,7 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
   const onScroll = (beforeRemember?: () => void) => {
     const box = el();
     if (!box) return;
+    if (resuming()) { restorePlace(); return; }
     if (pendingTop !== undefined) {
       if (!dragging && performance.now() - intent > 1000) return;
       pendingTop = undefined;
@@ -314,6 +336,16 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
     document.addEventListener("pointercancel", release);
     document.addEventListener("lostpointercapture", release);
     window.addEventListener("blur", release);
+    const visibility = () => {
+      hiddenNow = document.hidden;
+      if (hiddenNow) return;
+      resumed = performance.now();
+      for (const wait of RESUME_STEPS) {
+        if (wait === 0) restorePlace(); else setTimeout(restorePlace, wait);
+      }
+    };
+    document.addEventListener("visibilitychange", visibility);
+    window.addEventListener("pageshow", visibility);
     sync();
     if (pendingTop !== undefined && restore) createEffect(() => { if (restore.ready()) sync(); });
     onCleanup(() => {
@@ -327,6 +359,8 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
       document.removeEventListener("pointermove", move); document.removeEventListener("pointerup", release);
       document.removeEventListener("pointercancel", release); document.removeEventListener("lostpointercapture", release);
       window.removeEventListener("blur", release);
+      document.removeEventListener("visibilitychange", visibility);
+      window.removeEventListener("pageshow", visibility);
     });
   });
   /** Whether rows may be put above the reader now without writing the scroll position: the reserve holds a viewport and

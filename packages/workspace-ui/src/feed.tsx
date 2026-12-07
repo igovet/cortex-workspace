@@ -9,6 +9,7 @@ import { useWs } from "./ctx";
 import { I } from "./kit";
 import { taskCheckout } from "./review-model";
 import { FileContext, goToCode } from "./result-links";
+import { normalizeRoots, relativePath, relativeText, truncatePath } from "./project-paths";
 import { detailFailed, displayStep, editDiff, isToolName, isProjectRoot, PROJECT_ROOT, hasRecordedDetail, stepHasContent, type DisplayStep, type StepView } from "./tool-names";
 
 /** Which folds and steps the owner opened. It lives above the rows, so no live update or redraw of a row can close one. */
@@ -77,10 +78,24 @@ function ToolReport(props: { id: string; taskId: string; inert?: boolean }) {
   </Show>;
 }
 
-export function ToolWords(props: { text?: string; taskId?: string; inert?: boolean }) {
+/** The folders a task's tool paths are shown from: its checkout, the project folder and every worktree of the project. Unknown: none. */
+export function useProjectPaths(taskId: () => string | undefined) {
+  const ws = useWs();
+  const roots = createMemo(() => {
+    const state = ws.store.state(), task = state.tasks.find(t => t.id === taskId());
+    if (!task) return [] as string[];
+    const repo = state.repos.find(r => r.projectId === task.projectId);
+    return normalizeRoots([taskCheckout(state, task)?.path, state.projects.find(p => p.id === task.projectId)?.repository, ...(repo?.checkouts.map(c => c.path) ?? [])]);
+  });
+  return { roots, path: (p: string) => truncatePath(relativePath(p, roots())), text: (t: string) => relativeText(t, roots()) };
+}
+
+/** `keepPaths` leaves recorded output exactly as written; every other tool text shows project paths from the project root. */
+export function ToolWords(props: { text?: string; taskId?: string; inert?: boolean; keepPaths?: boolean }) {
   const reader = useContext(ReportContext);
   const scope = () => props.taskId ?? reader?.taskId();
-  return <>{reportParts(maskSecrets(props.text ?? ""), id => {
+  const paths = useProjectPaths(scope);
+  return <>{reportParts(props.keepPaths ? maskSecrets(props.text ?? "") : paths.text(maskSecrets(props.text ?? "")), id => {
     const task = scope();
     return task ? <ToolReport id={id} taskId={task} inert={props.inert} /> : "Report";
   })}</>;
@@ -131,12 +146,13 @@ export function StepDetail(props: { step: DisplayStep; taskId: string; metadataO
   const file = useOpenFile(() => props.taskId), error = file.error, open = () => file.open(props.step.path);
   const diff = createMemo(() => editDiff(props.step));
   const failure = () => { const reason = props.step.failure?.trim(); return reason && (structuredText(reason) ? "Tool reported a failure." : maskSecrets(reason)); };
-  const shownPath = () => isProjectRoot(props.step.path) ? PROJECT_ROOT : maskSecrets(props.step.path ?? "");
+  const paths = useProjectPaths(() => props.taskId);
+  const shownPath = () => isProjectRoot(props.step.path) ? PROJECT_ROOT : maskSecrets(paths.path(props.step.path ?? ""));
   return <Show when={props.step.path || (!props.metadataOnly && (props.step.query || props.step.command)) || diff() || props.step.notice || props.step.batchNotice || failure()}><div class="ws-step-detail">
     <Show when={failure()}>{f => <div class="ws-step-failure st-bad" role="note"><ToolWords text={f()} taskId={props.taskId} /></div>}</Show>
     <Show when={props.step.batchNotice}><div class="cap"><ToolWords text={props.step.batchNotice} taskId={props.taskId} /></div></Show>
     <Show when={props.step.notice}><div class="cap st-warn"><ToolWords text={props.step.notice} taskId={props.taskId} /></div></Show>
-    <Show when={props.step.path}><Show when={!isProjectRoot(props.step.path)} fallback={<button class="lnk ws-step-path" onClick={() => void open()} aria-label={`Open ${shownPath()} in Code`}>{shownPath()}</button>}><FileContext path={props.step.path!} source={file.source}><button class="lnk ws-step-path" onClick={() => void open()} aria-label={`Open ${shownPath()} in Code`}>{shownPath()}</button></FileContext></Show></Show>
+    <Show when={props.step.path}><Show when={!isProjectRoot(props.step.path)} fallback={<button class="lnk ws-step-path" onClick={() => void open()} aria-label={`Open ${shownPath()} in Code`}>{shownPath()}</button>}><FileContext path={props.step.path!} source={file.source}><button class="lnk ws-step-path" data-tooltip={maskSecrets(props.step.path!)} onClick={() => void open()} aria-label={`Open ${shownPath()} in Code`}>{shownPath()}</button></FileContext></Show></Show>
     <Show when={error()}><div role="alert">{error()}</div></Show>
     <Show when={!props.metadataOnly && props.step.query}><div>Search <code>{maskSecrets(props.step.query!)}</code></div></Show>
     <Show when={!props.metadataOnly && props.step.command}><pre><code>{maskSecrets(props.step.command!)}</code></pre>
@@ -151,7 +167,7 @@ function RecordedText(props: { label: string; text?: string | null; missing: str
   const [all, setAll] = createSignal(false);
   const long = () => !props.full && (props.text?.length ?? 0) > TEXT_PREVIEW;
   const shown = () => all() || !long() ? props.text : props.text!.slice(0, TEXT_PREVIEW) + "…";
-  const content = () => props.raw ? shown() : <ToolWords text={shown() ?? undefined} />;
+  const content = () => props.raw ? shown() : <ToolWords keepPaths text={shown() ?? undefined} />;
   return <section aria-label={props.label}>
     <div class="ev-dh">{props.label}</div>
     <Show when={props.text != null} fallback={<Show when={props.loading} fallback={<div>{props.missing}</div>}><LoadingBar label={props.missing} /></Show>}>
@@ -195,6 +211,7 @@ function batchIcon(outcome: string, failed: boolean): ToolOutcome {
 
 function BatchDetail(props: { step: DisplayStep; taskId: string; input?: string; output?: string; pending: boolean }) {
   const file = useOpenFile(() => props.taskId);
+  const paths = useProjectPaths(() => props.taskId);
   const items = createMemo(() => batchMembers({ ...props.step, input: props.input, output: props.output }));
   return <div class="ws-batch-detail">
     <Show when={items().length} fallback={<div class="cap">{props.pending ? "Waiting for read details…" : "Individual read details were not recorded."}</div>}>
@@ -202,7 +219,7 @@ function BatchDetail(props: { step: DisplayStep; taskId: string; input?: string;
         <For each={items()}>{member => <li>
           <span class="ws-batch-action"><OutcomeIcon state={batchIcon(member.outcome, member.failed)} />{maskSecrets(member.action)}</span>
           <Show when={member.path} fallback={<span class="ws-member-target"><Show when={member.reportId} fallback={<code><ToolWords text={member.target} taskId={props.taskId} /></code>}>{id => <ToolReport id={id()} taskId={props.taskId} />}</Show></span>}>{path =>
-            <button type="button" class="lnk ws-batch-path" onClick={() => void file.open(path())}>{isProjectRoot(path()) ? PROJECT_ROOT : maskSecrets(path())}</button>
+            <button type="button" class="lnk ws-batch-path" data-tooltip={maskSecrets(path())} onClick={() => void file.open(path())}>{isProjectRoot(path()) ? PROJECT_ROOT : maskSecrets(paths.path(path()))}</button>
           }</Show>
         </li>}</For>
       </ul>
@@ -431,6 +448,7 @@ export function StepRow(props: { view: StepView; taskId: string; outcome?: ToolO
   const expandable = () => props.content !== undefined || !!editPath() || !!props.editLines?.length || recorded() || (!!detail() && stepHasContent(detail()!)) || !!props.hasExtra;
   // Plain reads open the current file. Edits keep their historical diff on the primary action.
   const file = useOpenFile(() => props.taskId);
+  const paths = useProjectPaths(() => props.taskId);
   const linked = () => !expandable() && !!detail()?.path && (props.view.kind === "read" || props.view.kind === "edit");
   const report = () => reportArgument(detail());
   const label = () => {
@@ -451,15 +469,17 @@ export function StepRow(props: { view: StepView; taskId: string; outcome?: ToolO
       case "pending": return props.active === false ? undefined : { text: "Pending", icon: "clock", tone: "st-idle" };
     }
   };
+  // The row's words are its target (a path, a command, a report). A call with none shows its name after the icon, never an empty row.
+  const nameShown = () => !report() && !props.view.target.trim();
   const row = () => <>
     <Show when={outcome()} fallback={<I n={props.view.icon} s={14} class="faint" />}>{state =>
       <OutcomeIcon state={state()} size={14} icon={state().tone === "st-ok" ? props.view.icon : state().icon} />
     }</Show>
-    <span class="step-l ws-sr"><ToolWords text={label()} taskId={props.taskId} inert /></span>
+    <span class={nameShown() ? "step-l step-t" : "step-l ws-sr"}><ToolWords text={label().trim() || "Tool"} taskId={props.taskId} inert /></span>
     <Show when={report()}>{id => <span class="step-t"><ToolReport id={id()} taskId={props.taskId} inert /></span>}</Show>
-    <Show when={props.view.target && props.view.target !== report()}>
-      <Show when={linked()} fallback={<span class="step-t"><ToolWords text={props.view.target} taskId={props.taskId} inert /></span>}>
-        <FileContext path={detail()!.path!} source={file.source}><button class="lnk step-t" onClick={() => void file.open(detail()?.path)} aria-label={`Open ${maskSecrets(props.view.target)} in Code`}>{maskSecrets(props.view.target)}</button></FileContext>
+    <Show when={props.view.target.trim() && props.view.target !== report()}>
+      <Show when={linked()} fallback={<span class="step-t" data-tooltip={maskSecrets(props.view.target)}><ToolWords text={props.view.target} taskId={props.taskId} inert /></span>}>
+        <FileContext path={detail()!.path!} source={file.source}><button class="lnk step-t" data-tooltip={maskSecrets(props.view.target)} onClick={() => void file.open(detail()?.path)} aria-label={`Open ${maskSecrets(paths.path(props.view.target))} in Code`}>{maskSecrets(paths.path(props.view.target))}</button></FileContext>
       </Show>
     </Show>
     <Show when={props.status}><span class="step-r">{props.status}</span></Show>
@@ -476,7 +496,7 @@ export function StepRow(props: { view: StepView; taskId: string; outcome?: ToolO
   const body = () => {
     if (props.content) return props.content();
     if (showRecordedEdit()) return <div class="ws-step-detail">
-      <Show when={editPath()}>{path => <RecordedText raw full label="Input" text={maskSecrets(path())} missing="" />}</Show>
+      <Show when={editPath()}>{path => <RecordedText raw full label="Input" text={maskSecrets(paths.path(path()))} missing="" />}</Show>
       <Show when={failureText()}>{reason => <div class="ws-step-failure st-bad"><ToolWords text={reason()} taskId={props.taskId} /></div>}</Show>
       <Show when={detail()?.notice}>{notice => <div class="cap"><ToolWords text={notice()} taskId={props.taskId} /></div>}</Show>
       <Show when={lines()?.length} fallback={<HistoricalEdit taskId={props.taskId} path={editPath()!} reference={props.editRef ?? (detail()?.callId && !detailFailed(detail()) ? { callId: detail()!.callId! } : undefined)} />}>

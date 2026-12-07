@@ -295,6 +295,8 @@ pub(crate) fn start_coordinator(
     }
 }
 mod admission;
+mod auto_route;
+mod escalation;
 pub(crate) mod release_qualification;
 mod routes;
 mod turns;
@@ -2217,6 +2219,7 @@ impl Runtime {
                 if matches!(
                     error.code(),
                     crate::native_visual_evidence::UNAVAILABLE
+                        | crate::native_visual_evidence::BUDGET
                         | crate::native_visual_evidence::ENGINE_UNAVAILABLE
                         | "visual_evidence_scope_refused"
                 ) =>
@@ -2225,6 +2228,18 @@ impl Runtime {
                 let o = owner.clone();
                 let a = assignment["assignment_ref"].clone();
                 let reason = error.code();
+                // Name the budget: required and allowed bytes and the offending image,
+                // so the plan can be split into bounded batches.
+                let budget = (reason == crate::native_visual_evidence::BUDGET)
+                    .then(|| {
+                        let paths: Vec<String> = node["visual_evidence"]
+                            .as_array()?
+                            .iter()
+                            .filter_map(|p| p.as_str().map(str::to_owned))
+                            .collect();
+                        crate::native_visual_evidence::budget_detail(&self.host.root, &paths)
+                    })
+                    .flatten();
                 self.host
                     .executor
                     .write(move |db| {
@@ -2241,6 +2256,7 @@ impl Runtime {
                             json!({
                                 "reason":reason, "assignment_ref":a, "revision":revision,
                                 "node":node["id"], "paths":node["visual_evidence"],
+                                "budget":budget,
                             }),
                         )?;
                         if !domain::return_to_coordinator_tx(db, &t, reason)? {
@@ -2781,3 +2797,6 @@ mod pump_tests;
 
 #[cfg(test)]
 mod discover_probe_tests;
+
+#[cfg(test)]
+mod auto_journey_tests;

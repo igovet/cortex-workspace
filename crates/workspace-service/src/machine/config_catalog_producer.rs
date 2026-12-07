@@ -17,6 +17,11 @@ mod codex;
 mod install;
 #[path = "config_catalog_observation.rs"]
 mod observation;
+#[path = "config_catalog_opencode_v2.rs"]
+mod v2;
+/// The loopback stand-in for OpenCode's v2 API that fake `opencode serve` installs use.
+#[cfg(test)]
+pub(in crate::machine) use v2::tests::FakeApi;
 use crate::machine::config_action::opencode_engine as oc;
 use crate::machine::mcp_redact as redaction;
 
@@ -368,6 +373,42 @@ async fn observe(
 ) -> std::result::Result<observation::Observation, String> {
     observe_with(env, r, Duration::from_secs(20)).await
 }
+/// Record every scrubbed stderr line of an observed engine process. The task's
+/// value is 1 when a line exceeded its bound (an over-bound diagnostic is not
+/// parity-qualified and cannot be replayed), else 0.
+fn spawn_stderr_drain(
+    mut stderr: tokio::process::ChildStderr,
+    logs: Logs,
+    secret: Option<String>,
+) -> tokio::task::JoinHandle<std::io::Result<u64>> {
+    tokio::spawn(async move {
+        let mut bytes = [0; 8192];
+        let mut line = Vec::new();
+        let mut overflow = false;
+        loop {
+            let n = stderr.read(&mut bytes).await?;
+            if n == 0 {
+                if !line.is_empty() && !overflow {
+                    logs.stderr_line(&String::from_utf8_lossy(&line), secret.as_deref())?;
+                }
+                return Ok::<_, std::io::Error>(u64::from(overflow));
+            }
+            for &b in &bytes[..n] {
+                if line.len() < 64 * 1024 {
+                    line.push(b);
+                } else {
+                    overflow = true;
+                }
+                if b == b'\n' {
+                    if !overflow {
+                        logs.stderr_line(&String::from_utf8_lossy(&line), secret.as_deref())?;
+                    }
+                    line.clear();
+                }
+            }
+        }
+    })
+}
 /// Spawn the engine process and its stderr drain: the observation's one `Peer`.
 fn start_peer(
     mut c: Command,
@@ -385,37 +426,7 @@ fn start_peer(
     })?;
     let input = child.stdin.take().unwrap();
     let output = BufReader::new(child.stdout.take().unwrap());
-    let mut stderr = child.stderr.take().unwrap();
-    let stderr_logs = logs.clone();
-    let stderr = tokio::spawn(async move {
-        let mut bytes = [0; 8192];
-        let mut line = Vec::new();
-        let mut overflow = false;
-        loop {
-            let n = stderr.read(&mut bytes).await?;
-            if n == 0 {
-                if !line.is_empty() && !overflow {
-                    stderr_logs.stderr_line(&String::from_utf8_lossy(&line), secret.as_deref())?;
-                }
-                // An over-bound diagnostic is not parity-qualified and cannot be replayed.
-                return Ok::<_, std::io::Error>(u64::from(overflow));
-            }
-            for &b in &bytes[..n] {
-                if line.len() < 64 * 1024 {
-                    line.push(b);
-                } else {
-                    overflow = true;
-                }
-                if b == b'\n' {
-                    if !overflow {
-                        stderr_logs
-                            .stderr_line(&String::from_utf8_lossy(&line), secret.as_deref())?;
-                    }
-                    line.clear();
-                }
-            }
-        }
-    });
+    let stderr = spawn_stderr_drain(child.stderr.take().unwrap(), logs.clone(), secret);
     Ok(Peer {
         child,
         input,
@@ -679,6 +690,8 @@ async fn observe_opencode(
         json!({"command":{"argc":command.len(),"argv0":command[0],
         "argv_hash":format!("{:x}",Sha256::digest(joined.as_bytes()))[..16]},"cwd":workspace}),
     );
+    // The v2 API server's own random password: only this process and the server know it.
+    let password = v2::password().map_err(|_| "engine_unreachable:OSError".to_owned())?;
     let launch = oc::launch(
         &binary,
         &env.home,
@@ -686,6 +699,8 @@ async fn observe_opencode(
         &workspace,
         &jail_tmp,
         &oc::base_environment(),
+        &oc::SERVE,
+        &BTreeMap::from([(oc::SERVER_PASSWORD.to_owned(), password.clone())]),
     )
     .map_err(|_| "engine_unreachable:OSError".to_owned())?;
     logs.row(
@@ -693,7 +708,7 @@ async fn observe_opencode(
         json!({"imported":launch.imported,"skipped":launch.skipped}),
     );
     let mut c = Command::from(launch.command);
-    c.stdin(Stdio::piped())
+    c.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -706,31 +721,11 @@ async fn observe_opencode(
             }
         });
     }
-    let mut peer = start_peer(c, logs, None, budget)?;
-    let result = async {
-        let initialized = peer
-            .call(
-                "initialize",
-                json!({"protocolVersion":1,"clientCapabilities":{}}),
-            )
-            .await?;
-        if !initialized["agentInfo"]["version"]
-            .as_str()
-            .is_some_and(oc::qualified)
-        {
-            return Err("engine_unreachable:RuntimeError".to_owned());
-        }
-        let result = peer
-            .call("session/new", json!({"cwd":workspace,"mcpServers":[]}))
-            .await?;
-        let raw = result["configOptions"].clone();
-        if raw.is_null() || raw.as_array().is_some_and(Vec::is_empty) {
-            return Err("no_config_options_advertised".into());
-        }
-        observation::model_efforts(&mut peer, &result, raw).await
-    }
-    .await;
-    peer.close().await?;
+    // The models, their efforts and limits come from OpenCode's v2 API: one read of
+    // `/api/model` instead of a confirmed model switch per model over ACP.
+    let server = v2::Server::start(c, logs, &password, budget).await?;
+    let result = v2::read(&server, &workspace).await;
+    server.close().await?;
     let parsed = result.map_err(|reason| {
         if reason.starts_with("engine_unreachable:") && super::home_read_only(env, r) {
             "engine_home_read_only".to_owned()
@@ -1069,15 +1064,18 @@ mod tests {
             );
         }
     }
-    /// A fake OpenCode: `--version` for the sandboxed probe, `acp` for the jailed read.
-    fn fake_opencode(f: &Fixture, version: &str, mode: &str) -> PathBuf {
+    /// A fake OpenCode: `--version` for the sandboxed probe, `serve` for the jailed v2
+    /// read. The server it "starts" is the in-process [`v2::tests::FakeApi`] on `port`,
+    /// which checks the password the script saved from its environment.
+    fn fake_opencode(f: &Fixture, version: &str, port: u16) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let binary = f.env.home.join(".opencode/bin/opencode");
         fs::create_dir_all(binary.parent().unwrap()).unwrap();
         let script = format!(
             r##"#!/bin/sh
 if [ "$1" = "--version" ]; then echo "opencode {version}"; exit 0; fi
-[ "$1" = acp ] || exit 90
+[ "$1" = serve ] || exit 90
+[ "$2 $3 $4 $5" = "--hostname 127.0.0.1 --port 0" ] || exit 94
 [ -n "$OPENCODE_CONFIG_CONTENT" ] || exit 91
 [ "$OPENCODE_DISABLE_PROJECT_CONFIG" = 1 ] || exit 92
 [ "$XDG_DATA_HOME" = "{data}" ] || exit 93
@@ -1085,29 +1083,15 @@ cat "$HOME/.aws/credentials" >/dev/null 2>&1 && exit 96
 prompt=$(printf %s "$OPENCODE_CONFIG_CONTENT" | sed -n 's/.*{{file:\([^}}]*\)}}.*/\1/p')
 [ -r "$prompt" ] || exit 97
 [ -z "${{CORTEX_CHANNEL_SECRET+x}}" ] || exit 98
+[ -n "$OPENCODE_SERVER_PASSWORD" ] || exit 99
+printf %s "$OPENCODE_SERVER_PASSWORD" > "{password}"
 touch "{seen}"
-while IFS= read -r line; do
- id=${{line#*\"id\"}}
- id=${{id#*:}}
- id=${{id%%,*}}
- id=${{id%%\}}*}}
- id=${{id# }}
- case "$line" in
- *session/prompt*) exit 95 ;;
- *initialize*) printf '%s\n' '{{"jsonrpc":"2.0","id":'"$id"',"result":{{"agentInfo":{{"name":"opencode","version":"{version}"}}}}}}' ;;
- *session/new*) printf '%s\n' '{{"jsonrpc":"2.0","id":'"$id"',"result":{{"sessionId":"s1","configOptions":[{{"id":"mode","name":"Mode","type":"select","category":"mode","currentValue":"{mode}","options":[{{"value":"{mode}","name":"Cortex"}}]}},{{"id":"model","name":"Model","type":"select","category":"model","currentValue":"m-a","options":[{{"value":"m-a","name":"Model A"}},{{"value":"m-b","name":"Model B"}}]}}]}}}}' ;;
- *session/set_config_option*)
- case "$line" in
- *m-b*) cur=m-b ;;
- *) cur=m-a ;;
- esac
- printf '%s\n' '{{"jsonrpc":"2.0","id":'"$id"',"result":{{"configOptions":[{{"id":"mode","name":"Mode","type":"select","category":"mode","currentValue":"{mode}","options":[{{"value":"{mode}","name":"Cortex"}}]}},{{"id":"model","name":"Model","type":"select","category":"model","currentValue":"'"$cur"'","options":[{{"value":"m-a","name":"Model A"}},{{"value":"m-b","name":"Model B"}}]}}]}}}}' ;;
- *) printf '%s\n' '{{"jsonrpc":"2.0","id":'"$id"',"result":{{}}}}' ;;
- esac
-done
+echo "server listening on http://127.0.0.1:{port}"
+exec sleep 120
 "##,
             data = f.env.home.join(".local/share").display(),
             seen = f.env.home.join(".cache/opencode-seen").display(),
+            password = f.env.home.join(".cache/opencode-password").display(),
         );
         fs::write(&binary, script).unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1141,7 +1125,12 @@ done
             return;
         }
         let f = Fixture::new();
-        let binary = fake_opencode(&f, "2.0.19", "cortex");
+        let api = v2::tests::FakeApi::start(
+            "cortex",
+            2,
+            Some(f.env.home.join(".cache/opencode-password")),
+        );
+        let binary = fake_opencode(&f, "2.0.19", api.port);
         let record = opencode_record(&f, &binary);
         let registry = registry::normalize(&json!({"schema_version":1,
             "connections":{"cn_0000000000a1":record},"override_history":{},"auto_connect_disabled":[]}))
@@ -1160,11 +1149,81 @@ done
         let body: Value = serde_json::from_slice(&fs::read(snapshot.path()).unwrap()).unwrap();
         assert_eq!(body["entries"].as_array().unwrap().len(), 2);
         assert_eq!(body["entries"][0]["route"]["engine"], "opencode");
+        // The models, efforts and context windows come from the v2 API with the server's
+        // own random password: one read of each endpoint, no per-model session switch.
+        assert_eq!(body["entries"][0]["route"]["model"], "p/m-a");
+        assert_eq!(body["entries"][0]["context_window_tokens"], 200000);
+        let requests = api.requests.lock().unwrap().clone();
+        assert!(requests.iter().all(|(_, authorized)| *authorized), "{requests:?}");
+        assert_eq!(requests.iter().filter(|(p, _)| p == "/api/provider").count(), 1);
         // The owner's own configuration was never modified.
         assert_eq!(
             fs::read_to_string(f.env.home.join(".aws/credentials")).unwrap(),
             "hidden"
         );
+    }
+    /// The installed OpenCode's real v2 API through the whole catalogue read: its
+    /// own (owner) data directory and imported providers, a scratch Cortex state.
+    /// Prints counts only. Run with `CORTEX_REAL_OPENCODE_BINARY=<absolute path>` and
+    /// `CORTEX_REAL_OPENCODE_HOME=<home>`: `cargo test ... real_opencode -- --ignored`.
+    #[test]
+    #[ignore = "needs CORTEX_REAL_OPENCODE_BINARY, CORTEX_REAL_OPENCODE_HOME and Landlock; reads the owner's OpenCode data directory"]
+    fn real_opencode_catalogue_is_read_through_the_v2_api() {
+        let binary = PathBuf::from(std::env::var_os("CORTEX_REAL_OPENCODE_BINARY").unwrap());
+        // The test runner points HOME at a disposable directory; name the real one.
+        let home = PathBuf::from(std::env::var_os("CORTEX_REAL_OPENCODE_HOME").unwrap());
+        let f = Fixture::new();
+        let env = RouteEnvironment {
+            home: home.clone(),
+            config: f.env.config.clone(),
+            state: f.env.state.clone(),
+            routing_override: None,
+        };
+        let native = home.join(".local/share/opencode");
+        let record = json!({"id":"cn_0000000000a1","name":"OpenCode","engine":"opencode","provider":"opencode",
+            "auth_mode":"native_account","launch_command":[binary,"acp"],
+            "credential_ref":{"kind":"engine_native_dir","path":native,"owned":false}});
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let observed = match runtime.block_on(observe_with(&env, &record, Duration::from_secs(60)))
+        {
+            Ok(observed) => observed,
+            Err(reason) => {
+                // The scrubbed engine diagnostics the observation kept.
+                for instance in fs::read_dir(env.state.join("cortex/engine-logs")).unwrap() {
+                    for name in ["observations.jsonl", "stderr.log"] {
+                        let text = fs::read_to_string(instance.as_ref().unwrap().path().join(name))
+                            .unwrap_or_default();
+                        println!("REAL_OPENCODE {name}: {}", text.chars().take(2500).collect::<String>());
+                    }
+                }
+                panic!("real OpenCode catalogue failed: {reason}");
+            }
+        };
+        let with_efforts = observed
+            .models
+            .iter()
+            .filter(|m| observed.levels.get(m["value"].as_str().unwrap()).is_some_and(|l| !l.is_empty()))
+            .count();
+        let nexum: Vec<_> = observed
+            .models
+            .iter()
+            .filter(|m| m["value"].as_str().unwrap().starts_with("nexum/"))
+            .map(|m| m["value"].as_str().unwrap().to_owned())
+            .collect();
+        println!(
+            "REAL_OPENCODE models={} with_efforts={} nexum={} contexts={} elapsed_ms={}",
+            observed.models.len(),
+            with_efforts,
+            nexum.len(),
+            observed.contexts.len(),
+            started.elapsed().as_millis()
+        );
+        assert!(observed.offers("mode", "cortex"));
+        assert!(!observed.models.is_empty());
     }
     #[test]
     fn opencode_refresh_reports_unqualified_version_missing_mode_and_untrusted_install() {
@@ -1177,7 +1236,8 @@ done
             ("2.0.19", "build", "opencode_cortex_mode_not_advertised"),
         ] {
             let f = Fixture::new();
-            let binary = fake_opencode(&f, version, mode);
+            let api = v2::tests::FakeApi::start(mode, 0, None);
+            let binary = fake_opencode(&f, version, api.port);
             let record = opencode_record(&f, &binary);
             let registry = registry::normalize(&json!({"schema_version":1,
                 "connections":{"cn_0000000000a1":record},"override_history":{},"auto_connect_disabled":[]}))

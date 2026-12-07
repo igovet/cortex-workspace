@@ -12,9 +12,16 @@ export function autoGrow(el: HTMLTextAreaElement, value: () => string) {
     // long) text out a second time on every key, and its scrollbar and caret would flash.
     if (height && height >= cap() - 1 && el.offsetWidth === width && el.offsetHeight === height && el.scrollHeight > el.clientHeight) return;
     // Measuring folds the field for a moment, which can pull a scrolled page back: each scrolled box around it is put back where it was.
+    // That includes the boxes beside the ones around it: a feed is the sibling above its dock, and the dock folding gives the feed
+    // the room for a moment, which clamps the feed's position; put back only after the field has its height again, the feed was left
+    // short of where it had been (off its end, shaking on every key on a phone).
     // Nothing around the field is held to its height, because a held grid, like a dialog's .fld, stretches the field it measures.
     const kept: [Element, number][] = [];
-    for (let box = el.parentElement; box; box = box.parentElement) if (box.scrollTop) kept.push([box, box.scrollTop]);
+    for (let box = el.parentElement; box; box = box.parentElement) {
+      if (box.scrollTop) kept.push([box, box.scrollTop]);
+      const parent = box.parentElement;
+      if (parent) for (const side of parent.children) if (side !== box && side.scrollTop) kept.push([side, side.scrollTop]);
+    }
     // Measured without a scrollbar, whose width could wrap one more line than the field will show.
     el.style.overflowY = "hidden";
     el.style.height = "";

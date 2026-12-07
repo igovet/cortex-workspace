@@ -17,6 +17,8 @@ A successful GitHub dispatch records a submission. The workflow’s remote resul
 
 For defect work the coordinator carries the observed failure and expected behavior into the assignment. Investigators trace the cause, implementers repair the responsible component, and independent reviewers check whether the original trigger can recur and whether neighboring valid behavior is preserved. A temporary mitigation is reported as such. An unsuccessful attempt supplies evidence for the next diagnosis.
 
+A test-first baseline (a regression that must fail before the fix) is a node marked `test_first_baseline` (see [test-first baseline nodes](#test-first-baseline-nodes)) whose check passes only when the expected failure holds. Its worker runs the test through the runtime's assertion helper `scripts/expect-failure.sh`, which executes the inner command, requires the expected nonzero exit and the named failure text, prints the retained output, and exits 0 only then; the helper run is an ordinary check, while an inverted inline shell (`! cmd`) or a bare nonzero run is not one. The script exits nonzero when the inner run passes or fails differently, so neither a premature pass nor another failure is accepted. The raw failing run is never the baseline's passed check: the `open_failed_check` refusal names this route. The source fix and the later passing regression stay separate dependent nodes, so the planned sequence needs no coordinator handoff.
+
 ## Adaptive orchestration
 
 A bounded informational answer uses Direct, including a comparison of known
@@ -507,6 +509,14 @@ order as the tie-breaker. Retry-history reads are batched per claim. A change
 missed by the fingerprint can therefore wait up to the 2-second reconciliation
 interval.
 
+### Tool calls that succeed first and recover silently
+
+A coordinator tool call should be accepted on its first attempt, and a refused call is corrected without telling the owner.
+
+- **First attempt.** `plan_submit` advertises a complete, schema-valid example whose outcome is covered by a task's `delivers`. Its description and the `delivers` property say that every id in `plan.outcomes` needs a task that lists it (or `deferred`), and that every task states `model`, `competencies`, `scope` and `dependencies`. The cause of the most common avoidable refusal, a forgotten `delivers`, is this cross-reference between two parts of the plan, which a field schema cannot express.
+- **Specific corrections.** Every refusal the plan tools can return carries its `code`, the `field` it concerns and a hint naming the exact correction (competencies, roles, verification, scope, dependencies, `model_reason`, the live-amendment codes and the routing lock). A full `steer_plan` replacement is told to retain existing routing exactly and to give a new task only `model: "auto"`; a targeted `changes.upsert_tasks` entry carries no routing field. Correctable refusals add `next`: correct the call and send it again now, with no chat message. Enforcement does not change; only the report does.
+- **Silent recovery.** The coordinator skill and every coordinator prompt tell the model not to write chat text after an error. The runtime also keeps such text out of the owner's feed: coordinator chat prose written after a failed tool call and before the next tool call is held, and the next call drops it (for example "Removing work_kind and retrying" or "Need to add delivers"). A turn that ends without another call, or prose longer than a short retry note, is shown unchanged, so a real explanation is never lost. Worker streams are not filtered.
+
 ### Coordinator prompt context
 
 Coordinator prompts compact nodes superseded by earlier review cycles. The
@@ -657,11 +667,23 @@ at exactly the current `current_sha256` counts as read, and the packet marks it
 `reviewed_before: true` with `reviewed_before_guidance`; any change produces new
 bytes that need a fresh read. The file-coverage refusal is a chance to
 read, never a loop: after two `review_file_coverage_required` refusals of the same
-review assignment the next result is recorded, and an approval carries the
-`unverified` runtime check `Changed files the reviewer did not read` naming every
-required file still unread, disclosed under Not verified (owner store 2026-11-21:
-one review was refused five times for 32 small generated SVG files and the task
-waited on the owner). A coverage refusal also delivers: its `inline_reads` holds the current pages of the missing changed files (continuing after the lines this channel already read, at most about 64 KB per refusal, never a protected path or a file outside the reviewer's read scope), read on the reviewer's channel and recorded exactly as the same `project_read` would be, so the next identical submission passes; a `review_predecessor_reports_required` refusal delivers the required reports through their last page the same way (the `REPORT_PAGE_READ` receipt). A `read_batch` page is cut to fit the batch's inline item bound so a batched read always records its coverage. The count belongs to the review lineage and the file's exact
+review assignment the next result is recorded, but an approval that still leaves
+required files unread is never recorded as an approval: the runtime records it as
+INCOMPLETE (`review_partial_coverage: true`, the reviewer's own verdict kept as
+`reviewer_verdict`, a `REVIEW_PARTIAL_COVERAGE` event) with a `not_covered` item
+naming the unread files, under the `tool_unavailable` blocker, so the task does not
+advance to verification. The `unverified` runtime check `Changed files the reviewer
+did not read` still discloses them. The INCOMPLETE routing then applies: one
+follow-up review slice covers the unread files (the lineage's earlier refusals do
+not excuse them in that slice), and a slice that again leaves them unread goes to
+the owner, whose accept-as-is decision is the explicit scope exception that lets
+the task continue with the files disclosed as unverified. The same holds for
+required changed files beyond the packet's individual list (200 files) once the
+task's own files are known; the follow-up packet lists the files no earlier
+completed review read first, so a large change is reviewed in slices. A count of
+unattributed changes beyond the list stays a disclosed limit only (owner store
+2026-11-21: one review was refused five times for 32 small generated SVG files and
+the task waited on the owner). A coverage refusal also delivers: its `inline_reads` holds the current pages of the missing changed files (continuing after the lines this channel already read, at most about 64 KB per refusal, never a protected path or a file outside the reviewer's read scope), read on the reviewer's channel and recorded exactly as the same `project_read` would be, so the next identical submission passes; a `review_predecessor_reports_required` refusal delivers the required reports through their last page the same way (the `REPORT_PAGE_READ` receipt). A `read_batch` page is cut to fit the batch's inline item bound so a batched read always records its coverage. The count belongs to the review lineage and the file's exact
 bytes, not to one assignment: refusals of every review assignment of the task since
 it was last reopened (reassignments, later review cycles and later plan revisions
 alike) count together per path and `current_sha256`, so once a file's bytes were
@@ -742,6 +764,13 @@ third change-requesting review in their lineage, a further round needs a finding
 with previously unseen files and normalized fix. Twelve change-requesting rounds
 exhaust that lineage budget. The runtime stops with
 `review_cycle_limit` (`LOOP_OBSERVED`, `kind: review_cycle`, with both counts).
+The per-revision limit is about the same problem coming back, not about the number of
+reviews: when the review that would reach it raises a finding no earlier review of the
+lineage raised, the runtime records `REVIEW_CYCLE_RESET` (`revision`, `base`: the
+counter value at the reset) and the fix round goes ahead. The limit then compares
+`review_cycle - base`, while `review_cycle` itself keeps numbering reviews and fixes
+so node ids stay unique. Identical findings still stop as `review_no_progress`, and the
+lineage budget above bounds the total.
 Counting findings instead had stopped a task whose reviews each found one different
 problem (owner store 2026-11-22). Before this, each continuation's new plan started a fresh budget, and
 one task ran nine review-cycle ladders with eighteen change requests (owner store
@@ -785,7 +814,7 @@ image never reaches the model. A batched text page larger than the batch's inlin
 item bound (which the batch defers) records nothing and claims only the coverage
 recorded before it (`coverage_recorded: false`); before this, the page reported the
 coverage it would have added.
-Three unsuccessful review cycles block further automatic
+Three unsuccessful review cycles on the same problem block further automatic
 work. The loop never treats an ordinary final model message as a worker result.
 
 ### Reviewer handoff
@@ -1064,6 +1093,27 @@ gateway receipt that is:
    unchanged from launch to exit and is unchanged at submission. Otherwise
    `evidence_gap: "revision_mismatch"`.
 
+A passed claim whose receipt no longer binds names why in the refusal. When a
+retained work-set observation exists but is stale (or its files changed while the
+command ran), `open_failed_check` shows that recorded scope and says it is stale or
+moved, instead of "no work-set scope was recorded", which is kept only for a receipt
+that truly has none. The observation is diagnostic context only and never verifies a
+check (`work_set_observation` in `crates/cortex-core/src/lifecycle/worker_checks.rs`).
+When `trivial_command` is caused by the program word of an inline `sh`/`bash` check
+(a `~` path such as `~/.cargo/bin/cargo`, or another expansion), the refusal names that
+word and asks for the absolute path in the same `umask NNN && timeout ... <program>`
+form (`unsupported_program_word`); the command still ran and its receipt is kept. The
+`command_run` and `outside_command` schemas state the same restriction.
+When the cited command is an inline `sh`/`bash` script that chains several checks
+(two or more commands besides `umask`/`cd`/`export`/`set`, joined by `&&`, `;`, `|`,
+`||` or a newline), one receipt cannot verify any of them: the downgraded check's
+blocker and the `check_blocker_required` refusal name the individual checks (program
+and first operand only) and show the split, one argv per check each cited on its own
+check (`compound_checks`, `compound_checks_diagnostic`). A plan whose
+`verification` holds such a script is refused as `verification_compound_command`
+with the same correction; the `command_run`, `outside_command` and `result_submit`
+schemas carry a split example.
+
 **Trivial-command rule** (`trivial_command` in
 `crates/cortex-core/src/lifecycle/completion.rs`). After leading
 `NAME=value` assignments and the launchers `env`, `timeout`, `nice`, `nohup`,
@@ -1207,6 +1257,28 @@ question (see the verifier environment in
 [task lifecycle](../task-lifecycle/index.md#no-stop-policy-and-the-strategy-ladder)).
 A failed verification carries its `failure_key` for the strategy ladder.
 
+#### Repeated failing scenario: diagnosis before the next fix
+
+A failed command is identified by its argv, its exit code and the scenario that failed
+inside it (`failure_scenarios` on `VERIFICATION_FAILED`: the failing test name from
+`test <name> ... FAILED`, TAP `not ok` or `FAIL` lines with the normalized panic message
+of that test, or the `test-fast: stage=` or `restart-failure: deadline` marker when no
+test is named). Process ids, durations, temporary paths and hashes are masked, so the
+same test failing with another process id is the same failure, while another test of
+the same command is a separate one (the strategy ladder fingerprint carries the scenario
+too). The history is the whole task and survives new plans, retries and continuations.
+The second failure of one scenario records `VERIFICATION_DIAGNOSIS_REQUIRED`; the next
+accepted plan then starts with a runtime-owned read-only `_diagnose` worker
+(`worker-debugger`, like `_consultation`) that every other task of the plan depends on.
+It reproduces the scenario on the main host at the checked-out revision and records the
+state at failure time (process table, children and open files, scratch directory, log
+tails) before any fix is chosen, and reports what held the scenario or that nothing was
+observed (`VERIFICATION_DIAGNOSIS_ASSIGNED`). A scenario is diagnosed once; later
+failures of it continue through the strategy ladder with the report available. The
+coordinator capsule shows the open requirement as `verification_failure.diagnosis_required`.
+A command whose output names no scenario keeps the plain argv and exit-code identity and
+owes no diagnosis.
+
 ### Check history and current outcome
 
 A long attempt often runs the same check several times: it fails, the worker
@@ -1228,6 +1300,13 @@ receipt names none; `VERIFICATION_FAILED` carries them to the coordinator and th
 task's pipeline document, and the owner's stop notice names the failure with the
 exit code. Earlier receipts kept only `complete` and `exit_code`, so a timed-out
 command read as a bare "no exit code".
+
+A verification command the kernel stopped inside its own memory budget (see
+[host memory and heavy commands](../task-lifecycle/index.md#host-memory-and-heavy-commands))
+is recorded as `failure: command_out_of_memory` with `complete: false`. The runtime
+classifies it as the environmental reason `out_of_memory` (the host ran out, not the
+reviewed work): one identical rerun, then the environment wait and the owner question,
+never a replan of the work.
 
 A command's **identity** is its operation, exact `argv` and effective `cwd`;
 `command_run` also includes its profile: `restricted` (a Guarded writing worker), `development`
@@ -1441,7 +1520,7 @@ close a command-bearing gap by argv alone. Every remaining synthesis
 blocker.
 Command verification runs literal argv in the read-only host profile
  in every access mode. The host and HOME are read-only except
-the tool-cache allowlist; scratch and `/tmp` are private or writable; the command has its own
+the tool-cache allowlist; the scratch below the project's `.tmp` is private and writable (the system `/tmp` is not); the command has its own
 PID namespace; the protected control plane is read-only and the task store is masked; only
 the project's git-ignored directories (caches, builds, installed dependencies) are writable.
 The check records the `read_only` profile. Credentials are filtered from the environment,
@@ -1855,7 +1934,15 @@ report and the current producer report and receives ownership only for those
 exact outputs. An evidence finding without `republish` creates no typed
 publisher, and a repair finding cannot use `republish`.
 
+A reviewer who asks for a document repair need not repeat the typed output claim. A runtime-created review repair (`_fix_<cycle>_<producer>` scheduled by a recorded `REVIEW_CHANGES_REQUESTED`) that publishes exactly an output the plan still binds to its completed original producer, or to one of that producer's earlier repairs, receives that authority from this lineage when it calls `write_report`: the binding moves to the repair and `TYPED_OUTPUT_AUTHORITY_RESOLVED` records the source and the outputs, so the corrected report is the authoritative deliverable and no stale-publication review cycle follows. Any other claim keeps the `deliverable_output_wrong_node` refusal: an output bound to an unrelated node, an undeclared output, a sibling or evidence collector, a repair of another producer, and an output that another repair of the same producer still has open (a concurrent replacement). A replay finds the output already owned.
+
 When a completed repair could not publish an output owned by its original producer, an independent review can identify the stale producer report as its sole blocking evidence finding. The runtime matches the report to the recorded ownership conflict and assigns a publisher for that exact output. The publisher reads the prior report and the completed repair report. Publication and result acceptance both check the selected prior report ID, digest and output identity. Waiting consumers resolve the new report after review and verification.
+
+A refusal of a review repair's typed publication is raised to the coordinator immediately. When a runtime-created `_fix_` repair was refused an output (its lineage cannot be verified, or another node or open repair holds it) and still does not own it when it submits its result, the runtime does not accept the untyped copy as a completed repair that review would then find stale: it records the attempt as failed with an `other_role_work` blocker naming the output (the result report stays published) and raises `HANDOFF_COORDINATOR_REQUIRED` through the existing handoff. The coordinator's handoff answer for the output records `deliverable_output_requires_producer` and the task returns to planning with the exact outputs to bind, as before. The escalation is recorded once per assignment (a recorded `HANDOFF_COORDINATOR_FALLBACK` for it ends it), a repair whose authority later resolves is not escalated, and evidence collectors, siblings and unrelated claims keep the plain `deliverable_output_wrong_node` refusal.
+
+### Test-first baseline nodes
+
+A plan task may set the optional boolean `test_first_baseline` (additive; omitted means false; the advertised `plan_submit` and `steer_plan` task schema describes it). It marks a node that adds a regression and must show it failing before the source fix that a dependent node makes. The runtime adds a `test_first_baseline` object to that node's assignment: the guidance and the path of its assertion helper, `scripts/expect-failure.sh` (shipped in the runtime payload and resolved against the service's runtime root, so it also works in a project with no `scripts/` folder). The helper is `expect-failure.sh [--exit STATUS] --match TEXT [--match TEXT]... -- COMMAND [ARGS...]`: it runs the command, prints its complete output, and exits 0 only when the command failed (with `STATUS` exactly when given) and its output contains every `--match` text; it exits 1 when the command passed or failed differently, and 2 on a usage error such as no `--match`, so an unspecified failure never satisfies a baseline. The worker cites that helper run as the node's passed check. A raw nonzero run is still refused with `open_failed_check`, whose correction now names this helper. The source fix and the later passing regression remain separate dependent nodes with their own checks.
 
 A typed prerequisite with missing, ambiguous, altered or stale evidence holds
 the consumer. A manual close cannot supply this evidence. Reopening or

@@ -537,11 +537,16 @@ mod resume_tests {
     }
 
     async fn seeded(routes: Routes) -> (std::path::PathBuf, Arc<Runtime>, String, String) {
+        seeded_with(Arc::new(routes)).await
+    }
+    async fn seeded_with(
+        routes: Arc<dyn NativeRoutes>,
+    ) -> (std::path::PathBuf, Arc<Runtime>, String, String) {
         let root = std::env::temp_dir().join(format!("resume-{}", crate::identity().unwrap()));
         std::fs::create_dir(&root).unwrap();
         let path = root.clone();
         let runtime = Arc::new(
-            tokio::task::spawn_blocking(move || Runtime::open(&path, "project", Arc::new(routes)))
+            tokio::task::spawn_blocking(move || Runtime::open(&path, "project", routes))
                 .await
                 .unwrap()
                 .unwrap(),
@@ -1811,6 +1816,487 @@ mod resume_tests {
         close(root, runtime).await;
     }
 
+    /// The running service's re-check, against a table whose candidates come from a peer
+    /// registry: an excluded neighbor that nothing could read does not hold it, a
+    /// registered peer that is really there does, and only that peer's exit releases it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recheck_takes_its_candidates_from_the_registry_alone() {
+        let (root, runtime, _execution, task) = seeded(Routes {
+            generation: AtomicUsize::new(0),
+            default_available: true,
+        })
+        .await;
+        unconfirmed_worker(&runtime, &task, "alive", 0, "ambiguous").await;
+        exec(
+            &runtime,
+            "UPDATE runtime_tasks SET state='RECOVERING',blocker=NULL",
+        )
+        .await;
+        let table = fixture::engine_proc(&root);
+        fixture::unreadable_neighbor(&table, 4_000_000_601);
+        fixture::peer_entry(&table, 4_000_000_602, "801", Some(&root));
+        let registry = table.join(".peer-registry");
+        std::fs::write(&registry, "4000000602 801\n").unwrap();
+        // The registered peer works in the project: held, and the card is as it was.
+        assert!(runtime.resettle_fixture().await.unwrap());
+        assert_eq!(sql(&runtime, "SELECT state FROM capacity_reservations WHERE reservation_id='alive-reservation'").await, "ambiguous");
+        // Its pid is reused by another process (another start identity): it is gone, and
+        // the unreadable neighbor nobody registered still does not hold the next look.
+        std::fs::write(&registry, "4000000602 802\n").unwrap();
+        *runtime.exit_recheck.lock().unwrap() = Default::default();
+        assert!(!runtime.resettle_fixture().await.unwrap());
+        assert_eq!(sql(&runtime, "SELECT state||':'||release_observation FROM capacity_reservations WHERE reservation_id='alive-reservation'").await,
+            "released:no_engine_process");
+        close(root, runtime).await;
+    }
+
+    /// An Automatic task held only by a worker exit the service could not confirm: the
+    /// no-stop policy's continuation waits for the host's process evidence.
+    async fn automatic_task_held_by_unconfirmed_exit(runtime: &Runtime, task: &str) {
+        unconfirmed_worker(runtime, task, "alive", 0, "ambiguous").await;
+        let t = task.to_owned();
+        runtime
+            .host
+            .executor
+            .write(move |db| {
+                lifecycle::event_tx(
+                    db,
+                    &t,
+                    "AUTOMATIC_POLICY_BOUND",
+                    json!({"policy":"automatic_continuation"}),
+                )?;
+                db.execute(
+                    "UPDATE runtime_tasks SET state='EXECUTING',blocker=NULL WHERE task_id=?",
+                    [&t],
+                )?;
+                domain::stop_tx(db, &t, "native_shutdown_unconfirmed")?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// The real hand-off between the recovery re-check and the sprint scheduler
+    /// (`finish_pass`, the function every scheduler pass ends in): an initial exit check
+    /// is inconclusive because the old peer is still visible; the peer then exits. With no
+    /// task event at all, the project is passed when the re-check's own backoff falls due
+    /// (15 s), far before the 30 s safety tick, and that pass settles the exit and
+    /// continues the task. A project with nothing unconfirmed gets no extra wake. The
+    /// elapsed backoff is advanced on the recovery side by `elapse_exit_recheck` and the
+    /// scheduler side takes explicit instants, so the test waits for nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unconfirmed_exit_is_passed_at_its_backoff_deadline_before_the_safety_tick() {
+        use crate::native_driver::sprints::{finish_pass, Schedule, SAFETY_TICK};
+        use crate::native_recovery::RECHECK_FIRST;
+        let (root, runtime, _execution, task) = seeded(Routes {
+            generation: AtomicUsize::new(0),
+            default_available: true,
+        })
+        .await;
+        let mut schedule = Schedule::default();
+        schedule.known(["project"]);
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(schedule.due(t0), vec!["project".to_owned()]);
+        // Control: nothing is unconfirmed, so the pass leaves no timer of its own.
+        let pending = runtime.resettle_fixture().await.unwrap();
+        assert!(!pending);
+        finish_pass(&mut schedule, "project", &runtime, Ok(pending), false, t0);
+        assert_eq!(
+            schedule.next(),
+            None,
+            "no extra wake when nothing is unconfirmed"
+        );
+
+        // An exit nobody confirmed, while the old peer is still visible.
+        automatic_task_held_by_unconfirmed_exit(&runtime, &task).await;
+        let engine = fixture::engine(&root, &root);
+        let pending = runtime.resettle_fixture().await.unwrap();
+        assert!(pending, "the first check is inconclusive");
+        let resumed = "SELECT count(*) FROM runtime_events WHERE type='AUTOMATIC_RESUMED'";
+        assert_eq!(sql(&runtime, resumed).await, "0");
+        let t1 = t0 + Duration::from_secs(1);
+        finish_pass(&mut schedule, "project", &runtime, Ok(pending), false, t1);
+        let owed = schedule.next().expect("the re-check is owed");
+        assert!(
+            owed < t1 + SAFETY_TICK,
+            "owed before the safety tick: {owed:?}"
+        );
+        assert!(owed >= t1 + RECHECK_FIRST - Duration::from_secs(1));
+        assert!(owed <= t1 + RECHECK_FIRST + Duration::from_secs(30));
+
+        // The old peer exits; a task event is not what moves the scheduler.
+        std::fs::remove_dir_all(engine).unwrap();
+        assert!(schedule.due(owed - Duration::from_millis(1)).is_empty());
+        runtime.elapse_exit_recheck(RECHECK_FIRST + Duration::from_secs(1));
+        assert_eq!(schedule.due(owed), vec!["project".to_owned()]);
+        let pending = runtime.resettle_fixture().await.unwrap();
+        assert!(!pending, "the exit settled on the backoff deadline");
+        assert_eq!(sql(&runtime, "SELECT state||':'||release_observation FROM capacity_reservations WHERE reservation_id='alive-reservation'").await,
+            "released:no_engine_process");
+        finish_pass(&mut schedule, "project", &runtime, Ok(pending), false, owed);
+        assert_eq!(schedule.next(), None, "settled: nothing is owed any more");
+        continued(&runtime).await;
+        assert_eq!(sql(&runtime, resumed).await, "1");
+        coordinator_relaunched(&runtime).await;
+        runtime.settle_task(&task).await.unwrap();
+        close(root, runtime).await;
+    }
+
+    /// The ACP peer of a replacement worker (a local script, no provider and no model). It
+    /// holds its first prompt until `release` exists, and appends every prompt line it is
+    /// sent to `prompt-sink`: the worker's own receipt of what the runtime delivered to it.
+    struct QuestionPeer;
+    impl NativeRoutes for QuestionPeer {
+        fn route(&self, root: &Path, _: &str) -> CoreResult<SessionRoute> {
+            let script = r#"
+config='[{"id":"model","type":"select","currentValue":"fixture","options":[{"value":"fixture","name":"Fixture"}]},{"id":"mode","type":"select","currentValue":"workspace-write","options":[{"value":"workspace-write","name":"Fixture"}]}]'
+prompts=0
+while IFS= read -r line; do
+    id=${line#*\"id\":}
+    id=${id%%,*}
+    id=${id%%\}*}
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id" ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"replacement-wire-session","configOptions":%s}}\n' "$id" "$config" ;;
+        *'"method":"session/set_config_option"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$config" ;;
+        *'"method":"session/prompt"'*)
+            prompts=$((prompts + 1))
+            printf '%s\n' "$line" >> "$0/prompt-sink"
+            if [ "$prompts" = 1 ]; then
+                : > "$0/entered"
+                while [ ! -f "$0/release" ]; do /usr/bin/sleep .02; done
+            fi
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+    esac
+done
+"#;
+            Ok(SessionRoute {
+                launch: LaunchSpec {
+                    engine: EngineKind::Codex,
+                    executable: "/bin/sh".into(),
+                    args: vec!["-c".into(), script.into(), root.display().to_string()],
+                    cwd: root.into(),
+                    native_home: root.into(),
+                    credential_directory: root.into(),
+                    base_environment: BTreeMap::new(),
+                    codex_launcher: None,
+                    confinement: None,
+                },
+                relay: "/bin/false".into(),
+                broker_parent: crate::native_runtime::key(root)?.directory(),
+                connection: "fixture".into(),
+                connection_limit: 4,
+                model: "fixture".into(),
+                parameters: BTreeMap::new(),
+                instructions: "Local question fixture.".into(),
+                deadline: Duration::from_secs(10),
+            })
+        }
+    }
+    const RESTART_ANSWER: &str = "Brief output, restart delivery proof 7c1e";
+    /// The one question the old worker asked and its replacement asks again.
+    fn restart_question() -> Vec<lifecycle::waits::QuestionForm> {
+        vec![lifecycle::waits::QuestionForm {
+            question: "Which output?".into(),
+            description: None,
+            options: vec![json!("Detailed"), json!("Brief")],
+        }]
+    }
+    async fn eventually(runtime: &Runtime, what: &str, query: &'static str) {
+        for _ in 0..800 {
+            if sql(runtime, query).await == "1" {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{what}: {query}");
+    }
+
+    /// An owner's answer to a worker's question is owed to the worker that replaces the
+    /// old one. The worker's old process is still visible at the scheduler pass that
+    /// begins just before the owed exit re-check (recovery correctly does not scan: the
+    /// deadline is still ahead); that peer exits and the deadline expires before the pass
+    /// ends. A successful pass keeps the re-check owed, so the project is passed again the
+    /// pass floor after it (never at the safety tick), and that pass takes the settled-
+    /// question resume branch: the replacement worker is dispatched, asks the same
+    /// question again, and receives the owner's exact answer once, with one settled
+    /// delivery. The pass is held at an explicit barrier while the peer exits and the
+    /// deadline is moved across it by `elapse_exit_recheck`; the scheduler takes explicit
+    /// instants, so nothing waits for the crossing. The replacement is a local ACP script
+    /// (`QuestionPeer`) whose sink records what reached it. The question it asks again is
+    /// the production `ask_question` request of its own channel, made by the test in place
+    /// of the model; the real fixture peer's tool call is exercised by the
+    /// `worker-question-restart-probe` journeys.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_crossing_the_recheck_deadline_delivers_an_answered_worker_question_once() {
+        use crate::native_driver::sprints::{finish_pass, Schedule, PASS_FLOOR, SAFETY_TICK};
+        use crate::native_recovery::RECHECK_FIRST;
+        let (root, runtime, _execution, task) = seeded_with(Arc::new(QuestionPeer)).await;
+        // The old worker's durable rows: its node, attempt, channel, reservation, and the
+        // exact question it asked before its service died.
+        let t = task.clone();
+        let question = runtime.host.executor.write(move |db| {
+            let (revision, epoch): (i64, i64) = db.query_row(
+                "SELECT t.revision,o.epoch FROM runtime_tasks t JOIN task_owners o USING(task_id) WHERE t.task_id=?",
+                [&t], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',blocker=NULL WHERE task_id=?", [&t])?;
+            db.execute("INSERT INTO runtime_nodes VALUES (?,?,'node','worker-backend-dev','Work','[]','[\"src\"]','execution','running','old-assignment',NULL)", (&t, revision))?;
+            db.execute("INSERT INTO delegation_provisioning
+                (idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,engine_session_ref,owner_epoch,created_at,updated_at)
+                VALUES ('old-assignment',?,'old-attempt','worker-backend-dev','ready','ready','old-channel','old-wire-session',?,'now','now')", (&t, epoch))?;
+            db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at)
+                VALUES ('old-channel','fixture',?,'thread','worker','old-assignment','old-attempt',?,'now')", (&t, epoch))?;
+            db.execute("INSERT INTO capacity_reservations
+                VALUES ('old-slot','fixture',?,'old-assignment','old-attempt','worker','reserved','now','now',NULL)", [&t])?;
+            let asked = lifecycle::waits::request_tx_bound(db, &t, "old-channel", "old-ask", &restart_question())?;
+            Ok(asked["question_id"].as_str().unwrap().to_owned())
+        }).unwrap().await.unwrap().unwrap();
+        // The service restarts while the old peer is still visible: the wait is kept as an
+        // exact restart question and the task is held for its exit.
+        let engine = fixture::engine(&root, &root);
+        runtime.recover_fixture().await.unwrap();
+        assert_eq!(
+            sql(&runtime, "SELECT state||':'||blocker FROM runtime_tasks").await,
+            "RECOVERING:native_session_outcome_unknown"
+        );
+        let latest_wait = "SELECT json_extract(payload_json,'$.status')||':'||json_extract(payload_json,'$.reason') FROM runtime_events WHERE type='WORKER_WAIT_CHANGED' ORDER BY id DESC LIMIT 1";
+        assert_eq!(sql(&runtime, latest_wait).await, "orphaned:native_session_lost");
+        // The owner answers the held question; the answer is durable and undelivered.
+        let owner = runtime.host.executor.read({
+            let t = task.clone();
+            move |db| {
+                Ok(db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&t], |r| {
+                    Ok(cortex_core::ownership::OwnerEpoch { owner: r.get(0)?, epoch: r.get(1)? })
+                })?)
+            }
+        }).unwrap().await.unwrap().unwrap();
+        let answered = runtime
+            .host
+            .answer(task.clone(), owner, "owner-answer".into(), question.clone(), RESTART_ANSWER.into())
+            .await
+            .unwrap();
+        assert_eq!(answered["recorded"], true);
+        assert_eq!(sql(&runtime, latest_wait).await, "ready:native_session_lost");
+        let claimed = "SELECT count(*) FROM runtime_events WHERE type='WORKER_CONTINUATION_STARTED'";
+        let restart_resumed = "SELECT count(*) FROM runtime_events WHERE type='NATIVE_RECOVERY_RESUMED' AND json_extract(payload_json,'$.restart_resume')=1 AND json_extract(payload_json,'$.restart_reason')='native_session_outcome_unknown'";
+        let generic = "SELECT count(*) FROM runtime_events WHERE type IN ('AUTOMATIC_RESUMED','AUTOMATIC_CONTINUATION')";
+        assert_eq!(sql(&runtime, claimed).await, "0");
+        assert_eq!(sql(&runtime, restart_resumed).await, "0");
+
+        let mut schedule = Schedule::default();
+        schedule.known(["project"]);
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(schedule.due(t0), vec!["project".to_owned()]);
+        let pending = runtime.resettle_fixture().await.unwrap();
+        assert!(pending, "the first check is inconclusive: the old peer is visible");
+        finish_pass(&mut schedule, "project", &runtime, Ok(pending), false, t0);
+        let owed = schedule.next().expect("the re-check is owed");
+        assert!(owed < t0 + SAFETY_TICK);
+
+        // A task event starts a pass just before the owed deadline. The pass is held at a
+        // barrier after its recovery step, which did not scan.
+        schedule.task_event("project");
+        assert_eq!(schedule.due(owed - Duration::from_millis(1)), vec!["project".to_owned()]);
+        let (skipped_tx, skipped_rx) = tokio::sync::oneshot::channel();
+        let (crossed_tx, crossed_rx) = tokio::sync::oneshot::channel::<()>();
+        let pass = tokio::spawn({
+            let runtime = runtime.clone();
+            async move {
+                let pending = runtime.resettle_fixture().await?;
+                skipped_tx.send(pending).unwrap();
+                crossed_rx.await.unwrap();
+                CoreResult::Ok(pending)
+            }
+        });
+        assert!(skipped_rx.await.unwrap(), "recovery did not scan: the deadline is ahead");
+        assert!(engine.exists(), "the old peer is still observable in that pass");
+        assert_eq!(sql(&runtime, "SELECT status FROM delegation_provisioning WHERE idempotency_key='old-assignment'").await, "ambiguous");
+        assert_eq!(sql(&runtime, "SELECT count(*) FROM runtime_events WHERE type='NATIVE_PROCESS_SETTLED'").await, "0");
+        assert_eq!(sql(&runtime, restart_resumed).await, "0");
+        // The old peer exits and the deadline expires while the rest of the pass runs.
+        std::fs::remove_dir_all(&engine).unwrap();
+        assert!(!engine.exists(), "the exact old peer exited");
+        runtime.elapse_exit_recheck(RECHECK_FIRST + Duration::from_secs(1));
+        assert!(runtime.exit_recheck_due().unwrap() < std::time::Instant::now(), "the deadline expired inside the pass");
+        crossed_tx.send(()).unwrap();
+        let pending = pass.await.unwrap().unwrap();
+        assert!(pending, "the pass that did not scan still reports the exit as owed");
+        assert_eq!(sql(&runtime, restart_resumed).await, "0", "nothing settled in that pass");
+        let ended = owed + Duration::from_millis(500);
+
+        // A failed pass in the same timing waits a safety tick, as before.
+        let mut failed = Schedule::default();
+        failed.known(["project"]);
+        assert_eq!(failed.due(t0), vec!["project".to_owned()]);
+        finish_pass(
+            &mut failed,
+            "project",
+            &runtime,
+            Err(std::io::Error::other("native_store_unavailable")),
+            false,
+            ended,
+        );
+        assert_eq!(failed.next(), Some(ended + SAFETY_TICK));
+        // The successful pass keeps the re-check owed at the pass floor.
+        finish_pass(&mut schedule, "project", &runtime, Ok(pending), false, ended);
+        assert_eq!(
+            schedule.next(),
+            Some(ended + PASS_FLOOR),
+            "owed at the pass floor, not on the safety tick"
+        );
+        assert!(schedule
+            .due(ended + PASS_FLOOR - Duration::from_millis(1))
+            .is_empty());
+        assert_eq!(schedule.due(ended + PASS_FLOOR), vec!["project".to_owned()]);
+
+        // That pass scans, settles the old attempt and takes the settled-question branch.
+        let pending = runtime.resettle_fixture().await.unwrap();
+        assert!(!pending, "the exit settled on the floor pass");
+        finish_pass(&mut schedule, "project", &runtime, Ok(pending), false, ended + PASS_FLOOR);
+        assert_eq!(schedule.next(), None, "settled: nothing is owed any more");
+        assert_eq!(sql(&runtime, "SELECT state||':'||release_observation FROM capacity_reservations WHERE reservation_id='old-slot'").await, "released:no_engine_process");
+        assert_eq!(sql(&runtime, "SELECT status FROM delegation_provisioning WHERE idempotency_key='old-assignment'").await, "terminated");
+        assert_eq!(sql(&runtime, restart_resumed).await, "1", "the restart-question resume branch ran once");
+        assert_eq!(sql(&runtime, generic).await, "0", "not the generic automatic continuation");
+
+        // The replacement worker is dispatched, receives its assignment, and asks the same
+        // question again (the production ask_question of its own channel).
+        let entered = root.join("entered");
+        for _ in 0..800 {
+            if entered.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(entered.exists(), "the replacement worker never received its prompt");
+        let (replacement_channel, replacement_attempt, replacement_session): (String, String, String) =
+            runtime.host.executor.read(|db| {
+                Ok(db.query_row(
+                    "SELECT c.channel_id,c.attempt_id,p.engine_session_ref FROM trusted_channels c
+                     JOIN delegation_provisioning p ON p.channel_id=c.channel_id AND p.attempt_id=c.attempt_id
+                     WHERE c.role='worker' AND c.revoked_at IS NULL AND c.channel_id!='old-channel' AND p.status='ready'",
+                    [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?)
+            }).unwrap().await.unwrap().unwrap();
+        assert_ne!(replacement_attempt, "old-attempt");
+        assert_ne!(replacement_session, "old-wire-session");
+        let (channel, t) = (replacement_channel.clone(), task.clone());
+        let again = runtime.host.executor.write(move |db| {
+            lifecycle::waits::request_tx_bound(db, &t, &channel, "replacement-ask", &restart_question())
+        }).unwrap().await.unwrap().unwrap();
+        assert_eq!(again["question_id"], json!(question), "the replacement was bound to the exact question");
+        std::fs::write(root.join("release"), "").unwrap();
+
+        // One exact delivery: the replacement's sink, the claim and the settled delivery.
+        eventually(&runtime, "the delivery was not settled", "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='WORKER_WAIT_CHANGED' AND json_extract(payload_json,'$.status')='resumed')").await;
+        let sink = std::fs::read_to_string(root.join("prompt-sink")).unwrap();
+        // The answer also appears inside the replacement's assignment capsule (retained
+        // owner decisions); only a prompt whose own text ends with it is the delivery.
+        let delivery = format!("{RESTART_ANSWER}\",\"type\":\"text\"");
+        let received: Vec<&str> = sink.lines().filter(|line| line.contains(&delivery)).collect();
+        assert_eq!(received.len(), 1, "expected one delivery of the exact answer: {sink}");
+        assert!(received[0].contains("\"sessionId\":\"replacement-wire-session\""), "{}", received[0]);
+        assert_eq!(sql(&runtime, claimed).await, "1");
+        let t = task.clone();
+        let (claim, resumed): (Value, Value) = runtime.host.executor.read(move |db| {
+            let claim: String = db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=? AND type='WORKER_CONTINUATION_STARTED'", [&t], |r| r.get(0))?;
+            let resumed: String = db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=? AND type='WORKER_WAIT_CHANGED' AND json_extract(payload_json,'$.status')='resumed'", [&t], |r| r.get(0))?;
+            Ok((serde_json::from_str(&claim)?, serde_json::from_str(&resumed)?))
+        }).unwrap().await.unwrap().unwrap();
+        assert_eq!(claim["question_id"], json!(question));
+        assert_eq!(claim["attempt_id"], json!(replacement_attempt));
+        assert_eq!(claim["channel_id"], json!(replacement_channel));
+        assert_eq!(claim["engine_session_ref"], json!(replacement_session));
+        assert_eq!(resumed["delivery_id"], claim["delivery_id"]);
+        assert_eq!(resumed["question_id"], json!(question));
+        assert_eq!(resumed["attempt_id"], json!(replacement_attempt));
+        assert_eq!(sql(&runtime, "SELECT count(*) FROM pending_questions WHERE status='answered' AND answer_text='Brief output, restart delivery proof 7c1e'").await, "1");
+        assert_eq!(sql(&runtime, "SELECT count(*) FROM pending_questions").await, "1", "no replacement card was published");
+        // A later pass delivers nothing again.
+        assert!(!runtime.resettle_fixture().await.unwrap());
+        runtime.continue_automatic_tasks().await.unwrap();
+        assert_eq!(sql(&runtime, claimed).await, "1");
+        assert_eq!(sql(&runtime, restart_resumed).await, "1");
+        assert_eq!(sql(&runtime, generic).await, "0");
+        let sink = std::fs::read_to_string(root.join("prompt-sink")).unwrap();
+        assert_eq!(sink.lines().filter(|line| line.contains(&delivery)).count(), 1);
+        close(root, runtime).await;
+    }
+
+    /// A pass that fails after the re-check was woken leaves the deadline it was woken
+    /// for, already expired. It is not rearmed: the project falls back to the safety tick
+    /// (no retry at the two-second pass floor), and the later successful re-check settles.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_pass_after_the_recheck_deadline_waits_for_the_safety_tick() {
+        use crate::native_driver::sprints::{finish_pass, Schedule, PASS_FLOOR, SAFETY_TICK};
+        use crate::native_recovery::RECHECK_FIRST;
+        let (root, runtime, _execution, task) = seeded(Routes {
+            generation: AtomicUsize::new(0),
+            default_available: true,
+        })
+        .await;
+        automatic_task_held_by_unconfirmed_exit(&runtime, &task).await;
+        let engine = fixture::engine(&root, &root);
+        let mut schedule = Schedule::default();
+        schedule.known(["project"]);
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(schedule.due(t0), vec!["project".to_owned()]);
+        let pending = runtime.resettle_fixture().await.unwrap();
+        assert!(pending);
+        finish_pass(&mut schedule, "project", &runtime, Ok(pending), false, t0);
+        let owed = schedule.next().expect("the re-check is owed");
+        assert!(owed < t0 + SAFETY_TICK);
+        // The backoff elapses; the pass woken for it fails before the re-check runs, so the
+        // runtime still reports the expired deadline.
+        runtime.elapse_exit_recheck(RECHECK_FIRST + Duration::from_secs(1));
+        assert_eq!(schedule.due(owed), vec!["project".to_owned()]);
+        let failed_at = owed + Duration::from_millis(5);
+        let failure = || Err(std::io::Error::other("native_store_unavailable"));
+        finish_pass(
+            &mut schedule,
+            "project",
+            &runtime,
+            failure(),
+            false,
+            failed_at,
+        );
+        assert_eq!(
+            schedule.next(),
+            Some(failed_at + SAFETY_TICK),
+            "the failed pass falls back to the safety tick"
+        );
+        // A persistent failure: each retry is a whole safety tick after the last.
+        let mut at = failed_at;
+        for _ in 0..3 {
+            assert!(schedule.due(at + PASS_FLOOR * 3).is_empty());
+            assert!(schedule
+                .due(at + SAFETY_TICK - Duration::from_millis(1))
+                .is_empty());
+            at += SAFETY_TICK;
+            assert_eq!(schedule.due(at), vec!["project".to_owned()]);
+            finish_pass(&mut schedule, "project", &runtime, failure(), false, at);
+            assert_eq!(schedule.next(), Some(at + SAFETY_TICK));
+        }
+        // The store recovers and the old peer is gone: the next safety-tick pass settles.
+        std::fs::remove_dir_all(engine).unwrap();
+        at += SAFETY_TICK;
+        assert_eq!(schedule.due(at), vec!["project".to_owned()]);
+        let pending = runtime.resettle_fixture().await.unwrap();
+        assert!(!pending);
+        finish_pass(&mut schedule, "project", &runtime, Ok(pending), false, at);
+        assert_eq!(schedule.next(), None);
+        assert_eq!(sql(&runtime, "SELECT state||':'||release_observation FROM capacity_reservations WHERE reservation_id='alive-reservation'").await,
+            "released:no_engine_process");
+        continued(&runtime).await;
+        coordinator_relaunched(&runtime).await;
+        runtime.settle_task(&task).await.unwrap();
+        close(root, runtime).await;
+    }
+
     /// The rows a service killed while its worker ran leaves, as the live store had
     /// them: the task executing, the worker's node running, its delegation `ready` with
     /// an engine session, its reservation `reserved`, no process record.
@@ -2242,7 +2728,7 @@ impl Runtime {
             } else {
                 None
             };
-            let (route, pin) = if let Some(b) = b {
+            let (route, pin, decided_on) = if let Some(b) = b {
                 let route = runtime
                     .coordinator_route(&b.task, None)
                     .await
@@ -2251,7 +2737,7 @@ impl Runtime {
                     .settle_task(&b.task)
                     .await
                     .map_err(|e| rework::error(e.code()))?;
-                (route, None)
+                (route, None, None)
             } else {
                 let (p, draft) = (
                     project.clone(),
@@ -2267,14 +2753,16 @@ impl Runtime {
                     .await
                     .map_err(|_| rework::error("native_host_closed"))?
                     .map_err(|e| rework::error(e.code()))?;
-                let root = &runtime.host.root;
-                let (route, pin) = crate::native_runtime::start_coordinator(
-                    &*runtime.routes,
-                    root,
-                    saved.as_ref(),
-                )
-                .map_err(|e| rework::error(e.code()))?;
-                (route, pin)
+                // The same decision as Start (`start_route`): an Auto draft (or an
+                // automatic sprint member without a route) is routed by the runtime's
+                // policy on the retained holds, and refused with `auto_route_unavailable`
+                // when nothing is selectable. Only a manual draft takes its saved model;
+                // the saved model of an Auto draft is never written as its pin.
+                let start = runtime
+                    .start_route(saved.as_ref())
+                    .await
+                    .map_err(|e| rework::error(e.code()))?;
+                (start.route, start.pin, start.decided_on)
             };
             let (receipt, binding) = runtime
                 .host
@@ -2308,6 +2796,14 @@ impl Runtime {
                 if let Some(pin) = pin {
                     let task = b.task.clone();
                     if let Ok(saved) = runtime.host.executor.write(move |db| {
+                        // An automatic pin is recorded only if the holds it was decided
+                        // on are still the retained ones; otherwise the first turn's
+                        // checkpoint decides on the holds the store has now.
+                        if let Some(marks) = &decided_on {
+                            if crate::native_route_request::hold_marks(db)? != *marks {
+                                return Ok(());
+                            }
+                        }
                         lifecycle::event_tx(db, &task, "NATIVE_COORDINATOR_ROUTE", pin)?;
                         Ok(())
                     }) {
@@ -3217,17 +3713,33 @@ impl Runtime {
         task: &str,
         fallback: Option<crate::native_sessions::SessionRoute>,
     ) -> CoreResult<crate::native_sessions::SessionRoute> {
-        let stored = self.stored_coordinator_route(task, fallback).await;
+        let mut stored = self.stored_coordinator_route(task, fallback.clone()).await;
+        // An Auto task with no route of its own (an unfinished first resolution, or one
+        // that found every allowed route held) resolves on the holds it finds now. The
+        // checkpoint is the one place that decides it; with still no route the task
+        // stops with the explicit `auto_route_unavailable`, never on its manual model.
+        if matches!(&stored, Err(e) if e.code() == "auto_route_unavailable") {
+            let _ = self.route_checkpoint(task).await;
+            stored = self.stored_coordinator_route(task, fallback).await;
+        }
         let error = match stored {
             Ok(route) => return Ok(route),
             Err(e)
                 if e.code() == "native_task_route_unavailable"
-                    || e.code() == "unsupported_dependent_setting" =>
+                    || e.code() == "unsupported_dependent_setting"
+                    || e.code() == crate::native_routes::availability::OUTSIDE_HOURS =>
             {
                 e
             }
             Err(e) => return Err(e),
         };
+        // An Auto task whose resolved route no longer resolves moves through the
+        // shared availability decision (retained holds, the recorded requirement, the
+        // cheapest sufficient pair) or stops with an explicit reason: it never takes
+        // the manual substitute below, which no automatic rule filtered.
+        if let Some(route) = self.recover_unresolvable_auto_pin(task).await? {
+            return Ok(route);
+        }
         // The nearest allowed choice: the same model with its effort moved into
         // the allowed range when it is still listed, else the default coordinator.
         let mut stored = self.task_settings(task).await.unwrap_or(Value::Null);
@@ -3271,7 +3783,7 @@ impl Runtime {
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
         Ok(route)
     }
-    async fn stored_coordinator_route(
+    pub(crate) async fn stored_coordinator_route(
         &self,
         task: &str,
         fallback: Option<crate::native_sessions::SessionRoute>,
@@ -3696,6 +4208,48 @@ impl Runtime {
             }
         })
     }
+    /// The runtime-owned Git setup that the owner's `git_setup` answer to a path-limit
+    /// question authorizes (`native_git_setup`). It runs at most once per stop
+    /// (`PROJECT_GIT_SETUP` carries the stop event): a repeated continuation finds the
+    /// record and changes nothing. A failed setup is recorded with its reason and the
+    /// task continues, so the re-check reports the same limit again instead of looping.
+    async fn run_git_setup(&self, task: &str, stop_event: i64) -> CoreResult<()> {
+        let t = task.to_owned();
+        let (done, root) = self
+            .host
+            .executor
+            .read(move |db| {
+                let done: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='PROJECT_GIT_SETUP'
+                       AND json_extract(payload_json,'$.stop_event')=?)",
+                    (&t, stop_event),
+                    |r| r.get(0),
+                )?;
+                Ok((done, crate::native_project::task_root(db, &t).ok()))
+            })?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))??;
+        if done {
+            return Ok(());
+        }
+        let root = root.unwrap_or_else(|| self.host.root.clone());
+        let payload = match crate::native_git_setup::run(&root).await {
+            Ok(outcome) => json!({"stop_event":stop_event,"outcome":"completed",
+                "initialized":outcome.initialized,"ignored":outcome.ignored,"skipped":outcome.skipped,
+                "heavy":outcome.heavy,"gitignored":outcome.gitignored}),
+            Err(error) => json!({"stop_event":stop_event,"outcome":"failed","reason":error.code()}),
+        };
+        let t = task.to_owned();
+        self.host
+            .executor
+            .write(move |db| {
+                lifecycle::event_tx(db, &t, "PROJECT_GIT_SETUP", payload)?;
+                Ok(())
+            })?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))??;
+        Ok(())
+    }
     /// One attempt to continue one task the no-stop policy holds. `Done`: launched, or
     /// nothing is owed any more. `Later`: the runtime still waits for its own
     /// evidence (a driver still ending, an unconfirmed exit or command, a route).
@@ -3776,6 +4330,13 @@ impl Runtime {
                 Some("EXECUTING") | Some("PLAN_READY") | Some("ANSWER_READY") | Some("REVIEWING") | Some("VERIFYING") | Some("RECONCILING")
             )
         {
+            // The owner authorized the Git setup for a path-limit stop: the runtime runs
+            // it once before the re-check, never the owner by hand.
+            if owed.evidence["path_observation"].is_object()
+                && owed.evidence["owner_choice"] == automatic::GIT_SETUP_CHOICE
+            {
+                self.run_git_setup(task, owed.event).await?;
+            }
             let (t, o, event) = (task.to_owned(), owner.clone(), owed.event);
             let ready = self
                 .host
@@ -3877,9 +4438,10 @@ impl Runtime {
         }
         // The coordinator changes model when the ladder says so (a degenerate model,
         // the `reassign` rung) or when its own route does not qualify.
+        let (holds, _) = self.read_holds().await?;
         let health = |route: crate::native_sessions::SessionRoute| -> CoreResult<_> {
             self.routes
-                .automatic_coordinator_health(&self.host.root, &route)?;
+                .automatic_coordinator_health_held(&self.host.root, &route, &holds)?;
             Ok(route)
         };
         let resolved = self.coordinator_route(task, None).await;

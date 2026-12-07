@@ -203,7 +203,9 @@ it("opens non-file calls even when no data was retained and preserves file detai
   await mount(`/m/${LOCAL_MACHINE_ID}/t/t/workers/w`, structuredClone(state));
   document.querySelector<HTMLButtonElement>("button.fold")!.click(); await settle();
   const rows = [...document.querySelectorAll<HTMLElement>(".stream .step-row")];
-  expect(rows.map(r => r.querySelector(".ws-sr.step-l")?.textContent)).toEqual(["Read", "Get Code Snippet", "Custom Unknown Tool", "Tool activity", "Shell", "Edit"]);
+  expect(rows.map(r => r.querySelector(".step-l")?.textContent)).toEqual(["Read", "Get Code Snippet", "Custom Unknown Tool", "Tool activity", "Shell", "Edit"]);
+  // A call with no target shows its name after the icon; one with a target keeps the name for screen readers only.
+  expect(rows.map(r => r.querySelector(".step-l")!.classList.contains("ws-sr"))).toEqual([true, false, false, false, true, true]);
   expect(rows.map(r => r.tagName)).toEqual(["DIV", "BUTTON", "BUTTON", "BUTTON", "BUTTON", "BUTTON"]);
   for (const plain of rows.slice(0, 1)) { expect(plain.hasAttribute("aria-expanded")).toBe(false); expect(plain.getAttribute("tabindex")).toBeNull(); }
   expect(document.querySelector(".stream")!.textContent).not.toMatch(/mcp[._]|[a-z]+_[a-z]+_[a-z]+/);

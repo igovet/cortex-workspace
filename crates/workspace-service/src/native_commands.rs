@@ -697,7 +697,6 @@ pub(super) async fn outside_capture(
     writing_assignment: bool,
     waiting: OutsideWait,
     launched: &mut bool,
-    scratch_parent: &Path,
 ) -> CoreResult<Value> {
     let wait_supported = waiting.started.is_some();
     let confirmed_mode_auto = confirmed_mode == "auto";
@@ -810,8 +809,13 @@ pub(super) async fn outside_capture(
             true,
         )
     };
-    let scratch = if confirmed_mode_auto {
-        if !scratch_parent.is_dir() {
+    // Every host command, in every access mode, works in a private scratch directory
+    // below the project's own `.tmp`, with TMPDIR and the tool-specific temp variables
+    // pointing at it: the runtime never leaves a command's temporary files in the
+    // system /tmp. A project folder that cannot hold it fails closed before launch.
+    let scratch = match cortex_core::project_tmp::ensure(&project_root) {
+        Ok(parent) => Some(parent),
+        Err(_) => {
             let (t, a, k, r) = (task, credential.channel_id, key, reference);
             return recv(executor.write(move |db| {
                     settle_unrecorded_tx(db, &t, &a, &k, Some(&r), "command_not_started", None,
@@ -822,9 +826,6 @@ pub(super) async fn outside_capture(
                     Ok(receipt["reply"]["structuredContent"].clone())
                 })?).await;
         }
-        Some(scratch_parent.to_path_buf())
-    } else {
-        None
     };
     let askpass = crate::native_askpass::Channel::open(crate::native_askpass::Meta {
         task: task.clone(),
@@ -1217,6 +1218,9 @@ pub(super) fn supervise_outside(
                 cmd.current_dir(&spec.cwd).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
                 if let Ok(Some(scratch)) = &scratch {
                     cmd.env("CORTEX_COMMAND_TMPDIR", &scratch.0);
+                    for (name, value) in cortex_core::project_tmp::variables(&scratch.0) {
+                        cmd.env(name, value);
+                    }
                 }
                 let not_started = |cause: &str| json!({"launched":false,"failure":"command_not_started",
                         "cause":cause,"output_complete":false});
@@ -1764,8 +1768,9 @@ mod recovery_tests {
                 Ok(c)
             })
         }).unwrap()).await.unwrap();
-        let invalid_parent = root.join("file");
-        std::fs::write(&invalid_parent, []).unwrap();
+        // A project whose scratch directory cannot exist fails closed before launch,
+        // never falling back to the system /tmp.
+        std::fs::write(root.join(".tmp"), []).unwrap();
         let running = Running::default();
         let (_cancel, cancelled) = watch::channel(false);
         let mut launched = false;
@@ -1789,7 +1794,6 @@ mod recovery_tests {
                     decider: "mode:auto".into(),
                 },
                 &mut launched,
-                &invalid_parent,
             ),
         )
         .await

@@ -528,6 +528,87 @@ it("pins the end again when the engine moves the scroll position without reader 
   now += 5000; top = 1528; follow.onScroll(); expect(follow.following()).toBe(true);
 });
 
+// A phone's engine lays the feed out at no height while the app is in the background and clamps its position to the top, with a
+// scroll event nobody asked for. Taken as the reader's, that left the end (or the place being read) and sat at the start of what
+// was drawn, where earlier rows then began to load.
+it("puts the end, or the reader's place, back when the page is shown again after the engine reset the position in the background", async () => {
+  const box = document.createElement("div"), inner = document.createElement("div"); box.append(inner); document.body.append(box);
+  let client = 500, top = 0;
+  const rows = Array.from({ length: 10 }, (_, i) => { const row = document.createElement("div"); inner.append(row); row.getBoundingClientRect = () => ({ top: i * 200 - top, bottom: i * 200 + 200 - top }) as DOMRect; return row; });
+  Object.defineProperties(box, { clientHeight: { get: () => client }, scrollHeight: { get: () => 2000 }, scrollTop: { get: () => top, set: (v: number) => { top = Math.max(0, Math.min(v, 2000 - client)); } } });
+  box.getBoundingClientRect = () => ({ top: 0, bottom: client }) as DOMRect;
+  const page = (hidden: boolean) => { Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden }); document.dispatchEvent(new Event("visibilitychange")); };
+  try {
+    const follow = createRoot(d => { dispose = d; return createFollow(() => box, () => rows.length); });
+    await flush();
+    expect(top).toBe(1500); expect(follow.following()).toBe(true);
+    // Following: hidden, laid out at no height, position clamped; shown again, the end is pinned and nothing left it.
+    page(true); client = 0; top = 0; follow.onScroll();
+    expect(follow.following()).toBe(true);
+    client = 500; page(false);
+    expect(top).toBe(1500); expect(follow.following()).toBe(true);
+    // Reading in the middle: the same reset puts the row the reader was on back, and later resets inside the first moments too.
+    wheelUp(box); top = 700; follow.onScroll();
+    expect(follow.following()).toBe(false);
+    page(true); client = 0; top = 0; follow.onScroll();
+    client = 500; page(false);
+    expect(top).toBe(700); expect(follow.following()).toBe(false);
+    top = 0; follow.onScroll();
+    expect(top).toBe(700);
+    // The reader's own move after that is theirs.
+    wheelUp(box); top = 300; follow.onScroll();
+    expect(top).toBe(300); expect(follow.following()).toBe(false);
+  } finally { delete (document as { hidden?: boolean }).hidden; }
+});
+
+// A conversation reopened where it was left ends in a strip of newer rows that are not drawn. They are read as the reader nears
+// the strip, never by a click: no "Show newer" or "Go to latest" link is shown, and a failed read says so with Retry.
+describe("newer rows of a conversation reopened where it was left", () => {
+  async function reopened(state: { state: "available" | "loading" } | { state: "failed"; reason: string }) {
+    const world = taskWorld();
+    world.sessions[0].historyLater = { ...state, until: 5 } as typeof world.sessions[0]["historyLater"];
+    const loads: [string, boolean | undefined][] = [];
+    const p = await open(`/m/${M}/t/t`, world, port => { port.port.loadLaterHistory = (id: string, latest?: boolean) => { loads.push([id, latest]); }; });
+    await vi.waitFor(() => expect($("section.task-panel .timeline")).not.toBeNull());
+    const box = $("section.task-panel .timeline")!, g = layout(box, 3000);
+    const strip = box.querySelector<HTMLElement>(".ws-later")!;
+    // The strip lies at the end of the drawn rows.
+    if (strip) strip.getBoundingClientRect = () => ({ top: 3000 - g.top, bottom: 3030 - g.top, height: 30 }) as DOMRect;
+    return { p, box, g, strip, loads };
+  }
+
+  it("reads the next page when the viewport comes near the strip, once for the rows shown, and shows no link to click", async () => {
+    const { box, g, strip, loads } = await reopened({ state: "available" });
+    expect(strip).not.toBeNull();
+    expect(strip.textContent).not.toMatch(/Go to latest/);
+    wheelUp(box); g.top = 0; scrolled(box); resize(box); await settle();
+    expect(loads).toEqual([]);
+    // Away from the end the strip is 2,000 px below the viewport: still far. Inside one viewport of it, the page is read.
+    g.top = 1000; scrolled(box); await settle();
+    expect(loads).toEqual([]);
+    g.top = 2300; scrolled(box); await settle();
+    expect(loads).toEqual([["t", false]]);
+    // The same rows and boundary are not asked for twice, however many scroll events or layout passes.
+    g.top = 2310; scrolled(box); resize(box); await settle();
+    expect(loads).toHaveLength(1);
+  });
+
+  it("reads the latest part in one step for a reader who is at the very end", async () => {
+    const { box, g, loads } = await reopened({ state: "available" });
+    g.top = 2600; resize(box); await settle();
+    expect(loads).toEqual([["t", true]]);
+  });
+
+  it("does not read again after a failed read: it says so with Retry, which reads once", async () => {
+    const { box, g, strip, loads } = await reopened({ state: "failed", reason: "storage_unavailable" });
+    g.top = 2600; resize(box); await settle();
+    expect(loads).toEqual([]);
+    expect(strip.textContent).toContain("Newer conversation could not be read.");
+    [...strip.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === "Retry")!.click();
+    expect(loads).toEqual([["t", undefined]]);
+  });
+});
+
 // The pill's band showed in the dock, whose height is the feed's bottom clearance: each time Latest came or went the end moved
 // by the band's height, so the reader who had just reached it was no longer there.
 it("lays the follow pill's band over the feed above the dock, out of the dock's flow and clear of the feed's scrollbar", () => {

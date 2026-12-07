@@ -315,6 +315,46 @@ pub(crate) fn conflicting_outputs(
     Ok(outputs)
 }
 
+/// Declared outputs this assignment asked to publish, was refused (another node owns
+/// them) and still does not own. Empty when nothing was refused or the binding has since
+/// moved to the assignment's node.
+pub fn unresolved_ownership_refusal(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+) -> CoreResult<Vec<Output>> {
+    let mut conflicts = conflicting_outputs(db, task, assignment)?;
+    if conflicts.is_empty() {
+        return Ok(conflicts);
+    }
+    let node: Option<(i64, String)> = db
+        .query_row(
+            "SELECT n.revision,n.node_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+             WHERE n.task_id=? AND n.assignment_ref=? AND n.revision=t.revision AND n.stage='execution'",
+            (task, assignment),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((revision, node)) = node else {
+        return Ok(Vec::new());
+    };
+    let owned = assigned_outputs(db, task, revision, &node)?.unwrap_or_default();
+    conflicts.retain(|output| !owned.contains(output));
+    Ok(conflicts)
+}
+
+/// The blocker the runtime records for a repair that was refused the typed output it was
+/// scheduled to replace: another node owns it, so only the coordinator can rebind it.
+pub fn ownership_blocker(outputs: &[Output]) -> Value {
+    let names: Vec<String> = outputs
+        .iter()
+        .map(|o| format!("{} v{}", o.name, o.version))
+        .collect();
+    json!({"kind":"other_role_work","detail":format!(
+        "Publication of the declared output {} was refused because another execution node owns it; the coordinator must bind it to its producer.",
+        names.join(", "))})
+}
+
 pub fn check_output_set(owned: &[Output], artifacts: &Value, complete: bool) -> CoreResult<()> {
     let mut present = HashSet::new();
     for entry in artifacts

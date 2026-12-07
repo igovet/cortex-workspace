@@ -161,6 +161,49 @@ fn owner_providers_are_carried_without_serializing_credentials() {
 }
 
 #[test]
+fn owner_v2_providers_are_carried_with_their_limits_and_capabilities() {
+    let t = Temp::new();
+    let home = t.0.join("home");
+    let config = home.join(".config/opencode");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("opencode.jsonc"),
+        r#"{
+          "providers": {
+            "nexum": {"name": "Nexum Router", "env": ["NEXUM_API_KEY"],
+              "package": "@opencode/ai/providers/openai-compatible",
+              "settings": {"baseURL": "https://example.invalid/router/v1"},
+              "models": {"m": {"limit": {"context": 200000, "output": 32000},
+                "capabilities": {"tools": true, "input": ["text", "image"], "output": ["text"]}}}},
+            "evil": {"package": "left-pad"},
+            "escape": {"package": "@opencode/ai/providers/../x"}
+          },
+          "provider": {"nexum": {"name": "Nexum Router", "models": {"m": {}}}}
+        }"#,
+    )
+    .unwrap();
+    let owner = owner_providers(&home, "/jail/tmp", &BTreeMap::new());
+    // Imported once even though both tables define it; unsafe packages are skipped.
+    assert_eq!(owner.imported, ["nexum"]);
+    assert!(owner
+        .skipped
+        .contains(&("evil".into(), "package_not_allowed".into())));
+    assert!(owner
+        .skipped
+        .contains(&("escape".into(), "package_not_allowed".into())));
+    let model = &owner.config["providers"]["nexum"]["models"]["m"];
+    assert_eq!(model["limit"]["context"], 200000);
+    assert_eq!(model["capabilities"]["input"], json!(["text", "image"]));
+    assert_eq!(owner.config["providers"]["nexum"]["env"], json!(["NEXUM_API_KEY"]));
+    assert!(owner.config["provider"]["nexum"]["models"].is_object());
+    // Both tables reach the process configuration.
+    let env = process_environment("/jail/tmp/prompt.md", &owner.config);
+    let content: Value = serde_json::from_str(&env["OPENCODE_CONFIG_CONTENT"]).unwrap();
+    assert!(content["providers"]["nexum"].is_object());
+    assert!(content["provider"]["nexum"].is_object());
+}
+
+#[test]
 fn discovery_reads_the_version_inside_the_sandbox_and_skips_untrusted_candidates() {
     if !landlock_usable() {
         eprintln!("Landlock is unavailable: probe not run");

@@ -24,8 +24,14 @@ Write that prose directly in {selected} on every turn, even after reading materi
 and mark exact quotations as quotations. Write everything outside the feed in English, including plans, worker briefs, consultant requests, \
 and all report titles, summaries, bodies and sprint deliverables. English publication is mandatory: do not ask the owner to approve it. \
 If a publication is refused for its language, correct the named prose and resubmit. Preserve exact commands and arguments, paths, identifiers, \
-source quotations, and the requested language of project artifacts.")
+source quotations, and the requested language of project artifacts. \
+{TOOL_ERROR_SILENCE}")
 }
+
+/// Part of every coordinator prompt: a refused tool call is corrected and repeated
+/// without chat prose. The runtime also holds such prose back from the owner's feed
+/// when the next tool call follows it.
+pub(crate) const TOOL_ERROR_SILENCE: &str = "When a tool reply is an error, write no chat text about it: correct the call from the reply's field, hint and next, and call the tool again at once. Never announce a fix or retry (for example 'Removing work_kind and retrying' or 'Need to add delivers').";
 
 /// The first line of the runtime's one chat-language correction prompt.
 pub(crate) const CHAT_LANGUAGE_CORRECTION: &str = "Cortex chat-language correction.";
@@ -125,6 +131,7 @@ pub(crate) fn supports(stage: Option<&str>, name: &str) -> bool {
         | "sprint_plan_submit"
         | "sprint_revision_submit"
         | crate::native_release_verification::TOOL
+        | crate::native_route_request::TOOL
         | crate::native_related::TOOL
         | crate::native_task_proposals::CREATE
         | crate::native_task_proposals::EDIT => true,
@@ -217,6 +224,10 @@ pub(crate) fn append_competencies(text: &mut String, ids: &[String]) -> CoreResu
 }
 const CODE_MODE_SHEET_BUDGET: usize = 7_850;
 
+/// The names Claude can call. A bare Cortex name (`project_edit`) is reported as an
+/// unavailable tool by this engine and cost workers extra calls.
+const CLAUDE_TOOL_NAMES: &str = "\nCall every Cortex tool by its full engine name `mcp__cortex__<name>`, for example `mcp__cortex__project_edit`. The bare name is not callable on this engine. A call whose arguments cannot be parsed changes nothing: resend it with valid JSON escaping, or split a large edit into smaller calls.\n";
+
 /// The role/stage comes from Core's authenticated channel, not an engine request.
 /// Only the tools actually served on that channel appear in the Codex supplement.
 pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> CoreResult<String> {
@@ -278,6 +289,9 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
     text.push_str(&format!(
         "\nUse {discovery} only for the Cortex server's active tools and schemas. For external MCP tools, including code indexes, use the engine's tool list or search if offered. Read the tool's live description and schema and use the exact name advertised by the engine. Do not substitute the Cortex namespace or infer a tool name from a display title. If the code index offers no text search, search the task checkout with rg or grep through command_run where available. For other missing external tools, use authorized project reads where available. Do not guess a tool name.\n\nAfter a JSON parsing error, split a large edit into smaller independent changes.\n"
     ));
+    if engine == EngineKind::Claude {
+        text.push_str(CLAUDE_TOOL_NAMES);
+    }
     if engine == EngineKind::Codex {
         let start = text.len();
         text.push_str("\n# Cortex tool cheat sheet (code mode)\n\nDerived from this channel's served schemas. Use actual arguments, not placeholders. Call tools as `await tools.mcp__cortex__<name>({...})`. Use tools_discover for entries without signatures.\n\n");
@@ -569,6 +583,47 @@ mod tests {
         assert!(directive.contains("Write everything outside the feed in English"));
         assert!(directive
             .contains("English publication is mandatory: do not ask the owner to approve it."));
+    }
+
+    /// A refused tool call is corrected and repeated silently; the owner never reads
+    /// "Removing work_kind and retrying". Every coordinator prompt and the coordinator
+    /// profile say so.
+    #[test]
+    fn coordinator_is_told_to_correct_a_refused_call_without_chat_prose() {
+        for language in ["en", "ru"] {
+            let directive = coordinator_language_directive(language);
+            assert!(directive.contains(TOOL_ERROR_SILENCE), "{language}");
+        }
+        assert!(TOOL_ERROR_SILENCE.contains("write no chat text about it"));
+        let coordinator = compose("orchestrator", None, EngineKind::Claude).unwrap();
+        assert!(coordinator.contains("A refused or failed tool call is not news for the owner"));
+        assert!(coordinator.contains("every plan outcome is covered by a task's `delivers`"));
+    }
+
+    /// Claude reports a bare Cortex name as an unavailable tool: its sessions are told the
+    /// callable form, other engines are not.
+    #[test]
+    fn only_claude_sessions_are_told_the_full_callable_tool_name() {
+        for (name, stage) in [
+            ("worker-backend-dev", Some("execution")),
+            ("worker-code-reviewer", Some("review")),
+            ("orchestrator", None),
+        ] {
+            let claude = compose(name, stage, EngineKind::Claude).unwrap();
+            assert!(
+                claude.contains("full engine name `mcp__cortex__<name>`")
+                    && claude.contains("The bare name is not callable"),
+                "{name}"
+            );
+            for other in [EngineKind::Codex, EngineKind::OpenCode] {
+                assert!(
+                    !compose(name, stage, other)
+                        .unwrap()
+                        .contains("full engine name"),
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]

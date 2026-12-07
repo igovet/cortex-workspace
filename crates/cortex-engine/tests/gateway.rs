@@ -415,6 +415,45 @@ async fn private_broker_relay_secret_free_and_revocation() {
     drop(reader);
     b.shutdown().await.unwrap();
 }
+/// A relay whose broker is gone ends at once, even while the engine keeps the
+/// relay's stdin open and waits for its reply. Left running, the relay would wait
+/// for the engine to close that pipe, and the engine for the relay: after a service
+/// crash the engine process would never exit and recovery would hold its task.
+#[tokio::test]
+async fn relay_exits_when_its_broker_goes_away_while_the_engine_holds_its_stdin() {
+    use tokio::io::AsyncBufReadExt;
+    let c = core();
+    let g = Arc::new(Gateway::new(c.clone(), credentials()));
+    let b = Broker::new(&std::env::temp_dir(), g).unwrap();
+    b.bind_engine(std::process::id()).unwrap();
+    let mut relay = tokio::process::Command::new(env!("CARGO_BIN_EXE_cortex-mcp-relay"))
+        .arg(b.endpoint())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = relay.stdin.take().unwrap();
+    let mut stdout = BufReader::new(relay.stdout.take().unwrap());
+    // One round trip proves the relay is connected before the broker goes away.
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+        .await
+        .unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut line))
+        .await
+        .expect("relay reply")
+        .unwrap();
+    assert!(line.contains("\"result\""), "{line}");
+    b.shutdown().await.unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(10), relay.wait())
+        .await
+        .expect("the relay outlived its broker while its stdin stayed open")
+        .unwrap();
+    assert!(status.success(), "{status:?}");
+    drop(stdin);
+}
 #[tokio::test]
 async fn fake_engine_launches_real_stdio_relay_into_bound_gateway() {
     use cortex_engine::{

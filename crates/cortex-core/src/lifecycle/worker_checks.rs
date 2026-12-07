@@ -1,7 +1,10 @@
 //! Worker check history is evidence, not a model-provided certification.
 //! Parity reference: delegation/evidence.py current_outcomes/accept_checks.
 use super::{
-    completion::{diagnostic_exit, trivial_command, unproved_inline_shell},
+    completion::{
+        compound_checks, compound_checks_diagnostic, diagnostic_exit, trivial_command,
+        unproved_inline_shell,
+    },
     probe_correction,
 };
 use crate::{CoreError, CoreResult};
@@ -396,6 +399,37 @@ pub fn work_set_record(db: &Connection, task: &str, reference: &str) -> CoreResu
         && v["started_event"].is_i64();
     Ok(valid.then_some(v))
 }
+/// The retained work-set observation of `reference` for diagnostics only: the
+/// recorded scope and whether it was stable across the run, even when it no longer
+/// qualifies as a binding. Never evidence by itself; `work_set_record` and
+/// `work_set_binding` remain the only way to verify a check.
+pub fn work_set_observation(
+    db: &Connection,
+    task: &str,
+    reference: &str,
+) -> CoreResult<Option<Value>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='NATIVE_CHECK_WORK_SET'
+             AND json_extract(payload_json,'$.ref')=? ORDER BY id LIMIT 1",
+            (task, reference),
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let v: Value = serde_json::from_str(&raw)?;
+    let scope: Vec<&str> = v["work_set"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if scope.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(json!({"scope":scope,"stable":v["stable"] == true
+        && v["start_digest"] == v["end_digest"]})))
+}
 /// Whether this assignment's own tools wrote a path outside `work_set` after the
 /// run started: that later work is not what the check ran against.
 pub fn wrote_outside_after(
@@ -716,8 +750,23 @@ pub fn evaluate_with_review(
                     assess(&c, runs, digest, false).strength
                 });
                 if c["outcome"] == "unverified" {
-                    c["blocker"] =
-                        json!(format!("Runtime kept this passed claim unverified: {gap}."));
+                    // A compound shell script is several checks in one receipt: name
+                    // them and show the split instead of the bare gap.
+                    let compound = (gap == "trivial_command")
+                        .then(|| {
+                            let run = &runs[a.run?];
+                            let argv: Vec<String> =
+                                serde_json::from_value(run.receipt["argv"].clone()).ok()?;
+                            compound_checks(&argv)
+                        })
+                        .flatten();
+                    c["blocker"] = json!(match compound {
+                        Some(checks) => format!(
+                            "Runtime kept this passed claim unverified: {gap}; {}.",
+                            compound_checks_diagnostic(&checks)
+                        ),
+                        None => format!("Runtime kept this passed claim unverified: {gap}."),
+                    });
                 }
             }
         } else if check["outcome"] == "failed" && a.strength == "verified" {
@@ -1081,6 +1130,28 @@ pub fn open_items(evaluated: &[Value], runs: &[Run]) -> Vec<String> {
                                     .join(", ")
                             })
                             .filter(|paths| !paths.is_empty())
+                    })
+                    .or_else(|| {
+                        // A retained observation that no longer binds is stale, not
+                        // missing: say which, so the worker investigates the right thing.
+                        runs.iter()
+                            .find(|r| r.reference() == reference)
+                            .and_then(|r| r.receipt.get("work_set_observation"))
+                            .and_then(|o| {
+                                let paths = o["scope"]
+                                    .as_array()?
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                (!paths.is_empty()).then(|| {
+                                    if o["stable"] == true {
+                                        format!("{paths} (recorded and stable during the run, but stale now: files in it, or files this assignment wrote outside it, changed after the run)")
+                                    } else {
+                                        format!("{paths} (recorded, but its files changed while the command ran)")
+                                    }
+                                })
+                            })
                     })
                     .unwrap_or_else(|| {
                         "no work-set scope was recorded for this receipt".to_owned()
@@ -2125,6 +2196,21 @@ mod tests {
             scoped_items[0].contains("Do not rerun the same command"),
             "{scoped_items:?}"
         );
+        // A retained work-set observation that no longer binds is stale (or changed
+        // while the command ran), never reported as missing; absent evidence stays missing.
+        let mut observed = good.clone();
+        observed.receipt["revision_digest"] = json!("b".repeat(64));
+        let none = items(&[check("passed", "good")], &[observed.clone()]);
+        assert!(none[0].contains("no work-set scope was recorded"), "{none:?}");
+        observed.receipt["work_set_observation"] =
+            json!({"scope":["packages/ui/**"],"stable":true});
+        let stale = items(&[check("passed", "good")], &[observed.clone()]);
+        assert!(stale[0].contains("packages/ui/** (recorded and stable during the run, but stale now"), "{stale:?}");
+        assert!(!stale[0].contains("no work-set scope was recorded"), "{stale:?}");
+        observed.receipt["work_set_observation"] =
+            json!({"scope":["packages/ui/**"],"stable":false});
+        let moving = items(&[check("passed", "good")], &[observed]);
+        assert!(moving[0].contains("changed while the command ran"), "{moving:?}");
         let mut late = run("late", 3, 1, json!(["npm", "test"]), "again");
         late.receipt["tool_call_ref"] = json!("late");
         assert!(
@@ -2318,6 +2404,42 @@ mod tests {
         assert!(!resolved(
             &evaluate_pair(&[check("failed", "bad")], &runs).unwrap()[0]
         ));
+    }
+    /// Two checks chained in one inline shell run (a type check and a test run joined
+    /// by `&&`) leave a passed claim unverified, and its blocker names both checks and
+    /// shows the split instead of the bare `trivial_command` gap. Split runs, each
+    /// cited on its own check, verify.
+    #[test]
+    fn a_compound_shell_receipt_names_its_checks_and_the_split() {
+        let compound = run(
+            "both",
+            1,
+            0,
+            json!(["bash", "-c", "npx tsc --noEmit && npx vitest run"]),
+            "passed",
+        );
+        let out = evaluate_pair(&[check("passed", "both")], &[compound]).unwrap();
+        assert_eq!(out[0]["outcome"], "unverified");
+        assert_eq!(out[0]["evidence_gap"], "trivial_command");
+        let blocker = out[0]["blocker"].as_str().unwrap();
+        assert!(blocker.contains("trivial_command"), "{blocker}");
+        assert!(blocker.contains("`npx tsc`, `npx vitest`"), "{blocker}");
+        assert!(blocker.contains("one argv per check"), "{blocker}");
+        // A single trivial command keeps the bare gap text.
+        let echo = run("e", 1, 0, json!(["echo", "ok"]), "passed");
+        let out = evaluate_pair(&[check("passed", "e")], &[echo]).unwrap();
+        assert_eq!(
+            out[0]["blocker"],
+            "Runtime kept this passed claim unverified: trivial_command."
+        );
+        // Split runs verify each check on its own receipt.
+        let runs = vec![
+            run("tsc", 1, 0, json!(["npx", "tsc", "--noEmit"]), "passed"),
+            run("vitest", 2, 0, json!(["npx", "vitest", "run"]), "passed"),
+        ];
+        let out =
+            evaluate_pair(&[check("passed", "tsc"), check("passed", "vitest")], &runs).unwrap();
+        assert!(out.iter().all(|c| c["outcome"] == "passed" && c["evidence_strength"] == "verified"));
     }
     #[test]
     fn inline_shell_rerun_closes_failed_history_but_never_proves_a_pass() {

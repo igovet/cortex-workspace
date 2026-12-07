@@ -45,6 +45,16 @@ export function nearEdge(box: HTMLElement, edge: Element | null | undefined, top
 }
 
 /**
+ * The same rule for a feed's far end, where newer rows lie that are not read yet (a conversation reopened where it was left):
+ * whether `edge`, the line just below the last drawn row, is within `edgeReach` below the reader's viewport. An edge farther
+ * below is not read; one on screen or above it is read now. One rectangle per call.
+ */
+export function nearEnd(box: HTMLElement, edge: Element | null | undefined) {
+  if (!edge || !box.clientHeight) return false;
+  return edge.getBoundingClientRect().top < box.getBoundingClientRect().bottom + edgeReach(box.clientHeight);
+}
+
+/**
  * Draws rows held above the drawn ones in steps until `hidden` is none: a page of rows drawn at once (and its Markdown) took
  * one long frame. Drawing starts in a microtask (outside any reactive update, before the engine paints) and goes on while it
  * has taken less than `BUDGET_MS` of this frame, then continues in the next frames; each step's own time sets the next

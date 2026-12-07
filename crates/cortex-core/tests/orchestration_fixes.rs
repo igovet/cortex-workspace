@@ -1446,6 +1446,127 @@ fn repeated_coverage_refusals_record_the_review_with_unread_files_disclosed() {
     assert_eq!(unread["paths"], json!(["src/generated.rs", "src/lib.rs"]));
 }
 
+/// A high-risk review whose required files stayed unread after the bounded coverage
+/// refusals was recorded as an approval and opened verification, with the unread
+/// files only disclosed as limits. The same result is now recorded as INCOMPLETE
+/// naming the unread files: it never reaches verification, a follow-up review slice
+/// is scheduled for exactly those files, and the lineage's earlier refusals do not
+/// excuse them again in that slice. An approval whose required files were all read is
+/// unaffected (`an_unrelated_change_never_rebinds_or_invalidates_a_task_file_review`).
+#[test]
+fn an_approval_with_required_files_still_unread_is_recorded_incomplete_and_never_verifies() {
+    let (_p, s, e, _o, packet) = attributed_review(generated());
+    for n in 0..2 {
+        s.write(|db| {
+            event_tx(
+                db,
+                "t",
+                "WORKER_RESULT_REFUSED",
+                json!({"assignment_ref":"ar","code":"review_file_coverage_required","n":n,
+                    "missing":["src/generated.rs (current complete read is missing or stale)",
+                               "src/lib.rs (current complete read is missing or stale)"]}),
+            )
+        })
+        .unwrap();
+    }
+    // The bounded refusals are exhausted, so the result is accepted for recording.
+    approve(&s, &e).unwrap();
+    let recorded: Value = s
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT result_json FROM runtime_nodes WHERE node_id='_review_1'",
+                [],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .map(|raw| serde_json::from_str(&raw).unwrap())
+        .unwrap();
+    assert_eq!(recorded["verdict"], "INCOMPLETE", "{recorded}");
+    assert_eq!(recorded["reviewer_verdict"], "APPROVE");
+    assert_eq!(recorded["review_partial_coverage"], true);
+    let gap = &recorded["not_covered"][0];
+    assert_eq!(gap["blocker"], "tool_unavailable");
+    let reason = gap["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("src/generated.rs") && reason.contains("src/lib.rs"),
+        "{reason}"
+    );
+    let count = |kind: &str| {
+        s.read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE type=?",
+                [kind],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap()
+    };
+    assert_eq!(count("REVIEW_PARTIAL_COVERAGE"), 1);
+    // The task does not advance to verification; a follow-up slice is scheduled.
+    s.write(|db| review::advance_tx(db, "t")).unwrap();
+    assert_ne!(state(&s), TaskState::Verifying.as_str());
+    assert_eq!(count("REVIEW_RERUN"), 1);
+    // The follow-up slice must read the files the first review left unread, although
+    // the lineage's refusals settled them for the first review.
+    s.write(|db| {
+        bind(db, "_review_2", "ar2", "xr2", "cr2")?;
+        db.execute("UPDATE trusted_channels SET assignment_id='ar2' WHERE channel_id='cr2'", [])?;
+        let mut slice = packet.clone();
+        slice.as_object_mut().unwrap().remove("review_binding");
+        event_tx(
+            db,
+            "t",
+            "REVIEW_PACKET",
+            json!({"assignment_ref":"ar2","node":"_review_2","packet":slice,"binding":{"kind":"checkout"}}),
+        )
+    })
+    .unwrap();
+    let missing = |assignment: &str| -> Vec<String> {
+        s.read(|db| review_coverage_missing_tx(db, "t", assignment, &json!({"verdict":"APPROVE"})))
+            .unwrap()
+            .iter()
+            .map(|m| m["path"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(missing("ar").is_empty(), "settled for the first review");
+    assert_eq!(missing("ar2"), ["src/generated.rs", "src/lib.rs"]);
+}
+
+/// Required changed files beyond the packet's individual list are a coverage gap
+/// too once the task's own files are known: the approval is recorded INCOMPLETE and
+/// the follow-up slice lists the files no earlier review read first. A count of
+/// unattributed changes beyond the list stays a disclosed limit only.
+#[test]
+fn an_approval_with_required_files_beyond_the_list_is_not_recorded_as_approved() {
+    let hash = "c".repeat(64);
+    let (_p, s, e) = review_with_packet(
+        json!({"files":[{"path":"src/a.rs","change":"modified","by":["n"],"required":true,
+        "current_sha256":hash}],"total":4,"complete":true,"attribution_complete":true,"required":4,
+        "more":{"count":3,"required":3,"by_folder":[{"folder":"gen","files":3}]}}),
+    );
+    read_completely(&s, "src/a.rs", &hash);
+    approve(&s, &e).unwrap();
+    let recorded: Value = s
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT result_json FROM runtime_nodes WHERE node_id='_review_1'",
+                [],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .map(|raw| serde_json::from_str(&raw).unwrap())
+        .unwrap();
+    assert_eq!(recorded["verdict"], "INCOMPLETE", "{recorded}");
+    assert_eq!(
+        recorded["not_covered"][0]["item"],
+        "Required changed files beyond the review list"
+    );
+    assert!(recorded["not_covered"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("3 required changed files"));
+}
+
 /// A later review round need not re-read a file an earlier completed review of
 /// the task read at the same bytes (owner store 2026-11-22: every fix round
 /// re-required ~80 unchanged files and the review hit its cycle limit). A file

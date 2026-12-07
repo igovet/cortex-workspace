@@ -36,6 +36,39 @@ owner tasks would require a separate policy across tasks.
 
 ### Host memory and heavy commands
 
+A kernel OOM kill of a child must not stop the service: both shipped user units set
+`OOMPolicy=continue`. Supervised commands and engines run in their own transient scopes
+(see below). A runtime-run verification command is confined by Landlock in its own
+`pre_exec`, which `systemd-run` cannot wrap, so it gets a budgeted transient *slice*
+instead: the runtime asks the user manager for `cortexverify<service pid>x<n>.slice` with
+`MemoryMax` (70% of RAM), `MemoryHigh`, no swap and a low CPU weight, and the child moves
+itself into the slice's cgroup in `pre_exec` through a `cgroup.procs` descriptor opened
+before the fork (a write to an open descriptor is not subject to the child's Landlock
+ruleset). Every descendant stays in the slice. The memory granted to all active slices
+together is capped at 80% of RAM (a slice never gets less than a 10% floor), so the
+control service keeps headroom. When the kernel OOM-kills a process in the slice, the
+command settles alone: its receipt says `failure: command_out_of_memory` (incomplete, with
+the peak and the budget in stderr), the service keeps its PID, and the runtime treats it
+as a host condition (`out_of_memory`: one rerun, then the environment wait) instead of
+replanning the work. The slice is bound to the service unit, killed with `cgroup.kill`
+and stopped when the command ends, and slices of a service that was killed are removed at
+the next start. Without a user manager, a delegated cgroup or the memory controller the
+command runs unbudgeted, as before, with its `oom_score_adj` raised to 800 so the kernel
+takes it before the service's processes.
+
+On SIGTERM or Ctrl-C the service first kills every budgeted slice (kernel writes only),
+then runs the orderly stop under a 20-second bound (the units use `TimeoutStopSec=30s`);
+what the bound does not finish is recovered from the store at the next start, so a slow
+step can no longer hold the service until SIGKILL.
+
+Starting a new budgeted slice also yields to memory pressure: while the launch-admission
+observations below (PSI stalls, the quiet window after one, and the heavy-command
+`MemAvailable` floor) report pressure, the verification waits up to 30 seconds
+(`SLICE_HEADROOM_WAIT`) polling every 500 ms, then starts anyway, so verification can never
+wait forever on a busy host and the slice's own limit still applies. The wait ends early
+when the command is cancelled, and a wait is recorded on the receipt as `memory_wait`
+(`waited_ms`, last `reason`). Not verified against an installed Release service.
+
 Before starting an orchestration engine (including coordinators, workers and
 reviewers), a brokered command or a verification command, the runtime samples
 Linux `/proc/meminfo` and, when available, `/proc/pressure/memory`. It delays
@@ -65,6 +98,11 @@ or missing budget metrics leave one slot when memory admission allows it.
 The slots are shared across projects and Cortex processes for the same
 Linux user in the same network namespace. When the budget falls, active
 commands keep their slots and new commands wait for capacity.
+
+A process that must not share those slots, such as a test process that starts its own
+service next to a running one, sets `CORTEX_RESOURCE_NAMESPACE` to a name of letters,
+digits, `.`, `-` and `_` (at most 64 characters). Its service then uses its own slots,
+while the memory and pressure checks still apply. An empty or malformed value is ignored.
 
 Set `CORTEX_HEAVY_COMMAND_AUTO_MAX` from one to eight to change the ceiling while retaining automatic sizing. For example, a ceiling of eight allows six commands on a quiet host with 24 available logical CPUs and at least 24 GiB of headroom above the memory floor.
 
@@ -318,6 +356,27 @@ Every structural gate passed; none compared the result with the goal.
   or not done is refused (`final_outcomes_required`, `completion_goal_not_met`), so
   the task completes only when it is reported done, after the owner's answer to a
   question, or by the owner's close as is.
+- **Repair plans carry approved outcomes forward.** A repair or follow-up plan
+  does not have to list every earlier outcome in a task's `delivers`. The latest
+  independent review of the plan in force, when it approved and reported an outcome
+  delivered in its `goal_coverage`, makes that outcome available for carry-forward.
+  The coordinator sees the exact pairs in `plan_summary.carry_forward_available` and
+  in the `carry_forward_available` field of a `plan_outcome_uncovered` refusal, and
+  names each in `plan.carried_outcomes` as `{id, report_ref}`. Acceptance binds every
+  entry to the retained records: the report must be the published report of that
+  review, bound to its digest, and the review must be the latest completed review of
+  the plan in force with verdict `APPROVE`; anything else is refused
+  (`plan_carry_forward_unbound`), so nothing is carried on an absent or unpublished
+  review and an old receipt cannot be replayed once a newer revision exists. An
+  outcome is carried, delivered by a task or deferred, never two of them
+  (`plan_carry_forward_conflict`; a malformed entry is `invalid_plan_carry_forward`).
+  The stored plan keeps the runtime's own record of each entry (`report_digest`,
+  `review_node`, `plan_revision`). A carried outcome stays part of the goal: the new
+  revision still needs its own independent review and the final verification, which
+  judge every outcome, so carry-forward only removes the false delivery claims from a
+  narrow repair node. A steering amendment keeps or releases carried outcomes (a task
+  that starts delivering one releases it) and can never add one. A revision that has
+  no completed approving review of its own offers nothing to carry.
 - **Plan refusals name the item.** `plan_outcome_uncovered`, `plan_outcome_unknown`,
   `plan_outcome_deferral_conflict` and `plan_outcome_deferral_reason_required` reply
   with the items to fix: `uncovered` (outcomes no task delivers and the plan does not
@@ -667,7 +726,22 @@ receipts of each attempt stay in the retained output as diagnostics. If the
 wait longer: it asks the owner one question itself, with no model call, in the
 task's language, naming the command and the reason in plain words, with the
 answers of the loop question (`retry_now`, `other_approach`, `accept_unverified`,
-`retry_later`; the task waits in WAITING_USER). Retry now or later lets the
+`retry_later`; the task waits in WAITING_USER). When the recovery limit is a review or
+verification stop (`review_*`, `verification_failed`), the question text also carries
+the work-level description of the stop notice: the reviewer's words, the remaining
+findings and the exact review report ID, and the `USER_QUESTION_REQUESTED` event
+carries the same `explanation`, `headline` and report `targets` bound to the task
+revision, so the owner never chooses without seeing what is left.
+When an independent review reports a defect whose files no current repair node covers,
+the `review_findings_scope` refusal tells the reviewer to keep it as a finding with
+`cross_cutting: true`; the runtime then retains the complete finding and asks the
+coordinator to replan, and the same conservative fallback applies after the bounded
+correction window. The runtime keeps a bounded copy of the repair findings (node, files,
+fix) of a scope-refused review submission with the refusal record. When the accepted
+resubmission of the same attempt no longer covers one of those files by any finding,
+the runtime carries the dropped finding forward as a `cross_cutting` finding and
+records a `Review finding carried forward` runtime limit on the result, so a defect
+never survives only in the review summary. Retry now or later lets the
 coordinator resubmit the same verification, whose rechecks start again; another
 approach lets it change the verification procedure with `verification_submit`
 (for example a check that needs a loopback service the verifier sandbox cannot
@@ -696,7 +770,11 @@ the reviewed bytes changed is settled the same way and binds a fresh review,
 whether or not its exit was observed. Every `VERIFICATION_FAILED` carries a
 `failure_key` (each failing command's argv, exit code and a digest of its
 normalized output tail), equal for the same failure on any run, which the strategy
-ladder uses to recognize a repeated failure. A coordinator's `verification_submit`
+ladder uses to recognize a repeated failure; it also carries `failure_scenarios`, the
+failing test or stable marker per command, and the second failure of one scenario owes a
+read-only diagnosis before another fix (see
+[repeated failing scenario](../orchestration/index.md#repeated-failing-scenario-diagnosis-before-the-next-fix)).
+A coordinator's `verification_submit`
 may resubmit the identical commands once with nothing changed (one rerun of a
 possibly flaky check); again, with no project write, no worker or outside command,
 no owner input and no new plan since, it is refused `verification_unchanged`.
@@ -837,7 +915,24 @@ observation uses (paths, index, ignored directories, ignored files) keeps up to 
 two minutes, and a listing past the byte bound is never cut short into a smaller project:
 the ignored-files listing then leaves the ignored digest unobserved, and any other listing
 refuses with `project_unobservable_too_many_paths` (a nested checkout's is recorded as
-unobserved and sets `incomplete`). The observation also covers the dirty state of
+unobserved and sets `incomplete`). A project folder in no Git repository is walked
+instead, and more than 300,000 entries refuses the same way. The owner's question for
+that stop offers `Set up Git: initialize Git here, ignore generated folders, then
+re-check once`. That answer authorizes one runtime-owned action before the re-check:
+the service runs `git init` in the verified folder when it is in no repository, appends
+anchored rules for generated folders (`node_modules`, `target`, `.venv`, `venv`,
+`__pycache__`, `.tox`, `.pytest_cache`, `.mypy_cache`, `.gradle`, `.next`, `.nuxt`,
+`.cache`, and `build` or `dist` holding at least 1,000 entries) to the repository's
+`info/exclude` (no tracked file changes, so no `.gitignore` is written), and observes
+the folder again. Heavy folders are decided by rule too, never by another question:
+a directory the project's `.gitignore` already matches needs no rule (Git decides; it
+is also not counted toward its parent's size), and any other directory that holds no
+tracked file, no nested checkout and at least 20,000 entries over all levels
+(`HEAVY_FOLDER`) is ignored the same way, as the smallest such directory (a parent only
+when its remaining content is that large; the project folder itself never). The action records `PROJECT_GIT_SETUP` once per stop (`stop_event`,
+`initialized`, `ignored`, `heavy`, `gitignored`, or `reason` when it failed), so a repeated request changes
+nothing and a failed setup continues to the re-check, which asks again with a fresh
+count. A folder inside another repository gets no rules (`skipped`). The observation also covers the dirty state of
 every submodule and nested repository (tracked changes, untracked files; recursively to four
 levels) and empty directories, which Git does not track. A nested checkout that cannot be
 observed sets `incomplete`. The `EXECUTION_BASELINE` receipt records `metadata_only`,
@@ -888,3 +983,11 @@ dispatch through verdict publication, verification and completion; a
 `REVIEW_NOT_REQUIRED` record binds its observed digest the same way. See
 [verification status](../../project/verification.md) for automated recovery test coverage.
 No unsupported reconnect or absent observation is treated as successful recovery.
+
+### Web UI presentation notes
+
+- A paused task keeps the pause icon in the sidebar and is not counted in the project's Needs you badge; only a real question or permission shows the question icon.
+- A tool row with no command, path or report shows the tool name after its icon in the conversation, worker activity and work details; the name is hidden visually only when a target is shown.
+- Hover highlights in the work-details evidence lists are inset from the separator lines, a worker activity view never adds a second dock scrollbar, and report dialogs allow text selection and copying.
+- The task plan is shown with the conversation, not in Work details: a Plan button in the bar just above the composer reads its progress (`done/total`, with `Plan rN, X of Y done` as its accessible name) and never covers a message or the Latest control. It opens a list of the steps with their state; a step opens a dialog with its whole objective, scope, dependencies (named by step number), state, role and, once finished, the worker's result. The service sends each plan node's full objective, scope and dependencies (no preview clip), and the dialog body scrolls and allows selection and copying. The plan expansion in the feed opens the same dialog.
+- In Work details, Current workers is always the last block, below the folds and any write denials, so a running command appearing or ending under a worker does not move the content above it.

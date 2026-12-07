@@ -38,6 +38,7 @@ const DELETIONS: &[&str]=&[
 "DELETE FROM fallback_consent_records WHERE task_id=?",
 "DELETE FROM observability_events WHERE task_id=?",
 "DELETE FROM usage_records WHERE task_id=?",
+"DELETE FROM routing_outcomes WHERE task_id=?",
 "DELETE FROM large_outputs WHERE task_id=?",
 "DELETE FROM candidate_staging WHERE task_id=?",
 "DELETE FROM check_requests WHERE task_id=?",

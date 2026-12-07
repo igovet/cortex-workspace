@@ -797,6 +797,40 @@ pub fn record_language_tx(db: &rusqlite::Transaction<'_>, task: &str) -> CoreRes
 
 /// The brief fields the runtime adds to an assignment: acceptance, constraints,
 /// predecessor reports, the report skeleton and worker question language.
+/// The runtime-provided baseline assertion helper, relative to the runtime root.
+pub const BASELINE_HELPER: &str = "scripts/expect-failure.sh";
+
+static RUNTIME_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// The service records the directory its runtime payload (including the baseline
+/// helper) lives in, so a baseline node's brief names an absolute, runnable path even
+/// when the project being worked on has no `scripts/` of its own. Set once at start.
+pub fn set_runtime_root(root: std::path::PathBuf) {
+    let _ = RUNTIME_ROOT.set(root);
+}
+
+fn baseline_helper_path() -> String {
+    RUNTIME_ROOT
+        .get()
+        .map(|root| root.join(BASELINE_HELPER))
+        .filter(|path| path.is_file())
+        .map_or_else(
+            || BASELINE_HELPER.to_owned(),
+            |path| path.to_string_lossy().into_owned(),
+        )
+}
+
+/// What a test-first baseline node's worker is told: the helper that turns the expected
+/// failure into a passing check, and what stays with the dependent nodes.
+pub fn baseline_guidance() -> Value {
+    let helper = baseline_helper_path();
+    json!({
+        "helper": helper,
+        "usage": format!("{helper} [--exit STATUS] --match TEXT [--match TEXT]... -- COMMAND [ARGS...]"),
+        "guidance": "This node is a test-first baseline: show the new regression failing before the source fix. Do not edit production code. Run the regression through the helper, naming the expected failing test and failure text with --match (and the exact exit status with --exit when known). The helper keeps the full output and exits 0 only when the run failed as named; it exits nonzero when the regression passes or fails differently. Cite that helper run, with its own receipt, as this node's passed check; a raw nonzero test run is not a passed check. Report the failing output in your report. The source fix and the later passing regression belong to the dependent nodes."
+    })
+}
+
 pub fn extras(
     db: &Connection,
     task: &str,
@@ -812,6 +846,13 @@ pub fn extras(
                 &crate::lifecycle::plan::node_routing(&plan, node),
             ) {
                 v["competency_decision"] = choice;
+            }
+            if plan["tasks"].as_array().is_some_and(|tasks| {
+                tasks
+                    .iter()
+                    .any(|n| n["id"] == node && n["test_first_baseline"] == true)
+            }) {
+                v["test_first_baseline"] = baseline_guidance();
             }
         }
         let reports = predecessor_reports(db, task, node)?;

@@ -26,12 +26,41 @@ for (const [engine, id, label] of models) {
 }
 config.surfaces.user_defaults.coordinator = { engine: "codex-acp", model: "astra", effort: "high", parameters: {} };
 
+// `?view=coordinator`: the task's Coordinator Auto control with a test-only catalogue and a resolved route. The data is
+// scripted here; no engine, account or service is involved, and the control's saves stop at the scripted transport.
+const coordinatorView = query.get("view") === "coordinator";
+const LUNA = routeIdOf("codex-acp", "gpt-6-luna");
+let autoChoice = { mode: "auto", strategy: "balanced", adaptiveEscalation: true };
+const savedSettings: unknown[] = [];
+if (coordinatorView) {
+  config.catalogue["codex-acp"].models = [
+    { id: "gpt-6-luna", routeId: LUNA, label: "6 Luna", efforts: ["low", "high"], observed: true },
+    { id: "gpt-6-sol", label: "6 Sol", efforts: ["high", "xhigh"], observed: true },
+  ];
+  config.surfaces.routing.engines["codex-acp"].enabled = ["gpt-6-luna", "gpt-6-sol"];
+  config.surfaces.routing.coordinatorModels = [{ engine: "codex-acp", model: "gpt-6-luna", tiers: { light: { min: "low", max: "high" } } }];
+  config.surfaces.auxiliary_models = { task_classification: { engine: "codex-acp", model: "gpt-6-luna", effort: "low" } };
+  config.surfaces.user_defaults.coordinator = { engine: "codex-acp", model: "gpt-6-luna", effort: "high", parameters: {} };
+}
+/** The runtime's Adaptive Auto record of the scripted task, as the service reports it on the task. */
+const resolvedRoute = () => ({
+  ...autoChoice,
+  resolution: {
+    source: "auto", strategy: autoChoice.strategy,
+    classification: { intent: "debugging", confidence: 0.92, reason_codes: ["performance_investigation", "cross_module"], origin: "llm" },
+    difficulty: { tier: "deep", target_effort: "high", capped: false },
+    selection: { engine: "codex-acp", model: "gpt-6-sol", effort: "xhigh", class: "deep", guard: "economy", decided_by: "cost", cost_basis: "observed", sufficient: true, used_percent: 20, candidates: 2 },
+  },
+  escalations: [],
+});
+
 let legacy = query.has("legacy"), phase = 1, high = 1, failDetails = false, failBoard = false;
 let boardReads = 0, detailReads = 0, factsReads = 0;
 let releaseFacts: (() => void) | undefined;
 const settings = (opus: boolean) => ({
-  model: opus ? routeIdOf("claude-agent-acp", "opus") : routeIdOf("codex-acp", "astra"),
+  model: coordinatorView ? LUNA : opus ? routeIdOf("claude-agent-acp", "opus") : routeIdOf("codex-acp", "astra"),
   effort: "high", mode: "guarded", language: "en",
+  ...(coordinatorView ? { coordinator: autoChoice } : {}),
 });
 function product(board: boolean) {
   return { tasks: {
@@ -48,7 +77,8 @@ const { transport, send } = scriptedTransport({
     protocol: { major: 2, mapping: 2 }, projectId: p, generation: "fixture", version: String(high), highWatermark: String(high),
     data: { type: "board", value: { highWatermark: String(high), nextCursor: null, items: [
       wireTask({ taskId: task, version: String(high), title: "Working fixture",
-        executionId: "execution", phase: "execution", runtimeState: "EXECUTING", executionState: "running" }),
+        executionId: "execution", phase: "execution", runtimeState: "EXECUTING", executionState: "running",
+        ...(coordinatorView ? { coordinatorResolution: resolvedRoute() } : {}) }),
       wireTask({ taskId: recorded, title: "Accepted result fixture",
         executionId: "done", phase: "result", runtimeState: "COMPLETED", executionState: "result" }),
     ] } },
@@ -59,6 +89,15 @@ const { transport, send } = scriptedTransport({
     return { items: [], nextCursor: null, highWatermark: String(high) };
   },
   "history.page": () => ({ items: [], nextCursor: null, highWatermark: "0" }),
+  // A task setting the owner saves is recorded and kept, as the service keeps it: the page reads it back from here.
+  "executions.control": raw => {
+    const { action, settings } = raw as { action?: string; settings?: { coordinator?: typeof autoChoice } };
+    if (action === "task_settings" && settings) {
+      savedSettings.push(settings);
+      if (settings.coordinator) autoChoice = { ...settings.coordinator };
+    }
+    return {};
+  },
   "machine.call": raw => {
     const { op } = raw as { op: string };
     const ok = (result: unknown) => ({ ok: true, result });
@@ -86,7 +125,7 @@ const { transport, send } = scriptedTransport({
 const base = `/m/${LOCAL_MACHINE_ID}`;
 const view = query.get("view");
 history.replaceState(null, "", view === "workers" ? `${base}/t/${task}/workers/worker`
-  : view === "chat" ? `${base}/t/${task}` : `${base}/p/${p}/board`);
+  : view === "chat" || view === "coordinator" ? `${base}/t/${task}` : `${base}/p/${p}/board`);
 Object.assign(window, { displayFixture: {
   update(change: { phase?: number; failBoard?: boolean; failDetails?: boolean; legacy?: boolean } = {}) {
     phase = change.phase ?? phase;
@@ -97,6 +136,7 @@ Object.assign(window, { displayFixture: {
     send({ type: "invalidated", projectId: p });
   },
   releaseFacts: () => releaseFacts?.(),
+  savedSettings: () => structuredClone(savedSettings),
   counts: () => ({ boardReads, detailReads, factsReads }),
 } });
 render(() => <Workspace port={createRealPort({ transport, actorId: "render-fixture", registry: true, streamFactsMs: 40 })} />,
