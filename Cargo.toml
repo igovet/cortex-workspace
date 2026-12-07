@@ -7,6 +7,7 @@ members = [
     "crates/cortex-xtask",
     "crates/cortex-paseo-tools",
     "crates/workspace-client",
+    "crates/workspace-client-core",
     "crates/workspace-protocol",
     "crates/workspace-remote",
     "crates/workspace-service",
@@ -41,7 +42,7 @@ android-activity = "0.6.1"
 jni = "0.22.4"
 android_logger = "0.15.1"
 log = "0.4.35"
-lock-sha256 = "42c5442b993fa6b4ca29ee3c44558a99028a65d1863e214b9c1d47bc531cc1aa"
+lock-sha256 = "fef3828f9c5ea00cd3b69373ada2c1b5490b61dc9ed214ce396024eeb84169ec"
 
 # Shared exact pins for the Slint crates. Members select features; versions live here.
 [workspace.dependencies]

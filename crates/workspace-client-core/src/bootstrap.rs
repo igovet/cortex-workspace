@@ -1,0 +1,482 @@
+//! Selection-free startup shared by the native shells.
+//!
+//! The shell owns the handle and the event-loop dispatch. This module owns the
+//! background store, persisted data, and the lifetime of one transport session.
+
+use crate::{
+    client::{
+        ClientError, ClientEvent, ClientInbox, ClientReply, ClientRequest, RequestId, SubmitError,
+        SubscriptionId, WorkspaceClient,
+    },
+    diff::ChangeSet,
+    model::{
+        ConnectionInfo, ConnectionState, ExecutionKey, Machine, MachineId, MachineKind, Project,
+        ProjectKey, ReadIdentity, ReadScope, StoreInput,
+    },
+    nav::{
+        router::{href_of, Route},
+        tabs::{TabList, FRESH_HREF},
+    },
+    persist::{
+        local_drafts::LocalDrafts,
+        prefs::Preferences,
+        storage::{FileStorage, Storage},
+    },
+    store::{
+        unseen::{LegacySeen, UnseenState},
+        StoreChanges, WorkspaceStore,
+    },
+    transport::RuntimeClient,
+};
+use std::{collections::HashSet, io, path::PathBuf, thread};
+use tokio::sync::{mpsc, watch};
+use workspace_protocol::read::HistoryFollowRequest;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupState {
+    Unpaired,
+    PairingSelectionRequired,
+    Unavailable,
+    Connection(ConnectionInfo),
+}
+
+/// Delivered from one producer in order. A shell must enqueue, not wait for
+/// its UI thread (the UI thread joins the producer at shutdown).
+pub enum Event {
+    State(StartupState),
+    Machines(ChangeSet<MachineId, Machine>),
+    Projects(ChangeSet<ProjectKey, Project>),
+    Store(Box<StoreChanges>),
+    MachineReadsFinished,
+    HistoryReady(SubscriptionId),
+    HistoryEnded(SubscriptionId, Option<ClientError>),
+    RequestFailed(ClientError),
+    SubmitFailed(SubmitError),
+    StoreRejected,
+    PersistenceUnavailable,
+    Address(String),
+}
+
+enum Command {
+    Refresh,
+    Read(ClientRequest),
+    Unsubscribe(SubscriptionId),
+    Visit(Route),
+    Step(isize),
+}
+
+struct Session {
+    machine: MachineId,
+    name: String,
+    kind: MachineKind,
+    client: RuntimeClient,
+    inbox: ClientInbox,
+}
+
+pub struct Bootstrap {
+    commands: mpsc::Sender<Command>,
+    stop: watch::Sender<bool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Bootstrap {
+    #[cfg(all(target_os = "linux", feature = "local"))]
+    pub fn local(
+        data_dir: PathBuf,
+        config: crate::transport::LocalConfig,
+        dispatch: impl FnMut(Event) + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::start(data_dir, dispatch, |_| {
+            let machine = MachineId::from("local");
+            let (client, inbox) = config
+                .start(machine.clone())
+                .map_err(|_| StartupState::Unavailable)?;
+            Ok(Session {
+                machine,
+                name: "This computer".into(),
+                kind: MachineKind::Local,
+                client,
+                inbox,
+            })
+        })
+    }
+
+    #[cfg(all(unix, feature = "remote"))]
+    pub fn paired(
+        config: crate::transport::RemoteConfig,
+        dispatch: impl FnMut(Event) + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::start(config.state_dir.clone(), dispatch, |data| {
+            let pairs = config
+                .saved_pairs()
+                .map_err(|_| StartupState::Unavailable)?;
+            let saved = data._prefs.get("cw.ws.machine");
+            let (machine, name) = choose_pair(&pairs, saved.as_str())?.clone();
+            let remote = config
+                .start(machine.clone())
+                .map_err(|_| StartupState::Unavailable)?;
+            Ok(Session {
+                machine,
+                name,
+                kind: MachineKind::Remote,
+                client: remote.client,
+                inbox: remote.inbox,
+            })
+        })
+    }
+
+    fn start(
+        data_dir: PathBuf,
+        mut dispatch: impl FnMut(Event) + Send + 'static,
+        open: impl FnOnce(&ClientData) -> Result<Session, StartupState> + Send + 'static,
+    ) -> io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (commands, receive) = mpsc::channel(16);
+        let (stop, stopped) = watch::channel(false);
+        let worker = thread::Builder::new()
+            .name("workspace-app-state".into())
+            .spawn(move || {
+                let Ok(mut data) = ClientData::open(data_dir) else {
+                    dispatch(Event::State(StartupState::Unavailable));
+                    dispatch(Event::PersistenceUnavailable);
+                    return;
+                };
+                let session = match open(&data) {
+                    Ok(session) => session,
+                    Err(state) => {
+                        dispatch(Event::State(state));
+                        return;
+                    }
+                };
+                if data.load_unseen(&session.machine).is_err() {
+                    dispatch(Event::PersistenceUnavailable);
+                }
+                runtime.block_on(run(session, data, receive, stopped, dispatch));
+            })?;
+        Ok(Self {
+            commands,
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    fn send(&self, command: Command) -> Result<(), SubmitError> {
+        self.commands
+            .try_send(command)
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => SubmitError::Full,
+                mpsc::error::TrySendError::Closed(_) => SubmitError::Closed,
+            })
+    }
+
+    pub fn refresh(&self) -> Result<(), SubmitError> {
+        self.send(Command::Refresh)
+    }
+
+    pub fn open_project(&self, project: ProjectKey) -> Result<(), SubmitError> {
+        self.send(Command::Read(ClientRequest::Board { project }))
+    }
+
+    /// The transport reports when the explicit stream is ready. The desktop
+    /// caller pulls frames one at a time; the phone profile retains its refusal.
+    pub fn follow_execution(&self, execution: ExecutionKey) -> Result<(), SubmitError> {
+        let request = HistoryFollowRequest {
+            project_id: execution.task.project.project_id.to_string(),
+            task_id: execution.task.task_id.to_string(),
+            execution_id: execution.execution_id.to_string(),
+            generation: None,
+            cursor: None,
+            limit: 100,
+        };
+        self.send(Command::Read(ClientRequest::FollowHistory {
+            execution,
+            request,
+        }))
+    }
+
+    pub fn next_history_frame(&self, subscription: SubscriptionId) -> Result<(), SubmitError> {
+        self.send(Command::Read(ClientRequest::NextHistoryFrame {
+            subscription,
+        }))
+    }
+
+    pub fn stop_following(&self, subscription: SubscriptionId) -> Result<(), SubmitError> {
+        self.send(Command::Unsubscribe(subscription))
+    }
+
+    /// Address changes are local. They never imply a project or execution read.
+    pub fn navigate(&self, route: Route) -> Result<(), SubmitError> {
+        self.send(Command::Visit(route))
+    }
+
+    pub fn back(&self) -> Result<(), SubmitError> {
+        self.send(Command::Step(-1))
+    }
+
+    pub fn forward(&self) -> Result<(), SubmitError> {
+        self.send(Command::Step(1))
+    }
+
+    pub fn shutdown(mut self) -> thread::Result<()> {
+        self.stop_and_join()
+    }
+
+    fn stop_and_join(&mut self) -> thread::Result<()> {
+        self.stop.send_replace(true);
+        self.worker.take().map_or(Ok(()), thread::JoinHandle::join)
+    }
+}
+
+impl Drop for Bootstrap {
+    fn drop(&mut self) {
+        let _ = self.stop_and_join();
+    }
+}
+
+#[cfg(all(unix, feature = "remote"))]
+fn choose_pair<'a>(
+    pairs: &'a [(MachineId, String)],
+    saved: Option<&str>,
+) -> Result<&'a (MachineId, String), StartupState> {
+    match pairs {
+        [] => Err(StartupState::Unpaired),
+        [only] => Ok(only),
+        _ => pairs
+            .iter()
+            .find(|(id, _)| Some(id.as_str()) == saved)
+            .ok_or(StartupState::PairingSelectionRequired),
+    }
+}
+
+struct ClientData {
+    storage: FileStorage,
+    _prefs: Preferences<FileStorage>,
+    // Draft records are loaded by explicit keys, never enumerated at startup.
+    _drafts: LocalDrafts<FileStorage>,
+    tabs: TabList,
+    unseen: UnseenState,
+}
+
+const TAB_KEY: &str = "native.tabs.v1";
+
+impl ClientData {
+    fn open(root: PathBuf) -> io::Result<Self> {
+        let storage = FileStorage::new(root.join("state"))?;
+        let stored = storage
+            .get(TAB_KEY)?
+            .and_then(|value| serde_json::from_str(&value).ok());
+        Ok(Self {
+            storage,
+            _prefs: Preferences::new(FileStorage::new(root.join("prefs"))?),
+            _drafts: LocalDrafts::new(FileStorage::new(root.join("drafts"))?),
+            tabs: TabList::start(stored, FRESH_HREF),
+            unseen: UnseenState::default(),
+        })
+    }
+
+    fn load_unseen(&mut self, machine: &MachineId) -> io::Result<()> {
+        if let Some(value) = self.storage.get(&format!("native.unseen.v1:{machine}"))? {
+            self.unseen
+                .set_legacy(machine.clone(), LegacySeen::decode(&value));
+        }
+        Ok(())
+    }
+
+    fn navigation(&mut self, command: Command, dispatch: &mut impl FnMut(Event)) {
+        let tab = self.tabs.active;
+        let before = self.tabs.encode();
+        match command {
+            Command::Visit(route) => self.tabs.visit(tab, href_of(&route), false),
+            Command::Step(by) => self.tabs.step(tab, by),
+            _ => unreachable!("not a navigation command"),
+        }
+        let after = self.tabs.encode();
+        if after == before {
+            return;
+        }
+        if self
+            .storage
+            .set(
+                TAB_KEY,
+                &serde_json::to_string(&after).expect("serializable tabs"),
+            )
+            .is_err()
+        {
+            dispatch(Event::PersistenceUnavailable);
+        }
+        if let Some(active) = after.tabs.into_iter().find(|row| row.id == tab) {
+            dispatch(Event::Address(active.href));
+        }
+    }
+}
+
+async fn run(
+    mut session: Session,
+    mut data: ClientData,
+    mut commands: mpsc::Receiver<Command>,
+    mut stop: watch::Receiver<bool>,
+    mut dispatch: impl FnMut(Event),
+) {
+    let mut store = WorkspaceStore::default();
+    let mut generation = None;
+    let mut connected = false;
+    let mut pending = HashSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopping| *stopping) => break,
+            event = session.inbox.recv() => match event {
+                Some(ClientEvent::Connection { generation: next, info, .. }) => {
+                    let machine = &session.machine;
+                    let was_connected = connected && generation == Some(next);
+                    connected = info.state == ConnectionState::Connected;
+                    generation = Some(next);
+                    dispatch(Event::State(StartupState::Connection(info.clone())));
+                    if store.snapshot().machines.get(machine).is_none() {
+                        let input = StoreInput::Machine {
+                            read: ReadIdentity {
+                                scope: ReadScope::Machine(machine.clone()), connection_generation: next,
+                                order: 0, service_generation: None, version: None, high_watermark: None,
+                            },
+                            machine: Box::new(Machine {
+                                id: machine.clone(), name: session.name.clone(), kind: session.kind,
+                                connection: info, capabilities: None, facts: None,
+                            }),
+                        };
+                        apply_input(&mut store, input, &mut dispatch);
+                    } else {
+                        machine_rows(store.set_connection(machine, next, info), &mut dispatch);
+                    }
+                    if !connected || !was_connected {
+                        pending.clear();
+                    }
+                    if connected && !was_connected {
+                        pending = read_machine(&session, &mut dispatch);
+                    }
+                }
+                Some(ClientEvent::Reply { request, read, result }) if generation == Some(read.connection_generation) => {
+                    match result {
+                        Ok(ClientReply::Projects(rows)) => match store.apply_registry(&read, rows) {
+                            Ok(changes) if !changes.is_empty() => dispatch(Event::Projects(changes)),
+                            Ok(_) => {}
+                            Err(_) => dispatch(Event::StoreRejected),
+                        },
+                        Ok(ClientReply::Capabilities(caps)) => match store.apply_capabilities(&read, caps) {
+                            Ok(changes) => machine_rows(changes, &mut dispatch),
+                            Err(_) => dispatch(Event::StoreRejected),
+                        },
+                        Ok(ClientReply::MachineOverview(overview)) => match store.apply_machine_overview(&read, overview) {
+                            Ok(changes) => machine_rows(changes, &mut dispatch),
+                            Err(_) => dispatch(Event::StoreRejected),
+                        },
+                        Ok(ClientReply::Store(input)) => apply_input(&mut store, *input, &mut dispatch),
+                        Ok(ClientReply::Subscribed(id)) => dispatch(Event::HistoryReady(id)),
+                        Ok(_) => {}
+                        Err(error) => dispatch(Event::RequestFailed(error)),
+                    }
+                    if pending.remove(&request) && pending.is_empty() {
+                        dispatch(Event::MachineReadsFinished);
+                    }
+                }
+                Some(ClientEvent::Subscription { input, .. }) => apply_input(&mut store, *input, &mut dispatch),
+                Some(ClientEvent::SubscriptionEnded { subscription, error }) => dispatch(Event::HistoryEnded(subscription, error)),
+                Some(_) => {}
+                None => {
+                    if connected {
+                        dispatch(Event::State(StartupState::Unavailable));
+                    }
+                    break;
+                }
+            },
+            command = commands.recv() => match command {
+                Some(Command::Refresh) if connected && pending.is_empty() => pending = read_machine(&session, &mut dispatch),
+                Some(Command::Refresh) if !connected => dispatch(Event::RequestFailed(ClientError::Disconnected)),
+                Some(Command::Refresh) => {} // A refresh is already pending.
+                Some(Command::Read(request)) => {
+                    if let Err(error) = session.client.try_submit(request) {
+                        dispatch(Event::SubmitFailed(error));
+                    }
+                }
+                Some(Command::Unsubscribe(id)) => {
+                    if let Err(error) = session.client.try_unsubscribe(id) {
+                        dispatch(Event::SubmitFailed(error));
+                    }
+                }
+                Some(command) => data.navigation(command, &mut dispatch),
+                None => break,
+            }
+        }
+    }
+    drop(session.inbox);
+    if session.client.shutdown_and_join().is_err() {
+        dispatch(Event::State(StartupState::Unavailable));
+    }
+}
+
+fn read_machine(session: &Session, dispatch: &mut impl FnMut(Event)) -> HashSet<RequestId> {
+    let machine = &session.machine;
+    let mut pending = HashSet::new();
+    for request in [
+        ClientRequest::Capabilities {
+            machine: machine.clone(),
+        },
+        ClientRequest::Projects {
+            machine: machine.clone(),
+        },
+        ClientRequest::MachineOverview {
+            machine: machine.clone(),
+        },
+    ] {
+        match session.client.try_submit(request) {
+            Ok(id) => {
+                pending.insert(id);
+            }
+            Err(error) => dispatch(Event::SubmitFailed(error)),
+        }
+    }
+    if pending.is_empty() {
+        dispatch(Event::MachineReadsFinished);
+    }
+    pending
+}
+
+fn machine_rows(changes: ChangeSet<MachineId, Machine>, dispatch: &mut impl FnMut(Event)) {
+    if !changes.is_empty() {
+        dispatch(Event::Machines(changes));
+    }
+}
+
+fn apply_input(store: &mut WorkspaceStore, input: StoreInput, dispatch: &mut impl FnMut(Event)) {
+    match store.apply(input) {
+        Ok(mut changes) => {
+            machine_rows(std::mem::take(&mut changes.machines), dispatch);
+            if changes.rows_changed() || !changes.effects.is_empty() {
+                dispatch(Event::Store(Box::new(changes)));
+            }
+        }
+        Err(_) => dispatch(Event::StoreRejected),
+    }
+}
+
+#[cfg(all(test, unix, feature = "remote"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_never_picks_among_paired_machines_without_a_valid_saved_choice() {
+        let pairs = [("one".into(), "One".into()), ("two".into(), "Two".into())];
+        assert_eq!(choose_pair(&[], None), Err(StartupState::Unpaired));
+        assert_eq!(choose_pair(&pairs[..1], None), Ok(&pairs[0]));
+        assert_eq!(
+            choose_pair(&pairs, None),
+            Err(StartupState::PairingSelectionRequired)
+        );
+        assert_eq!(
+            choose_pair(&pairs, Some("forgotten")),
+            Err(StartupState::PairingSelectionRequired)
+        );
+        assert_eq!(choose_pair(&pairs, Some("two")), Ok(&pairs[1]));
+    }
+}

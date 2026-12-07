@@ -1412,7 +1412,13 @@ dependencies = [
  "i-slint-backend-testing",
  "jni 0.22.4",
  "log",
+ "serde_json",
  "slint",
+ "tempfile",
+ "tokio",
+ "workspace-client",
+ "workspace-client-core",
+ "workspace-remote",
  "workspace-slint-ui",
 ]
 
@@ -1421,7 +1427,12 @@ name = "cortex-workspace-slint-desktop"
 version = "1.0.6"
 dependencies = [
  "i-slint-backend-testing",
+ "serde_json",
  "slint",
+ "tempfile",
+ "tokio",
+ "workspace-client",
+ "workspace-client-core",
  "workspace-slint-ui",
 ]
 
@@ -10842,6 +10853,25 @@ dependencies = [
  "tokio",
  "workspace-protocol",
  "workspace-remote",
+]
+
+[[package]]
+name = "workspace-client-core"
+version = "1.0.6"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "libc",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+ "workspace-client",
+ "workspace-protocol",
+ "workspace-remote",
+ "workspace-service",
 ]
 
 [[package]]

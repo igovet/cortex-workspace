@@ -18,6 +18,7 @@ skia = ["slint/renderer-skia"]
 portal = ["workspace-slint-ui/portal"]
 
 [dependencies]
+workspace-client-core = { path = "../../crates/workspace-client-core", default-features = false, features = ["local"] }
 workspace-slint-ui = { path = "../../crates/workspace-slint-ui" }
 slint = { workspace = true, features = [
     "std",
@@ -33,3 +34,7 @@ slint = { workspace = true, features = [
 
 [dev-dependencies]
 i-slint-backend-testing = { workspace = true }
+serde_json = "=1.0.154"
+tempfile = "=3.27.0"
+tokio = { version = "=1.54.1", features = ["rt", "net", "io-util", "sync", "macros", "time"] }
+workspace-client = { path = "../../crates/workspace-client" }

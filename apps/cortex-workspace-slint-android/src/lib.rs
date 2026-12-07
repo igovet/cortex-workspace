@@ -4,6 +4,9 @@
 //! target the crate builds as a plain library so `cargo build` and `cargo test` work on
 //! the Linux host.
 
+#[cfg(unix)]
+pub mod app_state;
+
 /// The shared window under the Android shell, created without a backend selection.
 pub fn build_window() -> workspace_slint_ui::ConceptEWindow {
     workspace_slint_ui::new_window()
@@ -174,11 +177,53 @@ fn android_main(app: android_activity::AndroidApp) {
         Err(error) => log::info!("java wrapper probe not available in this APK: {error:?}"),
     }
 
+    use std::sync::Arc;
+    use workspace_client_core::{
+        bootstrap::{Event, StartupState},
+        transport::RemoteConfig,
+    };
+
+    let state_dir = app.internal_data_path();
     slint::android::init(app).expect("initialise the Slint Android backend");
     let window = build_window();
     workspace_slint_ui::set_reduced_motion(&window, reduced);
+    let activity = Arc::new(());
+    let alive = Arc::downgrade(&activity);
+    let client = state_dir.and_then(|root| {
+        app_state::start(RemoteConfig::new(root.join("workspace")), move |event| {
+            let alive = alive.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if alive.upgrade().is_some() {
+                    // There are no bound machine, project, or pairing widgets yet.
+                    if let Event::State(state) = event {
+                        match state {
+                            StartupState::Unpaired => log::info!("Workspace is unpaired"),
+                            StartupState::PairingSelectionRequired => {
+                                log::info!("Workspace needs a paired machine selection")
+                            }
+                            StartupState::Unavailable => {
+                                log::warn!("Workspace client state unavailable")
+                            }
+                            StartupState::Connection(info) => {
+                                log::info!("Workspace connection: {:?}", info.state)
+                            }
+                        }
+                    }
+                }
+            });
+        })
+        .ok()
+    });
+    if client.is_none() {
+        log::warn!("Workspace client state unavailable");
+    }
     log::info!("window built; entering the Slint event loop");
-    slint::ComponentHandle::run(&window).expect("run the Concept E window");
+    let result = slint::ComponentHandle::run(&window);
+    drop(activity);
+    if client.is_some_and(|client| client.shutdown().is_err()) {
+        log::warn!("Workspace client worker stopped unexpectedly");
+    }
+    result.expect("run the Concept E window");
 }
 
 #[cfg(test)]

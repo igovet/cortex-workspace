@@ -125,6 +125,13 @@ touched, selected with the narrowest `cargo test` filter and a bounded timeout:
 umask 022 && timeout --kill-after=5 600 ~/.cargo/bin/cargo test --locked --offline -p <crate> [--test <file>] [<name filter>]
 ```
 
+The UI-free shared native client has a focused offline check:
+
+```bash
+umask 022
+timeout --kill-after=5 900 ~/.cargo/bin/cargo test --locked --offline -p workspace-client-core
+```
+
 The native Slint crates (`workspace-slint-ui`, `cortex-workspace-slint-desktop`,
 `cortex-workspace-slint-android`; ADR 0015 in `docs/cortex-workspace/adr/`)
 build and test on the Linux host without a display, next to the Tauri clients:
@@ -1035,6 +1042,15 @@ escalation and restart behavior are checked by the targeted source tests
 (`native_routes`, `native_runtime` journeys, `native_desktop`) and the exact-archive
 desktop qualification stays a separate, later gate. Report the browser step as
 passed only when the Coordinator lines above were observed.
+
+The same view also scripts the coordinator dock: `workers=N`, `summary=TEXT`,
+`queue=N` and `history=N` set the team size, the lead worker's summary, the
+queued owner messages and the coordinator replies (served through the native
+history read), and `displayFixture.dock({...})` changes any of them as a live
+update would. The smoke types a draft with the caret inside it, then bursts 35
+workers, a long summary and 12 queued messages, and requires the field and send
+control at the same position, the draft, caret and focus kept, the queue within
+its bound, no page scroll range and no native title in the dock.
 
 The bridge also does not support native
 file-picker/save-copy operations and many desktop actions. A browser screenshot

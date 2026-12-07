@@ -6,6 +6,34 @@ The desktop (Tauri 2 / SolidJS) and the Android app are views, not authorities. 
 
 The service brokers generic ACP capabilities separately from Cortex extensions. Explicit project activation is required. Use compact summaries for boards and bounded, paged history for detail. Client actions are authenticated, versioned commands; typed outcomes and authoritative snapshots are displayed. Existing Paseo integration is reference material, not a dependency or a migration prerequisite. Exact runtime workspace ownership and write isolation must be established against current source before implementing file mutation.
 
+## Native Slint client startup
+
+The native shells use the UI-free `workspace-client-core` alongside, not in place of,
+the Tauri clients. The Linux desktop opens the compiled channel's authenticated local
+socket using [ADR 0014](adr/0014-local-service-transport.md). Client files are separate
+from the webview and service state: under `XDG_DATA_HOME` (or `~/.local/share`), in
+the channel namespace's `slint-client` directory. A missing or unreachable service
+leaves the shell disconnected or unavailable.
+
+Android keeps its client files in its own app-private `workspace` directory. The core
+reads the paired registry there, uses its sole entry or a previously saved machine
+choice, and opens the phone-profile paired transport. Empty storage reports
+`Unpaired` without attempting a connection. With multiple paired machines and no
+valid saved choice it waits for an explicit choice; it does not select the first
+entry or probe unrelated machines. Pairing UI and migration of webview data are
+not part of this bootstrap.
+
+Both shells open the core's tab/address history, drafts, unseen state and preferences.
+The client reads capabilities, project registry and machine overview and maintains the
+transport's service-event connection. Restored addresses and project-list rows
+never select a project, sprint, task or execution; sidebar reads and other scoped
+reads require explicit keys. The core resolves the transport, decodes replies and
+updates the store on background threads. Each shell posts typed events to the Slint
+event loop; the desktop applies machine and project changes as row inserts, removes
+and updates on `VecModel`, without a reset or an unchanged-read notification.
+The current windows do not render those rows. Closing a window cancels client
+streams and joins the workers; it does not stop the machine service or its tasks.
+
 ## Local desktop slice (built)
 
 The first implementation milestone is a local vertical slice ([roadmap](roadmap.md), M2): a real Tauri window, the Rust machine service and the real Cortex runtime, carrying one owner journey from project registration to a runtime result. Its boundaries are:
@@ -23,6 +51,7 @@ The first implementation milestone is a local vertical slice ([roadmap](roadmap.
 | `crates/workspace-remote/` | Embedded remote access over `iroh` 1.4.1: the host half (identity, paired-device registry, pairing, the tunnel to the local socket) and the client half (device identity, pairing, tunnelled streams), the pairing-link format and the compiled-in default relay (`default-relay.txt`, empty). Unix targets only. |
 | `crates/workspace-service/src/remote.rs`, `remote_policy.rs` | Starts the host with the service, the owner-only `remote.*` methods, and the closed allowlist of what a paired device may call. |
 | `crates/workspace-client/` | The machine-service bridge and the request allowlist shared by the desktop and phone shells, with a desktop profile and a stricter phone profile; its `remote` feature connects the bridge through a paired remote connection. |
+| `crates/workspace-client-core/` | UI-free typed state, keyed updates, navigation, persistence and view models over background local and paired transports. Native shells supply platform UI and actions. |
 | `apps/cortex-workspace-android/` | The Tauri 2 Android app: the shared interface in its phone shell, a closed native command set, the QR scanner plugin, and the phone side of pairing and connection. It has no local machine. Built by `scripts/build-android-apk.sh`. |
 | `deploy/relay/` | Docker Compose, `relay.toml` and a runbook for one self-hosted `iroh-relay` behind an existing Traefik ([self-hosted services](self-hosted-services.md)). |
 | `packages/workspace-domain/` | Pure presentation invariants, worker activity types/tool-row projection and DTO-to-view-model mapping. It never executes lifecycle transitions or imports a host plugin. |

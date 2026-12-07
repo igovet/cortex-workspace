@@ -1508,6 +1508,11 @@ legacy project-local store. To remove a home store, list it with
 
 ## Cortex Workspace desktop (in development)
 
+The [native Slint clients](docs/cortex-workspace/architecture.md#native-slint-client-startup)
+start the shared Rust client separately from the webview app. They read machine-level
+data without opening a project or task. The current Slint windows do not yet show
+these records or offer pairing controls.
+
 Task rows and cards show the observed Git branch for active work and the recorded branch for completed executions when available. A draft names its selected existing branch before its worktree starts. See [Git and checkouts](docs/cortex-workspace/ide-and-git.md#git-and-checkouts).
 
 **Active work** filters the sidebar’s project and sprint tree to ongoing tasks and outstanding actions, including every task counted by the project’s **Needs you** badge. Both views share the project sort order, expansion controls and action menus. See [Sidebar views](docs/cortex-workspace/SCREENS.md#sidebar-views).

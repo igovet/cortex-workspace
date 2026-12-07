@@ -3,6 +3,10 @@
 //! The measurement and spike flags are documented on `spike::Options`: `--renderer`,
 //! `--scene`, `--measure`, `--snapshot`, `--log-events`, `--framed`.
 
+#[cfg(target_os = "linux")]
+mod app_state;
+#[cfg(target_os = "linux")]
+mod row_model;
 mod spike;
 
 use std::rc::Rc;
@@ -157,7 +161,23 @@ fn main() -> Result<(), slint::PlatformError> {
             let window = build_window();
             window.set_frameless(!options.framed);
             let edge = (!options.framed && options.edge_workaround).then_some(EDGE_BORDER);
-            run(window, &options, edge, || {})
+            #[cfg(target_os = "linux")]
+            let ui = row_model::WindowSession::new();
+            #[cfg(target_os = "linux")]
+            let app = match app_state::start(ui.dispatch()) {
+                Ok(app) => Some(app),
+                Err(_) => {
+                    ui.unavailable();
+                    eprintln!("Workspace client state unavailable");
+                    None
+                }
+            };
+            let result = run(window, &options, edge, || {});
+            #[cfg(target_os = "linux")]
+            if app.is_some_and(|app| app.shutdown().is_err()) {
+                eprintln!("Workspace client worker stopped unexpectedly");
+            }
+            result
         }
         scene => {
             let window = build_spike_window(scene, options.framed);
