@@ -1,0 +1,93 @@
+import { Theme } from "tokens.slint";
+import { MotionClock, MotionTokens } from "motion.slint";
+
+// A normalized alternating ramp. Each leg lasts one duration token.
+component AlternatingPhase inherits Rectangle {
+    in property <duration> elapsed;
+    in property <duration> leg: 1ms;
+    private property <float> cycle: elapsed / leg;
+    private property <float> wrapped: cycle - 2 * floor(cycle / 2);
+    out property <float> value: MotionTokens.ease-in-out(1 - abs(wrapped - 1));
+    width: 0px;
+    height: 0px;
+}
+
+// Overlay on a pressed control: position and size are independent of pending.
+export component PressedControlBar inherits Rectangle {
+    in property <bool> pending: false;
+    in property <bool> in-view: true;
+    in property <color> ink: Theme.text;
+    out property <bool> shown: pending && clock.elapsed >= MotionTokens.pending-delay;
+    out property <length> sweep-offset: Theme.reduced-motion ? 0px : (sweep.value - 0.5) * 0.7 * track;
+    private property <length> track: max(0px, self.width - 12px);
+    private property <duration> since-delay: max(0ms, clock.elapsed - MotionTokens.pending-delay);
+    accessible-role: none;
+
+    clock := MotionClock {
+        active: root.pending;
+        in-view: root.in-view;
+        interval: root.shown ? MotionTokens.frame : MotionTokens.pending-delay - self.elapsed;
+    }
+    changed pending => { clock.restart(); }
+    sweep := AlternatingPhase { elapsed: root.since-delay; leg: MotionTokens.pending-sweep; }
+    pulse := AlternatingPhase { elapsed: root.since-delay; leg: MotionTokens.pulse; }
+
+    Rectangle {
+        visible: root.shown;
+        x: (parent.width - self.width) / 2 + root.sweep-offset;
+        y: parent.height - self.height - 3px;
+        height: 2px;
+        width: Theme.reduced-motion ? root.track : root.track * 0.3;
+        border-radius: 1px;
+        background: root.ink;
+        opacity: Theme.reduced-motion ? 1 - 0.6 * pulse.value : 0.7;
+    }
+}
+
+component PendingSpinner inherits Rectangle {
+    in property <bool> pending: false;
+    in property <bool> in-view: true;
+    in property <color> ink: Theme.muted;
+    in property <duration> period: MotionTokens.reply-turn;
+    out property <int> step: !pending || Theme.reduced-motion ? 0
+        : floor(cycle * MotionTokens.turn-steps) - floor(cycle) * MotionTokens.turn-steps;
+    private property <float> cycle: clock.elapsed / period;
+    min-width: 12px;
+    min-height: 12px;
+    max-width: 12px;
+    max-height: 12px;
+    accessible-role: none;
+    changed pending => { clock.restart(); }
+
+    clock := MotionClock {
+        active: root.pending;
+        in-view: root.in-view;
+        interval: Theme.reduced-motion ? 80ms : root.period / MotionTokens.turn-steps;
+    }
+    pulse := AlternatingPhase { elapsed: clock.elapsed; leg: MotionTokens.pulse; }
+
+    Path {
+        visible: root.pending;
+        width: 12px;
+        height: 12px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        commands: "M 10.5 6 A 4.5 4.5 0 0 1 1.5 6 A 4.5 4.5 0 0 1 10.5 6";
+        stroke: root.ink;
+        stroke-width: 0.8px;
+        stroke-line-cap: round;
+        stroke-dash-array: [22.38px, 5.89px];
+        stroke-dash-offset: -28.27px * root.step / MotionTokens.turn-steps;
+        opacity: Theme.reduced-motion ? 1 - 0.6 * pulse.value : 1;
+    }
+}
+
+export component ReplyLoader inherits PendingSpinner {
+    period: MotionTokens.reply-turn;
+}
+
+export component WorkingLoader inherits PendingSpinner {
+    period: MotionTokens.working-turn;
+}

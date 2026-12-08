@@ -1,0 +1,62 @@
+import { Theme, Metrics } from "tokens.slint";
+
+export global InputModality {
+    in-out property <bool> keyboard: false;
+    out property <int> pointer-generation: 0;
+
+    public function pointer-pressed() {
+        keyboard = false;
+        pointer-generation += 1;
+    }
+
+    public function observe-key(key: string) {
+        if (key == Key.Tab || key == Key.Backtab || key == Key.LeftArrow
+            || key == Key.RightArrow || key == Key.UpArrow || key == Key.DownArrow) {
+            keyboard = true;
+        }
+    }
+}
+
+// Wrap a window or popup's contents and forward its initial focus to this
+// scope. Slint dispatches capture callbacks only along the current focus path;
+// an initially unfocused window would miss the first Tab. The scope itself
+// is not a Tab stop and never consumes the key.
+// A background PointerTracker handles otherwise unclaimed presses. Any
+// interactive area that consumes a press must also report it to InputModality.
+export component InputScope inherits FocusScope {
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+    capture-key-pressed(event) => {
+        InputModality.observe-key(event.text);
+        return EventResult.reject;
+    }
+}
+
+export component PointerTracker inherits TouchArea {
+    pointer-event(event) => {
+        if (event.kind == PointerEventKind.down) {
+            InputModality.pointer-pressed();
+        }
+    }
+}
+
+// Add as an overlay inside a control's painted box (not as a layout slot).
+// A dialog/panel focuses the control normally, then calls request-on-open().
+export component FocusLine inherits Rectangle {
+    in property <bool> focused;
+    out property <bool> shown: focused && (InputModality.keyboard
+        || placed-generation == InputModality.pointer-generation);
+    private property <int> placed-generation: -1;
+    background: transparent;
+    border-width: shown ? Metrics.focus-width : 0px;
+    border-color: Theme.focus-line;
+    accessible-role: none;
+
+    public function request-on-open() {
+        placed-generation = InputModality.pointer-generation;
+    }
+
+    changed focused => {
+        if (!focused) { placed-generation = -1; }
+    }
+}

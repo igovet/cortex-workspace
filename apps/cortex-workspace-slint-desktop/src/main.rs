@@ -172,6 +172,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     None
                 }
             };
+            #[cfg(all(target_os = "linux", feature = "portal"))]
+            workspace_slint_ui::reduced_motion::apply_and_watch(&window);
             let result = run(window, &options, edge, || {});
             #[cfg(target_os = "linux")]
             if app.is_some_and(|app| app.shutdown().is_err()) {

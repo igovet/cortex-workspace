@@ -1,0 +1,59 @@
+import { Theme, Metrics, Typography } from "tokens.slint";
+
+export enum StatusKind { idle, running, warning, danger, okay, merged }
+
+export struct StatusStyle {
+    label: string,
+    icon: string,
+    color: color,
+    tint: color,
+    line: color,
+    on-color: color,
+}
+
+// Semantic colors are available only as named styles, not as palette swatches.
+export global StatusStyles {
+    public pure function for-kind(kind: StatusKind) -> StatusStyle {
+        return kind == StatusKind.running
+            ? { label: "Running", icon: "↻", color: Theme.dark ? #8cc198 : #3e7f4d }
+            : kind == StatusKind.warning
+            ? { label: "Warning", icon: "!", color: Theme.dark ? #ddb45e : #7a5200,
+                tint: Theme.dark ? #db932e1c : #b3782417, line: Theme.dark ? #db932e57 : #8f5a0c52 }
+            : kind == StatusKind.danger
+            ? { label: "Error", icon: "×", color: Theme.dark ? #e8907f : #9b2f22,
+                tint: Theme.dark ? #d8847b1f : #9d433b14, on-color: Theme.dark ? #1b0f0d : #fff }
+            : kind == StatusKind.okay
+            ? { label: "OK", icon: "✓", color: Theme.dark ? #8cc198 : #2f6b3a,
+                tint: Theme.dark ? #6cb17b24 : #3e704a1a }
+            : kind == StatusKind.merged
+            ? { label: "Merged", icon: "⑂", color: Theme.dark ? #b9a3e3 : #7347af }
+            : { label: "Idle", icon: "○", color: Theme.dark ? #a1a5a4 : #5b5b65 };
+    }
+}
+
+export component StatusLabel inherits HorizontalLayout {
+    in property <StatusKind> kind: StatusKind.idle;
+    // The caller can supply a domain-specific or localized label.
+    in property <string> label;
+    private property <StatusStyle> style: StatusStyles.for-kind(kind);
+    out property <string> displayed-label: label == "" ? style.label : label;
+
+    spacing: Metrics.status-gap;
+    preferred-height: Typography.cap-line-height;
+    Text {
+        text: root.style.icon;
+        color: root.style.color;
+        width: Metrics.status-icon-size;
+        font-size: Typography.cap-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    Text {
+        text: root.displayed-label;
+        color: root.style.color;
+        font-family: Typography.ui-family;
+        font-size: Typography.cap-size;
+        vertical-alignment: center;
+    }
+}

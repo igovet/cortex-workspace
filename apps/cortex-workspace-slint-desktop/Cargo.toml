@@ -11,7 +11,8 @@ name = "cortex-workspace-slint-desktop"
 path = "src/main.rs"
 
 [features]
-default = []
+# The normal desktop build follows the system motion preference.
+default = ["portal"]
 # Skia needs prebuilt skia-bindings binaries downloaded at build time; keep it opt-in.
 skia = ["slint/renderer-skia"]
 # Reads the desktop reduced-motion preference through the settings portal.

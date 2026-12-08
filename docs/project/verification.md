@@ -141,6 +141,12 @@ umask 022 && timeout 900 ~/.cargo/bin/cargo build --locked --offline -p workspac
 umask 022 && timeout 900 ~/.cargo/bin/cargo test --locked --offline -p workspace-slint-ui -p cortex-workspace-slint-desktop -p cortex-workspace-slint-android
 ```
 
+The design-system kit alone is checked with
+`umask 022 && timeout --kill-after=5 1140 ~/.cargo/bin/cargo test --locked --offline -p workspace-slint-ui`;
+its gallery captures run on a private Xvfb through
+`crates/workspace-slint-ui/scripts/capture-gallery.sh` and need no paid run (see the
+[native design system](../cortex-workspace/native-design-system.md#gallery-and-screenshots)).
+
 Their tests run on Slint's testing backend and query the UI through `ElementHandle` by
 accessible label. That API needs element ids in the generated code, which
 `crates/workspace-slint-ui/build.rs` emits in every non-release profile; a release-profile
@@ -1132,6 +1138,25 @@ bash scripts/qualify-dev-deb.sh smoke --xvfb --archive "$archive"
 env -u SUDO_ASKPASS bash scripts/qualify-dev-deb.sh install --archive "$archive"
 bash scripts/qualify-dev-deb.sh drive --archive "$archive" --smoke-evidence "$SMOKE_DIR" -- /absolute/path/to/foreground-scenario-driver
 ```
+
+**Model-led live acceptance.** Live acceptance of the window is operated by the
+testing model, not by a script: at each step it views the real isolated client
+(an actual screenshot), picks the next bounded action from that state, performs
+it with one supported input command and inspects the result, diagnosing
+deviations as they happen without skipping required observations. Unattended
+shell scripts, scenario runners, timed sleeps and auto-click flows never stand in
+for the tester. Helpers for isolation, launch, cleanup, single input commands,
+observation and evidence, and checklists, are allowed. `probe`, `smoke`, the
+verdict-based Adaptive Auto scenario driver described
+below and the installed-package gate are fixed check automation: they supply
+exact-archive, store and regression evidence but are not the model-led
+observation. **Current limit:** `drive` runs one trusted foreground executable
+(40-minute bound) and tears down the private Xvfb, service and desktop when it
+exits; it has no hold-open or attach mode, and no other supported mechanism lets
+a model operate that drive window step by step. Until one exists, record the
+model-led interactive observation as not run with that reason; do not treat the
+fixed driver as a substitute or waive the gate. Authorization, the paid-scenario
+limit, archive binding, the installed gates and teardown are unchanged.
 
 See the [installed desktop real-input gate](#installed-desktop-real-input-gate)
 for the separate disposable installation check. Retain the archive SHA-256,

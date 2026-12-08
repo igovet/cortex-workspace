@@ -1,0 +1,431 @@
+// Buttons, icon buttons, text fields and the select trigger. Ported from the current
+// packages/workspace-ui sources: mockup-styles.css (.btn, .ib, .inp, .pick), phone.css
+// (phone shell sizes), workspace.css (busy bar) and press.ts / autogrow.ts.
+import { Theme, Metrics, Typography } from "../../tokens.slint";
+import { InputModality, FocusLine } from "../../focus.slint";
+import { PressedControlBar } from "../../loaders.slint";
+import { StatusStyles, StatusStyle, StatusKind } from "../../status.slint";
+import { KitHitArea } from "hit.slint";
+
+// .btn-sm / .btn / .btn-lg. On a touch layout every size paints 44 px (native-only,
+// owner-approved enlarged phone controls; the webview phone shell is 32 / 40 / 44 px).
+export enum ControlSize { small, standard, large }
+// .btn (plain), .btn-line, .btn-primary, .btn-danger.
+export enum ButtonVariant { plain, line, primary, danger }
+
+// Sizes by control size and layout. Heights pass through Typography.fit, so they
+// are the webview values (pointer) or the approved touch values at 100% text scale and
+// grow only with larger OS text.
+export global KitSizing {
+    public pure function button-height(size: ControlSize, touch: bool) -> length {
+        return Typography.fit(touch ? Metrics.touch-button
+            : (size == ControlSize.small ? Metrics.control-compact
+                : size == ControlSize.large ? Metrics.control-dialog : Metrics.control-standard));
+    }
+    public pure function button-padding(size: ControlSize, touch: bool) -> length {
+        return touch ? Metrics.touch-button-padding
+            : (size == ControlSize.small ? Metrics.compact-control-padding
+                : size == ControlSize.large ? Metrics.large-control-padding : Metrics.control-padding);
+    }
+    public pure function button-font(size: ControlSize, touch: bool) -> length {
+        return touch ? Typography.content-size
+            : (size == ControlSize.small ? Typography.cap-size : Typography.section-size);
+    }
+    // .ib is 28 px (24 px inside card actions); the phone shell and a touch layout make it 44 px.
+    public pure function icon-button(size: ControlSize, touch: bool) -> length {
+        return Typography.fit(touch ? Metrics.phone-icon-button
+            : size == ControlSize.small ? Metrics.control-compact : Metrics.control-standard);
+    }
+    // The text box line for a given font size: CSS line-height over the font's natural one.
+    public pure function line-factor(line: length, ascent: length, descent: length) -> float {
+        return ascent - descent > 0px ? line / (ascent - descent) : 1;
+    }
+}
+
+// One button in every state (Action in layout.tsx). Busy keeps fill, border, size and
+// label; after 150 ms a short bar sweeps along the lower edge (press.ts + workspace.css).
+// A disabled button with a reason stays focusable and is described by the reason; a
+// press then does nothing. Disabled without a reason leaves the Tab order.
+export component KitButton inherits Rectangle {
+    in property <string> label;
+    // Optional glyph before the label (the webview's icon font is not part of the kit).
+    in property <string> icon;
+    // Optional outline icon instead of the glyph: SVG path commands in a 16 x 16 box drawn
+    // with a 1.5 px round stroke, as the webview's mask icons (mockup-styles.css .i-*).
+    in property <string> icon-path;
+    // Optional shortcut shown after the label (.btn .key).
+    in property <string> key-hint;
+    in property <bool> icon-only: false;
+    in property <ControlSize> size: ControlSize.standard;
+    in property <ButtonVariant> variant: ButtonVariant.plain;
+    in property <bool> enabled: true;
+    in property <string> disabled-reason;
+    in property <bool> pending: false;
+    in property <bool> selected: false;
+    in property <bool> touch-layout: false;
+    in property <bool> in-view: true;
+    in property <length> hit-room-inline: 1000px;
+    in property <length> hit-room-block: 1000px;
+    out property <bool> focus-shown: focus-line.shown;
+    out property <bool> bar-shown: bar.shown;
+    out property <bool> hovered: !touch-layout && hit.has-hover;
+    out property <bool> pressed: hit.pressed;
+    out property <bool> has-focus: key.has-focus;
+    out property <length> hit-width: hit.width;
+    out property <length> hit-height: hit.height;
+    callback activated();
+    public function focus-control() { key.focus(); }
+
+    private property <bool> available: enabled && !pending;
+    private property <bool> looks-disabled: !enabled && !pending;
+    private property <bool> solid: variant == ButtonVariant.primary || variant == ButtonVariant.danger;
+    private property <StatusStyle> danger-style: StatusStyles.for-kind(StatusKind.danger);
+    private property <color> ink: looks-disabled ? Theme.muted
+        : variant == ButtonVariant.primary ? Theme.primary-text
+        : variant == ButtonVariant.danger ? danger-style.on-color
+        : icon-only && !selected && !hovered ? Theme.secondary : Theme.text;
+
+    height: icon-only ? KitSizing.icon-button(size, touch-layout) : KitSizing.button-height(size, touch-layout);
+    // A touch layout paints every button at least as wide as it is tall (44 px).
+    min-width: icon-only ? self.height : max(content.min-width, touch-layout ? self.height : 0px);
+    preferred-width: icon-only ? self.height : max(content.preferred-width, touch-layout ? self.height : 0px);
+    background: looks-disabled ? transparent
+        : variant == ButtonVariant.primary ? Theme.primary
+        : variant == ButtonVariant.danger ? danger-style.color
+        : selected ? Theme.selected-surface : hovered ? Theme.hover-surface : transparent;
+    opacity: looks-disabled ? (icon-only ? 0.5 : 0.75) : solid && hovered && available ? 0.9 : 1;
+    border-radius: Metrics.control-radius;
+    border-width: variant == ButtonVariant.line ? 1px : 0px;
+    border-color: Theme.control-line;
+
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: available;
+    accessible-description: !enabled && disabled-reason != "" ? disabled-reason : pending ? @tr("Working") : "";
+    accessible-action-default => { if (root.available) { root.activated(); } }
+
+    content := HorizontalLayout {
+        // .btn-line's 1 px border sits outside its padding (box-sizing: border-box).
+        padding-left: root.icon-only ? 0px : KitSizing.button-padding(root.size, root.touch-layout)
+            + (root.variant == ButtonVariant.line ? 1px : 0px);
+        padding-right: self.padding-left;
+        spacing: Metrics.button-gap;
+        alignment: center;
+        // .i is 16 px (the phone shell's icon buttons use 20 px).
+        if root.icon-path != "": VerticalLayout {
+            alignment: center;
+            Path {
+                width: root.touch-layout && root.icon-only ? Metrics.phone-icon-size : Metrics.hint-size;
+                height: self.width;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                commands: root.icon-path;
+                stroke: root.ink;
+                stroke-width: 1.5px * self.width / Metrics.hint-size;
+                stroke-line-cap: round;
+                accessible-role: none;
+            }
+        }
+        if root.icon != "" && root.icon-path == "": Text {
+            text: root.icon;
+            color: root.ink;
+            font-size: root.touch-layout && root.icon-only ? Metrics.phone-icon-size
+                : root.size == ControlSize.small && !root.icon-only ? Metrics.small-icon-size : Metrics.icon-size;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        if !root.icon-only: Text {
+            text: root.label;
+            color: root.ink;
+            font-family: Typography.ui-family;
+            font-size: KitSizing.button-font(root.size, root.touch-layout);
+            font-weight: Typography.control-weight;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        if root.key-hint != "" && !root.icon-only: Text {
+            text: root.key-hint;
+            color: root.ink;
+            opacity: 0.72;
+            font-family: Typography.ui-family;
+            font-size: Typography.small-size;
+            font-weight: Typography.regular-weight;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    key := FocusScope {
+        focus-on-click: false;
+        enabled: (root.enabled && !root.pending) || (!root.enabled && root.disabled-reason != "");
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == " " || event.text == Key.Return) {
+                if (root.available) { root.activated(); }
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+    }
+    hit := KitHitArea {
+        touch-layout: root.touch-layout;
+        painted-width: root.width;
+        painted-height: root.height;
+        room-inline: root.hit-room-inline;
+        room-block: root.hit-room-block;
+        down => { if (key.enabled) { key.focus(); } }
+        clicked => { if (root.available) { root.activated(); } }
+    }
+    // outline: 1px; outline-offset: 1px (mockup-styles.css :focus-visible).
+    focus-line := FocusLine {
+        x: -2px; y: -2px; width: root.width + 4px; height: root.height + 4px;
+        border-radius: Metrics.control-radius + 2px;
+        focused: key.has-focus;
+    }
+    bar := PressedControlBar { pending: root.pending; in-view: root.in-view; ink: root.ink; }
+}
+
+// .ib: a square button that names itself through `label` (aria-label).
+export component KitIconButton inherits KitButton {
+    icon-only: true;
+}
+
+// .inp and textarea.inp. Text fields keep only their caret: the webview draws no focus
+// line on them (mockup-styles.css: input:focus-visible { outline: none }).
+// Multiline fields grow with their text (autogrow.ts) from `rows` lines up to
+// `grow-limit` (the webview caps at 40vh; callers pass that share of their window),
+// then scroll and keep the caret in view.
+export component KitField inherits Rectangle {
+    in property <string> label;
+    in property <string> placeholder;
+    in property <string> description;
+    in property <string> error;
+    in property <bool> enabled: true;
+    in property <bool> read-only: false;
+    in property <bool> multiline: false;
+    in property <bool> mono: false;
+    in property <bool> touch-layout: false;
+    in property <int> rows: 2;
+    in property <length> grow-limit: 200px;
+    in property <length> hit-room-inline: 1000px;
+    in property <length> hit-room-block: 1000px;
+    out property <length> hit-width: hit.width;
+    out property <length> hit-height: hit.height;
+    in property <InputType> input-type: InputType.text;
+    in-out property <string> text;
+    out property <bool> has-focus: input.has-focus;
+    out property <length> natural-height: measure.preferred-height + 2 * block-padding + 2px;
+    out property <length> base-height: multiline
+        ? rows * line-height + 2 * block-padding + 2px
+        : Typography.fit(touch-layout ? Metrics.touch-field : Metrics.control-dialog);
+    out property <bool> at-limit: multiline && natural-height > max(base-height, grow-limit);
+    callback edited(string);
+    callback accepted(string);
+    public function focus-control() { input.focus(); }
+    public function select-all() { input.select-all(); }
+
+    private property <length> font-size: mono ? Typography.code-size
+        : touch-layout ? Typography.reading-size : Typography.section-size;
+    private property <string> font-family: mono ? Typography.mono-family : Typography.ui-family;
+    private property <length> line-height: Typography.textarea-line-height;
+    private property <length> block-padding: multiline ? Metrics.textarea-block-padding : 0px;
+    private property <float> line-factor: multiline
+        ? KitSizing.line-factor(line-height, measure.font-metrics.ascent, measure.font-metrics.descent) : 1;
+    private property <StatusStyle> danger-style: StatusStyles.for-kind(StatusKind.danger);
+
+    height: multiline ? max(base-height, min(max(base-height, grow-limit), natural-height)) : base-height;
+    min-width: 2 * Metrics.control-padding + 2px;
+    background: Theme.field-surface;
+    border-width: 1px;
+    border-radius: Metrics.control-radius;
+    border-color: error != "" ? danger-style.color : Theme.control-line;
+
+    // Native input handles selection, IME and caret placement in its own box.
+    // The fallback takes only presses on padding or the extended touch area.
+    hit := KitHitArea {
+        touch-layout: root.touch-layout;
+        painted-width: root.width;
+        painted-height: root.height;
+        room-inline: root.hit-room-inline;
+        room-block: root.hit-room-block;
+        enabled: root.enabled;
+        down => { input.focus(); }
+    }
+    Rectangle {
+        width: 0px;
+        height: 0px;
+        accessible-role: AccessibleRole.text;
+        accessible-live-region: assertive;
+        accessible-label: root.error;
+    }
+    measure := Text {
+        width: max(1px, root.width - 2 * Metrics.control-padding - 2px);
+        text: root.text == "" ? " " : root.text;
+        font-family: root.font-family;
+        font-size: root.font-size;
+        line-height-factor: root.line-factor;
+        wrap: word-wrap;
+        visible: false;
+        accessible-role: none;
+    }
+    if root.text == "": Text {
+        x: 1px + Metrics.control-padding;
+        y: 1px + root.block-padding;
+        width: root.width - 2 * self.x;
+        height: root.height - 2 * self.y;
+        text: root.placeholder;
+        color: Theme.muted;
+        font-family: root.font-family;
+        font-size: root.font-size;
+        line-height-factor: root.line-factor;
+        vertical-alignment: root.multiline ? top : center;
+        overflow: elide;
+        accessible-role: none;
+    }
+    flick := Flickable {
+        x: 1px + Metrics.control-padding;
+        y: 1px + root.block-padding;
+        width: root.width - 2 * self.x;
+        height: root.height - 2 * self.y;
+        content-width: self.width;
+        content-height: input.height;
+        interactive: root.at-limit;
+        input := TextInput {
+            x: 0px;
+            y: 0px;
+            width: flick.width;
+            height: root.multiline ? max(flick.height, root.natural-height - 2 * root.block-padding - 2px) : flick.height;
+            text <=> root.text;
+            enabled: root.enabled;
+            read-only: root.read-only;
+            single-line: !root.multiline;
+            wrap: root.multiline ? word-wrap : no-wrap;
+            input-type: root.input-type;
+            font-family: root.font-family;
+            font-size: root.font-size;
+            line-height-factor: root.line-factor;
+            color: Theme.text;
+            vertical-alignment: root.multiline ? top : center;
+            accessible-role: text-input;
+            accessible-label: root.label;
+            accessible-description: root.error != "" ? root.error : root.description;
+            accessible-placeholder-text: root.placeholder;
+            accessible-enabled: root.enabled;
+            accessible-read-only: root.read-only;
+            edited => { root.edited(self.text); }
+            accepted => { root.accepted(self.text); }
+            // The caret stays in view once the field scrolls (same rule as std TextEdit).
+            cursor-position-changed(position) => {
+                if (position.y + flick.content-y < 0px) {
+                    flick.content-y = -position.y;
+                } else if (position.y + flick.content-y > flick.height - root.line-height) {
+                    flick.content-y = min(0px, flick.height - root.line-height - position.y);
+                }
+            }
+        }
+    }
+}
+
+// .pick: the closed select, naming its current value. The menu itself is an overlay;
+// this trigger asks for it through open-requested and shows `expanded` meanwhile.
+// `empty-text` is what it reads while nothing is chosen, so it is never a blank box.
+export component KitPick inherits Rectangle {
+    in property <string> label;
+    in property <string> value-text;
+    in property <string> empty-text;
+    // A touch layout paints the trigger at the field's 48 px (native-only).
+    in property <length> control-height: Metrics.control-dialog;
+    in property <bool> expanded: false;
+    in property <bool> enabled: true;
+    in property <string> disabled-reason;
+    in property <bool> touch-layout: false;
+    in property <length> hit-room-inline: 1000px;
+    in property <length> hit-room-block: 1000px;
+    out property <string> shown-text: value-text != "" ? value-text : empty-text;
+    out property <bool> focus-shown: focus-line.shown;
+    out property <bool> hovered: !touch-layout && hit.has-hover;
+    out property <length> hit-height: hit.height;
+    out property <length> hit-width: hit.width;
+    callback open-requested();
+    public function focus-control() { key.focus(); }
+
+    private property <bool> available: enabled && disabled-reason == "";
+    height: Typography.fit(touch-layout ? Metrics.touch-field : control-height);
+    min-width: content.min-width;
+    preferred-width: content.preferred-width;
+    background: hovered && available ? Theme.hover-surface : transparent;
+    border-width: 1px;
+    border-radius: Metrics.control-radius;
+    border-color: Theme.control-line;
+
+    accessible-role: combobox;
+    accessible-label: label + ": " + shown-text;
+    accessible-value: shown-text;
+    accessible-enabled: available;
+    accessible-expandable: true;
+    accessible-expanded: expanded;
+    accessible-description: disabled-reason;
+    accessible-action-default => { if (root.available) { root.open-requested(); } }
+    accessible-action-expand => { if (root.available) { root.open-requested(); } }
+
+    // The 1 px border sits outside the padding, as with box-sizing: border-box.
+    content := HorizontalLayout {
+        padding-left: Metrics.control-padding + 1px;
+        padding-right: Metrics.pick-end-padding + 1px;
+        spacing: Metrics.pick-gap;
+        Text {
+            horizontal-stretch: 1;
+            text: root.shown-text;
+            color: Theme.text;
+            font-family: Typography.ui-family;
+            font-size: root.touch-layout ? Typography.reading-size : Typography.section-size;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+        VerticalLayout {
+            alignment: center;
+            // The webview's 16 px chevron icon (.i-chevron-down, viewBox 16, stroke 1.5).
+            Path {
+                width: 16px;
+                height: 16px;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                commands: "M 4 6 L 8 10 L 12 6";
+                stroke: Theme.muted;
+                stroke-width: 1.5px;
+                stroke-line-join: round;
+                stroke-line-cap: round;
+                accessible-role: none;
+            }
+        }
+    }
+    key := FocusScope {
+        focus-on-click: false;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == " " || event.text == Key.Return || event.text == Key.DownArrow) {
+                if (root.available) { root.open-requested(); }
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+    }
+    hit := KitHitArea {
+        touch-layout: root.touch-layout;
+        painted-width: root.width;
+        painted-height: root.height;
+        room-inline: root.hit-room-inline;
+        room-block: root.hit-room-block;
+        down => { if (key.enabled) { key.focus(); } }
+        clicked => { if (root.available) { root.open-requested(); } }
+    }
+    focus-line := FocusLine {
+        x: -2px; y: -2px; width: root.width + 4px; height: root.height + 4px;
+        border-radius: Metrics.control-radius + 2px;
+        focused: key.has-focus;
+    }
+}

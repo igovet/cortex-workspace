@@ -1,0 +1,265 @@
+// NATIVE-ONLY narrow-window panel presentation, approved by the owner (concept 1,
+// "Принять нативный вариант"); see docs/cortex-workspace/native-design-system.md.
+//
+// The webview docks an opened inspector as a 340 px column at every width and
+// narrows the conversation. Natively a panel docks only while the conversation keeps
+// Metrics.reading-min-width (560 px): the sidebar from 832 px, the inspector from
+// 1172 px (with the sidebar), the detail column from 1732 px. They give way in the
+// webview order: detail first, then inspector, then sidebar. A panel that no longer
+// fits opens as a slide-over sheet from its own edge (KitEdgeSheet). Below
+// Metrics.phone-breakpoint (600 px) panes are stacked pages (KitStackPage) whose
+// first page is the sidebar.
+import { Metrics } from "../../tokens.slint";
+import { MotionKind } from "../../motion.slint";
+
+// The four workspace panes. `conversation` doubles as "no pane" for the sheet.
+export enum KitPane { conversation, sidebar, inspector, detail }
+export enum KitPanePresentation { hidden, docked, sheet, page }
+
+// Pure decision rules: the same answer for the same window width and requests.
+export global KitPanelRules {
+    public pure function is-phone(window-width: length) -> bool {
+        return window-width < Metrics.phone-breakpoint;
+    }
+
+    public pure function pane-width(pane: KitPane) -> length {
+        return pane == KitPane.sidebar ? Metrics.sidebar-width
+            : pane == KitPane.inspector ? Metrics.inspector-width
+            : pane == KitPane.detail ? Metrics.detail-width : 0px;
+    }
+
+    // Panels claim width in the order sidebar, inspector, detail and keep the
+    // conversation's reading width, so a narrowing window takes them away in the
+    // reverse order: detail first, then inspector, then sidebar.
+    public pure function sidebar-docks(window-width: length, sidebar: bool) -> bool {
+        return sidebar && !self.is-phone(window-width)
+            && window-width >= Metrics.sidebar-width + Metrics.reading-min-width;
+    }
+
+    public pure function inspector-docks(window-width: length, sidebar: bool, inspector: bool) -> bool {
+        return inspector && !self.is-phone(window-width)
+            && window-width >= (self.sidebar-docks(window-width, sidebar) ? Metrics.sidebar-width : 0px)
+                + Metrics.inspector-width + Metrics.reading-min-width;
+    }
+
+    public pure function detail-docks(window-width: length, sidebar: bool, inspector: bool, detail: bool) -> bool {
+        return detail && !self.is-phone(window-width)
+            && window-width >= (self.sidebar-docks(window-width, sidebar) ? Metrics.sidebar-width : 0px)
+                + (self.inspector-docks(window-width, sidebar, inspector) ? Metrics.inspector-width : 0px)
+                + Metrics.detail-width + Metrics.reading-min-width;
+    }
+
+    public pure function docks(pane: KitPane, window-width: length, sidebar: bool, inspector: bool, detail: bool) -> bool {
+        return pane == KitPane.sidebar ? self.sidebar-docks(window-width, sidebar)
+            : pane == KitPane.inspector ? self.inspector-docks(window-width, sidebar, inspector)
+            : pane == KitPane.detail ? self.detail-docks(window-width, sidebar, inspector, detail)
+            : false;
+    }
+
+    // A slide-over sheet keeps its panel width but never covers more than the window
+    // width minus the edge gap, so the scrim always stays reachable.
+    public pure function sheet-width(window-width: length, pane: KitPane) -> length {
+        return max(0px, min(self.pane-width(pane), window-width - Metrics.sheet-edge-gap));
+    }
+}
+
+// The presentation state of one workspace window. It draws nothing: the shell
+// renders docked panes with KitPanelDock, the sheet with KitEdgeSheet and phone
+// pages with KitStackPage, all bound to these properties. `*-open` records whether
+// the user wants a pane docked; a pane that does not fit gives way (hidden) and
+// returns when the window is wide enough again. Opening a pane that does not fit
+// shows it as the sheet instead. restore-focus(pane) asks the caller to focus the
+// control that opened the pane after its sheet or page closes.
+export component KitPanelHost {
+    in property <length> window-width;
+    in-out property <bool> sidebar-open: true;
+    in-out property <bool> inspector-open: false;
+    in-out property <bool> detail-open: false;
+    // The requested slide-over pane; `conversation` means no open request.
+    in-out property <KitPane> sheet-pane: KitPane.conversation;
+    // Phone stack above the sidebar, which is always its first page.
+    in-out property <bool> conversation-page: true;
+    in-out property <bool> inspector-page: false;
+    in-out property <bool> detail-page: false;
+
+    out property <bool> phone: KitPanelRules.is-phone(window-width);
+    out property <bool> sidebar-docked: KitPanelRules.sidebar-docks(window-width, sidebar-open);
+    out property <bool> inspector-docked: KitPanelRules.inspector-docks(window-width, sidebar-open, inspector-open);
+    out property <bool> detail-docked: KitPanelRules.detail-docks(window-width, sidebar-open, inspector-open, detail-open);
+    // The conversation's settled width (docked panels at their full width).
+    out property <length> conversation-width: phone ? window-width
+        : max(0px, window-width - (sidebar-docked ? Metrics.sidebar-width : 0px)
+            - (inspector-docked ? Metrics.inspector-width : 0px)
+            - (detail-docked ? Metrics.detail-width : 0px));
+    out property <bool> sheet-open: !phone && sheet-pane != KitPane.conversation;
+    // Bind sheet content and geometry to this pane, not to the open request.
+    out property <KitPane> displayed-sheet-pane: sheet-pane != KitPane.conversation ? sheet-pane : closing-pane;
+    // The sidebar slides from the start edge, inspector and detail from the end edge.
+    out property <bool> sheet-end-side: displayed-sheet-pane != KitPane.sidebar;
+    out property <length> sheet-width: KitPanelRules.sheet-width(window-width, displayed-sheet-pane);
+    out property <KitPane> top-page: !phone ? KitPane.conversation
+        : detail-page ? KitPane.detail
+        : inspector-page ? KitPane.inspector
+        : conversation-page ? KitPane.conversation : KitPane.sidebar;
+    // A user's open/close docks (panel-dock); a window resize gives way (panel-give-way).
+    out property <MotionKind> dock-kind: MotionKind.panel-dock;
+    callback restore-focus(KitPane);
+    // Keep the exiting pane until the popup reports that its motion has finished.
+    private property <KitPane> closing-pane: KitPane.conversation;
+    private property <bool> return-sheet-focus: false;
+
+    public pure function in-stack(pane: KitPane) -> bool {
+        return phone && (pane == KitPane.sidebar
+            || (pane == KitPane.conversation && conversation-page)
+            || (pane == KitPane.inspector && inspector-page)
+            || (pane == KitPane.detail && detail-page));
+    }
+
+    public pure function presentation(pane: KitPane) -> KitPanePresentation {
+        if (phone) {
+            return in-stack(pane) ? KitPanePresentation.page : KitPanePresentation.hidden;
+        }
+        if (pane == KitPane.conversation) { return KitPanePresentation.docked; }
+        if ((pane == KitPane.sidebar && sidebar-docked) || (pane == KitPane.inspector && inspector-docked)
+            || (pane == KitPane.detail && detail-docked)) {
+            return KitPanePresentation.docked;
+        }
+        return sheet-pane == pane ? KitPanePresentation.sheet : KitPanePresentation.hidden;
+    }
+
+    function set-open(pane: KitPane, value: bool) {
+        if (pane == KitPane.sidebar) { sidebar-open = value; }
+        if (pane == KitPane.inspector) { inspector-open = value; }
+        if (pane == KitPane.detail) { detail-open = value; }
+    }
+
+    function fits(pane: KitPane) -> bool {
+        return KitPanelRules.docks(pane, window-width, pane == KitPane.sidebar || sidebar-open,
+            pane == KitPane.inspector || inspector-open, pane == KitPane.detail || detail-open);
+    }
+
+    function push-page(pane: KitPane) {
+        if (pane == KitPane.sidebar) {
+            conversation-page = false;
+            inspector-page = false;
+            detail-page = false;
+        } else {
+            conversation-page = true;
+            if (pane == KitPane.conversation) {
+                inspector-page = false;
+                detail-page = false;
+            }
+            if (pane == KitPane.inspector) {
+                inspector-page = true;
+                detail-page = false;
+            }
+            if (pane == KitPane.detail) { detail-page = true; }
+        }
+    }
+
+    // Show a pane: a phone page, a docked panel when it fits, otherwise the sheet.
+    public function open(pane: KitPane) {
+        if (phone) {
+            push-page(pane);
+            return;
+        }
+        if (pane == KitPane.conversation) { return; }
+        dock-kind = MotionKind.panel-dock;
+        if (fits(pane)) {
+            set-open(pane, true);
+            if (sheet-pane == pane) { begin-sheet-close(false); }
+        } else {
+            closing-pane = KitPane.conversation;
+            sheet-pane = pane;
+        }
+    }
+
+    // Close the sheet. Its opener gets focus back once the sheet reports closed.
+    public function dismiss-sheet() { begin-sheet-close(true); }
+
+    function begin-sheet-close(return-focus: bool) {
+        if (sheet-pane != KitPane.conversation) {
+            closing-pane = sheet-pane;
+            return-sheet-focus = return-focus;
+            sheet-pane = KitPane.conversation;
+        }
+    }
+
+    // Bind to KitEdgeSheet.closed: the sheet's popup is gone, so focus can return
+    // to the control that opened the pane.
+    public function sheet-closed() {
+        if (closing-pane != KitPane.conversation && sheet-pane == KitPane.conversation) {
+            let pane = closing-pane;
+            let return-focus = return-sheet-focus;
+            closing-pane = KitPane.conversation;
+            return-sheet-focus = false;
+            if (return-focus && !phone) { restore-focus(pane); }
+        }
+    }
+
+    // Pop the phone stack's top page; the sidebar root has no Back.
+    public function back() {
+        if (!phone) { return; }
+        if (detail-page) {
+            detail-page = false;
+            restore-focus(KitPane.detail);
+        } else if (inspector-page) {
+            inspector-page = false;
+            restore-focus(KitPane.inspector);
+        } else if (conversation-page) {
+            conversation-page = false;
+            restore-focus(KitPane.conversation);
+        }
+    }
+
+    public function close(pane: KitPane) {
+        if (phone) {
+            if (pane == top-page) { back(); }
+            return;
+        }
+        dock-kind = MotionKind.panel-dock;
+        set-open(pane, false);
+        if (sheet-pane == pane) { dismiss-sheet(); }
+    }
+
+    public function toggle(pane: KitPane) {
+        if (phone) {
+            if (pane == top-page && pane != KitPane.sidebar) { back(); } else { push-page(pane); }
+            return;
+        }
+        let shown = presentation(pane);
+        if (shown == KitPanePresentation.docked) {
+            close(pane);
+        } else if (shown == KitPanePresentation.sheet) {
+            dismiss-sheet();
+        } else {
+            open(pane);
+        }
+    }
+
+    changed window-width => {
+        dock-kind = MotionKind.panel-give-way;
+        // A sheet whose pane fits again becomes a docked panel.
+        if (!phone && sheet-pane != KitPane.conversation && fits(sheet-pane)) {
+            set-open(sheet-pane, true);
+            dismiss-sheet();
+        }
+    }
+
+    changed phone => {
+        if (phone) {
+            // The sheet becomes the top page of the stack.
+            let pane = sheet-pane;
+            begin-sheet-close(false);
+            push-page(KitPane.conversation);
+            if (pane != KitPane.conversation) { push-page(pane); }
+        } else {
+            // The stack's top panel page becomes docked when it fits, otherwise the sheet.
+            let pane = detail-page ? KitPane.detail : inspector-page ? KitPane.inspector : KitPane.conversation;
+            inspector-page = false;
+            detail-page = false;
+            conversation-page = true;
+            if (pane != KitPane.conversation) { open(pane); }
+        }
+    }
+}

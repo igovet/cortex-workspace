@@ -1,0 +1,111 @@
+import { Theme, Metrics } from "../../tokens.slint";
+import { FocusLine, InputModality } from "../../focus.slint";
+
+// The track always reserves its width, even when there is nothing to scroll.
+// At normal insets the track consumes part of (not a second copy of) the end gap.
+export component KitScroller inherits Rectangle {
+    in property <string> label: "Scrollable content";
+    in property <bool> narrow;
+    in property <bool> touch-layout;
+    in property <length> inline-gap: Metrics.inset;
+    in property <length> block-gap: 0px;
+    in property <length> item-gap: 0px;
+    out property <length> offset: -view.content-y;
+    out property <length> track-width: touch-layout ? Metrics.phone-scroll-track
+        : narrow ? Metrics.narrow-scroll-track : Metrics.scroll-track;
+    out property <length> content-width: max(0px, view.width - inline-gap - Metrics.scroll-end-padding(inline-gap, track-width));
+    out property <bool> can-scroll: scroll-range > 0px;
+    out property <length> natural-height: content.preferred-height;
+    private property <length> scroll-range: max(0px, view.content-height - view.height);
+    private property <length> thumb-inset: narrow ? Metrics.narrow-scroll-thumb-inset : Metrics.scroll-thumb-inset;
+    accessible-role: groupbox;
+    accessible-label: label;
+    forward-focus: keys;
+
+    public function scroll-to(offset: length) {
+        view.scroll-to({ x: 0px, y: offset }, ScrollBehavior.instant);
+    }
+    changed scroll-range => { if (offset > scroll-range) { scroll-to(scroll-range); } }
+
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: root.can-scroll;
+        key-pressed(event) => {
+            if (!root.can-scroll) { return reject; }
+            let key = event.text;
+            if (key == Key.Home) { root.scroll-to(0px); }
+            else if (key == Key.End) { root.scroll-to(root.scroll-range); }
+            else if (key == Key.UpArrow) { root.scroll-to(root.offset - 32px); }
+            else if (key == Key.DownArrow) { root.scroll-to(root.offset + 32px); }
+            else if (key == Key.PageUp) { root.scroll-to(root.offset - view.height); }
+            else if (key == Key.PageDown) { root.scroll-to(root.offset + view.height); }
+            else { return reject; }
+            InputModality.keyboard = true;
+            return accept;
+        }
+        // Pinned to the start: an element outside a layout is centred by default, which
+        // moved the content half a track width away from its inline gap.
+        view := Flickable {
+            x: 0px;
+            width: max(0px, parent.width - root.track-width);
+            content-width: self.width;
+            content-height: max(self.height, content.preferred-height);
+            mouse-drag-pan-enabled: false;
+
+            content := VerticalLayout {
+                width: view.width;
+                height: self.preferred-height;
+                spacing: root.item-gap;
+                padding-left: root.inline-gap;
+                padding-right: Metrics.scroll-end-padding(root.inline-gap, root.track-width);
+                padding-top: root.block-gap;
+                padding-bottom: root.block-gap;
+                @children
+            }
+        }
+        FocusLine { focused: keys.has-focus; }
+    }
+
+    track := Rectangle {
+        x: parent.width - self.width;
+        width: root.track-width;
+        visible: root.track-width > 0px && root.can-scroll;
+        accessible-role: none;
+        thumb := Rectangle {
+            x: root.thumb-inset;
+            width: max(0px, parent.width - 2 * self.x);
+            height: min(max(0px, parent.height - 2 * root.thumb-inset), max(Metrics.scroll-thumb-min,
+                parent.height * view.height / max(view.content-height, 1px) - 2 * root.thumb-inset));
+            y: root.thumb-inset + max(0px, parent.height - 2 * root.thumb-inset - self.height)
+                * root.offset / max(root.scroll-range, 1px);
+            border-radius: Metrics.scroll-thumb-radius;
+            background: Theme.scroll-thumb;
+        }
+        TouchArea {
+            enabled: track.visible;
+            accessible-role: none;
+            private property <bool> dragging;
+            private property <length> press-y;
+            private property <length> start-at;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                    InputModality.pointer-pressed();
+                    if (self.mouse-y >= thumb.y && self.mouse-y <= thumb.y + thumb.height) {
+                        self.dragging = true;
+                        self.press-y = self.mouse-y;
+                        self.start-at = root.offset;
+                    } else {
+                        root.scroll-to(root.offset + (self.mouse-y < thumb.y ? -view.height : view.height));
+                    }
+                } else if (event.kind == PointerEventKind.move && self.dragging) {
+                    let travel = track.height - 2 * root.thumb-inset - thumb.height;
+                    if (travel > 0px) {
+                        root.scroll-to(self.start-at + root.scroll-range * (self.mouse-y - self.press-y) / travel);
+                    }
+                } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                    self.dragging = false;
+                }
+            }
+        }
+    }
+}

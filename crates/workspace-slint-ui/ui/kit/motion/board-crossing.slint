@@ -1,0 +1,74 @@
+import { MotionKind, MotionTransition } from "../../motion.slint";
+
+// A board card in a layer positioned by card identity: the host gives one
+// instance per card (keyed by `card-key`) and sets its x and y to the card's
+// slot. When the same card's slot changes (it moved to another column or
+// position), the content crosses from where it was drawn to the new slot over
+// the 280 ms board token. A different card taking this element (another key)
+// lands at once: there is nothing to travel from. An unchanged refresh does
+// not move anything. A crossing redirected mid-way starts from where the card
+// is drawn. Reduced motion places the card at once (no travel, no fade).
+export component KitBoardCrossing inherits Rectangle {
+    in property <string> card-key;
+    in property <bool> in-view: true;
+    out property <bool> crossing: motion.running;
+    out property <duration> crossing-duration: motion.duration;
+    // Where the content is drawn, relative to the slot (0 when settled).
+    out property <length> offset-x: (from-x - root.x) * (1 - motion.travel-value);
+    out property <length> offset-y: (from-y - root.y) * (1 - motion.travel-value);
+    private property <bool> ready;
+    private property <string> saved-key;
+    private property <length> saved-x;
+    private property <length> saved-y;
+    private property <length> from-x;
+    private property <length> from-y;
+
+    motion := MotionTransition {
+        kind: MotionKind.board-crossing;
+        target: 1;
+        in-view: root.in-view;
+    }
+
+    init => {
+        saved-key = card-key;
+        saved-x = root.x;
+        saved-y = root.y;
+        from-x = root.x;
+        from-y = root.y;
+        ready = true;
+    }
+
+    function retarget() {
+        if (!ready || (card-key == saved-key && root.x == saved-x && root.y == saved-y)) {
+            return;
+        }
+        if (card-key != saved-key) {
+            saved-key = card-key;
+            saved-x = root.x;
+            saved-y = root.y;
+            from-x = root.x;
+            from-y = root.y;
+            motion.settle();
+            return;
+        }
+        // Where the card is drawn now, before the new slot applies.
+        let t = motion.running ? motion.travel-value : 1;
+        from-x = from-x + (saved-x - from-x) * t;
+        from-y = from-y + (saved-y - from-y) * t;
+        saved-x = root.x;
+        saved-y = root.y;
+        motion.start-from(0);
+    }
+
+    changed card-key => { retarget(); }
+    changed x => { retarget(); }
+    changed y => { retarget(); }
+
+    Rectangle {
+        x: root.offset-x;
+        y: root.offset-y;
+        width: root.width;
+        height: root.height;
+        @children
+    }
+}

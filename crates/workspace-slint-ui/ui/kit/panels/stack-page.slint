@@ -1,0 +1,127 @@
+// NATIVE-ONLY phone page (owner-approved concept 1; docs/cortex-workspace/native-design-system.md).
+// Below Metrics.phone-breakpoint every pane is a full-width page of one stack whose first
+// page is the sidebar. A page has a Metrics.stack-bar-height bar with Back and the title
+// inside the top and bottom safe areas. Declare pages in stack order (sidebar,
+// conversation, inspector, detail) so a later page covers the earlier ones; bind `shown`
+// to KitPanelHost.in-stack(pane) and `back` to KitPanelHost.back(). Escape inside the
+// page goes Back as well. A page fades in and out over the page-switch motion; in
+// reduced motion that is a short fade, and nothing animates unless `shown` changed.
+import { Theme, Metrics, Typography } from "../../tokens.slint";
+import { InputModality, InputScope } from "../../focus.slint";
+import { MotionKind, MotionTransition } from "../../motion.slint";
+import { KitButton } from "../controls/index.slint";
+
+export component KitStackPage inherits Rectangle {
+    in property <bool> shown: true;
+    in property <string> title;
+    in property <bool> can-go-back: true;
+    in property <string> back-label: "Back";
+    in property <length> safe-top: Metrics.phone-safe-top;
+    in property <length> safe-bottom: Metrics.phone-safe-bottom;
+    in property <bool> in-view: true;
+    out property <bool> mounted: root.shown || motion.running;
+    out property <bool> animating: motion.running;
+    out property <length> bar-height: Metrics.stack-bar-height;
+    // The content area between the bar and the bottom safe area.
+    out property <length> content-y: root.safe-top + root.bar-height;
+    out property <length> content-height: max(0px, root.height - root.content-y - root.safe-bottom);
+    callback back();
+
+    visible: root.mounted;
+    opacity: motion.value;
+    background: Theme.canvas;
+    accessible-role: groupbox;
+    accessible-label: root.title;
+
+    motion := MotionTransition {
+        kind: MotionKind.page-switch;
+        target: root.shown ? 1 : 0;
+        in-view: root.in-view;
+    }
+
+    // An opaque page: presses never reach the pages it covers.
+    if root.mounted: TouchArea {
+        accessible-role: none;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) { InputModality.pointer-pressed(); }
+        }
+    }
+
+    InputScope {
+        capture-key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == Key.Escape && root.shown && root.can-go-back) {
+                root.back();
+                return accept;
+            }
+            return reject;
+        }
+
+        // Top safe area (status bar) in the bar colour.
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: root.width;
+            height: root.safe-top;
+            background: Theme.sidebar;
+            accessible-role: none;
+        }
+        Rectangle {
+            x: 0px;
+            y: root.safe-top;
+            width: root.width;
+            height: root.bar-height;
+            background: Theme.sidebar;
+            accessible-role: none;
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.line;
+            }
+            HorizontalLayout {
+                padding-left: root.can-go-back ? 4px : Metrics.inset;
+                padding-right: Metrics.inset;
+                spacing: 4px;
+                alignment: start;
+                if root.can-go-back: VerticalLayout {
+                    alignment: center;
+                    KitButton {
+                        label: root.back-label;
+                        icon: "‹";
+                        touch-layout: true;
+                        enabled: root.shown;
+                        activated => { root.back(); }
+                    }
+                }
+                Text {
+                    text: root.title;
+                    font-family: Typography.ui-family;
+                    font-size: Typography.row-title-size;
+                    font-weight: Typography.group-weight;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: none;
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+        Rectangle {
+            x: 0px;
+            y: root.content-y;
+            width: root.width;
+            height: root.content-height;
+            clip: true;
+            @children
+        }
+        // Bottom safe area (gesture bar).
+        Rectangle {
+            x: 0px;
+            y: root.height - root.safe-bottom;
+            width: root.width;
+            height: root.safe-bottom;
+            background: Theme.sidebar;
+            accessible-role: none;
+        }
+    }
+}

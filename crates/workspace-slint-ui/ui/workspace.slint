@@ -1,0 +1,10 @@
+// Rust uses the generated window and globals. Slint views use design_system.slint
+// or the individual kit indexes for non-window components.
+export { ConceptEWindow } from "concept_e.slint";
+export { Theme, Metrics, Typography, InputModality, MotionTokens, MotionKind, MotionMode,
+         StatusStyles, StatusKind, StatusStyle } from "design_system.slint";
+export { MarkdownBridge, MarkdownDocument, MarkdownRow, MarkdownCell, MarkdownHit, MarkdownLink }
+    from "markdown/index.slint";
+// Native-only narrow-window panel rules, callable from Rust through the window's
+// KitPanelRules global (e.g. invoke_inspector_docks).
+export { KitPane, KitPanePresentation, KitPanelRules } from "kit/panels/index.slint";

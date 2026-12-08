@@ -1,0 +1,96 @@
+// Gallery page "touch": dense rows on a phone-width screen, once with pointer input
+// (webview gaps, press area = painted box) and once with touch input (owner-approved
+// native-only: gaps widen so every control keeps a full, non-overlapping 44 px press
+// area; on touch the kit paints the owner-approved enlarged phone controls, so most
+// controls are already 44 px and need no widening). The translucent outlines are gallery-only
+// overlays that draw each control's press area; the kit paints none.
+import { Theme, Metrics, Typography } from "../tokens.slint";
+import { ControlSize, ButtonVariant, KitButton, KitIconButton, KitSegmented, KitTouch, KitTouchRow,
+         KitTouchSlot } from "../kit/controls/index.slint";
+import { GalleryNote, GallerySection, GalleryPage } from "parts.slint";
+
+// Wraps one control and outlines its press area: max(44 px, painted) on a touch
+// layout, the painted box with a pointer.
+component PressOutline inherits Rectangle {
+    in property <bool> touch;
+    min-width: inner.min-width;
+    preferred-width: inner.preferred-width;
+    min-height: inner.min-height;
+    preferred-height: inner.preferred-height;
+    inner := HorizontalLayout { @children }
+    Rectangle {
+        width: root.touch ? max(Metrics.touch-target, root.width) : root.width;
+        height: root.touch ? max(Metrics.touch-target, root.height) : root.height;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-width: 1px;
+        border-color: Theme.accent;
+        background: Theme.accent.with-alpha(0.10);
+    }
+}
+
+component DenseRows inherits VerticalLayout {
+    in property <bool> touch;
+    alignment: start;
+    spacing: 10px;
+    GalleryNote {
+        text: root.touch
+            ? "Small buttons paint at least 44 × 44 px on touch: gap max(8, reach + reach) stays 8 px"
+            : "Small buttons: webview gap 8 px";
+    }
+    HorizontalLayout {
+        alignment: start;
+        KitTouchRow {
+            touch-layout: root.touch;
+            gap: 8px;
+            for label in ["1", "2", "3"]: KitTouchSlot {
+                touch-layout: root.touch;
+                gap: 8px;
+                PressOutline {
+                    touch: root.touch;
+                    KitButton { touch-layout: root.touch; label: label; size: ControlSize.small; variant: ButtonVariant.line; }
+                }
+            }
+        }
+    }
+    GalleryNote { text: root.touch ? "Narrow segments paint at least 44 × 44 px on touch; webview gap 2 px" : "Narrow segments, webview gap 2 px"; }
+    HorizontalLayout {
+        alignment: start;
+        KitSegmented {
+            touch-layout: root.touch;
+            label: "Column";
+            options: [{ id: "a", label: "A" }, { id: "b", label: "B" }, { id: "c", label: "C" }];
+            current-id: "a";
+        }
+    }
+    GalleryNote { text: "Icon buttons, gap 6 px: no widening needed at 44 px"; }
+    HorizontalLayout {
+        alignment: start;
+        KitTouchRow {
+            touch-layout: root.touch;
+            gap: 6px;
+            for label in ["Back", "Share", "More"]: KitTouchSlot {
+                touch-layout: root.touch;
+                gap: 6px;
+                PressOutline {
+                    touch: root.touch;
+                    KitIconButton { touch-layout: root.touch; label: label; icon: "⋯"; }
+                }
+            }
+        }
+    }
+}
+
+export component TouchPage inherits GalleryPage {
+    title: "Touch targets";
+    subtitle: "Outlines show press areas (gallery overlay). Touch: the enlarged phone controls (44 px buttons and segments), every area at least 44 px, never overlapping; gaps widen only where a painted control is still narrower than 44 px. Native-only, owner-approved.";
+
+    GallerySection {
+        title: "Pointer layout (webview gaps)";
+        DenseRows { touch: false; }
+    }
+    GallerySection {
+        title: "Touch layout (enlarged controls, native-only)";
+        DenseRows { touch: true; }
+    }
+}

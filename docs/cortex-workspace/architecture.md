@@ -23,6 +23,8 @@ valid saved choice it waits for an explicit choice; it does not select the first
 entry or probe unrelated machines. Pairing UI and migration of webview data are
 not part of this bootstrap.
 
+Both shells draw with the shared Slint design system of `crates/workspace-slint-ui`: tokens, the component kit, the Markdown renderer, motion rules and the About block ([native design system](native-design-system.md)).
+
 Both shells open the core's tab/address history, drafts, unseen state and preferences.
 The client reads capabilities, project registry and machine overview and maintains the
 transport's service-event connection. Restored addresses and project-list rows

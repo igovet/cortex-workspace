@@ -6,7 +6,7 @@ This bundle describes a standalone task-first ACP workspace: the desktop applica
 
 - Signed desktop updates, maintenance, engine onboarding and the command map: [desktop controls](maintenance-and-controls.md).
 - Current local behavior and limits: [task execution](local-task-execution.md).
-- Design: [direction](DESIGN.md), [screens](SCREENS.md), [desktop concepts](design/desktop-concepts.md), [mobile concepts](design/mobile-concepts.md).
+- Design: [direction](DESIGN.md), [native design system](native-design-system.md), [screens](SCREENS.md), [desktop concepts](design/desktop-concepts.md), [mobile concepts](design/mobile-concepts.md).
 - Contracts: [domain](domain-model.md), [protocol](protocol.md), [recovery](consistency-and-recovery.md), [security](security.md), [remote and push](remote-access.md), [self-hosted services](self-hosted-services.md), [IDE and Git](ide-and-git.md).
 - Delivery: [platforms](platforms.md), [performance](performance.md), [migration](migration-and-rollback.md), [testing](testing-and-acceptance.md), [risks](risks-and-open-decisions.md), [decisions](adr/index.md).
 

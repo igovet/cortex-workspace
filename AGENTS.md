@@ -107,6 +107,19 @@ Git worktrees with Git. Record the retained evidence path, reclaimed space
 and any still-active directory with its cleanup owner. `clean-builds` handles
 the package build tree; the launcher owns these additional directories.
 
+## Native app design rule
+
+The native Rust and Slint app (`crates/workspace-slint-ui` and the Slint desktop and
+Android apps) is built as well as it can be for a native app, not as a literal copy of
+the webview (`packages/workspace-ui`). The webview stays the reference for colours,
+sizes and spacing, and parity is kept wherever it is right. When a different native
+approach is better, do not adopt it silently: propose it to the owner through the
+question route with the current webview behaviour, the proposal, the reason and the
+consequences, and adopt it only after the owner explicitly approves. Document each
+approved deviation as native-only in `docs/cortex-workspace/native-design-system.md`.
+A proposal the owner has not decided stays a proposal and the webview behaviour applies.
+This binds every later task that touches the native app.
+
 ## Qualification evidence discipline
 
 Apply these rules to ACP qualification evidence:
@@ -257,6 +270,32 @@ This release-verification obligation belongs to the owner of the Cortex
 change. Run live workloads against a separate isolated project, never against
 this checkout itself.
 
+### Model-led interactive testing
+
+Live acceptance of a client (the desktop window, a web page or an editor) is
+operated by the testing model itself, step by step. At each step the model
+observes the real isolated client (a screenshot it actually views, plus window or
+store readback), chooses the next bounded action from that current state,
+performs it (one input command, one click, one typed value) and inspects the
+result. It diagnoses a deviation when it happens and never skips a required
+observation. An unattended shell script, scenario runner, timed sleep, auto-click
+flow or other playback must not stand in for the tester, and a long foreground
+wait is not testing. Supported helpers are allowed for isolation, launch,
+cleanup, single input commands, observation and evidence capture, and so are
+checklists. Deterministic unit, integration and no-paid smoke checks and the
+mandatory package and installed-package regressions are unchanged; they are not
+live acceptance and do not replace it. The fixed Auto runner
+(`scripts/qualify-dev-auto-driver.mjs`) is fixed check automation: its verdict is
+store evidence for that one scenario, never the model-led observation of the
+window.
+
+Current limit: `qualify-dev-deb.sh drive` runs one trusted foreground executable
+for up to 40 minutes and tears the private display down when it exits. It has no
+hold-open or attach mode, so a model cannot operate that window step by step
+through `drive` alone. This is a documented gap, not a waiver of the gate: report
+the interactive observation as not run until a supported mechanism exists, and
+keep the paid and archive-binding rules below unchanged.
+
 ### Standalone desktop testing procedure
 
 Use the [binding verification procedure](docs/project/verification.md#standalone-cortex-workspace-desktop).
@@ -275,7 +314,8 @@ bash scripts/qualify-dev-deb.sh smoke --xvfb --archive "$archive"
 # For a local helper configured to require signed Dev packages, sign that exact archive first:
 # scripts/cortex-xtask.sh update-sign "$archive"
 env -u SUDO_ASKPASS bash scripts/qualify-dev-deb.sh install --archive "$archive"
-# One short paid light-model desktop scenario (approval: owner-answer-2026-11-29-dev-deb):
+# One short paid light-model desktop scenario (approval: owner-answer-2026-11-29-dev-deb).
+# The driver is fixed check automation, not the model-led testing required above.
 # SMOKE_DIR is the evidence directory of the successful private-Xvfb smoke of this archive.
 bash scripts/qualify-dev-deb.sh drive --archive "$archive" --smoke-evidence "$SMOKE_DIR" -- /absolute/path/to/foreground-scenario-driver
 # Delete named stale Dev build pairs only after all checks finish:

@@ -6,7 +6,7 @@ Coordinator and worker instructions, side-chat answers and short-text requests i
 
 On Linux, runtime-run verification commands receive a best-effort OOM preference: normally 800, or above the service's adjustment when possible, without lowering an inherited value. This does not guarantee the kernel's victim choice. Cortex measures memory and pressure before starting brokered commands, without holding a launch reservation for a command's lifetime. One background Git fetch can run alongside them when the host has capacity. Workspace shows [resource waits](docs/features/task-lifecycle/index.md#host-memory-and-heavy-commands) and resumes queued work when there is capacity. It also shows [file and worker waits](docs/cortex-workspace/local-task-execution.md#waiting-for-files-and-other-work).
 
-Worker attempt records can retain a redacted [initiating prompt-failure category](docs/features/failures-and-cancellation/index.md#why-a-worker-attempt-ended) separately from shutdown observations; it does not establish whether the turn had effects.
+Worker attempt records can retain a redacted [initiating prompt-failure category](docs/features/failures-and-cancellation/index.md#why-a-worker-attempt-ended) separately from shutdown observations; it does not establish whether the turn had effects. Workspace shows a [worker refusal notice](docs/features/failures-and-cancellation/index.md#when-an-engine-declines-a-worker-turn) when Cortex stops automatic attempts for a blocked step.
 
 Worker briefs carry recent owner decisions across replans. Read-only verification uses a writable Cargo target, and final answers can display a translated label for a retained check.
 
@@ -122,7 +122,7 @@ In a task's coordinator control you can choose **Auto** instead of a fixed model
 
 In Workspace, you can add a comment to a route choice without changing the selected route. Explicit refusals still apply. See [routing and consent](docs/project/native-incoming-acp.md#native-routing-and-retained-consent).
 
-Required report pages show how much remains and provide the cursor for the next page. If a submission is missing required reading, Cortex names the unread character ranges. See [required assignment inputs](docs/features/markdown-reports/index.md#required-inputs-for-an-assignment).
+Required report pages show how much remains and provide the cursor for the next page. If a submission is missing required reading, Cortex names the unread character ranges. A complete [required-report reread](docs/features/publications-and-consistency/index.md) counts even if a continuation was recorded before its linking page. See [required assignment inputs](docs/features/markdown-reports/index.md#required-inputs-for-an-assignment).
 
 The bundled preset uses Russian for the coordinator chat feed. You can choose English or Automatic instead. The next turn uses that selection for messages, questions, clarifications and final answers. Automatic follows the original owner request, including the sprint description for tasks created from a sprint plan or revision. Everything the coordinator writes outside the feed is in English, including reports and sprint deliverables; English publication needs no approval. Workers write in English. Exact commands, paths, identifiers and quotations are preserved. When streamed coordinator prose is clearly in the wrong language, Cortex asks the same coordinator once to restate it. You see the restatement, or the original text if the correction fails, without an internal notice. Structured questions and answers are instead checked before publication.
 
@@ -210,6 +210,7 @@ In the [Marketplace desktop qualification procedure](docs/project/verification.m
 Cortex tool discovery lists only Cortex tools. For external MCP, use the exact
 tool name and description advertised by the engine for the current session;
 if a code index is not offered, use the available project reads instead.
+A burst of direct MCP reads waits for room in the broker's bounded queue.
 For an informational request that uses a read-only MCP tool, the coordinator
 records its direct answer through the normal task lifecycle. A tool result alone
 does not complete the task.
@@ -540,6 +541,8 @@ session, control or verification effects are reported without replay; paused
 tasks and question/wait records are preserved. Lost-session questions cannot
 continue on a replacement session. Full permissions, instruction-delivery
 qualification and live ACP session reattachment remain incomplete.
+Recovery can continue past a command reply addressed to a confirmed terminated
+worker. The command's own settlement still gates continuation.
 For defect repairs, the coordinator and workers trace an observed failure to its cause and verify the repair through the affected entry points.
 
 Native sessions embed five worker profiles. Fresh plans choose investigation or
@@ -966,7 +969,7 @@ Explicit unanswered owner questions belong to the relevant item. Review previews
 additions, preserves the implementation summary on no-file follow-ups, and retains unchanged missing-tool
 recovery. Local integration stages only non-helper user paths and restores prior staging if saving fails.
 See [local review and Git behavior](docs/cortex-workspace/local-task-execution.md).
-Clickable controls use a pointer; disabled controls use the default cursor and text fields keep the text cursor.
+Links and buttons use a pointer, also while disabled or busy; other disabled controls use the default cursor and text fields keep the text cursor.
 Ready to merge distinguishes local content already in the target branch from its last-fetched push status.
 Already-contained work offers owner-confirmed closure, not another merge. Shared-checkout tasks on their
 target branch use recorded task-file evidence: committed content offers closure even after later sibling
@@ -1511,7 +1514,9 @@ legacy project-local store. To remove a home store, list it with
 The [native Slint clients](docs/cortex-workspace/architecture.md#native-slint-client-startup)
 start the shared Rust client separately from the webview app. They read machine-level
 data without opening a project or task. The current Slint windows do not yet show
-these records or offer pairing controls.
+these records or offer pairing controls. The shared Slint design system they will
+use (tokens, component kit, Markdown rendering, motion and the "Made with Slint"
+About block) is described in the [native design system](docs/cortex-workspace/native-design-system.md).
 
 Task rows and cards show the observed Git branch for active work and the recorded branch for completed executions when available. A draft names its selected existing branch before its worktree starts. See [Git and checkouts](docs/cortex-workspace/ide-and-git.md#git-and-checkouts).
 
@@ -1802,7 +1807,8 @@ A coordinator can record an owner-requested wait for an exact peer task. Cortex 
 
 Read-only external monitoring can continue while another task reviews changes
 in the shared checkout. The live observer can extend a monitoring window after
-its deadline without relaunching the run. [External job waits](docs/features/tool-discovery-and-read-batch/index.md#waiting-for-an-external-job)
+its deadline without relaunching the run. Unchanged polls update the current
+wait's timing without adding lifecycle events. [External job waits](docs/features/tool-discovery-and-read-batch/index.md#waiting-for-an-external-job)
 
 Codex and Claude discover Cortex tools through `tools_discover`. Engines can issue separate independent read calls in the same turn or group eligible Cortex reads in `read_batch`. A batch counts oversized results and images as deferred. Fetch an oversized result using its `large_output_id` and verify the assembled bytes against its `result_sha256`. Repeat the image's tool call directly with the same arguments. In a batch, a retained-output page that reaches the inline limit returns a smaller successful page; follow its `next_offset` with the same `large_output_id`. When reading a known sibling referenced by a file, pass its direct checkout-relative path without dot segments. Workers can hand a long foreground command back to the runtime and resume with its terminal receipt. A Command Wait can succeed even when the command times out, is stopped, or exits nonzero. Read the command receipt to see what happened; the wait is not a passing check. With project read access, workers can also wait for an existing external job's status file in their checkout. Cortex observes the producer's status and resumes the worker when the wait ends. See [tool discovery and waits](docs/features/tool-discovery-and-read-batch/index.md).
 

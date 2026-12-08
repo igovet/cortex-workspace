@@ -1,0 +1,38 @@
+// The size of the window that hosts the kit, in window coordinates. Window-level
+// overlays (the copy-ID popover) read it to flip and shift inside the window and to
+// cap their size, without every caller binding the window size by hand.
+export global KitViewport {
+    in-out property <length> width;
+    in-out property <length> height;
+    // True once a tracker reports a real window size.
+    out property <bool> known: width > 0px && height > 0px;
+}
+
+// Keeps KitViewport equal to the size of the element it fills. Place it as a direct
+// child of a Window that hosts kit overlays, or let the window inherit KitWindow,
+// which already carries one. It fills its parent (the window) without painting or
+// taking input and reports the size from the first frame on and on every resize.
+// Hosts that run several kit windows give each window its own tracker (globals are
+// per window instance).
+export component KitViewportTracker inherits Rectangle {
+    accessible-role: none;
+
+    init => {
+        KitViewport.width = self.width;
+        KitViewport.height = self.height;
+    }
+    changed width => { KitViewport.width = self.width; }
+    changed height => { KitViewport.height = self.height; }
+}
+
+// The window-level integration of the kit: a host window inherits KitWindow instead
+// of Window, so window-level overlays always know the window size. The derived
+// window's own children follow the tracker and paint above it.
+export component KitWindow inherits Window {
+    viewport-tracker := KitViewportTracker {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+    }
+}

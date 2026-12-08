@@ -14,6 +14,7 @@ fn main() {
         // reads the variable from the rustc environment, which this line sets for every target.
         println!("cargo:rustc-env=SLINT_EMIT_DEBUG_INFO=1");
     }
-    slint_build::compile_with_config("ui/concept_e.slint", config)
+    // Compile the window and the kit through one root so all share the same globals.
+    slint_build::compile_with_config("ui/workspace.slint", config)
         .expect("compile the Concept E Slint UI");
 }

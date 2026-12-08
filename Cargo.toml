@@ -42,7 +42,7 @@ android-activity = "0.6.1"
 jni = "0.22.4"
 android_logger = "0.15.1"
 log = "0.4.35"
-lock-sha256 = "fef3828f9c5ea00cd3b69373ada2c1b5490b61dc9ed214ce396024eeb84169ec"
+lock-sha256 = "8447d73e94fd4ba7d28c7c422d269c4e57877c27a0fee3aeea28d777984c3e00"
 
 # Shared exact pins for the Slint crates. Members select features; versions live here.
 [workspace.dependencies]

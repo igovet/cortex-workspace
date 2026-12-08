@@ -1,0 +1,73 @@
+import { MotionKind, MotionMode, MotionTransition } from "../../motion.slint";
+
+// One row of a list whose model is a `MotionListModel` (src/kit/motion.rs). The
+// model decides what changed by row identity and passes it in; this row only
+// runs the matching transition:
+// - `entering`: the row was inserted after the list's first content. It reveals
+//   when created (list-insert). Rows present from the start never animate.
+// - `leaving`: the row was removed. The model keeps it in place, so it stays
+//   mounted while it fades and collapses (list-remove); `exited` fires once the
+//   exit has completed and the host then drops it (`MotionListModel::finish_exit`).
+//   A leaving row ignores pointer input.
+// - `moved-from`: the row was moved; its old position relative to its new one,
+//   in rows. It is drawn from there back to its new place (list-reorder).
+// A refresh that changes none of these (same identities, same order) leaves the
+// row still. Reduced motion keeps the fade of insert/remove without moving the
+// neighbours (an inserted row takes its full height at once; a removed row keeps
+// it while fading and only then collapses) and drops the reorder travel (see MotionTokens.mode). The clock pauses in a hidden
+// window or when `in-view` is false, so a leaving row stays mounted until it is
+// seen to finish.
+export component KitListItemMotion inherits Rectangle {
+    // The row's full height. The row reveals and collapses through it, so its
+    // neighbours give way instead of jumping.
+    in property <length> row-height;
+    in property <bool> entering;
+    in property <bool> leaving;
+    in property <float> moved-from;
+    // Distance between two neighbouring rows, for the reorder offset.
+    in property <length> pitch: row-height;
+    in property <bool> in-view: true;
+    // Opacity of the row content (0 while hidden, 1 when shown).
+    out property <float> reveal: presence.value;
+    // Vertical offset of the row content from its laid-out place.
+    out property <length> shift: offset.travel-value * pitch;
+    out property <bool> animating: presence.running || offset.running;
+    out property <bool> exit-complete: leaving && !presence.running;
+    callback exited();
+
+    // The share of the row's height in the layout: travels with the reveal, or in
+    // a fade stays at full height until the exit has finished.
+    private property <float> extent: presence.mode == MotionMode.travel ? presence.travel-value
+        : presence.running ? 1 : (leaving ? 0 : 1);
+    height: row-height * extent;
+    clip: presence.running;
+
+    presence := MotionTransition {
+        kind: root.leaving ? MotionKind.list-remove : MotionKind.list-insert;
+        target: root.leaving ? 0 : 1;
+        in-view: root.in-view;
+    }
+    offset := MotionTransition {
+        kind: MotionKind.list-reorder;
+        target: 0;
+        in-view: root.in-view;
+    }
+
+    init => {
+        if (entering && !leaving) { presence.start-from(0); }
+        if (moved-from != 0) { offset.start-from(moved-from); }
+    }
+    changed exit-complete => {
+        if (exit-complete) { root.exited(); }
+    }
+
+    Rectangle {
+        y: root.shift;
+        height: root.row-height;
+        opacity: root.reveal;
+        @children
+    }
+    if root.leaving: TouchArea {
+        accessible-role: none;
+    }
+}

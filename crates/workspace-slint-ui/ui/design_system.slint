@@ -1,0 +1,10 @@
+// Shared Concept E globals and reusable motion, input and loader primitives.
+// Views use the individual controls, overlays, markdown and code indexes for
+// widgets. Those modules import foundation files directly, not this barrel.
+export { Metrics } from "tokens.slint";
+export { Theme } from "code/index.slint";
+export { Typography } from "markdown/index.slint";
+export { StatusKind, StatusStyle, StatusStyles, StatusLabel, FocusLine, PointerTracker,
+         PressedControlBar, ReplyLoader, WorkingLoader } from "kit/controls/index.slint";
+export { MotionKind, MotionMode, MotionTokens, MotionClock, MotionTransition,
+         InputModality, InputScope } from "kit/overlays/index.slint";

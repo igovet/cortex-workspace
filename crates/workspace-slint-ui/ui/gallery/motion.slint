@@ -1,0 +1,138 @@
+// Gallery page "motion": the kit's motion compositions, each started by a change of
+// what it shows (gallery `stage` calls `play()`), and the 38 px tab strip in its pointer
+// and touch layouts. The gallery freezes the motion clock (MotionTokens.preview-time),
+// so the capture shows every transition at one instant part-way through; before
+// `play()` everything is settled and nothing animates.
+import { Theme, Metrics, Typography } from "../tokens.slint";
+import { KitTabStrip, KitListItemMotion, KitPanelDock, KitBoardCrossing, MotionKind } from "../kit/overlays/index.slint";
+import { KitCard, KitRow, StatusKind } from "../kit/controls/index.slint";
+import { GalleryNote, GallerySection, GalleryPage, GalleryLabel } from "parts.slint";
+
+component Swatch inherits Rectangle {
+    in property <string> label;
+    border-width: 1px;
+    border-color: Theme.line;
+    border-radius: Metrics.card-radius;
+    background: Theme.raised;
+    GalleryLabel { text: root.label; horizontal-alignment: center; }
+}
+
+export component MotionPage inherits GalleryPage {
+    in-out property <bool> played: false;
+    public function play() { root.played = true; }
+    title: "Motion";
+    subtitle: "Each transition starts from a change of what it shows and is captured part-way through (the gallery freezes the motion clock). Reduced motion turns travel into a fade or none.";
+
+    HorizontalLayout {
+        spacing: 32px;
+        alignment: start;
+        VerticalLayout {
+            spacing: 20px;
+            alignment: start;
+            width: 420px;
+            GallerySection {
+                title: "Tab strip, pointer layout";
+                note: root.played ? "Switching to \"Second task\": the tabs cross-fade" : "Settled";
+                KitTabStrip {
+                    tabs: [{ id: "a", title: "Task one" }, { id: "b", title: "Second task" }];
+                    active-id: root.played ? "b" : "a";
+                }
+            }
+            GallerySection {
+                title: "Tab strip, touch layout (native-only spacing)";
+                note: "Painted tabs as on the desktop; every tab action keeps a full 44 px target";
+                KitTabStrip {
+                    touch-layout: true;
+                    tabs: [{ id: "a", title: "Task one" }, { id: "b", title: "Second task" }];
+                    active-id: "a";
+                }
+            }
+            GallerySection {
+                title: "Panel dock and give-way";
+                note: root.played ? "Closing: the panel slides out and the content gives way" : "Docked";
+                Rectangle {
+                    height: 96px;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    HorizontalLayout {
+                        padding: 1px;
+                        KitPanelDock {
+                            docked: !root.played;
+                            panel-width: 140px;
+                            Rectangle {
+                                background: Theme.sidebar;
+                                GalleryLabel { text: "Panel"; horizontal-alignment: center; }
+                            }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            background: Theme.raised;
+                            GalleryLabel { text: "Content"; horizontal-alignment: center; }
+                        }
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            spacing: 20px;
+            alignment: start;
+            width: 380px;
+            GallerySection {
+                title: "List insert and remove (reorder: tests/kit_motion.rs)";
+                note: root.played ? "\"Engines\" leaves (stays mounted while it fades), \"Accounts\" enters" : "Settled rows";
+                Rectangle {
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    border-radius: Metrics.card-radius;
+                    height: rows.preferred-height + 2px;
+                    rows := VerticalLayout {
+                        x: 1px;
+                        y: 1px;
+                        width: parent.width - 2px;
+                        KitListItemMotion {
+                            row-height: 48px;
+                            KitRow { icon: "▸"; title: "Appearance"; detail: "Theme and motion"; }
+                        }
+                        KitListItemMotion {
+                            row-height: 49px;
+                            leaving: root.played;
+                            KitRow { separated: true; icon: "▸"; title: "Engines"; detail: "Claude, Codex"; }
+                        }
+                        if root.played: KitListItemMotion {
+                            row-height: 49px;
+                            entering: true;
+                            KitRow { separated: true; icon: "▸"; title: "Accounts"; detail: "GitHub sign-in"; }
+                        }
+                        KitListItemMotion {
+                            row-height: 49px;
+                            KitRow { separated: true; icon: "▸"; title: "About"; detail: "Version and licences"; }
+                        }
+                    }
+                }
+            }
+            GallerySection {
+                title: "Board card crossing (280 ms)";
+                note: root.played ? "Moving from \"Running\" to \"Review\"" : "In \"Running\"";
+                Rectangle {
+                    height: 120px;
+                    Swatch { x: 0px; y: 0px; width: 180px; height: 120px; label: "Running"; }
+                    Swatch { x: 196px; y: 0px; width: 180px; height: 120px; label: "Review"; }
+                    KitBoardCrossing {
+                        card-key: "card-1";
+                        x: root.played ? 206px : 10px;
+                        y: 26px;
+                        width: 160px;
+                        height: 68px;
+                        KitCard {
+                            width: 160px;
+                            height: 68px;
+                            title: "Port the kit";
+                            project: "cortex";
+                            show-status: false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

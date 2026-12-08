@@ -1,0 +1,688 @@
+// Gallery pages: every kit component and state, composed only from the public
+// kit indexes. The gallery sets states through public properties and functions;
+// it never changes a kit component.
+import { Theme, Metrics, Typography } from "../tokens.slint";
+import { InputModality } from "../focus.slint";
+import { ControlSize, ButtonVariant, KitButton, KitIconButton, KitField, KitPick, KitOption,
+         KitCheckbox, KitSwitch, KitRadioCard, KitSegmented, KitStepper, KitToggleChip, KitReason,
+         KitBadge, KitCard, KitRow, KitHelp, KitError, KitEmpty, KitSettingsSection, KitSettingsRow,
+         KitLabeledField, SkeletonKind, KitSkeleton, KitLoading, KitLoadingBar, AboutSlint,
+         StatusKind, StatusLabel, ReplyLoader, WorkingLoader } from "../kit/controls/index.slint";
+import { KitMenu, KitMenuEntry, KitTooltip, KitTabStrip, KitTab, KitPanelGrip, KitScroller,
+         KitDialog, KitSheet, KitCopyId } from "../kit/overlays/index.slint";
+import { MarkdownRenderer } from "../markdown/index.slint";
+import { HighlightedLine } from "../code/index.slint";
+import { GallerySwatch, GalleryCodeLine, GalleryNote, GalleryLabel, GallerySection, GalleryCell,
+         GalleryPage } from "parts.slint";
+
+component MetricBox inherits GalleryCell {
+    in property <length> box-width: 64px;
+    in property <length> box-height;
+    in property <length> radius: 0px;
+    Rectangle {
+        width: root.box-width;
+        height: root.box-height;
+        border-width: 1px;
+        border-color: Theme.strong-line;
+        border-radius: root.radius;
+        background: Theme.raised;
+    }
+}
+
+export component TokensPage inherits GalleryPage {
+    in property <[GallerySwatch]> swatches;
+    title: "Tokens";
+    subtitle: "Colour roles as read from the Theme global at capture time, metrics from Metrics, state colours with their labels.";
+
+    GallerySection {
+        title: "Colour roles";
+        Rectangle {
+            height: ceil(root.swatches.length / 4) * 40px;
+            for sw[i] in root.swatches: Rectangle {
+                x: mod(i, 4) * 280px;
+                y: floor(i / 4) * 40px;
+                width: 272px;
+                height: 34px;
+                Rectangle {
+                    x: 0px;
+                    y: 2px;
+                    width: 30px;
+                    height: 30px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Theme.strong-line;
+                    background: sw.value;
+                }
+                Text {
+                    x: 40px;
+                    y: 1px;
+                    text: sw.name;
+                    font-family: Typography.ui-family;
+                    font-size: 12px;
+                    color: Theme.text;
+                }
+                Text {
+                    x: 40px;
+                    y: 18px;
+                    text: sw.hex;
+                    font-family: Typography.mono-family;
+                    font-size: 11px;
+                    color: Theme.muted;
+                }
+            }
+        }
+    }
+    GallerySection {
+        title: "Control heights";
+        HorizontalLayout {
+            alignment: start;
+            spacing: 16px;
+            MetricBox { box-height: Metrics.control-compact; caption: "compact 24"; radius: Metrics.control-radius; }
+            MetricBox { box-height: Metrics.control-standard; caption: "standard 28"; radius: Metrics.control-radius; }
+            MetricBox { box-height: Metrics.control-dialog; caption: "dialog 32"; radius: Metrics.control-radius; }
+            MetricBox { box-height: Metrics.phone-small-button; caption: "phone small 32"; radius: Metrics.control-radius; }
+            MetricBox { box-height: Metrics.phone-button; caption: "phone 40"; radius: Metrics.control-radius; }
+            MetricBox { box-height: Metrics.control-touch; caption: "touch 44"; radius: Metrics.control-radius; }
+            MetricBox { box-height: Metrics.tab-strip-height; box-width: 96px; caption: "tab strip 38"; }
+        }
+    }
+    GallerySection {
+        title: "Radii, gaps and scroller gutters";
+        HorizontalLayout {
+            alignment: start;
+            spacing: 16px;
+            MetricBox { box-height: 40px; box-width: 40px; radius: Metrics.control-radius; caption: "control 6"; }
+            MetricBox { box-height: 40px; box-width: 40px; radius: Metrics.menu-radius; caption: "menu 8"; }
+            MetricBox { box-height: 40px; box-width: 40px; radius: Metrics.card-radius; caption: "card 10"; }
+            MetricBox { box-height: 40px; box-width: 40px; radius: Metrics.dialog-radius; caption: "dialog 12"; }
+            MetricBox { box-height: 40px; box-width: 40px; radius: Metrics.sheet-radius; caption: "sheet 16"; }
+            MetricBox { box-height: 40px; box-width: Metrics.control-gap; caption: "gap 6"; }
+            MetricBox { box-height: 40px; box-width: Metrics.group-gap; caption: "group 8"; }
+            MetricBox { box-height: 40px; box-width: Metrics.inset; caption: "inset 12"; }
+            MetricBox { box-height: 40px; box-width: Metrics.scroll-track; caption: "track 11"; }
+            MetricBox { box-height: 40px; box-width: Metrics.narrow-scroll-track; caption: "narrow 8"; }
+        }
+    }
+    GallerySection {
+        title: "State colours, always with a label";
+        HorizontalLayout {
+            alignment: start;
+            spacing: 20px;
+            StatusLabel { kind: StatusKind.idle; }
+            StatusLabel { kind: StatusKind.running; }
+            StatusLabel { kind: StatusKind.warning; }
+            StatusLabel { kind: StatusKind.danger; }
+            StatusLabel { kind: StatusKind.okay; }
+            StatusLabel { kind: StatusKind.merged; }
+        }
+    }
+}
+
+export component TypePage inherits GalleryPage {
+    in property <bool> scaled;
+    title: root.scaled ? "Typography at 150% text scale (native-only)" : "Typography at 100% text scale";
+    subtitle: root.scaled
+        ? "NATIVE-ONLY sample: the owner-approved OS text scale at 150%. Excluded from webview parity; 100% equals the webview sizes."
+        : "Webview type roles at 100% text scale with the bundled faces (Inter, Charter, JetBrains Mono).";
+
+    GallerySection {
+        title: "Type roles";
+        for role in [
+            { name: "page title", size: Typography.page-title-size, family: Typography.ui-family, weight: Typography.bold-weight, sample: "Native kit for Concept E" },
+            { name: "subheading", size: Typography.subheading-size, family: Typography.ui-family, weight: Typography.group-weight, sample: "Plan and verification" },
+            { name: "settings title", size: Typography.settings-title-size, family: Typography.ui-family, weight: Typography.group-weight, sample: "Appearance" },
+            { name: "reading (prose)", size: Typography.reading-size, family: Typography.prose-family, weight: Typography.regular-weight, sample: "Reports read in Charter at sixteen pixels." },
+            { name: "content", size: Typography.content-size, family: Typography.ui-family, weight: Typography.regular-weight, sample: "Conversation text at fifteen pixels" },
+            { name: "row title", size: Typography.row-title-size, family: Typography.ui-family, weight: Typography.control-weight, sample: "Port the kit to Slint" },
+            { name: "ui", size: Typography.ui-size, family: Typography.ui-family, weight: Typography.regular-weight, sample: "Interface text at fourteen pixels" },
+            { name: "detail", size: Typography.detail-size, family: Typography.ui-family, weight: Typography.regular-weight, sample: "Updated two hours ago" },
+            { name: "section / control", size: Typography.section-size, family: Typography.ui-family, weight: Typography.control-weight, sample: "Section label and button text" },
+            { name: "caption", size: Typography.cap-size, family: Typography.ui-family, weight: Typography.regular-weight, sample: "Caption and help text" },
+            { name: "small", size: Typography.small-size, family: Typography.ui-family, weight: Typography.regular-weight, sample: "Key hints and counters" },
+            { name: "code", size: Typography.code-size, family: Typography.mono-family, weight: Typography.regular-weight, sample: "fn main() { println!(\"mono\"); }" },
+        ]: HorizontalLayout {
+            spacing: 16px;
+            alignment: start;
+            GalleryLabel {
+                width: 200px;
+                text: role.name + " · " + round(role.size / 1px * 10) / 10 + " px";
+            }
+            Text {
+                // Reserve a 1.5 line box: Charter reports a smaller ascent+descent than its
+                // glyphs reach, so a metrics-sized row cut the prose sample.
+                min-height: role.size * 1.5;
+                text: role.sample;
+                font-family: role.family;
+                font-size: role.size;
+                font-weight: role.weight;
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+        }
+    }
+    GallerySection {
+        title: "Controls follow the text scale";
+        note: "At 100% the heights are the webview values; larger text grows them so labels never clip.";
+        HorizontalLayout {
+            alignment: start;
+            spacing: 12px;
+            KitButton { label: "Standard"; }
+            KitButton { label: "Primary"; variant: ButtonVariant.primary; size: ControlSize.large; }
+            KitField { width: 220px; text: "Field text"; }
+            StatusLabel { kind: StatusKind.running; }
+        }
+    }
+}
+
+export component ControlsPage inherits GalleryPage {
+    public function focus-demo() {
+        InputModality.keyboard = true;
+        focused.focus-control();
+    }
+    title: "Controls";
+    subtitle: "Buttons, fields and choice controls in each state. The focus line shows only after keyboard movement.";
+
+    HorizontalLayout {
+        alignment: start;
+        spacing: 40px;
+        VerticalLayout {
+            alignment: start;
+            spacing: 22px;
+            GallerySection {
+                title: "Buttons by size and variant";
+                for row in [
+                    { size: ControlSize.small, name: "small · 24" },
+                    { size: ControlSize.standard, name: "standard · 28" },
+                    { size: ControlSize.large, name: "large · 32" },
+                ]: HorizontalLayout {
+                    alignment: start;
+                    spacing: 8px;
+                    GalleryLabel { width: 96px; text: row.name; }
+                    KitButton { label: "Plain"; size: row.size; }
+                    KitButton { label: "Line"; size: row.size; variant: ButtonVariant.line; }
+                    KitButton { label: "Primary"; size: row.size; variant: ButtonVariant.primary; }
+                    KitButton { label: "Danger"; size: row.size; variant: ButtonVariant.danger; }
+                }
+            }
+            GallerySection {
+                title: "Button states";
+                note: "Busy is frozen at 225 ms (MotionTokens.preview-time), after the 150 ms delay.";
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 14px;
+                    GalleryCell { caption: "default"; HorizontalLayout { KitButton { label: "Save"; variant: ButtonVariant.line; } } }
+                    GalleryCell { caption: "disabled + reason"; HorizontalLayout { KitButton { label: "Merge"; variant: ButtonVariant.line; enabled: false; disabled-reason: "Checks are still running"; } } }
+                    GalleryCell { caption: "busy"; HorizontalLayout { KitButton { label: "Saving"; variant: ButtonVariant.line; pending: true; } } }
+                    GalleryCell { caption: "selected"; HorizontalLayout { KitButton { label: "Board"; selected: true; } } }
+                    GalleryCell { caption: "key hint"; HorizontalLayout { KitButton { label: "Search"; key-hint: "Ctrl K"; variant: ButtonVariant.line; } } }
+                    GalleryCell { caption: "icon"; HorizontalLayout { KitIconButton { label: "More actions"; icon: "⋯"; } } }
+                    GalleryCell { caption: "keyboard focus"; HorizontalLayout { focused := KitButton { label: "Focused"; variant: ButtonVariant.line; } } }
+                }
+            }
+            GallerySection {
+                title: "Fields";
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 14px;
+                    GalleryCell { caption: "placeholder"; KitField { width: 200px; placeholder: "Search tasks"; } }
+                    GalleryCell { caption: "filled"; KitField { width: 200px; text: "Native kit gallery"; } }
+                    GalleryCell { caption: "read-only mono"; KitField { width: 160px; text: "task-724e"; read-only: true; mono: true; } }
+                    GalleryCell { caption: "disabled"; KitField { width: 160px; text: "Locked"; enabled: false; } }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 14px;
+                    KitLabeledField { width: 240px; label: "Branch"; help: "Created from main."; text: "native-kit"; }
+                    KitLabeledField { width: 240px; label: "Branch"; error: "A branch with this name exists."; text: "main"; }
+                    GalleryCell { caption: "multiline"; KitField { width: 240px; multiline: true; rows: 3; text: "Several lines of text\nwrap inside the field\nand grow to the limit."; } }
+                }
+            }
+            GallerySection {
+                title: "Pick";
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 14px;
+                    GalleryCell { caption: "value"; KitPick { width: 200px; label: "Model"; value-text: "Light tier"; } }
+                    GalleryCell { caption: "empty"; KitPick { width: 200px; label: "Project"; empty-text: "Choose a project"; } }
+                    GalleryCell { caption: "expanded"; KitPick { width: 200px; label: "Model"; value-text: "Light tier"; expanded: true; } }
+                    GalleryCell { caption: "disabled"; KitPick { width: 200px; label: "Engine"; value-text: "Claude"; enabled: false; disabled-reason: "Set by the project"; } }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: start;
+            spacing: 22px;
+            GallerySection {
+                title: "Checkbox and switch";
+                HorizontalLayout { alignment: start; spacing: 18px;
+                    KitCheckbox { label: "Off"; caption: "Off"; }
+                    KitCheckbox { label: "On"; caption: "On"; checked: true; }
+                    KitCheckbox { label: "Disabled"; caption: "Disabled"; enabled: false; disabled-reason: "Not available here"; }
+                }
+                HorizontalLayout { alignment: start; spacing: 18px;
+                    KitSwitch { label: "Off"; caption: "Off"; }
+                    KitSwitch { label: "On"; caption: "On"; checked: true; }
+                    KitSwitch { label: "Disabled"; caption: "Disabled"; checked: true; enabled: false; disabled-reason: "Managed"; }
+                }
+            }
+            GallerySection {
+                title: "Radio cards";
+                KitRadioCard { width: 360px; title: "Keep the branch"; detail: "Leave the work where it is."; checked: true; }
+                KitRadioCard { width: 360px; title: "Open a pull request"; detail: "Push and ask for review."; }
+                KitRadioCard { width: 360px; title: "Discard the work"; detail: "Cannot be undone."; danger: true; }
+            }
+            GallerySection {
+                title: "Segmented, stepper and chips";
+                KitSegmented {
+                    label: "View";
+                    options: [{ id: "list", label: "List" }, { id: "board", label: "Board" }, { id: "graph", label: "Graph" }];
+                    current-id: "board";
+                }
+                KitStepper { label: "Parallel workers"; value: 3; minimum: 1; maximum: 8; }
+                HorizontalLayout { alignment: start; spacing: 6px;
+                    KitToggleChip { label: "Light"; pressed: true; }
+                    KitToggleChip { label: "Medium"; }
+                    KitToggleChip { label: "Heavy"; disabled-reason: "Not allowed for this project"; }
+                }
+                KitReason { text: "A visible reason sits outside the control."; }
+            }
+        }
+    }
+}
+
+export component SurfacesPage inherits GalleryPage {
+    public function focus-field() {
+        InputModality.keyboard = true;
+        caret-field.focus-control();
+    }
+    title: "Surfaces, loading and empty states";
+    subtitle: "Cards, rows, settings, loaders frozen at 225 ms, skeletons and the native empty-state primitive.";
+
+    HorizontalLayout {
+        alignment: start;
+        spacing: 40px;
+        VerticalLayout {
+            alignment: start;
+            spacing: 22px;
+            GallerySection {
+                title: "Badges and status";
+                HorizontalLayout { alignment: start; spacing: 8px;
+                    KitBadge { label: "Draft"; }
+                    KitBadge { label: "S03"; compact: true; }
+                    KitBadge { label: "Merged"; filled: true; }
+                    StatusLabel { kind: StatusKind.running; label: "Running 2"; }
+                    StatusLabel { kind: StatusKind.warning; label: "Needs you"; }
+                }
+            }
+            GallerySection {
+                title: "Cards";
+                HorizontalLayout { alignment: start; spacing: 12px;
+                    KitCard {
+                        width: 260px;
+                        title: "Port the kit to Slint";
+                        project: "cortex";
+                        detail: "Gallery and comparison";
+                        badge: "S03";
+                        status: StatusKind.running;
+                        age: "2 h";
+                        show-footer: true;
+                        KitButton { label: "Open"; size: ControlSize.small; variant: ButtonVariant.line; }
+                    }
+                    KitCard {
+                        width: 260px;
+                        title: "Document the motion rules";
+                        project: "cortex";
+                        detail: "Waiting for review";
+                        status: StatusKind.okay;
+                        status-label: "Verified";
+                        selected: true;
+                        age: "5 min";
+                        show-footer: true;
+                    }
+                }
+            }
+            GallerySection {
+                title: "Rows";
+                Rectangle {
+                    width: 420px;
+                    height: rows.preferred-height;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    border-radius: Metrics.card-radius;
+                    rows := VerticalLayout {
+                        KitRow { icon: "▸"; title: "Appearance"; detail: "Theme and motion"; }
+                        KitRow { separated: true; icon: "▸"; title: "Engines"; detail: "Claude, Codex";
+                            KitButton { label: "Edit"; size: ControlSize.small; variant: ButtonVariant.line; }
+                        }
+                    }
+                }
+            }
+            GallerySection {
+                title: "Settings section";
+                Rectangle {
+                    width: 520px;
+                    height: section.preferred-height;
+                    section := KitSettingsSection {
+                        title: "Appearance";
+                        description: "How the workspace looks on this computer.";
+                        KitSettingsRow {
+                            first: true;
+                            title: "Theme";
+                            KitSegmented {
+                                label: "Theme";
+                                tall: true;
+                                in-settings-row: true;
+                                options: [{ id: "system", label: "System" }, { id: "light", label: "Light" }, { id: "dark", label: "Dark" }];
+                                current-id: "system";
+                            }
+                        }
+                        KitSettingsRow {
+                            title: "Reduce motion";
+                            description: "Follow the system setting.";
+                            KitSwitch { label: "Reduce motion"; checked: true; }
+
+                        }
+                        KitSettingsRow {
+                            title: "Engine";
+                            disabled-reason: "Set by the project.";
+                            KitPick { width: 160px; label: "Engine"; value-text: "Claude"; enabled: false; }
+                        }
+                    }
+                }
+                KitHelp { text: "Help text explains a setting in one sentence."; }
+                KitError { text: "Could not save: the folder is read-only."; }
+            }
+        }
+        VerticalLayout {
+            alignment: start;
+            spacing: 22px;
+            GallerySection {
+                title: "Loaders";
+                note: "Frozen at 225 ms of the live clock.";
+                HorizontalLayout { alignment: start; spacing: 18px;
+                    GalleryCell { caption: "pressed bar"; HorizontalLayout { KitButton { label: "Saving"; variant: ButtonVariant.line; pending: true; } } }
+                    GalleryCell { caption: "reply"; HorizontalLayout { ReplyLoader { pending: true; } } }
+                    GalleryCell { caption: "working"; HorizontalLayout { WorkingLoader { pending: true; } } }
+                }
+                KitLoading { label: "Waiting for the reply"; }
+                KitLoading { label: "Working on the plan"; slow: true; }
+                KitLoadingBar { label: "Loading"; available-width: 300px; }
+            }
+            GallerySection {
+                title: "Skeletons";
+                HorizontalLayout { alignment: start; spacing: 14px;
+                    GalleryCell { caption: "list"; KitSkeleton { width: 150px; kind: SkeletonKind.list; label: "Loading list"; } }
+                    GalleryCell { caption: "activity"; KitSkeleton { width: 150px; kind: SkeletonKind.activity; label: "Loading activity"; } }
+                    GalleryCell { caption: "strip"; KitSkeleton { width: 150px; kind: SkeletonKind.strip; label: "Loading strip"; } }
+                }
+            }
+            GallerySection {
+                title: "Empty states (native-only primitive)";
+                note: "Owner-approved: one sentence and at most one real action.";
+                HorizontalLayout { alignment: start; spacing: 14px;
+                    Rectangle {
+                        width: 220px;
+                        height: plain-empty.preferred-height;
+                        border-width: 1px; border-color: Theme.line; border-radius: Metrics.card-radius;
+                        plain-empty := KitEmpty { message: "No tasks are running."; }
+                    }
+                    Rectangle {
+                        width: 220px;
+                        height: action-empty.preferred-height;
+                        border-width: 1px; border-color: Theme.line; border-radius: Metrics.card-radius;
+                        action-empty := KitEmpty { message: "No projects yet."; action-label: "Add project"; action-available: true; }
+                    }
+                }
+            }
+            GallerySection {
+                title: "Text field focus";
+                note: "Focused after keyboard Tab: the caret only, no focus line (webview parity).";
+                caret-field := KitField { width: 260px; text: "Caret only"; }
+            }
+        }
+    }
+}
+
+export component OverlaysPage inherits GalleryPage {
+    in property <bool> active;
+    in property <[KitMenuEntry]> entries: [
+        { id: "archive", label: "Archive", shortcut: "A" },
+        { id: "approve", label: "Approve" },
+        { id: "rename", label: "Rename" },
+        { id: "reopen", label: "Reopen" },
+        { id: "hidden", label: "Hidden entry", hidden: true },
+        { id: "duplicate", label: "Duplicate" },
+        { id: "delete", label: "Delete", disabled-reason: "Only drafts can be deleted" },
+    ];
+    callback find-entry([KitMenuEntry], int, int, string) -> int;
+    public function open-menu() { menu.open = true; }
+    title: "Menus, tooltip, tabs, grip and scroller";
+    subtitle: "Menu typeahead and Escape focus return are native-only (owner-approved). Transitions are not visible in stills.";
+
+    HorizontalLayout {
+        alignment: start;
+        spacing: 32px;
+        GallerySection {
+            title: "Menu (open, typeahead)";
+            note: "Typed “" + menu.search-prefix + "”; current: " + (menu.current-index >= 0 ? root.entries[menu.current-index].label : "none") + ".";
+            Rectangle {
+                width: 320px;
+                height: 300px;
+                border-width: 1px;
+                border-color: Theme.line;
+                border-radius: Metrics.card-radius;
+                opener := KitButton { x: 12px; y: 12px; width: self.preferred-width; label: "Task actions"; variant: ButtonVariant.line; }
+                menu := KitMenu {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    entries: root.entries;
+                    label: "Task actions";
+                    anchor-x: opener.x;
+                    anchor-top: opener.y;
+                    anchor-bottom: opener.y + opener.height;
+                    in-view: root.active;
+                    find-entry(e, at, step, prefix) => { return root.find-entry(e, at, step, prefix); }
+                    restore-focus => { opener.focus-control(); }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: start;
+            spacing: 22px;
+            GallerySection {
+                title: "Tooltip (keyboard trigger)";
+                Rectangle {
+                    width: 360px;
+                    height: 110px;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    border-radius: Metrics.card-radius;
+                    trigger := KitIconButton { x: 160px; y: 64px; width: self.preferred-width; label: "Task details"; icon: "ⓘ"; }
+                    KitTooltip {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        message: "Opens the task details";
+                        trigger-focused: root.active;
+                        in-view: root.active;
+                        anchor-x: trigger.x + trigger.width / 2;
+                        anchor-top: trigger.y;
+                        anchor-bottom: trigger.y + trigger.height;
+                    }
+                }
+            }
+            GallerySection {
+                title: "Panel grip";
+                Rectangle {
+                    width: 360px;
+                    height: 96px;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    border-radius: Metrics.card-radius;
+                    clip: true;
+                    Rectangle { x: 0px; width: 220px; background: Theme.sidebar; }
+                    Rectangle { x: 220px; width: 1px; background: Theme.line; }
+                    KitPanelGrip {
+                        x: 220px - self.width / 2;
+                        height: parent.height;
+                        panel-width: 220px;
+                        minimum: 200px;
+                        maximum: 300px;
+                    }
+                }
+            }
+            GallerySection {
+                title: "Scroller with reserved gutter";
+                Rectangle {
+                    width: 300px;
+                    height: 150px;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    border-radius: Metrics.card-radius;
+                    KitScroller {
+                        label: "Recent tasks";
+                        for i in 10: KitRow { title: "Task " + (i + 1); detail: "Updated recently"; }
+                    }
+                }
+            }
+        }
+    }
+    GallerySection {
+        title: "Tab strip (38 px)";
+        note: "The selected tab meets the canvas; others sit on the deeper strip. Close shows on the active tab.";
+        Rectangle {
+            width: 720px;
+            height: strip.height + 36px;
+            border-width: 1px;
+            border-color: Theme.line;
+            clip: true;
+            strip := KitTabStrip {
+                y: 0px;
+                width: parent.width;
+                tabs: [{ id: "one", title: "Conversation" }, { id: "two", title: "Plan: native kit" },
+                       { id: "three", title: "Files" }, { id: "four", title: "Report" }];
+                active-id: "two";
+            }
+            Rectangle { y: strip.height; height: 36px; background: Theme.canvas; }
+        }
+    }
+}
+
+export component CopyPage inherits GalleryPage {
+    out property <Point> copied-at: { x: copied.absolute-position.x + 14px, y: copied.absolute-position.y + 14px };
+    out property <Point> manual-at: { x: manual.absolute-position.x + 14px, y: manual.absolute-position.y + 14px };
+    // The window size, so the fallback popover can flip and shift inside the window.
+    in property <length> viewport-width;
+    in property <length> viewport-height;
+    title: "Copy ID";
+    subtitle: "Feedback follows a confirmed clipboard result. The gallery's adapters accept (copied) or refuse (fallback); nothing assumes success. The fallback is a native popover anchored to the button (native-only, owner-approved).";
+
+    HorizontalLayout {
+        alignment: start;
+        spacing: 48px;
+        GalleryCell {
+            caption: "default";
+            KitCopyId { object-id: "task-724e"; write-clipboard(id) => { return true; } }
+        }
+        GalleryCell {
+            caption: "copied (adapter accepted)";
+            copied := KitCopyId { object-id: "task-724e"; write-clipboard(id) => { return true; } }
+        }
+        GalleryCell {
+            caption: "fallback (adapter refused): popover with the ID selected for manual copy";
+            manual := KitCopyId {
+                width: 300px;
+                object-id: "task-724e";
+                viewport-width: root.viewport-width;
+                viewport-height: root.viewport-height;
+                write-clipboard(id) => { return false; }
+            }
+        }
+    }
+}
+
+// The covered screen behind the dialog or sheet. The modal itself is mounted
+// at the window layer (see gallery.slint), as the kit requires.
+export component ModalBackdropPage inherits GalleryPage {
+    in property <bool> sheet;
+    title: root.sheet ? "Sheet (phone)" : "Dialog";
+    subtitle: root.sheet
+        ? "KitSheet open over a 390 px phone screen with a 20 px bottom safe area."
+        : "KitDialog open over the covered screen.";
+    for i in 8: KitRow {
+        icon: "▸";
+        title: "Covered row " + (i + 1);
+        detail: "Behind the scrim";
+        touch-layout: root.sheet;
+    }
+}
+
+export component ContentPage inherits GalleryPage {
+    in property <string> markdown-source;
+    in property <[GalleryCodeLine]> code-lines;
+    in property <string> code-path;
+    public function select-demo(from: int, to: int) { md.select-range(from, to); }
+    title: "Markdown, code and About";
+    subtitle: "Markdown is native text with one selection across blocks (native-only, owner-approved). Fences stay plain; only file views use the path highlighter.";
+
+    HorizontalLayout {
+        alignment: start;
+        spacing: 36px;
+        GallerySection {
+            title: "Markdown with an active cross-block selection";
+            note: "Selected " + md.selected-text.character-count + " characters from the paragraph into the fence.";
+            Rectangle {
+                width: 520px;
+                height: md.preferred-height + 24px;
+                border-width: 1px;
+                border-color: Theme.line;
+                border-radius: Metrics.card-radius;
+                md := MarkdownRenderer {
+                    x: 12px;
+                    y: 12px;
+                    width: parent.width - 24px;
+                    height: self.preferred-height;
+                    source: root.markdown-source;
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: start;
+            spacing: 22px;
+            GallerySection {
+                title: "Highlighted file view";
+                note: root.code-path;
+                Rectangle {
+                    width: 500px;
+                    height: code.preferred-height;
+                    background: Theme.code-surface;
+                    border-radius: Metrics.card-radius;
+                    code := VerticalLayout {
+                        padding: 12px;
+                        for line in root.code-lines: HighlightedLine {
+                            texts: line.texts;
+                            classes: line.classes;
+                            prefixes: line.prefixes;
+                            plain-text: line.plain;
+                            font-size: Typography.code-size;
+                        }
+                    }
+                }
+            }
+            GallerySection {
+                title: "About (desktop Settings and phone About)";
+                Rectangle {
+                    width: 500px;
+                    height: about.preferred-height + 24px;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    border-radius: Metrics.card-radius;
+                    about := AboutSlint { x: 12px; y: 12px; width: parent.width - 24px; }
+                }
+            }
+        }
+    }
+}

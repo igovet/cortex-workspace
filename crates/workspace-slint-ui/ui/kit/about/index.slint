@@ -1,0 +1,22 @@
+// Include in About screens reached from the product's top-level navigation.
+// The pinned Royalty-free licence requires the actual standard widget here, not just a sentence.
+import { AboutSlint as SlintAttribution, Palette } from "std-widgets.slint";
+import { Theme } from "../../tokens.slint";
+
+export component AboutSlint inherits VerticalLayout {
+    alignment: start;
+    accessible-role: groupbox;
+    accessible-label: "Made with Slint";
+
+    // The standard widget picks its logo and its version text colour from the std-widgets
+    // Palette, which otherwise follows the system scheme. Follow the kit theme instead, so a
+    // light Settings page never shows the dark logo with near-white version text.
+    private property <bool> dark: Theme.dark;
+    function follow-theme() {
+        Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    init => { root.follow-theme(); }
+    changed dark => { root.follow-theme(); }
+
+    SlintAttribution { }
+}

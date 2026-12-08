@@ -10931,9 +10931,15 @@ name = "workspace-slint-ui"
 version = "1.0.6"
 dependencies = [
  "fontique",
+ "futures-lite",
  "i-slint-backend-testing",
+ "i-slint-common",
+ "i-slint-core",
+ "libloading 0.8.9",
+ "regex",
  "slint",
  "slint-build",
+ "unicode-segmentation",
  "zbus",
 ]
 

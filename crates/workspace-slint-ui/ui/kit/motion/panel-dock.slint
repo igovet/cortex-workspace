@@ -1,0 +1,44 @@
+import { MotionKind, MotionTransition } from "../../motion.slint";
+
+// A side panel slot in a HorizontalLayout (sidebar, inspector, details). When
+// `docked` changes, the space the panel occupies grows or shrinks over the
+// panel token, so the neighbouring content gives way smoothly instead of
+// jumping, and the panel slides in from or out to its own edge. Use
+// `kind: MotionKind.panel-give-way` when the panel yields to make room for
+// another one (narrow window), panel-dock when the user opens or closes it.
+// Only a change of `docked` animates: resizing through `panel-width` (for
+// example the width grip) follows at once. The content stays mounted
+// (`mounted`) until a closing slide has finished. Reduced motion docks and
+// undocks at once (MotionTokens.mode gives panel motion no fade).
+export component KitPanelDock inherits Rectangle {
+    in property <bool> docked: true;
+    in property <length> panel-width: 272px;
+    // Dock at the end edge (an inspector on the right) instead of the start edge.
+    in property <bool> end-side;
+    in property <MotionKind> kind: MotionKind.panel-dock;
+    in property <bool> in-view: true;
+    // The width the panel currently takes from the layout.
+    out property <length> occupied: panel-width * motion.travel-value;
+    out property <bool> mounted: docked || motion.running;
+    out property <bool> animating: motion.running;
+    // The content's offset from the slot's start edge.
+    out property <length> content-offset: end-side ? 0px : occupied - panel-width;
+
+    min-width: occupied;
+    preferred-width: occupied;
+    max-width: occupied;
+    clip: true;
+
+    motion := MotionTransition {
+        kind: root.kind;
+        target: root.docked ? 1 : 0;
+        in-view: root.in-view;
+    }
+
+    Rectangle {
+        x: root.content-offset;
+        width: root.panel-width;
+        visible: root.mounted;
+        @children
+    }
+}

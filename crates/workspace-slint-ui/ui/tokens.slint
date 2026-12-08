@@ -1,0 +1,283 @@
+// Concept E tokens. Palette and type roles come from the Workspace CSS and design rules.
+// Metrics are logical pixels; display scaling is the backend's responsibility.
+
+import "../assets/fonts/charter/charter_regular.ttf";
+import "../assets/fonts/charter/charter_bold.ttf";
+import "../assets/fonts/charter/charter_italic.ttf";
+import "../assets/fonts/charter/charter_bold_italic.ttf";
+// Variable Inter (wght 100-900), as the webview's @fontsource-variable/inter: the 500 and 550
+// weights of titles and controls render as medium, not as the nearest static face.
+import "../assets/fonts/inter/Inter-Variable.ttf";
+import "../assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf";
+import "../assets/fonts/jetbrains-mono/JetBrainsMono-Bold.ttf";
+import "../assets/fonts/noto-sans/NotoSans-Regular.ttf";
+import "../assets/fonts/noto-sans/NotoSans-Bold.ttf";
+import "../assets/fonts/noto-serif/NotoSerif-Regular.ttf";
+import "../assets/fonts/noto-serif/NotoSerif-Bold.ttf";
+
+export global Theme {
+    in-out property <bool> dark: true;
+    // Set by the host from the desktop or Android reduced-motion preference.
+    in-out property <bool> reduced-motion: false;
+    // Compatibility for the original Concept E example; kit motion uses MotionTokens.
+    out property <duration> motion: reduced-motion ? 0ms : 150ms;
+
+    out property <color> sidebar: dark ? #211f1d : #efede6;
+    out property <color> canvas: dark ? #1b1a18 : #f8f7f3;
+    out property <color> raised: dark ? #252321 : #ffffff;
+    out property <color> input-surface: dark ? #2d2b28 : #ece9e0;
+    out property <color> field-surface: dark ? #2d2b28 : #ffffff;
+    out property <color> hover-surface: dark ? #34312d : #e5e2d8;
+    out property <color> selected-surface: dark ? #2d2b28 : #ece9e0;
+    out property <color> code-surface: dark ? #211f1d : #efede6;
+    out property <color> tab-strip: dark ? #131210 : #e6e2d9;
+    out property <color> limit-track: dark ? #3a3733 : #ddd9ce;
+    out property <color> line: dark ? #33302c : #e0dcd1;
+    out property <color> strong-line: dark ? #45413c : #cfcac0;
+    out property <color> control-line: dark ? #45413c : #cfcac0;
+    out property <color> text: dark ? #ece9e2 : #1e1d1a;
+    out property <color> secondary: dark ? #c4c0b7 : #4d4a43;
+    out property <color> muted: dark ? #9c978d : #625e55;
+    out property <color> primary: dark ? #ece9e2 : #1e1d1a;
+    out property <color> primary-text: dark ? #1b1a18 : #ffffff;
+    out property <color> accent: dark ? #e0915f : #a3461f;
+    out property <color> check-stroke: dark ? #181b1a : #fafafa;
+    out property <color> diff-add: dark ? #4ade80 : #116b35;
+    out property <color> diff-delete: dark ? #f7796d : #b91c1c;
+    out property <color> diff-add-surface: dark ? #4ade8017 : #15803d14;
+    out property <color> diff-delete-surface: dark ? #ef44441a : #b91c1c12;
+    out property <color> scroll-thumb: dark ? #ffffff21 : #00000029;
+    out property <color> scrim: dark ? #0000008c : #14141866;
+    out property <color> syntax-keyword: dark ? #c3aeea : #7347af;
+    out property <color> syntax-string: dark ? #8fd1a0 : #24733d;
+    out property <color> syntax-function: dark ? #84bdf6 : #1a68bd;
+    out property <color> syntax-comment: dark ? #979c9a : #63636c;
+    out property <color> syntax-number: dark ? #e6b26a : #8f5a0c;
+    out property <color> syntax-type: dark ? #7ccba0 : #20744a;
+    out property <color> bright-accent: accent;
+    out property <color> panel-on: text;
+    out property <color> panel-off: muted;
+    out property <color> focus-line: muted;
+}
+
+export global Metrics {
+    out property <length> control-compact: 24px;
+    out property <length> control-standard: 28px;
+    out property <length> control-dialog: 32px;
+    out property <length> control-touch: 44px;
+    out property <length> phone-button: 40px;
+    out property <length> phone-segment: 36px;
+    out property <length> phone-row: 40px;
+    out property <length> phone-option: 48px;
+    out property <length> inset: 12px;
+    out property <length> group-gap: 8px;
+    out property <length> control-gap: 6px;
+    out property <length> control-padding: 10px;
+    out property <length> compact-control-padding: 8px;
+    out property <length> large-control-padding: 14px;
+    out property <length> textarea-block-padding: 7px;
+    out property <length> control-radius: 6px;
+    out property <length> menu-radius: 8px;
+    out property <length> card-radius: 10px;
+    out property <length> dialog-radius: 12px;
+    out property <length> composer-radius: 16px;
+    out property <length> sheet-radius: 16px;
+    out property <length> focus-width: 1px;
+    out property <length> focus-offset: 1px;
+    out property <length> titlebar-height: 44px;
+    out property <length> sidebar-width: 272px;
+    out property <length> inspector-width: 340px;
+    out property <length> detail-width: 560px;
+    // NATIVE-ONLY narrow-window panels (owner approved; see
+    // docs/cortex-workspace/native-design-system.md): a panel docks only while the
+    // conversation keeps this reading width; otherwise it opens as a slide-over sheet
+    // at most the window width minus the edge gap, and below the phone breakpoint as a
+    // stacked page with a bar inside the safe areas.
+    out property <length> reading-min-width: 560px;
+    out property <length> sheet-edge-gap: 48px;
+    out property <length> phone-breakpoint: 600px;
+    out property <length> stack-bar-height: 56px;
+    out property <length> phone-safe-top: 24px;
+    out property <length> phone-safe-bottom: 16px;
+    out property <length> toolbar-height: 44px;
+    out property <length> small-toolbar-height: 36px;
+    out property <length> action-bar-height: 48px;
+    out property <length> dialog-bar-height: 52px;
+    out property <length> card-bar-height: 34px;
+    out property <length> section-height: 32px;
+    out property <length> strip-min-height: 36px;
+    out property <length> strip-max-height: 56px;
+    out property <length> dialog-bar-padding: 16px;
+    out property <length> card-bar-start-padding: 10px;
+    // .card-f padding: 0 5px 0 10px, measured inside the card border.
+    out property <length> card-bar-end-padding: 5px;
+    out property <length> scroll-track: 11px;
+    out property <length> narrow-scroll-track: 8px;
+    out property <length> phone-scroll-track: 0px;
+    out property <length> scroll-thumb-radius: 8px;
+    out property <length> scroll-thumb-inset: 3px;
+    out property <length> narrow-scroll-thumb-inset: 2px;
+    out property <length> scroll-thumb-min: 32px;
+    out property <length> tab-strip-height: 38px;
+    out property <length> tab-strip-padding-top: 6px;
+    out property <length> tab-strip-padding-right: 8px;
+    out property <length> tab-strip-padding-left: 4px;
+    out property <length> tab-min-width: 84px;
+    out property <length> tab-max-width: 230px;
+    out property <length> tab-radius: 8px;
+    out property <length> tab-label-start-padding: 12px;
+    out property <length> tab-label-end-padding: 4px;
+    out property <length> tab-close-size: 20px;
+    out property <length> tab-close-radius: 4px;
+    out property <length> tab-close-end-gap: 4px;
+    out property <length> tab-new-size: 26px;
+    out property <length> tab-new-radius: 7px;
+    out property <length> tab-new-gap: 2px;
+    out property <length> settings-top-padding: 16px;
+    out property <length> settings-inline-padding: 24px;
+    out property <length> settings-form-width: 860px;
+    out property <length> settings-wide-width: 1120px;
+    out property <length> settings-bottom-padding: 28px;
+    out property <length> settings-row-height: 48px;
+    out property <length> settings-row-block-padding: 7px;
+    out property <length> settings-row-inline-padding: 12px;
+    out property <length> settings-row-column-gap: 20px;
+    out property <length> field-label-gap: 4px;
+    out property <length> segment-inset: 2px;
+    out property <length> segment-gap: 2px;
+    out property <length> segment-radius: 7px;
+    out property <length> segment-item-radius: 5px;
+    out property <length> tall-segment-padding: 11px;
+    out property <length> tier-width: 64px;
+    out property <length> tier-height: 30px;
+    out property <length> checkbox-size: 14px;
+    out property <length> checkbox-radius: 3px;
+    out property <length> switch-width: 30px;
+    out property <length> switch-height: 18px;
+    out property <length> switch-target-height: 24px;
+    out property <length> switch-knob-size: 14px;
+    out property <length> switch-knob-inset: 2px;
+    out property <length> switch-knob-travel: 12px;
+    out property <length> menu-min-width: 200px;
+    out property <length> menu-max-width: 360px;
+    out property <length> menu-inset: 4px;
+    out property <length> menu-item-min-height: 30px;
+    out property <length> menu-item-block-padding: 5px;
+    out property <length> menu-item-inline-padding: 8px;
+    out property <length> menu-item-radius: 5px;
+    out property <length> status-gap: 5px;
+    out property <length> status-icon-size: 12px;
+    // Native-only (owner-approved A1): the smallest touch target on a touch layout.
+    // Reached by extending a control's hit region, never its painted bounds.
+    out property <length> touch-target: 44px;
+    // Webview phone shell (phone.css) painted sizes beside the shared ones above.
+    out property <length> phone-small-button: 32px;
+    out property <length> phone-icon-button: 44px;
+    out property <length> phone-field: 44px;
+    out property <length> phone-settings-row: 48px;
+    out property <length> phone-section-height: 40px;
+    // NATIVE-ONLY enlarged phone controls (owner approved, concept 2; see
+    // docs/cortex-workspace/native-design-system.md): the painted sizes the kit controls
+    // use on a touch layout. The phone-* values above stay the webview phone shell's for
+    // reference and comparison; a pointer layout keeps the webview sizes.
+    out property <length> touch-button: 44px;
+    out property <length> touch-segment: 44px;
+    out property <length> touch-field: 48px;
+    out property <length> touch-row: 52px;
+    out property <length> touch-checkbox: 22px;
+    out property <length> touch-checkbox-radius: 5px;
+    out property <length> touch-check-gap: 12px;
+    out property <length> touch-switch-width: 48px;
+    out property <length> touch-switch-height: 28px;
+    out property <length> touch-switch-knob-size: 22px;
+    out property <length> touch-switch-knob-inset: 3px;
+    out property <length> touch-switch-knob-travel: 20px;
+    out property <length> touch-switch-label-gap: 12px;
+    out property <length> touch-button-padding: 16px;
+    // kit.tsx / mockup-styles.css control geometry.
+    out property <length> button-gap: 6px;
+    out property <length> phone-button-padding: 14px;
+    out property <length> phone-small-button-padding: 12px;
+    out property <length> icon-size: 14px;
+    out property <length> small-icon-size: 12px;
+    out property <length> phone-icon-size: 20px;
+    out property <length> chip-height: 24px;
+    out property <length> tag-height: 18px;
+    out property <length> tag-radius: 4px;
+    out property <length> tier-radius: 4px;
+    out property <length> tier-padding: 7px;
+    out property <length> tier-gap: 3px;
+    out property <length> pick-gap: 7px;
+    out property <length> pick-end-padding: 8px;
+    out property <length> stepper-height: 30px;
+    out property <length> stepper-value-width: 62px;
+    out property <length> radio-size: 14px;
+    out property <length> radio-checked-border: 4px;
+    out property <length> check-gap: 8px;
+    out property <length> switch-label-gap: 7px;
+    out property <length> reason-gap: 8px;
+    out property <length> row-height: 28px;
+    out property <length> phone-row-height: 40px;
+    out property <length> row-start-padding: 16px;
+    out property <length> row-end-padding: 6px;
+    out property <length> empty-height: 44px;
+    out property <length> skeleton-gap: 12px;
+    out property <length> skeleton-loose-gap: 18px;
+    out property <length> skeleton-row: 14px;
+    out property <length> skeleton-radius: 4px;
+    out property <length> skeleton-list-row: 40px;
+    out property <length> hint-size: 16px;
+    out property <length> disclosure-height: 26px;
+    // The track consumes part of the end inset, not extra width. Use matching
+    // start/end content gaps and choose the track for the scroller's surface.
+    public pure function scroll-end-padding(gap: length, track: length) -> length {
+        return max(0px, gap - track);
+    }
+}
+
+export global Typography {
+    // Native-only (owner-approved A5): the OS text-scale factor. 1 gives exactly the
+    // webview type sizes; the Linux GNOME host reader or Android window updates it
+    // from the OS (see src/text_scale.rs). Every size and line height below follows it.
+    in-out property <float> text-scale: 1;
+    // Control heights grow with larger text so labels never clip; at 100% or smaller
+    // text the webview geometry stays exact.
+    public pure function fit(base: length) -> length {
+        return text-scale <= 1 ? base : round(base * text-scale / 1px) * 1px;
+    }
+    out property <string> ui-family: "Inter";
+    out property <string> prose-family: "Charter";
+    out property <string> prose-fallback-family: "Noto Serif";
+    out property <string> ui-fallback-family: "Noto Sans";
+    out property <string> mono-family: "JetBrains Mono";
+    out property <length> small-size: 11px * text-scale;
+    out property <length> cap-size: 12px * text-scale;
+    out property <length> section-size: 13px * text-scale;
+    out property <length> ui-size: 14px * text-scale;
+    out property <length> content-size: 15px * text-scale;
+    out property <length> reading-size: 16px * text-scale;
+    out property <length> row-title-size: 15px * text-scale;
+    out property <length> detail-size: 14px * text-scale;
+    out property <length> subheading-size: 19px * text-scale;
+    out property <length> page-title-size: 21px * text-scale;
+    out property <length> body-line-height: 20px * text-scale;
+    out property <length> cap-line-height: 16px * text-scale;
+    out property <length> reason-line-height: 15px * text-scale;
+    out property <length> section-line-height: 18px * text-scale;
+    out property <length> textarea-line-height: 19px * text-scale;
+    out property <length> code-size: 12.5px * text-scale;
+    out property <length> code-line-height: 20px * text-scale;
+    out property <length> settings-title-size: 18px * text-scale;
+    out property <length> settings-title-line-height: 26px * text-scale;
+    out property <length> settings-lead-line-height: 19px * text-scale;
+    out property <int> regular-weight: 400;
+    out property <int> control-weight: 500;
+    out property <int> group-weight: 600;
+    out property <int> bold-weight: 700;
+    // Relative to the point of use's font size, not the root font size.
+    out property <float> mono-optical-offset-em: 0.12;
+    out property <float> menu-heading-tracking-em: 0.02;
+    out property <float> phone-title-tracking-em: -0.02;
+    out property <float> phone-heading-tracking-em: 0.03;
+    out property <float> tab-line-height-em: 1.5;
+}

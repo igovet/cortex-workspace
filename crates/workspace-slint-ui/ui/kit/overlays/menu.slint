@@ -1,0 +1,295 @@
+import { Theme, Metrics, Typography } from "../../tokens.slint";
+import { InputModality, FocusLine } from "../../focus.slint";
+import { KitHitArea } from "../controls/index.slint";
+import { MotionKind, MotionTransition } from "../../motion.slint";
+
+export struct KitMenuEntry {
+    id: string,
+    label: string,
+    icon: string,
+    detail: string,
+    shortcut: string,
+    disabled-reason: string,
+    selected: bool,
+    hidden: bool,
+    inert: bool,
+}
+
+// Mount at the overlay layer, covering the viewport. The anchor coordinates
+// are relative to that layer. The caller implements restore-focus with the
+// actual opener, not a generic focus target.
+export component KitMenu inherits Rectangle {
+    in-out property <bool> open;
+    in property <[KitMenuEntry]> entries;
+    in property <string> label: "Menu";
+    in property <length> anchor-x;
+    in property <length> anchor-top;
+    in property <length> anchor-bottom;
+    in property <length> menu-width: Metrics.menu-min-width;
+    in property <bool> align-end;
+    in property <bool> open-above;
+    in property <bool> touch-layout;
+    in property <bool> in-view: true;
+    out property <bool> presented: open || motion.running;
+    out property <int> current-index: current;
+    out property <string> search-prefix: prefix;
+    out property <length> surface-width: panel.width;
+    callback activated(string);
+    callback dismissed();
+    callback restore-focus();
+
+    private property <int> current: -1;
+    private property <string> prefix;
+    private property <bool> current-valid: selectable(current);
+    private property <length> margin: 8px;
+    visible: presented;
+
+    pure function selectable(index: int) -> bool {
+        return index >= 0 && index < entries.length && !entries[index].hidden && !entries[index].inert;
+    }
+
+    // Forward this callback to kit::overlays::find_menu_item at the Rust host
+    // boundary. Slint 1.19 has no imperative iteration over an input model.
+    callback find-entry([KitMenuEntry], int, int, string) -> int;
+    find-entry(_, _, _, _) => { return -1; }
+
+    function scan(at: int, step: int, prefix: string) -> int {
+        let index = find-entry(entries, at, step, prefix);
+        return selectable(index) ? index : -1;
+    }
+
+    function choose(index: int) {
+        if (!open || !selectable(index) || entries[index].disabled-reason != "") { return; }
+        let id = entries[index].id;
+        close-menu();
+        activated(id);
+    }
+
+    public function close-menu() {
+        if (!open) { return; }
+        open = false;
+        restore-focus();
+        dismissed();
+    }
+
+    function start() {
+        scope.focus();
+        current = scan(0, 1, "");
+    }
+
+    changed current-valid => {
+        if (open && !current-valid) { start(); }
+    }
+
+    init => { if (open) { start(); } }
+    changed open => {
+        if (open) { start(); }
+        else {
+            reset-prefix.stop();
+            prefix = "";
+            current = -1;
+        }
+    }
+
+    reset-prefix := Timer {
+        interval: 600ms;
+        running: false;
+        triggered => {
+            self.stop();
+            root.prefix = "";
+        }
+    }
+
+    motion := MotionTransition { kind: MotionKind.menu; target: root.open ? 1 : 0; in-view: root.in-view; }
+
+    shield := TouchArea {
+        enabled: root.presented;
+        accessible-role: none;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) { InputModality.pointer-pressed(); }
+        }
+        clicked => { root.close-menu(); }
+    }
+
+    scope := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        enabled: root.open;
+        capture-key-pressed(event) => {
+            let key = event.text;
+            InputModality.observe-key(key);
+            if (key == Key.Escape) { root.close-menu(); return accept; }
+            if (key == Key.Tab || key == Key.Backtab) { root.close-menu(); return reject; }
+            if (event.modifiers.control || event.modifiers.alt || event.modifiers.meta) { return reject; }
+            if (key == Key.Return || key == " ") { root.choose(root.current); return accept; }
+            if (key == Key.Home || key == Key.End || key == Key.DownArrow || key == Key.UpArrow) {
+                if (key == Key.Home || key == Key.End) { InputModality.keyboard = true; }
+                reset-prefix.stop();
+                root.prefix = "";
+                let back = key == Key.End || key == Key.UpArrow;
+                let start-at = key == Key.Home ? 0 : key == Key.End || (back && root.current < 0)
+                    ? root.entries.length - 1 : root.current + (back ? -1 : 1);
+                root.current = root.scan(start-at, back ? -1 : 1, "");
+                return accept;
+            }
+            // Printable single characters only; exclude Slint's private-use
+            // key values and C0/C1 controls by their ordered string ranges.
+            if (key.character-count == 1 && key > " " && !(key >= "\u{7f}" && key <= "\u{9f}")
+                && !(key >= "\u{e000}" && key <= "\u{f8ff}")) {
+                InputModality.keyboard = true;
+                let letter = key.to-lowercase();
+                let typed = root.prefix + letter;
+                // Continue matching the current row on a multi-letter prefix.
+                // Repeated letters with no longer match cycle to the next row.
+                let continued = root.prefix != "" ? root.scan(root.current, 1, typed) : -1;
+                let repeat-letter = continued < 0 && root.prefix == letter;
+                let next = root.prefix == "" || repeat-letter
+                    ? root.scan(root.current + 1, 1, letter) : continued;
+                root.prefix = repeat-letter ? letter : typed;
+                if (next >= 0) { root.current = next; }
+                if (reset-prefix.running) { reset-prefix.restart(); }
+                else { reset-prefix.start(); }
+                return accept;
+            }
+            return reject;
+        }
+
+        panel := Rectangle {
+            // The scope fills the layer (its geometry doesn't contribute to layout).
+            width: max(0px, min(root.width - 2 * root.margin, clamp(root.menu-width, Metrics.menu-min-width, Metrics.menu-max-width)));
+            private property <length> available-above: max(0px, root.anchor-top - 12px);
+            private property <length> available-below: max(0px, root.height - root.anchor-bottom - 12px);
+            // [popover]: 1 px border outside the 4 px padding (mockup-styles.css).
+            private property <length> natural-height: rows.preferred-height + 2 * (Metrics.menu-inset + 1px);
+            private property <bool> prefer-above: root.open-above || root.anchor-bottom > 0.7 * root.height;
+            private property <bool> above: prefer-above
+                ? natural-height <= available-above || available-above >= available-below
+                : natural-height > available-below && available-above > available-below;
+            height: min(natural-height, above ? available-above : available-below);
+            x: clamp(root.align-end ? root.anchor-x - self.width : root.anchor-x, root.margin,
+                max(root.margin, root.width - self.width - root.margin));
+            y: clamp(above ? root.anchor-top - self.height - 6px : root.anchor-bottom + 4px,
+                root.margin, max(root.margin, root.height - self.height - root.margin));
+            background: Theme.raised;
+            border-color: Theme.strong-line;
+            border-width: 1px;
+            border-radius: Metrics.menu-radius;
+            opacity: motion.value;
+            accessible-role: AccessibleRole.list;
+            accessible-label: root.label;
+            accessible-expandable: true;
+            accessible-expanded: root.open;
+            accessible-enabled: root.open;
+
+            list := Flickable {
+                x: Metrics.menu-inset + 1px;
+                y: Metrics.menu-inset + 1px;
+                width: max(0px, panel.width - 2 * (Metrics.menu-inset + 1px));
+                height: max(0px, panel.height - 2 * (Metrics.menu-inset + 1px));
+                content-width: self.width;
+                content-height: rows.preferred-height;
+                rows := VerticalLayout {
+                    width: list.width;
+                    height: self.preferred-height;
+                    padding-top: root.touch-layout ? 4px : 0px;
+                    padding-bottom: root.touch-layout ? 4px : 0px;
+                    for entry[i] in root.entries: item := Rectangle {
+                        private property <bool> available: !entry.hidden && !entry.inert;
+                        private property <bool> current-row: root.open && root.current == i && available;
+                        private property <bool> hovered;
+                        visible: !entry.hidden;
+                        private property <length> painted-height: max(Typography.fit(Metrics.menu-item-min-height),
+                            words.preferred-height + 2 * Metrics.menu-item-block-padding);
+                        height: entry.hidden ? 0px : max(painted-height, root.touch-layout ? Metrics.touch-target : 0px);
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            height: parent.painted-height;
+                            background: item.hovered && root.open && !root.touch-layout && entry.disabled-reason == ""
+                                ? Theme.hover-surface : transparent;
+                            border-radius: Metrics.menu-item-radius;
+                        }
+                        // Default stretch alignment: the label takes the free width, so it
+                        // starts at the padding and the shortcut sits at the end (.mi .grow).
+                        words := HorizontalLayout {
+                            padding-left: Metrics.menu-item-inline-padding;
+                            padding-right: Metrics.menu-item-inline-padding;
+                            spacing: 8px;
+                            if entry.icon != "": Text {
+                                text: entry.icon; font-size: Typography.section-size; color: Theme.secondary;
+                                vertical-alignment: center; accessible-role: none;
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                Text {
+                                    text: entry.label; font-family: Typography.ui-family;
+                                    font-size: Typography.section-size; color: entry.disabled-reason == "" ? Theme.text : Theme.muted;
+                                    wrap: word-wrap; overflow: elide; accessible-role: none;
+                                }
+                                if entry.detail != "" || entry.disabled-reason != "": Text {
+                                    text: entry.disabled-reason != "" ? entry.disabled-reason : entry.detail;
+                                    font-size: Typography.cap-size; color: Theme.muted;
+                                    wrap: word-wrap; overflow: elide; max-height: 2 * Typography.cap-line-height;
+                                    accessible-role: none;
+                                }
+                            }
+                            // .kbd is 11 px in the muted ink; the check mark keeps the icon ink.
+                            if entry.shortcut != "" || entry.selected: Text {
+                                text: entry.selected ? "✓" : entry.shortcut;
+                                font-family: Typography.ui-family;
+                                font-size: entry.selected ? Typography.ui-size : Typography.small-size;
+                                color: entry.selected ? Theme.secondary : Theme.muted;
+                                vertical-alignment: center; accessible-role: none;
+                            }
+                        }
+
+                        // Inert rows can still paint, but don't create a
+                        // focus target, a hit region, or an accessible node.
+                        if item.available && root.open: Rectangle {
+                            private property <bool> active-row: item.current-row;
+                            accessible-role: button;
+                            accessible-label: entry.label;
+                            accessible-description: entry.disabled-reason != "" ? entry.disabled-reason : entry.detail;
+                            accessible-enabled: entry.disabled-reason == "";
+                            accessible-item-selectable: true;
+                            accessible-item-selected: entry.selected;
+                            accessible-action-default => { root.choose(i); }
+                            forward-focus: row-focus;
+
+                            function focus-row() {
+                                if (!active-row) { return; }
+                                row-focus.focus();
+                                let top = item.absolute-position.y - list.absolute-position.y;
+                                if (top < 0px || top + item.height > list.height) {
+                                    let target = -list.content-y + (top < 0px ? top : top + item.height - list.height);
+                                    list.scroll-to({x: 0px, y: target}, ScrollBehavior.instant);
+                                }
+                            }
+                            init => { focus-row(); }
+                            changed active-row => { focus-row(); }
+
+                            row-focus := FocusScope { focus-on-tab-navigation: false; focus-on-click: false; }
+                            KitHitArea {
+                                painted-width: item.width;
+                                painted-height: item.painted-height;
+                                y: (item.height - item.painted-height) / 2 - self.grow-y;
+                                touch-layout: root.touch-layout;
+                                room-block: (item.height - item.painted-height) / 2;
+                                room-inline: Metrics.menu-inset;
+                                private property <bool> hover: self.has-hover;
+                                changed hover => { item.hovered = hover; }
+                                down => { root.current = i; row-focus.focus(); }
+                                clicked => { root.choose(i); }
+                            }
+                            FocusLine {
+                                y: (item.height - item.painted-height) / 2;
+                                height: item.painted-height;
+                                focused: row-focus.has-focus && item.current-row;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,378 @@
+import { Theme, Metrics, Typography } from "../../tokens.slint";
+import { InputModality, FocusLine } from "../../focus.slint";
+import { KitSizing, KitTouch } from "../controls/index.slint";
+import { MotionKind, MotionTransition } from "../../motion.slint";
+
+export struct KitTab { id: string, title: string }
+
+// The 38 px tab strip of the webview. On a touch layout (owner-approved native-only
+// A1 with widened phone gaps) tab selection, Close and New tab each take presses over
+// a full, non-overlapping Metrics.touch-target box while every painted size stays as
+// on the desktop: the strip stays 38 px and every tab keeps its webview width. Each
+// target is centred on its control, so it reaches into the strip's top padding and
+// past the strip's bottom edge by the same amount (6 px for a 32 px tab); the host
+// leaves that band below the strip free of other press targets. Only the transparent
+// gaps widen: between tabs, by how far a Close target overhangs its tab, and before
+// New tab, by that overhang plus New tab's own reach. The name target of a tab ends
+// where its Close target begins. The pointer layout keeps the webview geometry.
+// Switching the active tab cross-fades the outgoing tab's background and label
+// into the incoming one (tab-switch); only a change of `active-id` starts it, and
+// a settled strip paints exactly the plain active/inactive colours.
+export component KitTabStrip inherits Rectangle {
+    in property <bool> touch-layout: false;
+    in property <bool> in-view: true;
+    in property <[KitTab]> tabs;
+    in property <string> active-id;
+    in property <string> label: "Open tabs";
+    in property <string> new-label: "New tab";
+    in property <string> close-label: "Close";
+    out property <string> focused-id;
+    // The running tab switch: the tab fading out, and the incoming tab's share (1 when settled).
+    out property <bool> switching: switch.running;
+    out property <float> switch-progress: switch.value;
+    out property <string> outgoing-id: switch.running ? previous-id : "";
+    callback selected(string);
+    callback close-requested(string);
+    callback move-requested(string, int);
+    callback new-requested();
+    private property <string> requested-focus;
+    private property <string> dragged-id;
+    private property <length> drop-x;
+    private property <length> drop-y;
+    private property <bool> drop-pending;
+    private property <string> shown-id;
+    private property <string> previous-id;
+    // The desktop strip, and the painted height of a tab inside it.
+    private property <length> base-height: Typography.fit(Metrics.tab-strip-height);
+    private property <length> tab-height: base-height - Metrics.tab-strip-padding-top;
+    // Distance from the strip top to the tabs (the webview's padding).
+    private property <length> content-top: Metrics.tab-strip-padding-top;
+    // How far a touch target centred on a tab reaches above and below it.
+    private property <length> touch-reach: touch-layout ? KitTouch.extension(tab-height) : 0px;
+    // Room above a tab inside the scroller, where a touch target may reach.
+    private property <length> hit-top: min(content-top, touch-reach);
+    // How far the scroller (and the targets in it) reaches past the strip's bottom edge.
+    private property <length> hit-bottom: touch-reach;
+    // Close keeps the webview's 4 px from the tab's end; its target overhangs the tab by
+    // the rest of its reach, which the gap to the next tab takes up.
+    private property <length> close-end-gap: Metrics.tab-close-end-gap;
+    private property <length> close-overhang: touch-layout
+        ? max(0px, KitTouch.extension(Metrics.tab-close-size) - close-end-gap) : 0px;
+    // Where a tab's own selection target ends before its Close target; the webview has none.
+    private property <length> close-lead: touch-layout ? KitTouch.extension(Metrics.tab-close-size) : 0px;
+    private property <length> row-min-width: touch-layout
+        ? max(Metrics.tab-min-width, Metrics.touch-target + close-lead + Metrics.tab-close-size + close-end-gap)
+        : Metrics.tab-min-width;
+    // New tab after the last tab's Close target (the strip's spacing already covers the
+    // Close overhang), and its reach past the strip's end.
+    private property <length> new-lead: touch-layout
+        ? max(Metrics.tab-new-gap - close-overhang, KitTouch.extension(Metrics.tab-new-size)) : Metrics.tab-new-gap;
+    private property <length> new-trail: touch-layout ? KitTouch.extension(Metrics.tab-new-size) : 0px;
+
+    function clear-drag() {
+        drop-pending = false;
+        dragged-id = "";
+        drop-expiry.stop();
+    }
+
+    // Pointer drags stay in this strip: publish a move only when the release
+    // stays in a different visible tab. Leave the host's route and model intact
+    // on release outside, Escape, cancellation, or a plain click.
+    drop-expiry := Timer {
+        interval: 1ms;
+        running: false;
+        triggered => { root.clear-drag(); }
+    }
+
+    switch := MotionTransition {
+        kind: MotionKind.tab-switch;
+        target: 1;
+        in-view: root.in-view;
+    }
+    init => { shown-id = active-id; }
+    changed active-id => {
+        if (active-id == shown-id) { return; }
+        // Reversing a running switch continues from the colours currently painted.
+        let from = switch.running && active-id == previous-id ? 1 - switch.value : 0;
+        previous-id = shown-id;
+        shown-id = active-id;
+        switch.start-from(from);
+    }
+
+    height: base-height;
+    background: Theme.tab-strip;
+    accessible-role: tab-list;
+    accessible-label: label;
+    accessible-item-count: tabs.length;
+
+    public function focus-active() { requested-focus = active-id; }
+
+    scroll := Flickable {
+        x: Metrics.tab-strip-padding-left;
+        y: root.content-top - root.hit-top;
+        width: max(0px, parent.width - self.x - Metrics.tab-strip-padding-right);
+        height: parent.height - self.y + root.hit-bottom;
+        content-width: max(self.width, strip.min-width);
+        content-height: self.height;
+        mouse-drag-pan-enabled: false;
+
+        strip := HorizontalLayout {
+            width: scroll.content-width;
+            padding-top: root.hit-top;
+            padding-bottom: root.hit-bottom;
+            spacing: root.close-overhang;
+            alignment: start;
+            for entry[i] in root.tabs: row := Rectangle {
+                private property <bool> current: entry.id == root.active-id;
+                private property <bool> requested: entry.id == root.requested-focus;
+                private property <bool> hovered: tab-hit.has-hover || close-hit.has-hover;
+                // How much of the active look this tab paints (cross-faded on a switch).
+                private property <float> selection: current ? root.switch-progress
+                    : entry.id == root.outgoing-id ? 1 - root.switch-progress : 0;
+                private property <float> emphasis: hovered ? 1 : selection;
+                private property <bool> drop-here: root.drop-pending && root.dragged-id != entry.id
+                    && root.drop-x >= scroll.absolute-position.x
+                    && root.drop-x < scroll.absolute-position.x + scroll.width
+                    && root.drop-x >= self.absolute-position.x
+                    && root.drop-x < self.absolute-position.x + self.width
+                    && root.drop-y >= self.absolute-position.y - root.hit-top
+                    && root.drop-y < self.absolute-position.y + self.height;
+
+                changed drop-here => {
+                    if (drop-here) {
+                        let from = root.dragged-id;
+                        root.clear-drag();
+                        root.move-requested(from, i);
+                    }
+                }
+                min-width: root.row-min-width;
+                max-width: Metrics.tab-max-width;
+                preferred-width: max(self.min-width, title.preferred-width + Metrics.tab-label-start-padding
+                    + Metrics.tab-label-end-padding + Metrics.tab-close-size + root.close-end-gap);
+                border-top-left-radius: Metrics.tab-radius;
+                border-top-right-radius: Metrics.tab-radius;
+                background: selection >= 1 ? Theme.canvas : selection <= 0 ? transparent
+                    : Theme.canvas.with-alpha(selection);
+
+                changed requested => {
+                    if (requested) { keys.focus(); }
+                }
+                // Pinned to the start: an element outside a layout is centred by default,
+                // which pushed the label 12 px right and onto the close button.
+                tab := Rectangle {
+                    x: 0px;
+                    width: max(0px, parent.width - Metrics.tab-close-size - root.close-end-gap);
+                    accessible-role: AccessibleRole.tab;
+                    accessible-label: entry.title;
+                    accessible-item-selectable: true;
+                    accessible-item-selected: row.current;
+                    accessible-item-index: i;
+                    accessible-action-default => { root.selected(entry.id); keys.focus(); }
+                    forward-focus: keys;
+                    title := Text {
+                        x: Metrics.tab-label-start-padding;
+                        width: max(0px, tab.width - self.x - Metrics.tab-label-end-padding);
+                        text: entry.title;
+                        font-family: Typography.ui-family;
+                        font-size: Typography.section-size;
+                        line-height-factor: KitSizing.line-factor(Typography.section-size * Typography.tab-line-height-em,
+                            self.font-metrics.ascent, self.font-metrics.descent);
+                        color: row.emphasis >= 1 ? Theme.text : row.emphasis <= 0 ? Theme.muted
+                            : Theme.text.mix(Theme.muted, row.emphasis);
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: none;
+                    }
+                    keys := FocusScope {
+                        focus-on-click: false;
+                        focus-on-tab-navigation: row.current;
+                        focus-gained(_) => {
+                            root.focused-id = entry.id;
+                            let left = row.absolute-position.x - scroll.absolute-position.x;
+                            if (left < 0px || left + row.width > scroll.width) {
+                                let target = -scroll.content-x + (left < 0px ? left : left + row.width - scroll.width);
+                                scroll.scroll-to({x: target, y: 0px}, ScrollBehavior.instant);
+                            }
+                        }
+                        focus-lost(_) => {
+                            if (root.focused-id == entry.id) { root.focused-id = ""; }
+                            if (root.requested-focus == entry.id) { root.requested-focus = ""; }
+                        }
+                        key-pressed(event) => {
+                            if (event.text == Key.Escape && root.dragged-id == entry.id) {
+                                root.clear-drag();
+                                return accept;
+                            }
+                            if (event.text == Key.LeftArrow || event.text == Key.RightArrow) {
+                                InputModality.observe-key(event.text);
+                                let n = root.tabs.length;
+                                let next = event.text == Key.RightArrow ? (i + 1 == n ? 0 : i + 1)
+                                    : (i == 0 ? n - 1 : i - 1);
+                                if (next != i) {
+                                    let id = root.tabs[next].id;
+                                    root.selected(id);
+                                    root.requested-focus = id;
+                                }
+                                return accept;
+                            }
+                            if (event.text == " " || event.text == Key.Return) {
+                                root.selected(entry.id);
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                    // Touch: up to the Close target (at least a target wide) and a target
+                    // tall, centred on the tab.
+                    tab-hit := TouchArea {
+                        x: 0px;
+                        width: max(0px, parent.width - root.close-lead);
+                        height: root.touch-layout ? max(parent.height, Metrics.touch-target) : parent.height;
+                        y: (parent.height - self.height) / 2;
+                        accessible-role: none;
+                        private property <bool> dragged;
+                        private property <length> press-x;
+                        pointer-event(event) => {
+                            let absolute-x = self.absolute-position.x + self.mouse-x;
+                            if (event.kind == PointerEventKind.down) {
+                                InputModality.pointer-pressed();
+                                if (event.button == PointerEventButton.left) {
+                                    root.clear-drag();
+                                    self.dragged = false;
+                                    self.press-x = absolute-x;
+                                    keys.focus();
+                                }
+                            } else if (event.kind == PointerEventKind.move && self.pressed && !self.dragged
+                                && abs(absolute-x - self.press-x) >= 6px && event.touch-finger-id == 0) {
+                                self.dragged = true;
+                                root.dragged-id = entry.id;
+                            } else if (event.kind == PointerEventKind.up) {
+                                if (event.button == PointerEventButton.middle && self.has-hover) {
+                                    root.close-requested(entry.id);
+                                } else if (event.button == PointerEventButton.left && self.dragged && root.dragged-id == entry.id) {
+                                    root.drop-x = absolute-x;
+                                    root.drop-y = self.absolute-position.y + self.mouse-y;
+                                    root.drop-pending = true;
+                                    drop-expiry.start();
+                                }
+                            } else if (event.kind == PointerEventKind.cancel) {
+                                root.clear-drag();
+                            }
+                        }
+                        clicked => { if (!self.dragged) { root.selected(entry.id); } }
+                    }
+                    FocusLine { focused: keys.has-focus; }
+                }
+
+                close := Rectangle {
+                    x: parent.width - self.width - root.close-end-gap;
+                    y: (parent.height - self.height) / 2;
+                    width: Metrics.tab-close-size;
+                    height: Metrics.tab-close-size;
+                    border-radius: Metrics.tab-close-radius;
+                    background: close-hit.has-hover ? Theme.hover-surface : transparent;
+                    private property <bool> exposed: row.current || row.hovered || keys.has-focus || close-keys.has-focus;
+                    opacity: exposed ? 1 : 0;
+                    accessible-role: button;
+                    accessible-label: root.close-label + " " + entry.title;
+                    accessible-enabled: exposed;
+                    accessible-action-default => { if (exposed) { root.close-requested(entry.id); } }
+                    forward-focus: close-keys;
+                    // The webview's 12 px x icon (mockup-styles.css .i-x, viewBox 16, stroke 1.5).
+                    Path {
+                        width: Metrics.small-icon-size;
+                        height: Metrics.small-icon-size;
+                        viewbox-width: 16;
+                        viewbox-height: 16;
+                        commands: "M 4.5 4.5 L 11.5 11.5 M 11.5 4.5 L 4.5 11.5";
+                        stroke: close-hit.has-hover ? Theme.text : Theme.muted;
+                        stroke-width: 1.5px * Metrics.small-icon-size / 16px;
+                        stroke-line-cap: round;
+                        accessible-role: none;
+                    }
+                    close-keys := FocusScope {
+                        focus-on-click: false;
+                        focus-on-tab-navigation: row.current;
+                        key-pressed(event) => {
+                            if (event.text == " " || event.text == Key.Return) { root.close-requested(entry.id); return accept; }
+                            return reject;
+                        }
+                    }
+                    // Touch: a full target centred on the box, within the band the scroller
+                    // reaches above and below the tabs.
+                    close-hit := TouchArea {
+                        property <length> reach-x: root.touch-layout ? KitTouch.extension(parent.width) : 0px;
+                        property <length> reach-y: root.touch-layout ? KitTouch.extension(parent.height) : 0px;
+                        x: -self.reach-x;
+                        width: parent.width + 2 * self.reach-x;
+                        height: parent.height + 2 * self.reach-y;
+                        y: max(-parent.y - root.hit-top, min(-self.reach-y, row.height + root.hit-bottom - parent.y - self.height));
+                        accessible-role: none;
+                        pointer-event(event) => {
+                            if (event.kind == PointerEventKind.down) {
+                                InputModality.pointer-pressed();
+                                if (row.current && event.button == PointerEventButton.left) { close-keys.focus(); }
+                            }
+                        }
+                        clicked => { root.close-requested(entry.id); }
+                    }
+                    FocusLine { focused: close-keys.has-focus; }
+                }
+            }
+
+            Rectangle {
+                width: root.new-lead + Metrics.tab-new-size + root.new-trail;
+                accessible-role: button;
+                accessible-label: root.new-label;
+                accessible-action-default => { root.new-requested(); }
+                forward-focus: add-keys;
+                add-box := Rectangle {
+                    x: root.new-lead;
+                    // Centred in the whole strip.
+                    y: (root.height - self.height) / 2 - root.content-top;
+                    width: Metrics.tab-new-size;
+                    height: Metrics.tab-new-size;
+                    border-radius: Metrics.tab-new-radius;
+                    background: add-hit.has-hover ? Theme.hover-surface : transparent;
+                    // The webview's 16 px plus icon (.i-plus, viewBox 16, stroke 1.5).
+                    Path {
+                        width: 16px;
+                        height: 16px;
+                        viewbox-width: 16;
+                        viewbox-height: 16;
+                        commands: "M 8 3.5 L 8 12.5 M 3.5 8 L 12.5 8";
+                        stroke: add-hit.has-hover ? Theme.text : Theme.muted;
+                        stroke-width: 1.5px;
+                        stroke-line-cap: round;
+                        accessible-role: none;
+                    }
+                    add-keys := FocusScope {
+                        focus-on-click: false;
+                        key-pressed(event) => {
+                            if (event.text == " " || event.text == Key.Return) { root.new-requested(); return accept; }
+                            return reject;
+                        }
+                    }
+                    // Touch: a full target centred on the box, kept inside the scroller's band.
+                    add-hit := TouchArea {
+                        property <length> reach-x: root.touch-layout ? KitTouch.extension(parent.width) : 0px;
+                        property <length> reach-y: root.touch-layout ? KitTouch.extension(parent.height) : 0px;
+                        x: -self.reach-x;
+                        y: max(-self.reach-y, -parent.y - root.hit-top);
+                        width: parent.width + 2 * self.reach-x;
+                        height: parent.height + 2 * self.reach-y;
+                        accessible-role: none;
+                        pointer-event(event) => {
+                            if (event.kind == PointerEventKind.down) {
+                                InputModality.pointer-pressed();
+                                add-keys.focus();
+                            }
+                        }
+                        clicked => { root.new-requested(); }
+                    }
+                    FocusLine { focused: add-keys.has-focus; }
+                }
+            }
+        }
+    }
+}
