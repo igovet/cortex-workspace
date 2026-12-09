@@ -2924,6 +2924,40 @@ pub(super) fn execute(
     root: &Path,
     scoped: bool,
 ) -> CoreResult<Value> {
+    execute_bound(store, i, c, name, args, batched, root, scoped, None)
+}
+
+/// A queued mutation's own request lifetime: cancellation, or expiry of its
+/// launch budget, before the first file effect is a terminal refusal recorded
+/// under the request key (never a later, unannounced effect).
+fn lifetime_refusal(wire: Option<&cortex_engine::broker::CommandRequest>) -> Option<&'static str> {
+    wire.and_then(|wire| wire.refusal()).map(|code| match code {
+        "command_request_expired_before_start" => "request_expired_before_effect",
+        "command_ingress_overloaded_before_start" => "request_overloaded_before_effect",
+        _ => "request_cancelled_before_effect",
+    })
+}
+
+fn lifetime_denial(code: &str, binding: Option<&Value>) -> Value {
+    let mut receipt = json!({"complete":true, "reply":crate::native_tool_errors::reply(code)});
+    if let Some(binding) = binding {
+        receipt["checkout"] = binding.clone();
+    }
+    receipt
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_bound(
+    store: &Store,
+    i: &Identity,
+    c: &Credential,
+    name: &str,
+    args: &Value,
+    batched: bool,
+    root: &Path,
+    scoped: bool,
+    wire: Option<&cortex_engine::broker::CommandRequest>,
+) -> CoreResult<Value> {
     let binding = if scoped && root != store.key().checkout_root() {
         let value =
             checkout_binding(store, i)?.ok_or(CoreError::Refused("worktree_binding_invalid"))?;
@@ -2957,6 +2991,7 @@ pub(super) fn execute(
         root,
         scoped,
         binding.as_ref(),
+        wire,
     );
     // A failed match returns the current page and sha inline; delivering it is a
     // read of the current bytes, so the next edit needs no separate project_read.
@@ -3047,6 +3082,7 @@ fn execute_inner(
     root: &Path,
     scoped: bool,
     binding: Option<&Value>,
+    wire: Option<&cortex_engine::broker::CommandRequest>,
 ) -> CoreResult<Value> {
     if name == "command_status" {
         return crate::native_command_handles::status(
@@ -3117,6 +3153,14 @@ fn execute_inner(
     let denied = store.write(|db| {
         authorize(db, i, c, None)?;
         writable_target(db, i, root_path, path, scoped)?;
+        if let Some(code) = lifetime_refusal(wire) {
+            let denial = lifetime_denial(code, binding);
+            db.execute(
+                "INSERT INTO runtime_requests VALUES (?,?,?,?,?,?)",
+                (&i.task, &key, &c.channel_id, name, &hash, denial.to_string()),
+            )?;
+            return Ok(Some(denial["reply"].clone()));
+        }
         match WorkerLeaseFence::new(root_path, path, &[])?.check(db) {
             Ok(()) => Ok(None),
             Err(CoreError::OwnerFileLeaseHeld { .. }) => {
@@ -3375,6 +3419,14 @@ fn execute_inner(
         })?;
         if intent["revision"] != lifecycle::domain::task_tx(db, &i.task)?.1 {
             return Err(CoreError::Refused("stale_project_write"));
+        }
+        if let Some(code) = lifetime_refusal(wire) {
+            // Last check before the first file effect: a timed-out or cancelled
+            // request records its terminal refusal under its own key.
+            let denial = lifetime_denial(code, binding);
+            db.execute("UPDATE runtime_requests SET result_json=? WHERE task_id=? AND actor=? AND request_key=?",
+                (denial.to_string(), &i.task, &c.channel_id, &key))?;
+            return Ok(Some(denial["reply"].clone()));
         }
         let fence = WorkerLeaseFence::new(root_path, path, &missing)?;
         match fence.check(db) {

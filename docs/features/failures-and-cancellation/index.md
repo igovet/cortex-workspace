@@ -40,6 +40,22 @@ release keeps its own execution deadline and receipt; transport loss is not
 evidence that it had no effects. A delivered pending reply still refers to
 the same supervised request and does not reset either deadline.
 
+While a command waits (for host admission or an owner permission decision) the
+broker keeps reading the connection. Later serial work (commands, `project_write`,
+`project_edit`) is held in arrival order and starts only after the waiting
+command settles; independent reads, including a `read_batch` whose members are
+all unprotected relative project reads or other independent reads, are
+answered meanwhile. A `project_write` or `project_edit` carries its own request
+lifetime: an exact cancellation, an expired launch budget or the overload fence
+reaching it before its first file effect is a terminal refusal
+(`request_cancelled_before_effect`, `request_expired_before_effect`,
+`request_overloaded_before_effect`) recorded under its request key, and the file
+is not touched. A write that already committed keeps its terminal outcome, which
+a repeat of the same request key returns. The owner permission wait for a
+command observes the same cancellation and expiry: the open decision is
+withdrawn (`request_cancelled`, `request_expired`) and the command settles
+without launching. Owner permission checks for the original command are unchanged.
+
 Loss of the initialized Cortex MCP connection during a Codex prompt is
 recorded as `cortex_mcp_transport_closed` in the attempt's `prompt_failure`.
 The bounded `mcp_transport_close` field identifies how the broker connection

@@ -81,8 +81,38 @@ pub(crate) async fn ask(
     card: &Value,
     details: Value,
 ) -> CoreResult<Owner> {
+    ask_bounded(
+        executor, credential, provider, incoming, request, card, details, None,
+    )
+    .await
+}
+
+/// [`ask`] for a request with its own wire lifetime: a cancellation or expiry
+/// of that request withdraws the open question and settles without an owner
+/// decision, so nothing launches afterwards.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ask_bounded(
+    executor: &Arc<StoreExecutor>,
+    credential: &Credential,
+    provider: Option<Arc<dyn ClientPermissions>>,
+    incoming: Option<String>,
+    request: &str,
+    card: &Value,
+    details: Value,
+    wire: Option<cortex_engine::broker::CommandRequest>,
+) -> CoreResult<Owner> {
     if let (Some(provider), Some(incoming)) = (provider, incoming) {
-        return Ok(match provider.decide(&incoming, card).await {
+        let decision = provider.decide(&incoming, card);
+        let decided = match wire.clone() {
+            Some(wire) => tokio::select! {
+                decided = decision => decided,
+                code = wire.wait_until_closed() => {
+                    return Ok(Owner::Withdrawn(wire_reason(code).into()));
+                }
+            },
+            None => decision.await,
+        };
+        return Ok(match decided {
             Ok(PermissionDecision::Selected(option))
                 if permission::offered_allow(card, &option) =>
             {
@@ -158,6 +188,9 @@ pub(crate) async fn ask(
             _ => {}
         }
         let reason = match task_state.as_deref() {
+            _ if wire.as_ref().and_then(|w| w.refusal()).is_some() => {
+                wire.as_ref().and_then(|w| w.refusal()).map(wire_reason)
+            }
             Some("PAUSED") => Some("task_paused"),
             Some("CANCELLED" | "COMPLETED" | "FAILED") | None => Some("task_stopped"),
             _ if !live => Some("session_ended"),
@@ -169,6 +202,14 @@ pub(crate) async fn ask(
             guard.armed = false;
             return Ok(Owner::Withdrawn(reason.into()));
         }
+    }
+}
+
+fn wire_reason(code: &str) -> &'static str {
+    match code {
+        "command_request_expired_before_start" => "request_expired",
+        "command_ingress_overloaded_before_start" => "request_overloaded",
+        _ => "request_cancelled",
     }
 }
 
@@ -269,5 +310,90 @@ mod tests {
             item.target(),
             json!({"kind":"question","project":"p","task":"t1","decision":"wd_np_1"})
         );
+    }
+
+    struct Never;
+    impl crate::native_sessions::ClientPermissions for Never {
+        fn decide<'a>(
+            &'a self,
+            _session: &'a str,
+            _request: &'a serde_json::Value,
+        ) -> cortex_engine::FutureResult<'a, cortex_engine::engine::PermissionDecision> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// A pending owner decision observes its request's own cancellation and
+    /// expiry and settles without an answer, so nothing launches afterwards.
+    #[tokio::test]
+    async fn a_pending_client_decision_settles_when_its_request_is_cancelled_or_expires() {
+        use cortex_core::{lifecycle::TaskMachine, ProjectKey, StoreChannel};
+        use cortex_engine::broker::CommandRequest;
+        use std::time::Duration;
+        let root = std::env::temp_dir().join(format!(
+            "cortex-ask-wire-{}",
+            crate::native_effects::identity().unwrap()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let key = ProjectKey::new(&root, StoreChannel::Dev).unwrap();
+        let executor = std::sync::Arc::new(
+            cortex_core::store::executor::StoreExecutor::open(key).unwrap(),
+        );
+        let credential = super::recv(
+            executor
+                .publication(|store| {
+                    let owner = TaskMachine::new(store).create("t", "ask fixture", "owner")?;
+                    store.write(|db| {
+                        db.execute(
+                            "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
+                            [],
+                        )?;
+                        cortex_core::channels::issue_tx(
+                            db,
+                            "t",
+                            &owner,
+                            cortex_core::channels::Principal::Coordinator,
+                        )
+                    })
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let card = json!({"toolCall":{"title":"x"},"options":[]});
+        let ask = |wire| {
+            super::ask_bounded(
+                &executor,
+                &credential,
+                Some(std::sync::Arc::new(Never)),
+                Some("incoming".into()),
+                "request",
+                &card,
+                json!({}),
+                Some(wire),
+            )
+        };
+        let (cancel, closed) = tokio::sync::watch::channel(false);
+        let wire = CommandRequest::new(closed, Duration::from_secs(60));
+        let pending = ask(wire);
+        tokio::pin!(pending);
+        tokio::select! {
+            _ = &mut pending => panic!("settled without a decision or cancellation"),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        cancel.send_replace(true);
+        let settled = tokio::time::timeout(Duration::from_secs(2), pending)
+            .await
+            .expect("a cancelled request must stop waiting for the owner")
+            .unwrap();
+        assert_eq!(settled, super::Owner::Withdrawn("request_cancelled".into()));
+        let (_keep, closed) = tokio::sync::watch::channel(false);
+        let expired = CommandRequest::new(closed, Duration::from_millis(100));
+        let settled = tokio::time::timeout(Duration::from_secs(2), ask(expired))
+            .await
+            .expect("an expired request must stop waiting for the owner")
+            .unwrap();
+        assert_eq!(settled, super::Owner::Withdrawn("request_expired".into()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

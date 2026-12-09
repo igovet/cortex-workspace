@@ -669,3 +669,109 @@ fn worktree_native_cwd_and_command_mounts_with_real_namespace() {
         ));
     });
 }
+
+#[test]
+fn a_cancelled_or_expired_queued_edit_never_applies_and_its_outcome_is_recorded() {
+    use crate::native_project;
+    use cortex_engine::broker::CommandRequest;
+    use std::time::Duration;
+    let f = Fixture::new();
+    let (key, trees) = repo(&f);
+    let store = cortex_core::Store::open(key.clone(), cortex_core::OpenMode::Initialize).unwrap();
+    register(&store).unwrap();
+    let (task, owner, root) = provision(&store, &trees, "bound").unwrap();
+    let (credential, identity) = store
+        .write(|db| {
+            worker(db, &task)?;
+            let c = channels::issue_tx(
+                db,
+                &task,
+                &owner,
+                Principal::Worker {
+                    assignment: "fixture-assignment",
+                },
+            )?;
+            channels::bind_session_tx(db, &c, "fake-session")?;
+            let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+            Ok((c, i))
+        })
+        .unwrap();
+    let invoke = |args: Value, wire: Option<&CommandRequest>| {
+        native_project::execute_bound(
+            &store,
+            &identity,
+            &credential,
+            "project_edit",
+            &args,
+            false,
+            &root,
+            true,
+            wire,
+        )
+    };
+    let edit = |key: &str| {
+        json!({"path":"source.txt","request_key":key,
+            "edits":[{"old_string":"committed","new_string":"edited"}]})
+    };
+    let recorded = |key: &str| -> Value {
+        store
+            .read(|db| {
+                let value: String = db.query_row(
+                    "SELECT result_json FROM runtime_requests WHERE task_id=? AND request_key=?",
+                    (&task, key),
+                    |r| r.get(0),
+                )?;
+                Ok(serde_json::from_str(&value)?)
+            })
+            .unwrap()
+    };
+    // Cancelled while queued.
+    let (cancel, closed) = tokio::sync::watch::channel(false);
+    let wire = CommandRequest::new(closed, Duration::from_secs(60));
+    cancel.send_replace(true);
+    let reply = invoke(edit("cancelled"), Some(&wire)).unwrap();
+    assert_eq!(reply["isError"], true);
+    assert_eq!(
+        reply["structuredContent"]["code"],
+        "request_cancelled_before_effect"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("source.txt")).unwrap(),
+        "committed"
+    );
+    assert_eq!(recorded("cancelled")["complete"], true);
+    // The terminal outcome is returned for the same key, even from a live request.
+    let (_live_cancel, live) = tokio::sync::watch::channel(false);
+    let live = CommandRequest::new(live, Duration::from_secs(60));
+    let again = invoke(edit("cancelled"), Some(&live)).unwrap();
+    assert_eq!(
+        again["structuredContent"]["code"],
+        "request_cancelled_before_effect"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("source.txt")).unwrap(),
+        "committed"
+    );
+    // Past its launch budget.
+    let (_keep, closed) = tokio::sync::watch::channel(false);
+    let expired = CommandRequest::new(closed, Duration::ZERO);
+    let reply = invoke(edit("expired"), Some(&expired)).unwrap();
+    assert_eq!(
+        reply["structuredContent"]["code"],
+        "request_expired_before_effect"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("source.txt")).unwrap(),
+        "committed"
+    );
+    assert_eq!(recorded("expired")["complete"], true);
+    // A live request applies, and a later cancel/replay returns the committed outcome.
+    let reply = invoke(edit("live"), Some(&live)).unwrap();
+    assert_eq!(reply["structuredContent"]["outcome"], "written");
+    let (late_cancel, closed) = tokio::sync::watch::channel(false);
+    let late = CommandRequest::new(closed, Duration::from_secs(60));
+    late_cancel.send_replace(true);
+    let replay = invoke(edit("live"), Some(&late)).unwrap();
+    assert_eq!(replay["structuredContent"]["outcome"], "written");
+    assert_eq!(fs::read_to_string(root.join("source.txt")).unwrap(), "edited");
+}

@@ -4,7 +4,7 @@ use crate::{wire, Error, FutureResult, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
@@ -34,6 +34,12 @@ pub trait Handler: Send + Sync + 'static {
     fn cancellable_read(&self, request: &Value) -> bool {
         self.independent(request)
     }
+    /// A serialized mutation that is bound to its own request lifetime: it
+    /// observes `notifications/cancelled` and the launch budget through
+    /// [`command_cancellation`] before its first effect.
+    fn request_bound(&self, _request: &Value) -> bool {
+        false
+    }
     fn authorize_independent_reply<'a>(&'a self, _request: &'a Value) -> FutureResult<'a, ()> {
         Box::pin(async { Ok(()) })
     }
@@ -50,6 +56,9 @@ impl Handler for crate::gateway::Gateway {
     }
     fn cancellable_read(&self, request: &Value) -> bool {
         request["params"]["name"] == "read_batch" || self.independent(request)
+    }
+    fn request_bound(&self, request: &Value) -> bool {
+        self.request_bound_mutation(request)
     }
     fn authorize_independent_reply<'a>(&'a self, request: &'a Value) -> FutureResult<'a, ()> {
         Box::pin(self.authorize_read_reply(request))
@@ -78,6 +87,9 @@ const COMMAND_LAUNCH_BUDGET: Duration = Duration::from_secs(240);
 // Backpressure a full queue after fencing any command whose cancellation could
 // be hidden while the reader is blocked.
 const INGRESS_SLOTS: usize = READ_SLOTS + 1;
+/// Barriers held while a command is active; beyond this the reader applies
+/// backpressure and ingress fences uncommitted payloads as overloaded.
+const DEFERRED_BARRIERS: usize = 16;
 
 #[derive(Clone)]
 pub struct CommandRequest {
@@ -274,10 +286,11 @@ async fn ingest<R: tokio::io::AsyncRead + Unpin>(
             continue;
         }
         let command = if tool_call(&frame)
-            && matches!(
+            && (matches!(
                 frame["params"]["name"].as_str(),
                 Some("command_run" | "outside_command")
-            ) {
+            ) || handler.request_bound(&frame))
+        {
             let id = frame["id"].clone();
             let key = id.to_string();
             let (cancel, closed) = watch::channel(false);
@@ -491,8 +504,17 @@ async fn dispatch_requests<W: tokio::io::AsyncWrite + Unpin>(
     let mut ids = BTreeSet::new();
     let mut commands = JoinSet::new();
     let mut active: Option<ActiveCommand> = None;
-    loop {
-        if pending.len() == READ_SLOTS {
+    // Barriers that arrived while a command was active. The reader keeps
+    // ingesting (so cancellations and independent reads are seen) while they
+    // wait; they start in arrival order once the command settles.
+    let mut deferred: VecDeque<IngressFrame> = VecDeque::new();
+    let mut closed = false;
+    'requests: loop {
+        let next = if active.is_none() && !deferred.is_empty() {
+            deferred.pop_front()
+        } else if closed && active.is_none() {
+            break;
+        } else if pending.len() == READ_SLOTS {
             tokio::select! {
                 completed = pending.join_next() => {
                     publish(&mut write, handler.as_ref(), &check, &mut ids, completed).await?;
@@ -502,15 +524,27 @@ async fn dispatch_requests<W: tokio::io::AsyncWrite + Unpin>(
                 }
             }
             continue;
-        }
-        let next = loop {
-            tokio::select! {
-                next = frames.recv() => break next,
-                completed = pending.join_next(), if !pending.is_empty() => {
-                    publish(&mut write, handler.as_ref(), &check, &mut ids, completed).await?;
-                }
-                completed = commands.join_next(), if active.is_some() => {
-                    publish_command(&mut write, &check, &mut active, completed).await?;
+        } else {
+            loop {
+                tokio::select! {
+                    next = frames.recv(), if !closed && deferred.len() < DEFERRED_BARRIERS => {
+                        if next.is_some() {
+                            break next;
+                        }
+                        closed = true;
+                        if active.is_none() {
+                            continue 'requests;
+                        }
+                    }
+                    completed = pending.join_next(), if !pending.is_empty() => {
+                        publish(&mut write, handler.as_ref(), &check, &mut ids, completed).await?;
+                    }
+                    completed = commands.join_next(), if active.is_some() => {
+                        publish_command(&mut write, &check, &mut active, completed).await?;
+                        if closed || !deferred.is_empty() {
+                            continue 'requests;
+                        }
+                    }
                 }
             }
         };
@@ -561,8 +595,13 @@ async fn dispatch_requests<W: tokio::io::AsyncWrite + Unpin>(
             pending
                 .spawn(async move { (key, identity, handler.handle(request).await, slot, read) });
         } else {
-            // Keep at most one deferred barrier. Do not execute it, or any
-            // following requests on this stream, before the active command.
+            // A barrier never starts before the active command or an earlier
+            // deferred barrier. Hold it and keep reading frames instead of
+            // blocking the reader on a command that may await an owner decision.
+            if active.is_some() {
+                deferred.push_back((request, command, read));
+                continue;
+            }
             while !pending.is_empty() {
                 publish(
                     &mut write,
@@ -572,10 +611,6 @@ async fn dispatch_requests<W: tokio::io::AsyncWrite + Unpin>(
                     pending.join_next().await,
                 )
                 .await?;
-            }
-            if active.is_some() {
-                publish_command(&mut write, &check, &mut active, commands.join_next().await)
-                    .await?;
             }
             let serial = lane
                 .serial
@@ -637,8 +672,15 @@ async fn dispatch_requests<W: tokio::io::AsyncWrite + Unpin>(
         )
         .await?;
     }
-    if active.is_some() {
-        publish_command(&mut write, &check, &mut active, commands.join_next().await).await?;
+    while !pending.is_empty() {
+        publish(
+            &mut write,
+            handler.as_ref(),
+            &check,
+            &mut ids,
+            pending.join_next().await,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -1162,6 +1204,12 @@ mod scheduler_tests {
                         }
                     }
                     Some("fast") => self.fast.notified().await,
+                    Some("edit") => {
+                        let refusal = command_cancellation().and_then(|r| r.refusal());
+                        self.started
+                            .send(json!(refusal.unwrap_or("edit_applied")))
+                            .map_err(|_| Error::Closed)?;
+                    }
                     _ => {}
                 }
                 Ok(Some(
@@ -1177,6 +1225,9 @@ mod scheduler_tests {
         }
         fn cancellable_read(&self, request: &Value) -> bool {
             request["params"]["name"] == "read_batch" || self.independent(request)
+        }
+        fn request_bound(&self, request: &Value) -> bool {
+            request["params"]["name"] == "edit"
         }
         fn authorize_independent_reply<'a>(&'a self, _request: &'a Value) -> FutureResult<'a, ()> {
             Box::pin(async {
@@ -1260,6 +1311,89 @@ mod scheduler_tests {
         })
         .await
         .expect("project_read must return before the command wait is released");
+    }
+
+    #[tokio::test]
+    async fn a_waiting_command_keeps_the_reader_open_for_reads_and_cancellation() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (handler, mut events, client, serve) = connection();
+            let (r, mut w) = tokio::io::split(client);
+            let mut r = tokio::io::BufReader::new(r);
+            wire::write_frame(&mut w, &request(json!(10), "command_run"))
+                .await
+                .unwrap();
+            assert_eq!(events.recv().await.unwrap(), 10);
+            // A queued write and a second command wait behind the first.
+            wire::write_frame(&mut w, &request(json!(11), "edit"))
+                .await
+                .unwrap();
+            wire::write_frame(&mut w, &request(json!(12), "command_run"))
+                .await
+                .unwrap();
+            // Reads after the queued barriers still complete while the command waits.
+            for id in [13, 14] {
+                wire::write_frame(&mut w, &request(json!(id), "project_read"))
+                    .await
+                    .unwrap();
+                assert_eq!(wire::read_frame(&mut r).await.unwrap().unwrap()["id"], id);
+                assert_eq!(events.recv().await.unwrap(), id);
+            }
+            // The reader still sees cancellation of the queued write.
+            wire::write_frame(
+                &mut w,
+                &json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+                    "params":{"requestId":11}}),
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(events.try_recv().is_err(), "queued work started early");
+            handler.slow.notify_one();
+            assert_eq!(wire::read_frame(&mut r).await.unwrap().unwrap()["id"], 10);
+            // The cancelled write starts only to record its refusal, never to apply.
+            assert_eq!(events.recv().await.unwrap(), 11);
+            assert_eq!(
+                events.recv().await.unwrap(),
+                "command_cancelled_before_start"
+            );
+            assert_eq!(events.recv().await.unwrap(), 12);
+            handler.slow.notify_one();
+            assert_eq!(wire::read_frame(&mut r).await.unwrap().unwrap()["id"], 12);
+            w.shutdown().await.unwrap();
+            serve.await.unwrap().unwrap();
+        })
+        .await
+        .expect("reads and cancellation must be ingested while a command waits");
+    }
+
+    #[tokio::test]
+    async fn an_expired_queued_write_sees_its_expiry_before_its_effect() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (handler, mut events, client, serve) =
+                connection_with_budget(Duration::from_millis(200));
+            let (r, mut w) = tokio::io::split(client);
+            let mut r = tokio::io::BufReader::new(r);
+            wire::write_frame(&mut w, &request(json!(10), "barrier"))
+                .await
+                .unwrap();
+            assert_eq!(events.recv().await.unwrap(), 10);
+            wire::write_frame(&mut w, &request(json!(11), "edit"))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            handler.slow.notify_one();
+            assert_eq!(wire::read_frame(&mut r).await.unwrap().unwrap()["id"], 10);
+            assert_eq!(events.recv().await.unwrap(), 11);
+            assert_eq!(
+                events.recv().await.unwrap(),
+                "command_request_expired_before_start"
+            );
+            assert_eq!(wire::read_frame(&mut r).await.unwrap().unwrap()["id"], 11);
+            w.shutdown().await.unwrap();
+            serve.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

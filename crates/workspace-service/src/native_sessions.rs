@@ -5064,6 +5064,37 @@ enum BatchMember {
     ProjectRead(Option<crate::native_project::ProjectRead>),
 }
 
+/// Reads that need no owner decision and no ordering against a command or
+/// mutation. A batch qualifies only when every member does.
+fn independent_read_at(root: &std::path::Path, name: &str, arguments: &Value) -> bool {
+    // A batch is independent only when every member is itself an
+    // independent read; any other member keeps the whole batch a barrier.
+    (name == "read_batch"
+        && arguments["calls"].as_array().is_some_and(|calls| {
+            !calls.is_empty()
+                && calls.iter().all(|call| {
+                    call["tool"]
+                        .as_str()
+                        .is_some_and(|tool| tool != "read_batch")
+                        && independent_read_at(root, 
+                            call["tool"].as_str().unwrap_or_default(),
+                            &call["arguments"],
+                        )
+                })
+        }))
+        || name == crate::native_related::TOOL
+        || name == cortex_core::workspace::worktrees::assignments::READ_DEPENDENCY_FILE
+        || crate::native_documents::read_only(name)
+        || matches!(name, "read_skill" | "list_route_options")
+        || (name == "read_capsule" && arguments["review_coverage"] == true)
+        || (name == "project_read"
+            && arguments["path"].as_str().is_some_and(|path| {
+                !path.starts_with('/')
+                    && crate::native_project::safe(path).is_ok()
+                    && crate::native_project::protected(root, path).is_none()
+            }))
+}
+
 struct CorePolicy {
     shared_file_proposal: bool,
     worker_question: tokio::sync::Mutex<()>,
@@ -5540,17 +5571,7 @@ impl GatewayCore for CorePolicy {
         crate::native_instructions::supports(channel.stage.as_deref(), name)
     }
     fn independent_read(&self, name: &str, arguments: &Value) -> bool {
-        name == crate::native_related::TOOL
-            || name == cortex_core::workspace::worktrees::assignments::READ_DEPENDENCY_FILE
-            || crate::native_documents::read_only(name)
-            || matches!(name, "read_skill" | "list_route_options")
-            || (name == "read_capsule" && arguments["review_coverage"] == true)
-            || (name == "project_read"
-                && arguments["path"].as_str().is_some_and(|path| {
-                    !path.starts_with('/')
-                        && crate::native_project::safe(path).is_ok()
-                        && crate::native_project::protected(&self.root, path).is_none()
-                }))
+        independent_read_at(&self.root, name, arguments)
     }
     fn authenticate<'a>(&'a self, credentials: &'a Credentials) -> FutureResult<'a, Channel> {
         Box::pin(async move {
@@ -6878,6 +6899,9 @@ impl CorePolicy {
                 } else {
                     None
                 };
+                // Captured here: the closure runs on a store thread, outside the
+                // request's task-local lifetime.
+                let wire = cortex_engine::broker::command_cancellation();
                 let result = receive(
                     self.executor
                         .publication(move |store| {
@@ -6900,8 +6924,16 @@ impl CorePolicy {
                                 let _admitted = admitted
                                     .as_deref()
                                     .map(crate::native_project::Admitted::enter);
-                                crate::native_project::execute(
-                                    store, &i, &c, &name, &arguments, batched, &root, scoped,
+                                crate::native_project::execute_bound(
+                                    store,
+                                    &i,
+                                    &c,
+                                    &name,
+                                    &arguments,
+                                    batched,
+                                    &root,
+                                    scoped,
+                                    wire.as_ref(),
                                 )
                             } else {
                                 crate::native_sources::execute(
@@ -9124,5 +9156,41 @@ mod batch_scheduling_tests {
             1
         );
         assert_eq!(CorePolicy::batch_group(&[git, list]), 1);
+    }
+}
+
+#[cfg(test)]
+mod independent_batch_tests {
+    use super::independent_read_at;
+    use serde_json::json;
+    use std::path::Path;
+
+    #[test]
+    fn a_batch_is_independent_only_when_every_member_is_an_unprotected_read() {
+        let root = Path::new("/nonexistent-project-root");
+        let batch = |calls: serde_json::Value| json!({"calls":calls});
+        let read = |path: &str| json!({"tool":"project_read","arguments":{"path":path}});
+        assert!(independent_read_at(
+            root,
+            "read_batch",
+            &batch(json!([read("src/lib.rs"), read("docs/a.md")]))
+        ));
+        // A protected, absolute or unsafe path, a non-read member, an empty
+        // batch or a nested batch keeps the whole batch an ordered barrier.
+        for calls in [
+            json!([read("src/lib.rs"), read(".cortex/state")]),
+            json!([read("/etc/hosts")]),
+            json!([read("../outside")]),
+            json!([read("src/lib.rs"), {"tool":"command_status","arguments":{}}]),
+            json!([read("src/lib.rs"), {"tool":"project_edit","arguments":{}}]),
+            json!([{"tool":"read_batch","arguments":{"calls":[]}}]),
+            json!([]),
+        ] {
+            assert!(
+                !independent_read_at(root, "read_batch", &batch(calls.clone())),
+                "{calls}"
+            );
+        }
+        assert!(!independent_read_at(root, "project_edit", &json!({"path":"a"})));
     }
 }

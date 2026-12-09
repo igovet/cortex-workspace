@@ -678,7 +678,7 @@ async fn execute_as(
             card["toolCall"]["title"] = json!(prompt);
             details["why"] = json!(prompt);
         }
-        match crate::native_owner_decisions::ask(
+        match crate::native_owner_decisions::ask_bounded(
             &executor,
             &credential,
             permissions,
@@ -686,6 +686,7 @@ async fn execute_as(
             &key,
             &card,
             details,
+            cortex_engine::broker::command_cancellation(),
         )
         .await
         {
@@ -949,7 +950,7 @@ pub(super) async fn admit_protected(
     } else {
         let card = cortex_engine::permission::owner_card(&request, &who, rule, ru);
         let details = crate::native_owner_decisions::details(&request, &who, rule, &mode, false);
-        match crate::native_owner_decisions::ask(
+        match crate::native_owner_decisions::ask_bounded(
             &executor,
             &credential,
             permissions,
@@ -957,6 +958,7 @@ pub(super) async fn admit_protected(
             &key,
             &card,
             details,
+            cortex_engine::broker::command_cancellation(),
         )
         .await
         {

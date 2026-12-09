@@ -78,7 +78,12 @@ and identifies the baseline in the returned command arguments.
 
 An MCP cancellation names an exact request ID on the same connection. It
 skips a queued independent read or batch, or suppresses a started read's reply
-once that read settles. The broker bounds read-ahead, so cancellation behind
+once that read settles. A `read_batch` runs on the independent read lane
+(concurrently with a waiting command) only when every member is itself an
+independent read: an unprotected, project-relative `project_read` or another
+read that needs no owner decision. Any other member (a protected or absolute
+path, command status, Git, retained output) keeps the whole batch an ordered
+barrier. The broker bounds read-ahead, so cancellation behind
 a full queue can be delayed. Clients that time out locally must send the
 cancellation for Cortex to observe it.
 

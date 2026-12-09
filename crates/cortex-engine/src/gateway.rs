@@ -132,6 +132,13 @@ impl Gateway {
                     .independent_read(name, &request["params"]["arguments"])
         })
     }
+    /// Project file mutations queue behind commands and must not outlive their
+    /// own request: they carry the wire cancellation and launch budget.
+    pub(crate) fn request_bound_mutation(&self, request: &Value) -> bool {
+        request["params"]["name"]
+            .as_str()
+            .is_some_and(|name| matches!(name, "project_write" | "project_edit") && self.core.supports(name))
+    }
     pub(crate) async fn authorize_read_reply(&self, request: &Value) -> Result<()> {
         let channel = self.core.authenticate(&self.credentials).await?;
         let name = request["params"]["name"].as_str().ok_or(Error::Invalid)?;
