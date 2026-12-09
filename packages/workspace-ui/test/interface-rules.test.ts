@@ -43,6 +43,9 @@ describe("interface rules", () => {
       `${join(SRC, "result-questions.tsx")}: const verb = ["please", "пожалуйста"].includes(words[0]) ? words[1] : words[0];`,
       `${join(SRC, "result-questions.tsx")}: "исправь", "исправьте", "измени", "измените", "добавь", "добавьте",`,
       `${join(SRC, "result-questions.tsx")}: "удали", "удалите", "переименуй", "переименуйте", "замени", "замените"].includes(verb);`,
+      // Recognizes the runtime's own open-check section in a Russian result; nothing here is shown.
+      `${join(SRC, "result-disclosure.ts")}: const HEADINGS = ["Not verified", "Не проверено"];`,
+      `${join(SRC, "result-disclosure.ts")}: const ROW = /^- .+ — (?:blocker|причина): .+$/u;`,
     ]);
     expect(hits(/[Ѐ-ӿ]/).filter(line => !allowed.has(line))).toEqual([]);
     expect(JSON.stringify(HELP)).not.toMatch(/[Ѐ-ӿ]/);
