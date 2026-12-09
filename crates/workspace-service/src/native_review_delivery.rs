@@ -32,6 +32,16 @@ pub(super) fn inline(
     code: &str,
     missing: &[String],
 ) -> Option<Value> {
+    // An execution worker refused `required_reports_unread` gets the unread pages of
+    // its required reports the same way, recorded as the matching `read_report` reads.
+    if code == "required_reports_unread" && i.stage.as_deref() == Some("execution") {
+        let delivered = required(store, c, i);
+        if delivered.is_empty() {
+            return None;
+        }
+        return Some(json!({"delivered_as_read":true,"items":delivered,
+            "note":"These pages of your required reports were read for you on this channel and count as read. Submit the same result again; a report not fully delivered (its entry has next_cursor) stays listed in missing and the next refusal continues where this one stopped."}));
+    }
     if i.stage.as_deref() != Some("review") {
         return None;
     }
@@ -210,6 +220,62 @@ fn reports(store: &Store, c: &Credential, i: &Identity, missing: &[String]) -> V
             // Continue the linked report within the page cap.
             pages += 1;
             if pages >= 25 {
+                break;
+            }
+            args = json!({"cursor":cursor});
+        }
+    }
+    out
+}
+
+/// The unread pages of the execution worker's required reports (whole report or its
+/// required section), read through `read_report` so each page is the recorded read.
+fn required(store: &Store, c: &Credential, i: &Identity) -> Vec<Value> {
+    let pending = store
+        .read(|db| crate::native_results::required_report_preflight(store, db, &c.channel_id, i))
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    let mut spent = 0usize;
+    for item in pending.iter().take(MAX_ITEMS) {
+        let Some(id) = item["report_id"].as_str().filter(|_| item["reason"].is_null()) else {
+            continue;
+        };
+        if spent >= INLINE_BYTES {
+            break;
+        }
+        let section_end = item["section"]["end"].as_u64();
+        let mut args = if let Some(cursor) = item["next_cursor"].as_str() {
+            json!({"cursor":cursor})
+        } else {
+            let start = item["missing_characters"][0]["start"].as_u64().unwrap_or(0);
+            if start == 0 {
+                json!({"report_id":id})
+            } else {
+                json!({"report_id":id,"start":start})
+            }
+        };
+        let mut pages = 0;
+        loop {
+            let Ok(page) = crate::native_documents::execute(store, c, i, "read_report", &args)
+            else {
+                break;
+            };
+            let Some(markdown) = page["markdown"].as_str() else {
+                break;
+            };
+            spent += markdown.len();
+            let next = page["next_cursor"].clone();
+            out.push(json!({"report_id":id,"markdown":markdown,"next_cursor":next,
+                "sha256":page["sha256"],"total_characters":page["total_characters"],
+                "start_character":page["start_character"],"end_character":page["end_character"]}));
+            let reached = section_end
+                .zip(page["end_character"].as_u64())
+                .is_some_and(|(end, got)| got >= end);
+            let Some(cursor) = next.as_str().filter(|_| !reached) else {
+                break;
+            };
+            pages += 1;
+            if pages >= 25 || spent >= INLINE_BYTES {
                 break;
             }
             args = json!({"cursor":cursor});

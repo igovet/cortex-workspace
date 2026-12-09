@@ -112,6 +112,12 @@ and refresh for any further gaps. Satisfied requirements disappear while their
 report binding and attempt remain valid. A replacement attempt reads the
 material on its own channel. The same outstanding reads produce
 `required_reports_unread` if a submission is attempted before they are complete.
+That refusal names the missing reports and carries `inline_reads`: the current
+unread pages (the required section, or the whole report within a 64 000 byte
+budget) read for the worker on its own channel exactly as `read_report` records
+them, so the same submission passes next. Pages beyond the budget stay listed and
+the next refusal continues there; the second identical refusal is recorded with
+the unread reports disclosed instead of repeated.
 The runtime rechecks the immutable bytes on submission. If an exact input is
 unavailable, the worker can report the blocker through its question route.
 Other reports remain available for selective reading.

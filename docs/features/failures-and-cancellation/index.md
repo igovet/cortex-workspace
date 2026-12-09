@@ -340,13 +340,14 @@ decisions continue through the ordinary revision guard.
 
 A worker may correct a refused `result_submit` and submit again in the same
 turn. When the same correctable refusal (the same code and the same named items)
-reaches its third occurrence in one attempt, the runtime records the submission
+reaches its second occurrence in one attempt, the runtime records the submission
 instead, with what stays open disclosed, and records `LOOP_BROKEN` (kind
 `result_refusal`). It never records a pass:
 
 - A check without a blocker is recorded as not run or unverified with a runtime
-  blocker; unread required predecessor reports are disclosed as an `unverified`
-  runtime limit.
+  blocker; unread required predecessor reports (a review's) and unread required
+  reports of an execution worker are disclosed as an `unverified` runtime limit
+  (the result then carries the runtime-only `required_reports_waived` flag).
 - A review whose parts stay uncovered, that returned INCOMPLETE without naming
   them, or that returned BLOCK without findings, is recorded INCOMPLETE with those
   parts not covered (dead end `other_role_work`) and an `unverified` limit.

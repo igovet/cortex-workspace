@@ -481,7 +481,11 @@ fn validate_result_with(
     // without a named dead end, is refused with exactly what is outstanding; the
     // channel stays open and the same session continues.
     if let Some((code, missing)) = outstanding(store, c, i, args)? {
-        if !(code == "review_predecessor_reports_required" && relief.disclose_unread_reports) {
+        if !(matches!(
+            code,
+            "review_predecessor_reports_required" | "required_reports_unread"
+        ) && relief.disclose_unread_reports)
+        {
             if matches!(
                 code,
                 "assignment_blocker_required" | "objective_partial_blocker_required"
@@ -2413,8 +2417,9 @@ fn review_revision_refusal(
 /// items as `unverified` runtime limits, and a failed-check refusal as a failed
 /// assignment (or, for a review, an INCOMPLETE verdict) whose blocker is the open
 /// check, never as a pass. Stricter per-code bounds stay: report sections and
-/// changed-file coverage (2).
-pub(super) const SAME_REFUSAL_LIMIT: usize = 3;
+/// changed-file coverage (2). The limit is 2: the second identical refusal is not
+/// repeated but recorded or returned to the coordinator with its reason.
+pub(super) const SAME_REFUSAL_LIMIT: usize = 2;
 const REVIEW_FINDINGS_SCOPE_LIMIT: usize = 2;
 
 fn refusal_limit(code: &str) -> usize {
@@ -2621,6 +2626,18 @@ fn relieve(
                     check["blocker"] = json!("No blocker was given for this check; the runtime recorded it unverified after repeated identical refusals.");
                 }
             }
+            "disclosed"
+        }
+        // Required reports the runtime delivered inline and the worker still did not
+        // cover: the assignment goes back with the gap disclosed and flagged for the
+        // recorded result, never silently counted as read.
+        "required_reports_unread" if !review => {
+            relief.disclose_unread_reports = true;
+            relieved["required_reports_waived"] = json!(true);
+            relief.limits.push(limit(
+                "Required reports not read",
+                format!("These required reports were not read to their end after repeated identical refusals: {}.", shown(&items)),
+            ));
             "disclosed"
         }
         "review_predecessor_reports_required" if review => {
@@ -3129,6 +3146,11 @@ fn submit_once(
     object.remove("report");
     object.remove("report_title");
     object.remove("request_key");
+    // Only the runtime's own relief may waive required-report reading.
+    object.remove("required_reports_waived");
+    if relief.disclose_unread_reports && i.stage.as_deref() == Some("execution") {
+        object.insert("required_reports_waived".into(), json!(true));
+    }
     result["report_ref"] = json!(report.report_id);
     if let Some(verdict) = result["verdict"].as_str() {
         result["verdict"] = json!(verdict.to_ascii_uppercase());
@@ -3906,18 +3928,16 @@ mod refusal_limit_tests {
 
     /// Owner stores (audit 2026-11-22): `review_coverage_unfinished`,
     /// `assignment_blocker_required`, `open_failed_check` and others were refused
-    /// without bound inside one turn. The third identical refusal is relieved: a
+    /// without bound inside one turn. The second identical refusal is relieved: a
     /// review is recorded INCOMPLETE with the parts disclosed, a failed check makes
     /// the assignment failed with that check as its blocker; never a pass.
     #[test]
-    fn the_third_identical_refusal_is_relieved_never_as_a_pass() {
+    fn the_second_identical_refusal_is_relieved_never_as_a_pass() {
         let (root, store, c, i) = fixture("review");
         let args = json!({"verdict":"INCOMPLETE","report":"r","summary":"s","checks":[],
             "not_covered":[{"item":"channels/life-is-broken/README.md","reason":"not read yet"}]});
         let code = "review_coverage_unfinished";
         let items = vec!["channels/life-is-broken/README.md".to_string()];
-        assert!(relieve(&store, &c, &i, &args, code).unwrap().is_none());
-        record_refusal(&store, &c, &i, code, Some(&items), &[]).unwrap();
         assert!(relieve(&store, &c, &i, &args, code).unwrap().is_none());
         // A different item set is a different loop.
         record_refusal(&store, &c, &i, code, Some(&["other".to_string()]), &[]).unwrap();
@@ -3991,6 +4011,26 @@ mod refusal_limit_tests {
                 .unwrap()
                 .is_none()
         );
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// An execution worker whose required reports stay unread after the runtime's
+    /// inline delivery is relieved on the second identical refusal: the result is
+    /// recorded with the gap disclosed and the waiver flag only the runtime sets.
+    #[test]
+    fn the_second_identical_required_reports_refusal_is_relieved_with_a_disclosure() {
+        let (root, store, c, i) = fixture("execution");
+        let args = json!({"report":"r","summary":"s","checks":[]});
+        let code = "required_reports_unread";
+        assert!(relieve(&store, &c, &i, &args, code).unwrap().is_none());
+        record_refusal(&store, &c, &i, code, None, &[]).unwrap();
+        let (relieved, relief, action, _) = relieve(&store, &c, &i, &args, code)
+            .unwrap()
+            .expect("the second identical refusal is relieved");
+        assert_eq!(action, "disclosed");
+        assert_eq!(relieved["required_reports_waived"], true);
+        assert!(relief.disclose_unread_reports);
+        assert_eq!(relief.limits[0]["outcome"], "unverified");
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -3617,6 +3617,7 @@ fn record_result(
         .flatten();
     let attempt = attempt.ok_or(CoreError::Refused("assignment_report_missing"))?;
     if unstable_review.is_none()
+        && result["required_reports_waived"] != true
         && !crate::required_reports::for_assignment(db, task, assignment)?.is_empty()
     {
         let channel: Option<String> = db.query_row(

@@ -1642,19 +1642,41 @@ mod required_read_tests {
                 .unwrap()
         };
         assert_eq!(published_count(), 3);
-        read(
+        // The refusal delivers the unread required pages as recorded reads: the
+        // same result is accepted in the next round, and an unavailable report is
+        // never delivered.
+        let (code, missing) = unread(&store, &replacement, &replacement_identity).unwrap();
+        assert_eq!(code, "required_reports_unread");
+        let delivery = crate::native_review_delivery::inline(
             &store,
             &replacement,
             &replacement_identity,
-            json!({"report_id":seed.report_id}),
-        );
-        read(
-            &store,
-            &replacement,
-            &replacement_identity,
-            json!({"report_id":report.report_id,"start":45,"limit":20}),
-        );
+            store.key().checkout_root(),
+            false,
+            code,
+            &missing,
+        )
+        .expect("required reports are delivered inline");
+        assert_eq!(delivery["delivered_as_read"], true);
+        let delivered: Vec<&str> = delivery["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["report_id"].as_str())
+            .collect();
+        assert!(delivered.contains(&seed.report_id.as_str()));
+        assert!(delivered.contains(&report.report_id.as_str()));
         assert!(unread(&store, &replacement, &replacement_identity).is_none());
+        assert!(crate::native_review_delivery::inline(
+            &store,
+            &replacement,
+            &replacement_identity,
+            store.key().checkout_root(),
+            false,
+            "open_failed_check",
+            &missing,
+        )
+        .is_none());
         assert_eq!(submit().unwrap()["outcome"], "recorded");
         assert_eq!(published_count(), 4);
         drop(store);
