@@ -277,7 +277,7 @@ function ResultSummary(props: { m: SessionModel }) {
   const [more, setMore] = createSignal(false);
   const id = createUniqueId();
   return <div class="rv-top-in">
-    <div id={id} class={`rv-sum${more() ? " open" : ""}`}><ResultText text={r().summary} /></div>
+    <div id={id} class={`rv-sum${more() ? " open" : ""}`}><ResultText text={resultCardSummary(r())} /></div>
     <Show when={r().summary.length > 280}><button class="lnk rv-more" aria-controls={id} aria-expanded={more()} onClick={() => setMore(!more())}>{more() ? "Show less" : "Show the whole result"}</button></Show>
   </div>;
 }

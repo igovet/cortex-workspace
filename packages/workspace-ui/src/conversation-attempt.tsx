@@ -5,6 +5,7 @@ import { RecordedEditStep, VerificationStep, type OpenState } from "./feed";
 import { A, I, Keyed } from "./kit";
 import { ReportLink } from "./report-links";
 import { LoadingStrip } from "./skeleton";
+import { withoutDisclosure } from "./result-disclosure";
 import { ResultText } from "./result-text";
 import type { Route } from "./router";
 import { dispatchFace, dispatchReason, duration, elapsedOf, workerLabel, workerState } from "./session-model";
@@ -134,7 +135,7 @@ function AttemptEvidence(props: { w: Worker; state: OpenState; scope: string }) 
       taskId={props.w.taskId} state={props.state} stateKey={props.scope + ":reported:" + row.path} />}</For>
     <Show when={result()?.blockerDetail}>{detail => <div class="attempt-report"><ResultText breaks text={detail()} /></div>}</Show>
     <Show when={result()?.summary || result()?.reportId}><div class="attempt-report">
-      <Show when={result()?.summary}>{summary => <ResultText breaks text={summary()} />}</Show>
+      <Show when={result()?.summary ? withoutDisclosure(result()!.summary) : ""}>{summary => <ResultText breaks text={summary()} />}</Show>
       <Show when={result()?.reportId}>{id => <ReportLink class="lnk" id={id()} caption="Open final report" button />}</Show>
     </div></Show>
     <Show when={!steps().length && !reportedEdits().length && !result()?.summary && !result()?.reportId && !result()?.blockerDetail}>

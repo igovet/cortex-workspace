@@ -49,8 +49,9 @@ import { SideChat } from "./side-chat";
 import { taskAt, hasTaskPanelDestination, WorkDock, workDockId } from "./work-dock";
 import type { Ws } from "./ctx";
 
-export function coordinatorLinkVisible(atTail: boolean, newerQuestion: boolean, viewportHeight: number, rowOutside: boolean) {
-  return !atTail && !newerQuestion && viewportHeight > 0 && rowOutside;
+/** The link leads away from where the reader is only when the newest row is not already on screen. */
+export function coordinatorLinkVisible(atTail: boolean, newerQuestion: boolean, viewportHeight: number, rowOutside: boolean, tailRowShown = false) {
+  return !atTail && !tailRowShown && !newerQuestion && viewportHeight > 0 && rowOutside;
 }
 
 export function newerRuntimeQuestion(items: string[], indexed: Map<string, TimelineEntry>, id: string, asks: Decision[]) {
@@ -1287,10 +1288,13 @@ export function Conversation(props: {
     // Do not lead away from the visible tail or from a newer runtime question.
     const row = windowed.row(id);
     const viewport = scroller.getBoundingClientRect(), bounds = row?.getBoundingClientRect();
+    const last = ids().at(-1), tail = last ? windowed.row(last)?.getBoundingClientRect() : undefined;
+    const tailShown = !!tail && tail.bottom > viewport.top && tail.top < viewport.bottom;
     setCoordinatorOutside(coordinatorLinkVisible(
-      scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 1,
+      scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 2 || follow.following(),
       newerRuntimeQuestion(ids(), entries(), id, asks()), viewport.height,
       !bounds || bounds.bottom <= viewport.top || bounds.top >= viewport.bottom,
+      tailShown,
     ));
   };
   createEffect(on([latestCoordinator, asks, ids], () => queueMicrotask(measureCoordinator)));

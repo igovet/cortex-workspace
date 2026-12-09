@@ -18,12 +18,12 @@ const settle = async () => { for (let i = 0; i < 8; i++) await flush(); };
 const CLEAR = "rgba(0, 0, 0, 0)";
 const RICH = "# Plan **now**\n\nSome *emphasis*, ~~gone~~, `code`, **strong** and a [link](https://example.invalid).\n\n> quoted\n\n---\n\n```ts\nconst x = 1;\n```\n\n/skill-management";
 
-async function mountTask() {
+async function mountTask(patch: Partial<Task> = { status: "working", process: "live", executionId: "e" }) {
   const s = document.createElement("style");
   s.textContent = css("mockup-styles.css") + css("workspace.css") + css("conversation.css");
   document.head.append(s);
   const state = withTask(emptyWorkspace(), "Format text");
-  Object.assign(state.tasks[0], { status: "working", process: "live", executionId: "e" } as Partial<Task>);
+  Object.assign(state.tasks[0], patch);
   state.sessions = [emptySession("t")];
   state.machines[0].connection = "connected";
   const p = scriptedPort({ capabilities: { everything: true, operations: [] } });
@@ -136,3 +136,19 @@ it("has no focus-dependent presentation and no glyph-metric change in the Markdo
     for (const k of ["padding-left", "padding-right", "margin-left", "margin-right", "padding", "margin"]) expect(r.body.has(k), `${r.selector} ${k}`).toBe(false);
   }
 });
+
+it("keeps the Edit task description formatted and unchanged on focus, like every other message field", async () => {
+  await mountTask({ status: "draft", process: "stopped", executionId: null });
+  document.querySelector<HTMLButtonElement>('[aria-label="Task actions"]')!.click(); await settle();
+  document.querySelector<HTMLButtonElement>('[data-task-action="edit"]')!.click(); await settle();
+  const field = document.querySelector<HTMLTextAreaElement>('dialog[data-dialog="Edit task"] [aria-label="Task description"]')!;
+  expect(field).not.toBeNull();
+  field.value = RICH; field.dispatchEvent(new Event("input", { bubbles: true })); await settle();
+  const blurred = presentation(field);
+  expect(blurred.mirror).toContain("md-h1");
+  expect(getComputedStyle(field).color).toBe(CLEAR);
+  field.focus(); await settle();
+  expect(presentation(field)).toEqual(blurred);
+  field.blur(); await settle();
+  expect(presentation(field)).toEqual(blurred);
+}, 20_000);

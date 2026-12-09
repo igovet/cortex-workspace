@@ -11,6 +11,7 @@ describe("latest coordinator context", () => {
     expect(coordinatorLinkVisible(false, false, 600, false)).toBe(false);
     expect(coordinatorLinkVisible(false, false, 0, true)).toBe(false);
     expect(coordinatorLinkVisible(false, false, 600, true)).toBe(true);
+    expect(coordinatorLinkVisible(false, false, 600, true, true)).toBe(false);
   });
   it("suppresses a coordinator message older than a runtime question", () => {
     expect(newerRuntimeQuestion(["c", "q"], entries, "c", [ask("runtime")])).toBe(true);
