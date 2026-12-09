@@ -4,7 +4,6 @@
 :root {
   /* Bundled faces first, so every client renders the same type regardless of what the host has installed. */
   --font: "Workspace Inter", "Workspace Noto Sans", Inter, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
-  --serif: "Workspace Literata", Literata, "Workspace Noto Serif", Georgia, serif;
   --mono: "Workspace JetBrains Mono", "JetBrains Mono", "SFMono-Regular", Menlo, "DejaVu Sans Mono", monospace;
   --t-cap: 12px; --t-sec: 13px; --t-ui: 14px; --t-content: 15px;
   --t-reading: 16px; --t-row-title: 15px; --t-detail: 14px; --t-subheading: 19px; --t-page-title: 21px;

@@ -1,11 +1,11 @@
-/* Reading titles share the conversation's Literata scale. Labels, actions and data stay in Inter. */
+/* Reading titles share the conversation's Inter scale. Labels, actions and data stay in Inter. */
 :is(.page-h h1, .set-title, .create-in h1, .ph-body h1) {
-  font: 500 var(--t-page-title)/1.3 var(--serif);
+  font: 600 var(--t-page-title)/1.3 var(--font);
   letter-spacing: -.005em;
 }
 :is(.dlg-h h2, .home-in .l-sect-t, .ws-read .ws-read-t, .ws-app .d-title, .ws-app .rcard-title),
 .set-wrap .set-h .l-sect-t {
-  font: 500 var(--t-subheading)/1.3 var(--serif);
+  font: 600 var(--t-subheading)/1.3 var(--font);
   letter-spacing: -.005em;
 }
 :is(.page-h p, .set-lead, .ph-body.center > p) {
@@ -98,7 +98,7 @@
 .ws-list .lrow[aria-current="true"] { background: var(--bg-selected); }
 .ws-list .ws-list-h { font-size: 14px; }
 .ws-list .lrow .w500, .board-wrap .card-t, .home-in .need .ask, .sp-plan .pt-row .tt {
-  font: 500 var(--t-reading)/1.4 var(--serif);
+  font: 600 var(--t-reading)/1.4 var(--font);
 }
 
 .create[data-kind="sprint"] { padding-block-end: 24px; }
@@ -250,7 +250,7 @@
 /* Use the reading face for authored content wherever its reader is mounted. */
 :is(.ws-read-d, .ws-report-reader .dlg-b, .sidechat-a, .worker-outcome-fact) > .ws-result-copy,
 .ws-app .rcard-b > .ws-result-copy {
-  font: 400 var(--t-reading)/1.55 var(--serif);
+  font: 400 var(--t-content)/1.6 var(--font);
 }
 .ws-app .d-title :is(.st, button) { font-family: var(--font); }
 

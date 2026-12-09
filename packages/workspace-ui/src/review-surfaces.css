@@ -20,7 +20,7 @@
 .task-conversation .timeline .rcard-b {
   padding: 0;
   margin: 0 0 16px;
-  font: 400 var(--t-reading)/1.55 var(--serif);
+  font: 400 var(--t-content)/1.6 var(--font);
 }
 .task-conversation .rv-card-f.l-bar {
   gap: 8px;
