@@ -392,6 +392,7 @@ pub fn snapshot(root: &Path, destination: &Path) -> Res<()> {
         "packaging/engines/node-checksums.json",
         "packaging/engines/lsp-pins.json",
         "packaging/engines/mcp-pins.json",
+        "packaging/debian/preinst",
         "packaging/debian/postinst",
         "packaging/debian/prerm",
         "package-identity.json",

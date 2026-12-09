@@ -269,8 +269,12 @@ fn build_package(p: &Package) -> Res<()> {
     )?;
     let control = stage.join("DEBIAN");
     mkdir(&control)?;
-    for script in ["postinst", "prerm"] {
-        let body = read_text(&root.join("packaging/debian").join(script))?.replace("@UNIT@", &unit);
+    for script in MAINTAINER_SCRIPTS {
+        let body = render_maintainer_script(
+            &read_text(&root.join("packaging/debian").join(script))?,
+            &package_name,
+            &unit,
+        );
         write_text(&control.join(script), &body)?;
         chmod(&control.join(script), 0o755)?;
     }
@@ -321,9 +325,65 @@ fn normalize_modes(dir: &Path) -> Res<()> {
     Ok(())
 }
 
+/// Maintainer scripts shipped in `DEBIAN/` (templates in `packaging/debian`).
+pub const MAINTAINER_SCRIPTS: [&str; 3] = ["preinst", "postinst", "prerm"];
+
+fn render_maintainer_script(template: &str, package_name: &str, unit: &str) -> String {
+    template
+        .replace("@UNIT@", unit)
+        .replace("@PACKAGE@", package_name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrade_scripts_quiesce_mark_and_restart_per_channel() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for (package, unit) in [
+            ("cortex-workspace", "cortex-workspace.service"),
+            ("cortex-workspace-dev", "cortex-workspace-dev.service"),
+        ] {
+            let mut rendered = std::collections::BTreeMap::new();
+            for script in MAINTAINER_SCRIPTS {
+                let template =
+                    std::fs::read_to_string(root.join("packaging/debian").join(script)).unwrap();
+                let body = render_maintainer_script(&template, package, unit);
+                assert!(
+                    !body.contains("@UNIT@") && !body.contains("@PACKAGE@"),
+                    "{script} has an unsubstituted token"
+                );
+                let file = std::env::temp_dir().join(format!(
+                    "cortex-maint-{}-{package}-{script}",
+                    std::process::id()
+                ));
+                std::fs::write(&file, &body).unwrap();
+                let status = Command::new("sh").arg("-n").arg(&file).status().unwrap();
+                let _ = std::fs::remove_file(&file);
+                assert!(status.success(), "sh -n failed for {package} {script}");
+                rendered.insert(script, body);
+            }
+            let marks = format!("/run/{package}/upgrade-active");
+            for script in ["preinst", "prerm"] {
+                let body = &rendered[script];
+                assert!(body.contains(&format!("marks={marks}")));
+                assert!(body.contains(&format!("is-active --quiet {unit}")));
+                assert!(body.contains(&format!("userctl stop {unit}")));
+                assert!(body.contains("/usr/bin/timeout 45"));
+                assert!(body.contains(r#"$marks/$uid.{unit}"#.replace("{unit}", unit).as_str()));
+            }
+            assert!(rendered["preinst"].contains("upgrade) ;;"));
+            assert!(rendered["prerm"].contains("upgrade|failed-upgrade)"));
+            assert!(rendered["prerm"].contains("remove|deconfigure) ;;"));
+            let post = &rendered["postinst"];
+            assert!(post.contains("configure|abort-upgrade"));
+            assert!(post.contains(&format!("marks={marks}")));
+            assert!(post.contains(&format!("userctl start {unit}")));
+            assert!(post.contains(&format!("userctl try-restart {unit}")));
+            assert!(post.contains(r#"rm -rf "$marks""#));
+        }
+    }
 
     #[test]
     fn stamps_match_python_contract() {

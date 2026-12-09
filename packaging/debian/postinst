@@ -1,6 +1,9 @@
 #!/bin/sh
 # Best effort for active user managers only. Never enable linger or change user data.
-[ "$1" = configure ] || exit 0
+# Instances that preinst/prerm stopped for an upgrade are started again (also after an aborted
+# upgrade); still-active instances are restarted onto the new files. Markers are then cleared.
+case "$1" in configure|abort-upgrade) ;; *) exit 0;; esac
+marks=/run/@PACKAGE@/upgrade-active
 for directory in /run/user/[0-9]*; do
     [ -S "$directory/bus" ] || continue
     uid="${directory##*/}"
@@ -13,6 +16,11 @@ for directory in /run/user/[0-9]*; do
             /usr/bin/systemctl --user "$@" >/dev/null 2>&1 || :
     }
     userctl daemon-reload
-    userctl try-restart @UNIT@
+    if [ -e "$marks/$uid.@UNIT@" ]; then
+        userctl start @UNIT@
+    else
+        userctl try-restart @UNIT@
+    fi
 done
+rm -rf "$marks" 2>/dev/null || :
 exit 0

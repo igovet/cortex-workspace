@@ -458,7 +458,7 @@ pub fn inside() -> Res<()> {
             .join(UNIT),
     )
     .map_err(|e| e.to_string())?;
-    for script in ["postinst", "prerm"] {
+    for script in ["preinst", "postinst", "prerm"] {
         std::fs::remove_file(stage.join("DEBIAN").join(script)).map_err(|e| e.to_string())?;
     }
     let control = stage.join("DEBIAN/control");
